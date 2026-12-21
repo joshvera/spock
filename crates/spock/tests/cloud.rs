@@ -753,3 +753,540 @@ model counter {
         assert_eq!(cp["outcome"], lp["outcome"]);
     }
 }
+
+/// Minimal single-purpose HTTP test server for verifying CLI security & edge-case behavior.
+struct CustomHttpServer {
+    url: String,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CustomHttpServer {
+    fn start(
+        handler: impl Fn(&str, &str, &HashMap<String, String>, &[u8]) -> (u16, Value)
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind custom server");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sd = Arc::clone(&shutdown);
+        let handler = Arc::new(handler);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if sd.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { continue };
+                let h = Arc::clone(&handler);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let parts: Vec<&str> = req_line.split_whitespace().collect();
+                    if parts.len() < 2 {
+                        return;
+                    }
+                    let method = parts[0].to_owned();
+                    let path = parts[1].to_owned();
+                    let mut headers = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let t = line.trim_end_matches(['\r', '\n']);
+                        if t.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = t.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                        }
+                    }
+                    let cl: usize =
+                        headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let mut body = vec![0u8; cl];
+                    if cl > 0 && reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let (status, val) = h(&method, &path, &headers, &body);
+                    let payload = val.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        Self { url: format!("http://{addr}"), shutdown, handle: Some(handle) }
+    }
+}
+
+impl Drop for CustomHttpServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.url.trim_start_matches("http://"));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn cloud_login_validates_verification_url_fails_fast_and_preserves_node_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+
+    // 1. Mismatched origin verification_url must be rejected immediately.
+    let bad_origin = CustomHttpServer::start(|method, path, _, _| match (method, path) {
+        ("POST", "/api/cli/device/start") => (
+            200,
+            json!({
+                "device_code": "dev-1",
+                "user_code": "ABCD-1234",
+                "verification_url": "https://evil.example.com/cli/login?code=ABCD-1234",
+                "interval": 1,
+            }),
+        ),
+        _ => (404, json!({ "error": "not found" })),
+    });
+    let r1 = spock_cmd(&cfg_path)
+        .args(["cloud", "login", &bad_origin.url, "--no-browser"])
+        .output()
+        .unwrap();
+    assert!(!r1.status.success(), "mismatched verification_url must fail");
+    assert!(
+        String::from_utf8_lossy(&r1.stderr).contains("origin does not match"),
+        "stderr={}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    assert!(!cfg_path.exists());
+
+    // 2. Persistent 400 on /api/cli/device/poll must fail fast instead of hanging.
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let poll_calls_srv = Arc::clone(&poll_calls);
+    let url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let url_slot_srv = Arc::clone(&url_slot);
+    let fail_fast_srv = CustomHttpServer::start(move |method, path, _, _| match (method, path) {
+        ("POST", "/api/cli/device/start") => {
+            let base = url_slot_srv.lock().unwrap().clone();
+            (
+                200,
+                json!({
+                    "device_code": "dev-2",
+                    "user_code": "EFGH-5678",
+                    "verification_url": format!("{base}/cli/login?code=EFGH-5678"),
+                    "interval": 1,
+                }),
+            )
+        }
+        ("POST", "/api/cli/device/poll") => {
+            poll_calls_srv.fetch_add(1, Ordering::SeqCst);
+            (400, json!({ "error": "invalid device_code" }))
+        }
+        _ => (404, json!({ "error": "not found" })),
+    });
+    *url_slot.lock().unwrap() = fail_fast_srv.url.clone();
+    let r2 = spock_cmd(&cfg_path)
+        .args(["cloud", "login", &fail_fast_srv.url, "--no-browser"])
+        .output()
+        .unwrap();
+    assert!(!r2.status.success(), "HTTP 400 poll must fail fast");
+    assert_eq!(poll_calls.load(Ordering::SeqCst), 1, "must fail on first 400 without retrying");
+
+    // 3. Successful login preserves existing `node_*` fields in cloud.json!
+    fs::write(
+        &cfg_path,
+        json!({
+            "endpoint": "https://old.example.com",
+            "auth_mode": "bearer",
+            "token": "old_tok",
+            "default": false,
+            "node_joined": true,
+            "node_name": "studio-box",
+            "node_slots": 6,
+            "node_docker": true,
+            "node_tags": ["arm64", "gpu"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ok_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let ok_url_srv = Arc::clone(&ok_url_slot);
+    let ok_srv = CustomHttpServer::start(move |method, path, _, _| match (method, path) {
+        ("POST", "/api/cli/device/start") => {
+            let base = ok_url_srv.lock().unwrap().clone();
+            (
+                200,
+                json!({
+                    "device_code": "dev-3",
+                    "user_code": "OKAY-9999",
+                    "verification_url": format!("{base}/cli/login?code=OKAY-9999"),
+                    "interval": 1,
+                }),
+            )
+        }
+        ("POST", "/api/cli/device/poll") => {
+            (200, json!({ "status": "approved", "token": "spock_fresh_tok", "user": "alice" }))
+        }
+        _ => (404, json!({ "error": "not found" })),
+    });
+    *ok_url_slot.lock().unwrap() = ok_srv.url.clone();
+    let r3 = spock_cmd(&cfg_path)
+        .args(["cloud", "login", &ok_srv.url, "--no-browser", "--json"])
+        .output()
+        .unwrap();
+    assert!(r3.status.success(), "stderr={}", String::from_utf8_lossy(&r3.stderr));
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(saved["token"], "spock_fresh_tok");
+    assert_eq!(saved["node_joined"], true);
+    assert_eq!(saved["node_name"], "studio-box");
+    assert_eq!(saved["node_slots"], 6);
+    assert_eq!(saved["node_docker"], true);
+    assert_eq!(saved["node_tags"], json!(["arm64", "gpu"]));
+}
+
+#[test]
+fn cloud_does_not_leak_cf_access_headers_to_http_or_bearer_endpoints() {
+    let saw_cf_header = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_cf_header);
+    let srv = CustomHttpServer::start(move |method, path, headers, _| {
+        if headers.contains_key("cf-access-client-id")
+            || headers.contains_key("cf-access-client-secret")
+        {
+            saw_flag.store(true, Ordering::SeqCst);
+        }
+        match (method, path) {
+            ("GET", "/health") => (
+                200,
+                json!({
+                    "ok": true,
+                    "service": "spock-cloud-mock",
+                    "version": "0.18.0",
+                    "auth_required": true,
+                    "authenticated": true,
+                }),
+            ),
+            ("GET", "/v1/nodes") => (404, json!({ "error": "not found" })),
+            ("GET", "/api/nodes") => (
+                200,
+                json!({
+                    "nodes": [{
+                        "nodeId": "cloud-node-1",
+                        "name": "Mac Studio",
+                        "os": "macos",
+                        "arch": "aarch64",
+                        "slots": 8,
+                        "sandbox": "docker",
+                        "version": "0.18.0",
+                        "busyCount": 1,
+                        "lastSeenAt": 1700000000000u64,
+                        "tags": ["arm64"]
+                    }]
+                }),
+            ),
+            _ => (404, json!({ "error": "not found" })),
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+
+    let conn = spock_cmd(&cfg_path)
+        .env("CF_ACCESS_CLIENT_ID", "secret-client-id")
+        .env("CF_ACCESS_CLIENT_SECRET", "secret-client-secret")
+        .args(["cloud", "connect", &srv.url, "--token", TEST_TOKEN])
+        .output()
+        .unwrap();
+    assert!(conn.status.success(), "stderr={}", String::from_utf8_lossy(&conn.stderr));
+
+    // Also verifies CLI-28 `/api/nodes` fallback in `spock cloud status --json`!
+    let status = spock_cmd(&cfg_path)
+        .env("CF_ACCESS_CLIENT_ID", "secret-client-id")
+        .env("CF_ACCESS_CLIENT_SECRET", "secret-client-secret")
+        .args(["cloud", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "stderr={}", String::from_utf8_lossy(&status.stderr));
+    let st: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(st["nodes"].as_array().map(|a| a.len()), Some(1));
+    assert_eq!(st["nodes"][0]["node_id"], "cloud-node-1");
+
+    assert!(
+        !saw_cf_header.load(Ordering::SeqCst),
+        "CF_ACCESS_CLIENT_ID/SECRET must NEVER be sent to http:// or Bearer-mode endpoints"
+    );
+}
+
+#[test]
+fn cloud_rejects_path_traversal_ids_and_guards_unknown_poll_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+    let srv = CustomHttpServer::start(|method, path, _, _| match (method, path) {
+        ("GET", "/health") => (
+            200,
+            json!({ "ok": true, "service": "mock", "version": "0.18.0", "auth_required": false, "authenticated": true }),
+        ),
+        ("POST", "/v1/artifacts/check") => (200, json!({ "present": [], "missing": [] })),
+        ("POST", "/v1/test") => (
+            202,
+            json!({
+                "job_id": "job-99",
+                "shards": 1,
+                "instance_type": "standard-1",
+                "poll_url": "/v1/jobs/job-99"
+            }),
+        ),
+        ("GET", "/v1/jobs/job-99") => {
+            (200, json!({ "job": { "status": "mysterious_state", "output": {} } }))
+        }
+        _ => (404, json!({ "error": "not found" })),
+    });
+
+    let conn = spock_cmd(&cfg_path)
+        .args(["cloud", "connect", &srv.url, "--token", TEST_TOKEN])
+        .output()
+        .unwrap();
+    assert!(conn.status.success());
+
+    // CLI-21: invalid IDs with `/`, `..`, `?`, `#` must fail before making HTTP calls.
+    for args in [
+        vec!["cloud", "jobs", "logs", "../admin"],
+        vec!["cloud", "jobs", "cancel", "id?x=1"],
+        vec!["cloud", "findings", "show", "a/b"],
+        vec!["cloud", "findings", "verify", "id#frag"],
+        vec!["cloud", "status", "--drain", "../node"],
+    ] {
+        let out = spock_cmd(&cfg_path).args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for invalid ID in {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // CLI-28: unknown async poll status must fail (never silently pass) & print fixed cancel hint.
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("mini.spock"),
+        r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action next(self) -> S { self }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+test t { model = m; mode = dst; runtime = js; entry = "sim.mjs"; seeds = 1; steps = 1; }
+"#,
+    )
+    .unwrap();
+    fs::write(proj.join("sim.mjs"), "export function run(ctx) { ctx.init({ x: 0 }); }\n").unwrap();
+
+    let out = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "mini.spock", "--cloud"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "unknown job status must fail");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("spock cloud jobs cancel job-99"),
+        "expected fixed cancel hint in stderr: {stderr}"
+    );
+    assert!(
+        combined.contains("unexpected cloud job status"),
+        "expected unknown status error in output: {combined}"
+    );
+}
+
+#[test]
+fn cloud_join_ws_protocol_call_id_query_params_and_sandbox_guards() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio::net::TcpListener as TokioTcpListener;
+    use tokio_tungstenite::tungstenite::{
+        Message,
+        handshake::server::{Request, Response},
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let captured_uri = Arc::new(Mutex::new(String::new()));
+        let captured_uri_srv = Arc::clone(&captured_uri);
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                move |req: &Request, resp: Response| {
+                    *captured_uri_srv.lock().unwrap() = req.uri().to_string();
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let (mut sink, mut stream) = ws.split();
+
+            // 1. Receive `hello`.
+            let hello_msg = stream.next().await.unwrap().unwrap();
+            let hello: Value = serde_json::from_str(hello_msg.to_text().unwrap()).unwrap();
+            assert_eq!(hello["type"], "hello");
+            assert_eq!(hello["slots"], 2);
+
+            // 2. Send RPC with `call_id` -> expect `rpc_result` with `"call_id"`.
+            sink.send(Message::Text(
+                json!({ "type": "rpc", "call_id": "call-42", "method": "ping", "params": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let r1_msg = loop {
+                let m = stream.next().await.unwrap().unwrap();
+                let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+                if v["type"] == "rpc_result" {
+                    break v;
+                }
+            };
+            assert_eq!(r1_msg["call_id"], "call-42");
+            assert!(r1_msg.get("rpc_id").is_none(), "must serialize call_id, not rpc_id");
+            assert_eq!(r1_msg["ok"], true);
+
+            // 3. Send legacy `rpc_id` alias -> expect `call_id` in reply.
+            sink.send(Message::Text(
+                json!({ "type": "rpc", "rpc_id": "legacy-7", "method": "ping", "params": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let r2_msg = loop {
+                let m = stream.next().await.unwrap().unwrap();
+                let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+                if v["type"] == "rpc_result" {
+                    break v;
+                }
+            };
+            assert_eq!(r2_msg["call_id"], "legacy-7");
+            assert_eq!(r2_msg["ok"], true);
+
+            // 4. Send `explore/run_cmd` without `--docker` -> MUST be refused!
+            sink.send(Message::Text(
+                json!({
+                    "type": "rpc",
+                    "call_id": "call-runcmd",
+                    "method": "explore",
+                    "params": { "action": "run_cmd", "repo": "owner/repo", "cmd": "id" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let r3_msg = loop {
+                let m = stream.next().await.unwrap().unwrap();
+                let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+                if v["type"] == "rpc_result" {
+                    break v;
+                }
+            };
+            assert_eq!(r3_msg["call_id"], "call-runcmd");
+            assert_eq!(r3_msg["ok"], false);
+            assert!(
+                r3_msg["error"].as_str().unwrap_or("").contains("--docker"),
+                "unexpected error: {r3_msg}"
+            );
+
+            // 5. Send `spock_check` -> must pass using `--local --root <tmp>` even when
+            //    `cloud.json` has `default: true`!
+            sink.send(Message::Text(
+                json!({
+                    "type": "rpc",
+                    "call_id": "call-check",
+                    "method": "spock_check",
+                    "params": {
+                        "source": "struct S { x: Int }\nimpl S { action init() -> S { S { x: 0 } } action next(self) -> S { self } }\nmodel m { init = S::init; next = S::next; deadlock = false; }\n"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let r4_msg = loop {
+                let m = stream.next().await.unwrap().unwrap();
+                let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+                if v["type"] == "rpc_result" {
+                    break v;
+                }
+            };
+            assert_eq!(r4_msg["call_id"], "call-check");
+            assert_eq!(r4_msg["ok"], true, "spock_check RPC failed: {r4_msg}");
+            assert_eq!(r4_msg["data"]["ok"], true, "spock_check failed: {r4_msg}");
+
+            let _ = sink.send(Message::Close(None)).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("cloud.json");
+        // Write a `default: true` config pointing to a dead endpoint so `spock_check` would fail
+        // if `--local` were missing!
+        fs::write(
+            &cfg_path,
+            json!({
+                "endpoint": "http://127.0.0.1:1",
+                "auth_mode": "bearer",
+                "token": "dead",
+                "default": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut child = spock_cmd(&cfg_path)
+            .args([
+                "cloud",
+                "join",
+                &format!("http://{addr}"),
+                "--token",
+                "spock_ws_secret",
+                "--name",
+                "My Node",
+                "--slots",
+                "2",
+                "--foreground",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), server_task)
+            .await
+            .expect("WS test timed out")
+            .unwrap();
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let uri = captured_uri.lock().unwrap().clone();
+        assert!(uri.starts_with("/ws/node?"), "unexpected WS URI: {uri}");
+        assert!(uri.contains("name=My%20Node"), "missing encoded name in URI: {uri}");
+        assert!(uri.contains("slots=2"), "missing slots in URI: {uri}");
+        assert!(uri.contains("sandbox=local"), "missing sandbox in URI: {uri}");
+        assert!(uri.contains(&format!("os={}", std::env::consts::OS)), "missing os: {uri}");
+        assert!(uri.contains(&format!("arch={}", std::env::consts::ARCH)), "missing arch: {uri}");
+    });
+}

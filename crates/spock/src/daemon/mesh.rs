@@ -20,11 +20,11 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
@@ -35,8 +35,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::daemon::write_secret_file_0600;
+
 /// Default TCP port for the P2P `spockd` mesh server.
 pub const DEFAULT_MESH_PORT: u16 = 7420;
+
+fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_or_recover<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_or_recover<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Persisted P2P mesh node settings stored in `~/.config/spock/mesh.json` (mode 0600).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,25 +78,11 @@ pub fn load_mesh_config() -> Option<MeshConfig> {
 }
 
 pub fn save_mesh_config(cfg: &MeshConfig) -> Result<(), String> {
-    let dir = default_mesh_state_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-    let path = dir.join("mesh.json");
-    let tmp = dir.join(format!("mesh.json.tmp.{}", std::process::id()));
+    let path = mesh_config_path();
     let body =
         serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize mesh.json: {e}"))?;
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    write_secret_file_0600(&path, body.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 pub fn load_or_init_mesh_config() -> MeshConfig {
@@ -105,13 +105,8 @@ pub fn load_or_init_mesh_config() -> MeshConfig {
 
 /// Persist a seed peer URL in `~/.config/spock/peers.json` so `spockd` joins it automatically on boot.
 pub fn save_seed_peer_url(peer_url: &str) -> Result<(), String> {
-    let dir = default_mesh_state_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-    let normalized = peer_url.trim().trim_end_matches('/').to_owned();
-    if normalized.is_empty() {
-        return Err("peer URL cannot be empty".into());
-    }
-    let path = dir.join("peers.json");
+    let normalized = validate_peer_url(peer_url)?;
+    let path = default_mesh_state_dir().join("peers.json");
     let prev = fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str::<PersistedPeers>(&s).ok());
@@ -130,17 +125,10 @@ pub fn save_seed_peer_url(peer_url: &str) -> Result<(), String> {
         });
     }
     let persisted = PersistedPeers { version: MESH_PROTOCOL_VERSION, incarnation, peers: existing };
-    let tmp = dir.join(format!("peers.json.tmp.{}", std::process::id()));
     let body = serde_json::to_string_pretty(&persisted)
         .map_err(|e| format!("serialize peers.json: {e}"))?;
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-    Ok(())
+    write_secret_file_0600(&path, body.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// Detect the primary non-loopback IPv4 address used for LAN/WAN routing (zero packets sent).
@@ -155,11 +143,114 @@ pub const MESH_PROTOCOL_VERSION: u32 = 1;
 
 const MAX_ARTIFACT_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const MAX_HTTP_REQUEST_LINE_BYTES: usize = 8 * 1024; // 8 KiB
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024; // 64 KiB
+const MAX_HTTP_HEADERS: usize = 128;
+const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const MAX_EXTRACTED_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 const MAX_EXTRACTED_FILES: usize = 10_000;
+const MAX_GOSSIP_PEERS: usize = 256;
 const KILL_GRACE_MS: u64 = 2_000;
 const DEFAULT_SHARD_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 const MAX_HTTP_CONNS: u32 = 128;
+
+/// Validates a mesh `node_id` (non-empty, <= 64 chars, safe ASCII identifier, no traversal).
+pub fn is_valid_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && !id.contains("..")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_blocked_peer_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                return true;
+            }
+            let segs = v6.segments();
+            // Link-local fe80::/10
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // IPv4-mapped ::ffff:a.b.c.d (block 169.254.0.0/16 and 0.0.0.0)
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_link_local() || v4.is_unspecified();
+            }
+            false
+        }
+    }
+}
+
+/// Validates a peer URL (`http://` or `https://`, valid `host[:port]`, no userinfo/path/query,
+/// and blocks link-local / metadata IP ranges `169.254.0.0/16` and `fe80::/10`).
+pub fn validate_peer_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| format!("invalid peer URL '{raw}': expected http:// or https://"))?;
+    if rest.is_empty()
+        || rest.len() > 255
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+        || rest.contains('@')
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('\\')
+    {
+        return Err(format!("invalid peer URL '{raw}': expected bare scheme://host[:port]"));
+    }
+
+    let (host, port_opt) = if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err(format!("invalid IPv6 host in peer URL '{raw}'"));
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(format!("invalid port syntax in peer URL '{raw}'"));
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = rest.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (rest, None)
+    };
+
+    if host.is_empty() {
+        return Err(format!("missing host in peer URL '{raw}'"));
+    }
+    if let Some(port_str) = port_opt {
+        let port: u16 =
+            port_str.parse().map_err(|_| format!("invalid port in peer URL '{raw}'"))?;
+        if port == 0 {
+            return Err(format!("invalid port 0 in peer URL '{raw}'"));
+        }
+    }
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_peer_ip(ip) {
+            return Err(format!("blocked link-local or unspecified peer IP '{ip}'"));
+        }
+    } else {
+        // Validate DNS hostname characters.
+        if host.starts_with('-')
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+            || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return Err(format!("invalid hostname '{host}' in peer URL '{raw}'"));
+        }
+    }
+
+    Ok(trimmed.to_owned())
+}
 
 // ---------------------------------------------------------------------------
 // Canonical SWIM-lite Gossip Types (aligned with cloudbuild peer-table schema)
@@ -572,14 +663,42 @@ impl GossipTable {
             if saved.incarnation >= self_rec.incarnation {
                 self_rec.incarnation = saved.incarnation + 1;
             }
-            for p in saved.peers {
-                if p.node_id != self_rec.node_id && !p.url.is_empty() {
+            for mut p in saved.peers {
+                if table.peers.len() + 1 >= MAX_GOSSIP_PEERS {
+                    break;
+                }
+                if p.node_id != self_rec.node_id
+                    && is_valid_node_id(&p.node_id)
+                    && let Ok(valid_url) = validate_peer_url(&p.url)
+                {
+                    p.url = valid_url;
                     table.peers.insert(p.node_id.clone(), p);
                 }
             }
         }
         table.peers.insert(self_rec.node_id.clone(), self_rec);
         table
+    }
+
+    /// Ensures space for a new peer entry without exceeding `MAX_GOSSIP_PEERS`.
+    /// Evicts oldest `Dead`, then oldest `Suspect` peer; returns `false` if full of `Alive` peers.
+    fn make_room_for_peer(&mut self) -> bool {
+        if self.peers.len() < MAX_GOSSIP_PEERS {
+            return true;
+        }
+        for target_status in [PeerStatus::Dead, PeerStatus::Suspect] {
+            if let Some(evict_id) = self
+                .peers
+                .iter()
+                .filter(|(id, p)| id.as_str() != self.self_id && p.status == target_status)
+                .min_by_key(|(_, p)| p.last_seen_ms)
+                .map(|(id, _)| id.clone())
+            {
+                self.peers.remove(&evict_id);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn self_record(&self) -> PeerRecord {
@@ -614,11 +733,13 @@ impl GossipTable {
     pub fn merge(&mut self, incoming: &[PeerRecord], now: u64) -> bool {
         let mut changed = false;
         for rec in incoming {
-            if rec.node_id.is_empty() || rec.url.is_empty() || rec.incarnation == 0 {
+            if rec.incarnation == 0 || !is_valid_node_id(&rec.node_id) {
                 continue;
             }
+            let Ok(norm_url) = validate_peer_url(&rec.url) else {
+                continue;
+            };
             // Evict any local bootstrap seed placeholder that matches this real peer's URL.
-            let norm_url = rec.url.trim_end_matches('/');
             let before = self.peers.len();
             self.peers
                 .retain(|_, p| !(p.incarnation == 0 && p.url.trim_end_matches('/') == norm_url));
@@ -640,38 +761,42 @@ impl GossipTable {
                 }
                 continue;
             }
-            match self.peers.get_mut(&rec.node_id) {
-                None => {
-                    let mut inserted = rec.clone();
-                    if inserted.status == PeerStatus::Alive {
-                        inserted.last_seen_ms = now;
-                    }
-                    self.peers.insert(rec.node_id.clone(), inserted);
-                    changed = true;
+            if !self.peers.contains_key(&rec.node_id) {
+                if !self.make_room_for_peer() {
+                    continue;
                 }
-                Some(cur) => {
-                    if rec.incarnation > cur.incarnation {
-                        let mut next = rec.clone();
-                        if next.status == PeerStatus::Alive {
-                            next.last_seen_ms = now;
-                        }
-                        *cur = next;
+                let mut inserted = rec.clone();
+                inserted.url = norm_url;
+                if inserted.status == PeerStatus::Alive {
+                    inserted.last_seen_ms = now;
+                }
+                self.peers.insert(rec.node_id.clone(), inserted);
+                changed = true;
+                continue;
+            }
+            if let Some(cur) = self.peers.get_mut(&rec.node_id) {
+                if rec.incarnation > cur.incarnation {
+                    let mut next = rec.clone();
+                    next.url = norm_url;
+                    if next.status == PeerStatus::Alive {
+                        next.last_seen_ms = now;
+                    }
+                    *cur = next;
+                    changed = true;
+                } else if rec.incarnation == cur.incarnation {
+                    if rec.status.rank() > cur.status.rank() {
+                        cur.status = rec.status;
                         changed = true;
-                    } else if rec.incarnation == cur.incarnation {
-                        if rec.status.rank() > cur.status.rank() {
-                            cur.status = rec.status;
-                            changed = true;
-                        } else if rec.status == PeerStatus::Alive
-                            && cur.status == PeerStatus::Alive
-                            && rec.telemetry.updated_at_ms > cur.telemetry.updated_at_ms
-                        {
-                            cur.telemetry = rec.telemetry.clone();
-                            cur.capabilities = rec.capabilities.clone();
-                            cur.drained = rec.drained;
-                            cur.url = rec.url.clone();
-                            cur.last_seen_ms = now;
-                            changed = true;
-                        }
+                    } else if rec.status == PeerStatus::Alive
+                        && cur.status == PeerStatus::Alive
+                        && rec.telemetry.updated_at_ms > cur.telemetry.updated_at_ms
+                    {
+                        cur.telemetry = rec.telemetry.clone();
+                        cur.capabilities = rec.capabilities.clone();
+                        cur.drained = rec.drained;
+                        cur.url = norm_url;
+                        cur.last_seen_ms = now;
+                        changed = true;
                     }
                 }
             }
@@ -681,13 +806,16 @@ impl GossipTable {
 
     /// Record a direct successful contact with `sender` (always promotes to Alive at latest incarnation).
     pub fn mark_direct_contact(&mut self, sender: &PeerRecord, now: u64) -> bool {
-        if sender.node_id == self.self_id {
+        if sender.node_id == self.self_id || !is_valid_node_id(&sender.node_id) {
             return false;
         }
+        let Ok(norm_url) = validate_peer_url(&sender.url) else {
+            return false;
+        };
         let mut next = sender.clone();
+        next.url = norm_url.clone();
         next.status = PeerStatus::Alive;
         next.last_seen_ms = now;
-        let norm_url = next.url.trim_end_matches('/');
         self.peers.retain(|_, p| !(p.incarnation == 0 && p.url.trim_end_matches('/') == norm_url));
         match self.peers.get(&sender.node_id) {
             Some(cur) if cur.incarnation > next.incarnation => {
@@ -710,6 +838,9 @@ impl GossipTable {
                 changed
             }
             None => {
+                if !self.make_room_for_peer() {
+                    return false;
+                }
                 self.peers.insert(sender.node_id.clone(), next);
                 true
             }
@@ -785,9 +916,6 @@ impl GossipTable {
     }
 
     pub fn persist(&self) {
-        if let Some(parent) = self.peers_file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let me = self.self_record();
         let data = PersistedPeers {
             version: MESH_PROTOCOL_VERSION,
@@ -795,10 +923,7 @@ impl GossipTable {
             peers: self.peers.values().filter(|p| p.node_id != self.self_id).cloned().collect(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&data) {
-            let tmp = self.peers_file.with_extension("json.tmp");
-            if write_file_0600(&tmp, json.as_bytes()).is_ok() {
-                let _ = fs::rename(&tmp, &self.peers_file);
-            }
+            let _ = write_secret_file_0600(&self.peers_file, json.as_bytes());
         }
     }
 }
@@ -844,9 +969,11 @@ struct MeshState {
     advertise_url: String,
     table: RwLock<GossipTable>,
     active_jobs: AtomicU32,
-    active_shards: Mutex<HashMap<String, i32>>,
+    active_shards: Mutex<HashMap<String, Arc<AtomicBool>>>,
     jobs: RwLock<VecDeque<MeshJobRecord>>,
     job_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    job_remote_shards: Mutex<HashMap<String, Vec<(String, String)>>>,
+    findings_lock: Mutex<()>,
     active_conns: AtomicU32,
     job_seq: AtomicU64,
     shutdown: AtomicBool,
@@ -883,8 +1010,9 @@ impl MeshState {
             }],
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        self.job_cancels.lock().unwrap().insert(id.clone(), Arc::clone(&cancel));
-        let mut jobs = self.jobs.write().unwrap();
+        lock_or_recover(&self.job_cancels).insert(id.clone(), Arc::clone(&cancel));
+        lock_or_recover(&self.job_remote_shards).insert(id.clone(), Vec::new());
+        let mut jobs = write_or_recover(&self.jobs);
         jobs.push_front(rec);
         while jobs.len() > 100 {
             jobs.pop_back();
@@ -892,8 +1020,13 @@ impl MeshState {
         (id, cancel)
     }
 
+    fn record_remote_shard(&self, job_id: &str, peer_url: String, shard_id: String) {
+        let mut map = lock_or_recover(&self.job_remote_shards);
+        map.entry(job_id.to_owned()).or_default().push((peer_url, shard_id));
+    }
+
     fn append_job_log(&self, job_id: &str, level: &str, runner_id: &str, message: String) {
-        let mut jobs = self.jobs.write().unwrap();
+        let mut jobs = write_or_recover(&self.jobs);
         if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
             let next_seq = j.logs.len() as u64 + 1;
             j.logs.push(MeshLogEntry {
@@ -907,15 +1040,16 @@ impl MeshState {
     }
 
     fn increment_job_shards(&self, job_id: &str) {
-        let mut jobs = self.jobs.write().unwrap();
+        let mut jobs = write_or_recover(&self.jobs);
         if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
             j.shards_completed += 1;
         }
     }
 
     fn finish_job(&self, job_id: &str, status: &str, wall_ms: u64, summary: &str) {
-        self.job_cancels.lock().unwrap().remove(job_id);
-        let mut jobs = self.jobs.write().unwrap();
+        lock_or_recover(&self.job_cancels).remove(job_id);
+        lock_or_recover(&self.job_remote_shards).remove(job_id);
+        let mut jobs = write_or_recover(&self.jobs);
         if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
             if j.status != "cancelled" {
                 j.status = status.to_owned();
@@ -947,12 +1081,12 @@ impl MeshState {
     }
 
     fn gossip_with_url(&self, peer_url: &str) -> Result<GossipExchange, String> {
-        let base = peer_url.trim_end_matches('/');
+        let base = validate_peer_url(peer_url)?;
         if base == self.advertise_url.trim_end_matches('/') {
             return Err("cannot gossip with self".to_owned());
         }
         let payload = {
-            let mut tbl = self.table.write().unwrap();
+            let mut tbl = write_or_recover(&self.table);
             tbl.update_self_telemetry(self.active_jobs.load(Ordering::SeqCst), None);
             GossipExchange {
                 protocol_version: MESH_PROTOCOL_VERSION,
@@ -976,7 +1110,7 @@ impl MeshState {
             serde_json::from_str(&body).map_err(|e| format!("invalid gossip JSON: {e}"))?;
         let now = now_ms();
         let changed = {
-            let mut tbl = self.table.write().unwrap();
+            let mut tbl = write_or_recover(&self.table);
             let c1 = tbl.mark_direct_contact(&reply.sender, now);
             let c2 = tbl.merge(&reply.peers, now);
             if c1 || c2 {
@@ -1018,6 +1152,20 @@ impl MeshState {
             .cas_dir
             .join(format!("{actual}.{}.tmp", self.job_seq.fetch_add(1, Ordering::Relaxed)));
         fs::write(&tmp, bytes).map_err(|e| format!("write cas tmp: {e}"))?;
+        // Make CAS blobs immutable (0o444) so workspaces cannot poison shared CAS content.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444))
+                .map_err(|e| format!("chmod cas tmp 0444: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(mut perms) = fs::metadata(&tmp).map(|m| m.permissions()) {
+                perms.set_readonly(true);
+                let _ = fs::set_permissions(&tmp, perms);
+            }
+        }
         if let Err(e) = fs::rename(&tmp, &path) {
             let _ = fs::remove_file(&tmp);
             if !path.is_file() {
@@ -1029,7 +1177,7 @@ impl MeshState {
 
     fn select_peers(&self, filter: &PlacementFilter) -> Result<Vec<PeerRecord>, String> {
         let snapshot = {
-            let mut tbl = self.table.write().unwrap();
+            let mut tbl = write_or_recover(&self.table);
             tbl.update_self_telemetry(self.active_jobs.load(Ordering::SeqCst), None);
             tbl.snapshot()
         };
@@ -1171,7 +1319,7 @@ impl MeshHandle {
     }
 
     pub fn peers(&self) -> Vec<PeerRecord> {
-        self.state.table.read().unwrap().snapshot()
+        read_or_recover(&self.state.table).snapshot()
     }
 
     pub fn join_peer(&self, peer_url: &str) -> Result<Vec<PeerRecord>, String> {
@@ -1249,6 +1397,8 @@ pub fn spawn_mesh_server(opts: MeshOptions) -> Result<MeshHandle, String> {
         active_shards: Mutex::new(HashMap::new()),
         jobs: RwLock::new(VecDeque::new()),
         job_cancels: Mutex::new(HashMap::new()),
+        job_remote_shards: Mutex::new(HashMap::new()),
+        findings_lock: Mutex::new(()),
         active_conns: AtomicU32::new(0),
         job_seq: AtomicU64::new(1),
         shutdown: AtomicBool::new(false),
@@ -1310,7 +1460,7 @@ fn run_gossip_loop(state: Arc<MeshState>) {
         }
 
         let targets = {
-            let mut tbl = state.table.write().unwrap();
+            let mut tbl = write_or_recover(&state.table);
             tbl.update_self_telemetry(state.active_jobs.load(Ordering::SeqCst), None);
             let expired = tbl.expire_stale(now_ms(), suspect_ms, dead_ms);
             if expired {
@@ -1324,7 +1474,7 @@ fn run_gossip_loop(state: Arc<MeshState>) {
                 break;
             }
             if state.gossip_with_url(&target.url).is_err() {
-                let mut tbl = state.table.write().unwrap();
+                let mut tbl = write_or_recover(&state.table);
                 if tbl.mark_probe_failure(&target.node_id, now_ms(), dead_ms) {
                     tbl.persist();
                 }
@@ -1426,7 +1576,9 @@ struct ShardResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ExecCmdRequest {
+    #[serde(default)]
     command: String, // "check" | "prove"
+    #[serde(default)]
     files: Vec<ArtifactRef>,
     #[serde(default)]
     spec: String,
@@ -1439,7 +1591,37 @@ struct ExecCmdRequest {
     #[serde(default)]
     root: Option<String>,
     #[serde(default)]
-    args: Vec<String>,
+    json: bool,
+    #[serde(default)]
+    quiet: bool,
+    #[serde(default)]
+    ignore_expect: bool,
+    #[serde(default)]
+    no_cache: bool,
+    #[serde(default)]
+    workers: Option<u64>,
+    #[serde(default)]
+    max_distinct: Option<u64>,
+    #[serde(default)]
+    symbolic: bool,
+    #[serde(default)]
+    depth: Option<usize>,
+    #[serde(default)]
+    solver: Option<String>,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default)]
+    dump_smt: bool,
+    #[serde(default)]
+    no_coi: bool,
+    #[serde(default)]
+    no_por: bool,
+    #[serde(default)]
+    exact: bool,
+    #[serde(default)]
+    no_vacuity: bool,
+    #[serde(default)]
+    triage_depth: Option<usize>,
     #[serde(default)]
     node: Option<String>,
     #[serde(default)]
@@ -1452,6 +1634,14 @@ struct ExecCmdRequest {
 // HTTP/1.1 Server & Request Routing
 // ---------------------------------------------------------------------------
 
+struct HttpHead {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    content_length: Option<usize>,
+    has_transfer_encoding: bool,
+}
+
 struct HttpRequest {
     method: String,
     path: String,
@@ -1463,18 +1653,34 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
-    let req = match read_http_request(&mut stream) {
-        Ok(r) => r,
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => return write_http_json(stream, 500, &json!({ "error": e.to_string() })),
+    });
+
+    // 1. Read ONLY the bounded request line and headers first (never allocating/reading body yet).
+    let head = match read_http_headers(&mut reader) {
+        Ok(h) => h,
         Err((code, msg)) => {
             return write_http_json(stream, code, &json!({ "error": msg }));
         }
     };
 
-    let path_only = req.path.split('?').next().unwrap_or(&req.path);
+    let path_only = head.path.split('?').next().unwrap_or(&head.path).to_owned();
+    let auth_header = head.headers.get("authorization").map(String::as_str);
+    let provided_token = auth_header
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .map(str::trim);
+    let token_valid = provided_token
+        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), state.opts.token.as_bytes()));
 
-    // Unauthenticated health probe.
-    if req.method == "GET" && path_only == "/health" {
-        let tbl = state.table.read().unwrap();
+    // 2. Health probe: validate Authorization if provided (401 on invalid token), otherwise allow
+    // unauthenticated probe with `auth_required: true, authenticated: false`.
+    if head.method == "GET" && path_only == "/health" {
+        if auth_header.is_some() && !token_valid {
+            return write_http_json(stream, 401, &json!({ "ok": false, "error": "unauthorized" }));
+        }
+        let tbl = read_or_recover(&state.table);
         let peers = tbl.snapshot();
         let alive = peers.iter().filter(|p| p.status == PeerStatus::Alive).count();
         let me = tbl.self_record();
@@ -1486,6 +1692,8 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
                 "service": "spockd-mesh",
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol_version": MESH_PROTOCOL_VERSION,
+                "auth_required": true,
+                "authenticated": token_valid,
                 "node_id": me.node_id,
                 "url": me.url,
                 "spock_version": me.capabilities.spock_version,
@@ -1498,15 +1706,19 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
         );
     }
 
-    // Constant-time Bearer auth on every other endpoint.
-    let provided = req
-        .headers
-        .get("authorization")
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-        .unwrap_or("");
-    if !constant_time_eq(provided.as_bytes(), state.opts.token.as_bytes()) {
+    // 3. Constant-time Bearer auth runs BEFORE `100 Continue` and BEFORE reading request body.
+    if !token_valid {
         return write_http_json(stream, 401, &json!({ "error": "unauthorized" }));
     }
+
+    // 4. Now read the bounded request body incrementally (and emit `100 Continue` only if valid).
+    let body = match read_http_body(&mut stream, &mut reader, &head) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            return write_http_json(stream, code, &json!({ "error": msg }));
+        }
+    };
+    let req = HttpRequest { method: head.method, path: head.path, headers: head.headers, body };
 
     // Route dispatch.
     if req.method == "POST" && path_only == "/v1/mesh/gossip" {
@@ -1516,7 +1728,7 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
         return route_join(stream, &req.body, state);
     }
     if req.method == "GET" && path_only == "/v1/nodes" {
-        let tbl = state.table.read().unwrap();
+        let tbl = read_or_recover(&state.table);
         return write_http_json(
             stream,
             200,
@@ -1528,10 +1740,10 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
         );
     }
     if req.method == "POST" && path_only.starts_with("/v1/nodes/") {
-        return route_node_drain(stream, path_only, state);
+        return route_node_drain(stream, &path_only, state);
     }
     if req.method == "GET" && path_only == "/v1/config" {
-        let tbl = state.table.read().unwrap();
+        let tbl = read_or_recover(&state.table);
         let peers = tbl.snapshot();
         let total_slots: u32 =
             peers.iter().filter(|p| p.is_schedulable()).map(|p| p.telemetry.slots).sum();
@@ -1581,7 +1793,7 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
     }
     if req.method == "GET" && path_only == "/v1/jobs" {
         let running_only = req.path.contains("status=running");
-        let jobs = state.jobs.read().unwrap();
+        let jobs = read_or_recover(&state.jobs);
         let list: Vec<&MeshJobRecord> =
             jobs.iter().filter(|j| !running_only || j.status == "running").collect();
         return write_http_json(stream, 200, &json!({ "jobs": list }));
@@ -1590,7 +1802,7 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
         && let Some(rest) = path_only.strip_prefix("/v1/jobs/")
         && let Some(job_id) = rest.strip_suffix("/logs")
     {
-        let jobs = state.jobs.read().unwrap();
+        let jobs = read_or_recover(&state.jobs);
         return match jobs.iter().find(|j| j.id == job_id) {
             Some(j) => write_http_json(stream, 200, &json!({ "job_id": j.id, "logs": j.logs })),
             None => write_http_json(
@@ -1607,7 +1819,7 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
         return route_job_cancel(stream, job_id, state);
     }
     if path_only == "/v1/findings" || path_only.starts_with("/v1/findings/") {
-        return route_local_findings(stream, &req.method, path_only, &req.body, state);
+        return route_local_findings(stream, &req.method, &req.path, &path_only, &req.body, state);
     }
 
     write_http_json(
@@ -1630,7 +1842,7 @@ fn route_gossip(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result
     };
     let now = now_ms();
     let reply = {
-        let mut tbl = state.table.write().unwrap();
+        let mut tbl = write_or_recover(&state.table);
         tbl.update_self_telemetry(state.active_jobs.load(Ordering::SeqCst), None);
         let c1 = tbl.mark_direct_contact(&incoming.sender, now);
         let c2 = tbl.merge(&incoming.peers, now);
@@ -1643,7 +1855,8 @@ fn route_gossip(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result
             peers: tbl.snapshot(),
         }
     };
-    write_http_json(stream, 200, &serde_json::to_value(reply).unwrap())
+    let val = serde_json::to_value(reply).unwrap_or_else(|_| json!({}));
+    write_http_json(stream, 200, &val)
 }
 
 fn route_join(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result<()> {
@@ -1656,9 +1869,12 @@ fn route_join(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result<(
     let Some(url) = val["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
         return write_http_json(stream, 400, &json!({ "error": "missing 'url'" }));
     };
+    if let Err(e) = validate_peer_url(url) {
+        return write_http_json(stream, 400, &json!({ "error": e }));
+    }
     match state.gossip_with_url(url) {
         Ok(_) => {
-            let peers = state.table.read().unwrap().snapshot();
+            let peers = read_or_recover(&state.table).snapshot();
             write_http_json(stream, 200, &json!({ "ok": true, "peers": peers }))
         }
         Err(e) => write_http_json(stream, 502, &json!({ "error": e })),
@@ -1677,7 +1893,7 @@ fn route_node_drain(stream: TcpStream, path: &str, state: &MeshState) -> io::Res
 
     if node_id == state.opts.node_id {
         let updated = {
-            let mut tbl = state.table.write().unwrap();
+            let mut tbl = write_or_recover(&state.table);
             tbl.update_self_telemetry(state.active_jobs.load(Ordering::SeqCst), Some(drain));
             tbl.persist();
             tbl.self_record()
@@ -1685,7 +1901,7 @@ fn route_node_drain(stream: TcpStream, path: &str, state: &MeshState) -> io::Res
         return write_http_json(stream, 200, &json!({ "ok": true, "node": updated }));
     }
 
-    let peer = state.table.read().unwrap().get_peer(node_id);
+    let peer = read_or_recover(&state.table).get_peer(node_id);
     let Some(peer) = peer else {
         return write_http_json(
             stream,
@@ -1807,7 +2023,10 @@ fn route_internal_exec_shard(stream: TcpStream, body: &[u8], state: &MeshState) 
         }
     };
     match execute_shard_locally(state, &req) {
-        Ok(res) => write_http_json(stream, 200, &serde_json::to_value(res).unwrap()),
+        Ok(res) => {
+            let val = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
+            write_http_json(stream, 200, &val)
+        }
         Err(e) => write_http_json(stream, 400, &json!({ "error": e })),
     }
 }
@@ -1823,16 +2042,61 @@ fn route_internal_cancel_shard(
     write_http_json(stream, 200, &json!({ "ok": true, "cancelled": killed }))
 }
 
+fn parse_exec_cmd_request(
+    body: &[u8],
+    forced_command: Option<&str>,
+) -> Result<ExecCmdRequest, String> {
+    let raw: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    if raw.get("args").is_some() {
+        return Err("free-form `args` passthrough is disabled; use typed request fields".to_owned());
+    }
+    let mut req: ExecCmdRequest =
+        serde_json::from_value(raw).map_err(|e| format!("invalid cmd req: {e}"))?;
+    if let Some(cmd) = forced_command {
+        req.command = cmd.to_owned();
+    }
+    validate_exec_cmd_request(&req)?;
+    Ok(req)
+}
+
+fn validate_exec_cmd_request(req: &ExecCmdRequest) -> Result<(), String> {
+    if req.command != "check" && req.command != "prove" {
+        return Err(format!("unsupported command '{}'", req.command));
+    }
+    if req.json && req.quiet {
+        return Err("`json` and `quiet` cannot both be true".to_owned());
+    }
+    if let Some(w) = req.workers
+        && w == 0
+    {
+        return Err("`workers` must be >= 1".to_owned());
+    }
+    if let Some(ref solver) = req.solver
+        && !solver.trim().is_empty()
+        && !matches!(solver.trim(), "native" | "z3" | "cvc5")
+    {
+        return Err(format!("invalid solver '{}' (expected native, z3, or cvc5)", solver.trim()));
+    }
+    if req.command == "check" && req.symbolic && (req.exact || req.no_coi || req.no_por) {
+        return Err("`symbolic` cannot be combined with `exact`, `no_coi`, or `no_por`".to_owned());
+    }
+    if let Some(ref m) = req.model
+        && m.contains('\0')
+    {
+        return Err("invalid NUL byte in `model`".to_owned());
+    }
+    if let Some(ref f) = req.filter
+        && f.contains('\0')
+    {
+        return Err("invalid NUL byte in `filter`".to_owned());
+    }
+    Ok(())
+}
+
 fn route_internal_exec_cmd(stream: TcpStream, body: &[u8], state: &MeshState) -> io::Result<()> {
-    let req: ExecCmdRequest = match serde_json::from_slice(body) {
+    let req = match parse_exec_cmd_request(body, None) {
         Ok(r) => r,
-        Err(e) => {
-            return write_http_json(
-                stream,
-                400,
-                &json!({ "error": format!("invalid cmd req: {e}") }),
-            );
-        }
+        Err(e) => return write_http_json(stream, 400, &json!({ "error": e })),
     };
     match execute_cmd_locally(state, &req) {
         Ok(val) => write_http_json(stream, 200, &val),
@@ -1847,7 +2111,7 @@ struct ActiveJobGuard<'a> {
 impl<'a> ActiveJobGuard<'a> {
     fn enter(state: &'a MeshState) -> Self {
         let cur = state.active_jobs.fetch_add(1, Ordering::SeqCst) + 1;
-        state.table.write().unwrap().update_self_telemetry(cur, None);
+        write_or_recover(&state.table).update_self_telemetry(cur, None);
         Self { state }
     }
 }
@@ -1855,7 +2119,7 @@ impl<'a> ActiveJobGuard<'a> {
 impl Drop for ActiveJobGuard<'_> {
     fn drop(&mut self) {
         let cur = self.state.active_jobs.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
-        self.state.table.write().unwrap().update_self_telemetry(cur, None);
+        write_or_recover(&self.state.table).update_self_telemetry(cur, None);
     }
 }
 
@@ -1878,8 +2142,7 @@ fn execute_shard_locally(
     if let Some(ref name) = req.test_name
         && !name.is_empty()
     {
-        args.push("--filter".to_owned());
-        args.push(name.clone());
+        args.push(format!("--filter={name}"));
     }
     if req.single_seed && req.seed_end == req.seed_start + 1 {
         args.push("--seed".to_owned());
@@ -1936,9 +2199,7 @@ fn execute_shard_locally(
 }
 
 fn execute_cmd_locally(state: &MeshState, req: &ExecCmdRequest) -> Result<Value, String> {
-    if req.command != "check" && req.command != "prove" {
-        return Err(format!("unsupported command '{}'", req.command));
-    }
+    validate_exec_cmd_request(req)?;
     let _guard = ActiveJobGuard::enter(state);
     let started = Instant::now();
     let work = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
@@ -1954,20 +2215,81 @@ fn execute_cmd_locally(state: &MeshState, req: &ExecCmdRequest) -> Result<Value,
         let spec_path = safe_join(work.path(), &req.spec)?;
         args.push(spec_path.to_string_lossy().into_owned());
     }
-    if let Some(ref model) = req.model {
-        args.push("--model".to_owned());
-        args.push(model.clone());
+    if let Some(ref model) = req.model
+        && !model.is_empty()
+    {
+        args.push(format!("--model={model}"));
     }
-    if let Some(ref filter) = req.filter {
-        args.push("--filter".to_owned());
-        args.push(filter.clone());
+    if let Some(ref filter) = req.filter
+        && !filter.is_empty()
+    {
+        args.push(format!("--filter={filter}"));
     }
     if let Some(ref root) = req.root {
         let r = safe_join(work.path(), root)?;
         args.push("--root".to_owned());
         args.push(r.to_string_lossy().into_owned());
     }
-    args.extend(req.args.iter().cloned());
+    if req.json {
+        args.push("--json".to_owned());
+    }
+    if req.quiet {
+        args.push("--quiet".to_owned());
+    }
+    if req.ignore_expect {
+        args.push("--ignore-expect".to_owned());
+    }
+    if req.no_cache {
+        args.push("--no-cache".to_owned());
+    }
+    if let Some(workers) = req.workers {
+        args.push("--workers".to_owned());
+        args.push(workers.to_string());
+    }
+    if let Some(ref solver) = req.solver
+        && !solver.trim().is_empty()
+    {
+        args.push("--solver".to_owned());
+        args.push(solver.trim().to_owned());
+    }
+    if let Some(timeout) = req.timeout {
+        args.push("--timeout".to_owned());
+        args.push(timeout.to_string());
+    }
+    if req.dump_smt {
+        args.push("--dump-smt".to_owned());
+    }
+
+    if req.command == "check" {
+        if let Some(max_distinct) = req.max_distinct {
+            args.push("--max-distinct".to_owned());
+            args.push(max_distinct.to_string());
+        }
+        if req.symbolic {
+            args.push("--symbolic".to_owned());
+        }
+        if let Some(depth) = req.depth {
+            args.push("--depth".to_owned());
+            args.push(depth.to_string());
+        }
+        if req.no_coi {
+            args.push("--no-coi".to_owned());
+        }
+        if req.no_por {
+            args.push("--no-por".to_owned());
+        }
+        if req.exact {
+            args.push("--exact".to_owned());
+        }
+    } else if req.command == "prove" {
+        if req.no_vacuity {
+            args.push("--no-vacuity".to_owned());
+        }
+        if let Some(triage_depth) = req.triage_depth {
+            args.push("--triage-depth".to_owned());
+            args.push(triage_depth.to_string());
+        }
+    }
 
     let (exit_code, stdout, stderr) = run_spock_subprocess(
         state,
@@ -1984,6 +2306,35 @@ fn execute_cmd_locally(state: &MeshState, req: &ExecCmdRequest) -> Result<Value,
         "elapsed_ms": started.elapsed().as_millis() as u64,
         "runner_id": state.opts.node_id,
     }))
+}
+
+fn read_capped_stream(mut reader: impl Read, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let take = n.min(max_bytes - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let mut out = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        out.push_str("\n... [output truncated at 16 MiB]");
+    }
+    out
 }
 
 fn run_spock_subprocess(
@@ -2023,44 +2374,43 @@ fn run_spock_subprocess(
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", state.opts.spock_bin.display()))?;
     let pid = child.id() as i32;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Some(id) = shard_id {
-        state.active_shards.lock().unwrap().insert(id.to_owned(), pid);
+        lock_or_recover(&state.active_shards).insert(id.to_owned(), Arc::clone(&cancel_flag));
     }
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_handle = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_string(&mut buf);
-        }
-        buf
+    let out_handle = thread::spawn(move || match stdout_pipe {
+        Some(r) => read_capped_stream(r, MAX_SUBPROCESS_OUTPUT_BYTES),
+        None => String::new(),
     });
-    let err_handle = thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_string(&mut buf);
-        }
-        buf
+    let err_handle = thread::spawn(move || match stderr_pipe {
+        Some(r) => read_capped_stream(r, MAX_SUBPROCESS_OUTPUT_BYTES),
+        None => String::new(),
     });
 
     let deadline = Instant::now() + timeout;
     let mut oom_killed = false;
+    let mut cancelled = false;
     let mut poll_ticks: u32 = 0;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    terminate_child_group(&mut child, pid);
+                    break None;
+                }
                 if Instant::now() >= deadline {
-                    kill_process_group(pid);
-                    let _ = child.wait();
+                    terminate_child_group(&mut child, pid);
                     break None;
                 }
                 poll_ticks = poll_ticks.wrapping_add(1);
                 if poll_ticks.is_multiple_of(10) && mem_budget.check_host_available().is_err() {
                     oom_killed = true;
-                    kill_process_group(pid);
-                    let _ = child.wait();
+                    terminate_child_group(&mut child, pid);
                     break None;
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -2070,7 +2420,7 @@ fn run_spock_subprocess(
     };
 
     if let Some(id) = shard_id {
-        state.active_shards.lock().unwrap().remove(id);
+        lock_or_recover(&state.active_shards).remove(id);
     }
 
     let stdout = out_handle.join().unwrap_or_default();
@@ -2084,6 +2434,13 @@ fn run_spock_subprocess(
             stderr.push_str(spock_engine::memory::OUT_OF_MEMORY);
             150
         }
+        None if cancelled => {
+            if !stderr.ends_with('\n') && !stderr.is_empty() {
+                stderr.push('\n');
+            }
+            stderr.push_str("shard cancelled");
+            143
+        }
         None => {
             if !stderr.ends_with('\n') && !stderr.is_empty() {
                 stderr.push('\n');
@@ -2096,30 +2453,61 @@ fn run_spock_subprocess(
 }
 
 fn cancel_local_shard(state: &MeshState, shard_id: &str) -> bool {
-    let pid = state.active_shards.lock().unwrap().get(shard_id).copied();
-    if let Some(pid) = pid {
-        kill_process_group(pid);
+    let flag = lock_or_recover(&state.active_shards).get(shard_id).cloned();
+    if let Some(f) = flag {
+        f.store(true, Ordering::SeqCst);
         true
     } else {
         false
     }
 }
 
-fn kill_process_group(pid: i32) {
+/// Terminates a child process group cleanly without PID reuse races:
+/// sends `SIGTERM` to `-pid`, polls `child.try_wait()` during the grace window, and sends
+/// `SIGKILL` ONLY if the child is still unreaped at the end of the grace window.
+fn terminate_child_group(child: &mut Child, pid: i32) {
     #[cfg(unix)]
-    unsafe {
+    {
         if pid > 0 {
-            libc::kill(-pid, libc::SIGTERM);
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(KILL_GRACE_MS));
-                libc::kill(-pid, libc::SIGKILL);
-            });
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+            let grace_deadline = Instant::now() + Duration::from_millis(KILL_GRACE_MS);
+            while Instant::now() < grace_deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => thread::sleep(Duration::from_millis(20)),
+                    Err(_) => return,
+                }
+            }
+            // Still unreaped: safe to SIGKILL the process group before reaping.
+            if matches!(child.try_wait(), Ok(None)) {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
     #[cfg(not(unix))]
     {
         let _ = pid;
+        let _ = child.kill();
+        let _ = child.wait();
     }
+}
+
+fn is_semantic_shard_failure(shard: &ShardResponse) -> bool {
+    if let Some(ref res) = shard.result {
+        let has_failed_seed = res.get("failed_seed").and_then(Value::as_u64).is_some();
+        let actual = res.get("actual").and_then(Value::as_str).unwrap_or("");
+        return has_failed_seed && actual != "ok" && actual != "coverage";
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2176,12 +2564,14 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
     let active_remote: Arc<Mutex<Vec<(PeerRecord, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let completed: Arc<Mutex<Vec<ShardResponse>>> = Arc::new(Mutex::new(Vec::new()));
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let job_prefix = format!("{job_id}-s");
 
     // Pre-assign shards round-robin across eligible peers (already sorted by free slots).
     thread::scope(|s| {
         for (idx, (s_start, s_end)) in ranges.iter().copied().enumerate() {
             let shard_id = format!("{job_id}-s{idx}");
             let job_id_ref = job_id.as_str();
+            let job_prefix_ref = job_prefix.as_str();
             let peers_ref = &peers;
             let req_ref = &req;
             let stop_flag = Arc::clone(&stop_flag);
@@ -2221,7 +2611,12 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
                         if let Err(e) = state.sync_artifacts_to_peer(peer, &req_ref.files) {
                             Err(e)
                         } else {
-                            active_remote.lock().unwrap().push((peer.clone(), shard_id.clone()));
+                            lock_or_recover(&active_remote).push((peer.clone(), shard_id.clone()));
+                            state.record_remote_shard(
+                                job_id_ref,
+                                peer.url.clone(),
+                                shard_id.clone(),
+                            );
                             let timeout = Duration::from_millis(
                                 req_ref.shard_timeout_ms.unwrap_or(DEFAULT_SHARD_TIMEOUT_MS)
                                     + 10_000,
@@ -2249,7 +2644,7 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
                                 Err(e) => {
                                     // Mark unreachable peer Suspect in gossip table immediately.
                                     let dead_ms = state.opts.dead_after.as_millis() as u64;
-                                    let mut tbl = state.table.write().unwrap();
+                                    let mut tbl = write_or_recover(&state.table);
                                     if tbl.mark_probe_failure(&peer.node_id, now_ms(), dead_ms) {
                                         tbl.persist();
                                     }
@@ -2261,7 +2656,8 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
 
                     match res {
                         Ok(shard_res) => {
-                            let failed = shard_res.exit_code != 0
+                            let semantic_fail = is_semantic_shard_failure(&shard_res);
+                            let any_fail = shard_res.exit_code != 0
                                 || shard_res
                                     .result
                                     .as_ref()
@@ -2270,17 +2666,22 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
                             state.increment_job_shards(job_id_ref);
                             state.append_job_log(
                                 job_id_ref,
-                                if failed { "error" } else { "info" },
+                                if any_fail { "error" } else { "info" },
                                 &shard_res.runner_id,
                                 format!(
                                     "shard {idx} seeds [{s_start}, {s_end}) exit={} ({}ms)",
                                     shard_res.exit_code, shard_res.elapsed_ms
                                 ),
                             );
-                            completed.lock().unwrap().push(shard_res);
-                            if stop_on_fail && failed && !stop_flag.swap(true, Ordering::SeqCst) {
-                                // Cancel all sibling remote & local shards immediately!
-                                let targets = active_remote.lock().unwrap().clone();
+                            lock_or_recover(&completed).push(shard_res);
+                            // Only trigger stop_on_fail on true semantic failures, NOT per-shard
+                            // coverage misses (another shard may still cover remaining actions/fields).
+                            if stop_on_fail
+                                && semantic_fail
+                                && !stop_flag.swap(true, Ordering::SeqCst)
+                            {
+                                // Cancel all sibling remote & local shards belonging to THIS job.
+                                let targets = lock_or_recover(&active_remote).clone();
                                 for (p, sid) in targets {
                                     if sid != shard_id {
                                         let _ = state
@@ -2296,12 +2697,11 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
                                             .send_json(json!({ "shard_id": sid }));
                                     }
                                 }
-                                let local_ids: Vec<String> = state
-                                    .active_shards
-                                    .lock()
-                                    .unwrap()
+                                let local_ids: Vec<String> = lock_or_recover(&state.active_shards)
                                     .keys()
-                                    .filter(|k| *k != &shard_id)
+                                    .filter(|k| {
+                                        k.starts_with(job_prefix_ref) && k.as_str() != shard_id
+                                    })
                                     .cloned()
                                     .collect();
                                 for sid in local_ids {
@@ -2316,19 +2716,61 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
                     }
                 }
                 if !stop_flag.load(Ordering::SeqCst) {
-                    errors.lock().unwrap().push(last_err);
+                    lock_or_recover(&errors).push(last_err);
                 }
             });
         }
     });
 
-    let completed = completed.lock().unwrap().clone();
-    let errors = errors.lock().unwrap().clone();
+    let completed = lock_or_recover(&completed).clone();
+    let errors = lock_or_recover(&errors).clone();
+    let stopped_early = stop_flag.load(Ordering::SeqCst);
     let wall_ms = started.elapsed().as_millis() as u64;
     if completed.is_empty() {
         let msg = format!("all shards failed: {}", errors.join("; "));
         state.finish_job(&job_id, "error", wall_ms, &msg);
-        return write_http_json(stream, 502, &json!({ "error": msg }));
+        return write_http_json(
+            stream,
+            502,
+            &json!({
+                "error": msg,
+                "shard_errors": errors,
+                "shards_completed": 0,
+                "shards_requested": ranges.len(),
+            }),
+        );
+    }
+
+    let has_semantic_failure = completed.iter().any(is_semantic_shard_failure);
+    if !stopped_early
+        && (!errors.is_empty() || completed.len() < ranges.len())
+        && !has_semantic_failure
+    {
+        let msg = if errors.is_empty() {
+            format!(
+                "incomplete distributed run: {}/{} shards completed",
+                completed.len(),
+                ranges.len()
+            )
+        } else {
+            format!(
+                "incomplete distributed run ({}/{} shards completed): {}",
+                completed.len(),
+                ranges.len(),
+                errors.join("; ")
+            )
+        };
+        state.finish_job(&job_id, "error", wall_ms, &msg);
+        return write_http_json(
+            stream,
+            502,
+            &json!({
+                "error": msg,
+                "shard_errors": errors,
+                "shards_completed": completed.len(),
+                "shards_requested": ranges.len(),
+            }),
+        );
     }
 
     let merged = aggregate_shard_results(&completed);
@@ -2354,7 +2796,7 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
             "cloud": {
                 "shards_requested": ranges.len(),
                 "shards_completed": completed.len(),
-                "stopped_early": stop_flag.load(Ordering::SeqCst),
+                "stopped_early": stopped_early,
                 "wall_ms": started.elapsed().as_millis() as u64,
                 "runner_ids": runner_ids,
             }
@@ -2368,36 +2810,10 @@ fn route_distributed_cmd(
     body: &[u8],
     state: &MeshState,
 ) -> io::Result<()> {
-    let mut req: ExecCmdRequest = match serde_json::from_slice(body) {
+    let req = match parse_exec_cmd_request(body, Some(command)) {
         Ok(r) => r,
-        Err(_) => {
-            // Also accept CloudCheckRequest / CloudProveRequest without `command` field.
-            let val: Value = match serde_json::from_slice(body) {
-                Ok(v) => v,
-                Err(e) => {
-                    return write_http_json(
-                        stream,
-                        400,
-                        &json!({ "error": format!("invalid JSON: {e}") }),
-                    );
-                }
-            };
-            ExecCmdRequest {
-                command: command.to_owned(),
-                files: serde_json::from_value(val["files"].clone()).unwrap_or_default(),
-                spec: val["spec"].as_str().unwrap_or("").to_owned(),
-                paths: serde_json::from_value(val["paths"].clone()).unwrap_or_default(),
-                model: val["model"].as_str().map(str::to_owned),
-                filter: val["filter"].as_str().map(str::to_owned),
-                root: val["root"].as_str().map(str::to_owned),
-                args: serde_json::from_value(val["args"].clone()).unwrap_or_default(),
-                node: val["node"].as_str().map(str::to_owned),
-                tags: serde_json::from_value(val["tags"].clone()).unwrap_or_default(),
-                min_spock_version: val["min_spock_version"].as_str().map(str::to_owned),
-            }
-        }
+        Err(e) => return write_http_json(stream, 400, &json!({ "error": e })),
     };
-    req.command = command.to_owned();
 
     let filter = PlacementFilter {
         node: req.node.clone(),
@@ -2464,7 +2880,7 @@ fn route_distributed_cmd(
             }
             Err(e) => {
                 let dead_ms = state.opts.dead_after.as_millis() as u64;
-                let mut tbl = state.table.write().unwrap();
+                let mut tbl = write_or_recover(&state.table);
                 if tbl.mark_probe_failure(&peer.node_id, now_ms(), dead_ms) {
                     tbl.persist();
                 }
@@ -2477,7 +2893,7 @@ fn route_distributed_cmd(
 }
 
 fn route_job_cancel(stream: TcpStream, job_id: &str, state: &MeshState) -> io::Result<()> {
-    let flag = state.job_cancels.lock().unwrap().get(job_id).cloned();
+    let flag = lock_or_recover(&state.job_cancels).get(job_id).cloned();
     let mut cancelled = false;
     if let Some(f) = flag {
         f.store(true, Ordering::SeqCst);
@@ -2485,10 +2901,7 @@ fn route_job_cancel(stream: TcpStream, job_id: &str, state: &MeshState) -> io::R
     }
     // Kill any local shards belonging to this job.
     let prefix = format!("{job_id}-s");
-    let local_ids: Vec<String> = state
-        .active_shards
-        .lock()
-        .unwrap()
+    let local_ids: Vec<String> = lock_or_recover(&state.active_shards)
         .keys()
         .filter(|k| k.starts_with(&prefix))
         .cloned()
@@ -2496,7 +2909,17 @@ fn route_job_cancel(stream: TcpStream, job_id: &str, state: &MeshState) -> io::R
     for sid in local_ids {
         cancel_local_shard(state, &sid);
     }
-    let mut jobs = state.jobs.write().unwrap();
+    // Forward cancellation to any remote peers running shards of this job.
+    let remote_shards: Vec<(String, String)> =
+        lock_or_recover(&state.job_remote_shards).get(job_id).cloned().unwrap_or_default();
+    for (peer_url, sid) in remote_shards {
+        let _ = state
+            .http_agent(Duration::from_secs(2))
+            .post(&format!("{}/v1/internal/cancel-shard", peer_url.trim_end_matches('/')))
+            .header("Authorization", &format!("Bearer {}", state.opts.token))
+            .send_json(json!({ "shard_id": sid }));
+    }
+    let mut jobs = write_or_recover(&state.jobs);
     match jobs.iter_mut().find(|j| j.id == job_id) {
         Some(j) => {
             if cancelled && j.status == "running" {
@@ -2511,13 +2934,82 @@ fn route_job_cancel(stream: TcpStream, job_id: &str, state: &MeshState) -> io::R
     }
 }
 
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_params(full_path: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some((_, qs)) = full_path.split_once('?') else {
+        return map;
+    };
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn normalize_finding_camel_case(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    const RENAMES: &[(&str, &str)] = &[
+        ("base_sha", "baseSha"),
+        ("bug_slug", "bugSlug"),
+        ("repro_cmd", "reproCmd"),
+        ("suite_cmd", "suiteCmd"),
+        ("repro_patch", "reproPatch"),
+        ("fix_patch", "fixPatch"),
+        ("report_md", "reportMd"),
+        ("repo_artifact_hash", "repoArtifactHash"),
+        ("vendor_artifact_hash", "vendorArtifactHash"),
+        ("spock_seed", "spockSeed"),
+        ("spock_replay_cmd", "spockReplayCmd"),
+        ("pr_url", "prUrl"),
+        ("rejection_reason", "rejectionReason"),
+        ("created_at", "createdAt"),
+        ("updated_at", "updatedAt"),
+    ];
+    for &(snake, camel) in RENAMES {
+        if let Some(v) = obj.remove(snake) {
+            obj.entry(camel.to_owned()).or_insert(v);
+        }
+    }
+}
+
 fn route_local_findings(
     stream: TcpStream,
     method: &str,
+    full_path: &str,
     path_only: &str,
     body: &[u8],
     state: &MeshState,
 ) -> io::Result<()> {
+    let _guard = lock_or_recover(&state.findings_lock);
     let file = state.opts.state_dir.join("findings.json");
     let mut items: Vec<Value> = fs::read_to_string(&file)
         .ok()
@@ -2525,7 +3017,27 @@ fn route_local_findings(
         .unwrap_or_default();
 
     if method == "GET" && path_only == "/v1/findings" {
-        return write_http_json(stream, 200, &json!({ "findings": items }));
+        let query = parse_query_params(full_path);
+        let status_filter = query.get("status").map(String::as_str).filter(|s| !s.is_empty());
+        let repo_filter = query.get("repo").map(|s| s.to_ascii_lowercase());
+        let filtered: Vec<&Value> = items
+            .iter()
+            .filter(|f| {
+                if let Some(st) = status_filter
+                    && f["status"].as_str() != Some(st)
+                {
+                    return false;
+                }
+                if let Some(ref rf) = repo_filter
+                    && !rf.is_empty()
+                    && !f["repo"].as_str().unwrap_or("").to_ascii_lowercase().contains(rf)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        return write_http_json(stream, 200, &json!({ "findings": filtered }));
     }
     if method == "POST" && path_only == "/v1/findings" {
         let mut incoming: Value = match serde_json::from_slice(body) {
@@ -2538,21 +3050,25 @@ fn route_local_findings(
                 );
             }
         };
-        let id = format!("local-{}", now_ms());
+        normalize_finding_camel_case(&mut incoming);
+        let now = now_ms();
+        let id = format!("local-{now}-{}", state.job_seq.fetch_add(1, Ordering::Relaxed));
         if let Some(obj) = incoming.as_object_mut() {
             obj.entry("id").or_insert_with(|| Value::String(id));
             obj.entry("status").or_insert_with(|| Value::String("pending_verify".to_owned()));
-            obj.entry("createdAt").or_insert_with(|| json!(now_ms()));
+            obj.entry("createdAt").or_insert_with(|| json!(now));
+            obj.entry("updatedAt").or_insert_with(|| json!(now));
         }
         items.insert(0, incoming.clone());
         if let Ok(raw) = serde_json::to_string_pretty(&items) {
-            let _ = write_file_0600(&file, raw.as_bytes());
+            let _ = write_secret_file_0600(&file, raw.as_bytes());
         }
         return write_http_json(stream, 201, &json!({ "finding": incoming }));
     }
-    if let Some(id) = path_only.strip_prefix("/v1/findings/") {
+    if let Some(id_raw) = path_only.strip_prefix("/v1/findings/") {
+        let id = percent_decode(id_raw);
         if method == "GET" {
-            return match items.iter().find(|f| f["id"].as_str() == Some(id)) {
+            return match items.iter().find(|f| f["id"].as_str() == Some(id.as_str())) {
                 Some(f) => write_http_json(stream, 200, &json!({ "finding": f })),
                 None => write_http_json(
                     stream,
@@ -2562,14 +3078,19 @@ fn route_local_findings(
             };
         }
         if method == "PATCH" {
-            let patch: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-            if let Some(f) = items.iter_mut().find(|f| f["id"].as_str() == Some(id)) {
+            let mut patch: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            normalize_finding_camel_case(&mut patch);
+            if let Some(f) = items.iter_mut().find(|f| f["id"].as_str() == Some(id.as_str())) {
                 if let Some(st) = patch["status"].as_str() {
                     f["status"] = Value::String(st.to_owned());
                 }
+                if let Some(pr) = patch["prUrl"].as_str() {
+                    f["prUrl"] = Value::String(pr.to_owned());
+                }
+                f["updatedAt"] = json!(now_ms());
                 let updated = f.clone();
                 if let Ok(raw) = serde_json::to_string_pretty(&items) {
-                    let _ = write_file_0600(&file, raw.as_bytes());
+                    let _ = write_secret_file_0600(&file, raw.as_bytes());
                 }
                 return write_http_json(stream, 200, &json!({ "finding": updated }));
             }
@@ -2597,81 +3118,132 @@ fn partition_seeds(seed_start: u64, total_seeds: u64, shards: u32) -> Vec<(u64, 
     out
 }
 
+fn intersect_string_list<'a>(
+    items: impl Iterator<Item = Option<&'a Vec<Value>>>,
+) -> Option<Vec<String>> {
+    let mut acc: Option<BTreeSet<String>> = None;
+    for arr_opt in items {
+        let Some(arr) = arr_opt else { continue };
+        let set: BTreeSet<String> =
+            arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        acc = Some(match acc {
+            None => set,
+            Some(prev) => prev.intersection(&set).cloned().collect(),
+        });
+    }
+    acc.map(|s| s.into_iter().collect())
+}
+
 fn aggregate_shard_results(shards: &[ShardResponse]) -> Value {
     let parsed: Vec<&Value> = shards.iter().filter_map(|s| s.result.as_ref()).collect();
     if parsed.is_empty() {
         let first = &shards[0];
         return json!({
+            "passed": false,
             "status": if first.exit_code == 0 { "pass" } else { "error" },
             "error": first.stderr,
         });
     }
     let mut seeds_run: u64 = 0;
     let mut total_steps: u64 = 0;
-    let mut failing: Vec<(u64, &Value)> = Vec::new();
-    let mut non_pass: Option<&Value> = None;
+    let mut has_total_steps = false;
+    let mut semantic_failures: Vec<(u64, &Value)> = Vec::new();
+    let mut other_non_coverage_fail: Option<&Value> = None;
 
     for r in &parsed {
         seeds_run += r["seeds_run"].as_u64().unwrap_or(0);
-        total_steps += r["total_steps"].as_u64().unwrap_or(0);
+        if let Some(ts) = r["total_steps"].as_u64() {
+            total_steps += ts;
+            has_total_steps = true;
+        }
+        let actual = r["actual"].as_str().unwrap_or("");
         let passed = r["passed"].as_bool().unwrap_or(true);
-        if !passed {
-            if let Some(fs) = r["failed_seed"].as_u64() {
-                failing.push((fs, r));
-            } else if non_pass.is_none() {
-                non_pass = Some(r);
+        if let Some(fs) = r["failed_seed"].as_u64()
+            && actual != "ok"
+            && actual != "coverage"
+        {
+            semantic_failures.push((fs, r));
+        } else if !passed && actual != "coverage" && other_non_coverage_fail.is_none() {
+            other_non_coverage_fail = Some(r);
+        }
+    }
+    semantic_failures.sort_by_key(|(seed, _)| *seed);
+
+    if let Some((_, winner)) = semantic_failures.first() {
+        let mut base = (*winner).clone();
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert("seeds_run".to_owned(), json!(seeds_run));
+            if has_total_steps {
+                obj.insert("total_steps".to_owned(), json!(total_steps));
+            }
+        }
+        return base;
+    }
+
+    if let Some(err) = other_non_coverage_fail {
+        let mut base = err.clone();
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert("seeds_run".to_owned(), json!(seeds_run));
+            if has_total_steps {
+                obj.insert("total_steps".to_owned(), json!(total_steps));
+            }
+        }
+        return base;
+    }
+
+    let mut base = parsed[0].clone();
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert("seeds_run".to_owned(), json!(seeds_run));
+        if has_total_steps {
+            obj.insert("total_steps".to_owned(), json!(total_steps));
+        }
+
+        // Primary schema (TestResultJson): top-level `missing_actions`, `missing_fields`,
+        // `actions_total`, `fields_total`, `actions_covered`, `fields_covered`.
+        let top_missing_actions = intersect_string_list(
+            parsed.iter().map(|r| r.get("missing_actions").and_then(Value::as_array)),
+        );
+        let top_missing_fields = intersect_string_list(
+            parsed.iter().map(|r| r.get("missing_fields").and_then(Value::as_array)),
+        );
+        if top_missing_actions.is_some() || top_missing_fields.is_some() {
+            let ma = top_missing_actions.unwrap_or_default();
+            let mf = top_missing_fields.unwrap_or_default();
+            let actions_total = obj.get("actions_total").and_then(Value::as_u64).unwrap_or(0);
+            let fields_total = obj.get("fields_total").and_then(Value::as_u64).unwrap_or(0);
+            let actions_covered = actions_total.saturating_sub(ma.len() as u64);
+            let fields_covered = fields_total.saturating_sub(mf.len() as u64);
+            let cov_ok = ma.is_empty() && mf.is_empty();
+            let expected = obj.get("expected").and_then(Value::as_str).unwrap_or("ok").to_owned();
+            let actual = if cov_ok { "ok" } else { "coverage" };
+            obj.insert("missing_actions".to_owned(), json!(ma));
+            obj.insert("missing_fields".to_owned(), json!(mf));
+            obj.insert("actions_covered".to_owned(), json!(actions_covered));
+            obj.insert("fields_covered".to_owned(), json!(fields_covered));
+            obj.insert("actual".to_owned(), json!(actual));
+            obj.insert("passed".to_owned(), json!(actual == expected));
+            if cov_ok {
+                obj.remove("detail");
             }
         }
     }
-    failing.sort_by_key(|(seed, _)| *seed);
 
-    let mut base = if let Some((_, winner)) = failing.first() {
-        (*winner).clone()
-    } else if let Some(err) = non_pass {
-        err.clone()
-    } else {
-        parsed[0].clone()
-    };
-
-    if let Some(obj) = base.as_object_mut() {
-        obj.insert("seeds_run".to_owned(), json!(seeds_run));
-        obj.insert("total_steps".to_owned(), json!(total_steps));
-    }
-
-    // Intersect coverage missing_actions / missing_fields across all shards that reported coverage.
+    // Also support legacy nested `coverage` object if present.
     let covs: Vec<&Value> =
         parsed.iter().filter_map(|r| r.get("coverage").filter(|c| c.is_object())).collect();
     if !covs.is_empty() {
-        let mut missing_actions: Option<BTreeSet<String>> = None;
-        let mut missing_fields: Option<BTreeSet<String>> = None;
-        for c in &covs {
-            if let Some(arr) = c.get("missing_actions").and_then(Value::as_array) {
-                let set: BTreeSet<String> =
-                    arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-                missing_actions = Some(match missing_actions {
-                    None => set,
-                    Some(prev) => prev.intersection(&set).cloned().collect(),
-                });
-            }
-            if let Some(arr) = c.get("missing_fields").and_then(Value::as_array) {
-                let set: BTreeSet<String> =
-                    arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-                missing_fields = Some(match missing_fields {
-                    None => set,
-                    Some(prev) => prev.intersection(&set).cloned().collect(),
-                });
-            }
-        }
+        let missing_actions = intersect_string_list(
+            covs.iter().map(|c| c.get("missing_actions").and_then(Value::as_array)),
+        );
+        let missing_fields = intersect_string_list(
+            covs.iter().map(|c| c.get("missing_fields").and_then(Value::as_array)),
+        );
         if let Some(cov_obj) = base.get_mut("coverage").and_then(Value::as_object_mut) {
             if let Some(ma) = missing_actions {
-                cov_obj.insert(
-                    "missing_actions".to_owned(),
-                    json!(ma.into_iter().collect::<Vec<_>>()),
-                );
+                cov_obj.insert("missing_actions".to_owned(), json!(ma));
             }
             if let Some(mf) = missing_fields {
-                cov_obj
-                    .insert("missing_fields".to_owned(), json!(mf.into_iter().collect::<Vec<_>>()));
+                cov_obj.insert("missing_fields".to_owned(), json!(mf));
             }
         }
     }
@@ -2704,9 +3276,13 @@ fn materialize_files(
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             }
-            // Prefer hardlink from CAS for zero-copy speed; fall back to copy across filesystems.
-            if fs::hard_link(&blob, &dest).is_err() {
-                fs::copy(&blob, &dest).map_err(|e| format!("copy {}: {e}", f.path))?;
+            // Always copy from read-only CAS blob (never hardlink) so job execution cannot
+            // mutate shared CAS blobs or chmod them in place.
+            fs::copy(&blob, &dest).map_err(|e| format!("copy {}: {e}", f.path))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
             }
         }
     }
@@ -2726,11 +3302,44 @@ fn materialize_files(
     Ok(())
 }
 
+/// Parses POSIX PAX `'x'` extended header records (`<len> <key>=<value>\n`) and extracts `path=`.
+fn parse_pax_path(data: &[u8]) -> Result<Option<String>, String> {
+    let mut pos = 0usize;
+    let mut found = None;
+    while pos < data.len() {
+        let Some(sp_rel) = data[pos..].iter().position(|&b| b == b' ') else {
+            return Err("malformed PAX header: missing space".to_owned());
+        };
+        let len_str = std::str::from_utf8(&data[pos..pos + sp_rel])
+            .map_err(|_| "malformed PAX header: non-UTF8 length".to_owned())?;
+        let rec_len: usize =
+            len_str.parse().map_err(|_| format!("malformed PAX header length '{len_str}'"))?;
+        if rec_len == 0 || pos + rec_len > data.len() || rec_len <= sp_rel + 1 {
+            return Err("malformed PAX header: record length out of bounds".to_owned());
+        }
+        let kv_slice = &data[pos + sp_rel + 1..pos + rec_len];
+        let kv_trimmed = kv_slice.strip_suffix(b"\n").unwrap_or(kv_slice);
+        if let Some(eq) = kv_trimmed.iter().position(|&b| b == b'=')
+            && &kv_trimmed[..eq] == b"path"
+        {
+            let val = std::str::from_utf8(&kv_trimmed[eq + 1..])
+                .map_err(|_| "invalid UTF-8 in PAX path".to_owned())?;
+            if val.contains('\0') {
+                return Err("NUL byte in PAX path".to_owned());
+            }
+            found = Some(val.to_owned());
+        }
+        pos += rec_len;
+    }
+    Ok(found)
+}
+
 fn extract_tar_safe(buf: &[u8], dest_root: &Path) -> Result<(), String> {
     fs::create_dir_all(dest_root).map_err(|e| format!("mkdir tar dest: {e}"))?;
     let mut offset = 0usize;
     let mut extracted_bytes = 0usize;
     let mut extracted_files = 0usize;
+    let mut pending_pax_path: Option<String> = None;
 
     while offset + 512 <= buf.len() {
         let header = &buf[offset..offset + 512];
@@ -2739,18 +3348,28 @@ fn extract_tar_safe(buf: &[u8], dest_root: &Path) -> Result<(), String> {
         }
         let name = read_cstr(&header[0..100]);
         let prefix = read_cstr(&header[345..500]);
-        let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        let ustar_rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
         let size_str = read_cstr(&header[124..136]);
         let size = usize::from_str_radix(size_str.trim(), 8)
-            .map_err(|_| format!("invalid tar entry size for '{rel}'"))?;
+            .map_err(|_| format!("invalid tar entry size for '{ustar_rel}'"))?;
         let typeflag = header[156];
         let data_start = offset + 512;
         let data_end = data_start
             .checked_add(size)
             .filter(|&end| end <= buf.len())
-            .ok_or_else(|| format!("truncated tar entry '{rel}'"))?;
+            .ok_or_else(|| format!("truncated tar entry '{ustar_rel}'"))?;
         let padded = size.div_ceil(512) * 512;
         offset = data_start + padded;
+
+        if typeflag == b'x' {
+            if size > 64 * 1024 {
+                return Err("PAX header exceeds 64 KiB limit".to_owned());
+            }
+            pending_pax_path = parse_pax_path(&buf[data_start..data_end])?;
+            continue;
+        }
+
+        let rel = pending_pax_path.take().unwrap_or(ustar_rel);
 
         match typeflag {
             b'2' | b'1' | b'3' | b'4' | b'6' => {
@@ -2812,11 +3431,28 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
 // Minimal Hardened HTTP/1.1 Parser & Response Writer
 // ---------------------------------------------------------------------------
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| (500, e.to_string()))?);
-    let mut req_line = String::new();
-    let n =
-        reader.read_line(&mut req_line).map_err(|e| (400, format!("read request line: {e}")))?;
+fn read_bounded_http_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    too_large_status: u16,
+    label: &str,
+) -> Result<(String, usize), (u16, String)> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| (400, format!("read {label}: {e}")))?;
+    if n > max_bytes {
+        return Err((too_large_status, format!("{label} exceeds {max_bytes} byte limit")));
+    }
+    let text =
+        String::from_utf8(buf).map_err(|e| (400, format!("invalid UTF-8 in {label}: {e}")))?;
+    Ok((text, n))
+}
+
+fn read_http_headers(reader: &mut BufReader<TcpStream>) -> Result<HttpHead, (u16, String)> {
+    let (req_line, n) =
+        read_bounded_http_line(reader, MAX_HTTP_REQUEST_LINE_BYTES, 414, "request line")?;
     if n == 0 {
         return Err((400, "empty request".to_owned()));
     }
@@ -2826,29 +3462,60 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
 
     let mut headers = HashMap::new();
     let mut header_count = 0usize;
+    let mut total_header_bytes = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
+
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).map_err(|e| (400, format!("read header: {e}")))?;
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(total_header_bytes);
+        let (line, read) = read_bounded_http_line(reader, remaining.max(2), 431, "header")?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        total_header_bytes = total_header_bytes.saturating_add(read);
+        if total_header_bytes > MAX_HTTP_HEADER_BYTES {
+            return Err((431, "request headers exceed 64 KiB limit".to_owned()));
+        }
         header_count += 1;
-        if header_count > 128 {
+        if header_count > MAX_HTTP_HEADERS {
             return Err((431, "too many headers".to_owned()));
         }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        let Some((k, v)) = line.split_once(':') else {
+            return Err((400, "malformed header line".to_owned()));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_owned();
+        if key == "transfer-encoding" {
+            has_transfer_encoding = true;
         }
+        if key == "content-length" {
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| (400, format!("invalid Content-Length header: '{val}'")))?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err((400, "conflicting Content-Length headers".to_owned()));
+            }
+            content_length = Some(parsed);
+        }
+        headers.insert(key, val);
     }
 
-    if headers.get("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = stream.flush();
+    Ok(HttpHead { method, path, headers, content_length, has_transfer_encoding })
+}
+
+fn read_http_body(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    head: &HttpHead,
+) -> Result<Vec<u8>, (u16, String)> {
+    if head.has_transfer_encoding {
+        return Err((501, "Transfer-Encoding is not supported; send Content-Length".to_owned()));
     }
 
-    let content_len: usize =
-        headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let max_allowed = if path.starts_with("/cas/") || path.starts_with("/v1/artifacts") {
+    let content_len = head.content_length.unwrap_or(0);
+    let max_allowed = if head.path.starts_with("/cas/") || head.path.starts_with("/v1/artifacts") {
         MAX_ARTIFACT_BYTES
     } else {
         MAX_JSON_BODY_BYTES
@@ -2857,12 +3524,37 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
         return Err((413, format!("payload too large ({content_len} > {max_allowed})")));
     }
 
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).map_err(|e| (400, format!("read body: {e}")))?;
+    if head.headers.get("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
     }
 
-    Ok(HttpRequest { method, path, headers, body })
+    if content_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Read body incrementally rather than eagerly allocating `vec![0u8; content_len]`.
+    let mut body = Vec::with_capacity(content_len.min(64 * 1024));
+    let mut limited = reader.take(content_len as u64);
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = limited.read(&mut chunk).map_err(|e| (400, format!("read body: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if body.len().saturating_add(n) > max_allowed {
+            return Err((413, format!("payload exceeded {max_allowed} bytes")));
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    if body.len() != content_len {
+        return Err((
+            400,
+            format!("truncated request body: expected {content_len} bytes, got {}", body.len()),
+        ));
+    }
+
+    Ok(body)
 }
 
 fn write_http_json(stream: TcpStream, status: u16, value: &Value) -> io::Result<()> {
@@ -2879,12 +3571,17 @@ fn write_http_raw(
 ) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        411 => "Length Required",
         413 => "Payload Too Large",
+        414 => "URI Too Long",
         431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
@@ -2937,12 +3634,157 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn write_file_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::write(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_peer_url_blocks_link_local_and_invalid_urls() {
+        assert_eq!(validate_peer_url("http://127.0.0.1:7420/").unwrap(), "http://127.0.0.1:7420");
+        assert_eq!(
+            validate_peer_url("https://mac-studio.local:7420").unwrap(),
+            "https://mac-studio.local:7420"
+        );
+        for bad in [
+            "",
+            "ftp://127.0.0.1:7420",
+            "http://169.254.169.254:80",
+            "http://169.254.0.1:7420",
+            "http://[fe80::1]:7420",
+            "http://[::ffff:169.254.169.254]:80",
+            "http://0.0.0.0:7420",
+            "http://user:pass@127.0.0.1:7420",
+            "http://127.0.0.1:7420/extra",
+            "http://127.0.0.1:7420?q=1",
+            "http://127.0.0.1:0",
+        ] {
+            assert!(validate_peer_url(bad).is_err(), "expected rejection for `{bad}`");
+        }
     }
-    Ok(())
+
+    #[test]
+    fn aggregate_shard_results_intersects_top_level_coverage_and_picks_lowest_seed() {
+        let s1 = ShardResponse {
+            exit_code: 1,
+            result: Some(json!({
+                "passed": false,
+                "expected": "ok",
+                "actual": "coverage",
+                "seeds_run": 10,
+                "failed_seed": null,
+                "actions_total": 2,
+                "actions_covered": 1,
+                "fields_total": 2,
+                "fields_covered": 1,
+                "missing_actions": ["dec"],
+                "missing_fields": ["b"],
+                "detail": "missing actions: [dec]",
+            })),
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 5,
+            runner_id: "n1".into(),
+        };
+        let s2 = ShardResponse {
+            exit_code: 1,
+            result: Some(json!({
+                "passed": false,
+                "expected": "ok",
+                "actual": "coverage",
+                "seeds_run": 10,
+                "failed_seed": null,
+                "actions_total": 2,
+                "actions_covered": 1,
+                "fields_total": 2,
+                "fields_covered": 1,
+                "missing_actions": ["inc"],
+                "missing_fields": ["a"],
+                "detail": "missing actions: [inc]",
+            })),
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 5,
+            runner_id: "n2".into(),
+        };
+        assert!(!is_semantic_shard_failure(&s1));
+        assert!(!is_semantic_shard_failure(&s2));
+        let merged = aggregate_shard_results(&[s1, s2]);
+        assert_eq!(merged["passed"], json!(true));
+        assert_eq!(merged["actual"], json!("ok"));
+        assert_eq!(merged["seeds_run"], json!(20));
+        assert_eq!(merged["actions_covered"], json!(2));
+        assert_eq!(merged["fields_covered"], json!(2));
+        assert_eq!(merged["missing_actions"], json!([]));
+        assert_eq!(merged["missing_fields"], json!([]));
+    }
+
+    #[test]
+    fn extract_tar_safe_supports_pax_long_paths() {
+        let long_path = format!("a/{}/leaf.txt", "deep_segment_".repeat(12));
+        assert!(long_path.len() > 120);
+        let payload = b"hello pax";
+
+        // Build PAX extended header ('x') + ustar regular file header ('0').
+        let mut tar = Vec::new();
+        let rec_body = format!(" path={long_path}\n");
+        let len_guess = rec_body.len() + 1;
+        let digits = len_guess.to_string().len();
+        let total = rec_body.len() + digits;
+        let final_len = if total.to_string().len() > digits { total + 1 } else { total };
+        let rec = format!("{final_len}{rec_body}");
+
+        let write_hdr = |out: &mut Vec<u8>, name: &str, tf: u8, size: usize| {
+            let mut h = [0u8; 512];
+            let nb = name.as_bytes();
+            let n = nb.len().min(100);
+            h[..n].copy_from_slice(&nb[..n]);
+            h[100..108].copy_from_slice(b"0000644\0");
+            h[108..116].copy_from_slice(b"0000000\0");
+            h[116..124].copy_from_slice(b"0000000\0");
+            let sz = format!("{size:011o}\0");
+            h[124..136].copy_from_slice(sz.as_bytes());
+            h[136..148].copy_from_slice(b"00000000000\0");
+            h[148..156].fill(b' ');
+            h[156] = tf;
+            h[257..263].copy_from_slice(b"ustar\0");
+            h[263..265].copy_from_slice(b"00");
+            let ck: u32 = h.iter().map(|&b| u32::from(b)).sum();
+            h[148..156].copy_from_slice(format!("{ck:06o}\0 ").as_bytes());
+            out.extend_from_slice(&h);
+        };
+
+        write_hdr(&mut tar, "PaxHeaders/path", b'x', rec.len());
+        tar.extend_from_slice(rec.as_bytes());
+        tar.resize(tar.len() + (512 - (rec.len() % 512)) % 512, 0);
+
+        write_hdr(&mut tar, "truncated_short_name", b'0', payload.len());
+        tar.extend_from_slice(payload);
+        tar.resize(tar.len() + (512 - (payload.len() % 512)) % 512, 0);
+        tar.resize(tar.len() + 1024, 0);
+
+        let dest = tempfile::tempdir().unwrap();
+        extract_tar_safe(&tar, dest.path()).unwrap();
+        assert_eq!(fs::read(dest.path().join(&long_path)).unwrap(), payload);
+        assert!(!dest.path().join("truncated_short_name").exists());
+    }
+
+    #[test]
+    fn gossip_table_caps_peers_at_256() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_peer = |id: &str, port: u16| PeerRecord {
+            node_id: id.to_owned(),
+            url: format!("http://127.0.0.1:{port}"),
+            incarnation: 1,
+            status: PeerStatus::Alive,
+            drained: false,
+            capabilities: NodeCapabilities::default(),
+            telemetry: NodeTelemetry { slots: 4, active_jobs: 0, updated_at_ms: 1 },
+            last_seen_ms: 1,
+        };
+        let mut tbl = GossipTable::new(make_peer("self-node", 7420), tmp.path().join("peers.json"));
+        let incoming: Vec<PeerRecord> =
+            (1..=300).map(|i| make_peer(&format!("peer-{i}"), 10_000 + i as u16)).collect();
+        tbl.merge(&incoming, 100);
+        assert_eq!(tbl.snapshot().len(), MAX_GOSSIP_PEERS);
+    }
 }

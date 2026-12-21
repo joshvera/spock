@@ -25,12 +25,24 @@ export interface AuthIdentity {
   readonly authMode: "cloudflare-access" | "device-token" | "bearer" | "local-dev";
   readonly user: string;
   readonly email?: string;
+  readonly scope?: "user" | "operator";
+  readonly githubUserId?: number;
+  readonly allowedRepos?: readonly string[];
+}
+
+export interface DeviceTokenLookupResult {
+  readonly user: string;
+  readonly email?: string;
+  readonly revoked?: boolean;
+  readonly expiresAt?: number;
+  readonly scope?: "user" | "operator";
+  readonly githubUserId?: number;
+  readonly allowedRepos?: readonly string[];
 }
 
 export interface DeviceTokenLookup {
-  lookupDeviceToken(
-    tokenHash: string,
-  ): Promise<{ user: string; email?: string; revoked?: boolean } | null>;
+  lookupDeviceToken(tokenHash: string): Promise<DeviceTokenLookupResult | null>;
+  lookupDeviceTokenFull?(tokenHash: string): Promise<DeviceTokenLookupResult | null>;
 }
 
 interface JwksCacheEntry {
@@ -39,11 +51,14 @@ interface JwksCacheEntry {
 }
 
 const JWKS_CACHE_TTL_MS = 5 * 60_000;
+const JWKS_FORCE_REFRESH_COOLDOWN_MS = 30_000;
 const CLOCK_SKEW_SECONDS = 60;
 const jwksCache = new Map<string, JwksCacheEntry>();
+const jwksForceRefreshAt = new Map<string, number>();
 
 export function clearJwksCache(): void {
   jwksCache.clear();
+  jwksForceRefreshAt.clear();
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
@@ -119,9 +134,17 @@ async function fetchJwksKeys(
   fetchImpl: typeof fetch,
 ): Promise<readonly JsonWebKey[]> {
   const certsUrl = `https://${teamDomain}/cdn-cgi/access/certs`;
+  const now = Date.now();
   const cached = jwksCache.get(certsUrl);
-  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < JWKS_CACHE_TTL_MS) {
+  if (!forceRefresh && cached && now - cached.fetchedAt < JWKS_CACHE_TTL_MS) {
     return cached.keys;
+  }
+  if (forceRefresh && cached) {
+    const lastForced = jwksForceRefreshAt.get(certsUrl) ?? 0;
+    if (now - lastForced < JWKS_FORCE_REFRESH_COOLDOWN_MS) {
+      return cached.keys;
+    }
+    jwksForceRefreshAt.set(certsUrl, now);
   }
   const res = await fetchImpl(certsUrl, { signal: AbortSignal.timeout(10_000) });
   if (!res.ok) {
@@ -177,6 +200,13 @@ export async function verifyAccessJwt(
   allowedAuds: readonly string[],
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ user: string; email?: string }> {
+  const normalizedTeam = normalizeTeamDomain(teamDomain);
+  if (!normalizedTeam) {
+    throw new AuthError(401, "Cloudflare Access team domain must be configured");
+  }
+  if (!Array.isArray(allowedAuds) || allowedAuds.length === 0) {
+    throw new AuthError(401, "Cloudflare Access allowed audiences must be configured");
+  }
   const parts = token.split(".");
   if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
     throw new AuthError(401, "Invalid Cloudflare Access JWT format");
@@ -188,7 +218,7 @@ export async function verifyAccessJwt(
     throw new AuthError(401, `Unsupported Access JWT algorithm: ${String(header.alg ?? "")}`);
   }
 
-  const expectedIss = `https://${teamDomain}`;
+  const expectedIss = `https://${normalizedTeam}`;
   if (payload.iss !== expectedIss) {
     throw new AuthError(401, "Cloudflare Access JWT issuer mismatch");
   }
@@ -201,7 +231,7 @@ export async function verifyAccessJwt(
   if (audList.length === 0) {
     throw new AuthError(401, "Cloudflare Access JWT missing audience");
   }
-  if (allowedAuds.length > 0 && !audList.some((a) => allowedAuds.includes(a))) {
+  if (!audList.some((a) => allowedAuds.includes(a))) {
     throw new AuthError(401, "Cloudflare Access JWT audience mismatch");
   }
   const nowSec = Math.floor(Date.now() / 1000);
@@ -216,11 +246,13 @@ export async function verifyAccessJwt(
   const sigBytes = base64UrlDecode(sigB64);
   const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
 
-  const keys = await fetchJwksKeys(teamDomain, false, fetchImpl);
+  const keys = await fetchJwksKeys(normalizedTeam, false, fetchImpl);
   let verified = await tryVerifyWithKeys(keys, kid, signingInput, sigBytes);
   if (!verified) {
-    const freshKeys = await fetchJwksKeys(teamDomain, true, fetchImpl);
-    verified = await tryVerifyWithKeys(freshKeys, kid, signingInput, sigBytes);
+    const freshKeys = await fetchJwksKeys(normalizedTeam, true, fetchImpl);
+    if (freshKeys !== keys) {
+      verified = await tryVerifyWithKeys(freshKeys, kid, signingInput, sigBytes);
+    }
   }
   if (!verified) {
     throw new AuthError(401, "Invalid Cloudflare Access JWT signature");
@@ -259,25 +291,6 @@ function readAccessAssertion(request: Request): string | null {
     }
   }
   return null;
-}
-
-function extractAccessTeamFromJwt(token: string): string | null {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  try {
-    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[1]))) as Record<
-      string,
-      unknown
-    >;
-    if (typeof payload.iss !== "string") return null;
-    const issUrl = new URL(payload.iss);
-    if (issUrl.protocol !== "https:" || !issUrl.hostname.endsWith(".cloudflareaccess.com")) {
-      return null;
-    }
-    return issUrl.hostname;
-  } catch {
-    return null;
-  }
 }
 
 export async function authenticateRequest(
@@ -325,21 +338,16 @@ export async function authenticateRequest(
     };
   }
 
-  // 2. Cloudflare Access JWT (`Cf-Access-Jwt-Assertion` or `CF_Authorization` cookie):
-  //    works even when Workers Static Assets is enabled (where ctx.access is stripped),
-  //    auto-discovering `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` from `iss`
-  //    and cryptographically verifying the RS256 signature + expiry with zero secrets!
+  // 2. Explicit Cloudflare Access JWT (`Cf-Access-Jwt-Assertion` or `CF_Authorization` cookie):
+  //    ONLY accepted when BOTH `CF_ACCESS_TEAM_DOMAIN` and non-empty `CF_ACCESS_AUD` are explicitly configured.
   const assertion = readAccessAssertion(request);
-  if (assertion) {
-    const resolvedTeam = hasExplicitAccess ? teamDomain : extractAccessTeamFromJwt(assertion);
-    if (resolvedTeam) {
-      const claims = await verifyAccessJwt(assertion, resolvedTeam, allowedAuds, fetchImpl);
-      return {
-        authMode: "cloudflare-access",
-        user: claims.user,
-        ...(claims.email ? { email: claims.email } : {}),
-      };
-    }
+  if (assertion && hasExplicitAccess) {
+    const claims = await verifyAccessJwt(assertion, teamDomain, allowedAuds, fetchImpl);
+    return {
+      authMode: "cloudflare-access",
+      user: claims.user,
+      ...(claims.email ? { email: claims.email } : {}),
+    };
   }
 
   // 3. Bearer token: static secret OR KeystoneDB minted device token.
@@ -350,12 +358,19 @@ export async function authenticateRequest(
     }
     if (deviceStore) {
       const hash = await sha256Hex(new TextEncoder().encode(bearer));
-      const rec = await deviceStore.lookupDeviceToken(hash);
-      if (rec && !rec.revoked) {
+      const rec = deviceStore.lookupDeviceTokenFull
+        ? await deviceStore.lookupDeviceTokenFull(hash)
+        : await deviceStore.lookupDeviceToken(hash);
+      const notExpired =
+        typeof rec?.expiresAt !== "number" || Date.now() <= rec.expiresAt;
+      if (rec && !rec.revoked && notExpired) {
         return {
           authMode: "device-token",
           user: rec.user,
           ...(rec.email ? { email: rec.email } : {}),
+          ...(rec.scope ? { scope: rec.scope } : {}),
+          ...(typeof rec.githubUserId === "number" ? { githubUserId: rec.githubUserId } : {}),
+          ...(Array.isArray(rec.allowedRepos) ? { allowedRepos: rec.allowedRepos } : {}),
         };
       }
     }

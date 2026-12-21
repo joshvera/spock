@@ -1,13 +1,16 @@
 import { Badge, Banner, Button } from "@cloudflare/kumo";
 import {
+  ArrowsClockwiseIcon,
   CheckCircleIcon,
   CloudIcon,
   PlayIcon,
   SealCheckIcon,
   SparkleIcon,
+  StopCircleIcon,
   WrenchIcon,
 } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
+import { parseWasmCheckVerdict } from "./helpers.ts";
 import { SpockEditor } from "./SpockEditor.tsx";
 import { SpockSelect } from "./SpockSelect.tsx";
 import {
@@ -196,7 +199,10 @@ export function PlaygroundView({
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isReady) return;
+    if (!isReady || busy) {
+      setValidating(false);
+      return;
+    }
     let cancelled = false;
     setValidating(true);
     const t = window.setTimeout(() => {
@@ -216,7 +222,7 @@ export function PlaygroundView({
       cancelled = true;
       window.clearTimeout(t);
     };
-  }, [isReady, wasm.validate, source, filename]);
+  }, [isReady, busy, wasm.validate, source, filename]);
 
   async function runCheck() {
     if (!isReady) return;
@@ -326,10 +332,15 @@ export function PlaygroundView({
           ...(model ? { model } : {}),
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as { job?: { id?: string }; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        job_id?: string;
+        job?: { id?: string };
+        error?: string;
+      };
       if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-      if (data.job?.id && onCloudJobCreated) {
-        onCloudJobCreated(data.job.id);
+      const jobId = data.job_id ?? data.job?.id;
+      if (jobId && onCloudJobCreated) {
+        onCloudJobCreated(jobId);
       } else {
         setNotice("Submitted cloud job.");
       }
@@ -409,8 +420,36 @@ export function PlaygroundView({
             onClick={() => void runCheck()}
           >
             <PlayIcon size={12} weight="fill" />
-            <span>{busy ? "Checking…" : isReady ? "Check in Browser" : "Loading WASM…"}</span>
+            <span>
+              {busy
+                ? "Checking…"
+                : isReady
+                  ? "Check in Browser"
+                  : wasm.status === "error"
+                    ? "WASM Error"
+                    : "Loading WASM…"}
+            </span>
           </Button>
+          {busy && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                wasm.cancel();
+                setBusy(false);
+                setNotice("Cancelled check and restarted WASM worker.");
+              }}
+            >
+              <StopCircleIcon size={13} />
+              <span>Cancel</span>
+            </Button>
+          )}
+          {wasm.status === "error" && (
+            <Button size="sm" variant="secondary" onClick={() => wasm.cancel()}>
+              <ArrowsClockwiseIcon size={13} />
+              <span>Retry WASM</span>
+            </Button>
+          )}
           {operator && (
             <Button
               size="sm"
@@ -424,6 +463,20 @@ export function PlaygroundView({
           )}
         </div>
       </div>
+
+      {wasm.status === "error" && (
+        <div className="px-4 py-2 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] shrink-0 flex items-center justify-between gap-3">
+          <div className="flex-1 min-w-0">
+            <Banner variant="error">
+              spock.wasm failed to initialize: {wasm.initError ?? "unknown error"}
+            </Banner>
+          </div>
+          <Button size="sm" variant="secondary" onClick={() => wasm.cancel()}>
+            <ArrowsClockwiseIcon size={12} />
+            <span>Retry</span>
+          </Button>
+        </div>
+      )}
 
       {error && (
         <div className="px-4 py-2 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] shrink-0">
@@ -497,38 +550,60 @@ export function PlaygroundView({
             </div>
           )}
 
-          {localCheck && (
-            <div className="rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-3 space-y-2">
-              <div className="flex items-center justify-between text-[11px] font-mono">
-                <span className="font-semibold">Check · {localCheck.ms.toFixed(0)}ms</span>
-                <Badge
-                  variant={
-                    localCheck.report.ok || localCheck.report.verdict === "ok"
-                      ? "success"
-                      : "error"
-                  }
-                >
-                  {String(localCheck.report.verdict ?? (localCheck.report.ok ? "ok" : "failed"))}
-                </Badge>
+          {localCheck && (() => {
+            const verdict = parseWasmCheckVerdict(localCheck.report);
+            return (
+              <div className="rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-3 space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-mono">
+                  <span className="font-semibold">Check · {localCheck.ms.toFixed(0)}ms</span>
+                  <Badge variant={verdict.ok ? "success" : "error"}>{verdict.label}</Badge>
+                </div>
+                <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">
+                  {(localCheck.report.distinct ?? localCheck.report.states ?? 0).toLocaleString()}{" "}
+                  states · depth {localCheck.report.depth ?? 0}
+                </div>
+                {localCheck.report.text && (
+                  <pre className="p-2.5 rounded bg-[var(--spock-paper)] border border-[var(--spock-hair)] text-[11px] font-mono overflow-x-auto max-h-72 text-[var(--spock-ink)] whitespace-pre-wrap leading-[1.45]">
+                    {localCheck.report.text}
+                  </pre>
+                )}
               </div>
-              <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">
-                {(localCheck.report.distinct ?? localCheck.report.states ?? 0).toLocaleString()}{" "}
-                states · depth {localCheck.report.depth ?? 0}
-              </div>
-              {localCheck.report.text && (
-                <pre className="p-2.5 rounded bg-[var(--spock-paper)] border border-[var(--spock-hair)] text-[11px] font-mono overflow-x-auto max-h-72 text-[var(--spock-ink)] whitespace-pre-wrap leading-[1.45]">
-                  {localCheck.report.text}
-                </pre>
-              )}
-            </div>
-          )}
+            );
+          })()}
 
           {lintReport && (
             <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-3 space-y-1.5">
-              <div className="text-[11px] font-mono font-semibold">
-                Lint ({lintReport.lints.length})
+              <div className="flex items-center justify-between text-[11px] font-mono font-semibold">
+                <span>Lint ({lintReport.lints.length})</span>
+                {lintReport.ok === false && <Badge variant="error">error</Badge>}
               </div>
-              {lintReport.lints.length === 0 ? (
+              {lintReport.ok === false ? (
+                <div className="space-y-1.5">
+                  {Array.isArray(lintReport.diagnostics) && lintReport.diagnostics.length > 0 && (
+                    <div className="space-y-1">
+                      {lintReport.diagnostics.map((d, idx) => (
+                        <div key={idx} className="text-[11px] font-mono">
+                          <span className="text-[var(--spock-ink-3)]">
+                            {d.line}:{d.column}
+                          </span>{" "}
+                          <span className="text-rose-600 dark:text-rose-400">{d.message}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {lintReport.text && (
+                    <pre className="p-2.5 rounded bg-[var(--spock-paper)] border border-[var(--spock-hair)] text-[11px] font-mono overflow-x-auto max-h-72 text-rose-700 dark:text-rose-300 whitespace-pre-wrap leading-[1.45]">
+                      {lintReport.text}
+                    </pre>
+                  )}
+                  {(!lintReport.diagnostics || lintReport.diagnostics.length === 0) &&
+                    !lintReport.text && (
+                      <div className="text-[11px] font-mono text-rose-600 dark:text-rose-400">
+                        Lint failed due to parse or type errors.
+                      </div>
+                    )}
+                </div>
+              ) : lintReport.lints.length === 0 ? (
                 <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">Clean.</div>
               ) : (
                 lintReport.lints.map((l, idx) => (

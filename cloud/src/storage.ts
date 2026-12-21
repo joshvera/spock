@@ -9,6 +9,52 @@ import { HEX_SHA256 } from "./protocol.ts";
 
 const CHUNK_BYTES = 256 * 1024; // 256 KiB raw -> ~341 KiB base64 JSON string per Keystone row.
 const MAX_TS_INVERT = 9_999_999_999_999; // Year 2286 in ms; yields lexicographic newest-first scans.
+export const DEFAULT_DEVICE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const CLI_DEVICE_AUTH_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+function isCasWriteSucceeded(res: unknown): boolean {
+  if (res && typeof res === "object") {
+    const obj = res as Record<string, unknown>;
+    if ("written" in obj) return Boolean(obj.written);
+    if ("ok" in obj) return Boolean(obj.ok);
+  }
+  return true;
+}
+
+function canonicalJsonEqual(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
+  const stable = (v: unknown): string => {
+    if (v === null || typeof v !== "object") return JSON.stringify(v);
+    if (Array.isArray(v)) return `[${v.map(stable).join(",")}]`;
+    const entries = Object.entries(v as Record<string, unknown>).sort(([k1], [k2]) =>
+      k1.localeCompare(k2),
+    );
+    return `{${entries.map(([k, val]) => `${JSON.stringify(k)}:${stable(val)}`).join(",")}}`;
+  };
+  return stable(a) === stable(b);
+}
+
+async function scanAllEntries(
+  table: KeystoneTableLike,
+  prefix: TupleKey,
+  opts?: { readonly pageSize?: number; readonly direction?: "asc" | "desc"; readonly maxTotal?: number },
+): Promise<Array<{ readonly key: TupleKey; readonly value: JsonValue }>> {
+  const pageSize = opts?.pageSize ?? 500;
+  const direction = opts?.direction ?? "asc";
+  const maxTotal = opts?.maxTotal ?? 50_000;
+  const out: Array<{ readonly key: TupleKey; readonly value: JsonValue }> = [];
+  let cursor: string | undefined;
+  while (out.length < maxTotal) {
+    const res = await table.scan(prefix, {
+      limit: Math.min(pageSize, maxTotal - out.length),
+      direction,
+      ...(cursor ? { cursor } : {}),
+    });
+    for (const entry of res.entries) out.push(entry);
+    if (!res.cursor || res.entries.length === 0) break;
+    cursor = res.cursor;
+  }
+  return out;
+}
 
 function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
   const out: Record<string, unknown> = {};
@@ -42,7 +88,11 @@ export interface KeystoneTableLike {
   rm(key: TupleKey): Promise<unknown>;
   scan(
     prefix: TupleKey,
-    options?: { readonly limit?: number; readonly direction?: "asc" | "desc" },
+    options?: {
+      readonly limit?: number;
+      readonly direction?: "asc" | "desc";
+      readonly cursor?: string;
+    },
   ): Promise<{
     readonly entries: ReadonlyArray<{ readonly key: TupleKey; readonly value: JsonValue }>;
     readonly cursor: string | null;
@@ -94,6 +144,7 @@ export interface DeviceTokenRecord {
   readonly email?: string;
   readonly deviceName: string;
   readonly createdAt: number;
+  readonly expiresAt?: number;
   readonly revoked: boolean;
   readonly prefix?: string;
   readonly scope?: "user" | "operator";
@@ -264,12 +315,14 @@ export interface CliDeviceAuthRecord {
   readonly deviceCode: string;
   readonly userCode: string;
   readonly deviceName: string;
-  readonly status: "pending" | "approved" | "denied";
+  readonly status: "pending" | "approved" | "denied" | "consumed";
   readonly createdAt: number;
   readonly expiresAt: number;
-  readonly token?: string;
   readonly user?: string;
   readonly email?: string;
+  readonly scope?: "user" | "operator";
+  readonly githubUserId?: number;
+  readonly allowedRepos?: readonly string[];
 }
 
 export interface PublicRepoAnalytics {
@@ -608,6 +661,21 @@ export class SpockStorage {
     };
   }
 
+  async refreshArtifactR2MetaTtl(hash: string, ttlMs: number): Promise<number | null> {
+    if (!HEX_SHA256.test(hash) || !(ttlMs > 0)) return null;
+    const existing = await this.artifacts.get(["meta", hash]);
+    if (!existing.found) return null;
+    const rec = asRecord(existing.value);
+    if (!rec || rec.storage !== "r2") return null;
+    const expiresAt = Date.now() + ttlMs;
+    await this.artifacts.put(
+      ["meta", hash],
+      sanitizeKeystoneJson({ ...rec, expiresAt }),
+      { ttlMs },
+    );
+    return expiresAt;
+  }
+
   async checkArtifacts(
     hashes: readonly string[],
   ): Promise<{ present: string[]; missing: string[] }> {
@@ -743,6 +811,7 @@ export class SpockStorage {
     const wrap = asRecord(existing.value);
     if (!existing.found || !wrap || typeof wrap.inv !== "string") return;
     const prev = wrap.record as unknown as JobRecord;
+    if (prev.status !== "running") return;
     const next: JobRecord = {
       ...prev,
       shardsCompleted: patch.shardsCompleted ?? prev.shardsCompleted,
@@ -778,6 +847,7 @@ export class SpockStorage {
     const wrap = asRecord(existing.value);
     if (!existing.found || !wrap || typeof wrap.inv !== "string") return null;
     const prev = wrap.record as unknown as JobRecord;
+    if (prev.status !== "running") return null;
     const now = Date.now();
     const next: JobRecord = {
       ...prev,
@@ -840,7 +910,17 @@ export class SpockStorage {
     runnerId: string,
     message: string,
   ): Promise<JobLogEntry> {
-    const seq = (this.logSeqs.get(jobId) ?? 0) + 1;
+    let prevSeq = this.logSeqs.get(jobId);
+    if (prevSeq === undefined) {
+      const last = await this.jobs.scan(["log", jobId], { limit: 1, direction: "desc" });
+      if (last.entries.length > 0) {
+        const lastEntry = last.entries[0].value as unknown as JobLogEntry;
+        prevSeq = typeof lastEntry?.seq === "number" ? lastEntry.seq : 0;
+      } else {
+        prevSeq = 0;
+      }
+    }
+    const seq = prevSeq + 1;
     this.logSeqs.set(jobId, seq);
     const entry: JobLogEntry = {
       seq,
@@ -871,14 +951,25 @@ export class SpockStorage {
   }
 
   async getJobLogs(jobId: string, afterSeq = 0, limit = 200): Promise<JobLogEntry[]> {
-    const res = await this.jobs.scan(["log", jobId], {
-      limit: Math.min(limit + afterSeq, 1000),
-      direction: "asc",
-    });
-    return res.entries
-      .map((e) => e.value as unknown as JobLogEntry)
-      .filter((entry) => entry.seq > afterSeq)
-      .slice(0, limit);
+    const out: JobLogEntry[] = [];
+    let cursor: string | undefined;
+    while (out.length < limit) {
+      const res = await this.jobs.scan(["log", jobId], {
+        limit: 500,
+        direction: "asc",
+        ...(cursor ? { cursor } : {}),
+      });
+      for (const e of res.entries) {
+        const entry = e.value as unknown as JobLogEntry;
+        if (entry && entry.seq > afterSeq) {
+          out.push(entry);
+          if (out.length >= limit) break;
+        }
+      }
+      if (!res.cursor || res.entries.length === 0) break;
+      cursor = res.cursor;
+    }
+    return out;
   }
 
   // -------------------------------------------------------------------------
@@ -886,7 +977,15 @@ export class SpockStorage {
   // -------------------------------------------------------------------------
 
   async saveDeviceToken(tokenHash: string, rec: DeviceTokenRecord): Promise<void> {
-    const full = sanitizeKeystoneJson({ ...rec, tokenHash }) as unknown as JsonValue;
+    const withExpiry: DeviceTokenRecord = {
+      ...rec,
+      expiresAt:
+        typeof rec.expiresAt === "number"
+          ? rec.expiresAt
+          : rec.createdAt + DEFAULT_DEVICE_TOKEN_TTL_MS,
+      tokenHash,
+    };
+    const full = sanitizeKeystoneJson(withExpiry) as unknown as JsonValue;
     const ownerKey =
       typeof rec.githubUserId === "number" ? `gh:${rec.githubUserId}` : `op:${rec.user}`;
     await Promise.all([
@@ -897,13 +996,25 @@ export class SpockStorage {
 
   async lookupDeviceToken(
     tokenHash: string,
-  ): Promise<{ user: string; email?: string; revoked?: boolean } | null> {
+  ): Promise<{
+    user: string;
+    email?: string;
+    revoked?: boolean;
+    expiresAt?: number;
+    scope?: "user" | "operator";
+    githubUserId?: number;
+    allowedRepos?: string[];
+  } | null> {
     const rec = await this.lookupDeviceTokenFull(tokenHash);
     if (!rec) return null;
     return {
       user: rec.user,
       ...(typeof rec.email === "string" ? { email: rec.email } : {}),
       revoked: Boolean(rec.revoked),
+      ...(typeof rec.expiresAt === "number" ? { expiresAt: rec.expiresAt } : {}),
+      ...(rec.scope ? { scope: rec.scope } : {}),
+      ...(typeof rec.githubUserId === "number" ? { githubUserId: rec.githubUserId } : {}),
+      ...(Array.isArray(rec.allowedRepos) ? { allowedRepos: rec.allowedRepos } : {}),
     };
   }
 
@@ -912,17 +1023,22 @@ export class SpockStorage {
     if (!res.found) return null;
     const rec = asRecord(res.value);
     if (!rec || typeof rec.user !== "string") return null;
-    return rec as unknown as DeviceTokenRecord;
+    const typed = rec as unknown as DeviceTokenRecord;
+    if (typeof typed.expiresAt === "number" && Date.now() > typed.expiresAt) {
+      return null;
+    }
+    return typed;
   }
 
   async listUserTokens(ownerKey: string): Promise<DeviceTokenRecord[]> {
-    const res = await this.tokens.scan(["token_by_user", ownerKey], {
-      limit: 50,
+    const entries = await scanAllEntries(this.tokens, ["token_by_user", ownerKey], {
+      pageSize: 100,
       direction: "asc",
     });
-    return res.entries
+    const now = Date.now();
+    return entries
       .map((e) => e.value as unknown as DeviceTokenRecord)
-      .filter((t) => t && !t.revoked)
+      .filter((t) => t && !t.revoked && (typeof t.expiresAt !== "number" || now <= t.expiresAt))
       .sort((a, b) => b.createdAt - a.createdAt);
   }
 
@@ -946,11 +1062,37 @@ export class SpockStorage {
   // -------------------------------------------------------------------------
 
   async putCliDeviceAuth(rec: CliDeviceAuthRecord): Promise<void> {
-    const clean = sanitizeKeystoneJson(rec) as unknown as JsonValue;
+    // Never persist raw bearer tokens in cli_device; strip any accidental `token` property.
+    const { token: _ignored, ...safe } = rec as CliDeviceAuthRecord & { token?: unknown };
+    const clean = sanitizeKeystoneJson(safe) as unknown as JsonValue;
     await Promise.all([
-      this.tokens.put(["cli_device", rec.deviceCode], clean),
-      this.tokens.put(["cli_user_code", rec.userCode.toUpperCase()], rec.deviceCode),
+      this.tokens.put(["cli_device", rec.deviceCode], clean, { ttlMs: CLI_DEVICE_AUTH_TTL_MS }),
+      this.tokens.put(["cli_user_code", rec.userCode.toUpperCase()], rec.deviceCode, {
+        ttlMs: CLI_DEVICE_AUTH_TTL_MS,
+      }),
     ]);
+  }
+
+  async transitionCliDeviceAuth(
+    deviceCode: string,
+    expected: CliDeviceAuthRecord,
+    next: CliDeviceAuthRecord,
+  ): Promise<boolean> {
+    const { token: _e, ...safeExpected } = expected as CliDeviceAuthRecord & { token?: unknown };
+    const { token: _n, ...safeNext } = next as CliDeviceAuthRecord & { token?: unknown };
+    try {
+      const res = await this.tokens.put(
+        ["cli_device", deviceCode],
+        sanitizeKeystoneJson(safeNext),
+        {
+          expected: sanitizeKeystoneJson(safeExpected),
+          ttlMs: CLI_DEVICE_AUTH_TTL_MS,
+        },
+      );
+      return isCasWriteSucceeded(res);
+    } catch {
+      return false;
+    }
   }
 
   async getCliDeviceAuth(deviceCode: string): Promise<CliDeviceAuthRecord | null> {
@@ -1012,8 +1154,11 @@ export class SpockStorage {
   }
 
   async listConnectedRepos(allowedRepos?: ReadonlySet<string>): Promise<ConnectedRepoRecord[]> {
-    const res = await this.config.scan(["portal_repo"], { limit: 500, direction: "asc" });
-    let rows = res.entries.map((e) => e.value as unknown as ConnectedRepoRecord);
+    const entries = await scanAllEntries(this.config, ["portal_repo"], {
+      pageSize: 500,
+      direction: "asc",
+    });
+    let rows = entries.map((e) => e.value as unknown as ConnectedRepoRecord);
     if (allowedRepos) {
       rows = rows.filter((r) => allowedRepos.has(r.repo.toLowerCase()));
     }
@@ -1607,11 +1752,37 @@ export class SpockStorage {
     return this.getFinding(idx.value);
   }
 
+  async claimFindingDedupKey(
+    dedupKey: string,
+    findingId: string,
+  ): Promise<{ claimed: boolean; existingId?: string }> {
+    try {
+      const res = await this.findings.put(["dedup", dedupKey], findingId, { ifAbsent: true });
+      if (isCasWriteSucceeded(res)) {
+        return { claimed: true };
+      }
+    } catch {
+      // CAS conflict -> already claimed
+    }
+    const idx = await this.findings.get(["dedup", dedupKey]);
+    return {
+      claimed: false,
+      ...(idx.found && typeof idx.value === "string" ? { existingId: idx.value } : {}),
+    };
+  }
+
+  async releaseFindingDedupKey(dedupKey: string, expectedFindingId: string): Promise<void> {
+    const idx = await this.findings.get(["dedup", dedupKey]);
+    if (idx.found && idx.value === expectedFindingId) {
+      await this.findings.rm(["dedup", dedupKey]).catch(() => undefined);
+    }
+  }
+
   async createFinding(
     record: FindingRecord,
-    opts?: { force?: boolean },
+    opts?: { force?: boolean; dedupClaimed?: boolean },
   ): Promise<{ finding: FindingRecord; deduplicated: boolean }> {
-    if (!opts?.force) {
+    if (!opts?.force && !opts?.dedupClaimed) {
       const existing = await this.findFindingByDedupKey(record.dedupKey);
       if (existing) {
         return { finding: existing, deduplicated: true };
@@ -1620,11 +1791,18 @@ export class SpockStorage {
     const clean = sanitizeKeystoneJson(record) as unknown as FindingRecord;
     const inv = invertTs(clean.createdAt);
     const json = clean as unknown as JsonValue;
-    await Promise.all([
+    const repoLower = clean.repo.trim().toLowerCase();
+    const writes: Promise<unknown>[] = [
       this.findings.put(["finding", inv, clean.id], json),
       this.findings.put(["finding_by_id", clean.id], { inv, record: json }),
       this.findings.put(["dedup", clean.dedupKey], clean.id),
-    ]);
+      this.findings.put(["finding_by_repo", repoLower, inv, clean.id], json),
+      this.findings.put(["finding_by_status", clean.status, inv, clean.id], json),
+    ];
+    if (clean.campaignId) {
+      writes.push(this.findings.put(["finding_by_campaign", clean.campaignId, inv, clean.id], json));
+    }
+    await Promise.all(writes);
     const isVerified =
       clean.status === "verified" ||
       clean.status === "review" ||
@@ -1647,6 +1825,36 @@ export class SpockStorage {
     return wrap.record as unknown as FindingRecord;
   }
 
+  private async scanFindingsPrefix(
+    prefix: TupleKey,
+    limit: number,
+    predicate?: (f: FindingRecord) => boolean,
+  ): Promise<{ rows: FindingRecord[]; scannedAny: boolean }> {
+    const out: FindingRecord[] = [];
+    let scannedAny = false;
+    let cursor: string | undefined;
+    while (out.length < limit) {
+      const pageLimit = predicate ? Math.min(200, Math.max(limit * 2, 50)) : Math.min(200, limit - out.length);
+      const res = await this.findings.scan(prefix, {
+        limit: pageLimit,
+        direction: "asc",
+        ...(cursor ? { cursor } : {}),
+      });
+      if (res.entries.length > 0) scannedAny = true;
+      for (const e of res.entries) {
+        const f = e.value as unknown as FindingRecord;
+        if (!f) continue;
+        if (!predicate || predicate(f)) {
+          out.push(f);
+          if (out.length >= limit) break;
+        }
+      }
+      if (!res.cursor || res.entries.length === 0) break;
+      cursor = res.cursor;
+    }
+    return { rows: out, scannedAny };
+  }
+
   async listFindings(filter?: {
     status?: FindingStatus;
     repo?: string;
@@ -1654,15 +1862,45 @@ export class SpockStorage {
     limit?: number;
   }): Promise<FindingRecord[]> {
     const limit = Math.min(200, Math.max(1, filter?.limit ?? 50));
-    const res = await this.findings.scan(["finding"], { limit: 200, direction: "asc" });
-    let rows = res.entries.map((e) => e.value as unknown as FindingRecord);
-    if (filter?.status) rows = rows.filter((f) => f.status === filter.status);
-    if (filter?.repo) {
-      const q = filter.repo.trim().toLowerCase();
-      rows = rows.filter((f) => f.repo.toLowerCase().includes(q));
+    const repoQuery = filter?.repo?.trim().toLowerCase();
+    const matchesAll = (f: FindingRecord): boolean => {
+      if (filter?.status && f.status !== filter.status) return false;
+      if (repoQuery && !f.repo.toLowerCase().includes(repoQuery)) return false;
+      if (filter?.campaignId && f.campaignId !== filter.campaignId) return false;
+      return true;
+    };
+
+    // Prefer secondary indexes when filtering, with fallback to primary scan for substring repo queries
+    // or legacy rows written before secondary indexes existed.
+    if (filter?.campaignId) {
+      const indexed = await this.scanFindingsPrefix(
+        ["finding_by_campaign", filter.campaignId],
+        limit,
+        matchesAll,
+      );
+      if (indexed.scannedAny) return indexed.rows;
+    } else if (repoQuery && repoQuery.includes("/")) {
+      const indexed = await this.scanFindingsPrefix(
+        ["finding_by_repo", repoQuery],
+        limit,
+        matchesAll,
+      );
+      if (indexed.scannedAny) return indexed.rows;
+    } else if (filter?.status) {
+      const indexed = await this.scanFindingsPrefix(
+        ["finding_by_status", filter.status],
+        limit,
+        matchesAll,
+      );
+      if (indexed.scannedAny) return indexed.rows;
     }
-    if (filter?.campaignId) rows = rows.filter((f) => f.campaignId === filter.campaignId);
-    return rows.slice(0, limit);
+
+    const fallback = await this.scanFindingsPrefix(
+      ["finding"],
+      limit,
+      filter?.status || repoQuery || filter?.campaignId ? matchesAll : undefined,
+    );
+    return fallback.rows;
   }
 
   async updateFinding(
@@ -1711,10 +1949,20 @@ export class SpockStorage {
       updatedAt: Date.now(),
     }) as unknown as FindingRecord;
     const json = next as unknown as JsonValue;
-    await Promise.all([
+    const repoLower = next.repo.trim().toLowerCase();
+    const ops: Promise<unknown>[] = [
       this.findings.put(["finding", wrap.inv, id], json),
       this.findings.put(["finding_by_id", id], { inv: wrap.inv, record: json }),
-    ]);
+      this.findings.put(["finding_by_repo", repoLower, wrap.inv, id], json),
+      this.findings.put(["finding_by_status", next.status, wrap.inv, id], json),
+    ];
+    if (prev.status !== next.status) {
+      ops.push(this.findings.rm(["finding_by_status", prev.status, wrap.inv, id]).catch(() => undefined));
+    }
+    if (next.campaignId) {
+      ops.push(this.findings.put(["finding_by_campaign", next.campaignId, wrap.inv, id], json));
+    }
+    await Promise.all(ops);
     const verifiedStatuses = new Set<FindingStatus>(["verified", "review", "pr_opened", "merged"]);
     const wasVerified = verifiedStatuses.has(prev.status);
     const nowVerified = verifiedStatuses.has(next.status);
@@ -1743,64 +1991,92 @@ export class SpockStorage {
     ts?: number;
   }): Promise<void> {
     const now = delta.ts ?? Date.now();
-    const gRes = await this.config.get(["analytics", "global"]);
-    const prevGlobal = (asRecord(gRes.value) ?? {}) as {
-      campaigns_run?: number;
-      findings_total?: number;
-      findings_verified?: number;
-      initialized?: boolean;
+    const casUpdate = async (
+      key: TupleKey,
+      compute: (prev: JsonValue | undefined, found: boolean) => JsonValue | "rebuild" | null,
+    ): Promise<"ok" | "rebuild" | "failed"> => {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const cur = await this.config.get(key);
+        const next = compute(cur.value, cur.found);
+        if (next === "rebuild") return "rebuild";
+        if (next === null) return "ok";
+        try {
+          const putRes = cur.found
+            ? await this.config.put(key, next, { expected: cur.value })
+            : await this.config.put(key, next, { ifAbsent: true });
+          if (isCasWriteSucceeded(putRes)) return "ok";
+        } catch {
+          // CAS conflict; retry
+        }
+      }
+      return "failed";
     };
-    if (!prevGlobal.initialized) {
+
+    const globalStatus = await casUpdate(["analytics", "global"], (raw, found) => {
+      const prevGlobal = (found ? asRecord(raw) : null) as {
+        campaigns_run?: number;
+        findings_total?: number;
+        findings_verified?: number;
+        initialized?: boolean;
+      } | null;
+      if (!prevGlobal?.initialized) {
+        return "rebuild";
+      }
+      return {
+        initialized: true,
+        campaigns_run: Math.max(
+          0,
+          Number(prevGlobal.campaigns_run ?? 0) + (delta.campaignsDelta ?? 0),
+        ),
+        findings_total: Math.max(
+          0,
+          Number(prevGlobal.findings_total ?? 0) + (delta.findingsTotalDelta ?? 0),
+        ),
+        findings_verified: Math.max(
+          0,
+          Number(prevGlobal.findings_verified ?? 0) + (delta.findingsVerifiedDelta ?? 0),
+        ),
+        updated_at: now,
+      } as unknown as JsonValue;
+    });
+    if (globalStatus === "rebuild") {
       // Backfill once from existing KeystoneDB records so counts are exact from day 0.
       await this.rebuildPublicAnalytics();
       return;
     }
-    const nextGlobal = {
-      initialized: true,
-      campaigns_run: Math.max(0, Number(prevGlobal.campaigns_run ?? 0) + (delta.campaignsDelta ?? 0)),
-      findings_total: Math.max(
-        0,
-        Number(prevGlobal.findings_total ?? 0) + (delta.findingsTotalDelta ?? 0),
-      ),
-      findings_verified: Math.max(
-        0,
-        Number(prevGlobal.findings_verified ?? 0) + (delta.findingsVerifiedDelta ?? 0),
-      ),
-      updated_at: now,
-    };
-    const ops: Promise<unknown>[] = [
-      this.config.put(["analytics", "global"], nextGlobal as unknown as JsonValue),
-    ];
 
     if (delta.visibility === "public" && delta.repo.trim()) {
       const repoKey = delta.repo.trim().toLowerCase();
-      const rRes = await this.config.get(["analytics_repo", repoKey]);
-      const prevRepo = (asRecord(rRes.value) ?? {}) as Partial<PublicRepoAnalytics>;
-      const nextRepo: PublicRepoAnalytics = {
-        repo: prevRepo.repo ?? delta.repo.trim(),
-        campaigns_run: Math.max(0, Number(prevRepo.campaigns_run ?? 0) + (delta.campaignsDelta ?? 0)),
-        findings_total: Math.max(
-          0,
-          Number(prevRepo.findings_total ?? 0) + (delta.findingsTotalDelta ?? 0),
-        ),
-        findings_verified: Math.max(
-          0,
-          Number(prevRepo.findings_verified ?? 0) + (delta.findingsVerifiedDelta ?? 0),
-        ),
-        last_activity_at: Math.max(Number(prevRepo.last_activity_at ?? 0), now),
-      };
-      ops.push(this.config.put(["analytics_repo", repoKey], nextRepo as unknown as JsonValue));
+      await casUpdate(["analytics_repo", repoKey], (raw, found) => {
+        const prevRepo = (found ? asRecord(raw) : {}) as Partial<PublicRepoAnalytics>;
+        const nextRepo: PublicRepoAnalytics = {
+          repo: prevRepo.repo ?? delta.repo.trim(),
+          campaigns_run: Math.max(
+            0,
+            Number(prevRepo.campaigns_run ?? 0) + (delta.campaignsDelta ?? 0),
+          ),
+          findings_total: Math.max(
+            0,
+            Number(prevRepo.findings_total ?? 0) + (delta.findingsTotalDelta ?? 0),
+          ),
+          findings_verified: Math.max(
+            0,
+            Number(prevRepo.findings_verified ?? 0) + (delta.findingsVerifiedDelta ?? 0),
+          ),
+          last_activity_at: Math.max(Number(prevRepo.last_activity_at ?? 0), now),
+        };
+        return nextRepo as unknown as JsonValue;
+      });
     }
-    await Promise.all(ops);
   }
 
   async rebuildPublicAnalytics(): Promise<PublicAnalyticsSnapshot> {
-    const [campaignsRes, findingsRes] = await Promise.all([
-      this.campaigns.scan(["campaign"], { limit: 1000, direction: "asc" }),
-      this.findings.scan(["finding"], { limit: 1000, direction: "asc" }),
+    const [campaignEntries, findingEntries] = await Promise.all([
+      scanAllEntries(this.campaigns, ["campaign"], { pageSize: 500, direction: "asc" }),
+      scanAllEntries(this.findings, ["finding"], { pageSize: 500, direction: "asc" }),
     ]);
-    const campaigns = campaignsRes.entries.map((e) => e.value as unknown as CampaignRecord);
-    const findings = findingsRes.entries.map((e) => e.value as unknown as FindingRecord);
+    const campaigns = campaignEntries.map((e) => e.value as unknown as CampaignRecord);
+    const findings = findingEntries.map((e) => e.value as unknown as FindingRecord);
     const verifiedStatuses = new Set<FindingStatus>(["verified", "review", "pr_opened", "merged"]);
 
     const repoMap = new Map<string, PublicRepoAnalytics>();
@@ -1870,8 +2146,11 @@ export class SpockStorage {
     if (!gRes.found || !g || !g.initialized) {
       return this.rebuildPublicAnalytics();
     }
-    const rRes = await this.config.scan(["analytics_repo"], { limit: 1000, direction: "asc" });
-    const repos = rRes.entries
+    const rEntries = await scanAllEntries(this.config, ["analytics_repo"], {
+      pageSize: 500,
+      direction: "asc",
+    });
+    const repos = rEntries
       .map((e) => e.value as unknown as PublicRepoAnalytics)
       .filter((r) => r && typeof r.repo === "string")
       .sort(
@@ -1891,11 +2170,23 @@ export class SpockStorage {
 
   /** Transition any finding stalled in `verifying` past `staleMs` to `rejected`. */
   async reapStaleVerifyingFindings(staleMs = 10 * 60 * 1000): Promise<FindingRecord[]> {
-    const stuck = await this.listFindings({ status: "verifying", limit: 100 });
+    let entries = await scanAllEntries(this.findings, ["finding_by_status", "verifying"], {
+      pageSize: 200,
+      direction: "asc",
+    });
+    if (entries.length === 0) {
+      // Backfill compatibility for legacy rows written before `finding_by_status` index existed.
+      const all = await scanAllEntries(this.findings, ["finding"], {
+        pageSize: 500,
+        direction: "asc",
+      });
+      entries = all.filter((e) => (e.value as unknown as FindingRecord)?.status === "verifying");
+    }
     const now = Date.now();
     const reaped: FindingRecord[] = [];
-    for (const f of stuck) {
-      if (now - f.updatedAt > staleMs) {
+    for (const e of entries) {
+      const f = e.value as unknown as FindingRecord;
+      if (f && f.status === "verifying" && now - f.updatedAt > staleMs) {
         const updated = await this.updateFinding(f.id, {
           status: "rejected",
           rejectionReason: `verifier timed out (stalled >${Math.round(staleMs / 60_000)}m)`,
@@ -1974,10 +2265,14 @@ export class SpockStorage {
   }
 
   async listUserAccounts(limit = 200): Promise<UserAccountRecord[]> {
-    const res = await this.config.scan(["user_account"], { limit, direction: "asc" });
-    return res.entries
+    const entries = await scanAllEntries(this.config, ["user_account"], {
+      pageSize: 500,
+      direction: "asc",
+    });
+    return entries
       .map((e) => e.value as unknown as UserAccountRecord)
-      .sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+      .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+      .slice(0, limit);
   }
 
   async storageStats(): Promise<{
@@ -2017,7 +2312,10 @@ export class SpockStorage {
 
 /** Lightweight in-memory KeystoneTable implementation for unit/integration tests. */
 export class MemoryKeystoneTable implements KeystoneTableLike {
-  private readonly rows = new Map<string, { key: TupleKey; value: JsonValue }>();
+  private readonly rows = new Map<
+    string,
+    { key: TupleKey; value: JsonValue; expiresAt?: number; ttlMs?: number }
+  >();
 
   private encodeKey(key: TupleKey): string {
     return key
@@ -2029,22 +2327,53 @@ export class MemoryKeystoneTable implements KeystoneTableLike {
       .join("\u0000");
   }
 
+  private getLiveRow(enc: string) {
+    const hit = this.rows.get(enc);
+    if (!hit) return undefined;
+    if (typeof hit.expiresAt === "number" && Date.now() > hit.expiresAt) {
+      this.rows.delete(enc);
+      return undefined;
+    }
+    return hit;
+  }
+
+  getRowMetaForTest(key: TupleKey): { ttlMs?: number; expiresAt?: number } | null {
+    const hit = this.getLiveRow(this.encodeKey(key));
+    if (!hit) return null;
+    return {
+      ...(hit.ttlMs !== undefined ? { ttlMs: hit.ttlMs } : {}),
+      ...(hit.expiresAt !== undefined ? { expiresAt: hit.expiresAt } : {}),
+    };
+  }
+
   async get(key: TupleKey): Promise<{ readonly found: boolean; readonly value?: JsonValue }> {
-    const hit = this.rows.get(this.encodeKey(key));
+    const hit = this.getLiveRow(this.encodeKey(key));
     return hit ? { found: true, value: hit.value } : { found: false };
   }
 
   async put(
     key: TupleKey,
     value: JsonValue,
-    options?: { readonly ifAbsent?: true },
+    options?: { readonly ifAbsent?: true; readonly expected?: JsonValue; readonly ttlMs?: number },
   ): Promise<{ written: boolean }> {
     assertNoUndefinedJson(value);
     const enc = this.encodeKey(key);
-    if (options?.ifAbsent && this.rows.has(enc)) {
+    const existing = this.getLiveRow(enc);
+    if (options?.ifAbsent && existing) {
       return { written: false };
     }
-    this.rows.set(enc, { key, value });
+    if (options && "expected" in options && options.expected !== undefined) {
+      if (!existing || !canonicalJsonEqual(existing.value, options.expected)) {
+        return { written: false };
+      }
+    }
+    const ttlMs =
+      typeof options?.ttlMs === "number" && options.ttlMs > 0 ? options.ttlMs : undefined;
+    this.rows.set(enc, {
+      key,
+      value,
+      ...(ttlMs !== undefined ? { ttlMs, expiresAt: Date.now() + ttlMs } : {}),
+    });
     return { written: true };
   }
 
@@ -2054,17 +2383,41 @@ export class MemoryKeystoneTable implements KeystoneTableLike {
 
   async scan(
     prefix: TupleKey,
-    options?: { readonly limit?: number; readonly direction?: "asc" | "desc" },
+    options?: {
+      readonly limit?: number;
+      readonly direction?: "asc" | "desc";
+      readonly cursor?: string;
+    },
   ): Promise<{
     readonly entries: ReadonlyArray<{ readonly key: TupleKey; readonly value: JsonValue }>;
     readonly cursor: string | null;
   }> {
-    const matched = Array.from(this.rows.entries())
-      .filter(([, row]) => prefix.every((seg, i) => row.key[i] === seg))
-      .sort(([a], [b]) => (options?.direction === "desc" ? b.localeCompare(a) : a.localeCompare(b)))
-      .slice(0, options?.limit ?? 100)
-      .map(([, row]) => row);
-    return { entries: matched, cursor: null };
+    const now = Date.now();
+    const dir = options?.direction === "desc" ? "desc" : "asc";
+    const sorted = Array.from(this.rows.entries())
+      .filter(([enc, row]) => {
+        if (typeof row.expiresAt === "number" && now > row.expiresAt) {
+          this.rows.delete(enc);
+          return false;
+        }
+        return prefix.every((seg, i) => row.key[i] === seg);
+      })
+      .sort(([a], [b]) => (dir === "desc" ? b.localeCompare(a) : a.localeCompare(b)));
+
+    const afterCursor = options?.cursor
+      ? sorted.filter(([enc]) =>
+          dir === "desc" ? enc.localeCompare(options.cursor!) < 0 : enc.localeCompare(options.cursor!) > 0,
+        )
+      : sorted;
+
+    const limit = options?.limit ?? 100;
+    const page = afterCursor.slice(0, limit);
+    const hasMore = afterCursor.length > limit;
+    const nextCursor = hasMore && page.length > 0 ? page[page.length - 1][0] : null;
+    return {
+      entries: page.map(([, row]) => ({ key: row.key, value: row.value })),
+      cursor: nextCursor,
+    };
   }
 
   async stats(): Promise<{

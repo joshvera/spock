@@ -132,6 +132,8 @@ export interface CampaignAgentState {
   readonly startedAt: number;
   readonly updatedAt: number;
   readonly finishedAt?: number;
+  readonly pausedAt?: number;
+  readonly pausedDurationMs?: number;
   readonly durationMs: number;
   readonly budgetUsd: number | null;
   readonly maxTokensTotal: number | null;
@@ -262,6 +264,7 @@ export const DEFAULT_MAX_TOKENS = 8192;
 export const DEFAULT_BUDGET_USD = 2.0;
 export const DEFAULT_DURATION_MS = 30 * 60 * 1000;
 export const DEFAULT_MAX_ITERATIONS = 40;
+export const MAX_TOOL_CALLS_PER_TURN = 8;
 const MAX_STORED_LOGS = 400;
 const MAX_HISTORY_MESSAGES = 36;
 const STEP_ALARM_DELAY_MS = 2_500;
@@ -771,7 +774,7 @@ export function normalizeAiResponse(raw: unknown): NormalizedLlmTurn {
   return { content, toolCalls, inputTokens, outputTokens };
 }
 
-function compactMessages(
+export function compactMessages(
   messages: CampaignAgentMessage[],
   memory?: CampaignWorkingMemory | null,
 ): CampaignAgentMessage[] {
@@ -791,12 +794,26 @@ function compactMessages(
   if (shrunken.length <= MAX_HISTORY_MESSAGES) return shrunken;
   // Always keep system prompt (0), initial user task (1), and the most recent tail.
   const head = shrunken.slice(0, 2);
-  let tailStart = shrunken.length - (MAX_HISTORY_MESSAGES - 3);
-  // Don't orphan a `tool` message without its preceding `assistant` tool_call message.
-  while (tailStart < shrunken.length && shrunken[tailStart]?.role === "tool") {
-    tailStart++;
+  let tailStart = Math.max(2, shrunken.length - (MAX_HISTORY_MESSAGES - 3));
+  // Don't orphan a `tool` message without its preceding `assistant` tool_call message,
+  // and NEVER advance tailStart past the end of the array: walk back to the owning assistant turn first.
+  if (shrunken[tailStart]?.role === "tool") {
+    let back = tailStart - 1;
+    while (back >= 2 && shrunken[back]?.role === "tool") {
+      back--;
+    }
+    if (back >= 2 && shrunken[back]?.role === "assistant") {
+      tailStart = back;
+    } else {
+      while (tailStart < shrunken.length && shrunken[tailStart]?.role === "tool") {
+        tailStart++;
+      }
+      if (tailStart >= shrunken.length) {
+        tailStart = Math.max(2, shrunken.length - 1);
+      }
+    }
   }
-  const dropped = tailStart - 2;
+  const dropped = Math.max(0, tailStart - 2);
   const memParts: string[] = [];
   if (memory && memory.filesRead.length > 0) {
     memParts.push(`Already read (${memory.filesRead.length}, DO NOT re-read): ${memory.filesRead.slice(-24).join(", ")}`);
@@ -807,18 +824,41 @@ function compactMessages(
   if (memory && memory.commandsRun.length > 0) {
     memParts.push(`Recent commands: ${memory.commandsRun.slice(-6).join(" ; ")}`);
   }
-  return [
+  const summaryText = [
+    `[WORKING MEMORY — ${dropped} earlier turns compacted]`,
+    ...memParts,
+    `Continue actively running DST/differential probes and avoid re-reading files listed above.`,
+  ].join("\n");
+
+  // Merge the working memory into head[1] (when it's a user message) and coalesce any consecutive
+  // user messages so strict alternating roles (no consecutive `user` messages) are always preserved.
+  const combined: CampaignAgentMessage[] = [
     ...head,
-    {
-      role: "user",
-      content: [
-        `[WORKING MEMORY — ${dropped} earlier turns compacted]`,
-        ...memParts,
-        `Continue actively running DST/differential probes and avoid re-reading files listed above.`,
-      ].join("\n"),
-    },
+    { role: "user", content: summaryText },
     ...shrunken.slice(tailStart),
   ];
+  const normalized: CampaignAgentMessage[] = [];
+  for (const msg of combined) {
+    const prev = normalized[normalized.length - 1];
+    if (prev && prev.role === "user" && msg.role === "user") {
+      normalized[normalized.length - 1] = {
+        ...prev,
+        content: `${prev.content ?? ""}\n\n${msg.content ?? ""}`.trim(),
+      };
+    } else {
+      normalized.push(msg);
+    }
+  }
+  return normalized;
+}
+
+function effectiveElapsedMs(state: CampaignAgentState, now: number): number {
+  const activePause =
+    state.status === "paused" && typeof state.pausedAt === "number"
+      ? Math.max(0, now - state.pausedAt)
+      : 0;
+  const totalPaused = (state.pausedDurationMs ?? 0) + activePause;
+  return Math.max(0, now - state.startedAt - totalPaused);
 }
 
 function isDstProbeCommand(cmd: string): boolean {
@@ -836,6 +876,7 @@ export class CampaignAgentCore {
   private readonly ai: AiBindingLike;
   private readonly tools: CampaignToolExecutor;
   private readonly now: () => number;
+  private turnInFlight = false;
 
   constructor(
     storage: CampaignAlarmStorage,
@@ -884,7 +925,57 @@ export class CampaignAgentCore {
     return state;
   }
 
+  /**
+   * Re-read persisted status before every saveState()/setAlarm() after an await so an operator
+   * pause()/stop() racing with an in-flight AI or tool call is NEVER overwritten or re-armed.
+   */
+  private async commitTurnState(
+    candidate: CampaignAgentState,
+    scheduleAlarmAt: number | null,
+  ): Promise<CampaignAgentState> {
+    const persisted = await this.getState();
+    if (persisted && (persisted.status === "paused" || persisted.status === "cancelled")) {
+      await this.storage.deleteAlarm();
+      const modelsRun = Math.max(persisted.modelsRun ?? 0, candidate.modelsRun ?? 0);
+      const statesChecked = Math.max(persisted.statesChecked ?? 0, candidate.statesChecked ?? 0);
+      const proofsRun = Math.max(persisted.proofsRun ?? 0, candidate.proofsRun ?? 0);
+      const obligationsProved = Math.max(
+        persisted.obligationsProved ?? 0,
+        candidate.obligationsProved ?? 0,
+      );
+      const merged: CampaignAgentState = {
+        ...persisted,
+        iteration: Math.max(persisted.iteration, candidate.iteration),
+        inputTokens: Math.max(persisted.inputTokens, candidate.inputTokens),
+        outputTokens: Math.max(persisted.outputTokens, candidate.outputTokens),
+        spentUsd: Math.max(persisted.spentUsd, candidate.spentUsd),
+        containerMs: Math.max(persisted.containerMs, candidate.containerMs),
+        ...(modelsRun > 0 ? { modelsRun } : {}),
+        ...(statesChecked > 0 ? { statesChecked } : {}),
+        ...(proofsRun > 0 ? { proofsRun } : {}),
+        ...(obligationsProved > 0 ? { obligationsProved } : {}),
+        findingsSubmitted: Math.max(persisted.findingsSubmitted, candidate.findingsSubmitted),
+        findingsVerified: Math.max(persisted.findingsVerified, candidate.findingsVerified),
+        updatedAt: Math.max(persisted.updatedAt, candidate.updatedAt),
+      };
+      return this.saveState(merged);
+    }
+    const saved = await this.saveState(candidate);
+    if (scheduleAlarmAt !== null && saved.status === "running") {
+      await this.storage.setAlarm(scheduleAlarmAt);
+    } else if (scheduleAlarmAt === null || saved.status !== "running") {
+      await this.storage.deleteAlarm();
+    }
+    return saved;
+  }
+
   async start(input: CampaignStartInput): Promise<CampaignAgentState> {
+    const existing = await this.getState();
+    if (this.turnInFlight || (existing && existing.status === "running")) {
+      throw new Error(
+        `Campaign '${existing?.campaignId ?? input.campaignId}' is already running and cannot be overwritten`,
+      );
+    }
     const now = this.now();
     const state: CampaignAgentState = {
       campaignId: input.campaignId,
@@ -908,6 +999,7 @@ export class CampaignAgentCore {
       status: "running",
       startedAt: now,
       updatedAt: now,
+      pausedDurationMs: 0,
       durationMs: Math.max(60_000, input.durationMs ?? DEFAULT_DURATION_MS),
       budgetUsd:
         input.budgetUsd === null
@@ -971,7 +1063,14 @@ export class CampaignAgentCore {
     if (!cur) return null;
     await this.storage.deleteAlarm();
     if (cur.status !== "running") return cur;
-    const next: CampaignAgentState = { ...cur, status: "paused", updatedAt: this.now() };
+    const now = this.now();
+    const next: CampaignAgentState = {
+      ...cur,
+      status: "paused",
+      pausedAt: now,
+      pausedDurationMs: cur.pausedDurationMs ?? 0,
+      updatedAt: now,
+    };
     await this.appendLog(cur.campaignId, "warn", "Campaign paused by operator.");
     return this.saveState(next);
   }
@@ -980,10 +1079,18 @@ export class CampaignAgentCore {
     const cur = await this.getState();
     if (!cur) return null;
     if (cur.status !== "paused") return cur;
-    const next: CampaignAgentState = { ...cur, status: "running", updatedAt: this.now() };
+    const now = this.now();
+    const addedPause = cur.pausedAt ? Math.max(0, now - cur.pausedAt) : 0;
+    const next: CampaignAgentState = {
+      ...cur,
+      status: "running",
+      pausedAt: undefined,
+      pausedDurationMs: (cur.pausedDurationMs ?? 0) + addedPause,
+      updatedAt: now,
+    };
     await this.appendLog(cur.campaignId, "info", "Campaign resumed.");
     await this.saveState(next);
-    await this.storage.setAlarm(this.now() + 200);
+    await this.storage.setAlarm(now + 200);
     return next;
   }
 
@@ -1003,14 +1110,26 @@ export class CampaignAgentCore {
     return this.saveState(next);
   }
 
-  /** Execute one autonomous turn (invoked by DO `alarm()`). Enforces all caps before & after. */
+  /** Execute one autonomous turn (invoked by DO `alarm()`). Serialized and enforces all caps before & after. */
   async step(): Promise<CampaignAgentState | null> {
+    if (this.turnInFlight) {
+      return this.getState();
+    }
+    this.turnInFlight = true;
+    try {
+      return await this.runStepInner();
+    } finally {
+      this.turnInFlight = false;
+    }
+  }
+
+  private async runStepInner(): Promise<CampaignAgentState | null> {
     let state = await this.getState();
     if (!state || state.status !== "running") return state;
 
     const now = this.now();
-    // 1. Enforce hard wall-clock, budget, and iteration caps BEFORE spending tokens.
-    if (now - state.startedAt >= state.durationMs) {
+    // 1. Enforce hard wall-clock (excluding paused time), budget, and iteration caps BEFORE spending tokens.
+    if (effectiveElapsedMs(state, now) >= state.durationMs) {
       await this.storage.deleteAlarm();
       state = {
         ...state,
@@ -1020,7 +1139,7 @@ export class CampaignAgentCore {
         summary: `Wall-clock cap reached (${Math.round(state.durationMs / 60_000)}m).`,
       };
       await this.appendLog(state.campaignId, "warn", state.summary!);
-      return this.saveState(state);
+      return this.commitTurnState(state, null);
     }
     if (state.budgetUsd !== null && state.spentUsd >= state.budgetUsd) {
       await this.storage.deleteAlarm();
@@ -1032,7 +1151,7 @@ export class CampaignAgentCore {
         summary: `Budget cap reached ($${state.spentUsd.toFixed(4)} / $${state.budgetUsd.toFixed(2)}).`,
       };
       await this.appendLog(state.campaignId, "warn", state.summary!);
-      return this.saveState(state);
+      return this.commitTurnState(state, null);
     }
     const totalTokensSoFar = state.inputTokens + state.outputTokens;
     if (state.maxTokensTotal !== null && totalTokensSoFar >= state.maxTokensTotal) {
@@ -1045,7 +1164,7 @@ export class CampaignAgentCore {
         summary: `Token cap reached (${totalTokensSoFar.toLocaleString()} / ${state.maxTokensTotal.toLocaleString()} tokens).`,
       };
       await this.appendLog(state.campaignId, "warn", state.summary!);
-      return this.saveState(state);
+      return this.commitTurnState(state, null);
     }
     if (state.iteration >= state.maxIterations) {
       await this.storage.deleteAlarm();
@@ -1057,7 +1176,7 @@ export class CampaignAgentCore {
         summary: `Completed max iterations (${state.maxIterations}). Verified ${state.findingsVerified} finding(s).`,
       };
       await this.appendLog(state.campaignId, "info", state.summary!);
-      return this.saveState(state);
+      return this.commitTurnState(state, null);
     }
 
     // 1b. Respect shared account-wide inference cooldown BEFORE calling AI or waking any container.
@@ -1065,7 +1184,7 @@ export class CampaignAgentCore {
       const cooldownUntil = await this.tools.getInferenceCooldown().catch(() => 0);
       if (cooldownUntil > now) {
         const waitMs = Math.min(RATE_LIMIT_MAX_DELAY_MS, cooldownUntil - now + 1_000);
-        const deadline = state.startedAt + state.durationMs;
+        const deadline = state.startedAt + state.durationMs + (state.pausedDurationMs ?? 0);
         if (now + waitMs >= deadline) {
           await this.storage.deleteAlarm();
           state = {
@@ -1076,7 +1195,7 @@ export class CampaignAgentCore {
             summary: `Wall-clock cap reached during inference cooldown (${Math.round(state.durationMs / 60_000)}m).`,
           };
           await this.appendLog(state.campaignId, "warn", state.summary!);
-          return this.saveState(state);
+          return this.commitTurnState(state, null);
         }
         const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
         await this.appendLog(
@@ -1089,9 +1208,7 @@ export class CampaignAgentCore {
           updatedAt: now,
           lastError: `Inference cooldown — retrying in ${waitSec}s`,
         };
-        await this.saveState(state);
-        await this.storage.setAlarm(now + waitMs);
-        return state;
+        return this.commitTurnState(state, now + waitMs);
       }
     }
 
@@ -1162,7 +1279,7 @@ export class CampaignAgentCore {
           const backoffMs = computeRateLimitBackoffMs(attempt, msg, state.campaignId);
           const untilMs = this.now() + backoffMs;
           await this.tools.recordInferenceCooldown?.(untilMs, msg).catch(() => undefined);
-          const deadline = state.startedAt + state.durationMs;
+          const deadline = state.startedAt + state.durationMs + (state.pausedDurationMs ?? 0);
           if (untilMs >= deadline) {
             await this.storage.deleteAlarm();
             state = {
@@ -1173,7 +1290,7 @@ export class CampaignAgentCore {
               summary: `Wall-clock cap reached after rate limit (${msg.slice(0, 120)}).`,
             };
             await this.appendLog(state.campaignId, "warn", state.summary!);
-            return this.saveState(state);
+            return this.commitTurnState(state, null);
           }
           const waitSec = Math.max(1, Math.ceil(backoffMs / 1000));
           await this.appendLog(
@@ -1186,20 +1303,21 @@ export class CampaignAgentCore {
             updatedAt: this.now(),
             lastError: `Rate limited — retrying in ${waitSec}s (${attempt}/${RATE_LIMIT_MAX_CONSECUTIVE})`,
           };
-          await this.saveState(state);
-          await this.storage.setAlarm(untilMs);
-          return state;
+          return this.commitTurnState(state, untilMs);
         }
       }
       await this.appendLog(state.campaignId, "error", `AI binding call failed: ${msg}`);
       await this.storage.deleteAlarm();
+      const errNow = this.now();
       state = {
         ...state,
         status: "paused",
-        updatedAt: this.now(),
+        pausedAt: errNow,
+        pausedDurationMs: state.pausedDurationMs ?? 0,
+        updatedAt: errNow,
         lastError: msg.slice(0, 500),
       };
-      return this.saveState(state);
+      return this.commitTurnState(state, null);
     }
 
     const inTok = turn.inputTokens || Math.ceil(JSON.stringify(messages).length / 4);
@@ -1218,6 +1336,15 @@ export class CampaignAgentCore {
       lastError: undefined,
     };
 
+    // Re-check persisted status immediately after AI call so pause/stop aborts before running tools.
+    const postAiPersisted = await this.getState();
+    if (
+      postAiPersisted &&
+      (postAiPersisted.status === "paused" || postAiPersisted.status === "cancelled")
+    ) {
+      return this.commitTurnState(state, null);
+    }
+
     if (turn.content && turn.content.trim()) {
       await this.appendLog(
         state.campaignId,
@@ -1226,13 +1353,23 @@ export class CampaignAgentCore {
       );
     }
 
+    // Cap executed tool_calls per turn to prevent unbounded tool bursts.
+    const cappedToolCalls = turn.toolCalls.slice(0, MAX_TOOL_CALLS_PER_TURN);
+    if (turn.toolCalls.length > MAX_TOOL_CALLS_PER_TURN) {
+      await this.appendLog(
+        state.campaignId,
+        "warn",
+        `Capped ${turn.toolCalls.length} tool_calls to ${MAX_TOOL_CALLS_PER_TURN} for this turn.`,
+      );
+    }
+
     // Workers AI requires `content` to always be a string (never `null`), even on tool_calls turns.
     const assistantMsg: CampaignAgentMessage = {
       role: "assistant",
       content: turn.content ?? "",
-      ...(turn.toolCalls.length > 0
+      ...(cappedToolCalls.length > 0
         ? {
-            tool_calls: turn.toolCalls.map((tc) => ({
+            tool_calls: cappedToolCalls.map((tc) => ({
               id: tc.id,
               type: "function" as const,
               function: { name: tc.name, arguments: tc.argumentsRaw },
@@ -1243,24 +1380,66 @@ export class CampaignAgentCore {
     const nextMessages: CampaignAgentMessage[] = [...messages, assistantMsg];
 
     // If model emitted no tool calls, nudge it once or conclude if it explicitly said done.
-    if (turn.toolCalls.length === 0) {
+    if (cappedToolCalls.length === 0) {
       nextMessages.push({
         role: "user",
         content:
           "Use your tools to continue inspecting code, running tests, submitting verified findings, or call finish_campaign if you are done.",
       });
       await this.storage.put("messages", compactMessages(nextMessages, memory));
-      await this.saveState(state);
-      await this.storage.setAlarm(this.now() + STEP_ALARM_DELAY_MS);
-      return state;
+      return this.commitTurnState(state, this.now() + STEP_ALARM_DELAY_MS);
     }
 
-    // 3. Execute each requested tool call (all strictly sandboxed, zero push/PR authority).
+    // 3. Execute each requested tool call (strictly bounded, re-checking pause/budget/time between calls).
     let finishedSummary: string | null = null;
+    let abortedEarlyReason: string | null = null;
     const filesRead = [...memory.filesRead];
     const commandsRun = [...memory.commandsRun];
     let probesRun = memory.probesRun;
-    for (const tc of turn.toolCalls) {
+    for (const tc of cappedToolCalls) {
+      if (abortedEarlyReason) {
+        nextMessages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          name: tc.name,
+          content: JSON.stringify({ error: `Skipped: ${abortedEarlyReason}` }),
+        });
+        continue;
+      }
+
+      // Check persisted status, wall-clock, and budget BEFORE each tool call.
+      const midPersisted = await this.getState();
+      if (midPersisted && (midPersisted.status === "paused" || midPersisted.status === "cancelled")) {
+        abortedEarlyReason = `campaign ${midPersisted.status}`;
+        nextMessages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          name: tc.name,
+          content: JSON.stringify({ error: `Skipped: ${abortedEarlyReason}` }),
+        });
+        continue;
+      }
+      if (effectiveElapsedMs(state, this.now()) >= state.durationMs) {
+        abortedEarlyReason = "wall-clock duration cap reached";
+        nextMessages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          name: tc.name,
+          content: JSON.stringify({ error: `Skipped: ${abortedEarlyReason}` }),
+        });
+        continue;
+      }
+      if (state.budgetUsd !== null && state.spentUsd >= state.budgetUsd) {
+        abortedEarlyReason = "budget cap reached";
+        nextMessages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          name: tc.name,
+          content: JSON.stringify({ error: `Skipped: ${abortedEarlyReason}` }),
+        });
+        continue;
+      }
+
       let args: Record<string, unknown> = {};
       try {
         args = tc.argumentsRaw ? (JSON.parse(tc.argumentsRaw) as Record<string, unknown>) : {};
@@ -1507,10 +1686,22 @@ export class CampaignAgentCore {
         summary: finishedSummary,
       };
       await this.appendLog(state.campaignId, "info", `Campaign completed: ${finishedSummary}`);
-      return this.saveState(state);
+      return this.commitTurnState(state, null);
     }
 
     // Re-check caps after tool execution before scheduling next alarm.
+    if (effectiveElapsedMs(state, this.now()) >= state.durationMs) {
+      await this.storage.deleteAlarm();
+      state = {
+        ...state,
+        status: "time_expired",
+        updatedAt: this.now(),
+        finishedAt: this.now(),
+        summary: `Wall-clock cap reached (${Math.round(state.durationMs / 60_000)}m).`,
+      };
+      await this.appendLog(state.campaignId, "warn", state.summary!);
+      return this.commitTurnState(state, null);
+    }
     if (state.budgetUsd !== null && state.spentUsd >= state.budgetUsd) {
       await this.storage.deleteAlarm();
       state = {
@@ -1521,7 +1712,7 @@ export class CampaignAgentCore {
         summary: `Budget cap reached ($${state.spentUsd.toFixed(4)} / $${state.budgetUsd.toFixed(2)}).`,
       };
       await this.appendLog(state.campaignId, "warn", state.summary!);
-      return this.saveState(state);
+      return this.commitTurnState(state, null);
     }
     const postTokens = state.inputTokens + state.outputTokens;
     if (state.maxTokensTotal !== null && postTokens >= state.maxTokensTotal) {
@@ -1534,11 +1725,9 @@ export class CampaignAgentCore {
         summary: `Token cap reached (${postTokens.toLocaleString()} / ${state.maxTokensTotal.toLocaleString()} tokens).`,
       };
       await this.appendLog(state.campaignId, "warn", state.summary!);
-      return this.saveState(state);
+      return this.commitTurnState(state, null);
     }
 
-    await this.saveState(state);
-    await this.storage.setAlarm(this.now() + STEP_ALARM_DELAY_MS);
-    return state;
+    return this.commitTurnState(state, this.now() + STEP_ALARM_DELAY_MS);
   }
 }

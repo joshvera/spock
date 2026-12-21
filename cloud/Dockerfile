@@ -47,15 +47,18 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates \
       python3 \
+      tini \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --system --uid 10001 --create-home spock \
  && mkdir -p /opt/spock-runner /var/cache/spock-artifacts /var/cache/spock-snapshots /tmp/spock-jobs \
- && chown -R spock:spock /opt/spock-runner /var/cache/spock-artifacts /var/cache/spock-snapshots /tmp/spock-jobs
+ && chown root:root /opt/spock-runner \
+ && chmod 0755 /opt/spock-runner \
+ && chown -R spock:spock /var/cache/spock-artifacts /var/cache/spock-snapshots /tmp/spock-jobs
 
 COPY --from=builder-cli /usr/local/bin/spock /usr/local/bin/spock
 COPY --from=builder-dst /usr/local/bin/spock-dst-wasm /usr/local/bin/spock-dst-wasm
-COPY cloud/runner/server.mjs /opt/spock-runner/server.mjs
+COPY --chmod=0644 cloud/runner/server.mjs /opt/spock-runner/server.mjs
 
 USER spock
 WORKDIR /tmp/spock-jobs
@@ -72,4 +75,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=2s --start-period=5s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:8080/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "/opt/spock-runner/server.mjs"]

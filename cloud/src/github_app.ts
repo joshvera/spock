@@ -181,11 +181,67 @@ export async function verifyGithubWebhookSignature(
 
 const installationTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
 
-async function ghFetch<T>(
+const SAFE_GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+export function assertValidGithubRepo(repo: string): string {
+  if (typeof repo !== "string" || !SAFE_GITHUB_REPO_RE.test(repo)) {
+    throw new Error(`Invalid GitHub repository identifier: ${String(repo)}`);
+  }
+  const [owner, name] = repo.split("/");
+  if (!owner || !name || owner === "." || owner === ".." || name === "." || name === "..") {
+    throw new Error(`Invalid GitHub repository identifier: ${repo}`);
+  }
+  return repo;
+}
+
+function encodeGithubPath(p: string): string {
+  return p.split("/").map(encodeURIComponent).join("/");
+}
+
+function ensureFixPrefix(title: string): string {
+  const trimmed = title.trim();
+  return /^fix(?:\([^)]*\))?:/i.test(trimmed) ? trimmed : `fix: ${trimmed}`;
+}
+
+function parseNextLinkUrl(linkHeader: string | null): string | null {
+  if (!linkHeader) return null;
+  const m = /<([^>]+)>;\s*rel="next"/i.exec(linkHeader);
+  if (!m) return null;
+  try {
+    const parsed = new URL(m[1]);
+    if (parsed.protocol !== "https:" || parsed.hostname !== "api.github.com") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function parseRateLimitWaitSec(res: Response): number | null {
+  const retryAfter = res.headers.get("retry-after");
+  if (retryAfter && /^\d+$/.test(retryAfter.trim())) {
+    return Math.max(1, Number(retryAfter.trim()));
+  }
+  const remaining = res.headers.get("x-ratelimit-remaining");
+  const reset = res.headers.get("x-ratelimit-reset");
+  if (remaining === "0" && reset && /^\d+$/.test(reset.trim())) {
+    return Math.max(1, Math.ceil(Number(reset.trim()) - Date.now() / 1000));
+  }
+  return null;
+}
+
+interface GhFetchMeta<T> {
+  readonly data: T;
+  readonly nextUrl: string | null;
+  readonly rateLimitRemaining: number | null;
+}
+
+async function ghFetchWithMeta<T>(
   url: string,
   token: string,
   opts?: { method?: string; body?: unknown; fetchImpl?: typeof fetch; accept?: string },
-): Promise<T> {
+): Promise<GhFetchMeta<T>> {
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const res = await fetchImpl(url, {
     method: opts?.method ?? "GET",
@@ -201,10 +257,48 @@ async function ghFetch<T>(
   });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`GitHub API ${opts?.method ?? "GET"} ${url} failed (${res.status}): ${text.slice(0, 400)}`);
+    const waitSec = res.status === 429 || res.status === 403 ? parseRateLimitWaitSec(res) : null;
+    const rateNote = waitSec !== null ? ` [rate-limited, retry-after ${waitSec}s]` : "";
+    const err = new Error(
+      `GitHub API ${opts?.method ?? "GET"} ${url} failed (${res.status})${rateNote}: ${text.slice(0, 400)}`,
+    ) as Error & { status?: number; retryAfterSec?: number };
+    err.status = res.status;
+    if (waitSec !== null) err.retryAfterSec = waitSec;
+    throw err;
   }
-  if (!text) return {} as T;
-  return JSON.parse(text) as T;
+  const remHeader = res.headers.get("x-ratelimit-remaining");
+  const rateLimitRemaining = remHeader !== null && /^\d+$/.test(remHeader) ? Number(remHeader) : null;
+  const nextUrl = parseNextLinkUrl(res.headers.get("link"));
+  if (!text) return { data: {} as T, nextUrl, rateLimitRemaining };
+  return { data: JSON.parse(text) as T, nextUrl, rateLimitRemaining };
+}
+
+async function ghFetch<T>(
+  url: string,
+  token: string,
+  opts?: { method?: string; body?: unknown; fetchImpl?: typeof fetch; accept?: string },
+): Promise<T> {
+  const res = await ghFetchWithMeta<T>(url, token, opts);
+  return res.data;
+}
+
+async function ghFetchAllPages<T>(
+  initialUrl: string,
+  token: string,
+  opts?: { fetchImpl?: typeof fetch; maxPages?: number; extract?: (page: unknown) => T[] },
+): Promise<T[]> {
+  const maxPages = opts?.maxPages ?? 10;
+  const extract = opts?.extract ?? ((p: unknown) => (Array.isArray(p) ? (p as T[]) : []));
+  const out: T[] = [];
+  let url: string | null = initialUrl;
+  for (let page = 0; page < maxPages && url; page++) {
+    const res: GhFetchMeta<unknown> = await ghFetchWithMeta<unknown>(url, token, {
+      fetchImpl: opts?.fetchImpl,
+    });
+    out.push(...extract(res.data));
+    url = res.nextUrl;
+  }
+  return out;
 }
 
 /** Look up the GitHub App installation ID for `owner/repo` (null if not installed). */
@@ -212,6 +306,7 @@ export async function findRepoInstallationId(
   cfg: GithubAppConfig,
   repo: string,
 ): Promise<number | null> {
+  assertValidGithubRepo(repo);
   const jwt = await signGithubAppJwt(cfg.appId, cfg.privateKeyPem);
   const fetchImpl = cfg.fetchImpl ?? fetch;
   const res = await fetchImpl(`https://api.github.com/repos/${repo}/installation`, {
@@ -264,6 +359,7 @@ export async function createPrivateGhsaDraft(
   },
   fetchImpl?: typeof fetch,
 ): Promise<{ ghsaId: string; htmlUrl: string }> {
+  assertValidGithubRepo(repo);
   const out = await ghFetch<{ ghsa_id: string; html_url: string }>(
     `https://api.github.com/repos/${repo}/security-advisories`,
     token,
@@ -288,6 +384,7 @@ export async function createGithubIssue(
   payload: { readonly title: string; readonly body: string; readonly labels?: readonly string[] },
   fetchImpl?: typeof fetch,
 ): Promise<{ number: number; htmlUrl: string }> {
+  assertValidGithubRepo(repo);
   const out = await ghFetch<{ number: number; html_url: string }>(
     `https://api.github.com/repos/${repo}/issues`,
     token,
@@ -307,7 +404,7 @@ export async function createGithubIssue(
 /** Apply a single-file unified diff patch cleanly to `originalText` (empty string for new files). */
 export function applySingleFileUnifiedDiff(originalText: string, filePatch: string): string {
   const patchLines = filePatch.replace(/\r\n/g, "\n").split("\n");
-  const hasHunks = patchLines.some((l) => l.startsWith("@@ "));
+  const hasHunks = patchLines.some((l) => /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(l));
   if (!hasHunks) return originalText;
 
   const hadTrailingNewline = originalText.endsWith("\n");
@@ -319,7 +416,7 @@ export function applySingleFileUnifiedDiff(originalText: string, filePatch: stri
   const result: string[] = [];
   let origIdx = 0;
   let i = 0;
-  let newFileNoTrailingNewline = false;
+  let newFileHasTrailingNewline = true;
 
   while (i < patchLines.length) {
     const line = patchLines[i];
@@ -329,21 +426,30 @@ export function applySingleFileUnifiedDiff(originalText: string, filePatch: stri
       continue;
     }
     const oldStart = Number(m[1]);
+    let oldRemaining = m[2] !== undefined ? Number(m[2]) : 1;
+    let newRemaining = m[4] !== undefined ? Number(m[4]) : 1;
     const targetOrigIdx = oldStart === 0 ? 0 : oldStart - 1;
     while (origIdx < targetOrigIdx && origIdx < origLines.length) {
       result.push(origLines[origIdx++]);
     }
     i++;
-    while (i < patchLines.length && !patchLines[i].startsWith("@@ ") && !patchLines[i].startsWith("diff --git ")) {
+    let lastOp: "+" | "-" | " " | null = null;
+    while (i < patchLines.length && (oldRemaining > 0 || newRemaining > 0 || patchLines[i] === "\\ No newline at end of file")) {
       const h = patchLines[i];
       if (h === "\\ No newline at end of file") {
-        newFileNoTrailingNewline = true;
+        // Only suppress trailing newline in output if the preceding line belonged to the new file ('+' or ' ').
+        if (lastOp === "+" || lastOp === " ") {
+          newFileHasTrailingNewline = false;
+        }
         i++;
         continue;
       }
-      if (h.startsWith("+")) {
+      if (h.startsWith("+") && newRemaining > 0) {
         result.push(h.slice(1));
-      } else if (h.startsWith("-")) {
+        newRemaining -= 1;
+        lastOp = "+";
+        newFileHasTrailingNewline = true;
+      } else if (h.startsWith("-") && oldRemaining > 0) {
         const expected = h.slice(1);
         const actual = origLines[origIdx];
         if (actual !== expected) {
@@ -352,8 +458,10 @@ export function applySingleFileUnifiedDiff(originalText: string, filePatch: stri
           );
         }
         origIdx++;
-      } else if (h.startsWith(" ")) {
-        const expected = h.slice(1);
+        oldRemaining -= 1;
+        lastOp = "-";
+      } else if ((h.startsWith(" ") || h === "") && oldRemaining > 0 && newRemaining > 0) {
+        const expected = h.startsWith(" ") ? h.slice(1) : "";
         const actual = origLines[origIdx];
         if (actual !== expected) {
           throw new Error(
@@ -362,40 +470,88 @@ export function applySingleFileUnifiedDiff(originalText: string, filePatch: stri
         }
         result.push(actual);
         origIdx++;
-      } else if (h === "" && i === patchLines.length - 1) {
-        // trailing split empty line
+        oldRemaining -= 1;
+        newRemaining -= 1;
+        lastOp = " ";
+        newFileHasTrailingNewline = true;
+      } else {
+        break;
       }
       i++;
     }
   }
 
+  const untouchedTail = origIdx < origLines.length;
   while (origIdx < origLines.length) {
     result.push(origLines[origIdx++]);
   }
   if (result.length === 0) return "";
-  return newFileNoTrailingNewline ? result.join("\n") : `${result.join("\n")}\n`;
+  const finalTrailingNewline = untouchedTail ? hadTrailingNewline : newFileHasTrailingNewline;
+  return finalTrailingNewline ? `${result.join("\n")}\n` : result.join("\n");
 }
 
 export interface FilePatchSection {
   readonly path: string;
   readonly isDelete: boolean;
   readonly isNew: boolean;
+  readonly mode?: "100644" | "100755";
   readonly patchText: string;
 }
 
-/** Split a multi-file unified git diff into per-file sections. */
+/** Split a multi-file unified git diff into per-file sections (hunk-count aware). */
 export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
   const lines = patchText.replace(/\r\n/g, "\n").split("\n");
   const sections: FilePatchSection[] = [];
   let curLines: string[] = [];
+  let oldRemaining = 0;
+  let newRemaining = 0;
 
   const flush = () => {
     if (curLines.length === 0) return;
     let oldPath = "";
     let newPath = "";
+    let mode: "100644" | "100755" | undefined;
+    let inHunkOld = 0;
+    let inHunkNew = 0;
     for (const l of curLines) {
-      if (l.startsWith("--- ")) oldPath = (l.slice(4).split("\t")[0] ?? "").trim().replace(/^"|"$/g, "");
-      if (l.startsWith("+++ ")) newPath = (l.slice(4).split("\t")[0] ?? "").trim().replace(/^"|"$/g, "");
+      if (inHunkOld > 0 || inHunkNew > 0) {
+        if (l === "\\ No newline at end of file") continue;
+        if (l.startsWith("+") && inHunkNew > 0) {
+          inHunkNew -= 1;
+          continue;
+        }
+        if (l.startsWith("-") && inHunkOld > 0) {
+          inHunkOld -= 1;
+          continue;
+        }
+        if ((l.startsWith(" ") || l === "") && inHunkOld > 0 && inHunkNew > 0) {
+          inHunkOld -= 1;
+          inHunkNew -= 1;
+          continue;
+        }
+        inHunkOld = 0;
+        inHunkNew = 0;
+      }
+      const hm = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(l);
+      if (hm) {
+        inHunkOld = hm[2] !== undefined ? Number(hm[2]) : 1;
+        inHunkNew = hm[4] !== undefined ? Number(hm[4]) : 1;
+        continue;
+      }
+      if (l.startsWith("--- ")) {
+        oldPath = (l.slice(4).split("\t")[0] ?? "").trim().replace(/^"|"$/g, "");
+      } else if (l.startsWith("+++ ")) {
+        newPath = (l.slice(4).split("\t")[0] ?? "").trim().replace(/^"|"$/g, "");
+      } else if (l.startsWith("new file mode 100755") || l.startsWith("new mode 100755")) {
+        mode = "100755";
+      } else if (l.startsWith("new file mode 100644") || l.startsWith("new mode 100644")) {
+        mode = "100644";
+      } else {
+        const idxMode = /^index\s+[0-9a-f]+\.\.[0-9a-f]+\s+(100644|100755)\b/.exec(l);
+        if (idxMode && !mode) {
+          mode = idxMode[1] as "100644" | "100755";
+        }
+      }
     }
     const isDelete = newPath === "/dev/null";
     const isNew = oldPath === "/dev/null";
@@ -406,6 +562,7 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
         path: cleanPath,
         isDelete,
         isNew,
+        ...(mode ? { mode } : {}),
         patchText: curLines.join("\n"),
       });
     }
@@ -413,6 +570,35 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
   };
 
   for (const line of lines) {
+    if (oldRemaining > 0 || newRemaining > 0) {
+      curLines.push(line);
+      if (line === "\\ No newline at end of file") continue;
+      if (line.startsWith("+") && newRemaining > 0) {
+        newRemaining -= 1;
+        continue;
+      }
+      if (line.startsWith("-") && oldRemaining > 0) {
+        oldRemaining -= 1;
+        continue;
+      }
+      if ((line.startsWith(" ") || line === "") && oldRemaining > 0 && newRemaining > 0) {
+        oldRemaining -= 1;
+        newRemaining -= 1;
+        continue;
+      }
+      // Line didn't match hunk content; reprocess as non-hunk header.
+      curLines.pop();
+      oldRemaining = 0;
+      newRemaining = 0;
+    }
+
+    const hm = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hm) {
+      oldRemaining = hm[2] !== undefined ? Number(hm[2]) : 1;
+      newRemaining = hm[4] !== undefined ? Number(hm[4]) : 1;
+      curLines.push(line);
+      continue;
+    }
     if (line.startsWith("diff --git ")) {
       flush();
       curLines.push(line);
@@ -431,9 +617,10 @@ async function fetchRepoFileAtRef(
   ref: string,
   fetchImpl?: typeof fetch,
 ): Promise<string> {
+  assertValidGithubRepo(repo);
   const fn = fetchImpl ?? fetch;
   const res = await fn(
-    `https://api.github.com/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`,
+    `https://api.github.com/repos/${repo}/contents/${encodeGithubPath(path)}?ref=${encodeURIComponent(ref)}`,
     {
       headers: {
         accept: "application/vnd.github.raw+json",
@@ -450,6 +637,30 @@ async function fetchRepoFileAtRef(
   return res.text();
 }
 
+async function fetchExistingTreeModes(
+  token: string,
+  repo: string,
+  treeSha: string,
+  fetchImpl?: typeof fetch,
+): Promise<Map<string, "100644" | "100755">> {
+  const modes = new Map<string, "100644" | "100755">();
+  try {
+    const res = await ghFetch<{ tree?: Array<{ path?: string; mode?: string }> }>(
+      `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`,
+      token,
+      { fetchImpl },
+    );
+    for (const entry of res.tree ?? []) {
+      if (entry.path && (entry.mode === "100644" || entry.mode === "100755")) {
+        modes.set(entry.path, entry.mode);
+      }
+    }
+  } catch {
+    // Best-effort fallback if tree lookup is unavailable in minimal mocks.
+  }
+  return modes;
+}
+
 async function createCommitFromPatch(
   token: string,
   repo: string,
@@ -459,10 +670,16 @@ async function createCommitFromPatch(
   message: string,
   fetchImpl?: typeof fetch,
 ): Promise<{ commitSha: string; treeSha: string }> {
+  assertValidGithubRepo(repo);
   const sections = splitUnifiedDiffByFile(patchText);
   if (sections.length === 0) throw new Error("Empty unified diff for GitHub commit");
 
-  const treeEntries: Array<{ path: string; mode: "100644"; type: "blob"; sha: string | null }> = [];
+  const needsExistingModes = sections.some((s) => !s.isDelete && !s.isNew && !s.mode);
+  const existingModes = needsExistingModes
+    ? await fetchExistingTreeModes(token, repo, parentTreeSha, fetchImpl)
+    : new Map<string, "100644" | "100755">();
+
+  const treeEntries: Array<{ path: string; mode: "100644" | "100755"; type: "blob"; sha: string | null }> = [];
   for (const sec of sections) {
     if (sec.isDelete) {
       treeEntries.push({ path: sec.path, mode: "100644", type: "blob", sha: null });
@@ -477,7 +694,8 @@ async function createCommitFromPatch(
       token,
       { method: "POST", fetchImpl, body: { content: updatedText, encoding: "utf-8" } },
     );
-    treeEntries.push({ path: sec.path, mode: "100644", type: "blob", sha: blob.sha });
+    const fileMode: "100644" | "100755" = sec.mode ?? existingModes.get(sec.path) ?? "100644";
+    treeEntries.push({ path: sec.path, mode: fileMode, type: "blob", sha: blob.sha });
   }
 
   const tree = await ghFetch<{ sha: string }>(
@@ -534,8 +752,9 @@ export async function createTwoCommitBranchAndPr(
   readonly commit1Sha: string;
   readonly commit2Sha: string;
 }> {
+  assertValidGithubRepo(repo);
   const baseCommit = await ghFetch<{ sha: string; tree: { sha: string } }>(
-    `https://api.github.com/repos/${repo}/git/commits/${opts.baseSha}`,
+    `https://api.github.com/repos/${repo}/git/commits/${encodeURIComponent(opts.baseSha)}`,
     token,
     { fetchImpl: opts.fetchImpl },
   );
@@ -555,7 +774,7 @@ export async function createTwoCommitBranchAndPr(
     c1.commitSha,
     c1.treeSha,
     opts.fixPatch,
-    `fix: ${opts.title}`,
+    ensureFixPrefix(opts.title),
     opts.fetchImpl,
   );
 
@@ -594,13 +813,14 @@ export async function createTwoCommitBranchAndPr(
   };
 }
 
-/** Fetch live PR reviews, inline review comments, issue comments, and check runs for `PrShepherd`. */
+/** Fetch live PR reviews, inline review comments, issue comments, and check runs for `PrShepherd` (paginated). */
 export async function fetchPrFeedbackSnapshot(
   token: string,
   repo: string,
   prNumber: number,
   fetchImpl?: typeof fetch,
 ): Promise<GithubPrFeedbackSnapshot> {
+  assertValidGithubRepo(repo);
   const pr = await ghFetch<{
     state: "open" | "closed";
     merged?: boolean;
@@ -608,55 +828,55 @@ export async function fetchPrFeedbackSnapshot(
     base: { ref: string };
   }>(`https://api.github.com/repos/${repo}/pulls/${prNumber}`, token, { fetchImpl });
 
-  const [reviews, reviewComments, issueComments, checks] = await Promise.all([
-    ghFetch<
-      Array<{
-        id: number;
-        user?: { login?: string };
-        state?: string;
-        body?: string;
-        submitted_at?: string;
-      }>
-    >(`https://api.github.com/repos/${repo}/pulls/${prNumber}/reviews?per_page=100`, token, {
+  const [reviews, reviewComments, issueComments, checkRuns] = await Promise.all([
+    ghFetchAllPages<{
+      id: number;
+      user?: { login?: string };
+      state?: string;
+      body?: string;
+      submitted_at?: string;
+    }>(`https://api.github.com/repos/${repo}/pulls/${prNumber}/reviews?per_page=100`, token, {
       fetchImpl,
     }),
-    ghFetch<
-      Array<{
-        id: number;
-        user?: { login?: string };
-        path?: string;
-        line?: number | null;
-        original_line?: number | null;
-        body?: string;
-        diff_hunk?: string;
-        created_at?: string;
-        in_reply_to_id?: number;
-      }>
-    >(`https://api.github.com/repos/${repo}/pulls/${prNumber}/comments?per_page=100`, token, {
+    ghFetchAllPages<{
+      id: number;
+      user?: { login?: string };
+      path?: string;
+      line?: number | null;
+      original_line?: number | null;
+      body?: string;
+      diff_hunk?: string;
+      created_at?: string;
+      in_reply_to_id?: number;
+    }>(`https://api.github.com/repos/${repo}/pulls/${prNumber}/comments?per_page=100`, token, {
       fetchImpl,
     }),
-    ghFetch<
-      Array<{
-        id: number;
-        user?: { login?: string };
-        body?: string;
-        created_at?: string;
-      }>
-    >(`https://api.github.com/repos/${repo}/issues/${prNumber}/comments?per_page=100`, token, {
+    ghFetchAllPages<{
+      id: number;
+      user?: { login?: string };
+      body?: string;
+      created_at?: string;
+    }>(`https://api.github.com/repos/${repo}/issues/${prNumber}/comments?per_page=100`, token, {
       fetchImpl,
     }),
-    ghFetch<{
-      check_runs?: Array<{
-        id: number;
-        name?: string;
-        status?: string;
-        conclusion?: string | null;
-        html_url?: string;
-        output?: { title?: string; summary?: string };
-      }>;
-    }>(`https://api.github.com/repos/${repo}/commits/${pr.head.sha}/check-runs?per_page=100`, token, {
-      fetchImpl,
-    }),
+    ghFetchAllPages<{
+      id: number;
+      name?: string;
+      status?: string;
+      conclusion?: string | null;
+      html_url?: string;
+      output?: { title?: string; summary?: string };
+    }>(
+      `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(pr.head.sha)}/check-runs?per_page=100`,
+      token,
+      {
+        fetchImpl,
+        extract: (page) => {
+          const obj = page as { check_runs?: unknown[] };
+          return Array.isArray(obj?.check_runs) ? (obj.check_runs as never[]) : [];
+        },
+      },
+    ),
   ]);
 
   return {
@@ -688,7 +908,7 @@ export async function fetchPrFeedbackSnapshot(
       body: c.body ?? "",
       createdAt: c.created_at ?? "",
     })),
-    checkRuns: (checks.check_runs ?? []).map((cr) => ({
+    checkRuns: checkRuns.map((cr) => ({
       id: cr.id,
       name: cr.name ?? "",
       status: cr.status ?? "",
@@ -710,8 +930,9 @@ export async function pushFollowupCommitToBranch(
   message: string,
   fetchImpl?: typeof fetch,
 ): Promise<{ commitSha: string }> {
+  assertValidGithubRepo(repo);
   const headCommit = await ghFetch<{ sha: string; tree: { sha: string } }>(
-    `https://api.github.com/repos/${repo}/git/commits/${headSha}`,
+    `https://api.github.com/repos/${repo}/git/commits/${encodeURIComponent(headSha)}`,
     token,
     { fetchImpl },
   );
@@ -725,7 +946,7 @@ export async function pushFollowupCommitToBranch(
     fetchImpl,
   );
   await ghFetch(
-    `https://api.github.com/repos/${repo}/git/refs/heads/${branchName}`,
+    `https://api.github.com/repos/${repo}/git/refs/heads/${encodeGithubPath(branchName)}`,
     token,
     { method: "PATCH", fetchImpl, body: { sha: next.commitSha, force: false } },
   );
@@ -741,6 +962,7 @@ export async function replyToPrFeedback(
   replyToCommentId?: number,
   fetchImpl?: typeof fetch,
 ): Promise<void> {
+  assertValidGithubRepo(repo);
   if (replyToCommentId) {
     await ghFetch(
       `https://api.github.com/repos/${repo}/pulls/${prNumber}/comments/${replyToCommentId}/replies`,
@@ -856,7 +1078,7 @@ export async function fetchGithubUserMaintainedRepos(
         const list = rr.repositories ?? [];
         for (const r of list) {
           const isAdmin = Boolean(r.permissions?.admin);
-          const isMaintain = Boolean(r.permissions?.maintain || r.permissions?.push);
+          const isMaintain = Boolean(r.permissions?.maintain);
           if (!isAdmin && !isMaintain) continue;
           const org = r.owner?.login ?? r.full_name.split("/")[0] ?? "";
           byRepo.set(r.full_name.toLowerCase(), {

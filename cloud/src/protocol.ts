@@ -225,14 +225,21 @@ export function partitionSeeds(
   requestedShards: number,
   maxInstances: number | null = null,
 ): SeedShard[] {
-  const total = seedEnd - seedStart;
-  if (total <= 0) return [];
-  const cap = maxInstances !== null && maxInstances > 0 ? maxInstances : total;
-  const count = Math.max(1, Math.min(total, requestedShards, cap));
+  const start = Number.isFinite(seedStart) ? Math.floor(seedStart) : 0;
+  const end = Number.isFinite(seedEnd) ? Math.floor(seedEnd) : 0;
+  const total = end - start;
+  if (!Number.isFinite(total) || total <= 0) return [];
+  const reqShards =
+    Number.isFinite(requestedShards) && requestedShards >= 1 ? Math.floor(requestedShards) : 1;
+  const cap =
+    maxInstances !== null && Number.isFinite(maxInstances) && maxInstances > 0
+      ? Math.floor(maxInstances)
+      : total;
+  const count = Math.max(1, Math.min(total, reqShards, cap));
   const base = Math.floor(total / count);
   const rem = total % count;
   const shards: SeedShard[] = [];
-  let cursor = seedStart;
+  let cursor = start;
   for (let i = 0; i < count; i++) {
     const size = base + (i < rem ? 1 : 0);
     shards.push({ index: i, seed_start: cursor, seed_end: cursor + size });
@@ -466,4 +473,114 @@ export function resolveShardPoolTag(
     return `w-${primary.hash.slice(0, 8).toLowerCase()}-`;
   }
   return "";
+}
+
+/** Valid snapshot ID pattern (alphanumeric, `_`, `-`, 8..128 chars). */
+export const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
+/** Valid GitHub `owner/repo` slug rejecting `.` and `..` path segments. */
+export const GITHUB_REPO_RE = /^(?!\.{1,2}\/)[A-Za-z0-9_.-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
+
+/** Validate that a PR URL uses `https:` on `github.com`. */
+export function isValidGithubPrUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === "https:" && u.hostname.toLowerCase() === "github.com";
+  } catch {
+    return false;
+  }
+}
+
+/** Sanitize post-login redirect paths strictly to same-origin relative non-API paths. */
+export function sanitizePortalNext(raw: string | undefined | null, fallback: string): string {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return fallback;
+  if (trimmed.includes("\\") || /[\u0000-\u001f\u007f]/.test(trimmed)) return fallback;
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return fallback;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, "https://spock.invalid");
+  } catch {
+    return fallback;
+  }
+  if (parsed.origin !== "https://spock.invalid") return fallback;
+  if (
+    parsed.pathname.startsWith("/portal/api/") ||
+    parsed.pathname.startsWith("/api/") ||
+    parsed.pathname.startsWith("/v1/")
+  ) {
+    return fallback;
+  }
+  return `${parsed.pathname}${parsed.search}${parsed.hash}`.slice(0, 512);
+}
+
+/** Safely read and URL-decode a named cookie from a Cookie header without throwing on malformed encodings. */
+export function readCookie(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === name) {
+      const raw = part.slice(eq + 1).trim();
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+/** Reject cross-origin WebSocket upgrades (if Origin header is present, it must match request origin). */
+export function isSameOriginWebSocket(request: Request): boolean {
+  const origin = request.headers.get("origin");
+  if (!origin) return true;
+  try {
+    const originUrl = new URL(origin);
+    const reqUrl = new URL(request.url);
+    return originUrl.origin === reqUrl.origin;
+  } catch {
+    return false;
+  }
+}
+
+/** Validate Origin/Referer on cookie-authenticated mutating requests (CSRF defense). */
+export function verifyCsrfOriginOrReferer(
+  request: Request,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const reqOrigin = new URL(request.url).origin;
+  const origin = request.headers.get("origin");
+  if (origin) {
+    try {
+      if (new URL(origin).origin === reqOrigin) return { ok: true };
+    } catch {
+      // fall through
+    }
+    return { ok: false, reason: "CSRF origin mismatch" };
+  }
+  const referer = request.headers.get("referer");
+  if (referer) {
+    try {
+      if (new URL(referer).origin === reqOrigin) return { ok: true };
+    } catch {
+      // fall through
+    }
+    return { ok: false, reason: "CSRF referer mismatch" };
+  }
+  return { ok: false, reason: "CSRF Origin or Referer header required" };
+}
+
+/** Extract PR number from GitHub webhook payloads across pull_request, issue_comment, and check_suite events. */
+export function extractWebhookPrNumber(payload: Record<string, unknown>): number | undefined {
+  const prObj = payload.pull_request as { number?: number } | undefined;
+  const issueObj = payload.issue as { number?: number; pull_request?: unknown } | undefined;
+  const checkSuiteObj = payload.check_suite as
+    | { pull_requests?: Array<{ number?: number }> }
+    | undefined;
+  return (
+    prObj?.number ??
+    (issueObj?.pull_request ? issueObj.number : checkSuiteObj?.pull_requests?.[0]?.number)
+  );
 }

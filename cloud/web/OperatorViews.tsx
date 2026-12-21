@@ -12,6 +12,7 @@ import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react
 import { CampaignsTab, ModelSelect } from "./CampaignsTab.tsx";
 import { DataTable } from "./DataTable.tsx";
 import { FindingsTab } from "./FindingsTab.tsx";
+import { mergeJobLogsBySeq } from "./helpers.ts";
 import { JobDetail } from "./JobDetail.tsx";
 import { SpockSelect } from "./SpockSelect.tsx";
 import type {
@@ -64,10 +65,12 @@ export function OperatorJobsView({
   onSelectJobId: (id: string | null) => void;
 }) {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [fetchedJobById, setFetchedJobById] = useState<Record<string, JobRecord>>({});
   const [logsByJob, setLogsByJob] = useState<Record<string, JobLogEntry[]>>({});
   const [jobFilter, setJobFilter] = useState<string>("all");
   const [jobQuery, setJobQuery] = useState("");
   const [cancellingJob, setCancellingJob] = useState(false);
+  const [jobActionError, setJobActionError] = useState<string | null>(null);
 
   const loadJobs = useCallback(async () => {
     try {
@@ -75,6 +78,36 @@ export function OperatorJobsView({
       if (!res.ok) return;
       const data = (await res.json()) as { jobs?: JobRecord[] };
       if (Array.isArray(data.jobs)) setJobs(data.jobs);
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
+  const loadSelectedJob = useCallback(async (jobId: string) => {
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+        credentials: "same-origin",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { job?: JobRecord; logs?: JobLogEntry[] };
+      if (data.job) {
+        const job = data.job;
+        setFetchedJobById((prev) => ({ ...prev, [job.id]: job }));
+        setJobs((prev) => {
+          const idx = prev.findIndex((j) => j.id === job.id);
+          if (idx === -1) return prev;
+          const next = prev.slice();
+          next[idx] = job;
+          return next;
+        });
+      }
+      if (Array.isArray(data.logs)) {
+        const incoming = data.logs;
+        setLogsByJob((prev) => ({
+          ...prev,
+          [jobId]: mergeJobLogsBySeq(prev[jobId] ?? [], incoming),
+        }));
+      }
     } catch {
       // ignore transient network errors
     }
@@ -93,16 +126,26 @@ export function OperatorJobsView({
         next[idx] = ev.job;
         return next;
       });
+      setFetchedJobById((prev) =>
+        ev.job.id in prev ? { ...prev, [ev.job.id]: ev.job } : prev,
+      );
     } else if (ev.type === "job:log") {
       setLogsByJob((prev) => {
         const list = prev[ev.jobId] ?? [];
         if (list.some((l) => l.seq === ev.entry.seq)) return prev;
-        return { ...prev, [ev.jobId]: [...list, ev.entry].slice(-500) };
+        return { ...prev, [ev.jobId]: mergeJobLogsBySeq(list, [ev.entry]) };
       });
     }
   }, []);
 
-  useCloudSocket(handleEvent);
+  const handleReconnect = useCallback(() => {
+    void loadJobs();
+    if (selectedJobId) {
+      void loadSelectedJob(selectedJobId);
+    }
+  }, [loadJobs, loadSelectedJob, selectedJobId]);
+
+  useCloudSocket(handleEvent, { onReconnect: handleReconnect });
 
   const filteredJobs = useMemo(() => {
     const q = jobQuery.trim().toLowerCase();
@@ -120,18 +163,34 @@ export function OperatorJobsView({
   }, [jobs, jobFilter, jobQuery]);
 
   const selectedJob = useMemo(
-    () => (selectedJobId ? (jobs.find((j) => j.id === selectedJobId) ?? null) : null),
-    [jobs, selectedJobId],
+    () =>
+      selectedJobId
+        ? (jobs.find((j) => j.id === selectedJobId) ?? fetchedJobById[selectedJobId] ?? null)
+        : null,
+    [jobs, fetchedJobById, selectedJobId],
   );
 
+  const hasSelectedInList = Boolean(selectedJobId && jobs.some((j) => j.id === selectedJobId));
+  const hasFetchedSelected = Boolean(selectedJobId && selectedJobId in fetchedJobById);
+
   useEffect(() => {
+    if (!selectedJobId || hasSelectedInList || hasFetchedSelected) return;
+    void loadSelectedJob(selectedJobId);
+  }, [selectedJobId, hasSelectedInList, hasFetchedSelected, loadSelectedJob]);
+
+  useEffect(() => {
+    setJobActionError(null);
     if (!selectedJobId) return;
     let cancelled = false;
     fetch(`/api/jobs/${encodeURIComponent(selectedJobId)}/logs`, { credentials: "same-origin" })
       .then((r) => (r.ok ? (r.json() as Promise<{ logs?: JobLogEntry[] }>) : null))
       .then((data) => {
-        if (!cancelled && data?.logs) {
-          setLogsByJob((prev) => ({ ...prev, [selectedJobId]: data.logs! }));
+        if (!cancelled && Array.isArray(data?.logs)) {
+          const incoming = data.logs;
+          setLogsByJob((prev) => ({
+            ...prev,
+            [selectedJobId]: mergeJobLogsBySeq(prev[selectedJobId] ?? [], incoming),
+          }));
         }
       })
       .catch(() => undefined);
@@ -143,12 +202,19 @@ export function OperatorJobsView({
   const cancelSelectedJob = async () => {
     if (!selectedJob) return;
     setCancellingJob(true);
+    setJobActionError(null);
     try {
-      await fetch(`/api/jobs/${encodeURIComponent(selectedJob.id)}/cancel`, {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(selectedJob.id)}/cancel`, {
         method: "POST",
         credentials: "same-origin",
       });
-      await loadJobs();
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+      await Promise.all([loadJobs(), loadSelectedJob(selectedJob.id)]);
+    } catch (err) {
+      setJobActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setCancellingJob(false);
     }
@@ -170,6 +236,11 @@ export function OperatorJobsView({
           </button>
           <span className="font-mono text-[11px] text-[var(--spock-ink-3)]">{selectedJobId}</span>
         </div>
+        {jobActionError && (
+          <div className="px-5 py-2 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] shrink-0">
+            <Banner variant="error">{jobActionError}</Banner>
+          </div>
+        )}
         <JobDetail
           job={selectedJob}
           logs={logsByJob[selectedJobId] ?? []}
@@ -225,6 +296,7 @@ export function OperatorJobsView({
                   { value: "running", label: "Running" },
                   { value: "passed", label: "Passed" },
                   { value: "failed", label: "Failed" },
+                  { value: "error", label: "Error" },
                   { value: "cancelled", label: "Cancelled" },
                 ]}
               />
@@ -485,6 +557,7 @@ export function OperatorSettingsSection({
   const [defMaxConcurrent, setDefMaxConcurrent] = useState("3");
   const [defSaving, setDefSaving] = useState(false);
   const [defNotice, setDefNotice] = useState<string | null>(null);
+  const [defError, setDefError] = useState<string | null>(null);
 
   const [cfgUnlimited, setCfgUnlimited] = useState(false);
   const [cfgMaxInstances, setCfgMaxInstances] = useState("10");
@@ -494,6 +567,7 @@ export function OperatorSettingsSection({
     useState<RunnerConfig["defaultInstanceType"]>("standard-1");
   const [cfgSaving, setCfgSaving] = useState(false);
   const [cfgNotice, setCfgNotice] = useState<string | null>(null);
+  const [cfgError, setCfgError] = useState<string | null>(null);
 
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [usersLoading, setUsersLoading] = useState(false);
@@ -598,6 +672,7 @@ export function OperatorSettingsSection({
     e.preventDefault();
     setDefSaving(true);
     setDefNotice(null);
+    setDefError(null);
     try {
       const res = await fetch("/api/campaign-defaults", {
         method: "PUT",
@@ -617,7 +692,13 @@ export function OperatorSettingsSection({
           maxConcurrentCampaigns: Number(defMaxConcurrent) || 3,
         }),
       });
-      setDefNotice(res.ok ? "Saved" : `HTTP ${res.status}`);
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+      setDefNotice("Saved");
+    } catch (err) {
+      setDefError(err instanceof Error ? err.message : String(err));
     } finally {
       setDefSaving(false);
     }
@@ -627,6 +708,7 @@ export function OperatorSettingsSection({
     e.preventDefault();
     setCfgSaving(true);
     setCfgNotice(null);
+    setCfgError(null);
     try {
       const res = await fetch("/api/config", {
         method: "PUT",
@@ -639,7 +721,13 @@ export function OperatorSettingsSection({
           defaultInstanceType: cfgInstanceType,
         }),
       });
-      setCfgNotice(res.ok ? "Saved" : `HTTP ${res.status}`);
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+      setCfgNotice("Saved");
+    } catch (err) {
+      setCfgError(err instanceof Error ? err.message : String(err));
     } finally {
       setCfgSaving(false);
     }
@@ -654,6 +742,7 @@ export function OperatorSettingsSection({
           Campaign Defaults
         </div>
         <form onSubmit={(e) => void saveCampaignDefaults(e)} className="p-4 space-y-3.5">
+          {defError && <Banner variant="error">{defError}</Banner>}
           <div>
             <label className="block text-xs font-medium text-[var(--spock-ink-2)] mb-1">
               Default model
@@ -780,6 +869,7 @@ export function OperatorSettingsSection({
           Runner Pool
         </div>
         <form onSubmit={(e) => void saveConfig(e)} className="p-4 space-y-3.5">
+          {cfgError && <Banner variant="error">{cfgError}</Banner>}
           <Switch
             label="Unlimited instances"
             checked={cfgUnlimited}

@@ -38,8 +38,39 @@ export function parseUnifiedDiff(patchText: string): ParsedDiff {
   let hasBinaryPatch = false;
   let invalidPath: string | undefined;
 
+  let oldRemaining = 0;
+  let newRemaining = 0;
   const lines = patchText.split(/\r?\n/);
   for (const line of lines) {
+    if (oldRemaining > 0 || newRemaining > 0) {
+      if (line === "\\ No newline at end of file") {
+        continue;
+      }
+      if (line.startsWith("+") && newRemaining > 0) {
+        addedLines.push(line.slice(1));
+        newRemaining -= 1;
+        continue;
+      }
+      if (line.startsWith("-") && oldRemaining > 0) {
+        oldRemaining -= 1;
+        continue;
+      }
+      if ((line.startsWith(" ") || line === "") && oldRemaining > 0 && newRemaining > 0) {
+        oldRemaining -= 1;
+        newRemaining -= 1;
+        continue;
+      }
+      // Unexpected non-hunk line terminates current hunk so subsequent headers are parsed.
+      oldRemaining = 0;
+      newRemaining = 0;
+    }
+
+    const hunkMatch = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hunkMatch) {
+      oldRemaining = hunkMatch[2] !== undefined ? Number(hunkMatch[2]) : 1;
+      newRemaining = hunkMatch[4] !== undefined ? Number(hunkMatch[4]) : 1;
+      continue;
+    }
     if (line.startsWith("diff --git ")) {
       const m = /^diff --git\s+(?:"?a\/(.+?)"?)\s+(?:"?b\/(.+?)"?)$/.exec(line);
       if (m) {
@@ -71,9 +102,6 @@ export function parseUnifiedDiff(patchText: string): ParsedDiff {
         files.add(norm);
       }
       continue;
-    }
-    if (line.startsWith("+") && !line.startsWith("+++ ")) {
-      addedLines.push(line.slice(1));
     }
   }
 

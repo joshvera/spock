@@ -4,7 +4,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::Write as _,
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode},
     time::Duration,
@@ -71,7 +70,8 @@ enum CloudCommand {
         /// Concurrent campaign/verification slots advertised by this machine.
         #[arg(long, value_name = "N")]
         slots: Option<u32>,
-        /// Run target repo commands inside `docker run --network=none`.
+        /// Run target repo commands inside a hardened Docker container (`--network=none`,
+        /// `--cap-drop=ALL`, non-root); required to enable remote `explore/run_cmd`.
         #[arg(long)]
         docker: bool,
         /// Extra capability tags (repeatable).
@@ -660,6 +660,11 @@ fn run_connect(
             && !endpoint.starts_with("http://")
             && has_cloudflared());
 
+    let use_service_token = has_service_token
+        && explicit_token.is_none()
+        && endpoint.starts_with("https://")
+        && !is_loopback_url(&endpoint);
+
     if use_access && fetch_cloudflared_access_token(&endpoint).is_err() {
         if !as_json {
             eprintln!("Opening Cloudflare Access sign-in for {endpoint}...");
@@ -670,7 +675,7 @@ fn run_connect(
         }
     }
 
-    let auth_mode = if use_access {
+    let auth_mode = if use_access || use_service_token {
         AuthMode::Access
     } else if explicit_token.is_some() {
         AuthMode::Bearer
@@ -792,13 +797,148 @@ fn run_connect(
     ExitCode::SUCCESS
 }
 
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn validate_path_id(label: &str, raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.contains("..")
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("invalid {label} `{raw}`"));
+    }
+    Ok(percent_encode(raw))
+}
+
+fn parse_url_origin(raw: &str) -> Result<(String, String, u16, &str), String> {
+    let (scheme, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return Err(format!("unsupported URL scheme in `{raw}`"));
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("invalid URL authority in `{raw}`"));
+    }
+
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, after_close)) = after_open.split_once(']') else {
+            return Err(format!("invalid IPv6 host in `{raw}`"));
+        };
+        let port = if after_close.is_empty() {
+            None
+        } else if let Some(p) = after_close.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(format!("invalid port syntax in `{raw}`"));
+        };
+        (format!("[{}]", ipv6.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_ascii_lowercase(), Some(p))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+
+    if host.is_empty() {
+        return Err(format!("missing host in `{raw}`"));
+    }
+    let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+    let port = match port_opt {
+        Some(p) => {
+            let parsed: u16 = p.parse().map_err(|_| format!("invalid port `{p}` in `{raw}`"))?;
+            if parsed == 0 {
+                return Err(format!("invalid port 0 in `{raw}`"));
+            }
+            parsed
+        }
+        None => default_port,
+    };
+
+    Ok((scheme.to_owned(), host, port, tail))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+fn validate_verification_url(verification_url: &str, endpoint: &str) -> Result<(), String> {
+    if verification_url.is_empty() || verification_url.starts_with('-') {
+        return Err("invalid verification_url returned by server".into());
+    }
+    for ch in verification_url.chars() {
+        if ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                '"' | '\''
+                    | '`'
+                    | '$'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '\\'
+                    | '^'
+                    | '!'
+                    | '*'
+            )
+        {
+            return Err(format!("refusing verification_url containing unsafe character `{ch}`"));
+        }
+    }
+
+    let (e_scheme, e_host, e_port, _) = parse_url_origin(endpoint)?;
+    let (v_scheme, v_host, v_port, v_tail) = parse_url_origin(verification_url)?;
+
+    if v_scheme != "https" && !is_loopback_host(&v_host) {
+        return Err(format!(
+            "refusing non-HTTPS verification_url `{verification_url}` for non-loopback host"
+        ));
+    }
+    if (v_scheme, v_host, v_port) != (e_scheme, e_host, e_port) {
+        return Err(format!(
+            "verification_url `{verification_url}` origin does not match endpoint `{endpoint}`"
+        ));
+    }
+    if !v_tail.is_empty() && !v_tail.starts_with('/') {
+        return Err(format!("invalid verification_url path in `{verification_url}`"));
+    }
+    Ok(())
+}
+
 fn open_in_browser(url: &str) {
     #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(url).spawn();
+    let _ = Command::new("open").args(["--", url]).spawn();
     #[cfg(target_os = "linux")]
-    let _ = Command::new("xdg-open").arg(url).spawn();
+    let _ = Command::new("xdg-open").args(["--", url]).spawn();
     #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd").args(["/C", "start", url]).spawn();
+    let _ = Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
 }
 
 fn default_hostname() -> String {
@@ -844,16 +984,14 @@ fn run_login(
     );
 
     let start_url = format!("{endpoint}/api/cli/device/start");
-    let start_res = match agent
-        .post(&start_url)
-        .send_json(serde_json::json!({ "device_name": device_name }))
-    {
-        Ok(r) => r,
-        Err(e) => {
-            emit_error(as_json, &format!("failed to start device login at {start_url}: {e}"));
-            return ExitCode::from(1);
-        }
-    };
+    let start_res =
+        match agent.post(&start_url).send_json(serde_json::json!({ "device_name": device_name })) {
+            Ok(r) => r,
+            Err(e) => {
+                emit_error(as_json, &format!("failed to start device login at {start_url}: {e}"));
+                return ExitCode::from(1);
+            }
+        };
     let status = start_res.status().as_u16();
     let body_str = start_res.into_body().read_to_string().unwrap_or_default();
     if status >= 400 {
@@ -869,14 +1007,15 @@ fn run_login(
     };
     let device_code = start.get("device_code").and_then(|v| v.as_str()).unwrap_or("").to_owned();
     let user_code = start.get("user_code").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-    let verification_url = start
-        .get("verification_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_owned();
+    let verification_url =
+        start.get("verification_url").and_then(|v| v.as_str()).unwrap_or("").to_owned();
     let interval = start.get("interval").and_then(|v| v.as_u64()).unwrap_or(2).max(1);
     if device_code.is_empty() || user_code.is_empty() || verification_url.is_empty() {
         emit_error(as_json, &format!("incomplete device login payload: {body_str}"));
+        return ExitCode::from(1);
+    }
+    if let Err(e) = validate_verification_url(&verification_url, &endpoint) {
+        emit_error(as_json, &e);
         return ExitCode::from(1);
     }
 
@@ -894,23 +1033,33 @@ fn run_login(
 
     let poll_url = format!("{endpoint}/api/cli/device/poll");
     let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    let mut consecutive_errors: u32 = 0;
     loop {
         if std::time::Instant::now() >= deadline {
             emit_error(as_json, "device login timed out waiting for browser approval");
             return ExitCode::from(1);
         }
         std::thread::sleep(Duration::from_secs(interval));
-        let Ok(resp) = agent
+        let resp = match agent
             .post(&poll_url)
             .send_json(serde_json::json!({ "device_code": device_code }))
-        else {
-            continue;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= 5 {
+                    emit_error(as_json, &format!("device login poll failed: {e}"));
+                    return ExitCode::from(1);
+                }
+                continue;
+            }
         };
         let code = resp.status().as_u16();
         let text = resp.into_body().read_to_string().unwrap_or_default();
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
         let state = parsed.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        if code == 202 || state == "pending" {
+        if code == 202 || (code == 200 && state == "pending") {
+            consecutive_errors = 0;
             continue;
         }
         if state == "denied" || code == 403 {
@@ -921,6 +1070,30 @@ fn run_login(
             emit_error(as_json, "device login code expired; run `spock cloud login` again");
             return ExitCode::from(1);
         }
+        if (400..500).contains(&code) && code != 429 {
+            emit_error(
+                as_json,
+                &format!(
+                    "device login poll failed (HTTP {code}): {}",
+                    extract_error_message(&text)
+                ),
+            );
+            return ExitCode::from(1);
+        }
+        if code == 429 || code >= 500 {
+            consecutive_errors += 1;
+            if consecutive_errors >= 5 {
+                emit_error(
+                    as_json,
+                    &format!(
+                        "device login poll failed persistently (HTTP {code}): {}",
+                        extract_error_message(&text)
+                    ),
+                );
+                return ExitCode::from(1);
+            }
+            continue;
+        }
         if state == "approved" {
             let token = parsed.get("token").and_then(|v| v.as_str()).unwrap_or("").to_owned();
             let user = parsed.get("user").and_then(|v| v.as_str()).map(str::to_owned);
@@ -928,17 +1101,18 @@ fn run_login(
                 emit_error(as_json, "approved response did not include a token");
                 return ExitCode::from(1);
             }
+            let prev = load_config().ok().flatten().unwrap_or_default();
             let cfg = CloudConfig {
                 endpoint: endpoint.clone(),
                 auth_mode: AuthMode::Bearer,
                 token: Some(token),
                 user: user.clone(),
-                default: make_default,
-                node_joined: false,
-                node_name: None,
-                node_slots: None,
-                node_docker: false,
-                node_tags: Vec::new(),
+                default: make_default || prev.default,
+                node_joined: prev.node_joined,
+                node_name: prev.node_name,
+                node_slots: prev.node_slots,
+                node_docker: prev.node_docker,
+                node_tags: prev.node_tags,
             };
             let path = match save_config(&cfg) {
                 Ok(p) => p,
@@ -970,6 +1144,11 @@ fn run_login(
             }
             return ExitCode::SUCCESS;
         }
+        emit_error(
+            as_json,
+            &format!("unexpected device login poll response (HTTP {code}): {text}"),
+        );
+        return ExitCode::from(1);
     }
 }
 
@@ -1063,9 +1242,7 @@ fn run_join(
             }
         })
         .collect();
-    let default_slots = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(4);
+    let default_slots = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4);
     let effective_slots =
         slots.or_else(|| saved.as_ref().and_then(|c| c.node_slots)).unwrap_or(default_slots).max(1);
 
@@ -1120,7 +1297,11 @@ fn run_join(
                 "compute",
                 &format!(
                     "{effective_slots} slots ({})",
-                    if docker { "docker --network=none" } else { "local sandbox" }
+                    if docker {
+                        "docker hardened sandbox"
+                    } else {
+                        "local sandbox (run_cmd disabled)"
+                    }
                 ),
             );
             term.kv("socket", &socket.display().to_string());
@@ -1155,6 +1336,65 @@ fn run_leave() -> ExitCode {
     let term = crate::ui::Term::stdout();
     term.check_line("Disconnected compute node from Spock Cloud (spock daemon reloaded)");
     ExitCode::SUCCESS
+}
+
+fn parse_nodes_response(val: &serde_json::Value) -> Vec<spock_cli::daemon::mesh::PeerRecord> {
+    let Some(arr) = val["nodes"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Ok(peer) =
+            serde_json::from_value::<spock_cli::daemon::mesh::PeerRecord>(item.clone())
+        {
+            out.push(peer);
+            continue;
+        }
+        // Fallback: Spock Cloud `/api/nodes` returns NodeHub `ConnectedNodeInfo` objects.
+        let Some(node_id) = item["nodeId"].as_str().or_else(|| item["node_id"].as_str()) else {
+            continue;
+        };
+        let name = item["name"].as_str().unwrap_or(node_id);
+        let sandbox = item["sandbox"].as_str().unwrap_or("local");
+        let slots = item["slots"].as_u64().unwrap_or(1).min(u32::MAX as u64) as u32;
+        let busy = item["busyCount"]
+            .as_u64()
+            .or_else(|| item["busy_count"].as_u64())
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
+        let last_seen =
+            item["lastSeenAt"].as_u64().or_else(|| item["last_seen_at"].as_u64()).unwrap_or(0);
+        let tags: Vec<String> = item["tags"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        out.push(spock_cli::daemon::mesh::PeerRecord {
+            node_id: node_id.to_owned(),
+            url: format!("ws://{name} ({sandbox})"),
+            incarnation: 1,
+            status: spock_cli::daemon::mesh::PeerStatus::Alive,
+            drained: false,
+            capabilities: spock_cli::daemon::mesh::NodeCapabilities {
+                os: item["os"].as_str().unwrap_or("unknown").to_owned(),
+                arch: item["arch"].as_str().unwrap_or("unknown").to_owned(),
+                cores: slots as usize,
+                spock_version: item["version"].as_str().unwrap_or("").to_owned(),
+                spock_dst_wasm_version: None,
+                protocol_version: 1,
+                gpu: false,
+                has_z3: false,
+                has_docker: sandbox == "docker",
+                tags,
+            },
+            telemetry: spock_cli::daemon::mesh::NodeTelemetry {
+                slots,
+                active_jobs: busy,
+                updated_at_ms: last_seen,
+            },
+            last_seen_ms: last_seen,
+        });
+    }
+    out
 }
 
 fn run_status(as_json: bool) -> ExitCode {
@@ -1193,14 +1433,16 @@ fn run_status(as_json: bool) -> ExitCode {
     let mut client = CloudClient::new(&cfg);
     match client.health() {
         Ok(health) => {
-            let peers: Vec<spock_cli::daemon::mesh::PeerRecord> = client
+            let mut peers = client
                 .get_json("/v1/nodes")
                 .ok()
-                .and_then(|v| v["nodes"].as_array().cloned())
-                .map(|arr| {
-                    arr.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect()
-                })
+                .map(|v| parse_nodes_response(&v))
                 .unwrap_or_default();
+            if peers.is_empty()
+                && let Ok(v) = client.get_json("/api/nodes")
+            {
+                peers = parse_nodes_response(&v);
+            }
 
             if as_json {
                 println!(
@@ -1291,10 +1533,16 @@ fn run_disconnect(as_json: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let was_node_joined = load_config().ok().flatten().is_some_and(|c| c.node_joined);
     let existed = path.exists();
     if existed && let Err(e) = fs::remove_file(&path) {
         emit_error(as_json, &format!("failed to remove {}: {e}", path.display()));
         return ExitCode::from(1);
+    }
+    if was_node_joined {
+        // Reload/stop the background daemon so the in-memory compute-node WS connector
+        // disconnects immediately instead of continuing with revoked/removed credentials.
+        let _ = restart_background_daemon();
     }
     if as_json {
         println!(
@@ -1302,6 +1550,7 @@ fn run_disconnect(as_json: bool) -> ExitCode {
             serde_json::to_string_pretty(&serde_json::json!({
                 "disconnected": true,
                 "was_connected": existed,
+                "node_reloaded": was_node_joined,
                 "config_path": path.display().to_string(),
             }))
             .expect("serialize disconnect json")
@@ -1378,6 +1627,13 @@ fn run_jobs(running_only: bool, as_json: bool) -> ExitCode {
 }
 
 fn run_logs(job_id: &str, as_json: bool) -> ExitCode {
+    let encoded_id = match validate_path_id("job_id", job_id) {
+        Ok(id) => id,
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(2);
+        }
+    };
     let cfg = match load_cluster_or_mesh_config() {
         Ok(Some(c)) => c,
         Ok(None) => {
@@ -1390,7 +1646,7 @@ fn run_logs(job_id: &str, as_json: bool) -> ExitCode {
         }
     };
     let mut client = CloudClient::new(&cfg);
-    match client.get_json(&format!("/v1/jobs/{job_id}/logs")) {
+    match client.get_json(&format!("/v1/jobs/{encoded_id}/logs")) {
         Ok(val) => {
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&val).unwrap());
@@ -1418,6 +1674,13 @@ fn run_logs(job_id: &str, as_json: bool) -> ExitCode {
 }
 
 fn run_cancel(job_id: &str, reason: Option<String>, as_json: bool) -> ExitCode {
+    let encoded_id = match validate_path_id("job_id", job_id) {
+        Ok(id) => id,
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(2);
+        }
+    };
     let cfg = match load_cluster_or_mesh_config() {
         Ok(Some(c)) => c,
         Ok(None) => {
@@ -1434,7 +1697,7 @@ fn run_cancel(job_id: &str, reason: Option<String>, as_json: bool) -> ExitCode {
         Some(r) => serde_json::json!({ "reason": r }),
         None => serde_json::json!({}),
     };
-    match client.post_json(&format!("/v1/jobs/{job_id}/cancel"), &payload) {
+    match client.post_json(&format!("/v1/jobs/{encoded_id}/cancel"), &payload) {
         Ok(val) => {
             if as_json {
                 println!("{val}");
@@ -1490,19 +1753,33 @@ fn run_mesh_join(
         return ExitCode::from(2);
     };
 
-    let listen = existing_mesh
-        .as_ref()
-        .and_then(|m| m.listen.clone())
-        .unwrap_or_else(|| format!("0.0.0.0:{DEFAULT_MESH_PORT}"));
+    // Verify authentication against the target peer BEFORE mutating local mesh.json/peers.json.
+    let remote_probe_cfg = CloudConfig {
+        endpoint: peer_url.clone(),
+        auth_mode: AuthMode::Bearer,
+        token: Some(cluster_token.clone()),
+        ..Default::default()
+    };
+    let mut remote_client = CloudClient::new(&remote_probe_cfg);
+    if let Err(e) = remote_client.get_json("/v1/nodes") {
+        emit_error(
+            as_json,
+            &format!("peer authentication failed for {peer_url} (GET /v1/nodes): {e}"),
+        );
+        return ExitCode::from(1);
+    }
+
+    let listen = existing_mesh.as_ref().and_then(|m| m.listen.clone());
     let port = listen
-        .rsplit_once(':')
+        .as_deref()
+        .and_then(|a| a.rsplit_once(':'))
         .and_then(|(_, p)| p.parse::<u16>().ok())
         .unwrap_or(DEFAULT_MESH_PORT);
     let local_base = format!("http://127.0.0.1:{port}");
 
     let updated_mesh = MeshConfig {
         token: cluster_token.clone(),
-        listen: Some(listen),
+        listen,
         advertise: advertise.or_else(|| existing_mesh.as_ref().and_then(|m| m.advertise.clone())),
         node_id: node_id
             .map(|id| mesh::sanitize_node_id(&id))
@@ -1622,6 +1899,13 @@ fn load_cluster_or_mesh_config() -> Result<Option<CloudConfig>, String> {
 }
 
 fn run_mesh_drain(node_id: &str, drain: bool, json: bool) -> ExitCode {
+    let encoded_id = match validate_path_id("node_id", node_id) {
+        Ok(id) => id,
+        Err(e) => {
+            emit_error(json, &e);
+            return ExitCode::from(2);
+        }
+    };
     let cfg = match load_cluster_or_mesh_config() {
         Ok(Some(c)) => c,
         Ok(None) => {
@@ -1635,7 +1919,7 @@ fn run_mesh_drain(node_id: &str, drain: bool, json: bool) -> ExitCode {
     };
     let mut client = CloudClient::new(&cfg);
     let action = if drain { "drain" } else { "undrain" };
-    match client.post_json(&format!("/v1/nodes/{node_id}/{action}"), &serde_json::json!({})) {
+    match client.post_json(&format!("/v1/nodes/{encoded_id}/{action}"), &serde_json::json!({})) {
         Ok(val) => {
             if json {
                 println!("{}", serde_json::to_string_pretty(&val).unwrap());
@@ -1705,10 +1989,10 @@ fn run_findings(cmd: FindingsCommand) -> ExitCode {
         FindingsCommand::List { status, repo, json } => {
             let mut query = Vec::new();
             if let Some(s) = status {
-                query.push(format!("status={s}"));
+                query.push(format!("status={}", percent_encode(&s)));
             }
             if let Some(r) = repo {
-                query.push(format!("repo={r}"));
+                query.push(format!("repo={}", percent_encode(&r)));
             }
             let path = if query.is_empty() {
                 "/v1/findings".to_owned()
@@ -1762,7 +2046,14 @@ fn run_findings(cmd: FindingsCommand) -> ExitCode {
             }
         }
         FindingsCommand::Show { finding_id, json } => {
-            match client.get_json(&format!("/v1/findings/{finding_id}")) {
+            let encoded_id = match validate_path_id("finding_id", &finding_id) {
+                Ok(id) => id,
+                Err(e) => {
+                    emit_error(json, &e);
+                    return ExitCode::from(2);
+                }
+            };
+            match client.get_json(&format!("/v1/findings/{encoded_id}")) {
                 Ok(val) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&val).unwrap());
@@ -1972,8 +2263,15 @@ fn run_findings(cmd: FindingsCommand) -> ExitCode {
             }
         }
         FindingsCommand::Verify { finding_id, instance_type, json } => {
+            let encoded_id = match validate_path_id("finding_id", &finding_id) {
+                Ok(id) => id,
+                Err(e) => {
+                    emit_error(json, &e);
+                    return ExitCode::from(2);
+                }
+            };
             let payload = serde_json::json!({ "instance_type": instance_type });
-            match client.post_json(&format!("/v1/findings/{finding_id}/verify"), &payload) {
+            match client.post_json(&format!("/v1/findings/{encoded_id}/verify"), &payload) {
                 Ok(val) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&val).unwrap());
@@ -1998,8 +2296,15 @@ fn run_findings(cmd: FindingsCommand) -> ExitCode {
             }
         }
         FindingsCommand::Triage { finding_id, status, pr_url, json } => {
+            let encoded_id = match validate_path_id("finding_id", &finding_id) {
+                Ok(id) => id,
+                Err(e) => {
+                    emit_error(json, &e);
+                    return ExitCode::from(2);
+                }
+            };
             let payload = serde_json::json!({ "status": status, "pr_url": pr_url });
-            match client.patch_json(&format!("/v1/findings/{finding_id}"), &payload) {
+            match client.patch_json(&format!("/v1/findings/{encoded_id}"), &payload) {
                 Ok(val) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&val).unwrap());
@@ -2070,40 +2375,11 @@ pub(crate) fn load_config() -> Result<Option<CloudConfig>, String> {
 
 pub(crate) fn save_config(cfg: &CloudConfig) -> Result<PathBuf, String> {
     let path = config_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("failed to serialize config: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        file.write_all(json.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to chmod 0600 {}: {e}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(&path, format!("{json}\n"))
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    }
-
+    let payload = format!("{json}\n");
+    spock_cli::daemon::write_secret_file_0600(&path, payload.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -2161,7 +2437,9 @@ impl CloudClient {
     }
 
     fn apply_auth<B>(&mut self, mut req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
-        if let Ok(cid) = std::env::var("CF_ACCESS_CLIENT_ID")
+        if self.auth_mode == AuthMode::Access
+            && self.endpoint.starts_with("https://")
+            && let Ok(cid) = std::env::var("CF_ACCESS_CLIENT_ID")
             && let Ok(csec) = std::env::var("CF_ACCESS_CLIENT_SECRET")
             && !cid.trim().is_empty()
             && !csec.trim().is_empty()
@@ -2367,12 +2645,12 @@ impl CloudClient {
             let shards = val["shards"].as_u64().unwrap_or(1);
             let instance_type = val["instance_type"].as_str().unwrap_or("default");
             eprintln!(
-                "spock cloud: submitted job {job_id} ({shards} shard(s), {instance_type}) — cancel: spock cloud cancel {job_id}"
+                "spock cloud: submitted job {job_id} ({shards} shard(s), {instance_type}) — cancel: spock cloud jobs cancel {job_id}"
             );
             let poll_path = val["poll_url"]
                 .as_str()
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("/v1/jobs/{job_id}"));
+                .unwrap_or_else(|| format!("/v1/jobs/{}", percent_encode(&job_id)));
             return self.poll_test_job(&job_id, &poll_path);
         }
 
@@ -2384,9 +2662,20 @@ impl CloudClient {
         job_id: &str,
         poll_path: &str,
     ) -> Result<CloudTestResponse, String> {
+        let timeout_secs = std::env::var("SPOCK_CLOUD_POLL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(30 * 60)
+            .max(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
         let mut consecutive_errors = 0u32;
         let mut last_completed: u64 = 0;
         loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for cloud job {job_id} after {timeout_secs}s"
+                ));
+            }
             std::thread::sleep(Duration::from_millis(1200));
             let val = match self.get_json(poll_path) {
                 Ok(v) => {
@@ -2402,7 +2691,7 @@ impl CloudClient {
                 }
             };
             let job = &val["job"];
-            let status = job["status"].as_str().unwrap_or("running");
+            let status = job["status"].as_str().unwrap_or("");
             let shards_completed = job["shardsCompleted"].as_u64().unwrap_or(0);
             let shards_requested = job["shardsRequested"].as_u64().unwrap_or(1);
             if shards_completed > last_completed {
@@ -2411,19 +2700,23 @@ impl CloudClient {
                     "spock cloud: job {job_id} progress: {shards_completed}/{shards_requested} shard(s) complete"
                 );
             }
-            if status == "running" {
-                continue;
-            }
-            if status == "cancelled" {
-                let msg = job["summary"].as_str().unwrap_or("cloud job cancelled");
-                return Err(format!("cancelled: {msg}"));
-            }
-            if status == "error" {
-                let msg = job["summary"]
-                    .as_str()
-                    .or_else(|| job["output"]["error"].as_str())
-                    .unwrap_or("cloud job failed");
-                return Err(msg.to_owned());
+            match status {
+                "running" | "queued" | "pending" => continue,
+                "cancelled" => {
+                    let msg = job["summary"].as_str().unwrap_or("cloud job cancelled");
+                    return Err(format!("cancelled: {msg}"));
+                }
+                "error" => {
+                    let msg = job["summary"]
+                        .as_str()
+                        .or_else(|| job["output"]["error"].as_str())
+                        .unwrap_or("cloud job failed");
+                    return Err(msg.to_owned());
+                }
+                "passed" | "failed" | "completed" | "done" => {}
+                other => {
+                    return Err(format!("unexpected cloud job status '{other}' for job {job_id}"));
+                }
             }
             let output = &job["output"];
             if let Ok(full) = serde_json::from_value::<CloudTestResponse>(output.clone()) {
@@ -2688,19 +2981,36 @@ pub(crate) fn collect_test_artifacts(
                 candidate.display()
             ));
         }
-        if candidate.is_file() {
+        let is_symlink = fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink());
+        if candidate.is_file() || candidate.is_dir() {
             let abs = canonical_or_abs(&candidate)?;
-            let kind = if default_kind == "wasm"
-                || abs.extension().and_then(|e| e.to_str()) == Some("wasm")
+            if is_symlink
+                && !abs.starts_with(&abs_project)
+                && !source_root_dir.as_ref().is_some_and(|r| abs.starts_with(r))
             {
-                "wasm"
-            } else {
-                default_kind
-            };
-            disk_files.insert(abs, kind);
-        } else if candidate.is_dir() {
-            let abs = canonical_or_abs(&candidate)?;
-            if !bundle_dirs.contains(&abs) {
+                return Err(format!(
+                    "refusing out-of-root symlink '{}' -> '{}'",
+                    candidate.display(),
+                    abs.display()
+                ));
+            }
+            if let Some(bad) = has_sensitive_component(&abs) {
+                return Err(format!(
+                    "refusing to upload sensitive path '{}' (resolved to '{}', matched '{bad}') to spock cloud",
+                    candidate.display(),
+                    abs.display()
+                ));
+            }
+            if abs.is_file() {
+                let kind = if default_kind == "wasm"
+                    || abs.extension().and_then(|e| e.to_str()) == Some("wasm")
+                {
+                    "wasm"
+                } else {
+                    default_kind
+                };
+                disk_files.insert(abs, kind);
+            } else if abs.is_dir() && !bundle_dirs.contains(&abs) {
                 bundle_dirs.push(abs);
             }
         }
@@ -2748,8 +3058,32 @@ pub(crate) fn collect_test_artifacts(
             let p = Path::new(path_str);
             if p.is_absolute() { p.to_path_buf() } else { abs_project.join(p) }
         };
+        if let Some(bad) = has_sensitive_component(&candidate) {
+            return Err(format!(
+                "refusing to upload sensitive entry_bin '{}' (matched '{bad}')",
+                candidate.display()
+            ));
+        }
+        let is_symlink = fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink());
         if candidate.is_file() {
             let abs = canonical_or_abs(&candidate)?;
+            if is_symlink
+                && !abs.starts_with(&abs_project)
+                && !source_root_dir.as_ref().is_some_and(|r| abs.starts_with(r))
+            {
+                return Err(format!(
+                    "refusing out-of-root entry_bin symlink '{}' -> '{}'",
+                    candidate.display(),
+                    abs.display()
+                ));
+            }
+            if let Some(bad) = has_sensitive_component(&abs) {
+                return Err(format!(
+                    "refusing to upload sensitive entry_bin '{}' (resolved to '{}', matched '{bad}')",
+                    candidate.display(),
+                    abs.display()
+                ));
+            }
             let kind = if abs.extension().and_then(|e| e.to_str()) == Some("wasm") {
                 "wasm"
             } else {
@@ -2962,7 +3296,11 @@ fn append_tar_file(out: &mut Vec<u8>, rel_path: &str, data: &[u8]) -> Result<(),
     }
 
     let short_name = if path_bytes.len() > 100 {
-        &rel_path[rel_path.len().saturating_sub(99)..]
+        let mut start = rel_path.len().saturating_sub(99);
+        while start < rel_path.len() && !rel_path.is_char_boundary(start) {
+            start += 1;
+        }
+        &rel_path[start..]
     } else {
         rel_path
     };
@@ -3290,5 +3628,133 @@ mod tests {
         }
         assert!(has_sensitive_component(Path::new("vfs/lib/app.py")).is_none());
         assert!(has_sensitive_component(Path::new("usr/local/bin/ruby")).is_none());
+    }
+
+    #[test]
+    fn verification_url_validation_enforces_exact_origin_and_blocks_injection() {
+        assert!(
+            validate_verification_url(
+                "https://spock-cloud.leostera.dev/cli/login?code=ABCD-1234",
+                "https://spock-cloud.leostera.dev",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_verification_url(
+                "http://127.0.0.1:8787/cli/login?code=1234",
+                "http://127.0.0.1:8787",
+            )
+            .is_ok()
+        );
+        for bad in [
+            "https://evil.example.com/cli/login?code=1234",
+            "http://spock-cloud.leostera.dev/cli/login?code=1234",
+            "https://spock-cloud.leostera.dev:8443/cli/login?code=1234",
+            "https://spock-cloud.leostera.dev@evil.com/cli/login",
+            "-flag",
+            "https://spock-cloud.leostera.dev/cli/login?code=1&whoami",
+            "https://spock-cloud.leostera.dev/cli/login?code=1;id",
+            "https://spock-cloud.leostera.dev/cli/login?code=1 $(id)",
+            "https://spock-cloud.leostera.dev/cli/login\nfoo",
+        ] {
+            assert!(
+                validate_verification_url(bad, "https://spock-cloud.leostera.dev").is_err(),
+                "expected rejection for verification_url `{bad}`"
+            );
+        }
+        assert!(
+            validate_verification_url("http://example.com/cli/login?code=1", "http://example.com",)
+                .is_err(),
+            "non-loopback http:// verification_url must be rejected"
+        );
+    }
+
+    #[test]
+    fn validate_path_id_rejects_traversal_and_encodes_safely() {
+        assert_eq!(validate_path_id("job_id", "node-1-42").unwrap(), "node-1-42");
+        assert_eq!(validate_path_id("finding_id", "f+1").unwrap(), "f%2B1");
+        for bad in ["", ".", "..", "../etc", "a/b", "a\\b", "id?x=1", "id#frag", "bad id", "a\nb"] {
+            assert!(validate_path_id("id", bad).is_err(), "expected rejection for `{bad}`");
+        }
+    }
+
+    #[test]
+    fn append_tar_file_handles_long_multibyte_utf8_paths_without_panicking() {
+        // Construct a >100 byte path whose (len - 99) byte offset lands inside a 4-byte emoji.
+        let path = format!("a/{}/🦀🦀🦀.txt", "é".repeat(60));
+        assert!(path.len() > 100);
+        let mut out = Vec::new();
+        append_tar_file(&mut out, &path, b"hello").expect("append_tar_file must not panic");
+        assert!(out.len() >= 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_test_artifacts_rejects_out_of_root_and_sensitive_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let spec = proj.join("a.spock");
+        fs::write(&spec, "struct S { x: Int }\n").unwrap();
+
+        let outside = tmp.path().join("outside.js");
+        fs::write(&outside, "console.log(1);\n").unwrap();
+        std::os::unix::fs::symlink(&outside, proj.join("sim.js")).unwrap();
+
+        let err = collect_test_artifacts(
+            &spec,
+            &proj,
+            "sim.js",
+            "js",
+            &[],
+            &[],
+            &std::collections::HashMap::new(),
+            None,
+        )
+        .err()
+        .expect("out-of-root symlink entry must be rejected");
+        assert!(err.contains("out-of-root symlink"), "unexpected err: {err}");
+
+        // In-root symlink pointing to a sensitive file (e.g. `.env`) must also be rejected!
+        fs::write(proj.join(".env"), "SECRET=1\n").unwrap();
+        std::os::unix::fs::symlink(proj.join(".env"), proj.join("harmless.js")).unwrap();
+        let err2 = collect_test_artifacts(
+            &spec,
+            &proj,
+            "harmless.js",
+            "js",
+            &[],
+            &[],
+            &std::collections::HashMap::new(),
+            None,
+        )
+        .err()
+        .expect("symlink to sensitive file must be rejected");
+        assert!(err2.contains("sensitive path"), "unexpected err: {err2}");
+    }
+
+    #[test]
+    fn parse_nodes_response_supports_cloud_api_nodes_schema() {
+        let val = serde_json::json!({
+            "nodes": [{
+                "nodeId": "studio-1",
+                "name": "Mac Studio",
+                "os": "macos",
+                "arch": "aarch64",
+                "slots": 8,
+                "sandbox": "docker",
+                "version": "0.18.0",
+                "busyCount": 2,
+                "lastSeenAt": 1700000000000u64,
+                "tags": ["arm64"]
+            }]
+        });
+        let peers = parse_nodes_response(&val);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].node_id, "studio-1");
+        assert_eq!(peers[0].telemetry.slots, 8);
+        assert_eq!(peers[0].telemetry.active_jobs, 2);
+        assert_eq!(peers[0].free_slots(), 6);
+        assert_eq!(peers[0].capabilities.spock_version, "0.18.0");
     }
 }

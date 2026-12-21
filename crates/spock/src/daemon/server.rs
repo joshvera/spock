@@ -16,17 +16,18 @@ use std::{
     io::{self, BufRead, BufReader, Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
 use std::os::unix::{
-    fs::PermissionsExt as _,
+    fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    io::AsRawFd as _,
     net::{UnixListener, UnixStream},
 };
 
@@ -54,8 +55,10 @@ use crate::daemon::protocol::{
 
 const MAX_RECENT_VIOLATIONS: usize = 50;
 const MAX_ACTIVE_SESSIONS: usize = 128;
-const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_RPC_LINE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+#[cfg(unix)]
+const MAX_UNIX_CLIENTS: usize = 64;
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
 pub struct ServeOptions {
     pub socket: PathBuf,
@@ -67,6 +70,7 @@ pub struct ServeOptions {
 enum EngineMsg {
     Rpc { method: String, params: Value, reply: mpsc::Sender<Result<Value, String>> },
     FileChanged(PathBuf),
+    Shutdown,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -79,7 +83,8 @@ struct CacheKey {
 struct CachedModel {
     spec_display: String,
     model_name: String,
-    fingerprint: [u8; 32],
+    /// Fingerprints of the entry spec plus all transitively `use`-imported `.spock` files.
+    dependencies: Vec<(PathBuf, [u8; 32])>,
     source: String,
     program: Program,
     session: Session,
@@ -125,13 +130,49 @@ struct EngineState {
     watcher: Option<RecommendedWatcher>,
 }
 
-fn build_rpc_handler(tx: mpsc::Sender<EngineMsg>, shutdown: Arc<AtomicBool>) -> IoHandler {
+fn epoch_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn build_rpc_handler(
+    tx: mpsc::Sender<EngineMsg>,
+    shutdown: Arc<AtomicBool>,
+    last_activity: Arc<AtomicU64>,
+) -> IoHandler {
     let mut io = IoHandler::new();
 
+    // Handle `ping` and `shutdown` directly on the RPC handler thread so they never block
+    // behind a long-running check/prove on the engine actor thread.
+    {
+        let activity = Arc::clone(&last_activity);
+        io.add_sync_method("ping", move |_params: Params| {
+            activity.store(epoch_ms(), Ordering::Relaxed);
+            to_val(PingInfo {
+                pong: true,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                pid: std::process::id(),
+            })
+            .map_err(|msg| RpcError {
+                code: ErrorCode::InternalError,
+                message: msg,
+                data: None,
+            })
+        });
+    }
+    {
+        let tx = tx.clone();
+        let sd = Arc::clone(&shutdown);
+        let activity = Arc::clone(&last_activity);
+        io.add_sync_method("shutdown", move |_params: Params| {
+            activity.store(epoch_ms(), Ordering::Relaxed);
+            sd.store(true, Ordering::SeqCst);
+            let _ = tx.send(EngineMsg::Shutdown);
+            Ok(json!({ "ok": true }))
+        });
+    }
+
     for method in [
-        "ping",
         "status",
-        "shutdown",
         "watch.add",
         "check",
         "prove",
@@ -150,9 +191,10 @@ fn build_rpc_handler(tx: mpsc::Sender<EngineMsg>, shutdown: Arc<AtomicBool>) -> 
         "violations.list",
     ] {
         let tx = tx.clone();
-        let sd = Arc::clone(&shutdown);
+        let activity = Arc::clone(&last_activity);
         let method_owned = method.to_owned();
         io.add_sync_method(method, move |params: Params| {
+            activity.store(epoch_ms(), Ordering::Relaxed);
             let val = match params {
                 Params::None => json!({}),
                 Params::Map(m) => Value::Object(m),
@@ -170,9 +212,7 @@ fn build_rpc_handler(tx: mpsc::Sender<EngineMsg>, shutdown: Arc<AtomicBool>) -> 
                 message: "spock daemon engine dropped reply".into(),
                 data: None,
             })?;
-            if method_owned == "shutdown" {
-                sd.store(true, Ordering::SeqCst);
-            }
+            activity.store(epoch_ms(), Ordering::Relaxed);
             result.map_err(|msg| RpcError {
                 code: ErrorCode::ServerError(-32000),
                 message: msg,
@@ -184,26 +224,98 @@ fn build_rpc_handler(tx: mpsc::Sender<EngineMsg>, shutdown: Arc<AtomicBool>) -> 
     io
 }
 
+#[cfg(unix)]
+struct SocketLockGuard {
+    _file: fs::File,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for SocketLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn acquire_socket_lock(socket_path: &Path) -> Result<SocketLockGuard, String> {
+    let mut lock_os = socket_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing symlinked daemon lockfile {}", lock_path.display()));
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("open daemon lockfile {}: {e}", lock_path.display()))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(format!("spock daemon is already running on {}", socket_path.display()));
+        }
+        return Err(format!("lock daemon lockfile {}: {err}", lock_path.display()));
+    }
+    Ok(SocketLockGuard { _file: file, path: lock_path })
+}
+
+#[cfg(unix)]
+struct ClientSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+#[cfg(unix)]
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Serves JSON-RPC 2.0 over a Unix domain socket until `shutdown` or idle timeout.
 #[cfg(unix)]
 pub fn serve_unix(opts: ServeOptions) -> Result<(), String> {
-    if opts.socket.exists() {
-        // Refuse to clobber an already-live daemon on the same socket.
-        if UnixStream::connect(&opts.socket).is_ok() {
-            return Err(format!("spock daemon is already running on {}", opts.socket.display()));
+    crate::daemon::ensure_secure_socket_dir(&opts.socket)?;
+    let _lock = acquire_socket_lock(&opts.socket)?;
+
+    match fs::symlink_metadata(&opts.socket) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return Err(format!(
+                    "refusing to remove non-socket path {}",
+                    opts.socket.display()
+                ));
+            }
+            // Refuse to clobber an already-live daemon on the same socket.
+            if UnixStream::connect(&opts.socket).is_ok() {
+                return Err(format!(
+                    "spock daemon is already running on {}",
+                    opts.socket.display()
+                ));
+            }
+            fs::remove_file(&opts.socket)
+                .map_err(|e| format!("remove stale socket {}: {e}", opts.socket.display()))?;
         }
-        let _ = fs::remove_file(&opts.socket);
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("stat socket {}: {e}", opts.socket.display()));
+        }
     }
-    if let Some(parent) = opts.socket.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create socket dir {}: {e}", parent.display()))?;
-    }
+
     let listener = UnixListener::bind(&opts.socket)
         .map_err(|e| format!("bind {}: {e}", opts.socket.display()))?;
-    let _ = fs::set_permissions(&opts.socket, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&opts.socket, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod 0600 {}: {e}", opts.socket.display()))?;
     listener.set_nonblocking(true).map_err(|e| format!("set_nonblocking: {e}"))?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let last_activity = Arc::new(AtomicU64::new(epoch_ms()));
+    let active_clients = Arc::new(AtomicUsize::new(0));
     let watchdog = spock_engine::memory::spawn_watchdog(
         spock_engine::memory::Budget::from_max(opts.max_memory_bytes),
         Duration::from_millis(150),
@@ -214,29 +326,42 @@ pub fn serve_unix(opts: ServeOptions) -> Result<(), String> {
         opts.initial_watch,
         opts.max_memory_bytes,
         Arc::clone(&shutdown),
+        Arc::clone(&last_activity),
     );
-    let io = Arc::new(build_rpc_handler(tx.clone(), Arc::clone(&shutdown)));
+    let io =
+        Arc::new(build_rpc_handler(tx.clone(), Arc::clone(&shutdown), Arc::clone(&last_activity)));
 
-    let idle_limit =
-        (opts.idle_timeout_secs > 0).then(|| Duration::from_secs(opts.idle_timeout_secs));
-    let mut last_conn = Instant::now();
+    let idle_limit_ms = (opts.idle_timeout_secs > 0).then(|| opts.idle_timeout_secs * 1000);
 
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
                 // On macOS/BSD, accepted sockets inherit O_NONBLOCK from the listener!
                 let _ = stream.set_nonblocking(false);
-                last_conn = Instant::now();
+                if crate::daemon::verify_peer_uid(&stream).is_err() {
+                    continue;
+                }
+                let cur = active_clients.fetch_add(1, Ordering::SeqCst);
+                if cur >= MAX_UNIX_CLIENTS {
+                    active_clients.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                last_activity.store(epoch_ms(), Ordering::Relaxed);
                 let io = Arc::clone(&io);
                 let sd = Arc::clone(&shutdown);
-                thread::spawn(move || handle_unix_client(stream, &io, &sd));
+                let guard = ClientSlotGuard { active: Arc::clone(&active_clients) };
+                thread::spawn(move || {
+                    let _guard = guard;
+                    handle_unix_client(stream, &io, &sd);
+                });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if let Some(limit) = idle_limit
-                    && last_conn.elapsed() >= limit
-                {
-                    shutdown.store(true, Ordering::SeqCst);
-                    break;
+                if let Some(limit_ms) = idle_limit_ms {
+                    let idle = epoch_ms().saturating_sub(last_activity.load(Ordering::Relaxed));
+                    if idle >= limit_ms {
+                        shutdown.store(true, Ordering::SeqCst);
+                        break;
+                    }
                 }
                 thread::sleep(Duration::from_millis(15));
             }
@@ -247,6 +372,7 @@ pub fn serve_unix(opts: ServeOptions) -> Result<(), String> {
     }
 
     shutdown.store(true, Ordering::SeqCst);
+    let _ = tx.send(EngineMsg::Shutdown);
     drop(tx);
     let _ = engine_handle.join();
     if let Some(h) = watchdog {
@@ -265,14 +391,20 @@ pub fn serve_unix(_opts: ServeOptions) -> Result<(), String> {
 /// Serves JSON-RPC 2.0 line-by-line over stdin/stdout (works on all platforms).
 pub fn serve_stdio(opts: ServeOptions) -> Result<(), String> {
     let shutdown = Arc::new(AtomicBool::new(false));
-    let _watchdog = spock_engine::memory::spawn_watchdog(
+    let last_activity = Arc::new(AtomicU64::new(epoch_ms()));
+    let watchdog = spock_engine::memory::spawn_watchdog(
         spock_engine::memory::Budget::from_max(opts.max_memory_bytes),
         Duration::from_millis(150),
         Arc::clone(&shutdown),
     );
-    let (tx, engine_handle) =
-        spawn_engine(opts.socket, opts.initial_watch, opts.max_memory_bytes, Arc::clone(&shutdown));
-    let io = build_rpc_handler(tx.clone(), Arc::clone(&shutdown));
+    let (tx, engine_handle) = spawn_engine(
+        opts.socket,
+        opts.initial_watch,
+        opts.max_memory_bytes,
+        Arc::clone(&shutdown),
+        Arc::clone(&last_activity),
+    );
+    let io = build_rpc_handler(tx.clone(), Arc::clone(&shutdown), Arc::clone(&last_activity));
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -292,7 +424,8 @@ pub fn serve_stdio(opts: ServeOptions) -> Result<(), String> {
                     let _ = writer.flush();
                 }
             }
-            Err(msg) => {
+            Err(ReadLineError::Timeout) => break,
+            Err(ReadLineError::Protocol(msg)) => {
                 let err_resp = json!({
                     "jsonrpc": "2.0",
                     "id": null,
@@ -302,11 +435,17 @@ pub fn serve_stdio(opts: ServeOptions) -> Result<(), String> {
                 let _ = writer.flush();
                 break;
             }
+            Err(ReadLineError::Io) => break,
         }
     }
 
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = tx.send(EngineMsg::Shutdown);
     drop(tx);
     let _ = engine_handle.join();
+    if let Some(h) = watchdog {
+        let _ = h.join();
+    }
     Ok(())
 }
 
@@ -322,7 +461,7 @@ fn handle_unix_client(stream: UnixStream, io: &IoHandler, shutdown: &AtomicBool)
 
     while !shutdown.load(Ordering::SeqCst) {
         match read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES) {
-            Ok(None) => break,
+            Ok(None) | Err(ReadLineError::Timeout) | Err(ReadLineError::Io) => break,
             Ok(Some(line)) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -334,7 +473,7 @@ fn handle_unix_client(stream: UnixStream, io: &IoHandler, shutdown: &AtomicBool)
                     break;
                 }
             }
-            Err(msg) => {
+            Err(ReadLineError::Protocol(msg)) => {
                 let err_resp = json!({
                     "jsonrpc": "2.0",
                     "id": null,
@@ -348,20 +487,36 @@ fn handle_unix_client(stream: UnixStream, io: &IoHandler, shutdown: &AtomicBool)
     }
 }
 
+enum ReadLineError {
+    Timeout,
+    Io,
+    Protocol(String),
+}
+
 /// Reads a single `\n`-delimited line while refusing lines larger than `max_bytes`.
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: u64) -> Result<Option<String>, String> {
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: u64,
+) -> Result<Option<String>, ReadLineError> {
     let mut buf = Vec::new();
-    let n = reader
-        .take(max_bytes + 1)
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| format!("read error: {e}"))?;
+    let n = match reader.take(max_bytes + 1).read_until(b'\n', &mut buf) {
+        Ok(n) => n,
+        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+            return Err(ReadLineError::Timeout);
+        }
+        Err(_) => return Err(ReadLineError::Io),
+    };
     if n == 0 {
         return Ok(None);
     }
     if (n as u64) > max_bytes {
-        return Err(format!("JSON-RPC request exceeded max line size ({max_bytes} bytes)"));
+        return Err(ReadLineError::Protocol(format!(
+            "JSON-RPC request exceeded max line size ({max_bytes} bytes)"
+        )));
     }
-    String::from_utf8(buf).map(Some).map_err(|e| format!("invalid UTF-8 in JSON-RPC request: {e}"))
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| ReadLineError::Protocol(format!("invalid UTF-8 in JSON-RPC request: {e}")))
 }
 
 fn spawn_engine(
@@ -369,6 +524,7 @@ fn spawn_engine(
     initial_watch: Vec<PathBuf>,
     max_memory_bytes: Option<u64>,
     shutdown: Arc<AtomicBool>,
+    last_activity: Arc<AtomicU64>,
 ) -> (mpsc::Sender<EngineMsg>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<EngineMsg>();
     let watch_tx = tx.clone();
@@ -416,6 +572,7 @@ fn spawn_engine(
                 match msg {
                     EngineMsg::Rpc { method, params, reply } => {
                         state.last_activity = Instant::now();
+                        last_activity.store(epoch_ms(), Ordering::Relaxed);
                         state.requests_served += 1;
                         let is_shutdown = method == "shutdown";
                         let out = state.dispatch(&method, params);
@@ -427,6 +584,10 @@ fn spawn_engine(
                     }
                     EngineMsg::FileChanged(path) => {
                         state.handle_file_changed(&path);
+                    }
+                    EngineMsg::Shutdown => {
+                        shutdown.store(true, Ordering::SeqCst);
+                        break;
                     }
                 }
             }
@@ -654,17 +815,20 @@ impl EngineState {
 
     fn handle_file_changed(&mut self, changed: &Path) {
         let canon = fs::canonicalize(changed).unwrap_or_else(|_| changed.to_path_buf());
-        let matching_keys: Vec<CacheKey> =
-            self.cache.keys().filter(|k| k.spec == canon).cloned().collect();
+        let matching_keys: Vec<CacheKey> = self
+            .cache
+            .iter()
+            .filter(|(k, entry)| {
+                k.spec == canon || entry.dependencies.iter().any(|(dep, _)| dep == &canon)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
         if matching_keys.is_empty() {
             let _ = self.prewarm_spec_file(&canon);
             return;
         }
-        let Ok(fp) = file_fingerprint(&canon) else {
-            return;
-        };
         for key in matching_keys {
-            if self.cache.get(&key).is_some_and(|entry| entry.fingerprint == fp) {
+            if self.cache.get(&key).is_some_and(dependencies_unchanged) {
                 continue;
             }
             let spec_str = key.spec.to_string_lossy().to_string();
@@ -697,9 +861,8 @@ impl EngineState {
             model: model.map(ToOwned::to_owned),
             root: root_path.clone(),
         };
-        let fp = file_fingerprint(&spec_path)?;
         if let Some(entry) = self.cache.get(&key)
-            && entry.fingerprint == fp
+            && dependencies_unchanged(entry)
         {
             let entry = self.cache.get_mut(&key).expect("checked");
             entry.hits += 1;
@@ -707,7 +870,13 @@ impl EngineState {
         }
 
         let started = Instant::now();
-        let (source, program) = load_program(&spec_path, model, root_path.as_deref())?;
+        let (source, program, dep_paths) =
+            load_program_with_deps(&spec_path, model, root_path.as_deref())?;
+        let mut dependencies = Vec::with_capacity(dep_paths.len());
+        for dep in &dep_paths {
+            let fp = file_fingerprint(dep)?;
+            dependencies.push((dep.clone(), fp));
+        }
         let opts = TraceOptions {
             max_states: max_states.unwrap_or_else(|| TraceOptions::default().max_states),
             ..TraceOptions::default()
@@ -718,13 +887,15 @@ impl EngineState {
         })?;
         let compile_ms = started.elapsed().as_secs_f64() * 1000.0;
         let model_name = program.model.name.clone();
-        self.ensure_watching_parent(&spec_path);
+        for dep in &dep_paths {
+            self.ensure_watching_parent(dep);
+        }
         self.cache.insert(
             key.clone(),
             CachedModel {
                 spec_display: spec_path.display().to_string(),
                 model_name,
-                fingerprint: fp,
+                dependencies,
                 source,
                 program,
                 session,
@@ -1868,11 +2039,70 @@ pub fn evaluate_coverage_gates(
     errors
 }
 
+struct RecordingFiles {
+    deps: Mutex<BTreeSet<PathBuf>>,
+}
+
+impl RecordingFiles {
+    fn new(entry: &Path) -> Self {
+        let mut set = BTreeSet::new();
+        set.insert(fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf()));
+        Self { deps: Mutex::new(set) }
+    }
+
+    fn record(&self, path: &str) {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        if canon.is_file()
+            && let Ok(mut guard) = self.deps.lock()
+        {
+            guard.insert(canon);
+        }
+    }
+
+    fn into_deps(self) -> Vec<PathBuf> {
+        self.deps.into_inner().map(|s| s.into_iter().collect()).unwrap_or_default()
+    }
+}
+
+impl spock_syntax::Files for RecordingFiles {
+    fn read(&self, path: &str) -> Result<String, String> {
+        let text = spock_report::Disk.read(path)?;
+        self.record(path);
+        Ok(text)
+    }
+
+    fn identity(
+        &self,
+        path: &str,
+    ) -> Result<spock_syntax::FileIdentity, spock_syntax::FileIdentityError> {
+        let id = spock_report::Disk.identity(path)?;
+        self.record(path);
+        Ok(id)
+    }
+}
+
+fn dependencies_unchanged(entry: &CachedModel) -> bool {
+    !entry.dependencies.is_empty()
+        && entry
+            .dependencies
+            .iter()
+            .all(|(path, expected)| file_fingerprint(path).ok().as_ref() == Some(expected))
+}
+
 fn load_program(
     spec_path: &Path,
     model: Option<&str>,
     root: Option<&Path>,
 ) -> Result<(String, Program), String> {
+    let (source, program, _deps) = load_program_with_deps(spec_path, model, root)?;
+    Ok((source, program))
+}
+
+fn load_program_with_deps(
+    spec_path: &Path,
+    model: Option<&str>,
+    root: Option<&Path>,
+) -> Result<(String, Program, Vec<PathBuf>), String> {
     let spec_str = spec_path.to_string_lossy().to_string();
     let source =
         fs::read_to_string(spec_path).map_err(|e| format!("failed to read `{spec_str}`: {e}"))?;
@@ -1881,18 +2111,19 @@ fn load_program(
         None => spock_types::SourceRoot::infer_on_disk(&spec_str)
             .map_err(|e| format!("source root for `{spec_str}`: {e}"))?,
     };
+    let recorder = RecordingFiles::new(spec_path);
     let loaded = spock_types::load_entry(
         spock_types::Entry {
             path: &spec_str,
             source: &source,
             root: &source_root,
-            files: &spock_report::Disk,
+            files: &recorder,
         },
         model,
         spock_types::Constants::Bound,
     )
     .map_err(|diags| spock_report::diagnostics(&diags, &spec_str, &source, false))?;
-    Ok((source, loaded.program))
+    Ok((source, loaded.program, recorder.into_deps()))
 }
 
 fn file_fingerprint(path: &Path) -> Result<[u8; 32], String> {

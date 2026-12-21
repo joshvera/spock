@@ -6,7 +6,17 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync, renameSync, statSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join, normalize, relative, resolve, sep } from "node:path";
 
@@ -16,31 +26,103 @@ const SPOCK_BIN = process.env.SPOCK_BIN ?? "spock";
 const SPOCK_DST_WASM_BIN = process.env.SPOCK_DST_WASM_BIN ?? "spock-dst-wasm";
 const ARTIFACT_DIR = resolve(process.env.SPOCK_ARTIFACT_DIR ?? "/var/cache/spock-artifacts");
 const SNAPSHOT_DIR = resolve(process.env.SPOCK_SNAPSHOT_DIR ?? join(ARTIFACT_DIR, ".snapshots"));
+const CWASM_DIR = resolve(process.env.SPOCK_CWASM_DIR ?? join(SNAPSHOT_DIR, ".cwasm-trusted"));
 const WORK_DIR = resolve(process.env.SPOCK_WORK_DIR ?? "/tmp/spock-jobs");
 const RUNNER_ID = process.env.RUNNER_ID ?? `local-${process.pid}`;
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES ?? String(128 * 1024 * 1024));
 const MAX_EXTRACTED_BYTES = Number(process.env.MAX_EXTRACTED_BYTES ?? String(256 * 1024 * 1024));
 const MAX_EXTRACTED_FILES = Number(process.env.MAX_EXTRACTED_FILES ?? "10000");
+const MAX_SUBPROCESS_OUTPUT_BYTES = Number(
+  process.env.SPOCK_MAX_OUTPUT_BYTES ?? String(16 * 1024 * 1024),
+);
+const DEFAULT_CMD_TIMEOUT_MS = Number(process.env.SPOCK_CMD_TIMEOUT_MS ?? String(5 * 60 * 1000));
+const MAX_ARTIFACT_CACHE_ENTRIES = Number(process.env.SPOCK_MAX_ARTIFACT_CACHE_ENTRIES ?? "2000");
+const MAX_ARTIFACT_CACHE_BYTES = Number(
+  process.env.SPOCK_MAX_ARTIFACT_CACHE_BYTES ?? String(2 * 1024 * 1024 * 1024),
+);
+const MAX_SNAPSHOT_CACHE_ENTRIES = Number(process.env.SPOCK_MAX_SNAPSHOT_CACHE_ENTRIES ?? "500");
+const MAX_SNAPSHOT_CACHE_BYTES = Number(
+  process.env.SPOCK_MAX_SNAPSHOT_CACHE_BYTES ?? String(1 * 1024 * 1024 * 1024),
+);
+const MAX_TAR_CONSECUTIVE_META_HEADERS = 16;
+const MAX_TAR_META_HEADER_BYTES = 64 * 1024;
 const KILL_GRACE_MS = Number(process.env.SPOCK_KILL_GRACE_MS ?? "2000");
 
 mkdirSync(ARTIFACT_DIR, { recursive: true });
 mkdirSync(SNAPSHOT_DIR, { recursive: true });
+mkdirSync(CWASM_DIR, { recursive: true });
 mkdirSync(WORK_DIR, { recursive: true });
 
 const HEX_SHA256 = /^[0-9a-f]{64}$/;
-const SAFE_SNAPSHOT_ID = /^[A-Za-z0-9._-]{1,128}$/;
+// Reject ".", "..", leading ".", and any non-safe characters.
+const SAFE_SNAPSHOT_ID = /^(?!\.\.?$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$/;
+const ALLOWED_SOLVERS = new Set(["native", "z3", "cvc5"]);
+
+const artifactLastAccess = new Map();
+const snapshotLastAccess = new Map();
+const cwasmLastAccess = new Map();
+
+function isValidSnapshotId(id) {
+  return typeof id === "string" && SAFE_SNAPSHOT_ID.test(id) && id !== "." && id !== ".." && !id.includes("..");
+}
+
+function evictLruDir(dir, accessMap, maxEntries, maxBytes, keepName = null, sidecarSuffix = null) {
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  const entries = [];
+  let totalBytes = 0;
+  for (const name of names) {
+    if (name.startsWith(".") || name.endsWith(".tmp")) continue;
+    if (sidecarSuffix && name.endsWith(sidecarSuffix)) continue;
+    const full = join(dir, name);
+    try {
+      const st = statSync(full);
+      if (!st.isFile()) continue;
+      totalBytes += st.size;
+      const lastUsed = accessMap.get(name) ?? st.mtimeMs;
+      entries.push({ name, full, size: st.size, lastUsed });
+    } catch {
+      // ignore concurrent unlink
+    }
+  }
+  if (entries.length <= maxEntries && totalBytes <= maxBytes) return;
+  entries.sort((a, b) => a.lastUsed - b.lastUsed);
+  let remaining = entries.length;
+  for (const e of entries) {
+    if (remaining <= maxEntries && totalBytes <= maxBytes) break;
+    if (e.name === keepName) continue;
+    try {
+      rmSync(e.full, { force: true });
+      if (sidecarSuffix) {
+        rmSync(`${e.full}${sidecarSuffix}`, { force: true });
+      }
+      accessMap.delete(e.name);
+      remaining -= 1;
+      totalBytes -= e.size;
+    } catch {
+      // ignore
+    }
+  }
+}
 
 function snapshotPath(id) {
-  if (!SAFE_SNAPSHOT_ID.test(id)) {
-    throw new HttpError(400, `invalid snapshot id: ${id}`);
+  if (!isValidSnapshotId(id)) {
+    throw new HttpError(400, `invalid snapshot id: ${String(id)}`);
   }
   return join(SNAPSHOT_DIR, id);
 }
 
 function hasSnapshot(id) {
-  if (!SAFE_SNAPSHOT_ID.test(id)) return false;
+  if (!isValidSnapshotId(id)) return false;
   try {
-    return statSync(join(SNAPSHOT_DIR, id)).isFile();
+    const ok = statSync(join(SNAPSHOT_DIR, id)).isFile();
+    if (ok) snapshotLastAccess.set(id, Date.now());
+    return ok;
   } catch {
     return false;
   }
@@ -49,6 +131,7 @@ function hasSnapshot(id) {
 function storeSnapshot(id, buf) {
   const path = snapshotPath(id);
   if (hasSnapshot(id)) {
+    snapshotLastAccess.set(id, Date.now());
     return { id, size: buf.length, existed: true };
   }
   const tmp = join(SNAPSHOT_DIR, `${id}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
@@ -59,7 +142,74 @@ function storeSnapshot(id, buf) {
     rmSync(tmp, { force: true });
     if (!hasSnapshot(id)) throw err;
   }
+  snapshotLastAccess.set(id, Date.now());
+  evictLruDir(SNAPSHOT_DIR, snapshotLastAccess, MAX_SNAPSHOT_CACHE_ENTRIES, MAX_SNAPSHOT_CACHE_BYTES, id);
   return { id, size: buf.length, existed: false };
+}
+
+function trustedCwasmPath(id) {
+  if (!isValidSnapshotId(id)) {
+    throw new HttpError(400, `invalid cwasm snapshot id: ${String(id)}`);
+  }
+  return join(CWASM_DIR, id);
+}
+
+function trustedCwasmMetaPath(id) {
+  return `${trustedCwasmPath(id)}.meta.json`;
+}
+
+function hasTrustedCwasm(id) {
+  if (!isValidSnapshotId(id)) return false;
+  const binPath = join(CWASM_DIR, id);
+  const metaPath = `${binPath}.meta.json`;
+  try {
+    if (!statSync(binPath).isFile() || !statSync(metaPath).isFile()) return false;
+    const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+    if (!meta || meta.precompiled !== true || typeof meta.sha256 !== "string") return false;
+    const actualSha = createHash("sha256").update(readFileSync(binPath)).digest("hex");
+    if (actualSha !== meta.sha256) return false;
+    cwasmLastAccess.set(id, Date.now());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function storeTrustedCwasm(id, buf, wasmHash = null) {
+  const binPath = trustedCwasmPath(id);
+  const metaPath = trustedCwasmMetaPath(id);
+  const sha256 = createHash("sha256").update(buf).digest("hex");
+  const suffix = `${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  const tmpBin = join(CWASM_DIR, `${id}.${suffix}`);
+  const tmpMeta = join(CWASM_DIR, `${id}.meta.${suffix}`);
+  writeFileSync(tmpBin, buf);
+  writeFileSync(
+    tmpMeta,
+    JSON.stringify({
+      precompiled: true,
+      sha256,
+      ...(wasmHash ? { wasm_hash: wasmHash } : {}),
+      created_at: Date.now(),
+    }),
+  );
+  try {
+    renameSync(tmpBin, binPath);
+    renameSync(tmpMeta, metaPath);
+  } catch (err) {
+    rmSync(tmpBin, { force: true });
+    rmSync(tmpMeta, { force: true });
+    throw err;
+  }
+  cwasmLastAccess.set(id, Date.now());
+  evictLruDir(
+    CWASM_DIR,
+    cwasmLastAccess,
+    MAX_SNAPSHOT_CACHE_ENTRIES,
+    MAX_SNAPSHOT_CACHE_BYTES,
+    id,
+    ".meta.json",
+  );
+  return { id, size: buf.length, sha256 };
 }
 
 function hasExecutable(bin) {
@@ -105,7 +255,9 @@ function artifactPath(hash) {
 function hasArtifact(hash) {
   if (!HEX_SHA256.test(hash)) return false;
   try {
-    return statSync(join(ARTIFACT_DIR, hash)).isFile();
+    const ok = statSync(join(ARTIFACT_DIR, hash)).isFile();
+    if (ok) artifactLastAccess.set(hash, Date.now());
+    return ok;
   } catch {
     return false;
   }
@@ -119,6 +271,7 @@ function storeArtifact(expectedHash, buf) {
   }
   // Keep existing file untouched so mtime stays stable for spock-dst-wasm .cwasm cache.
   if (hasArtifact(expectedHash)) {
+    artifactLastAccess.set(expectedHash, Date.now());
     return { hash: expectedHash, size: buf.length, existed: true };
   }
   const tmp = join(ARTIFACT_DIR, `${expectedHash}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
@@ -129,6 +282,8 @@ function storeArtifact(expectedHash, buf) {
     rmSync(tmp, { force: true });
     if (!hasArtifact(expectedHash)) throw err;
   }
+  artifactLastAccess.set(expectedHash, Date.now());
+  evictLruDir(ARTIFACT_DIR, artifactLastAccess, MAX_ARTIFACT_CACHE_ENTRIES, MAX_ARTIFACT_CACHE_BYTES, expectedHash);
   return { hash: expectedHash, size: buf.length, existed: false };
 }
 
@@ -136,30 +291,116 @@ function safeRelPath(p) {
   if (typeof p !== "string" || p.length === 0 || p.includes("\0")) {
     throw new HttpError(400, `invalid file path: ${String(p)}`);
   }
-  const stripped = p.replace(/^\.\//, "");
+  const stripped = p.replace(/^(?:\.\/)+/, "");
   const norm = normalize(stripped);
-  if (norm.startsWith("/") || norm.startsWith("..") || norm.split(sep).includes("..")) {
-    throw new HttpError(400, `path traversal rejected: ${p}`);
+  if (
+    !norm ||
+    norm === "." ||
+    norm.startsWith("/") ||
+    norm.startsWith("..") ||
+    norm.startsWith("-")
+  ) {
+    throw new HttpError(400, `path traversal or flag-like path rejected: ${p}`);
+  }
+  const segments = norm.split(/[\\/]/);
+  for (const seg of segments) {
+    if (seg === ".." || seg.startsWith("-")) {
+      throw new HttpError(400, `disallowed path segment rejected: ${p}`);
+    }
   }
   return norm;
 }
 
-function parseTarOctal(buf, start, len) {
+function validateIdentifier(val, fieldName) {
+  if (typeof val !== "string" || !SAFE_IDENTIFIER.test(val) || val.startsWith("-")) {
+    throw new HttpError(400, `invalid ${fieldName}: ${String(val)}`);
+  }
+  return val;
+}
+
+function validateFilter(val) {
+  if (
+    typeof val !== "string" ||
+    val.length === 0 ||
+    val.length > 128 ||
+    val.startsWith("-") ||
+    /[\x00-\x1f\x7f]/.test(val)
+  ) {
+    throw new HttpError(400, `invalid filter: ${String(val)}`);
+  }
+  return val;
+}
+
+function validateSolver(val) {
+  if (typeof val !== "string" || !ALLOWED_SOLVERS.has(val)) {
+    throw new HttpError(400, `invalid solver '${String(val)}' (expected native, z3, or cvc5)`);
+  }
+  return val;
+}
+
+function validateIntFlag(val, fieldName, min, max) {
+  const n = typeof val === "number" ? val : typeof val === "string" && /^\d+$/.test(val) ? Number(val) : NaN;
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new HttpError(400, `invalid ${fieldName}: ${String(val)}`);
+  }
+  return String(n);
+}
+
+function validatePositiveNumberFlag(val, fieldName, min, max) {
+  const n =
+    typeof val === "number"
+      ? val
+      : typeof val === "string" && /^\d+(?:\.\d+)?$/.test(val)
+        ? Number(val)
+        : NaN;
+  if (!Number.isFinite(n) || n < min || n > max) {
+    throw new HttpError(400, `invalid ${fieldName}: ${String(val)}`);
+  }
+  return String(n);
+}
+
+function validateExtraArgs(extraArgs) {
+  if (extraArgs === undefined || extraArgs === null) return [];
+  if (!Array.isArray(extraArgs) || extraArgs.length > 64) {
+    throw new HttpError(400, "extra_args must be an array of at most 64 strings");
+  }
+  const out = [];
+  for (const a of extraArgs) {
+    if (typeof a !== "string" || a.length > 1024 || a.includes("\0")) {
+      throw new HttpError(400, "invalid element in extra_args");
+    }
+    out.push(a);
+  }
+  return out;
+}
+
+function parseTarOctal(buf, start, len, fieldName = "octal", maxVal = Number.MAX_SAFE_INTEGER) {
   const slice = buf.subarray(start, start + len).toString("utf8").replace(/\0.*$/, "").trim();
   if (!slice) return 0;
-  return parseInt(slice, 8) || 0;
+  if (!/^[0-7]+$/.test(slice)) {
+    throw new HttpError(400, `invalid tar ${fieldName} octal header: ${slice.slice(0, 32)}`);
+  }
+  const val = parseInt(slice, 8);
+  if (!Number.isSafeInteger(val) || val < 0 || val > maxVal) {
+    throw new HttpError(400, `invalid or oversized tar ${fieldName}: ${slice.slice(0, 32)}`);
+  }
+  return val;
 }
 
 /** Safe zero-dep POSIX ustar tar extractor: regular files + dirs only, explicit 400 on links/devices, bounded size & file count. */
 function extractTarArchive(tarPath, targetDir, limits = {}) {
   const maxBytes = limits.maxBytes ?? MAX_EXTRACTED_BYTES;
   const maxFiles = limits.maxFiles ?? MAX_EXTRACTED_FILES;
+  const maxTotalMetaHeaders = maxFiles * 2 + 64;
   const buf = readFileSync(tarPath);
   let offset = 0;
   let paxPath = null;
   let totalBytes = 0;
   let totalFiles = 0;
+  let totalMetaHeaders = 0;
+  let consecutiveMetaHeaders = 0;
   while (offset + 512 <= buf.length) {
+    const prevOffset = offset;
     const header = buf.subarray(offset, offset + 512);
     // Two consecutive zero blocks mark end-of-archive.
     let allZero = true;
@@ -174,17 +415,30 @@ function extractTarArchive(tarPath, targetDir, limits = {}) {
     const rawName = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
     const rawPrefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
     const typeFlag = header[156];
-    const size = parseTarOctal(header, 124, 12);
+    const size = parseTarOctal(header, 124, 12, "size", maxBytes);
     const dataStart = offset + 512;
     const dataEnd = dataStart + size;
     const paddedSize = Math.ceil(size / 512) * 512;
-    offset = dataStart + paddedSize;
+    const nextOffset = dataStart + paddedSize;
+    if (!Number.isSafeInteger(nextOffset) || nextOffset <= prevOffset) {
+      throw new HttpError(400, "invalid tar header offset (no forward progress)");
+    }
     if (dataEnd > buf.length) {
       throw new HttpError(400, "truncated tar archive");
     }
+    offset = nextOffset;
 
     // PAX extended header ('x' = 120) or PAX global header ('g' = 103)
     if (typeFlag === 120 || typeFlag === 103) {
+      totalMetaHeaders += 1;
+      consecutiveMetaHeaders += 1;
+      if (
+        consecutiveMetaHeaders > MAX_TAR_CONSECUTIVE_META_HEADERS ||
+        totalMetaHeaders > maxTotalMetaHeaders ||
+        size > MAX_TAR_META_HEADER_BYTES
+      ) {
+        throw new HttpError(400, "tar archive exceeds PAX/LongLink metadata header limit");
+      }
       if (typeFlag === 120) {
         const paxText = buf.subarray(dataStart, dataEnd).toString("utf8");
         for (const line of paxText.split("\n")) {
@@ -196,10 +450,20 @@ function extractTarArchive(tarPath, targetDir, limits = {}) {
     }
     // GNU LongLink ('L' = 76)
     if (typeFlag === 76) {
+      totalMetaHeaders += 1;
+      consecutiveMetaHeaders += 1;
+      if (
+        consecutiveMetaHeaders > MAX_TAR_CONSECUTIVE_META_HEADERS ||
+        totalMetaHeaders > maxTotalMetaHeaders ||
+        size > MAX_TAR_META_HEADER_BYTES
+      ) {
+        throw new HttpError(400, "tar archive exceeds PAX/LongLink metadata header limit");
+      }
       paxPath = buf.subarray(dataStart, dataEnd).toString("utf8").replace(/\0.*$/, "");
       continue;
     }
 
+    consecutiveMetaHeaders = 0;
     const entryName = paxPath ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
     paxPath = null;
 
@@ -250,6 +514,7 @@ function materializeWorkspace(files) {
       if (!existsSync(src)) {
         throw new HttpError(422, `missing artifact ${file.hash} for ${file.path}`);
       }
+      artifactLastAccess.set(file.hash, Date.now());
       if (file.extract === true) {
         const targetSub =
           !file.path || file.path === "." || file.path === "./"
@@ -270,11 +535,7 @@ function materializeWorkspace(files) {
         throw new HttpError(400, `path escapes workspace: ${file.path}`);
       }
       mkdirSync(dirname(dest), { recursive: true });
-      try {
-        linkSync(src, dest);
-      } catch {
-        copyFileSync(src, dest);
-      }
+      copyFileSync(src, dest);
     }
     return jobDir;
   } catch (err) {
@@ -318,8 +579,22 @@ function runSubprocess(bin, args, cwd, signal, extraEnv = {}) {
 
     const stdoutChunks = [];
     const stderrChunks = [];
-    child.stdout.on("data", (c) => stdoutChunks.push(c));
-    child.stderr.on("data", (c) => stderrChunks.push(c));
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    child.stdout.on("data", (c) => {
+      if (stdoutBytes >= MAX_SUBPROCESS_OUTPUT_BYTES) return;
+      const rem = MAX_SUBPROCESS_OUTPUT_BYTES - stdoutBytes;
+      const slice = c.length <= rem ? c : c.subarray(0, rem);
+      stdoutChunks.push(slice);
+      stdoutBytes += slice.length;
+    });
+    child.stderr.on("data", (c) => {
+      if (stderrBytes >= MAX_SUBPROCESS_OUTPUT_BYTES) return;
+      const rem = MAX_SUBPROCESS_OUTPUT_BYTES - stderrBytes;
+      const slice = c.length <= rem ? c : c.subarray(0, rem);
+      stderrChunks.push(slice);
+      stderrBytes += slice.length;
+    });
 
     let killTimer = null;
     const clearKillTimer = () => {
@@ -452,6 +727,8 @@ async function handleTest(req, signal) {
   if (typeof spec !== "string" || typeof test_name !== "string") {
     throw new HttpError(400, "spec and test_name are required");
   }
+  const safeSpec = safeRelPath(spec);
+  const safeTestName = validateIdentifier(test_name, "test_name");
   const start = Number(seed_start);
   const end = Number(seed_end);
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) {
@@ -460,14 +737,14 @@ async function handleTest(req, signal) {
 
   const jobDir = materializeWorkspace(files);
   try {
-    const cliArgs = ["test", safeRelPath(spec), "--local", "--json", "--filter", test_name];
+    const cliArgs = ["test", "--local", "--json", "--filter", safeTestName];
     if (single_seed && end - start === 1) {
       cliArgs.push("--seed", String(start));
     } else {
       cliArgs.push("--seed-start", String(start), "--seeds", String(end - start));
     }
     if (steps !== undefined && steps !== null) {
-      cliArgs.push("--steps", String(steps));
+      cliArgs.push("--steps", validateIntFlag(steps, "steps", 1, 10_000_000));
     }
     if (typeof root === "string" && root.length > 0) {
       cliArgs.push("--root", safeRelPath(root));
@@ -486,7 +763,7 @@ async function handleTest(req, signal) {
         const eq = eb.indexOf("=");
         const name = eb.slice(0, eq).trim();
         const rel = safeRelPath(eb.slice(eq + 1).trim());
-        if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) {
+        if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name) || name.startsWith("-")) {
           throw new HttpError(400, `invalid entry_bin name '${name}'`);
         }
         const dest = resolve(jobDir, rel);
@@ -497,6 +774,7 @@ async function handleTest(req, signal) {
         cliArgs.push("--entry-bin", `${name}=${rel}`);
       }
     }
+    cliArgs.push("--", safeSpec);
 
     const extraEnv = {};
     if (typeof snapshot_id === "string" && snapshot_id.length > 0) {
@@ -506,9 +784,11 @@ async function handleTest(req, signal) {
       }
       extraEnv.SPOCK_WASI_SNAPSHOT = sp;
     }
+    // RUN-01: NEVER load user-uploaded .cwasm from SNAPSHOT_DIR into SPOCK_CWASM_FILE.
+    // Only load server-precompiled snapshots stored in trusted CWASM_DIR with verified metadata.
     if (typeof cwasm_snapshot_id === "string" && cwasm_snapshot_id.length > 0) {
-      const cp = snapshotPath(cwasm_snapshot_id);
-      if (existsSync(cp)) {
+      const cp = trustedCwasmPath(cwasm_snapshot_id);
+      if (hasTrustedCwasm(cwasm_snapshot_id)) {
         extraEnv.SPOCK_CWASM_FILE = cp;
       }
     }
@@ -553,68 +833,120 @@ async function handleTest(req, signal) {
 
 async function handleCheck(req, signal) {
   const body = await readJson(req);
-  const jobDir = materializeWorkspace(body.files);
-  try {
-    const cliArgs = ["check", "--local"];
-    if (Array.isArray(body.paths)) {
-      for (const p of body.paths) {
-        cliArgs.push(safeRelPath(p));
-      }
+  const cliArgs = ["check", "--local"];
+  if (body.model !== undefined && body.model !== null && body.model !== "") {
+    cliArgs.push("--model", validateIdentifier(body.model, "model"));
+  }
+  if (body.filter !== undefined && body.filter !== null && body.filter !== "") {
+    cliArgs.push("--filter", validateFilter(body.filter));
+  }
+  if (body.root !== undefined && body.root !== null && body.root !== "") {
+    cliArgs.push("--root", safeRelPath(body.root));
+  }
+  if (body.json) cliArgs.push("--json");
+  if (body.quiet) cliArgs.push("--quiet");
+  if (body.ignore_expect) cliArgs.push("--ignore-expect");
+  if (body.no_cache) cliArgs.push("--no-cache");
+  if (body.workers != null) {
+    cliArgs.push("--workers", validateIntFlag(body.workers, "workers", 1, 256));
+  }
+  if (body.max_distinct != null) {
+    cliArgs.push("--max-distinct", validateIntFlag(body.max_distinct, "max_distinct", 1, 1_000_000_000));
+  }
+  if (body.symbolic) {
+    cliArgs.push("--symbolic");
+    if (body.depth != null) {
+      cliArgs.push("--depth", validateIntFlag(body.depth, "depth", 1, 100_000));
     }
-    if (body.model) cliArgs.push("--model", String(body.model));
-    if (body.filter) cliArgs.push("--filter", String(body.filter));
-    if (body.root) cliArgs.push("--root", safeRelPath(body.root));
-    if (body.json) cliArgs.push("--json");
-    if (body.quiet) cliArgs.push("--quiet");
-    if (body.ignore_expect) cliArgs.push("--ignore-expect");
-    if (body.no_cache) cliArgs.push("--no-cache");
-    if (body.workers != null) cliArgs.push("--workers", String(body.workers));
-    if (body.max_distinct != null) cliArgs.push("--max-distinct", String(body.max_distinct));
-    if (body.symbolic) {
-      cliArgs.push("--symbolic");
-      if (body.depth != null) cliArgs.push("--depth", String(body.depth));
-      if (body.solver) cliArgs.push("--solver", String(body.solver));
-      if (body.timeout != null) cliArgs.push("--timeout", String(body.timeout));
-      if (body.dump_smt) cliArgs.push("--dump-smt");
+    if (body.solver !== undefined && body.solver !== null && body.solver !== "") {
+      cliArgs.push("--solver", validateSolver(body.solver));
+    }
+    if (body.timeout != null) {
+      cliArgs.push("--timeout", validatePositiveNumberFlag(body.timeout, "timeout", 0.1, 3600));
+    }
+    if (body.dump_smt) cliArgs.push("--dump-smt");
+  } else {
+    if (body.exact) {
+      cliArgs.push("--exact");
     } else {
-      if (body.exact) {
-        cliArgs.push("--exact");
-      } else {
-        if (body.no_coi) cliArgs.push("--no-coi");
-        if (body.no_por) cliArgs.push("--no-por");
-      }
+      if (body.no_coi) cliArgs.push("--no-coi");
+      if (body.no_por) cliArgs.push("--no-por");
     }
-    return await runSpock(cliArgs, jobDir, signal);
+  }
+  const safePaths = [];
+  if (Array.isArray(body.paths)) {
+    for (const p of body.paths) {
+      safePaths.push(safeRelPath(p));
+    }
+  }
+  if (safePaths.length > 0) {
+    cliArgs.push("--", ...safePaths);
+  }
+
+  const jobDir = materializeWorkspace(body.files);
+  const timeoutMs =
+    typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
+      ? Math.min(3_600_000, Math.max(5_000, Math.floor(body.timeout_ms)))
+      : DEFAULT_CMD_TIMEOUT_MS;
+  const timed = withTimeoutSignal(signal, timeoutMs);
+  try {
+    return await runSpock(cliArgs, jobDir, timed.signal);
   } finally {
+    timed.cleanup();
     rmSync(jobDir, { recursive: true, force: true });
   }
 }
 
 async function handleProve(req, signal) {
   const body = await readJson(req);
-  const jobDir = materializeWorkspace(body.files);
-  try {
-    const cliArgs = ["prove", "--local"];
-    if (Array.isArray(body.paths)) {
-      for (const p of body.paths) {
-        cliArgs.push(safeRelPath(p));
-      }
+  const cliArgs = ["prove", "--local"];
+  if (body.model !== undefined && body.model !== null && body.model !== "") {
+    cliArgs.push("--model", validateIdentifier(body.model, "model"));
+  }
+  if (body.filter !== undefined && body.filter !== null && body.filter !== "") {
+    cliArgs.push("--filter", validateFilter(body.filter));
+  }
+  if (body.root !== undefined && body.root !== null && body.root !== "") {
+    cliArgs.push("--root", safeRelPath(body.root));
+  }
+  if (body.json) cliArgs.push("--json");
+  if (body.quiet) cliArgs.push("--quiet");
+  if (body.ignore_expect) cliArgs.push("--ignore-expect");
+  if (body.no_cache) cliArgs.push("--no-cache");
+  if (body.workers != null) {
+    cliArgs.push("--workers", validateIntFlag(body.workers, "workers", 1, 256));
+  }
+  if (body.solver !== undefined && body.solver !== null && body.solver !== "") {
+    cliArgs.push("--solver", validateSolver(body.solver));
+  }
+  if (body.timeout != null) {
+    cliArgs.push("--timeout", validatePositiveNumberFlag(body.timeout, "timeout", 0.1, 3600));
+  }
+  if (body.no_vacuity) cliArgs.push("--no-vacuity");
+  if (body.dump_smt) cliArgs.push("--dump-smt");
+  if (body.triage_depth != null) {
+    cliArgs.push("--triage-depth", validateIntFlag(body.triage_depth, "triage_depth", 0, 100_000));
+  }
+  const safePaths = [];
+  if (Array.isArray(body.paths)) {
+    for (const p of body.paths) {
+      safePaths.push(safeRelPath(p));
     }
-    if (body.model) cliArgs.push("--model", String(body.model));
-    if (body.filter) cliArgs.push("--filter", String(body.filter));
-    if (body.root) cliArgs.push("--root", safeRelPath(body.root));
-    if (body.json) cliArgs.push("--json");
-    if (body.quiet) cliArgs.push("--quiet");
-    if (body.ignore_expect) cliArgs.push("--ignore-expect");
-    if (body.no_cache) cliArgs.push("--no-cache");
-    if (body.workers != null) cliArgs.push("--workers", String(body.workers));
-    if (body.solver) cliArgs.push("--solver", String(body.solver));
-    if (body.timeout != null) cliArgs.push("--timeout", String(body.timeout));
-    if (body.no_vacuity) cliArgs.push("--no-vacuity");
-    if (body.dump_smt) cliArgs.push("--dump-smt");
-    if (body.triage_depth != null) cliArgs.push("--triage-depth", String(body.triage_depth));
-    return await runSpock(cliArgs, jobDir, signal);
+  }
+  if (safePaths.length > 0) {
+    cliArgs.push("--", ...safePaths);
+  }
+
+  const jobDir = materializeWorkspace(body.files);
+  const timeoutMs =
+    typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
+      ? Math.min(3_600_000, Math.max(5_000, Math.floor(body.timeout_ms)))
+      : DEFAULT_CMD_TIMEOUT_MS;
+  const timed = withTimeoutSignal(signal, timeoutMs);
+  try {
+    return await runSpock(cliArgs, jobDir, timed.signal);
   } finally {
+    timed.cleanup();
     rmSync(jobDir, { recursive: true, force: true });
   }
 }
@@ -680,18 +1012,23 @@ export function createRunnerServer() {
 
       if (method === "POST" && pathname === "/internal/snapshots/capture") {
         const body = await readJson(req);
-        const kind = body.kind === "cwasm" ? "cwasm" : "wasi-state";
+        const isCwasm = body.kind === "cwasm" || body.precompile === true;
+        const kind = isCwasm ? "cwasm" : "wasi-state";
         const files =
           Array.isArray(body.files) && body.files.length > 0
             ? body.files
             : body.wasm_hash
               ? [{ path: body.wasm_path || "module.wasm", hash: body.wasm_hash }]
               : [];
+        const safeExtraArgs = isCwasm ? [] : validateExtraArgs(body.extra_args);
+        const capSeed = isCwasm ? "0" : validateIntFlag(body.seed ?? 0, "seed", 0, Number.MAX_SAFE_INTEGER);
+        const capSteps = isCwasm ? "0" : validateIntFlag(body.steps ?? 20, "steps", 0, 10_000_000);
         const jobDir = materializeWorkspace(files);
         const outFile = join(jobDir, kind === "cwasm" ? "out.cwasm" : "out.snap");
         try {
           const wasmRel = safeRelPath(body.wasm_path || files[0]?.path || "module.wasm");
           const wasmAbs = resolve(jobDir, wasmRel);
+          // Insert "--" before guest extra_args so spock-dst-wasm never parses them as host flags.
           const wasmArgs =
             kind === "cwasm"
               ? ["--precompile", wasmAbs, outFile]
@@ -699,9 +1036,9 @@ export function createRunnerServer() {
                   "--snapshot-save",
                   wasmAbs,
                   outFile,
-                  String(body.seed ?? 0),
-                  String(body.steps ?? 20),
-                  ...(Array.isArray(body.extra_args) ? body.extra_args.map(String) : []),
+                  capSeed,
+                  capSteps,
+                  ...(safeExtraArgs.length > 0 ? ["--", ...safeExtraArgs] : []),
                 ];
           const capTimeoutMs =
             typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
@@ -719,10 +1056,31 @@ export function createRunnerServer() {
           }
           const meta = JSON.parse((run.stdout || "{}").trim());
           const bytes = readFileSync(outFile);
+          // Populate trusted CWASM_DIR strictly from server-side precompilation.
+          let trustedId = null;
+          if (kind === "cwasm") {
+            const wasmHash = typeof body.wasm_hash === "string" && HEX_SHA256.test(body.wasm_hash)
+              ? body.wasm_hash
+              : null;
+            const requestedId =
+              typeof body.snapshot_id === "string" && body.snapshot_id.length > 0
+                ? body.snapshot_id
+                : null;
+            if (requestedId) {
+              storeTrustedCwasm(requestedId, bytes, wasmHash);
+              trustedId = requestedId;
+            }
+            if (wasmHash) {
+              const canonicalId = `cwasm-${wasmHash.slice(0, 32)}`;
+              storeTrustedCwasm(canonicalId, bytes, wasmHash);
+              if (!trustedId) trustedId = canonicalId;
+            }
+          }
           res.writeHead(200, {
             "content-type": "application/octet-stream",
             "content-length": bytes.length,
             "x-spock-snapshot-meta": JSON.stringify(meta),
+            ...(trustedId ? { "x-spock-cwasm-id": trustedId } : {}),
           });
           return res.end(bytes);
         } finally {
@@ -730,9 +1088,17 @@ export function createRunnerServer() {
         }
       }
 
-      const snapMatch = /^\/internal\/snapshots\/([A-Za-z0-9._-]{1,128})$/.exec(pathname);
+      const snapMatch = /^\/internal\/snapshots\/([^/]+)$/.exec(pathname);
       if (snapMatch) {
-        const id = snapMatch[1];
+        let id;
+        try {
+          id = decodeURIComponent(snapMatch[1]);
+        } catch {
+          throw new HttpError(400, "invalid snapshot id encoding");
+        }
+        if (!isValidSnapshotId(id)) {
+          throw new HttpError(400, `invalid snapshot id: ${id}`);
+        }
         if (method === "HEAD") {
           res.writeHead(hasSnapshot(id) ? 200 : 404);
           return res.end();

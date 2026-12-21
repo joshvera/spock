@@ -233,6 +233,10 @@ export class JobCoordinatorCore {
           completed = [];
           errors = [];
           stoppedEarly = false;
+          // Reset DO watchdog alarm so Tier-2 gets a full timeout window after Tier-1 promotion.
+          const promotedWatchdogAt = Date.now() + shardTimeoutMs + 60_000;
+          await this.deps.alarmStorage.put("job", { jobId, watchdogAt: promotedWatchdogAt });
+          await this.deps.alarmStorage.setAlarm(promotedWatchdogAt);
           await this.log(
             jobId,
             "warn",
@@ -362,20 +366,46 @@ export class JobCoordinatorCore {
           },
         };
       }
-      if (completed.length === 0) {
-        const msg = errors.join("; ") || "all shards failed";
+      const hasSemanticFailure = completed.some((s) => isSemanticFailure(s.result));
+      if (
+        completed.length === 0 ||
+        (!stoppedEarly &&
+          !hasSemanticFailure &&
+          (errors.length > 0 || completed.length < shards.length))
+      ) {
+        const missingCount = Math.max(0, shards.length - completed.length);
+        const msg =
+          errors.join("; ") ||
+          (completed.length === 0
+            ? "all shards failed"
+            : `${missingCount} of ${shards.length} shard(s) did not complete`);
         const finished = await this.deps.storage.finishJob(jobId, {
           status: "error",
-          shardsCompleted: 0,
+          shardsCompleted: completed.length,
           wallMs,
-          runnerIds: [],
+          runnerIds: completed.map((s) => s.runner_id),
           executionTier,
           ...(promotionReason ? { promotionReason } : {}),
           summary: msg,
-          output: { error: msg } as unknown as JsonValue,
+          output: {
+            error: msg,
+            shards_requested: shards.length,
+            shards_completed: completed.length,
+            errors,
+          } as unknown as JsonValue,
         });
         if (finished) this.deps.publish({ type: "job:finished", job: finished });
-        return { ok: false, status: 502, payload: { error: msg, job_id: jobId } };
+        return {
+          ok: false,
+          status: 502,
+          payload: {
+            error: msg,
+            job_id: jobId,
+            shards_requested: shards.length,
+            shards_completed: completed.length,
+            errors,
+          },
+        };
       }
 
       const aggregated = aggregateTestShards(body, completed, shards.length, stoppedEarly, wallMs);

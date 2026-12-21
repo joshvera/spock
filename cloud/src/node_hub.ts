@@ -24,6 +24,7 @@ interface PendingRpc {
   readonly reject: (err: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
   readonly nodeId: string;
+  readonly ws: WebSocket;
 }
 
 export interface RpcResultPayload {
@@ -38,6 +39,17 @@ export interface RpcResultPayload {
 
 const DEFAULT_RPC_TIMEOUT_MS = 120_000;
 const MAX_RPC_TIMEOUT_MS = 600_000;
+const MAX_NODE_ID_LEN = 64;
+const MAX_TOKEN_ID_LEN = 128;
+const MAX_META_FIELD_LEN = 128;
+const MAX_TAG_LEN = 32;
+const MAX_TAGS = 12;
+
+function clampField(value: unknown, maxLen: number, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : fallback;
+}
 
 export class NodeHub extends DurableObject {
   private readonly pending = new Map<string, PendingRpc>();
@@ -59,8 +71,9 @@ export class NodeHub extends DurableObject {
     if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      const nodeId = url.searchParams.get("node_id")?.trim() || crypto.randomUUID();
-      const name = url.searchParams.get("name")?.trim() || nodeId;
+      const nodeId = clampField(url.searchParams.get("node_id"), MAX_NODE_ID_LEN, crypto.randomUUID());
+      const name = clampField(url.searchParams.get("name"), MAX_META_FIELD_LEN, nodeId);
+      const tokenId = clampField(url.searchParams.get("token_id"), MAX_TOKEN_ID_LEN, "");
       const now = Date.now();
 
       // Close any previous stale connection for the exact same nodeId.
@@ -75,18 +88,19 @@ export class NodeHub extends DurableObject {
       const initial: ConnectedNodeInfo = {
         nodeId,
         name,
-        os: url.searchParams.get("os")?.trim() || "unknown",
-        arch: url.searchParams.get("arch")?.trim() || "unknown",
+        os: clampField(url.searchParams.get("os"), MAX_META_FIELD_LEN, "unknown"),
+        arch: clampField(url.searchParams.get("arch"), MAX_META_FIELD_LEN, "unknown"),
         slots: Math.max(1, Math.min(512, Number(url.searchParams.get("slots") ?? "4") || 4)),
         sandbox: url.searchParams.get("sandbox") === "docker" ? "docker" : "local",
-        version: url.searchParams.get("version")?.trim() || "0.17.0",
-        lanPeers: Math.max(0, Number(url.searchParams.get("lan_peers") ?? "0") || 0),
+        version: clampField(url.searchParams.get("version"), MAX_META_FIELD_LEN, "0.17.0"),
+        lanPeers: Math.max(0, Math.min(10_000, Number(url.searchParams.get("lan_peers") ?? "0") || 0)),
         connectedAt: now,
         lastSeenAt: now,
         busyCount: 0,
         tags: [],
       };
-      this.ctx.acceptWebSocket(server, [nodeId]);
+      const wsTags = tokenId ? [nodeId, `tok:${tokenId}`] : [nodeId];
+      this.ctx.acceptWebSocket(server, wsTags);
       server.serializeAttachment(initial);
       server.send(
         JSON.stringify({
@@ -96,6 +110,38 @@ export class NodeHub extends DurableObject {
         }),
       );
       return new Response(null, { status: 101, webSocket: client });
+    }
+
+    // Revoke all live WebSocket connections authenticated by a given personal/device token ID.
+    if (url.pathname === "/revoke-token" && request.method === "POST") {
+      let body: { token_id?: unknown };
+      try {
+        body = (await request.json()) as { token_id?: unknown };
+      } catch {
+        return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 });
+      }
+      const tokenId = clampField(body?.token_id, MAX_TOKEN_ID_LEN, "");
+      if (!tokenId) {
+        return Response.json({ ok: false, error: "token_id is required" }, { status: 400 });
+      }
+      const sockets = this.ctx.getWebSockets(`tok:${tokenId}`);
+      let closed = 0;
+      for (const ws of sockets) {
+        for (const [callId, entry] of this.pending.entries()) {
+          if (entry.ws === ws) {
+            clearTimeout(entry.timer);
+            this.pending.delete(callId);
+            entry.reject(new Error("node token revoked"));
+          }
+        }
+        try {
+          ws.close(4001, "token revoked");
+          closed++;
+        } catch {
+          // ignore
+        }
+      }
+      return Response.json({ ok: true, closed });
     }
 
     // List all online nodes for this owner.
@@ -162,28 +208,44 @@ export class NodeHub extends DurableObject {
       );
       const startedAt = Date.now();
 
+      let incrementedBusy = false;
       try {
         const result = await new Promise<RpcResultPayload>((resolve, reject) => {
           const timer = setTimeout(() => {
             this.pending.delete(callId);
             reject(new Error(`node '${target.info.name}' timed out after ${timeoutMs}ms on '${method}'`));
           }, timeoutMs);
-          this.pending.set(callId, { resolve, reject, timer, nodeId: target.info.nodeId });
-
-          // Increment busy count on attachment.
-          target.ws.serializeAttachment({
-            ...target.info,
-            busyCount: target.info.busyCount + 1,
+          this.pending.set(callId, {
+            resolve,
+            reject,
+            timer,
+            nodeId: target.info.nodeId,
+            ws: target.ws,
           });
-          target.ws.send(
-            JSON.stringify({
-              type: "rpc",
-              call_id: callId,
-              method,
-              params: body.params ?? {},
-              timeout_ms: timeoutMs,
-            }),
-          );
+
+          try {
+            // Re-read current attachment before incrementing busyCount so concurrent RPCs don't clobber it.
+            const latestAtt =
+              (target.ws.deserializeAttachment() as ConnectedNodeInfo | null) ?? target.info;
+            target.ws.serializeAttachment({
+              ...latestAtt,
+              busyCount: latestAtt.busyCount + 1,
+            });
+            incrementedBusy = true;
+            target.ws.send(
+              JSON.stringify({
+                type: "rpc",
+                call_id: callId,
+                method,
+                params: body.params ?? {},
+                timeout_ms: timeoutMs,
+              }),
+            );
+          } catch (sendErr) {
+            clearTimeout(timer);
+            this.pending.delete(callId);
+            reject(sendErr instanceof Error ? sendErr : new Error(String(sendErr)));
+          }
         });
 
         return Response.json({
@@ -203,13 +265,19 @@ export class NodeHub extends DurableObject {
           { status: 504 },
         );
       } finally {
-        const cur = target.ws.deserializeAttachment() as ConnectedNodeInfo | null;
-        if (cur) {
-          target.ws.serializeAttachment({
-            ...cur,
-            busyCount: Math.max(0, cur.busyCount - 1),
-            lastSeenAt: Date.now(),
-          });
+        if (incrementedBusy) {
+          try {
+            const cur = target.ws.deserializeAttachment() as ConnectedNodeInfo | null;
+            if (cur) {
+              target.ws.serializeAttachment({
+                ...cur,
+                busyCount: Math.max(0, cur.busyCount - 1),
+                lastSeenAt: Date.now(),
+              });
+            }
+          } catch {
+            // socket may already be closed
+          }
         }
       }
     }
@@ -219,12 +287,16 @@ export class NodeHub extends DurableObject {
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const raw = typeof message === "string" ? message : new TextDecoder().decode(message);
-    let msg: Record<string, unknown>;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(raw) as Record<string, unknown>;
+      parsed = JSON.parse(raw);
     } catch {
       return;
     }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return;
+    }
+    const msg = parsed as Record<string, unknown>;
 
     const att = ws.deserializeAttachment() as ConnectedNodeInfo | null;
     const now = Date.now();
@@ -232,21 +304,24 @@ export class NodeHub extends DurableObject {
     if (msg.type === "hello" && att) {
       const next: ConnectedNodeInfo = {
         ...att,
-        name: typeof msg.name === "string" && msg.name.trim() ? msg.name.trim() : att.name,
-        os: typeof msg.os === "string" && msg.os.trim() ? msg.os.trim() : att.os,
-        arch: typeof msg.arch === "string" && msg.arch.trim() ? msg.arch.trim() : att.arch,
+        name: clampField(msg.name, MAX_META_FIELD_LEN, att.name),
+        os: clampField(msg.os, MAX_META_FIELD_LEN, att.os),
+        arch: clampField(msg.arch, MAX_META_FIELD_LEN, att.arch),
         slots:
           typeof msg.slots === "number" && Number.isFinite(msg.slots)
             ? Math.max(1, Math.min(512, Math.round(msg.slots)))
             : att.slots,
         sandbox: msg.sandbox === "docker" ? "docker" : "local",
-        version: typeof msg.version === "string" ? msg.version : att.version,
+        version: clampField(msg.version, MAX_META_FIELD_LEN, att.version),
         lanPeers:
           typeof msg.lan_peers === "number" && Number.isFinite(msg.lan_peers)
-            ? Math.max(0, Math.round(msg.lan_peers))
+            ? Math.max(0, Math.min(10_000, Math.round(msg.lan_peers)))
             : att.lanPeers,
         tags: Array.isArray(msg.tags)
-          ? msg.tags.filter((t): t is string => typeof t === "string").slice(0, 12)
+          ? msg.tags
+              .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+              .map((t) => t.trim().slice(0, MAX_TAG_LEN))
+              .slice(0, MAX_TAGS)
           : att.tags,
         lastSeenAt: now,
       };
@@ -261,7 +336,7 @@ export class NodeHub extends DurableObject {
         lastSeenAt: now,
         lanPeers:
           typeof msg.lan_peers === "number" && Number.isFinite(msg.lan_peers)
-            ? Math.max(0, Math.round(msg.lan_peers))
+            ? Math.max(0, Math.min(10_000, Math.round(msg.lan_peers)))
             : att.lanPeers,
       });
       ws.send(JSON.stringify({ type: "pong", ts: now }));
@@ -270,7 +345,7 @@ export class NodeHub extends DurableObject {
 
     if (msg.type === "rpc_result" && typeof msg.call_id === "string") {
       const entry = this.pending.get(msg.call_id);
-      if (entry) {
+      if (entry && entry.ws === ws) {
         clearTimeout(entry.timer);
         this.pending.delete(msg.call_id);
         entry.resolve({
@@ -290,14 +365,18 @@ export class NodeHub extends DurableObject {
   }
 
   override async webSocketClose(ws: WebSocket): Promise<void> {
-    const att = ws.deserializeAttachment() as ConnectedNodeInfo | null;
-    if (att) {
-      for (const [callId, entry] of this.pending.entries()) {
-        if (entry.nodeId === att.nodeId) {
-          clearTimeout(entry.timer);
-          this.pending.delete(callId);
-          entry.reject(new Error(`node '${att.name}' disconnected during RPC`));
-        }
+    let nodeName = "node";
+    try {
+      const att = ws.deserializeAttachment() as ConnectedNodeInfo | null;
+      if (att?.name) nodeName = att.name;
+    } catch {
+      // ignore
+    }
+    for (const [callId, entry] of this.pending.entries()) {
+      if (entry.ws === ws) {
+        clearTimeout(entry.timer);
+        this.pending.delete(callId);
+        entry.reject(new Error(`node '${nodeName}' disconnected during RPC`));
       }
     }
     try {

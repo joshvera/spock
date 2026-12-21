@@ -175,9 +175,18 @@ export function OnboardAgentView({
   const [creating, setCreating] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [freshToken, setFreshToken] = useState<string | null>(null);
+  const [freshTokenId, setFreshTokenId] = useState<string | null>(null);
+  const [freshTokenScope, setFreshTokenScope] = useState<"user" | "operator" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [clientTab, setClientTab] = useState<ClientTab>("claude");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const hasOperatorScope =
+    freshTokenScope !== null
+      ? freshTokenScope === "operator"
+      : tokens.length > 0
+        ? tokens.some((t) => t.scope === "operator")
+        : operator;
 
   const origin =
     typeof window !== "undefined" ? window.location.origin : "https://spock-cloud.leostera.dev";
@@ -210,9 +219,15 @@ export function OnboardAgentView({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ label: label.trim() || "Coding Agent" }),
       });
-      const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        token?: string;
+        record?: { id?: string; scope?: "user" | "operator" };
+        error?: string;
+      };
       if (!res.ok || !data.token) throw new Error(data.error ?? `HTTP ${res.status}`);
       setFreshToken(data.token);
+      setFreshTokenId(data.record?.id ?? null);
+      setFreshTokenScope(data.record?.scope ?? null);
       setLabel("");
       await loadTokens();
     } catch (err) {
@@ -231,6 +246,11 @@ export function OnboardAgentView({
         credentials: "same-origin",
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (id === freshTokenId) {
+        setFreshToken(null);
+        setFreshTokenId(null);
+        setFreshTokenScope(null);
+      }
       await loadTokens();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -312,7 +332,7 @@ export function OnboardAgentView({
           </div>
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[11px] font-mono text-[var(--spock-ink-2)]">
             <ShieldCheckIcon size={13} className="text-[var(--spock-teal)]" />
-            <span>{operator ? "Operator MCP" : "Repo-scoped MCP"}</span>
+            <span>{hasOperatorScope ? "Operator MCP" : "Repo-scoped MCP"}</span>
           </span>
         </div>
 
@@ -481,7 +501,9 @@ export function OnboardAgentView({
           <div className="p-4 space-y-4">
             {[
               ...USER_TOOL_GROUPS,
-              ...(operator ? [{ title: "Operator Controls", tools: OPERATOR_EXTRA_TOOLS }] : []),
+              ...(hasOperatorScope
+                ? [{ title: "Operator Controls", tools: OPERATOR_EXTRA_TOOLS }]
+                : []),
             ].map((group) => (
               <div key={group.title} className="space-y-1.5">
                 <div className="text-[11px] font-mono uppercase tracking-wider text-[var(--spock-ink-3)]">

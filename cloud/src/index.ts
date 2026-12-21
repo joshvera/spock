@@ -81,18 +81,28 @@ import {
   type CloudProveRequest,
   type CloudTestRequest,
   type CommandRunResponse,
+  GITHUB_REPO_RE,
+  SAFE_SNAPSHOT_ID_RE,
   type SnapshotCaptureRequest,
   type TestShardRequest,
+  extractBearerToken,
+  extractWebhookPrNumber,
   findPrimaryWasmArtifact,
+  isSameOriginWebSocket,
+  isValidGithubPrUrl,
   parseInstanceTypeOrThrow,
   partitionSeeds,
+  readCookie,
   resolveShardPoolTag,
+  sanitizePortalNext,
   sha256Hex,
+  verifyCsrfOriginOrReferer,
 } from "./protocol.ts";
 import {
   type CampaignDefaults,
   type CampaignStatus,
   type ConnectedRepoRecord,
+  DEFAULT_DEVICE_TOKEN_TTL_MS,
   type DeviceTokenRecord,
   type FindingRecord,
   type FindingSeverity,
@@ -125,6 +135,86 @@ const DEFAULT_SHARD_TIMEOUT_MS = 15 * 60 * 1000; // 15-minute bounded per-shard 
 const MAX_SHARD_TIMEOUT_MS = 60 * 60 * 1000; // 60-minute max per-shard timeout.
 const MAX_SEEDS_PER_REQUEST = 1_000_000;
 const MAX_SHARDS_PER_REQUEST = 64;
+const USER_VISIBLE_FINDING_STATUSES = new Set<FindingStatus>([
+  "verified",
+  "review",
+  "pr_opened",
+  "merged",
+]);
+
+class HttpStatusError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+class PayloadTooLargeError extends HttpStatusError {
+  constructor(maxBytes: number) {
+    super(413, `payload exceeds max size (${maxBytes} bytes)`);
+  }
+}
+
+async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array> {
+  const clHeader = request.headers.get("content-length");
+  if (clHeader !== null) {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      await request.body?.cancel().catch(() => undefined);
+      throw new PayloadTooLargeError(maxBytes);
+    }
+  }
+  if (!request.body) {
+    const buf = new Uint8Array(await request.arrayBuffer());
+    if (buf.byteLength > maxBytes) throw new PayloadTooLargeError(maxBytes);
+    return buf;
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new PayloadTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function createBoundedStream(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): ReadableStream<Uint8Array> {
+  let seen = 0;
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        seen += chunk.byteLength;
+        if (seen > maxBytes) {
+          controller.error(new PayloadTooLargeError(maxBytes));
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+}
 
 export interface Env extends KeystoneServiceEnv, AuthEnv {
   ASSETS?: Fetcher;
@@ -132,13 +222,13 @@ export interface Env extends KeystoneServiceEnv, AuthEnv {
   LOADER?: WorkerLoaderBindingLike;
   SNAPSHOTS?: R2Bucket;
   FINDING_REPOS?: ArtifactsBindingLike;
-  SPOCK_RUNNER: DurableObjectNamespace<SpockRunner>;
+  SPOCK_RUNNER?: DurableObjectNamespace<SpockRunner>;
   VERIFIER_SANDBOX?: DurableObjectNamespace<VerifierSandbox>;
-  JOB_COORDINATOR: DurableObjectNamespace<SpockJobCoordinator>;
+  JOB_COORDINATOR?: DurableObjectNamespace<SpockJobCoordinator>;
   CAMPAIGN_AGENT?: DurableObjectNamespace<CampaignAgent>;
   PR_SHEPHERD?: DurableObjectNamespace<PrShepherd>;
   NODE_HUB?: DurableObjectNamespace<NodeHub>;
-  EVENT_HUB: DurableObjectNamespace<EventHub>;
+  EVENT_HUB?: DurableObjectNamespace<EventHub>;
   KEYSTONE_OUTBOX_DRAINER?: DurableObjectNamespace<KeystoneOutboxDrainerDO>;
   SPOCK_CLOUD_VERSION?: string;
   GITHUB_APP_ID?: string;
@@ -368,7 +458,13 @@ export class SpockJobCoordinator extends DurableObject<Env> {
         setAlarm: (t) => ctx.storage.setAlarm(t),
         deleteAlarm: () => ctx.storage.deleteAlarm(),
       },
-      dispatchShard: (runnerName, shardReq, signal) => {
+      dispatchShard: async (runnerName, shardReq, signal) => {
+        if (!env.SPOCK_RUNNER) {
+          return new Response(
+            JSON.stringify({ error: "container runner is not configured" }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          );
+        }
         const stub = env.SPOCK_RUNNER.getByName(runnerName);
         return stub.fetch("http://runner/internal/test", {
           method: "POST",
@@ -1487,6 +1583,21 @@ async function runCommandInContainer(
     `running spock ${kind} on ${specLabel}`,
   );
 
+  if (!env.SPOCK_RUNNER) {
+    const wallMs = Date.now() - started;
+    const msg = "container runner is not configured";
+    await appendAndBroadcastLog(storage, publish, jobId, "error", runnerName, msg);
+    const finished = await storage.finishJob(jobId, {
+      status: "error",
+      shardsCompleted: 0,
+      wallMs,
+      runnerIds: [runnerName],
+      summary: msg,
+    });
+    if (finished) publish({ type: "job:finished", job: finished });
+    return { status: 503, jobId, body: { error: msg, job_id: jobId } };
+  }
+
   const stub = env.SPOCK_RUNNER.getByName(runnerName);
   let res: Response;
   try {
@@ -1613,25 +1724,49 @@ function isPublicPortalOnly(env: Env): boolean {
   return env.SPOCK_PUBLIC_PORTAL === "1" || env.SPOCK_PUBLIC_PORTAL === "true";
 }
 
-const handleAppError = (err: Error, c: AppContext) => {
-  console.error("[spock-cloud] unhandled error:", err);
-  const message = err instanceof Error ? err.message : String(err);
-  const cause =
-    err instanceof Error && err.cause
-      ? err.cause instanceof Error
-        ? err.cause.message
-        : String(err.cause)
-      : undefined;
-  return c.json(
-    {
-      error: cause ? `${message}: ${cause}` : message,
-      name: err instanceof Error ? err.name : "Error",
-    },
-    500,
-  );
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+const securityHeadersMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
+  await next();
+  if (c.res.status === 101) return;
+  c.res.headers.set("X-Frame-Options", "DENY");
+  c.res.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
+  c.res.headers.set("X-Content-Type-Options", "nosniff");
+  c.res.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
 };
 
-// Ensure every unexpected error returns structured JSON instead of plain-text 500.
+const csrfProtectionMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
+  if (MUTATING_METHODS.has(c.req.method.toUpperCase())) {
+    const pathname = new URL(c.req.url).pathname;
+    const hasBearer = Boolean(extractBearerToken(c.req.header("authorization") ?? null));
+    if (!hasBearer && pathname !== "/webhooks/github") {
+      const cookieHeader = c.req.header("cookie");
+      const hasSessionCookie = Boolean(
+        readCookie(cookieHeader, PORTAL_SESSION_COOKIE) ||
+          readCookie(cookieHeader, "CF_Authorization"),
+      );
+      if (hasSessionCookie) {
+        const check = verifyCsrfOriginOrReferer(c.req.raw);
+        if (!check.ok) {
+          return c.json({ error: check.reason }, 403);
+        }
+      }
+    }
+  }
+  await next();
+};
+
+const handleAppError = (err: Error, c: AppContext) => {
+  if (err instanceof HttpStatusError) {
+    return c.json({ error: err.message }, err.status as 400 | 401 | 403 | 404 | 409 | 413 | 502 | 503);
+  }
+  console.error("[spock-cloud] unhandled error:", err);
+  return c.json({ error: "internal server error" }, 500);
+};
+
+// Security headers, CSRF defense on cookie-authenticated mutations, and sanitized JSON 500s.
+app.use("*", securityHeadersMiddleware);
+app.use("*", csrfProtectionMiddleware);
 app.onError(handleAppError);
 
 // GitHub App Webhook receiver (HMAC-SHA256 verified via X-Hub-Signature-256; bypasses Access).
@@ -1656,12 +1791,7 @@ async function handleGithubWebhook(c: AppContext) {
 
   const repoObj = payload.repository as { full_name?: string } | undefined;
   const repo = repoObj?.full_name;
-  const prNumber =
-    (payload.pull_request as { number?: number } | undefined)?.number ??
-    (payload.issue as { number?: number; pull_request?: unknown } | undefined)?.pull_request
-      ? (payload.issue as { number?: number }).number
-      : (payload.check_suite as { pull_requests?: Array<{ number?: number }> } | undefined)
-          ?.pull_requests?.[0]?.number;
+  const prNumber = extractWebhookPrNumber(payload);
 
   if (
     c.env.PR_SHEPHERD &&
@@ -1700,28 +1830,6 @@ const PORTAL_STATE_COOKIE = "spock_gh_oauth_state";
 const PORTAL_NEXT_COOKIE = "spock_gh_next";
 const PORTAL_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const VALID_REPO_TRIGGERS = new Set<RepoTriggerMode>(["on_push", "on_release", "nightly", "manual"]);
-
-function sanitizePortalNext(raw: string | undefined | null, fallback: string): string {
-  if (!raw) return fallback;
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return fallback;
-  if (trimmed.startsWith("/portal/api/") || trimmed.startsWith("/api/") || trimmed.startsWith("/v1/")) {
-    return fallback;
-  }
-  return trimmed.slice(0, 512);
-}
-
-function readCookie(cookieHeader: string | undefined, name: string): string | null {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq === -1) continue;
-    if (part.slice(0, eq).trim() === name) {
-      return decodeURIComponent(part.slice(eq + 1).trim());
-    }
-  }
-  return null;
-}
 
 function makePortalCookie(name: string, value: string, maxAgeSec: number, isHttps: boolean): string {
   return [
@@ -2590,15 +2698,37 @@ async function handleCliDevicePoll(c: AppContext) {
     await storage.consumeCliDeviceAuth(rec.deviceCode, rec.userCode);
     return c.json({ status: "denied" }, 403);
   }
-  if (rec.status === "approved" && rec.token) {
-    const out = {
-      status: "approved",
-      token: rec.token,
-      user: rec.user ?? "spock",
-      ...(rec.email ? { email: rec.email } : {}),
-    };
+  if (rec.status === "consumed") {
     await storage.consumeCliDeviceAuth(rec.deviceCode, rec.userCode);
-    return c.json(out, 200);
+    return c.json({ status: "expired" }, 410);
+  }
+  if (rec.status === "approved" && rec.user) {
+    // Atomic CAS approved -> consumed so concurrent polls can never mint more than one token.
+    const claimed = await storage.transitionCliDeviceAuth(rec.deviceCode, rec, {
+      ...rec,
+      status: "consumed",
+    });
+    if (!claimed) {
+      return c.json({ status: "expired" }, 410);
+    }
+    const minted = await mintPersonalToken(storage, {
+      user: rec.user,
+      email: rec.email,
+      label: rec.deviceName || "spock CLI",
+      scope: rec.scope ?? "user",
+      ...(typeof rec.githubUserId === "number" ? { githubUserId: rec.githubUserId } : {}),
+      ...(Array.isArray(rec.allowedRepos) ? { allowedRepos: [...rec.allowedRepos] } : {}),
+    });
+    await storage.consumeCliDeviceAuth(rec.deviceCode, rec.userCode);
+    return c.json(
+      {
+        status: "approved",
+        token: minted.token,
+        user: rec.user,
+        ...(rec.email ? { email: rec.email } : {}),
+      },
+      200,
+    );
   }
   return c.json({ status: "pending" }, 202);
 }
@@ -2624,7 +2754,10 @@ async function handleNodeWebSocket(c: AppContext): Promise<Response> {
   }
   const ownerKey =
     typeof rec.githubUserId === "number" ? `gh:${rec.githubUserId}` : `op:${rec.user}`;
-  return c.env.NODE_HUB.getByName(ownerKey).fetch(c.req.raw);
+  const hubUrl = new URL(c.req.url);
+  hubUrl.searchParams.set("token_id", rec.id);
+  const forwarded = new Request(hubUrl.toString(), c.req.raw);
+  return c.env.NODE_HUB.getByName(ownerKey).fetch(forwarded);
 }
 
 async function listOwnerNodes(env: Env, ownerKey: string) {
@@ -2687,24 +2820,23 @@ portalApi.post("/cli/device/approve", async (c) => {
   if (!rec || Date.now() > rec.expiresAt) return c.json({ error: "code expired or not found" }, 404);
   if (rec.status !== "pending") return c.json({ error: `already ${rec.status}` }, 409);
   if (body.approve === false) {
-    await storage.putCliDeviceAuth({ ...rec, status: "denied" });
+    const ok = await storage.transitionCliDeviceAuth(rec.deviceCode, rec, {
+      ...rec,
+      status: "denied",
+    });
+    if (!ok) return c.json({ error: "device code already processed" }, 409);
     return c.json({ ok: true, status: "denied" });
   }
-  const minted = await mintPersonalToken(storage, {
+  const ok = await storage.transitionCliDeviceAuth(rec.deviceCode, rec, {
+    ...rec,
+    status: "approved",
     user: resolved.session.login,
-    email: resolved.session.email,
-    label: rec.deviceName || "spock CLI",
+    ...(resolved.session.email ? { email: resolved.session.email } : {}),
     scope: "user",
     githubUserId: resolved.session.githubUserId,
     allowedRepos: resolved.session.maintainedRepos.map((r) => r.repo),
   });
-  await storage.putCliDeviceAuth({
-    ...rec,
-    status: "approved",
-    token: minted.token,
-    user: resolved.session.login,
-    ...(resolved.session.email ? { email: resolved.session.email } : {}),
-  });
+  if (!ok) return c.json({ error: "device code already processed" }, 409);
   return c.json({ ok: true, status: "approved", user: resolved.session.login });
 });
 
@@ -2869,10 +3001,11 @@ async function triggerRepoScanService(
     installationId?: number;
     userAccessToken?: string;
     isPrivate?: boolean;
+    enforceTierForUser?: { githubUserId: number; login: string };
   },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const repoLower = opts.repo.trim().toLowerCase();
-  const allCampaigns = await storage.listCampaigns(50);
+  const allCampaigns = await storage.listCampaigns(200);
   const running = allCampaigns.find(
     (camp) =>
       camp.repo.toLowerCase() === repoLower &&
@@ -2880,6 +3013,50 @@ async function triggerRepoScanService(
   );
   if (running) {
     return { status: 200, body: { campaign: running, already_running: true } };
+  }
+
+  let effectiveDurationMinutes = Math.max(15, Math.min(240, Math.round(opts.durationMinutes)));
+  let tierLimits: ReturnType<typeof tierLimitsFor> | null = null;
+  if (opts.enforceTierForUser) {
+    const tier = await resolvePortalUserTier(env, storage, opts.enforceTierForUser);
+    tierLimits = tierLimitsFor(tier);
+    effectiveDurationMinutes = Math.min(effectiveDurationMinutes, tierLimits.maxDurationMinutes);
+
+    // Enforce per-user concurrent campaign limit identically across Portal API and public MCP.
+    const loginLower = opts.enforceTierForUser.login.trim().toLowerCase();
+    const userActiveCount = allCampaigns.filter((camp) => {
+      if (camp.status !== "active" && camp.status !== "running") return false;
+      const u = (camp.user ?? "").trim().toLowerCase();
+      const sb = (camp.startedBy ?? "").trim().toLowerCase();
+      const attr = (camp.attributedTo ?? "").trim().toLowerCase();
+      return (
+        u === loginLower ||
+        u === `github:${loginLower}` ||
+        u === `mcp:${loginLower}` ||
+        sb === loginLower ||
+        sb === `github:${loginLower}` ||
+        sb === `mcp:${loginLower}` ||
+        attr === `@${loginLower}` ||
+        attr === loginLower
+      );
+    }).length;
+    if (userActiveCount >= tierLimits.maxConcurrentCampaigns) {
+      return {
+        status: 429,
+        body: {
+          error: `${tierLimits.label} tier allows at most ${tierLimits.maxConcurrentCampaigns} concurrent campaign(s); stop an active campaign or wait for it to finish.`,
+        },
+      };
+    }
+    if (opts.isPrivate === true && !opts.nodeId && !tierLimits.cloudPrivateRepos) {
+      return {
+        status: 402,
+        body: {
+          error:
+            "FOSS tier covers public repos on Spock Cloud and unlimited private repos on your own local nodes. Run `spock cloud join` and pick a Local Node target, or upgrade your tier.",
+        },
+      };
+    }
   }
 
   const branch = opts.defaultBranch || "main";
@@ -2989,12 +3166,12 @@ async function triggerRepoScanService(
 
   // Determine true visibility so private repos are never recorded or vetted as public.
   let isPrivate = opts.isPrivate;
-  if (isPrivate === undefined && workingToken) {
+  if (isPrivate === undefined) {
     try {
       const metaRes = await fetch(`https://api.github.com/repos/${opts.repo}`, {
         headers: {
           accept: "application/vnd.github+json",
-          authorization: `Bearer ${workingToken}`,
+          ...(workingToken ? { authorization: `Bearer ${workingToken}` } : {}),
           "user-agent": "spock-for-github/0.18",
           "x-github-api-version": "2022-11-28",
         },
@@ -3003,14 +3180,25 @@ async function triggerRepoScanService(
       if (metaRes.ok) {
         const meta = (await metaRes.json()) as { private?: boolean };
         isPrivate = Boolean(meta.private);
+      } else if (workingToken && (metaRes.status === 403 || metaRes.status === 404)) {
+        isPrivate = true;
       }
     } catch {
       // keep undefined
     }
   }
+  if (tierLimits && !opts.nodeId && !tierLimits.cloudPrivateRepos && isPrivate !== false) {
+    return {
+      status: 402,
+      body: {
+        error:
+          "FOSS tier covers public repos on Spock Cloud and unlimited private repos on your own local nodes. Run `spock cloud join` and pick a Local Node target, or upgrade your tier.",
+      },
+    };
+  }
 
   const defaults = await storage.getCampaignDefaults();
-  const durationMs = Math.max(15, Math.min(240, Math.round(opts.durationMinutes))) * 60_000;
+  const durationMs = effectiveDurationMinutes * 60_000;
   const campaign = await storage.createCampaign({
     id: crypto.randomUUID(),
     repo: opts.repo,
@@ -3040,8 +3228,9 @@ async function triggerRepoScanService(
     return { status: 201, body: started as unknown as Record<string, unknown> };
   } catch (err) {
     await storage.updateCampaign(campaign.id, { status: "cancelled" }).catch(() => undefined);
+    const status = err instanceof HttpStatusError ? err.status : 400;
     return {
-      status: 400,
+      status,
       body: { campaign, error: err instanceof Error ? err.message : String(err) },
     };
   }
@@ -3062,12 +3251,14 @@ async function mintPersonalToken(
   const tokenHash = await sha256Hex(new TextEncoder().encode(raw));
   const id = crypto.randomUUID();
   const prefix = `${raw.slice(0, 12)}…`;
+  const now = Date.now();
   const rec: DeviceTokenRecord = {
     id,
     user: opts.user,
     ...(opts.email ? { email: opts.email } : {}),
     deviceName: opts.label || "MCP Agent",
-    createdAt: Date.now(),
+    createdAt: now,
+    expiresAt: now + DEFAULT_DEVICE_TOKEN_TTL_MS,
     revoked: false,
     prefix,
     scope: opts.scope,
@@ -3083,6 +3274,7 @@ async function mintPersonalToken(
       prefix,
       scope: opts.scope,
       createdAt: rec.createdAt,
+      expiresAt: rec.expiresAt,
     },
   };
 }
@@ -3196,6 +3388,11 @@ async function handlePublicMcpRequest(c: AppContext): Promise<Response> {
         attributedTo: `@${rec.user}`,
         durationMinutes: cfg.durationMinutes ?? settings.defaultDurationMinutes,
         notePrefix: "MCP DST scan",
+        ...(cfg.installationId ? { installationId: cfg.installationId } : {}),
+        ...(cfg.preferredNodeId && ghUserId > 0
+          ? { nodeOwnerKey: `gh:${ghUserId}`, nodeId: cfg.preferredNodeId }
+          : {}),
+        enforceTierForUser: { githubUserId: ghUserId, login: rec.user },
       });
       if (res.status >= 400) throw new Error(String(res.body.error ?? `HTTP ${res.status}`));
       return res.body;
@@ -3203,7 +3400,13 @@ async function handlePublicMcpRequest(c: AppContext): Promise<Response> {
     getFindingDetail: (id) => getFindingDetailService(c.env, storage, id),
     getFindingReproPrompt: async (id) => {
       const detail = await getFindingDetailService(c.env, storage, id);
-      if (!detail || !allowedSet.has(detail.finding.repo.toLowerCase())) return null;
+      if (
+        !detail ||
+        !allowedSet.has(detail.finding.repo.toLowerCase()) ||
+        !USER_VISIBLE_FINDING_STATUSES.has(detail.finding.status)
+      ) {
+        return null;
+      }
       let cloneUrl: string | null = null;
       let expiresAt: string | null = null;
       if (c.env.FINDING_REPOS && detail.finding.artifactRepo) {
@@ -3229,7 +3432,18 @@ async function handlePublicMcpRequest(c: AppContext): Promise<Response> {
     },
     acknowledgeFinding: async (id) => {
       const existing = await storage.getFinding(id);
-      if (!existing || !allowedSet.has(existing.repo.toLowerCase())) return null;
+      if (
+        !existing ||
+        !allowedSet.has(existing.repo.toLowerCase()) ||
+        !USER_VISIBLE_FINDING_STATUSES.has(existing.status)
+      ) {
+        return null;
+      }
+      if (existing.status !== "verified" && existing.status !== "review") {
+        throw new Error(
+          `cannot acknowledge finding in status '${existing.status}'; must be 'verified' or 'review'`,
+        );
+      }
       const updated = await storage.updateFinding(id, {
         status: "review",
         disclosureState: "ghsa_draft",
@@ -3318,6 +3532,16 @@ portalApi.delete("/tokens/:id", async (c) => {
   const ownerKey = `gh:${resolved.session.githubUserId}`;
   const ok = await storage.revokeUserToken(ownerKey, id);
   if (!ok) return c.json({ error: "token not found" }, 404);
+  if (c.env.NODE_HUB) {
+    await c.env.NODE_HUB
+      .getByName(ownerKey)
+      .fetch("http://nodehub/revoke-token", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token_id: id }),
+      })
+      .catch(() => undefined);
+  }
   return c.json({ ok: true });
 });
 
@@ -3355,18 +3579,6 @@ portalApi.post("/repos/scan", async (c) => {
           ? body.node_id.trim()
           : null)
       : (existingRecord.preferredNodeId ?? null);
-  const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
-  const limits = tierLimitsFor(tier);
-  const cappedMins = Math.min(requestedMins, limits.maxDurationMinutes);
-  if (maintained.private && !effectiveNodeId && !limits.cloudPrivateRepos) {
-    return c.json(
-      {
-        error:
-          "FOSS tier covers public repos on Spock Cloud and unlimited private repos on your own local nodes. Run `spock cloud join` and pick a Local Node target, or upgrade your tier.",
-      },
-      402,
-    );
-  }
   const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
   const out = await triggerRepoScanService(c.env, storage, publish, {
     repo: maintained.repo,
@@ -3374,8 +3586,12 @@ portalApi.post("/repos/scan", async (c) => {
     ecosystem: maintained.ecosystem,
     actor: `github:${resolved.session.login}`,
     attributedTo: `@${resolved.session.login}`,
-    durationMinutes: cappedMins,
+    durationMinutes: requestedMins,
     notePrefix: "DST scan",
+    enforceTierForUser: {
+      githubUserId: resolved.session.githubUserId,
+      login: resolved.session.login,
+    },
     ...(maintained.installationId ? { installationId: maintained.installationId } : {}),
     ...(resolved.session.userAccessToken ? { userAccessToken: resolved.session.userAccessToken } : {}),
     ...(maintained.private !== undefined ? { isPrivate: maintained.private } : {}),
@@ -3387,7 +3603,7 @@ portalApi.post("/repos/scan", async (c) => {
         }
       : {}),
   });
-  return c.json(out.body, out.status as 200 | 201 | 400 | 502);
+  return c.json(out.body, out.status as 200 | 201 | 400 | 402 | 429 | 502 | 503);
 });
 
 portalApi.post("/repos/scan/stop", async (c) => {
@@ -3485,6 +3701,7 @@ portalApi.get("/campaigns/:id", async (c) => {
       logs = rawLogs.map((entry) => ({
         seq: entry.seq,
         ts: entry.ts,
+        level: entry.level,
         kind: entry.kind,
         tool: entry.tool,
         message: entry.message,
@@ -3512,6 +3729,9 @@ portalApi.get("/campaigns/:id", async (c) => {
     logs,
   });
 });
+
+// Register `/campaigns/:id/start` BEFORE `/campaigns/:id/:action` so `start` is not swallowed by `:action`.
+portalApi.post("/campaigns/:id/start", withPortalAdmin(handleStartCampaign));
 
 portalApi.post("/campaigns/:id/:action", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
@@ -3551,7 +3771,12 @@ portalApi.get("/findings/:id", async (c) => {
   const allowedSet = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
   const id = c.req.param("id") ?? "";
   const detail = await getFindingDetailService(c.env, storage, id);
-  if (!detail || (tier !== "admin" && !allowedSet.has(detail.finding.repo.toLowerCase()))) {
+  if (
+    !detail ||
+    (tier !== "admin" &&
+      (!allowedSet.has(detail.finding.repo.toLowerCase()) ||
+        !USER_VISIBLE_FINDING_STATUSES.has(detail.finding.status)))
+  ) {
     return c.json({ error: "finding not found" }, 404);
   }
   return c.json(detail);
@@ -3565,7 +3790,12 @@ portalApi.post("/findings/:id/repro-prompt", async (c) => {
   const allowedSet = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
   const id = c.req.param("id") ?? "";
   const detail = await getFindingDetailService(c.env, storage, id);
-  if (!detail || (tier !== "admin" && !allowedSet.has(detail.finding.repo.toLowerCase()))) {
+  if (
+    !detail ||
+    (tier !== "admin" &&
+      (!allowedSet.has(detail.finding.repo.toLowerCase()) ||
+        !USER_VISIBLE_FINDING_STATUSES.has(detail.finding.status)))
+  ) {
     return c.json({ error: "finding not found" }, 404);
   }
   let cloneUrl: string | null = null;
@@ -3592,11 +3822,23 @@ portalApi.post("/findings/:id/acknowledge", async (c) => {
   const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
   const resolved = await resolvePortalSession(c, storage);
   if (!resolved) return c.json({ error: "not authenticated" }, 401);
+  const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
   const allowedSet = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
   const id = c.req.param("id") ?? "";
   const existing = await storage.getFinding(id);
-  if (!existing || !allowedSet.has(existing.repo.toLowerCase())) {
+  if (
+    !existing ||
+    (tier !== "admin" &&
+      (!allowedSet.has(existing.repo.toLowerCase()) ||
+        !USER_VISIBLE_FINDING_STATUSES.has(existing.status)))
+  ) {
     return c.json({ error: "finding not found" }, 404);
+  }
+  if (existing.status !== "verified" && existing.status !== "review") {
+    return c.json(
+      { error: `cannot acknowledge finding in status '${existing.status}'; must be 'verified' or 'review'` },
+      409,
+    );
   }
   const updated = await storage.updateFinding(id, {
     status: "review",
@@ -3647,6 +3889,14 @@ const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
       storage,
       c.executionCtx.access,
     );
+    // Reject user-scoped device tokens on operator control-plane routes (only publicApp's
+    // allowlisted `/v1/*` proxy may forward user-scoped tokens in public-portal mode).
+    if (
+      identity.scope === "user" &&
+      (!isPublicPortalOnly(c.env) || !url.pathname.startsWith("/v1/"))
+    ) {
+      return c.json({ error: "operator scope required" }, 403);
+    }
     c.set("identity", identity);
     c.set("storage", storage);
     c.set("publish", publish);
@@ -3700,22 +3950,21 @@ app.post("/api/cli/device/approve", async (c) => {
   if (!rec || Date.now() > rec.expiresAt) return c.json({ error: "code expired or not found" }, 404);
   if (rec.status !== "pending") return c.json({ error: `already ${rec.status}` }, 409);
   if (body.approve === false) {
-    await storage.putCliDeviceAuth({ ...rec, status: "denied" });
+    const ok = await storage.transitionCliDeviceAuth(rec.deviceCode, rec, {
+      ...rec,
+      status: "denied",
+    });
+    if (!ok) return c.json({ error: "device code already processed" }, 409);
     return c.json({ ok: true, status: "denied" });
   }
-  const minted = await mintPersonalToken(storage, {
-    user: identity.user,
-    email: identity.email,
-    label: rec.deviceName || "spock CLI",
-    scope: "operator",
-  });
-  await storage.putCliDeviceAuth({
+  const ok = await storage.transitionCliDeviceAuth(rec.deviceCode, rec, {
     ...rec,
     status: "approved",
-    token: minted.token,
     user: identity.user,
     ...(identity.email ? { email: identity.email } : {}),
+    scope: "operator",
   });
+  if (!ok) return c.json({ error: "device code already processed" }, 409);
   return c.json({ ok: true, status: "approved", user: identity.user });
 });
 
@@ -3743,6 +3992,12 @@ app.get("/ws", async (c) => {
   if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
     return c.json({ error: "expected WebSocket upgrade" }, 426);
   }
+  if (!isSameOriginWebSocket(c.req.raw)) {
+    return c.json({ error: "cross-origin WebSocket upgrade rejected" }, 403);
+  }
+  if (!c.env.EVENT_HUB) {
+    return c.json({ error: "EventHub not configured" }, 503);
+  }
   return c.env.EVENT_HUB.getByName("global").fetch(c.req.raw);
 });
 
@@ -3762,13 +4017,16 @@ app.post("/v1/auth/login", async (c) => {
   }
   const token = generateDeviceToken();
   const tokenHash = await sha256Hex(new TextEncoder().encode(token));
+  const now = Date.now();
   await storage.saveDeviceToken(tokenHash, {
     id: crypto.randomUUID(),
     user: identity.user,
     ...(identity.email ? { email: identity.email } : {}),
     deviceName,
-    createdAt: Date.now(),
+    createdAt: now,
+    expiresAt: now + DEFAULT_DEVICE_TOKEN_TTL_MS,
     revoked: false,
+    scope: "operator",
   });
   const runnerCfg = await storage.getRunnerConfig();
   return c.json({
@@ -4057,6 +4315,12 @@ app.post("/api/findings/:id/acknowledge", async (c) => {
   const id = c.req.param("id") ?? "";
   const existing = await storage.getFinding(id);
   if (!existing) return c.json({ error: "finding not found" }, 404);
+  if (existing.status !== "verified" && existing.status !== "review") {
+    return c.json(
+      { error: `cannot acknowledge finding in status '${existing.status}'; must be 'verified' or 'review'` },
+      409,
+    );
+  }
   const updated = await storage.updateFinding(id, {
     status: "review",
     disclosureState: "ghsa_draft",
@@ -4143,8 +4407,19 @@ app.delete("/api/tokens/:id", async (c) => {
   const storage = c.get("storage");
   const identity = c.get("identity");
   const id = c.req.param("id") ?? "";
-  const ok = await storage.revokeUserToken(`op:${identity.user}`, id);
+  const ownerKey = `op:${identity.user}`;
+  const ok = await storage.revokeUserToken(ownerKey, id);
   if (!ok) return c.json({ error: "token not found" }, 404);
+  if (c.env.NODE_HUB) {
+    await c.env.NODE_HUB
+      .getByName(ownerKey)
+      .fetch("http://nodehub/revoke-token", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token_id: id }),
+      })
+      .catch(() => undefined);
+  }
   return c.json({ ok: true });
 });
 async function handlePutConfig(c: AppContext) {
@@ -4457,17 +4732,28 @@ async function submitFindingService(
     typeof input.ecosystem === "string" && input.ecosystem.trim()
       ? input.ecosystem.trim().toLowerCase().slice(0, 32)
       : "rust";
-  const visibility = input.visibility === "private" ? "private" : "public";
+  // Never trust client-supplied `visibility: "public"` for user-scoped callers.
+  const visibility =
+    identity.scope === "user" ? "private" : input.visibility === "private" ? "private" : "public";
   const dedupKey = await computeFindingDedupKey(repo, baseSha, bugSlug, policy.fixFiles);
 
+  const id = crypto.randomUUID();
+  let dedupClaimed = false;
   if (!input.force) {
-    const existing = await storage.findFindingByDedupKey(dedupKey);
-    if (existing) {
-      return { finding: existing, deduplicated: true };
+    const claim = await storage.claimFindingDedupKey(dedupKey, id);
+    if (!claim.claimed) {
+      const existing = claim.existingId
+        ? await storage.getFinding(claim.existingId)
+        : await storage.findFindingByDedupKey(dedupKey);
+      if (existing) {
+        return { finding: existing, deduplicated: true };
+      }
+      // Existing claim pointed to an unfinished/orphaned submission; do not upload duplicate blobs.
+      throw new HttpStatusError(409, "duplicate finding submission already in progress");
     }
+    dedupClaimed = true;
   }
 
-  const id = crypto.randomUUID();
   const r2Prefix = `findings/${id}`;
   const reportMd =
     typeof input.report_md === "string" && input.report_md.trim()
@@ -4475,81 +4761,90 @@ async function submitFindingService(
       : `# ${title}\n\n- **Repo**: \`${repo}\` @ \`${baseSha}\`\n- **Bug**: \`${bugSlug}\`\n- **Repro cmd**: \`${input.repro_cmd}\`\n`;
 
   if (!env.SNAPSHOTS) {
+    if (dedupClaimed) await storage.releaseFindingDedupKey(dedupKey, id);
     throw new Error("SNAPSHOTS R2 bucket is not bound");
   }
-  await Promise.all([
-    env.SNAPSHOTS.put(`${r2Prefix}/01-repro.patch`, input.repro_patch, {
-      httpMetadata: { contentType: "text/x-diff; charset=utf-8" },
-    }),
-    env.SNAPSHOTS.put(`${r2Prefix}/02-fix.patch`, input.fix_patch, {
-      httpMetadata: { contentType: "text/x-diff; charset=utf-8" },
-    }),
-    env.SNAPSHOTS.put(`${r2Prefix}/report.md`, reportMd, {
-      httpMetadata: { contentType: "text/markdown; charset=utf-8" },
-    }),
-  ]);
+  let saved: { finding: FindingRecord; deduplicated: boolean };
+  try {
+    await Promise.all([
+      env.SNAPSHOTS.put(`${r2Prefix}/01-repro.patch`, input.repro_patch, {
+        httpMetadata: { contentType: "text/x-diff; charset=utf-8" },
+      }),
+      env.SNAPSHOTS.put(`${r2Prefix}/02-fix.patch`, input.fix_patch, {
+        httpMetadata: { contentType: "text/x-diff; charset=utf-8" },
+      }),
+      env.SNAPSHOTS.put(`${r2Prefix}/report.md`, reportMd, {
+        httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+      }),
+    ]);
 
-  const linkedCampaign = input.campaign_id ? await storage.getCampaign(input.campaign_id) : null;
-  const submittedBy =
-    typeof input.submitted_by === "string" && input.submitted_by.trim()
-      ? input.submitted_by.trim().slice(0, 160)
-      : identity.user;
-  const attributedTo =
-    typeof input.attributed_to === "string" && input.attributed_to.trim()
-      ? input.attributed_to.trim().slice(0, 160)
-      : (linkedCampaign?.attributedTo ?? linkedCampaign?.startedBy ?? linkedCampaign?.user ?? identity.user);
-  const initialTags = Array.isArray(input.tags)
-    ? input.tags
-        .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-        .map((t) => t.trim().toLowerCase().slice(0, 32))
-        .slice(0, 8)
-    : undefined;
+    const linkedCampaign = input.campaign_id ? await storage.getCampaign(input.campaign_id) : null;
+    const submittedBy =
+      typeof input.submitted_by === "string" && input.submitted_by.trim()
+        ? input.submitted_by.trim().slice(0, 160)
+        : identity.user;
+    const attributedTo =
+      typeof input.attributed_to === "string" && input.attributed_to.trim()
+        ? input.attributed_to.trim().slice(0, 160)
+        : (linkedCampaign?.attributedTo ?? linkedCampaign?.startedBy ?? linkedCampaign?.user ?? identity.user);
+    const initialTags = Array.isArray(input.tags)
+      ? input.tags
+          .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+          .map((t) => t.trim().toLowerCase().slice(0, 32))
+          .slice(0, 8)
+      : undefined;
 
-  const now = Date.now();
-  const record: FindingRecord = {
-    id,
-    ...(input.campaign_id ? { campaignId: input.campaign_id } : {}),
-    repo,
-    baseSha,
-    bugSlug,
-    title,
-    severity,
-    ecosystem,
-    visibility,
-    status: "pending_verify",
-    dedupKey,
-    ...(typeof input.spock_seed === "number" ? { spockSeed: input.spock_seed } : {}),
-    ...(typeof input.spock_replay_cmd === "string" && input.spock_replay_cmd.trim()
-      ? { spockReplayCmd: input.spock_replay_cmd.trim() }
-      : {}),
-    reproCmd: input.repro_cmd.trim(),
-    ...(typeof input.suite_cmd === "string" && input.suite_cmd.trim()
-      ? { suiteCmd: input.suite_cmd.trim() }
-      : {}),
-    ...(typeof input.lint_cmd === "string" && input.lint_cmd.trim()
-      ? { lintCmd: input.lint_cmd.trim() }
-      : {}),
-    ...(typeof input.dst_verify_cmd === "string" && input.dst_verify_cmd.trim()
-      ? { dstVerifyCmd: input.dst_verify_cmd.trim() }
-      : {}),
-    ...(input.repo_artifact_hash ? { repoArtifactHash: input.repo_artifact_hash } : {}),
-    ...(input.vendor_artifact_hash ? { vendorArtifactHash: input.vendor_artifact_hash } : {}),
-    ...(typeof input.summary === "string" && input.summary.trim()
-      ? { summary: input.summary.trim().slice(0, 500) }
-      : {}),
-    reproFiles: policy.reproFiles,
-    fixFiles: policy.fixFiles,
-    r2Prefix,
-    hasBundle: false,
-    user: identity.user,
-    submittedBy,
-    attributedTo,
-    ...(initialTags && initialTags.length > 0 ? { tags: initialTags } : {}),
-    createdAt: now,
-    updatedAt: now,
-  };
+    const now = Date.now();
+    const record: FindingRecord = {
+      id,
+      ...(input.campaign_id ? { campaignId: input.campaign_id } : {}),
+      repo,
+      baseSha,
+      bugSlug,
+      title,
+      severity,
+      ecosystem,
+      visibility,
+      status: "pending_verify",
+      dedupKey,
+      ...(typeof input.spock_seed === "number" ? { spockSeed: input.spock_seed } : {}),
+      ...(typeof input.spock_replay_cmd === "string" && input.spock_replay_cmd.trim()
+        ? { spockReplayCmd: input.spock_replay_cmd.trim() }
+        : {}),
+      reproCmd: input.repro_cmd.trim(),
+      ...(typeof input.suite_cmd === "string" && input.suite_cmd.trim()
+        ? { suiteCmd: input.suite_cmd.trim() }
+        : {}),
+      ...(typeof input.lint_cmd === "string" && input.lint_cmd.trim()
+        ? { lintCmd: input.lint_cmd.trim() }
+        : {}),
+      ...(typeof input.dst_verify_cmd === "string" && input.dst_verify_cmd.trim()
+        ? { dstVerifyCmd: input.dst_verify_cmd.trim() }
+        : {}),
+      ...(input.repo_artifact_hash ? { repoArtifactHash: input.repo_artifact_hash } : {}),
+      ...(input.vendor_artifact_hash ? { vendorArtifactHash: input.vendor_artifact_hash } : {}),
+      ...(typeof input.summary === "string" && input.summary.trim()
+        ? { summary: input.summary.trim().slice(0, 500) }
+        : {}),
+      reproFiles: policy.reproFiles,
+      fixFiles: policy.fixFiles,
+      r2Prefix,
+      hasBundle: false,
+      user: identity.user,
+      submittedBy,
+      attributedTo,
+      ...(initialTags && initialTags.length > 0 ? { tags: initialTags } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
 
-  const saved = await storage.createFinding(record, { force: input.force });
+    saved = await storage.createFinding(record, { force: input.force, dedupClaimed });
+  } catch (err) {
+    if (dedupClaimed) {
+      await storage.releaseFindingDedupKey(dedupKey, id);
+    }
+    throw err;
+  }
   if (!saved.deduplicated) {
     publish({ type: "finding:created", finding: saved.finding });
   }
@@ -4610,8 +4905,32 @@ async function getFindingDetailService(
   };
 }
 
-const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const GITHUB_SHA_RE = /^[0-9a-fA-F]{7,40}$/;
+
+async function refreshR2ArtifactTtlIfNeeded(
+  env: Env,
+  storage: SpockStorage,
+  hash: string,
+): Promise<void> {
+  if (!env.SNAPSHOTS) return;
+  const meta = await storage.getArtifactMeta(hash);
+  if (!meta || meta.storage !== "r2" || !meta.r2Key) return;
+  const remainingMs = typeof meta.expiresAt === "number" ? meta.expiresAt - Date.now() : 0;
+  if (remainingMs >= DEFAULT_ARTIFACT_TTL_MS / 2) return;
+  const obj = await env.SNAPSHOTS.get(meta.r2Key);
+  if (!obj) return;
+  const newExpiresAtIso = new Date(Date.now() + DEFAULT_ARTIFACT_TTL_MS).toISOString();
+  await env.SNAPSHOTS.put(meta.r2Key, obj.body, {
+    sha256: hash,
+    customMetadata: {
+      ...(obj.customMetadata ?? {}),
+      kind: meta.kind,
+      name: meta.name,
+      expiresAt: newExpiresAtIso,
+    },
+  });
+  await storage.refreshArtifactR2MetaTtl(hash, DEFAULT_ARTIFACT_TTL_MS);
+}
 
 async function storeArtifactBytes(
   env: Env,
@@ -4624,6 +4943,7 @@ async function storeArtifactBytes(
   const hash = await sha256Hex(opts.bytes);
   if (await storage.hasArtifact(hash)) {
     const meta = await storage.getArtifactMeta(hash);
+    await refreshR2ArtifactTtlIfNeeded(env, storage, hash).catch(() => undefined);
     return {
       artifact_hash: hash,
       sha256: hash,
@@ -4684,9 +5004,19 @@ async function stagePublicGithubRepo(
     throw new Error(`cannot auto-stage base_sha '${baseSha}': expected 7..40 hex commit SHA`);
   }
   // Pre-clone supply-chain vetting via GitHub API BEFORE downloading or extracting any untrusted tarball.
+  // Fail closed: if vetting throws/is unavailable, refuse to stage untrusted public code.
   if (!opts?.isPrivate) {
-    const vetting = await vetPublicGithubRepo(repo, baseSha).catch(() => null);
-    if (vetting && !vetting.safe) {
+    let vetting: Awaited<ReturnType<typeof vetPublicGithubRepo>>;
+    try {
+      vetting = await vetPublicGithubRepo(repo, baseSha);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new HttpStatusError(
+        503,
+        `supply-chain vetting unavailable for ${repo}@${baseSha.slice(0, 12)}: ${reason}`,
+      );
+    }
+    if (!vetting.safe) {
       const summary = vetting.flags
         .filter((f) => f.severity === "high")
         .map((f) => `${f.file}: ${f.reason}`)
@@ -5058,7 +5388,28 @@ async function handleGetCampaign(c: AppContext) {
   const campaign = await c.get("storage").getCampaign(id);
   if (!campaign) return c.json({ error: "campaign not found" }, 404);
   const findings = await c.get("storage").listFindings({ campaignId: id, limit: 100 });
-  return c.json({ campaign, findings });
+  let agent: CampaignAgentState | null = null;
+  let logs: CampaignLogEntry[] = [];
+  if (c.env.CAMPAIGN_AGENT) {
+    const stub = c.env.CAMPAIGN_AGENT.getByName(id);
+    const [statusResp, logsResp] = await Promise.all([
+      stub.fetch("http://campaign/status").catch(() => null),
+      stub.fetch("http://campaign/logs?limit=150").catch(() => null),
+    ]);
+    if (statusResp?.ok) {
+      const s = (await statusResp.json().catch(() => null)) as {
+        state?: CampaignAgentState;
+      } | null;
+      agent = s?.state ?? null;
+    }
+    if (logsResp?.ok) {
+      const l = (await logsResp.json().catch(() => null)) as {
+        logs?: CampaignLogEntry[];
+      } | null;
+      logs = Array.isArray(l?.logs) ? l.logs : [];
+    }
+  }
+  return c.json({ campaign, findings, agent, logs });
 }
 async function handlePatchCampaign(c: AppContext) {
   const id = c.req.param("id") ?? "";
@@ -5327,12 +5678,15 @@ async function handleStartCampaign(c: AppContext) {
     return c.json(out);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const status = msg.startsWith("campaign not found")
-      ? 404
-      : msg.startsWith("rate_limit:")
-        ? 429
-        : 400;
-    return c.json({ error: msg }, status);
+    const status =
+      err instanceof HttpStatusError
+        ? err.status
+        : msg.startsWith("campaign not found")
+          ? 404
+          : msg.startsWith("rate_limit:")
+            ? 429
+            : 400;
+    return c.json({ error: msg }, status as 400 | 404 | 429 | 503);
   }
 }
 
@@ -5474,8 +5828,13 @@ async function handleVerifyFinding(c: AppContext) {
     return c.json(res);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const status = msg.startsWith("finding not found") ? 404 : 400;
-    return c.json({ error: msg }, status);
+    const status =
+      err instanceof HttpStatusError
+        ? err.status
+        : msg.startsWith("finding not found")
+          ? 404
+          : 400;
+    return c.json({ error: msg }, status as 400 | 404 | 503);
   }
 }
 async function handlePatchFinding(c: AppContext) {
@@ -5498,6 +5857,14 @@ async function handlePatchFinding(c: AppContext) {
       { error: `invalid triage status '${body.status}'; allowed: ${Array.from(VALID_TRIAGE_STATUSES).join(", ")}` },
       400,
     );
+  }
+  if (body.pr_url !== undefined) {
+    if (typeof body.pr_url !== "string") {
+      return c.json({ error: "pr_url must be a string" }, 400);
+    }
+    if (body.pr_url.trim().length > 0 && !isValidGithubPrUrl(body.pr_url)) {
+      return c.json({ error: "pr_url must be an https://github.com/ URL" }, 400);
+    }
   }
   const tags = Array.isArray(body.tags)
     ? body.tags
@@ -5873,6 +6240,9 @@ app.patch("/api/findings/:id", handlePatchFinding);
 app.all("/mcp", async (c) => {
   const storage = c.get("storage");
   const identity = c.get("identity");
+  if (identity.scope === "user") {
+    return c.json({ error: "operator scope required for /mcp" }, 403);
+  }
   const publish = c.get("publish");
   return handleMcpRequest(c.req.raw, {
     storage,
@@ -5972,6 +6342,11 @@ app.all("/mcp", async (c) => {
     acknowledgeFinding: async (id) => {
       const existing = await storage.getFinding(id);
       if (!existing) return null;
+      if (existing.status !== "verified" && existing.status !== "review") {
+        throw new Error(
+          `cannot acknowledge finding in status '${existing.status}'; must be 'verified' or 'review'`,
+        );
+      }
       const updated = await storage.updateFinding(id, {
         status: "review",
         disclosureState: "ghsa_draft",
@@ -6063,7 +6438,7 @@ app.all("/mcp", async (c) => {
 // Content-addressed artifacts (KeystoneDB).
 app.post("/v1/artifacts/gc", async (c) => {
   if (!c.env.SNAPSHOTS) {
-    return c.json({ error: "SNAPSHOTS R2 bucket is not bound" }, 500);
+    return c.json({ error: "SNAPSHOTS R2 bucket is not bound" }, 503);
   }
   const summary = await sweepExpiredR2Artifacts(
     c.env.SNAPSHOTS as unknown as R2ListableBucket,
@@ -6083,7 +6458,15 @@ app.post("/v1/artifacts/check", async (c) => {
   if (!Array.isArray(body.hashes) || !body.hashes.every((h) => typeof h === "string")) {
     return c.json({ error: "hashes must be an array of sha256 strings" }, 400);
   }
-  const checked = await c.get("storage").checkArtifacts(body.hashes as string[]);
+  const storage = c.get("storage");
+  const checked = await storage.checkArtifacts(body.hashes as string[]);
+  if (checked.present.length > 0 && c.env.SNAPSHOTS) {
+    c.executionCtx.waitUntil(
+      Promise.all(
+        checked.present.map((h) => refreshR2ArtifactTtlIfNeeded(c.env, storage, h).catch(() => undefined)),
+      ),
+    );
+  }
   return c.json(checked);
 });
 
@@ -6093,7 +6476,7 @@ app.post("/v1/artifacts", async (c) => {
   const kind = c.req.header("x-spock-kind") ?? "blob";
   const name = c.req.header("x-spock-name") ?? declaredHash ?? "artifact";
   const contentLength = Number(c.req.header("content-length") ?? "0");
-  if (contentLength > MAX_ARTIFACT_BYTES) {
+  if (Number.isFinite(contentLength) && contentLength > MAX_ARTIFACT_BYTES) {
     await c.req.raw.body?.cancel().catch(() => undefined);
     return c.json(
       { error: `artifact exceeds max size (${MAX_ARTIFACT_BYTES} bytes)` },
@@ -6104,7 +6487,7 @@ app.post("/v1/artifacts", async (c) => {
   const expiresAtIso = new Date(Date.now() + DEFAULT_ARTIFACT_TTL_MS).toISOString();
 
   // Fast streaming path for large artifacts (> 1 MiB) when caller provides `x-spock-sha256`:
-  // stream directly into R2 with native edge SHA-256 verification (zero Worker RAM buffering!).
+  // stream directly into R2 with native edge SHA-256 verification and hard byte-count bound.
   if (
     c.env.SNAPSHOTS &&
     declaredHash &&
@@ -6115,6 +6498,7 @@ app.post("/v1/artifacts", async (c) => {
     if (await storage.hasArtifact(declaredHash)) {
       const existing = await storage.getArtifactMeta(declaredHash);
       await c.req.raw.body.cancel().catch(() => undefined);
+      await refreshR2ArtifactTtlIfNeeded(c.env, storage, declaredHash).catch(() => undefined);
       return c.json({
         hash: declaredHash,
         size: existing?.size ?? contentLength,
@@ -6124,7 +6508,8 @@ app.post("/v1/artifacts", async (c) => {
     }
     const r2Key = `artifacts/${declaredHash}`;
     try {
-      const putObj = await c.env.SNAPSHOTS.put(r2Key, c.req.raw.body, {
+      const bounded = createBoundedStream(c.req.raw.body, MAX_ARTIFACT_BYTES);
+      const putObj = await c.env.SNAPSHOTS.put(r2Key, bounded, {
         sha256: declaredHash,
         customMetadata: { kind, name, expiresAt: expiresAtIso },
       });
@@ -6141,6 +6526,9 @@ app.post("/v1/artifacts", async (c) => {
       );
       return c.json(saved);
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return c.json({ error: err.message }, 413);
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (/checksum|sha-?256|mismatch/i.test(msg)) {
         return c.json({ error: `sha256 mismatch for declared ${declaredHash}: ${msg}` }, 400);
@@ -6149,16 +6537,28 @@ app.post("/v1/artifacts", async (c) => {
     }
   }
 
-  const raw = await c.req.arrayBuffer();
-  if (raw.byteLength > MAX_ARTIFACT_BYTES) {
-    return c.json(
-      { error: `artifact exceeds max size (${MAX_ARTIFACT_BYTES} bytes)` },
-      413,
-    );
+  let raw: Uint8Array;
+  try {
+    raw = await readBoundedBytes(c.req.raw, MAX_ARTIFACT_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: err.message }, 413);
+    }
+    throw err;
   }
   const actualHash = await sha256Hex(raw);
   if (declaredHash && declaredHash !== actualHash) {
     return c.json({ error: `sha256 mismatch: declared ${declaredHash}, actual ${actualHash}` }, 400);
+  }
+  if (await storage.hasArtifact(actualHash)) {
+    const existing = await storage.getArtifactMeta(actualHash);
+    await refreshR2ArtifactTtlIfNeeded(c.env, storage, actualHash).catch(() => undefined);
+    return c.json({
+      hash: actualHash,
+      size: existing?.size ?? raw.byteLength,
+      existed: true,
+      storage: existing?.storage ?? "keystonedb",
+    });
   }
   if (c.env.SNAPSHOTS && raw.byteLength > R2_ARTIFACT_THRESHOLD_BYTES) {
     const r2Key = `artifacts/${actualHash}`;
@@ -6249,6 +6649,9 @@ app.post("/v1/snapshots", async (c) => {
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
+    if (!c.env.SPOCK_RUNNER) {
+      return c.json({ error: "container runner is not configured" }, 503);
+    }
     const stub = c.env.SPOCK_RUNNER.getByName(
       `snapshot-${effectiveInstanceType}-${body.wasm_hash.slice(0, 8)}`,
     );
@@ -6313,10 +6716,30 @@ app.post("/v1/snapshots", async (c) => {
     return c.json({ snapshot: rec, cached: false });
   }
 
-  const raw = await c.req.arrayBuffer();
+  const rawKind = c.req.header("x-spock-snapshot-kind")?.trim().toLowerCase();
+  // [RUN-01] Edge defense: `.cwasm` snapshots contain native machine code and may ONLY
+  // be produced server-side via JSON capture (`--precompile`), never uploaded by clients.
+  if (rawKind === "cwasm") {
+    await c.req.raw.body?.cancel().catch(() => undefined);
+    return c.json(
+      {
+        error:
+          "client-uploaded cwasm snapshots are rejected; cwasm may only be produced server-side via JSON capture",
+      },
+      400,
+    );
+  }
+  let raw: Uint8Array;
+  try {
+    raw = await readBoundedBytes(c.req.raw, MAX_ARTIFACT_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: err.message }, 413);
+    }
+    throw err;
+  }
   const id = await sha256Hex(raw);
-  const rawKind = c.req.header("x-spock-snapshot-kind");
-  const kind = rawKind === "cwasm" ? "cwasm" : "wasi-state";
+  const kind = "wasi-state" as const;
   const wasmHash = c.req.header("x-spock-wasm-hash") ?? "";
   const label = c.req.header("x-spock-label") ?? undefined;
   const r2Key = `snapshots/${id}`;
@@ -6365,6 +6788,20 @@ app.post("/v1/test", async (c) => {
       400,
     );
   }
+  if (body.shards !== undefined) {
+    if (typeof body.shards !== "number" || !Number.isInteger(body.shards) || body.shards < 1) {
+      return c.json({ error: "shards must be a positive integer" }, 400);
+    }
+  }
+  if (body.snapshot_id !== undefined && body.snapshot_id !== null && body.snapshot_id !== "") {
+    if (typeof body.snapshot_id !== "string" || !SAFE_SNAPSHOT_ID_RE.test(body.snapshot_id)) {
+      return c.json({ error: "invalid snapshot_id format" }, 400);
+    }
+    const snapMeta = await storage.getSnapshotMeta(body.snapshot_id);
+    if (!snapMeta) {
+      return c.json({ error: `snapshot not found: ${body.snapshot_id}` }, 404);
+    }
+  }
   const seedStart = Number(body.seed_start ?? 0);
   const seedEnd = Number(body.seed_end ?? seedStart + 1);
   if (!Number.isInteger(seedStart) || !Number.isInteger(seedEnd) || seedEnd <= seedStart) {
@@ -6375,6 +6812,9 @@ app.post("/v1/test", async (c) => {
       { error: `seed range exceeds max ${MAX_SEEDS_PER_REQUEST} seeds per request` },
       400,
     );
+  }
+  if (!c.env.JOB_COORDINATOR) {
+    return c.json({ error: "job coordinator is not configured" }, 503);
   }
 
   const { missing } = await storage.checkArtifacts(body.files.map((f) => f.hash));
@@ -6621,7 +7061,6 @@ portalApi.post(
 portalApi.get("/campaigns", withPortalAdmin(handleListCampaigns));
 portalApi.post("/campaigns", withPortalAdmin(handleCreateCampaign));
 portalApi.patch("/campaigns/:id", withPortalAdmin(handlePatchCampaign));
-portalApi.post("/campaigns/:id/start", withPortalAdmin(handleStartCampaign));
 portalApi.get("/campaigns/:id/status", withPortalAdmin(handleGetCampaignStatus));
 portalApi.get("/campaigns/:id/logs", withPortalAdmin(handleGetCampaignLogs));
 portalApi.post("/repos/vet", withPortalAdmin(handleVetRepo));
@@ -6641,10 +7080,41 @@ portalApi.put("/admin/users/:id/tier", withPortalAdmin(handleUpdateUserTier));
 // Mounts `/health`, `/auth/*`, `/api/*` (user-scoped + admin-tier routes gated by 403), `/mcp`,
 // `/webhooks/github`, and static SPA assets.
 const publicApp = new Hono<AppEnv>();
+publicApp.use("*", securityHeadersMiddleware);
+publicApp.use("*", csrfProtectionMiddleware);
 publicApp.onError(handleAppError);
-publicApp.get("/health", (c) =>
-  c.json({ ok: true, mode: "github", version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0" }),
-);
+publicApp.get("/health", async (c) => {
+  const version = c.env.SPOCK_CLOUD_VERSION ?? "0.17.0";
+  const authHeader = c.req.header("authorization");
+  if (authHeader) {
+    const rawToken = extractBearerToken(authHeader);
+    if (!rawToken) {
+      return c.json({ ok: false, error: "invalid Authorization header" }, 401);
+    }
+    const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+    const hash = await sha256Hex(new TextEncoder().encode(rawToken));
+    const rec = await storage.lookupDeviceTokenFull(hash);
+    if (!rec || rec.revoked) {
+      return c.json({ ok: false, error: "invalid or revoked bearer token" }, 401);
+    }
+    return c.json({
+      ok: true,
+      mode: "github",
+      version,
+      auth_required: true,
+      authenticated: true,
+      auth_mode: "device-token",
+      user: rec.user,
+    });
+  }
+  return c.json({
+    ok: true,
+    mode: "github",
+    version,
+    auth_required: true,
+    authenticated: false,
+  });
+});
 publicApp.route("/auth", authRouter);
 publicApp.get("/portal/api/auth/callback", handleGithubCallback); // transition alias for existing GitHub App setting
 publicApp.route("/api", portalApi);
@@ -6669,59 +7139,177 @@ publicApp.all("/v1/*", async (c) => {
     (typeof tokenRec.githubUserId === "number" &&
       (await storage.getUserAccount(tokenRec.githubUserId))?.tier === "admin");
 
-  const pathname = new URL(c.req.url).pathname;
-  if (!isAdmin) {
-    const allowedRepos = new Set((tokenRec.allowedRepos ?? []).map((r) => r.toLowerCase()));
-    if (
-      pathname.startsWith("/v1/config") ||
-      pathname.startsWith("/v1/campaign-defaults") ||
-      pathname.startsWith("/v1/models") ||
-      pathname.startsWith("/v1/artifacts/gc") ||
-      pathname.startsWith("/v1/findings/batch-process") ||
-      pathname.startsWith("/v1/jobs")
-    ) {
-      return c.json({ error: "admin tier required" }, 403);
-    }
-    if (pathname === "/v1/findings" && c.req.method === "GET") {
-      const repoParam = c.req.query("repo")?.trim().toLowerCase();
-      if (repoParam && !allowedRepos.has(repoParam)) {
-        return c.json({ error: "forbidden for repository" }, 403);
-      }
-      const all = await storage.listFindings({ limit: 200 });
-      const filtered = all.filter(
-        (f) =>
-          allowedRepos.has(f.repo.toLowerCase()) &&
-          (!repoParam || f.repo.toLowerCase() === repoParam),
-      );
-      return c.json({ findings: filtered });
-    }
-    if (pathname === "/v1/findings" && c.req.method === "POST") {
-      const clone = c.req.raw.clone();
-      const body = (await clone.json().catch(() => null)) as { repo?: string } | null;
-      const repo = typeof body?.repo === "string" ? body.repo.trim().toLowerCase() : "";
-      if (!repo || !allowedRepos.has(repo)) {
-        return c.json(
-          { error: "forbidden: bearer token does not have access to this repository" },
-          403,
-        );
-      }
-    } else if (pathname.startsWith("/v1/findings/")) {
-      const findingId = pathname.slice("/v1/findings/".length).split("/")[0] ?? "";
-      const existing = findingId ? await storage.getFinding(findingId) : null;
-      if (!existing || !allowedRepos.has(existing.repo.toLowerCase())) {
-        return c.json({ error: "finding not found" }, 404);
-      }
-    } else if (pathname.startsWith("/v1/campaigns")) {
-      return c.json({ error: "admin tier required for /v1/campaigns" }, 403);
-    }
+  if (isAdmin) {
+    return app.fetch(c.req.raw, c.env, c.executionCtx);
   }
 
-  return app.fetch(c.req.raw, c.env, c.executionCtx);
+  // Strict explicit allowlist of user-safe method+path pairs for non-admin callers.
+  // Everything not matched below fails closed with HTTP 403.
+  const method = c.req.method.toUpperCase();
+  const pathname = new URL(c.req.url).pathname;
+  const allowedRepos = new Set((tokenRec.allowedRepos ?? []).map((r) => r.toLowerCase()));
+
+  // 1. Artifact check & upload + inline check/prove
+  if (
+    method === "POST" &&
+    (pathname === "/v1/artifacts/check" ||
+      pathname === "/v1/artifacts" ||
+      pathname === "/v1/check" ||
+      pathname === "/v1/prove")
+  ) {
+    return app.fetch(c.req.raw, c.env, c.executionCtx);
+  }
+
+  // 2. Sharded DST test (tenant-check snapshot_id if provided)
+  if (method === "POST" && pathname === "/v1/test") {
+    const clone = c.req.raw.clone();
+    const body = (await clone.json().catch(() => null)) as { snapshot_id?: unknown } | null;
+    if (body?.snapshot_id !== undefined && body.snapshot_id !== null && body.snapshot_id !== "") {
+      if (typeof body.snapshot_id !== "string" || !SAFE_SNAPSHOT_ID_RE.test(body.snapshot_id)) {
+        return c.json({ error: "invalid snapshot_id format" }, 400);
+      }
+      const snapMeta = await storage.getSnapshotMeta(body.snapshot_id);
+      if (!snapMeta || snapMeta.user !== tokenRec.user) {
+        return c.json({ error: `snapshot not found: ${body.snapshot_id}` }, 404);
+      }
+    }
+    return app.fetch(c.req.raw, c.env, c.executionCtx);
+  }
+
+  const safeDecode = (seg: string): string | null => {
+    try {
+      return decodeURIComponent(seg);
+    } catch {
+      return null;
+    }
+  };
+
+  // 3. Tenant-scoped own-job polling/logs/cancel (`job.user === tokenRec.user`)
+  const jobMatch = /^\/v1\/jobs\/([^/]+)(?:\/(logs|cancel))?$/.exec(pathname);
+  if (jobMatch) {
+    const jobId = safeDecode(jobMatch[1]);
+    if (!jobId) return c.json({ error: "invalid job id" }, 400);
+    const sub = jobMatch[2];
+    const allowedJobMethod =
+      (!sub && method === "GET") ||
+      (sub === "logs" && method === "GET") ||
+      (sub === "cancel" && method === "POST");
+    if (allowedJobMethod) {
+      const job = await storage.getJob(jobId);
+      if (!job || job.user !== tokenRec.user) {
+        return c.json({ error: "job not found" }, 404);
+      }
+      return app.fetch(c.req.raw, c.env, c.executionCtx);
+    }
+    return c.json({ error: "admin tier required" }, 403);
+  }
+
+  // 4. Tenant-scoped snapshots (list/get/download ONLY own snapshots; never other tenants')
+  if (method === "GET" && pathname === "/v1/snapshots") {
+    const wasmHash = c.req.query("wasm_hash") ?? undefined;
+    const rawKind = c.req.query("kind");
+    const kind = rawKind === "cwasm" || rawKind === "wasi-state" ? rawKind : undefined;
+    const all = await storage.listSnapshots({ wasmHash, kind, limit: 200 });
+    const own = all.filter((s) => s.user === tokenRec.user);
+    return c.json({ snapshots: own });
+  }
+  const snapMatch = /^\/v1\/snapshots\/([^/]+)$/.exec(pathname);
+  if (method === "GET" && snapMatch) {
+    const snapId = safeDecode(snapMatch[1]);
+    if (!snapId) return c.json({ error: "invalid snapshot id" }, 400);
+    const meta = await storage.getSnapshotMeta(snapId);
+    if (!meta || meta.user !== tokenRec.user) {
+      return c.json({ error: "snapshot not found" }, 404);
+    }
+    return app.fetch(c.req.raw, c.env, c.executionCtx);
+  }
+  if (method === "POST" && pathname === "/v1/snapshots") {
+    return app.fetch(c.req.raw, c.env, c.executionCtx);
+  }
+
+  // 5. Repo-scoped findings (read verified-visible findings; submit private-only findings for allowed repos)
+  if (method === "GET" && pathname === "/v1/findings") {
+    const repoParam = c.req.query("repo")?.trim().toLowerCase();
+    if (repoParam && !allowedRepos.has(repoParam)) {
+      return c.json({ error: "forbidden for repository" }, 403);
+    }
+    const all = await storage.listFindings({
+      ...(repoParam ? { repo: repoParam } : {}),
+      limit: 200,
+    });
+    const filtered = all.filter(
+      (f) =>
+        allowedRepos.has(f.repo.toLowerCase()) &&
+        USER_VISIBLE_FINDING_STATUSES.has(f.status) &&
+        (!repoParam || f.repo.toLowerCase() === repoParam),
+    );
+    return c.json({ findings: filtered });
+  }
+  if (method === "POST" && pathname === "/v1/findings") {
+    let body: Record<string, unknown> | null = null;
+    try {
+      body = (await c.req.raw.clone().json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+    const repo = typeof body?.repo === "string" ? body.repo.trim().toLowerCase() : "";
+    if (!repo || !allowedRepos.has(repo)) {
+      return c.json(
+        { error: "forbidden: bearer token does not have access to this repository" },
+        403,
+      );
+    }
+    // Never trust client-supplied visibility: "public" for non-admin callers.
+    const forcedHeaders = new Headers(c.req.raw.headers);
+    forcedHeaders.delete("content-length");
+    forcedHeaders.set("content-type", "application/json");
+    const forcedReq = new Request(c.req.raw.url, {
+      method: "POST",
+      headers: forcedHeaders,
+      body: JSON.stringify({ ...body, visibility: "private" }),
+    });
+    return app.fetch(forcedReq, c.env, c.executionCtx);
+  }
+  const findingGetMatch = /^\/v1\/findings\/([^/]+)$/.exec(pathname);
+  if (method === "GET" && findingGetMatch) {
+    const findingId = safeDecode(findingGetMatch[1]);
+    if (!findingId) return c.json({ error: "invalid finding id" }, 400);
+    const existing = await storage.getFinding(findingId);
+    if (
+      !existing ||
+      !allowedRepos.has(existing.repo.toLowerCase()) ||
+      !USER_VISIBLE_FINDING_STATUSES.has(existing.status)
+    ) {
+      return c.json({ error: "finding not found" }, 404);
+    }
+    return app.fetch(c.req.raw, c.env, c.executionCtx);
+  }
+  const findingReproMatch = /^\/v1\/findings\/([^/]+)\/repro-prompt$/.exec(pathname);
+  if (method === "POST" && findingReproMatch) {
+    const findingId = safeDecode(findingReproMatch[1]);
+    if (!findingId) return c.json({ error: "invalid finding id" }, 400);
+    const existing = await storage.getFinding(findingId);
+    if (
+      !existing ||
+      !allowedRepos.has(existing.repo.toLowerCase()) ||
+      !USER_VISIBLE_FINDING_STATUSES.has(existing.status)
+    ) {
+      return c.json({ error: "finding not found" }, 404);
+    }
+    return app.fetch(c.req.raw, c.env, c.executionCtx);
+  }
+
+  // Default deny for everything else (including /v1/auth/login, /v1/findings/:id/{publish,verify,triage},
+  // PATCH /v1/findings/:id, /v1/campaigns*, /v1/config*, /v1/jobs, /v1/artifacts/gc, etc.)
+  return c.json({ error: "admin tier required" }, 403);
 });
 publicApp.get("/ws/node", handleNodeWebSocket);
 publicApp.get("/ws", async (c) => {
   if (!(await resolvePortalAdminContext(c))) {
     return c.json({ error: "admin tier required" }, 403);
+  }
+  if (!isSameOriginWebSocket(c.req.raw)) {
+    return c.json({ error: "cross-origin WebSocket upgrade rejected" }, 403);
   }
   if (!c.env.EVENT_HUB) return c.json({ error: "EventHub not configured" }, 503);
   return c.env.EVENT_HUB.getByName("global").fetch(c.req.raw);

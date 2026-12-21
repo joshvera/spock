@@ -2,8 +2,26 @@
 // Allows coding agents & mcpfs to inspect running jobs, tail logs, and run inline check/prove jobs.
 
 import type { CommandRunResponse } from "./protocol.ts";
-import { sha256Hex } from "./protocol.ts";
+import { isValidGithubPrUrl, sha256Hex } from "./protocol.ts";
 import type { FindingRecord, FindingStatus, SpockStorage } from "./storage.ts";
+
+const VALID_MCP_TRIAGE_STATUSES = new Set<FindingStatus>([
+  "review",
+  "dismissed",
+  "pr_opened",
+  "merged",
+  "pending_verify",
+]);
+const VALID_PROVE_SOLVERS = new Set<string>(["native", "z3", "cvc5"]);
+const USER_VISIBLE_FINDING_STATUSES = new Set<string>([
+  "verified",
+  "review",
+  "pr_opened",
+  "merged",
+]);
+const MAX_MCP_SOURCE_BYTES = 2 * 1024 * 1024; // 2 MiB
+const MAX_MCP_ARTIFACT_BYTES = 16 * 1024 * 1024; // 16 MiB
+const MAX_MCP_BASE64_CHARS = Math.ceil((MAX_MCP_ARTIFACT_BYTES * 4) / 3) + 4;
 
 export interface McpFindingSubmitInput {
   repo: string;
@@ -602,12 +620,34 @@ function sanitizeCampaignForUser(c: Record<string, unknown>): Record<string, unk
     maxTokensTotal: _mtt,
     tokensIn: _ti,
     tokensOut: _to,
+    inputTokens: _it,
+    outputTokens: _ot,
     reasoningEffort: _re,
     temperature: _t,
     topP: _tp,
+    repoArtifactHash: _rah,
+    vendorArtifactHash: _vah,
+    nodeOwnerKey: _nok,
     ...rest
   } = c;
   return rest;
+}
+
+function projectAgentStateForUser(raw: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...(raw.status !== undefined ? { status: raw.status } : {}),
+    ...(raw.iteration !== undefined ? { iteration: raw.iteration } : {}),
+    ...(raw.maxIterations !== undefined ? { maxIterations: raw.maxIterations } : {}),
+    ...(raw.containerMs !== undefined ? { containerMs: raw.containerMs } : {}),
+    ...(raw.startedAt !== undefined ? { startedAt: raw.startedAt } : {}),
+    ...(raw.updatedAt !== undefined ? { updatedAt: raw.updatedAt } : {}),
+    ...(raw.finishedAt !== undefined ? { finishedAt: raw.finishedAt } : {}),
+    ...(raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {}),
+    ...(raw.findingsSubmitted !== undefined ? { findingsSubmitted: raw.findingsSubmitted } : {}),
+    ...(raw.findingsVerified !== undefined ? { findingsVerified: raw.findingsVerified } : {}),
+    ...(typeof raw.summary === "string" ? { summary: raw.summary } : {}),
+    ...(typeof raw.lastError === "string" ? { lastError: raw.lastError } : {}),
+  };
 }
 
 export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): Promise<Response> {
@@ -634,12 +674,16 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
     });
   }
 
-  let req: JsonRpcRequest;
+  let parsedBody: unknown;
   try {
-    req = (await request.json()) as JsonRpcRequest;
+    parsedBody = await request.json();
   } catch {
     return rpcErr(null, -32700, "Parse error: invalid JSON");
   }
+  if (parsedBody === null || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+    return rpcErr(null, -32600, "Invalid Request: expected JSON-RPC object");
+  }
+  const req = parsedBody as JsonRpcRequest;
 
   const id = req.id ?? null;
   const method = req.method ?? "";
@@ -865,12 +909,46 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
       if (toolName === "spock_cloud_check" || toolName === "spock_cloud_prove") {
         const source = typeof args.source === "string" ? args.source : "";
         if (!source) return rpcOk(id, toolText({ error: "source is required" }, true));
+        if (source.length > MAX_MCP_SOURCE_BYTES) {
+          return rpcOk(
+            id,
+            toolText({ error: `source exceeds max size (${MAX_MCP_SOURCE_BYTES} bytes)` }, true),
+          );
+        }
+        const bytes = new TextEncoder().encode(source);
+        if (bytes.byteLength > MAX_MCP_SOURCE_BYTES) {
+          return rpcOk(
+            id,
+            toolText({ error: `source exceeds max size (${MAX_MCP_SOURCE_BYTES} bytes)` }, true),
+          );
+        }
         const filename =
           typeof args.filename === "string" && args.filename.trim()
             ? args.filename.trim()
             : "spec/inline.spock";
         const kind = toolName === "spock_cloud_check" ? "check" : "prove";
-        const bytes = new TextEncoder().encode(source);
+        let solver: string | undefined;
+        let timeout: number | undefined;
+        if (kind === "prove") {
+          if (args.solver !== undefined) {
+            if (typeof args.solver !== "string" || !VALID_PROVE_SOLVERS.has(args.solver)) {
+              return rpcOk(
+                id,
+                toolText(
+                  { error: `invalid solver '${String(args.solver)}'; allowed: native, z3, cvc5` },
+                  true,
+                ),
+              );
+            }
+            solver = args.solver;
+          }
+          if (args.timeout !== undefined) {
+            if (typeof args.timeout !== "number" || !Number.isFinite(args.timeout)) {
+              return rpcOk(id, toolText({ error: "timeout must be a finite number" }, true));
+            }
+            timeout = Math.max(1, Math.min(120, Math.floor(args.timeout)));
+          }
+        }
         const hash = await sha256Hex(bytes);
         await deps.storage.putArtifact(hash, "spock", filename, bytes);
         const { jobId, response } = await deps.runInlineCommand(kind, {
@@ -878,8 +956,8 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
           filename,
           model: typeof args.model === "string" ? args.model : undefined,
           symbolic: args.symbolic === true,
-          solver: typeof args.solver === "string" ? args.solver : undefined,
-          timeout: typeof args.timeout === "number" ? args.timeout : undefined,
+          solver,
+          timeout,
           json: args.json !== false,
         });
         return rpcOk(id, toolText({ job_id: jobId, ...response }, response.exit_code !== 0));
@@ -990,13 +1068,34 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         const out = await deps.getCampaignStatus(campaignId);
         if (!out) return rpcOk(id, toolText({ error: `campaign '${campaignId}' not found` }, true));
         if (scope === "user") {
-          const camp = out.campaign && typeof out.campaign === "object"
-            ? sanitizeCampaignForUser(out.campaign as Record<string, unknown>)
-            : out.campaign;
-          const agent = out.agent && typeof out.agent === "object"
-            ? sanitizeCampaignForUser(out.agent as Record<string, unknown>)
-            : out.agent;
-          return rpcOk(id, toolText({ ...out, campaign: camp, agent }));
+          const camp =
+            out.campaign && typeof out.campaign === "object"
+              ? sanitizeCampaignForUser(out.campaign as Record<string, unknown>)
+              : out.campaign;
+          const rawState =
+            out.state && typeof out.state === "object"
+              ? (out.state as Record<string, unknown>)
+              : out.agent && typeof out.agent === "object"
+                ? (out.agent as Record<string, unknown>)
+                : null;
+          const safeState = rawState ? projectAgentStateForUser(rawState) : null;
+          const rawFindings = Array.isArray(out.findings) ? out.findings : [];
+          const safeFindings = rawFindings.filter(
+            (f) =>
+              f &&
+              typeof f === "object" &&
+              USER_VISIBLE_FINDING_STATUSES.has(
+                String((f as Record<string, unknown>).status ?? ""),
+              ),
+          );
+          return rpcOk(
+            id,
+            toolText({
+              campaign: camp,
+              state: safeState,
+              findings: safeFindings,
+            }),
+          );
         }
         return rpcOk(id, toolText(out));
       }
@@ -1035,15 +1134,51 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         let bytes: Uint8Array;
         if (typeof args.content_base64 === "string") {
           const clean = args.content_base64.replace(/\s+/g, "");
+          if (clean.length > MAX_MCP_BASE64_CHARS) {
+            return rpcOk(
+              id,
+              toolText(
+                { error: `content_base64 exceeds max size (${MAX_MCP_ARTIFACT_BYTES} bytes)` },
+                true,
+              ),
+            );
+          }
           try {
             const bin = atob(clean);
+            if (bin.length > MAX_MCP_ARTIFACT_BYTES) {
+              return rpcOk(
+                id,
+                toolText(
+                  { error: `content_base64 exceeds max size (${MAX_MCP_ARTIFACT_BYTES} bytes)` },
+                  true,
+                ),
+              );
+            }
             bytes = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
           } catch {
             return rpcOk(id, toolText({ error: "invalid base64 in content_base64" }, true));
           }
         } else if (typeof args.content_utf8 === "string") {
+          if (args.content_utf8.length > MAX_MCP_ARTIFACT_BYTES) {
+            return rpcOk(
+              id,
+              toolText(
+                { error: `content_utf8 exceeds max size (${MAX_MCP_ARTIFACT_BYTES} bytes)` },
+                true,
+              ),
+            );
+          }
           bytes = new TextEncoder().encode(args.content_utf8);
+          if (bytes.byteLength > MAX_MCP_ARTIFACT_BYTES) {
+            return rpcOk(
+              id,
+              toolText(
+                { error: `content_utf8 exceeds max size (${MAX_MCP_ARTIFACT_BYTES} bytes)` },
+                true,
+              ),
+            );
+          }
         } else {
           return rpcOk(
             id,
@@ -1080,16 +1215,12 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
           campaignId: typeof args.campaign_id === "string" ? args.campaign_id : undefined,
           limit: deps.allowedRepos ? 200 : limit,
         });
-        if (deps.allowedRepos) {
+        if (deps.allowedRepos || scope === "user") {
           findings = findings
             .filter(
               (f) =>
                 repoAllowed(f.repo, deps.allowedRepos) &&
-                (scope === "operator" ||
-                  (f.status !== "rejected" &&
-                    f.status !== "dismissed" &&
-                    f.status !== "pending_verify" &&
-                    f.status !== "verifying")),
+                (scope === "operator" || USER_VISIBLE_FINDING_STATUSES.has(f.status)),
             )
             .slice(0, limit);
         }
@@ -1099,9 +1230,13 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
       if (toolName === "spock_cloud_finding_get") {
         const fid = typeof args.finding_id === "string" ? args.finding_id : "";
         if (!fid) return rpcOk(id, toolText({ error: "finding_id is required" }, true));
-        if (deps.allowedRepos) {
+        if (deps.allowedRepos || scope === "user") {
           const f = await deps.storage.getFinding(fid);
-          if (!f || !repoAllowed(f.repo, deps.allowedRepos)) {
+          if (
+            !f ||
+            !repoAllowed(f.repo, deps.allowedRepos) ||
+            (scope === "user" && !USER_VISIBLE_FINDING_STATUSES.has(f.status))
+          ) {
             return rpcOk(id, toolText({ error: `finding not found: ${fid}` }, true));
           }
         }
@@ -1134,7 +1269,29 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
 
       if (toolName === "spock_cloud_finding_triage") {
         const fid = typeof args.finding_id === "string" ? args.finding_id : "";
-        const status = typeof args.status === "string" ? (args.status as FindingStatus) : undefined;
+        const rawStatus = typeof args.status === "string" ? args.status : undefined;
+        if (rawStatus !== undefined && !VALID_MCP_TRIAGE_STATUSES.has(rawStatus as FindingStatus)) {
+          return rpcOk(
+            id,
+            toolText(
+              {
+                error: `invalid triage status '${rawStatus}'; allowed: ${Array.from(VALID_MCP_TRIAGE_STATUSES).join(", ")}`,
+              },
+              true,
+            ),
+          );
+        }
+        if (
+          typeof args.pr_url === "string" &&
+          args.pr_url.trim().length > 0 &&
+          !isValidGithubPrUrl(args.pr_url)
+        ) {
+          return rpcOk(
+            id,
+            toolText({ error: "pr_url must be an https://github.com/ URL" }, true),
+          );
+        }
+        const status = rawStatus as FindingStatus | undefined;
         const attributedTo =
           typeof args.attributed_to === "string" && args.attributed_to.trim()
             ? args.attributed_to.trim()

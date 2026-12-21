@@ -3,7 +3,25 @@ import init, { check, format, initSync, lint, validate } from "./spock.js";
 
 let ready = false;
 
+self.onmessageerror = () => {
+  self.postMessage({
+    type: "failed",
+    message: "Failed to deserialize message sent to spock.wasm worker",
+  });
+};
+
 self.onmessage = async ({ data }) => {
+  if (!data || typeof data !== "object") {
+    self.postMessage({
+      type: "error",
+      id: undefined,
+      name: "InvalidMessageError",
+      message: "Invalid message payload sent to spock.wasm worker",
+      ms: 0,
+    });
+    return;
+  }
+
   if (data.type === "init") {
     try {
       if (data.module) {
@@ -52,6 +70,13 @@ self.onmessage = async ({ data }) => {
       self.postMessage({ type: "result", id: data.id, result: report, ms: performance.now() - started });
       return;
     }
+    self.postMessage({
+      type: "error",
+      id: data.id,
+      name: "UnknownMessageError",
+      message: `Unknown worker message type: ${String(data.type)}`,
+      ms: performance.now() - started,
+    });
   } catch (error) {
     self.postMessage({
       type: "error",

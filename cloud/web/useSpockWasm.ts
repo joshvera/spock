@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { WasmCheckOutcome } from "./helpers.ts";
+
+export type { WasmCheckOutcome };
 
 export interface WasmDiagnostic {
   message: string;
@@ -41,7 +44,7 @@ export interface WasmLintReport {
 export interface WasmCheckReport {
   ok?: boolean;
   verdict?: string;
-  outcome?: unknown;
+  outcome?: WasmCheckOutcome;
   states?: number;
   distinct?: number;
   transitions?: number;
@@ -66,7 +69,10 @@ function loadWasmModule(): Promise<WebAssembly.Module | null> {
     cachedModulePromise = (async () => {
       try {
         const res = await fetch("/wasm/spock_wasm_bg.wasm");
-        if (!res.ok) return null;
+        if (!res.ok) {
+          cachedModulePromise = null;
+          return null;
+        }
         if (typeof WebAssembly.compileStreaming === "function") {
           try {
             return await WebAssembly.compileStreaming(res.clone());
@@ -76,6 +82,7 @@ function loadWasmModule(): Promise<WebAssembly.Module | null> {
         }
         return await WebAssembly.compile(await res.arrayBuffer());
       } catch {
+        cachedModulePromise = null;
         return null;
       }
     })();
@@ -93,19 +100,25 @@ export function useSpockWasm() {
   const readyResolveRef = useRef<(() => void) | null>(null);
   const readyRejectRef = useRef<((e: Error) => void) | null>(null);
 
-  const spawnWorker = useCallback(() => {
-    workerRef.current?.terminate();
+  const rejectAllPending = useCallback((err: Error) => {
     for (const [, p] of pendingRef.current) {
-      p.reject(new Error("cancelled"));
+      p.reject(err);
     }
     pendingRef.current.clear();
+  }, []);
+
+  const spawnWorker = useCallback(() => {
+    workerRef.current?.terminate();
+    rejectAllPending(new Error("cancelled"));
 
     setStatus("loading");
     setInitError(null);
-    readyPromiseRef.current = new Promise<void>((resolve, reject) => {
+    const readyPromise = new Promise<void>((resolve, reject) => {
       readyResolveRef.current = resolve;
       readyRejectRef.current = reject;
     });
+    readyPromise.catch(() => {});
+    readyPromiseRef.current = readyPromise;
 
     const worker = new Worker("/wasm/worker.js", { type: "module" });
     workerRef.current = worker;
@@ -124,9 +137,12 @@ export function useSpockWasm() {
         return;
       }
       if (msg.type === "failed") {
+        cachedModulePromise = null;
         setStatus("error");
         setInitError(msg.message);
-        readyRejectRef.current?.(new Error(msg.message));
+        const err = new Error(msg.message);
+        readyRejectRef.current?.(err);
+        rejectAllPending(err);
         return;
       }
       const pending = pendingRef.current.get(msg.id);
@@ -143,9 +159,22 @@ export function useSpockWasm() {
 
     worker.onerror = (ev) => {
       const msg = ev.message || "spock.wasm worker crashed";
+      cachedModulePromise = null;
       setStatus("error");
       setInitError(msg);
-      readyRejectRef.current?.(new Error(msg));
+      const err = new Error(msg);
+      readyRejectRef.current?.(err);
+      rejectAllPending(err);
+    };
+
+    worker.onmessageerror = () => {
+      const msg = "spock.wasm worker failed to deserialize message";
+      cachedModulePromise = null;
+      setStatus("error");
+      setInitError(msg);
+      const err = new Error(msg);
+      readyRejectRef.current?.(err);
+      rejectAllPending(err);
     };
 
     void loadWasmModule().then((module) => {
@@ -153,15 +182,18 @@ export function useSpockWasm() {
         worker.postMessage({ type: "init", module });
       }
     });
-  }, []);
+  }, [rejectAllPending]);
 
   useEffect(() => {
     spawnWorker();
     return () => {
       workerRef.current?.terminate();
       workerRef.current = null;
+      const err = new Error("spock.wasm worker unmounted");
+      readyRejectRef.current?.(err);
+      rejectAllPending(err);
     };
-  }, [spawnWorker]);
+  }, [spawnWorker, rejectAllPending]);
 
   const call = useCallback(
     async <T,>(

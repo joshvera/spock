@@ -87,8 +87,31 @@ export function isWasmComponent(bytes: Uint8Array): boolean {
   );
 }
 
-function stripSpockLineComments(src: string): string {
-  return src.replace(/\/\/[^\n]*/g, "");
+export function stripSpockLineComments(src: string): string {
+  let out = "";
+  let inStr = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      out += ch;
+      if (ch === "\\" && i + 1 < src.length) {
+        out += src[++i];
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+    } else if (ch === "/" && src[i + 1] === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+      if (i < src.length && src[i] === "\n") out += "\n";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 function hasSpockUseImports(src: string): boolean {
@@ -217,6 +240,43 @@ export function classifyCheckTier1(
   if (hasSpockUseImports(specSource)) {
     return { eligible: false, reason: "spec has `use` module imports (Tier-2 container)" };
   }
+  if (body.filter) {
+    return { eligible: false, reason: "--filter requires Tier-2 container" };
+  }
+  if (body.ignore_expect) {
+    return { eligible: false, reason: "--ignore-expect requires Tier-2 container" };
+  }
+  if (body.max_distinct != null) {
+    return { eligible: false, reason: "--max-distinct requires Tier-2 container" };
+  }
+  if (body.exact) {
+    return { eligible: false, reason: "--exact requires Tier-2 container" };
+  }
+  if (body.no_coi) {
+    return { eligible: false, reason: "--no-coi requires Tier-2 container" };
+  }
+  if (body.no_por) {
+    return { eligible: false, reason: "--no-por requires Tier-2 container" };
+  }
+  if (body.quiet) {
+    return { eligible: false, reason: "--quiet requires Tier-2 container" };
+  }
+
+  const modelBlocks = extractBracedBlocks(specSource, "model");
+  if (modelBlocks.size > 1 && !body.model) {
+    return {
+      eligible: false,
+      reason: "multi-model spec without explicit model requires Tier-2 container",
+    };
+  }
+  const targetModelBodies =
+    body.model && modelBlocks.has(body.model)
+      ? [modelBlocks.get(body.model)!]
+      : Array.from(modelBlocks.values());
+  if (targetModelBodies.some((mBody) => /\bexpect\s*=/.test(mBody))) {
+    return { eligible: false, reason: "model `expect =` clause requires Tier-2 container" };
+  }
+
   return { eligible: true, reason: "single-file pure .spock check" };
 }
 
@@ -226,7 +286,17 @@ export function classifyTestTier1(
   testName: string,
   files: readonly ArtifactRef[],
   wasmBytes: Uint8Array | null,
+  opts?: string | null | { readonly snapshotId?: string | null; readonly snapshot_id?: string | null },
 ): Tier1Eligibility {
+  const snapshotId =
+    typeof opts === "string"
+      ? opts
+      : opts && typeof opts === "object"
+        ? opts.snapshotId ?? opts.snapshot_id ?? null
+        : null;
+  if (snapshotId) {
+    return { eligible: false, reason: "snapshot_id requires Tier-2 container" };
+  }
   if (hasSpockUseImports(specSource)) {
     return { eligible: false, reason: "spec has `use` module imports (Tier-2 container)" };
   }
@@ -236,6 +306,9 @@ export function classifyTestTier1(
   const cfg = parseSpockTestBlock(specSource, testName);
   if (!cfg) {
     return { eligible: false, reason: `test block '${testName}' not statically parseable (Tier-2 container)` };
+  }
+  if (cfg.coverage) {
+    return { eligible: false, reason: `coverage=${cfg.coverage} requires Tier-2 container` };
   }
   if (cfg.mode !== "dst" || cfg.runtime !== "wasm") {
     return {
@@ -534,14 +607,16 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
     return { u8: new Uint8Array(buf), dv: new DataView(buf) };
   }
 
-  function resetForSeed(nextSeed, nextSteps, snapVfs) {
+  function resetForSeed(nextSeed, nextSteps, nextExtraArgs, nextFaultsJson, snapVfs) {
     state.rng = new SplitMix64(BigInt(nextSeed));
     state.vfs = snapVfs ? snapVfs.clone() : new VirtualFs();
     state.virtualNs = 1000000000n;
     state.wallOffsetNs = 0n;
     state.warpedNs = 0n;
+    state.args = ["spock-dst-wasm", ...(nextExtraArgs || [])];
     state.envs[0] = "SPOCK_SEED=" + nextSeed;
     state.envs[1] = "SPOCK_STEPS=" + nextSteps;
+    state.envs[2] = "SPOCK_FAULTS=" + (nextFaultsJson || "{}");
     state.stdoutChunks = [];
     state.stderrChunks = [];
     state.netQueues.clear();
@@ -987,6 +1062,38 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
 
 let warmSnap = null;
 
+function createWarmSnapshot(steps, extraArgs, faultsJson, configKey) {
+  const rt = createWasiRuntime(0, steps, extraArgs, faultsJson, null);
+  const instance = new WebAssembly.Instance(targetModule, rt.imports);
+  rt.state.memory = instance.exports.memory;
+  try {
+    if (typeof instance.exports._initialize === "function") instance.exports._initialize();
+    else if (typeof instance.exports._start === "function") instance.exports._start();
+  } catch (err) {
+    if (!(err instanceof WasiExit) || err.code !== 0) throw err;
+  }
+  const memSnap = new Uint8Array(rt.state.memory.buffer).slice();
+  const globalSnaps = [];
+  for (const [, v] of Object.entries(instance.exports)) {
+    if (v instanceof WebAssembly.Global) {
+      try {
+        const orig = v.value;
+        v.value = orig;
+        globalSnaps.push([v, orig]);
+      } catch {}
+    }
+  }
+  return {
+    configKey,
+    instance,
+    rt,
+    memSnap,
+    globalSnaps,
+    vfsSnap: rt.state.vfs.clone(),
+    enosysHit: rt.state.enosysHit,
+  };
+}
+
 function mapTraceOutcome(report) {
   const kind = report && report.outcome && report.outcome.kind ? String(report.outcome.kind) : "matches";
   if (kind === "matches" || kind === "ok") return { actual: "ok", ok: true };
@@ -1022,6 +1129,8 @@ export default {
       const steps = Number(req.steps ?? 30);
       const extraArgs = Array.isArray(req.args) ? req.args : [];
       const faultsJson = req.faults ? JSON.stringify(req.faults) : "{}";
+      const wasmHash = String(req.wasm_hash ?? "");
+      const configKey = JSON.stringify({ wasmHash, args: extraArgs, faults: faultsJson });
       const specSource = String(req.spec_source ?? "");
       const specPath = String(req.spec_path ?? "spec.spock");
       const testName = String(req.test_name ?? "test");
@@ -1041,28 +1150,19 @@ export default {
       let missingActionsSet = null;
       let missingFieldsSet = null;
 
-      if (hasSpockRun && !warmSnap) {
-        const rt = createWasiRuntime(0, steps, extraArgs, faultsJson, null);
-        const instance = new WebAssembly.Instance(targetModule, rt.imports);
-        rt.state.memory = instance.exports.memory;
-        try {
-          if (typeof instance.exports._initialize === "function") instance.exports._initialize();
-          else if (typeof instance.exports._start === "function") instance.exports._start();
-        } catch (err) {
-          if (!(err instanceof WasiExit) || err.code !== 0) throw err;
+      if (hasSpockRun && (!warmSnap || warmSnap.configKey !== configKey)) {
+        warmSnap = createWarmSnapshot(steps, extraArgs, faultsJson, configKey);
+        if (warmSnap.enosysHit !== null) {
+          const hit = warmSnap.enosysHit;
+          warmSnap = null;
+          return Response.json(
+            {
+              tier1_promotable: true,
+              error: "unsupported WASI syscall ENOSYS: " + hit,
+            },
+            { status: 500 },
+          );
         }
-        const memSnap = new Uint8Array(rt.state.memory.buffer).slice();
-        const globalSnaps = [];
-        for (const [, v] of Object.entries(instance.exports)) {
-          if (v instanceof WebAssembly.Global) {
-            try {
-              const orig = v.value;
-              v.value = orig;
-              globalSnaps.push([v, orig]);
-            } catch {}
-          }
-        }
-        warmSnap = { instance, rt, memSnap, globalSnaps, vfsSnap: rt.state.vfs.clone() };
       }
 
       for (let seed = seedStart; seed < seedEnd; seed++) {
@@ -1071,19 +1171,37 @@ export default {
         let exitCode = 0;
         let enosysHit = null;
 
-        if (hasSpockRun && warmSnap) {
+        if (hasSpockRun) {
+          if (
+            !warmSnap ||
+            warmSnap.configKey !== configKey ||
+            warmSnap.rt.state.memory.buffer.byteLength !== warmSnap.memSnap.byteLength
+          ) {
+            warmSnap = createWarmSnapshot(steps, extraArgs, faultsJson, configKey);
+          }
           new Uint8Array(warmSnap.rt.state.memory.buffer).set(warmSnap.memSnap);
           for (const [g, val] of warmSnap.globalSnaps) g.value = val;
-          warmSnap.rt.resetForSeed(seed, steps, warmSnap.vfsSnap);
+          warmSnap.rt.resetForSeed(seed, steps, extraArgs, faultsJson, warmSnap.vfsSnap);
           try {
             warmSnap.instance.exports.spock_run(BigInt(seed), BigInt(steps));
           } catch (err) {
-            if (err instanceof WasiExit) exitCode = err.code;
-            else throw err;
+            if (err instanceof WasiExit) {
+              exitCode = err.code;
+            } else {
+              warmSnap = null;
+              throw err;
+            }
           }
           outText = warmSnap.rt.stdoutText();
           errText = warmSnap.rt.stderrText();
           enosysHit = warmSnap.rt.state.enosysHit;
+          // Invalidate warmSnap if linear memory grew or execution exited non-zero so the next seed re-instantiates cleanly.
+          if (
+            exitCode !== 0 ||
+            warmSnap.rt.state.memory.buffer.byteLength !== warmSnap.memSnap.byteLength
+          ) {
+            warmSnap = null;
+          }
         } else {
           const rt = createWasiRuntime(seed, steps, extraArgs, faultsJson, null);
           const instance = new WebAssembly.Instance(targetModule, rt.imports);
@@ -1099,7 +1217,9 @@ export default {
           enosysHit = rt.state.enosysHit;
         }
 
-        if (exitCode !== 0 && enosysHit) {
+        // Always promote to Tier-2 whenever an unsupported WASI syscall (ENOSYS) was hit, regardless of exitCode.
+        if (enosysHit !== null) {
+          warmSnap = null;
           return Response.json(
             {
               tier1_promotable: true,
@@ -1190,12 +1310,13 @@ export default {
           fields_total: fieldsTotal,
           missing_actions: missingActions,
           missing_fields: missingFields,
-          ...(failedSeed !== null ? { replay: "spock test " + specPath + " --name " + testName + " --seed " + failedSeed } : {}),
+          ...(failedSeed !== null ? { replay: "spock test " + specPath + " --test " + testName + " --seed " + failedSeed } : {}),
           ...(detail ? { detail } : {}),
         },
       };
       return Response.json(shardResp);
     } catch (err) {
+      warmSnap = null;
       const name = err && err.name ? String(err.name) : "Error";
       const msg = err && err.message ? String(err.message) : String(err);
       return Response.json(
@@ -1288,6 +1409,31 @@ export interface Tier1DstShardInput {
   readonly stepsOverride?: number;
 }
 
+export function buildTier1DstWorkerId(
+  wasmHash: string,
+  extraArgs: readonly string[],
+  faults: Readonly<Record<string, unknown>>,
+  shardIndex: number,
+): string {
+  const canonical = JSON.stringify({
+    wasmHash,
+    args: extraArgs,
+    faults: Object.keys(faults)
+      .sort()
+      .reduce<Record<string, unknown>>((acc, k) => {
+        acc[k] = faults[k];
+        return acc;
+      }, {}),
+  });
+  let h = 2166136261;
+  for (let i = 0; i < canonical.length; i++) {
+    h ^= canonical.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const cfgHex = (h >>> 0).toString(16).padStart(8, "0");
+  return `spock-tier1-dst-v1:${wasmHash.slice(0, 12)}:${cfgHex}:s${shardIndex % 8}`;
+}
+
 /** Run one WASI P1 DST seed shard in an airgapped Tier-1 Dynamic Worker. */
 export async function runDstShardInTier1Dynamic(
   loader: WorkerLoaderBindingLike,
@@ -1303,8 +1449,13 @@ export async function runDstShardInTier1Dynamic(
     const wasmCopy = new Uint8Array(input.wasmBytes.byteLength);
     wasmCopy.set(input.wasmBytes);
     const wasmBuf: ArrayBuffer = wasmCopy.buffer;
-    // Cap distinct Dynamic Worker IDs to 8 per DO (under the 10-worker concurrent DO limit).
-    const workerId = `spock-tier1-dst-v1:${input.wasmHash.slice(0, 16)}:s${input.shardIndex % 8}`;
+    // Key Dynamic Worker ID by (wasmHash, extraArgs, faultsJson) + bounded shard slot.
+    const workerId = buildTier1DstWorkerId(
+      input.wasmHash,
+      input.testConfig.args,
+      input.testConfig.faults,
+      input.shardIndex,
+    );
     const stub = loader.get(workerId, async () => ({
       compatibilityDate: "2026-12-15",
       compatibilityFlags: ["nodejs_compat"],
@@ -1331,6 +1482,7 @@ export async function runDstShardInTier1Dynamic(
           steps: input.stepsOverride ?? input.testConfig.steps ?? 30,
           args: input.testConfig.args,
           faults: input.testConfig.faults,
+          wasm_hash: input.wasmHash,
           spec_source: input.specSource,
           spec_path: input.specPath,
           test_name: input.testName,

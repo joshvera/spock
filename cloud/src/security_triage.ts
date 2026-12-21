@@ -167,9 +167,16 @@ export function parseClefSecurityTriage(
   const clsAns = asObj(answers.vulnerability_class);
   const sevAns = asObj(answers.security_severity);
 
+  const hasSec = typeof secAns.noul === "number" && Number.isFinite(secAns.noul);
+  const hasAdv = typeof advAns.noul === "number" && Number.isFinite(advAns.noul);
+  const rawChoice = typeof pathAns.choice === "string" ? pathAns.choice.trim() : "";
+  const hasPath = rawChoice === "public_pr" || rawChoice === "private_advisory";
+  const hasCls = typeof clsAns.choice === "string" && clsAns.choice.trim().length > 0;
+  const hasSev = typeof sevAns.score === "number" && Number.isFinite(sevAns.score);
+  const hasAllRequiredFields = hasSec && hasAdv && hasPath && hasCls && hasSev;
+
   const securityProbability = clamp01(secAns.noul);
   const advisoryProbability = clamp01(advAns.noul);
-  const rawChoice = typeof pathAns.choice === "string" ? pathAns.choice : "";
   const choiceConfidence = clamp01(
     pathAns.confidence ?? Math.max(advisoryProbability, 1 - advisoryProbability),
   );
@@ -181,18 +188,18 @@ export function parseClefSecurityTriage(
       : 0;
   const severityLabel = SEVERITY_LABELS[Math.min(4, Math.max(0, Math.round(rawScore)))] ?? "none";
 
-  // Conservative bias toward private disclosure whenever Clef signals real security concern.
+  // Fail closed: require ALL required Clef-2 answer fields + explicit `public_pr` with zero security concern.
   const isSecurityConcern =
+    !hasAllRequiredFields ||
     securityProbability >= 0.5 ||
     advisoryProbability >= 0.5 ||
     rawChoice === "private_advisory" ||
     (vulnerabilityClass !== "none" && rawScore >= 2.0);
   const disclosurePath: "private_advisory" | "public_pr" =
-    rawChoice === "private_advisory" ||
-    advisoryProbability >= 0.5 ||
-    (securityProbability >= 0.65 && rawScore >= 2.0)
-      ? "private_advisory"
-      : "public_pr";
+    hasAllRequiredFields && rawChoice === "public_pr" && !isSecurityConcern
+      ? "public_pr"
+      : "private_advisory";
+  const incompleteError = hasAllRequiredFields ? undefined : "incomplete Clef-2 response";
 
   // Multi-label bug tags sorted by calibrated probability (threshold 0.55, cap top 4).
   const tagScores: Record<string, number> = {};
@@ -225,6 +232,7 @@ export function parseClefSecurityTriage(
     tags,
     tagScores,
     triagedAt: now,
+    ...(incompleteError ? { error: incompleteError } : {}),
   };
 }
 
@@ -259,15 +267,15 @@ export async function runClefSecurityTriage(
     const msg = err instanceof Error ? err.message : String(err);
     return {
       model: CLEF_TRIAGE_MODEL,
-      isSecurityConcern: false,
-      disclosurePath: "public_pr",
+      isSecurityConcern: true,
+      disclosurePath: "private_advisory",
       securityProbability: 0,
       advisoryProbability: 0,
       confidence: 0,
       vulnerabilityClass: "unknown",
       severityScore: 0,
       severityLabel: "none",
-      tags: [],
+      tags: ["security"],
       triagedAt: now(),
       error: msg.slice(0, 400),
     };

@@ -93,10 +93,16 @@ export function NodesView({
         error?: string;
       };
       if (!res.ok || !data.ok) {
-        setPingResults((prev) => ({ ...prev, [nodeId]: data.error ?? `HTTP ${res.status}` }));
+        const msg = data.error ?? `HTTP ${res.status}`;
+        setPingResults((prev) => ({ ...prev, [nodeId]: msg }));
+        setError(`Ping failed: ${msg}`);
       } else {
         setPingResults((prev) => ({ ...prev, [nodeId]: `pong · ${data.wall_ms ?? 0}ms` }));
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPingResults((prev) => ({ ...prev, [nodeId]: msg }));
+      setError(`Ping failed: ${msg}`);
     } finally {
       setPingingId(null);
     }
@@ -141,6 +147,8 @@ export function NodesView({
             <ArrowLeftIcon size={13} />
             <span>Back to Compute Nodes</span>
           </button>
+
+          {error && <Banner variant="error">{error}</Banner>}
 
           {loading ? (
             <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--spock-ink-3)]">

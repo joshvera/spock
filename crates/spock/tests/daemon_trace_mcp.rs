@@ -876,3 +876,140 @@ test smoke {
         .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
         .output();
 }
+
+#[cfg(unix)]
+#[test]
+fn spockd_security_guards_stdio_eof_and_transitive_import_cache_invalidation() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. CLI-12: Default socket path is inside a per-user directory (`spockd-<uid>/spockd.sock`).
+    let default_sock = spock_cli::daemon::default_socket_path();
+    assert!(
+        default_sock.file_name().and_then(|n| n.to_str()) == Some("spockd.sock"),
+        "expected spockd.sock leaf, got {}",
+        default_sock.display()
+    );
+
+    // 2. CLI-22: `serve_unix` refuses to remove a regular file at the socket path.
+    let regular_file = tmp.path().join("not-a-socket");
+    fs::write(&regular_file, "keep me").unwrap();
+    let bad_file = Command::new(spock_bin())
+        .args(["daemon", "serve", "--no-mesh", "--socket", regular_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_file.status.success(), "must refuse non-socket file");
+    assert_eq!(fs::read_to_string(&regular_file).unwrap(), "keep me");
+
+    // 3. CLI-12: `serve_unix` refuses a world-writable socket directory (`0o777`).
+    let open_dir = tmp.path().join("open-dir");
+    fs::create_dir(&open_dir).unwrap();
+    fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let open_sock = open_dir.join("spockd.sock");
+    let bad_dir = Command::new(spock_bin())
+        .args(["daemon", "serve", "--no-mesh", "--socket", open_sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_dir.status.success(), "must refuse group/world-writable socket dir");
+
+    // 4. CLI-23: `spock daemon serve --stdio` handles `ping` and exits cleanly on stdin EOF.
+    let mut stdio_child = Command::new(spock_bin())
+        .args(["daemon", "serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut sin = stdio_child.stdin.take().unwrap();
+        writeln!(sin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}))
+            .unwrap();
+        sin.flush().unwrap();
+        // Dropping `sin` closes stdin (EOF) -> daemon must exit cleanly without hanging!
+    }
+    let stdio_out = stdio_child.wait_with_output().unwrap();
+    assert!(stdio_out.status.success(), "stdio daemon should exit 0 on EOF");
+    let pong: Value = serde_json::from_slice(&stdio_out.stdout).unwrap();
+    assert_eq!(pong["id"], 1);
+    assert_eq!(pong["result"]["pong"], true);
+
+    // 5. CLI-23: Cache invalidates when a transitively `use`-imported `.spock` file changes!
+    let proj = tmp.path().join("imp_proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("spock.toml"), "").unwrap();
+    let helper = proj.join("helper.spock");
+    let entry = proj.join("entry.spock");
+    fs::write(
+        &helper,
+        r#"
+fn limit() -> Int { 1 }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &entry,
+        r#"
+use helper;
+
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action inc(self) -> State {
+        require self.x < helper::limit();
+        State { x: self.x + 1 }
+    }
+    action next(self) -> State { self.inc() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("cache-inv.sock");
+    let start = Command::new(spock_bin())
+        .env("SPOCK_NO_MESH", "1")
+        .args(["daemon", "start", "--socket", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "stderr={}", String::from_utf8_lossy(&start.stderr));
+
+    let mut client = Client::connect(Some(&sock)).unwrap();
+    let ndjson_to_2 = "{\"action\":\"State::init\",\"state\":{\"x\":0}}\n\
+                       {\"action\":\"State::inc\",\"state\":{\"x\":1}}\n\
+                       {\"action\":\"State::inc\",\"state\":{\"x\":2}}\n";
+    let params = TraceCheckParams {
+        spec: entry.to_str().unwrap().into(),
+        model: Some("m".into()),
+        root: Some(proj.to_str().unwrap().into()),
+        trace_path: None,
+        ndjson: ndjson_to_2.into(),
+        require_all_actions: false,
+        require_actions: Vec::new(),
+        require_all_fields: false,
+        require_fields: Vec::new(),
+        max_stutters: None,
+        max_states: None,
+        want_json_report: false,
+    };
+
+    // With helper::limit() == 1, stepping to x == 2 diverges (cache miss then cache hit).
+    let r1: TraceCheckResult = client.call("trace.check", &params).unwrap();
+    assert!(!r1.passed && !r1.cache_hit);
+    let r2: TraceCheckResult = client.call("trace.check", &params).unwrap();
+    assert!(!r2.passed && r2.cache_hit);
+
+    // Edit ONLY the imported `helper.spock` (leaving `entry.spock` untouched!): limit() -> 2.
+    fs::write(&helper, "fn limit() -> Int { 2 }\n").unwrap();
+
+    // Next trace.check MUST detect the changed transitive import, recompile, and PASS!
+    let r3: TraceCheckResult = client.call("trace.check", &params).unwrap();
+    assert!(
+        r3.passed && !r3.cache_hit,
+        "expected cache invalidation & pass after imported file edit, got {r3:?}"
+    );
+
+    let _ = Command::new(spock_bin())
+        .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
+        .output();
+}

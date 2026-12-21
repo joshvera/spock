@@ -53,7 +53,26 @@ const MEDIUM_RISK_SCRIPT_RE =
 const BUILD_RS_SHELL_RE =
   /Command::new\(\s*"(?:sh|bash|zsh|cmd|powershell|curl|wget|python|python3|node)"\s*\)/;
 
+const CARGO_CONFIG_EXEC_RE =
+  /\b(?:rustc-wrapper|rustc-workspace-wrapper|runner|linker)\s*=\s*(?:"[^"]*(?:sh|bash|curl|wget|python|node|\.\.\/)|\[[^\]]*(?:sh|bash|curl|wget))/i;
+
+const PYTHON_BUILD_EXEC_RE =
+  /\b(?:os\.system|subprocess\.(?:run|Popen|call|check_call|check_output)|urllib\.request\.urlopen|requests\.(?:get|post))\s*\(/i;
+
+const ZIG_BUILD_EXEC_RE =
+  /addSystemCommand\(\s*&?\.?\{[^}]*"(?:sh|bash|zsh|curl|wget|python|python3|node)"/i;
+
 const WORKFLOW_PATH_RE = /^\.github\/workflows\//i;
+const SAFE_GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const MAX_VETTING_TEXT_BYTES = 128 * 1024;
+
+export function isValidGithubRepo(repo: string): boolean {
+  if (typeof repo !== "string" || !SAFE_GITHUB_REPO_RE.test(repo)) return false;
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) return false;
+  if (owner === "." || owner === ".." || name === "." || name === "..") return false;
+  return true;
+}
 
 export function isWorkflowPath(relPath: string): boolean {
   return WORKFLOW_PATH_RE.test(relPath.replace(/^\.?\//, ""));
@@ -61,6 +80,7 @@ export function isWorkflowPath(relPath: string): boolean {
 
 /**
  * Inspect `package.json` text for supply-chain lifecycle hook traps (`preinstall`/`postinstall`/etc.).
+ * Fails closed on truncated or unparseable JSON so oversized/corrupted manifests cannot hide hooks.
  */
 export function scanPackageJsonForSupplyChain(text: string): RepoVettingFlag[] {
   const flags: RepoVettingFlag[] = [];
@@ -68,9 +88,21 @@ export function scanPackageJsonForSupplyChain(text: string): RepoVettingFlag[] {
   try {
     parsed = JSON.parse(text);
   } catch {
+    flags.push({
+      severity: "high",
+      file: "package.json",
+      reason: "package.json is truncated or unparseable JSON; failing closed",
+    });
     return flags;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return flags;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    flags.push({
+      severity: "high",
+      file: "package.json",
+      reason: "package.json root is not a JSON object; failing closed",
+    });
+    return flags;
+  }
   const scripts = (parsed as { scripts?: unknown }).scripts;
   if (!scripts || typeof scripts !== "object" || Array.isArray(scripts)) return flags;
 
@@ -102,7 +134,8 @@ export function scanPackageJsonForSupplyChain(text: string): RepoVettingFlag[] {
 }
 
 /**
- * Inspect `build.rs`, `Makefile`, or `Dockerfile` text for suspicious install/build-time downloads.
+ * Inspect `build.rs`, `Makefile`, `GNUmakefile`, `Dockerfile`, `.cargo/config.toml`,
+ * `setup.py`, `pyproject.toml`, or `build.zig` for suspicious install/build-time execution.
  */
 export function scanBuildFileForSupplyChain(file: string, text: string): RepoVettingFlag[] {
   const flags: RepoVettingFlag[] = [];
@@ -118,6 +151,27 @@ export function scanBuildFileForSupplyChain(file: string, text: string): RepoVet
       severity: "medium",
       file,
       reason: `${file} spawns external shell/network command during cargo build`,
+    });
+  }
+  if (file.endsWith(".cargo/config.toml") && CARGO_CONFIG_EXEC_RE.test(text)) {
+    flags.push({
+      severity: "high",
+      file,
+      reason: `${file} overrides Cargo wrapper/runner/linker with suspicious command`,
+    });
+  }
+  if (file.endsWith("setup.py") && PYTHON_BUILD_EXEC_RE.test(text)) {
+    flags.push({
+      severity: "medium",
+      file,
+      reason: `${file} invokes shell/subprocess/network call during Python setup`,
+    });
+  }
+  if (file.endsWith("build.zig") && ZIG_BUILD_EXEC_RE.test(text)) {
+    flags.push({
+      severity: "medium",
+      file,
+      reason: `${file} spawns external shell/network command during zig build`,
     });
   }
   return flags;
@@ -151,8 +205,9 @@ async function fetchGithubRawText(
   path: string,
   fetchImpl: typeof fetch,
   githubToken?: string,
-): Promise<string | null> {
-  const url = `https://api.github.com/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`;
+): Promise<{ text: string; truncated: boolean } | null> {
+  const encodedPath = path.split("/").map(encodeURIComponent).join("/");
+  const url = `https://api.github.com/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`;
   const headers: Record<string, string> = {
     accept: "application/vnd.github.raw+json",
     "user-agent": "spock-cloud-vetter/0.18",
@@ -164,18 +219,47 @@ async function fetchGithubRawText(
   });
   if (!res.ok) return null;
   const text = await res.text();
-  return text.slice(0, 64 * 1024);
+  if (text.length > MAX_VETTING_TEXT_BYTES) {
+    return { text: text.slice(0, MAX_VETTING_TEXT_BYTES), truncated: true };
+  }
+  return { text, truncated: false };
 }
 
 /**
  * Pre-clone supply-chain vetting & repo-convention check via GitHub API BEFORE downloading or
- * executing an untrusted public repository.
+ * executing an untrusted public repository. Fails closed on invalid repo format or non-200 API responses.
  */
 export async function vetPublicGithubRepo(
   repo: string,
   baseSha: string,
   opts?: { fetchImpl?: typeof fetch; githubToken?: string },
 ): Promise<RepoVettingReport> {
+  const defaultConventions: RepoConventions = {
+    hasAgentsMd: false,
+    hasContributingMd: false,
+    hasChangesets: false,
+    hasGithubWorkflows: false,
+    hasSecurityMd: false,
+    pvrLikelyEnabled: false,
+    defaultBranch: "main",
+  };
+
+  if (!isValidGithubRepo(repo)) {
+    return {
+      repo,
+      safe: false,
+      riskLevel: "high",
+      flags: [
+        {
+          severity: "high",
+          file: "github:repo",
+          reason: `invalid GitHub repository identifier '${String(repo).slice(0, 80)}'`,
+        },
+      ],
+      conventions: defaultConventions,
+    };
+  }
+
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const token = opts?.githubToken;
   const flags: RepoVettingFlag[] = [];
@@ -193,13 +277,32 @@ export async function vetPublicGithubRepo(
     security_and_analysis?: {
       private_vulnerability_reporting?: { status?: string };
     };
-  }>(`https://api.github.com/repos/${repo}`, fetchImpl, token);
+  }>(`https://api.github.com/repos/${repo}`, fetchImpl, token).catch(() => ({
+    status: 0,
+    data: null,
+  }));
+
+  if (metaRes.status !== 200 || !metaRes.data) {
+    return {
+      repo,
+      safe: false,
+      riskLevel: "high",
+      flags: [
+        {
+          severity: "high",
+          file: "github:repo",
+          reason: `GitHub metadata lookup failed (HTTP ${metaRes.status}); failing closed`,
+        },
+      ],
+      conventions: defaultConventions,
+    };
+  }
 
   const meta = metaRes.data;
-  const defaultBranch = meta?.default_branch ?? "main";
+  const defaultBranch = meta.default_branch ?? "main";
   const ref = baseSha || defaultBranch;
 
-  if (meta?.created_at) {
+  if (meta.created_at) {
     const ageDays = (Date.now() - Date.parse(meta.created_at)) / 86_400_000;
     if (Number.isFinite(ageDays) && ageDays < 14 && (meta.stargazers_count ?? 0) < 5) {
       flags.push({
@@ -211,7 +314,18 @@ export async function vetPublicGithubRepo(
   }
 
   // Probe root listing & build/supply-chain files in parallel.
-  const [rootRes, pkgText, buildRsText, makefileText, dockerfileText] = await Promise.all([
+  const [
+    rootRes,
+    pkgFile,
+    buildRsFile,
+    cargoConfigFile,
+    makefileFile,
+    gnuMakefileFile,
+    dockerfileFile,
+    setupPyFile,
+    pyprojectFile,
+    buildZigFile,
+  ] = await Promise.all([
     fetchGithubJson<Array<{ name?: string; type?: string }>>(
       `https://api.github.com/repos/${repo}/contents?ref=${encodeURIComponent(ref)}`,
       fetchImpl,
@@ -219,14 +333,42 @@ export async function vetPublicGithubRepo(
     ).catch(() => ({ status: 0, data: null })),
     fetchGithubRawText(repo, ref, "package.json", fetchImpl, token).catch(() => null),
     fetchGithubRawText(repo, ref, "build.rs", fetchImpl, token).catch(() => null),
+    fetchGithubRawText(repo, ref, ".cargo/config.toml", fetchImpl, token).catch(() => null),
     fetchGithubRawText(repo, ref, "Makefile", fetchImpl, token).catch(() => null),
+    fetchGithubRawText(repo, ref, "GNUmakefile", fetchImpl, token).catch(() => null),
     fetchGithubRawText(repo, ref, "Dockerfile", fetchImpl, token).catch(() => null),
+    fetchGithubRawText(repo, ref, "setup.py", fetchImpl, token).catch(() => null),
+    fetchGithubRawText(repo, ref, "pyproject.toml", fetchImpl, token).catch(() => null),
+    fetchGithubRawText(repo, ref, "build.zig", fetchImpl, token).catch(() => null),
   ]);
 
-  if (pkgText) flags.push(...scanPackageJsonForSupplyChain(pkgText));
-  if (buildRsText) flags.push(...scanBuildFileForSupplyChain("build.rs", buildRsText));
-  if (makefileText) flags.push(...scanBuildFileForSupplyChain("Makefile", makefileText));
-  if (dockerfileText) flags.push(...scanBuildFileForSupplyChain("Dockerfile", dockerfileText));
+  if (rootRes.status !== 200 || !Array.isArray(rootRes.data)) {
+    flags.push({
+      severity: "high",
+      file: "github:contents",
+      reason: `GitHub repository root listing failed (HTTP ${rootRes.status}); failing closed`,
+    });
+  }
+
+  if (pkgFile) {
+    if (pkgFile.truncated) {
+      flags.push({
+        severity: "high",
+        file: "package.json",
+        reason: "package.json exceeded vetting size limit and was truncated; failing closed",
+      });
+    } else {
+      flags.push(...scanPackageJsonForSupplyChain(pkgFile.text));
+    }
+  }
+  if (buildRsFile) flags.push(...scanBuildFileForSupplyChain("build.rs", buildRsFile.text));
+  if (cargoConfigFile) flags.push(...scanBuildFileForSupplyChain(".cargo/config.toml", cargoConfigFile.text));
+  if (makefileFile) flags.push(...scanBuildFileForSupplyChain("Makefile", makefileFile.text));
+  if (gnuMakefileFile) flags.push(...scanBuildFileForSupplyChain("GNUmakefile", gnuMakefileFile.text));
+  if (dockerfileFile) flags.push(...scanBuildFileForSupplyChain("Dockerfile", dockerfileFile.text));
+  if (setupPyFile) flags.push(...scanBuildFileForSupplyChain("setup.py", setupPyFile.text));
+  if (pyprojectFile) flags.push(...scanBuildFileForSupplyChain("pyproject.toml", pyprojectFile.text));
+  if (buildZigFile) flags.push(...scanBuildFileForSupplyChain("build.zig", buildZigFile.text));
 
   const rootNames = new Set(
     (Array.isArray(rootRes.data) ? rootRes.data : [])
@@ -262,23 +404,19 @@ export async function vetPublicGithubRepo(
       hasGithubWorkflows,
       hasSecurityMd: rootNames.has("security.md"),
       pvrLikelyEnabled:
-        meta?.security_and_analysis?.private_vulnerability_reporting?.status === "enabled",
+        meta.security_and_analysis?.private_vulnerability_reporting?.status === "enabled",
       defaultBranch,
     },
-    ...(meta
-      ? {
-          repoMeta: {
-            stars: meta.stargazers_count ?? 0,
-            forks: meta.forks_count ?? 0,
-            archived: Boolean(meta.archived),
-            isFork: Boolean(meta.fork),
-            createdAt: meta.created_at,
-            pushedAt: meta.pushed_at,
-            language: meta.language,
-            private: meta.private,
-          },
-        }
-      : {}),
+    repoMeta: {
+      stars: meta.stargazers_count ?? 0,
+      forks: meta.forks_count ?? 0,
+      archived: Boolean(meta.archived),
+      isFork: Boolean(meta.fork),
+      createdAt: meta.created_at,
+      pushedAt: meta.pushed_at,
+      language: meta.language,
+      private: meta.private,
+    },
   };
 }
 

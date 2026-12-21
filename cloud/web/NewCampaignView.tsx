@@ -8,6 +8,7 @@ import {
   ShieldCheckIcon,
 } from "@phosphor-icons/react";
 import { type FormEvent, useMemo, useState } from "react";
+import { buildComputeTargetOptions, buildDurationOptions } from "./helpers.ts";
 import { LangIcon } from "./LangIcon.tsx";
 import type { OnlineNodeInfo } from "./NodesView.tsx";
 import { SpockSelect } from "./SpockSelect.tsx";
@@ -90,6 +91,15 @@ export function NewCampaignView({
   const [submitting, setSubmitting] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const computeTargetOptions = useMemo(
+    () => buildComputeTargetOptions(onlineNodes, computeTarget),
+    [onlineNodes, computeTarget],
+  );
+  const durationOptions = useMemo(
+    () => buildDurationOptions(durationMinutes),
+    [durationMinutes],
+  );
 
   const selectedRepos = useMemo(
     () => connectedRepos.filter((r) => selectedSet.has(r.repo)),
@@ -360,15 +370,7 @@ export function NewCampaignView({
                     aria-label="Compute target"
                     className="w-full"
                     onChange={setComputeTarget}
-                    options={[
-                      { value: "repo_default", label: "Each repository’s configured target" },
-                      { value: "cloud", label: "Spock Cloud (Containers)" },
-                      { value: "auto", label: "Any online local node" },
-                      ...onlineNodes.map((n) => ({
-                        value: n.nodeId,
-                        label: `${n.name} (${n.slots - n.busyCount}/${n.slots} free slots)`,
-                      })),
-                    ]}
+                    options={computeTargetOptions}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -380,12 +382,7 @@ export function NewCampaignView({
                     aria-label="Time budget"
                     className="w-full"
                     onChange={(v) => setDurationMinutes(Number(v))}
-                    options={[
-                      { value: "30", label: "30 minutes" },
-                      { value: "60", label: "1 hour" },
-                      { value: "120", label: "2 hours" },
-                      { value: "240", label: "4 hours" },
-                    ]}
+                    options={durationOptions}
                   />
                 </div>
               </div>

@@ -36,13 +36,29 @@ import {
   UsersThreeIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { type MouseEvent, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Component,
+  type ErrorInfo,
+  type MouseEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useLocation, useSearch } from "wouter";
 import { CliLoginView } from "./CliLoginView.tsx";
 import { CommandPalette } from "./CommandPalette.tsx";
 import { type DashboardTelemetry, DashboardView } from "./DashboardView.tsx";
 import { DataTable } from "./DataTable.tsx";
 import { DiffViewer } from "./DiffViewer.tsx";
+import {
+  GITHUB_HOSTS,
+  matchesCampaignStatusFilter,
+  safeDecode,
+  safeHttpsUrl,
+} from "./helpers.ts";
 import { LangIcon } from "./LangIcon.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { NewCampaignView } from "./NewCampaignView.tsx";
@@ -149,6 +165,7 @@ interface PortalCampaignDetail {
   readonly logs: Array<{
     readonly seq?: number;
     readonly ts?: number;
+    readonly level?: string;
     readonly kind?: string;
     readonly tool?: string;
     readonly message?: string;
@@ -213,7 +230,7 @@ function parsePortalLocation(pathname: string, search: string): PortalRoute {
   const q = params.get("q") || "";
 
   const head = segs[0] ?? "";
-  const second = segs[1] ? decodeURIComponent(segs[1]) : null;
+  const second = segs[1] ? safeDecode(segs[1]) : null;
   if (head === "connect") return { basePrefix, nav: "connect", itemId: null, tab, scope, org, q };
   if (head === "findings") return { basePrefix, nav: "findings", itemId: second, tab, scope, org, q };
   if (head === "pulls") {
@@ -228,9 +245,9 @@ function parsePortalLocation(pathname: string, search: string): PortalRoute {
   if (head === "repos") {
     let repoItemId: string | null = null;
     if (segs[1] === "-" && segs.length >= 4) {
-      repoItemId = segs.slice(2).map((s) => decodeURIComponent(s)).join("/");
+      repoItemId = segs.slice(2).map((s) => safeDecode(s)).join("/");
     } else if (segs.length >= 3) {
-      repoItemId = segs.slice(1).map((s) => decodeURIComponent(s)).join("/");
+      repoItemId = segs.slice(1).map((s) => safeDecode(s)).join("/");
     }
     return { basePrefix, nav: "repos", itemId: repoItemId, tab, scope, org, q };
   }
@@ -361,6 +378,77 @@ function isCampaignLive(status: string): boolean {
   return status === "active" || status === "running" || status === "paused";
 }
 
+function campaignLogLevelClass(level: string): string {
+  switch (level.toLowerCase()) {
+    case "error":
+      return "text-rose-400 font-semibold";
+    case "warn":
+    case "warning":
+      return "text-amber-400 font-semibold";
+    case "finding":
+      return "text-emerald-400 font-semibold";
+    case "tool":
+      return "text-[var(--spock-teal)]";
+    default:
+      return "text-[var(--spock-term-info)]";
+  }
+}
+
+interface ErrorBoundaryState {
+  readonly error: Error | null;
+}
+
+export class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  override state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  override componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // Error captured in state for recovery UI.
+  }
+
+  override render() {
+    if (this.state.error) {
+      return (
+        <div className="min-h-screen w-screen bg-[var(--spock-paper)] text-[var(--spock-ink)] flex flex-col items-center justify-center p-6">
+          <div className="w-full max-w-md rounded-xl border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-6 shadow-sm space-y-4 text-center">
+            <div className="font-display text-base font-bold">Something went wrong</div>
+            <p className="text-xs text-[var(--spock-ink-2)] leading-relaxed">
+              Spock Cloud hit an unexpected rendering error. Reload the page or return to the
+              dashboard to recover.
+            </p>
+            {this.state.error.message && (
+              <pre className="p-2.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[11px] font-mono text-rose-600 dark:text-rose-400 text-left overflow-x-auto whitespace-pre-wrap break-words">
+                {this.state.error.message}
+              </pre>
+            )}
+            <div className="flex items-center justify-center gap-2 pt-1">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  this.setState({ error: null });
+                  window.location.assign("/");
+                }}
+              >
+                Dashboard
+              </Button>
+              <Button variant="primary" size="sm" onClick={() => window.location.reload()}>
+                Reload page
+              </Button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const DEFAULT_GITHUB_INSTALL_URL = "https://github.com/apps/spock-for-github/installations/new";
+
 const DEFAULT_SETTINGS: PortalUserSettings = {
   defaultTrigger: "on_push",
   defaultDurationMinutes: 60,
@@ -370,7 +458,7 @@ const DEFAULT_SETTINGS: PortalUserSettings = {
   updatedAt: 0,
 };
 
-export function App() {
+function AppInner() {
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
     if (typeof window === "undefined") return "system";
     const saved = window.localStorage?.getItem("spock-mode");
@@ -437,6 +525,10 @@ export function App() {
   const [scanningRepo, setScanningRepo] = useState<string | null>(null);
   const [campaignActionBusy, setCampaignActionBusy] = useState(false);
   const [adminFindingBusy, setAdminFindingBusy] = useState<string | null>(null);
+  const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
+  const reproReqIdRef = useRef(0);
+  const campaignDetailReqIdRef = useRef(0);
+  const campaignDetailAbortRef = useRef<AbortController | null>(null);
 
   const openCloneCampaign = (camp: PortalCampaignSummary) => {
     const sp = new URLSearchParams();
@@ -671,7 +763,7 @@ export function App() {
     if (!me) return [];
     const q = campaignQuery.trim().toLowerCase();
     return me.campaigns.filter((c) => {
-      if (campaignStatusFilter !== "all" && c.status !== campaignStatusFilter) return false;
+      if (!matchesCampaignStatusFilter(c.status, campaignStatusFilter)) return false;
       if (!q) return true;
       return (
         c.repo.toLowerCase().includes(q) ||
@@ -702,77 +794,101 @@ export function App() {
       setReproInfo(null);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     setReproInfo(null);
     fetch(`${apiBase}/findings/${encodeURIComponent(selectedFinding.id)}`, {
       credentials: "same-origin",
+      signal: controller.signal,
     })
       .then((r) => (r.ok ? (r.json() as Promise<FindingDetailResponse>) : null))
       .then((d) => {
-        if (!cancelled) setDetail(d);
+        if (!controller.signal.aborted) setDetail(d);
       })
       .catch(() => {
-        if (!cancelled) setDetail(null);
+        if (!controller.signal.aborted) setDetail(null);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedFinding?.id]);
 
   // Auto-load repro info if opened directly on `?tab=reproduce`.
   useEffect(() => {
-    if (selectedFinding && route.tab === "reproduce" && !reproInfo) {
-      void fetch(`${apiBase}/findings/${encodeURIComponent(selectedFinding.id)}/repro-prompt`, {
-        method: "POST",
-        credentials: "same-origin",
+    if (!selectedFinding || route.tab !== "reproduce" || reproInfo) return;
+    const reqId = ++reproReqIdRef.current;
+    const controller = new AbortController();
+    void fetch(`${apiBase}/findings/${encodeURIComponent(selectedFinding.id)}/repro-prompt`, {
+      method: "POST",
+      credentials: "same-origin",
+      signal: controller.signal,
+    })
+      .then((r) =>
+        r.ok
+          ? (r.json() as Promise<{
+              clone_url?: string | null;
+              prompt?: string;
+              expires_at?: string | null;
+            }>)
+          : null,
+      )
+      .then((data) => {
+        if (controller.signal.aborted || reproReqIdRef.current !== reqId) return;
+        if (data) {
+          setReproInfo({
+            cloneUrl: data.clone_url ?? null,
+            prompt: data.prompt ?? "",
+            expiresAt: data.expires_at ?? null,
+          });
+        }
       })
-        .then((r) =>
-          r.ok
-            ? (r.json() as Promise<{
-                clone_url?: string | null;
-                prompt?: string;
-                expires_at?: string | null;
-              }>)
-            : null,
-        )
-        .then((data) => {
-          if (data) {
-            setReproInfo({
-              cloneUrl: data.clone_url ?? null,
-              prompt: data.prompt ?? "",
-              expiresAt: data.expires_at ?? null,
-            });
-          }
-        })
-        .catch(() => undefined);
-    }
+      .catch(() => undefined);
+    return () => {
+      controller.abort();
+    };
   }, [selectedFinding?.id, route.tab, reproInfo]);
 
   // Load live campaign detail + poll every 6s while live.
   const loadCampaignDetail = useCallback(async (campaignId: string) => {
+    campaignDetailAbortRef.current?.abort();
+    const controller = new AbortController();
+    campaignDetailAbortRef.current = controller;
+    const reqId = ++campaignDetailReqIdRef.current;
     try {
       const r = await fetch(`${apiBase}/campaigns/${encodeURIComponent(campaignId)}`, {
         credentials: "same-origin",
+        signal: controller.signal,
       });
       if (!r.ok) return;
-      const d = (await r.json()) as PortalCampaignDetail;
-      setCampaignDetail(d);
+      const d = (await r.json()) as Partial<PortalCampaignDetail>;
+      if (controller.signal.aborted || campaignDetailReqIdRef.current !== reqId) return;
+      setCampaignDetail({
+        campaign: d.campaign as PortalCampaignSummary,
+        findings: Array.isArray(d.findings) ? d.findings : [],
+        agent: d.agent && typeof d.agent === "object" ? d.agent : null,
+        logs: Array.isArray(d.logs) ? d.logs : [],
+      });
     } catch {
-      // ignore transient network errors
+      // ignore transient network / abort errors
     }
   }, []);
 
   useEffect(() => {
+    campaignDetailAbortRef.current?.abort();
+    campaignDetailReqIdRef.current += 1;
     if (!selectedCampaign) {
       setCampaignDetail(null);
       return;
     }
+    setCampaignDetail(null);
     void loadCampaignDetail(selectedCampaign.id);
     if (!isCampaignLive(selectedCampaign.status)) return;
     const iv = window.setInterval(() => {
       void loadCampaignDetail(selectedCampaign.id);
     }, 6_000);
-    return () => window.clearInterval(iv);
+    return () => {
+      window.clearInterval(iv);
+      campaignDetailAbortRef.current?.abort();
+    };
   }, [selectedCampaign?.id, selectedCampaign?.status, loadCampaignDetail]);
 
   const orgCounts = useMemo(() => {
@@ -927,15 +1043,28 @@ export function App() {
   };
 
   const acknowledgeAdvisory = async (findingId: string) => {
-    const res = await fetch(`${apiBase}/findings/${encodeURIComponent(findingId)}/acknowledge`, {
-      method: "POST",
-      credentials: "same-origin",
-    });
-    if (res.ok) {
+    setAcknowledgingId(findingId);
+    try {
+      const res = await fetch(`${apiBase}/findings/${encodeURIComponent(findingId)}/acknowledge`, {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
       showToast("Advisory acknowledged.");
       await loadMe(false);
+    } catch (err) {
+      showToast(
+        `Failed to acknowledge advisory: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setAcknowledgingId(null);
     }
   };
+
+  const safeInstallUrl = safeHttpsUrl(installUrl, GITHUB_HOSTS) ?? DEFAULT_GITHUB_INSTALL_URL;
 
   const copyText = (key: string, value: string) => {
     void navigator.clipboard?.writeText(value);
@@ -1149,7 +1278,7 @@ export function App() {
                 <div className="h-full flex flex-col items-center justify-center p-6 text-center space-y-2 text-xs text-[var(--spock-ink-3)]">
                   <div>No matching repositories found.</div>
                   <a
-                    href={installUrl}
+                    href={safeInstallUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="text-[var(--spock-teal)] hover:underline"
@@ -1700,21 +1829,36 @@ export function App() {
                         >
                           {selectedFinding.repo}
                         </a>
-                        {selectedFinding.ghsaId && (
-                          <span className="px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px]">
-                            {selectedFinding.ghsaId}
-                          </span>
-                        )}
-                        {selectedFinding.prUrl && (
-                          <a
-                            href={selectedFinding.prUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] hover:underline"
-                          >
-                            PR #{selectedFinding.githubPrNumber ?? ""}
-                          </a>
-                        )}
+                        {selectedFinding.ghsaId && (() => {
+                          const safeGhsaUrl = safeHttpsUrl(selectedFinding.ghsaUrl, GITHUB_HOSTS);
+                          return safeGhsaUrl ? (
+                            <a
+                              href={safeGhsaUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px] hover:underline"
+                            >
+                              {selectedFinding.ghsaId}
+                            </a>
+                          ) : (
+                            <span className="px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px]">
+                              {selectedFinding.ghsaId}
+                            </span>
+                          );
+                        })()}
+                        {(() => {
+                          const safePrUrl = safeHttpsUrl(selectedFinding.prUrl, GITHUB_HOSTS);
+                          return safePrUrl ? (
+                            <a
+                              href={safePrUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] hover:underline"
+                            >
+                              PR #{selectedFinding.githubPrNumber ?? ""}
+                            </a>
+                          ) : null;
+                        })()}
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         <Button
@@ -1767,10 +1911,15 @@ export function App() {
                           <Button
                             variant={isOperator ? "secondary" : "primary"}
                             size="sm"
+                            disabled={acknowledgingId === selectedFinding.id}
                             onClick={() => void acknowledgeAdvisory(selectedFinding.id)}
                           >
                             <CheckIcon size={13} />
-                            <span>Acknowledge</span>
+                            <span>
+                              {acknowledgingId === selectedFinding.id
+                                ? "Acknowledging…"
+                                : "Acknowledge"}
+                            </span>
                           </Button>
                         )}
                       </div>
@@ -2180,131 +2329,165 @@ export function App() {
                     </div>
                   </div>
 
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs font-mono">
-                      <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
-                        <div className="text-[10px] text-[var(--spock-ink-3)]">Elapsed / Cap</div>
-                        <div className="font-semibold mt-0.5">
-                          {formatDurationClock(
-                            (campaignDetail?.agent?.finishedAt ??
-                              (isCampaignActive(selectedCampaign.status)
-                                ? nowMs
-                                : selectedCampaign.updatedAt)) - selectedCampaign.createdAt,
-                          )}{" "}
-                          / {Math.round(selectedCampaign.durationMs / 60_000)}m
-                        </div>
-                      </div>
-                      <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
-                        <div className="text-[10px] text-[var(--spock-ink-3)]">
-                          Exploration Steps
-                        </div>
-                        <div className="font-semibold mt-0.5">
-                          {campaignDetail?.agent?.iteration ?? 0}
-                        </div>
-                      </div>
-                      <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
-                        <div className="text-[10px] text-[var(--spock-ink-3)]">
-                          Verified Findings
-                        </div>
-                        <div className="font-semibold mt-0.5">
-                          {campaignDetail?.findings.length ?? selectedCampaign.findingsCount}
-                        </div>
-                      </div>
-                      <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
-                        <div className="text-[10px] text-[var(--spock-ink-3)]">Sandbox Compute</div>
-                        <div className="font-semibold mt-0.5">
-                          {formatCompactDuration(campaignDetail?.agent?.containerMs ?? 0)}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex-1 overflow-y-auto p-5 space-y-5">
-                    {campaignDetail?.agent?.lastError && (
-                      <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 font-mono">
-                        Status note: {campaignDetail.agent.lastError}
-                      </div>
-                    )}
-
-                    <div className="space-y-2">
-                      <div className="text-xs font-semibold flex items-center justify-between">
-                        <span>Findings from this campaign</span>
-                        <span className="text-[11px] font-mono text-[var(--spock-ink-3)]">
-                          {campaignDetail?.findings.length ?? 0}
-                        </span>
-                      </div>
-                      {!campaignDetail || campaignDetail.findings.length === 0 ? (
-                        <div className="p-4 rounded-lg border border-dashed border-[var(--spock-hair)] bg-[var(--spock-paper)]/50 text-xs text-[var(--spock-ink-2)]">
-                          {isCampaignLive(selectedCampaign.status)
-                            ? "Exploring state space in the background. Verified findings will appear here automatically."
-                            : "No verified findings were recorded by this campaign."}
-                        </div>
-                      ) : (
-                        <div className="rounded-lg border border-[var(--spock-hair)] divide-y divide-[var(--spock-hair)] overflow-hidden">
-                          {campaignDetail.findings.map((f) => {
-                            const isAdvisory =
-                              !f.securityTriage || f.securityTriage.disclosurePath !== "public_pr";
-                            const targetNav: PortalNav = isAdvisory ? "advisories" : "findings";
-                            return (
-                              <a
-                                key={f.id}
-                                href={buildPortalUrl(route.basePrefix, targetNav, { itemId: f.id })}
-                                onClick={(e) => handleLinkClick(e, targetNav, { itemId: f.id })}
-                                className="px-4 py-3 flex items-center justify-between gap-3 text-xs hover:bg-[var(--spock-paper)] no-underline text-[var(--spock-ink)]"
-                              >
-                                <div className="min-w-0 space-y-0.5">
-                                  <div className="flex items-center gap-2 font-mono">
-                                    <span
-                                      className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${severityBadgeClass(f.severity)}`}
-                                    >
-                                      {severityCode(f.severity)}
-                                    </span>
-                                    <span className="text-[10px] text-[var(--spock-ink-3)]">
-                                      {isAdvisory ? "Private Advisory" : "Fix Pull Request"}
-                                    </span>
-                                    {f.ghsaId && (
-                                      <span className="text-rose-600 dark:text-rose-400">
-                                        {f.ghsaId}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="font-medium truncate">{f.title}</div>
-                                </div>
-                                <ArrowRightIcon
-                                  size={14}
-                                  className="text-[var(--spock-ink-3)] shrink-0"
-                                />
-                              </a>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="space-y-2">
-                      <div className="text-xs font-semibold">Activity Log</div>
-                      <div className="rounded-lg border border-[var(--spock-term-border)] bg-[var(--spock-term-bg)] text-[var(--spock-term-ink)] font-mono text-[11px] max-h-[380px] overflow-y-auto divide-y divide-[var(--spock-term-border)]/60">
-                        {!campaignDetail || campaignDetail.logs.length === 0 ? (
-                          <div className="p-4 text-[var(--spock-term-dim)]">
-                            Waiting for simulation events…
-                          </div>
-                        ) : (
-                          campaignDetail.logs.map((entry, idx) => (
-                            <div key={entry.seq ?? idx} className="px-3.5 py-2 flex gap-3">
-                              <span className="text-[var(--spock-term-dim)] shrink-0">
-                                {entry.ts ? new Date(entry.ts).toLocaleTimeString() : `#${idx + 1}`}
-                              </span>
-                              <span className="text-[var(--spock-term-info)] shrink-0">
-                                {entry.tool ?? entry.kind ?? "step"}
-                              </span>
-                              <span className="break-words min-w-0">
-                                {entry.message ?? entry.summary ?? entry.text ?? ""}
-                              </span>
+                    {(() => {
+                      const campaignAgent =
+                        campaignDetail?.agent && typeof campaignDetail.agent === "object"
+                          ? campaignDetail.agent
+                          : null;
+                      const campaignFindings = Array.isArray(campaignDetail?.findings)
+                        ? campaignDetail.findings
+                        : [];
+                      return (
+                        <>
+                          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs font-mono">
+                            <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
+                              <div className="text-[10px] text-[var(--spock-ink-3)]">Elapsed / Cap</div>
+                              <div className="font-semibold mt-0.5">
+                                {formatDurationClock(
+                                  (campaignAgent?.finishedAt ??
+                                    (isCampaignActive(selectedCampaign.status)
+                                      ? nowMs
+                                      : selectedCampaign.updatedAt)) - selectedCampaign.createdAt,
+                                )}{" "}
+                                / {Math.round(selectedCampaign.durationMs / 60_000)}m
+                              </div>
                             </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
+                            <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
+                              <div className="text-[10px] text-[var(--spock-ink-3)]">
+                                Exploration Steps
+                              </div>
+                              <div className="font-semibold mt-0.5">
+                                {campaignAgent?.iteration ?? 0}
+                              </div>
+                            </div>
+                            <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
+                              <div className="text-[10px] text-[var(--spock-ink-3)]">
+                                Verified Findings
+                              </div>
+                              <div className="font-semibold mt-0.5">
+                                {campaignDetail
+                                  ? campaignFindings.length
+                                  : selectedCampaign.findingsCount}
+                              </div>
+                            </div>
+                            <div className="p-2.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-paper)]">
+                              <div className="text-[10px] text-[var(--spock-ink-3)]">Sandbox Compute</div>
+                              <div className="font-semibold mt-0.5">
+                                {formatCompactDuration(campaignAgent?.containerMs ?? 0)}
+                              </div>
+                            </div>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
+
+                  {(() => {
+                    const campaignAgent =
+                      campaignDetail?.agent && typeof campaignDetail.agent === "object"
+                        ? campaignDetail.agent
+                        : null;
+                    const campaignFindings = Array.isArray(campaignDetail?.findings)
+                      ? campaignDetail.findings
+                      : [];
+                    const campaignLogs = Array.isArray(campaignDetail?.logs)
+                      ? campaignDetail.logs
+                      : [];
+                    return (
+                      <div className="flex-1 overflow-y-auto p-5 space-y-5">
+                        {campaignAgent?.lastError && (
+                          <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 font-mono">
+                            Status note: {campaignAgent.lastError}
+                          </div>
+                        )}
+
+                        <div className="space-y-2">
+                          <div className="text-xs font-semibold flex items-center justify-between">
+                            <span>Findings from this campaign</span>
+                            <span className="text-[11px] font-mono text-[var(--spock-ink-3)]">
+                              {campaignFindings.length}
+                            </span>
+                          </div>
+                          {campaignFindings.length === 0 ? (
+                            <div className="p-4 rounded-lg border border-dashed border-[var(--spock-hair)] bg-[var(--spock-paper)]/50 text-xs text-[var(--spock-ink-2)]">
+                              {isCampaignLive(selectedCampaign.status)
+                                ? "Exploring state space in the background. Verified findings will appear here automatically."
+                                : "No verified findings were recorded by this campaign."}
+                            </div>
+                          ) : (
+                            <div className="rounded-lg border border-[var(--spock-hair)] divide-y divide-[var(--spock-hair)] overflow-hidden">
+                              {campaignFindings.map((f) => {
+                                const isAdvisory =
+                                  !f.securityTriage || f.securityTriage.disclosurePath !== "public_pr";
+                                const targetNav: PortalNav = isAdvisory ? "advisories" : "findings";
+                                return (
+                                  <a
+                                    key={f.id}
+                                    href={buildPortalUrl(route.basePrefix, targetNav, { itemId: f.id })}
+                                    onClick={(e) => handleLinkClick(e, targetNav, { itemId: f.id })}
+                                    className="px-4 py-3 flex items-center justify-between gap-3 text-xs hover:bg-[var(--spock-paper)] no-underline text-[var(--spock-ink)]"
+                                  >
+                                    <div className="min-w-0 space-y-0.5">
+                                      <div className="flex items-center gap-2 font-mono">
+                                        <span
+                                          className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${severityBadgeClass(f.severity)}`}
+                                        >
+                                          {severityCode(f.severity)}
+                                        </span>
+                                        <span className="text-[10px] text-[var(--spock-ink-3)]">
+                                          {isAdvisory ? "Private Advisory" : "Fix Pull Request"}
+                                        </span>
+                                        {f.ghsaId && (
+                                          <span className="text-rose-600 dark:text-rose-400">
+                                            {f.ghsaId}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="font-medium truncate">{f.title}</div>
+                                    </div>
+                                    <ArrowRightIcon
+                                      size={14}
+                                      className="text-[var(--spock-ink-3)] shrink-0"
+                                    />
+                                  </a>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="space-y-2">
+                          <div className="text-xs font-semibold">Activity Log</div>
+                          <div className="rounded-lg border border-[var(--spock-term-border)] bg-[var(--spock-term-bg)] text-[var(--spock-term-ink)] font-mono text-[11px] max-h-[380px] overflow-y-auto divide-y divide-[var(--spock-term-border)]/60">
+                            {campaignLogs.length === 0 ? (
+                              <div className="p-4 text-[var(--spock-term-dim)]">
+                                Waiting for simulation events…
+                              </div>
+                            ) : (
+                              campaignLogs.map((entry, idx) => {
+                                const levelTag = entry.level ?? entry.tool ?? entry.kind ?? "step";
+                                return (
+                                  <div key={entry.seq ?? idx} className="px-3.5 py-2 flex gap-3">
+                                    <span className="text-[var(--spock-term-dim)] shrink-0">
+                                      {entry.ts ? new Date(entry.ts).toLocaleTimeString() : `#${idx + 1}`}
+                                    </span>
+                                    <span
+                                      className={`shrink-0 ${campaignLogLevelClass(levelTag)}`}
+                                    >
+                                      {levelTag}
+                                    </span>
+                                    <span className="break-words min-w-0">
+                                      {entry.message ?? entry.summary ?? entry.text ?? ""}
+                                    </span>
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
             </div>
           ))}
@@ -2673,7 +2856,7 @@ export function App() {
                   </div>
                   <div className="flex items-center gap-2">
                     <a
-                      href={installUrl}
+                      href={safeInstallUrl}
                       target="_blank"
                       rel="noreferrer"
                       className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-medium text-[var(--spock-ink)] hover:bg-[var(--spock-paper)] no-underline"
@@ -2933,12 +3116,27 @@ export function App() {
         {/* ================================================================= */}
         {/* JOBS (Operator mode): /jobs & /jobs/:jobId                        */}
         {/* ================================================================= */}
-        {route.nav === "jobs" && isOperator && (
-          <OperatorJobsView
-            selectedJobId={route.itemId}
-            onSelectJobId={(id) => navigate("jobs", { itemId: id })}
-          />
-        )}
+        {route.nav === "jobs" &&
+          (isOperator ? (
+            <OperatorJobsView
+              selectedJobId={route.itemId}
+              onSelectJobId={(id) => navigate("jobs", { itemId: id })}
+            />
+          ) : (
+            <main className="flex-1 overflow-y-auto p-6">
+              <div className="max-w-xl mx-auto rounded-xl border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-8 text-center space-y-3">
+                <div className="font-display text-sm font-bold">Operator access required</div>
+                <p className="text-xs text-[var(--spock-ink-2)]">
+                  The Jobs console is restricted to operator and admin accounts.
+                </p>
+                <div className="flex justify-center pt-1">
+                  <Button variant="primary" size="sm" onClick={() => navigate("dashboard")}>
+                    Return to Dashboard
+                  </Button>
+                </div>
+              </div>
+            </main>
+          ))}
 
         {/* ================================================================= */}
         {/* PLAYGROUND: /playground (in-browser spock.wasm + cloud in op)     */}
@@ -2954,7 +3152,10 @@ export function App() {
         {/* ONBOARD YOUR AGENT: /onboard (MCP tokens + setup snippets)        */}
         {/* ================================================================= */}
         {route.nav === "onboard" && (
-          <OnboardAgentView operator={isOperator} userLogin={me.user.login} />
+          <OnboardAgentView
+            operator={isOperator && me.user.id === undefined}
+            userLogin={me.user.login}
+          />
         )}
 
         {/* ================================================================= */}
@@ -3205,7 +3406,7 @@ export function App() {
                             </div>
                           </div>
                           <a
-                            href={installUrl}
+                            href={safeInstallUrl}
                             target="_blank"
                             rel="noreferrer"
                             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)] text-xs font-medium text-[var(--spock-ink)] hover:bg-[var(--spock-sidebar-hover)] no-underline"
@@ -3327,5 +3528,13 @@ export function App() {
         onCycleTheme={cycleTheme}
       />
     </div>
+  );
+}
+
+export function App() {
+  return (
+    <ErrorBoundary>
+      <AppInner />
+    </ErrorBoundary>
   );
 }

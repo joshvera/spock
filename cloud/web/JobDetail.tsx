@@ -103,6 +103,8 @@ function StatusDot({ status }: { status: JobRecord["status"] }) {
       return <CheckCircleIcon size={15} weight="fill" className="text-emerald-600 shrink-0" />;
     case "failed":
       return <XCircleIcon size={15} weight="fill" className="text-rose-600 shrink-0" />;
+    case "cancelled":
+      return <StopCircleIcon size={15} weight="fill" className="text-[var(--spock-ink-3)] shrink-0" />;
     case "error":
       return <WarningCircleIcon size={15} weight="fill" className="text-amber-600 shrink-0" />;
   }
@@ -116,6 +118,8 @@ function statusPillClass(status: JobRecord["status"]): string {
       return "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800";
     case "failed":
       return "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800";
+    case "cancelled":
+      return "bg-[var(--spock-paper)] text-[var(--spock-ink-2)] border-[var(--spock-hair)]";
     case "error":
     default:
       return "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800";

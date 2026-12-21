@@ -29,6 +29,9 @@ const VERIFIER_ID = process.env.RUNNER_ID ?? `verifier-${process.pid}`;
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES ?? String(128 * 1024 * 1024));
 const MAX_EXTRACTED_BYTES = Number(process.env.MAX_EXTRACTED_BYTES ?? String(256 * 1024 * 1024));
 const MAX_EXTRACTED_FILES = Number(process.env.MAX_EXTRACTED_FILES ?? "20000");
+const MAX_EXPLORE_CACHE_ENTRIES = Number(process.env.SPOCK_MAX_EXPLORE_CACHE_ENTRIES ?? "16");
+const MAX_TAR_CONSECUTIVE_META_HEADERS = 16;
+const MAX_TAR_META_HEADER_BYTES = 64 * 1024;
 const KILL_GRACE_MS = Number(process.env.SPOCK_KILL_GRACE_MS ?? "2000");
 const DEFAULT_VERIFY_TIMEOUT_MS = Number(process.env.SPOCK_VERIFY_TIMEOUT_MS ?? String(5 * 60 * 1000));
 
@@ -37,9 +40,17 @@ mkdirSync(WORK_DIR, { recursive: true });
 
 const HEX_SHA256 = /^[0-9a-f]{64}$/;
 const SAFE_BUG_SLUG = /^[a-z0-9][a-z0-9._-]{0,79}$/;
+const RESERVED_BUG_SLUGS = new Set(["main", "base", "repro", "head"]);
 const SPOCK_CLOUD_COAUTHOR_TRAILER =
   "Co-Authored-By: Spock Cloud <369865939+SpockCloud@users.noreply.github.com>";
 const WORKFLOW_FILE_RE = /^\.github\/workflows\//i;
+
+function isValidBugSlug(slug) {
+  if (typeof slug !== "string" || !SAFE_BUG_SLUG.test(slug)) return false;
+  if (RESERVED_BUG_SLUGS.has(slug.toLowerCase())) return false;
+  if (slug.includes("..") || slug.endsWith(".lock") || slug.endsWith(".")) return false;
+  return true;
+}
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -96,15 +107,22 @@ function safeRelPath(p) {
   return norm;
 }
 
-function parseTarOctal(buf, start, len) {
+function parseTarOctal(buf, start, len, fieldName = "octal", maxVal = Number.MAX_SAFE_INTEGER) {
   const slice = buf.subarray(start, start + len).toString("utf8").replace(/\0.*$/, "").trim();
   if (!slice) return 0;
-  return parseInt(slice, 8) || 0;
+  if (!/^[0-7]+$/.test(slice)) {
+    throw new HttpError(400, `invalid tar ${fieldName} octal header: ${slice.slice(0, 32)}`);
+  }
+  const val = parseInt(slice, 8);
+  if (!Number.isSafeInteger(val) || val < 0 || val > maxVal) {
+    throw new HttpError(400, `invalid or oversized tar ${fieldName}: ${slice.slice(0, 32)}`);
+  }
+  return val;
 }
 
 /**
  * Safe bounded ustar tar / tar.gz extractor for untrusted repo & vendor archives.
- * - Explicitly rejects symlinks/hardlinks/devices/FIFOs.
+ * - Explicitly rejects devices/FIFOs and safely skips symlinks/hardlinks.
  * - Strips any `.git` directory so untrusted `.git/hooks` or `.git/config` can NEVER execute.
  */
 function extractArchiveSafe(
@@ -124,9 +142,13 @@ function extractArchiveSafe(
   let paxPath = null;
   let totalBytes = 0;
   let totalFiles = 0;
+  let totalMetaHeaders = 0;
+  let consecutiveMetaHeaders = 0;
+  const maxTotalMetaHeaders = MAX_EXTRACTED_FILES * 2 + 64;
   const entries = [];
 
   while (offset + 512 <= buf.length) {
+    const prevOffset = offset;
     const header = buf.subarray(offset, offset + 512);
     let allZero = true;
     for (let i = 0; i < 512; i++) {
@@ -140,17 +162,30 @@ function extractArchiveSafe(
     const rawName = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
     const rawPrefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
     const typeFlag = header[156];
-    const mode = parseTarOctal(header, 100, 8) || 0o644;
-    const size = parseTarOctal(header, 124, 12);
+    const mode = parseTarOctal(header, 100, 8, "mode", 0o777777) || 0o644;
+    const size = parseTarOctal(header, 124, 12, "size", MAX_EXTRACTED_BYTES);
     const dataStart = offset + 512;
     const dataEnd = dataStart + size;
     const paddedSize = Math.ceil(size / 512) * 512;
-    offset = dataStart + paddedSize;
+    const nextOffset = dataStart + paddedSize;
+    if (!Number.isSafeInteger(nextOffset) || nextOffset <= prevOffset) {
+      throw new HttpError(400, "invalid tar header offset (no forward progress)");
+    }
     if (dataEnd > buf.length) {
       throw new HttpError(400, "truncated tar archive");
     }
+    offset = nextOffset;
 
     if (typeFlag === 120 || typeFlag === 103) {
+      totalMetaHeaders += 1;
+      consecutiveMetaHeaders += 1;
+      if (
+        consecutiveMetaHeaders > MAX_TAR_CONSECUTIVE_META_HEADERS ||
+        totalMetaHeaders > maxTotalMetaHeaders ||
+        size > MAX_TAR_META_HEADER_BYTES
+      ) {
+        throw new HttpError(400, "tar archive exceeds PAX/LongLink metadata header limit");
+      }
       if (typeFlag === 120) {
         const paxText = buf.subarray(dataStart, dataEnd).toString("utf8");
         for (const line of paxText.split("\n")) {
@@ -161,10 +196,20 @@ function extractArchiveSafe(
       continue;
     }
     if (typeFlag === 76) {
+      totalMetaHeaders += 1;
+      consecutiveMetaHeaders += 1;
+      if (
+        consecutiveMetaHeaders > MAX_TAR_CONSECUTIVE_META_HEADERS ||
+        totalMetaHeaders > maxTotalMetaHeaders ||
+        size > MAX_TAR_META_HEADER_BYTES
+      ) {
+        throw new HttpError(400, "tar archive exceeds PAX/LongLink metadata header limit");
+      }
       paxPath = buf.subarray(dataStart, dataEnd).toString("utf8").replace(/\0.*$/, "");
       continue;
     }
 
+    consecutiveMetaHeaders = 0;
     const entryName = paxPath ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
     paxPath = null;
 
@@ -242,7 +287,9 @@ function extractArchiveSafe(
       mkdirSync(dest, { recursive: true });
     } else {
       mkdirSync(dirname(dest), { recursive: true });
-      writeFileSync(dest, buf.subarray(e.dataStart, e.dataEnd), { mode: e.mode & 0o755 ? 0o755 : 0o644 });
+      writeFileSync(dest, buf.subarray(e.dataStart, e.dataEnd), {
+        mode: e.mode & 0o111 ? 0o755 : 0o644,
+      });
     }
   }
 }
@@ -435,18 +482,74 @@ function checkPatchesDefenseInDepth(reproPatch, fixPatch) {
   const parse = (text) => {
     const files = new Set();
     const added = [];
+    let oldRemaining = 0;
+    let newRemaining = 0;
     for (const line of String(text ?? "").split(/\r?\n/)) {
-      if (line.startsWith("new file mode 120") || line.startsWith("new mode 120")) {
+      if (oldRemaining > 0 || newRemaining > 0) {
+        if (line === "\\ No newline at end of file") {
+          continue;
+        }
+        if (line.startsWith("+") && newRemaining > 0) {
+          added.push(line.slice(1));
+          newRemaining -= 1;
+          continue;
+        }
+        if (line.startsWith("-") && oldRemaining > 0) {
+          oldRemaining -= 1;
+          continue;
+        }
+        if (line.startsWith(" ") && oldRemaining > 0 && newRemaining > 0) {
+          oldRemaining -= 1;
+          newRemaining -= 1;
+          continue;
+        }
+        if (line === "" && oldRemaining > 0 && newRemaining > 0) {
+          oldRemaining -= 1;
+          newRemaining -= 1;
+          continue;
+        }
+        // Unexpected non-hunk line ends hunk tracking so headers can still be inspected.
+        oldRemaining = 0;
+        newRemaining = 0;
+      }
+
+      const hunkMatch = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (hunkMatch) {
+        oldRemaining = hunkMatch[2] !== undefined ? Number(hunkMatch[2]) : 1;
+        newRemaining = hunkMatch[4] !== undefined ? Number(hunkMatch[4]) : 1;
+        continue;
+      }
+      if (
+        line.startsWith("new file mode 120") ||
+        line.startsWith("old mode 120") ||
+        line.startsWith("new mode 120")
+      ) {
         throw new HttpError(400, "patch may not create symlinks");
+      }
+      if (line === "GIT binary patch" || /^Binary files .+ differ$/.test(line)) {
+        throw new HttpError(400, "patch may not contain binary diffs");
+      }
+      if (line.startsWith("diff --git ")) {
+        const m = /^diff --git\s+(?:"?a\/(.+?)"?)\s+(?:"?b\/(.+?)"?)$/.exec(line);
+        if (m) {
+          for (const rawP of [m[1], m[2]]) {
+            const p = safeRelPath(rawP.replace(/^[ab]\//, ""));
+            if (p === ".git" || p.startsWith(".git/") || p.split("/").includes(".git")) {
+              throw new HttpError(400, "patch may not edit .git");
+            }
+            files.add(p);
+          }
+        }
+        continue;
       }
       if (line.startsWith("+++ ") || line.startsWith("--- ")) {
         const raw = (line.slice(4).split("\t")[0] ?? "").trim().replace(/^"|"$/g, "");
         if (raw === "/dev/null") continue;
         const p = safeRelPath(raw.replace(/^[ab]\//, ""));
-        if (p === ".git" || p.startsWith(".git/")) throw new HttpError(400, "patch may not edit .git");
+        if (p === ".git" || p.startsWith(".git/") || p.split("/").includes(".git")) {
+          throw new HttpError(400, "patch may not edit .git");
+        }
         files.add(p);
-      } else if (line.startsWith("+") && !line.startsWith("+++ ")) {
-        added.push(line.slice(1));
       }
     }
     return { files: Array.from(files).sort(), added };
@@ -506,8 +609,8 @@ async function handleVerify(req, signal) {
   if (!HEX_SHA256.test(String(repo_artifact_hash ?? ""))) {
     throw new HttpError(400, "repo_artifact_hash (sha256) is required");
   }
-  if (!SAFE_BUG_SLUG.test(String(bug_slug ?? ""))) {
-    throw new HttpError(400, `invalid bug_slug '${String(bug_slug)}'`);
+  if (!isValidBugSlug(bug_slug)) {
+    throw new HttpError(400, `invalid or reserved bug_slug '${String(bug_slug)}'`);
   }
   if (typeof repro_cmd !== "string" || !repro_cmd.trim()) {
     throw new HttpError(400, "repro_cmd is required");
@@ -524,9 +627,8 @@ async function handleVerify(req, signal) {
   const boundedTimeout = Math.min(15 * 60 * 1000, Math.max(5_000, Math.floor(Number(timeout_ms) || DEFAULT_VERIFY_TIMEOUT_MS)));
   const timed = withTimeoutSignal(signal, boundedTimeout);
   const jobDir = join(WORK_DIR, `verify-${Date.now()}-${randomBytes(6).toString("hex")}`);
-  const repoDir = join(jobDir, "repo");
   const vendorDir = vendor_artifact_hash ? join(jobDir, "vendor") : null;
-  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(jobDir, { recursive: true });
   if (vendorDir) mkdirSync(vendorDir, { recursive: true });
 
   const logs = [];
@@ -565,72 +667,115 @@ async function handleVerify(req, signal) {
   };
 
   try {
-    extractArchiveSafe(artifactPath(repo_artifact_hash), repoDir, {
-      stripGit: true,
-      stripSingleTopDir: true,
-    });
     if (vendor_artifact_hash && vendorDir) {
       extractArchiveSafe(artifactPath(vendor_artifact_hash), vendorDir, { stripGit: true });
     }
     const baseEnv = makeSanitizedEnv(jobDir, vendorDir, "base");
-
-    const git = async (args) => runSubprocess("git", args, repoDir, timed.signal, baseEnv);
-    const shWith = async (cmd, env) => runSubprocess("/bin/sh", ["-c", cmd], repoDir, timed.signal, env);
-
-    // 1. Clean base commit at base_sha (no untrusted .git/hooks)
-    for (const args of [
-      ["init", "-b", "main"],
-      ["config", "user.name", "Spock"],
-      ["config", "user.email", "spock@spocklang.dev"],
-      ["add", "-A"],
-      ["commit", "--allow-empty", "-m", `base (${String(base_sha).slice(0, 40)})`],
-    ]) {
-      const r = await git(args);
-      if (r.exit_code !== 0) {
-        throw new HttpError(500, `git ${args.join(" ")} failed: ${r.stderr || r.stdout}`);
-      }
-    }
-    const baseRev = (await git(["rev-parse", "HEAD"])).stdout.trim();
-    const br = await git(["checkout", "-b", bug_slug]);
-    if (br.exit_code !== 0) {
-      throw new HttpError(500, `git checkout -b ${bug_slug} failed: ${br.stderr}`);
-    }
-
-    // 2. Apply Commit 1 (01-repro.patch)
     const reproFile = join(jobDir, "01-repro.patch");
+    const fixFile = join(jobDir, "02-fix.patch");
     writeFileSync(reproFile, repro_patch, "utf8");
-    const applyRepro = await git(["apply", "--index", reproFile]);
-    log(`=== APPLY 01-repro.patch (exit ${applyRepro.exit_code}) ===\n${applyRepro.stdout}${applyRepro.stderr}`.trim());
-    if (applyRepro.exit_code !== 0) {
+    writeFileSync(fixFile, fix_patch, "utf8");
+    const cleanTitle = String(title).replace(/[\r\n]+/g, " ").trim().slice(0, 120) || bug_slug;
+
+    // Always pass `-c core.hooksPath=/dev/null -c core.fsmonitor=false` on EVERY git invocation.
+    const makeGit = (dir) => (args) =>
+      runSubprocess(
+        "git",
+        ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
+        dir,
+        timed.signal,
+        baseEnv,
+      );
+    const shIn = (dir, cmd, env) => runSubprocess("/bin/sh", ["-c", cmd], dir, timed.signal, env);
+
+    // Helper: materialize a fresh git repo from repo_artifact_hash with base + Commit 1 (+ optional Commit 2).
+    const prepareFreshRepo = async (dirName, includeFix, recordApplyLogs = false) => {
+      const dir = join(jobDir, dirName);
+      mkdirSync(dir, { recursive: true });
+      extractArchiveSafe(artifactPath(repo_artifact_hash), dir, {
+        stripGit: true,
+        stripSingleTopDir: true,
+      });
+      const git = makeGit(dir);
+      for (const args of [
+        ["init", "-b", "main"],
+        ["config", "user.name", "Spock"],
+        ["config", "user.email", "spock@spocklang.dev"],
+        ["add", "-A"],
+        ["commit", "--allow-empty", "-m", `base (${String(base_sha).slice(0, 40)})`],
+      ]) {
+        const r = await git(args);
+        if (r.exit_code !== 0) {
+          throw new HttpError(500, `git ${args.join(" ")} failed: ${r.stderr || r.stdout}`);
+        }
+      }
+      const baseRev = (await git(["rev-parse", "HEAD"])).stdout.trim();
+      const br = await git(["checkout", "-b", bug_slug]);
+      if (br.exit_code !== 0) {
+        throw new HttpError(500, `git checkout -b ${bug_slug} failed: ${br.stderr}`);
+      }
+
+      const applyRepro = await git(["apply", "--index", reproFile]);
+      if (recordApplyLogs) {
+        log(`=== APPLY 01-repro.patch (exit ${applyRepro.exit_code}) ===\n${applyRepro.stdout}${applyRepro.stderr}`.trim());
+      }
+      if (applyRepro.exit_code !== 0) {
+        return {
+          dir,
+          git,
+          baseRev,
+          rejection: `01-repro.patch failed to apply cleanly: ${(applyRepro.stderr || applyRepro.stdout).trim().slice(0, 400)}`,
+        };
+      }
+      const stagedErr1 = await verifyStagedFiles(git, reproFiles, "01-repro.patch");
+      if (stagedErr1) {
+        return { dir, git, baseRev, rejection: stagedErr1 };
+      }
+      const commit1 = await git([
+        "commit",
+        "-m",
+        `test: reproduce ${bug_slug}\n\n${SPOCK_CLOUD_COAUTHOR_TRAILER}`,
+      ]);
+      if (commit1.exit_code !== 0) {
+        return { dir, git, baseRev, rejection: `Commit 1 failed: ${commit1.stderr || commit1.stdout}` };
+      }
+
+      if (includeFix) {
+        const applyFix = await git(["apply", "--index", fixFile]);
+        if (recordApplyLogs) {
+          log(`=== APPLY 02-fix.patch (exit ${applyFix.exit_code}) ===\n${applyFix.stdout}${applyFix.stderr}`.trim());
+        }
+        if (applyFix.exit_code !== 0) {
+          return {
+            dir,
+            git,
+            baseRev,
+            rejection: `02-fix.patch failed to apply cleanly: ${(applyFix.stderr || applyFix.stdout).trim().slice(0, 400)}`,
+          };
+        }
+        const stagedErr2 = await verifyStagedFiles(git, fixFiles, "02-fix.patch", new Set(reproFiles));
+        if (stagedErr2) {
+          return { dir, git, baseRev, rejection: stagedErr2 };
+        }
+        const commit2 = await git([
+          "commit",
+          "-m",
+          `fix: ${cleanTitle}\n\n${SPOCK_CLOUD_COAUTHOR_TRAILER}`,
+        ]);
+        if (commit2.exit_code !== 0) {
+          return { dir, git, baseRev, rejection: `Commit 2 failed: ${commit2.stderr || commit2.stdout}` };
+        }
+      }
+
+      return { dir, git, baseRev, rejection: null };
+    };
+
+    // 1. GATE 1 in its OWN fresh repo directory + isolated HOME/TMPDIR -> MUST FAIL (exit != 0)
+    const gate1Prep = await prepareFreshRepo("gate1-repo", false, true);
+    if (gate1Prep.rejection) {
       return {
         verified: false,
-        rejection_reason: `01-repro.patch failed to apply cleanly: ${(applyRepro.stderr || applyRepro.stdout).trim().slice(0, 400)}`,
-        duration_ms: Date.now() - started,
-        verifier_log: logs.join("\n\n"),
-        repro_files: reproFiles,
-        fix_files: fixFiles,
-      };
-    }
-    const stagedErr1 = await verifyStagedFiles(git, reproFiles, "01-repro.patch");
-    if (stagedErr1) {
-      return {
-        verified: false,
-        rejection_reason: stagedErr1,
-        duration_ms: Date.now() - started,
-        verifier_log: logs.join("\n\n"),
-        repro_files: reproFiles,
-        fix_files: fixFiles,
-      };
-    }
-    const commit1 = await git([
-      "commit",
-      "-m",
-      `test: reproduce ${bug_slug}\n\n${SPOCK_CLOUD_COAUTHOR_TRAILER}`,
-    ]);
-    if (commit1.exit_code !== 0) {
-      return {
-        verified: false,
-        rejection_reason: `Commit 1 failed: ${commit1.stderr || commit1.stdout}`,
+        rejection_reason: gate1Prep.rejection,
         duration_ms: Date.now() - started,
         verifier_log: logs.join("\n\n"),
         repro_files: reproFiles,
@@ -638,16 +783,29 @@ async function handleVerify(req, signal) {
       };
     }
 
-    // 3. GATE 1: Run repro_cmd on base_sha + Commit 1 in isolated HOME/TMPDIR -> MUST FAIL (exit != 0)
     const gate1Env = makeSanitizedEnv(jobDir, vendorDir, "gate1");
-    const runRepro = await shWith(repro_cmd, gate1Env);
-    log(`=== GATE 1: repro_cmd on base_sha + Commit 1 (exit ${runRepro.exit_code}, ${runRepro.elapsed_ms}ms) ===\n${runRepro.stdout}${runRepro.stderr}`.trim());
+    let runRepro;
+    try {
+      runRepro = await shIn(gate1Prep.dir, repro_cmd, gate1Env);
+      log(`=== GATE 1: repro_cmd on base_sha + Commit 1 (exit ${runRepro.exit_code}, ${runRepro.elapsed_ms}ms) ===\n${runRepro.stdout}${runRepro.stderr}`.trim());
+    } finally {
+      // Completely destroy Gate 1's repo directory, .git, HOME, and TMPDIR before Gate 2 starts.
+      rmSync(gate1Prep.dir, { recursive: true, force: true });
+      rmSync(gate1Env.HOME, { recursive: true, force: true });
+      rmSync(gate1Env.TMPDIR, { recursive: true, force: true });
+    }
 
-    // Hard reset working tree & scrub Gate 1's HOME/TMPDIR so Gate 1 cannot plant marker files to fake Gate 2!
-    await git(["reset", "--hard", "HEAD"]);
-    await git(["clean", "-fdx"]);
-    rmSync(gate1Env.HOME, { recursive: true, force: true });
-    rmSync(gate1Env.TMPDIR, { recursive: true, force: true });
+    if (timed.signal.aborted) {
+      return {
+        verified: false,
+        rejection_reason: "Gate 1 timed out or was aborted before completing",
+        repro_exit_code: runRepro.exit_code,
+        duration_ms: Date.now() - started,
+        verifier_log: logs.join("\n\n"),
+        repro_files: reproFiles,
+        fix_files: fixFiles,
+      };
+    }
 
     if (runRepro.exit_code === 0) {
       return {
@@ -661,44 +819,12 @@ async function handleVerify(req, signal) {
       };
     }
 
-    // 4. Apply Commit 2 (02-fix.patch) & verify staged diff matches fixFiles and is disjoint from Commit 1
-    const fixFile = join(jobDir, "02-fix.patch");
-    writeFileSync(fixFile, fix_patch, "utf8");
-    const applyFix = await git(["apply", "--index", fixFile]);
-    log(`=== APPLY 02-fix.patch (exit ${applyFix.exit_code}) ===\n${applyFix.stdout}${applyFix.stderr}`.trim());
-    if (applyFix.exit_code !== 0) {
+    // 2. GATE 2 (+ optional Gates 3/4/5) in a SEPARATE fresh repo directory extracted cleanly from repo_artifact_hash
+    const gate2Prep = await prepareFreshRepo("gate2-repo", true, true);
+    if (gate2Prep.rejection) {
       return {
         verified: false,
-        rejection_reason: `02-fix.patch failed to apply cleanly: ${(applyFix.stderr || applyFix.stdout).trim().slice(0, 400)}`,
-        repro_exit_code: runRepro.exit_code,
-        duration_ms: Date.now() - started,
-        verifier_log: logs.join("\n\n"),
-        repro_files: reproFiles,
-        fix_files: fixFiles,
-      };
-    }
-    const stagedErr2 = await verifyStagedFiles(git, fixFiles, "02-fix.patch", new Set(reproFiles));
-    if (stagedErr2) {
-      return {
-        verified: false,
-        rejection_reason: stagedErr2,
-        repro_exit_code: runRepro.exit_code,
-        duration_ms: Date.now() - started,
-        verifier_log: logs.join("\n\n"),
-        repro_files: reproFiles,
-        fix_files: fixFiles,
-      };
-    }
-    const cleanTitle = String(title).replace(/[\r\n]+/g, " ").trim().slice(0, 120) || bug_slug;
-    const commit2 = await git([
-      "commit",
-      "-m",
-      `fix: ${cleanTitle}\n\n${SPOCK_CLOUD_COAUTHOR_TRAILER}`,
-    ]);
-    if (commit2.exit_code !== 0) {
-      return {
-        verified: false,
-        rejection_reason: `Commit 2 failed: ${commit2.stderr || commit2.stdout}`,
+        rejection_reason: gate2Prep.rejection,
         repro_exit_code: runRepro.exit_code,
         duration_ms: Date.now() - started,
         verifier_log: logs.join("\n\n"),
@@ -707,104 +833,139 @@ async function handleVerify(req, signal) {
       };
     }
 
-    // 5. GATE 2: Re-run repro_cmd after Commit 2 in a brand-new HOME/TMPDIR -> MUST PASS (exit 0)
     const gate2Env = makeSanitizedEnv(jobDir, vendorDir, "gate2");
-    const runFix = await shWith(repro_cmd, gate2Env);
-    log(`=== GATE 2: repro_cmd after Commit 2 (exit ${runFix.exit_code}, ${runFix.elapsed_ms}ms) ===\n${runFix.stdout}${runFix.stderr}`.trim());
-    if (runFix.exit_code !== 0) {
-      return {
-        verified: false,
-        rejection_reason: `Gate 2 failed: repro_cmd still FAILED (exit ${runFix.exit_code}) after applying 02-fix.patch`,
-        repro_exit_code: runRepro.exit_code,
-        fix_exit_code: runFix.exit_code,
-        duration_ms: Date.now() - started,
-        verifier_log: logs.join("\n\n"),
-        repro_files: reproFiles,
-        fix_files: fixFiles,
-      };
-    }
-
-    // 6. GATE 3 (optional): Run upstream suite_cmd -> MUST PASS (exit 0)
+    let runFix;
     let suiteExit = null;
-    if (typeof suite_cmd === "string" && suite_cmd.trim()) {
-      const runSuite = await shWith(suite_cmd, gate2Env);
-      suiteExit = runSuite.exit_code;
-      log(`=== GATE 3: suite_cmd (exit ${runSuite.exit_code}, ${runSuite.elapsed_ms}ms) ===\n${runSuite.stdout}${runSuite.stderr}`.trim());
-      if (runSuite.exit_code !== 0) {
-        return {
-          verified: false,
-          rejection_reason: `Gate 3 failed: suite_cmd FAILED (exit ${runSuite.exit_code}) after applying 02-fix.patch`,
-          repro_exit_code: runRepro.exit_code,
-          fix_exit_code: runFix.exit_code,
-          suite_exit_code: runSuite.exit_code,
-          duration_ms: Date.now() - started,
-          verifier_log: logs.join("\n\n"),
-          repro_files: reproFiles,
-          fix_files: fixFiles,
-        };
-      }
-    }
-
-    // 6b. GATE 4 (optional): Run repo lint / format check (fmt, clippy, eslint, biome) -> MUST PASS
     let lintExit = null;
-    if (typeof lint_cmd === "string" && lint_cmd.trim()) {
-      const runLint = await shWith(lint_cmd, gate2Env);
-      lintExit = runLint.exit_code;
-      log(`=== GATE 4: lint_cmd (exit ${runLint.exit_code}, ${runLint.elapsed_ms}ms) ===\n${runLint.stdout}${runLint.stderr}`.trim());
-      if (runLint.exit_code !== 0) {
-        return {
-          verified: false,
-          rejection_reason: `Gate 4 failed: lint_cmd FAILED (exit ${runLint.exit_code}) after applying 02-fix.patch`,
-          repro_exit_code: runRepro.exit_code,
-          fix_exit_code: runFix.exit_code,
-          ...(suiteExit !== null ? { suite_exit_code: suiteExit } : {}),
-          lint_exit_code: runLint.exit_code,
-          duration_ms: Date.now() - started,
-          verifier_log: logs.join("\n\n"),
-          repro_files: reproFiles,
-          fix_files: fixFiles,
-        };
-      }
-    }
-
-    // 6c. GATE 5 (optional): Re-run Spock DST verification against Commit 2 -> MUST PASS
     let dstVerifyExit = null;
-    if (typeof dst_verify_cmd === "string" && dst_verify_cmd.trim()) {
-      const gate5Env = makeSanitizedEnv(jobDir, vendorDir, "gate5");
-      const runDst = await shWith(dst_verify_cmd, gate5Env);
-      dstVerifyExit = runDst.exit_code;
-      log(`=== GATE 5: dst_verify_cmd (exit ${runDst.exit_code}, ${runDst.elapsed_ms}ms) ===\n${runDst.stdout}${runDst.stderr}`.trim());
-      rmSync(gate5Env.HOME, { recursive: true, force: true });
-      rmSync(gate5Env.TMPDIR, { recursive: true, force: true });
-      if (runDst.exit_code !== 0) {
+    try {
+      runFix = await shIn(gate2Prep.dir, repro_cmd, gate2Env);
+      log(`=== GATE 2: repro_cmd after Commit 2 (exit ${runFix.exit_code}, ${runFix.elapsed_ms}ms) ===\n${runFix.stdout}${runFix.stderr}`.trim());
+      if (timed.signal.aborted) {
         return {
           verified: false,
-          rejection_reason: `Gate 5 failed: dst_verify_cmd FAILED (exit ${runDst.exit_code}) after applying 02-fix.patch`,
+          rejection_reason: "Gate 2 timed out or was aborted",
           repro_exit_code: runRepro.exit_code,
           fix_exit_code: runFix.exit_code,
-          ...(suiteExit !== null ? { suite_exit_code: suiteExit } : {}),
-          ...(lintExit !== null ? { lint_exit_code: lintExit } : {}),
-          dst_verify_exit_code: runDst.exit_code,
           duration_ms: Date.now() - started,
           verifier_log: logs.join("\n\n"),
           repro_files: reproFiles,
           fix_files: fixFiles,
         };
       }
+      if (runFix.exit_code !== 0) {
+        return {
+          verified: false,
+          rejection_reason: `Gate 2 failed: repro_cmd still FAILED (exit ${runFix.exit_code}) after applying 02-fix.patch`,
+          repro_exit_code: runRepro.exit_code,
+          fix_exit_code: runFix.exit_code,
+          duration_ms: Date.now() - started,
+          verifier_log: logs.join("\n\n"),
+          repro_files: reproFiles,
+          fix_files: fixFiles,
+        };
+      }
+
+      // 3. GATE 3 (optional): Run upstream suite_cmd -> MUST PASS (exit 0)
+      if (typeof suite_cmd === "string" && suite_cmd.trim()) {
+        const runSuite = await shIn(gate2Prep.dir, suite_cmd, gate2Env);
+        suiteExit = runSuite.exit_code;
+        log(`=== GATE 3: suite_cmd (exit ${runSuite.exit_code}, ${runSuite.elapsed_ms}ms) ===\n${runSuite.stdout}${runSuite.stderr}`.trim());
+        if (timed.signal.aborted || runSuite.exit_code !== 0) {
+          return {
+            verified: false,
+            rejection_reason: timed.signal.aborted
+              ? "Gate 3 timed out or was aborted"
+              : `Gate 3 failed: suite_cmd FAILED (exit ${runSuite.exit_code}) after applying 02-fix.patch`,
+            repro_exit_code: runRepro.exit_code,
+            fix_exit_code: runFix.exit_code,
+            suite_exit_code: runSuite.exit_code,
+            duration_ms: Date.now() - started,
+            verifier_log: logs.join("\n\n"),
+            repro_files: reproFiles,
+            fix_files: fixFiles,
+          };
+        }
+      }
+
+      // 4. GATE 4 (optional): Run repo lint / format check -> MUST PASS
+      if (typeof lint_cmd === "string" && lint_cmd.trim()) {
+        const runLint = await shIn(gate2Prep.dir, lint_cmd, gate2Env);
+        lintExit = runLint.exit_code;
+        log(`=== GATE 4: lint_cmd (exit ${runLint.exit_code}, ${runLint.elapsed_ms}ms) ===\n${runLint.stdout}${runLint.stderr}`.trim());
+        if (timed.signal.aborted || runLint.exit_code !== 0) {
+          return {
+            verified: false,
+            rejection_reason: timed.signal.aborted
+              ? "Gate 4 timed out or was aborted"
+              : `Gate 4 failed: lint_cmd FAILED (exit ${runLint.exit_code}) after applying 02-fix.patch`,
+            repro_exit_code: runRepro.exit_code,
+            fix_exit_code: runFix.exit_code,
+            ...(suiteExit !== null ? { suite_exit_code: suiteExit } : {}),
+            lint_exit_code: runLint.exit_code,
+            duration_ms: Date.now() - started,
+            verifier_log: logs.join("\n\n"),
+            repro_files: reproFiles,
+            fix_files: fixFiles,
+          };
+        }
+      }
+
+      // 5. GATE 5 (optional): Re-run Spock DST verification against Commit 2 -> MUST PASS
+      if (typeof dst_verify_cmd === "string" && dst_verify_cmd.trim()) {
+        const gate5Env = makeSanitizedEnv(jobDir, vendorDir, "gate5");
+        let runDst;
+        try {
+          runDst = await shIn(gate2Prep.dir, dst_verify_cmd, gate5Env);
+          dstVerifyExit = runDst.exit_code;
+          log(`=== GATE 5: dst_verify_cmd (exit ${runDst.exit_code}, ${runDst.elapsed_ms}ms) ===\n${runDst.stdout}${runDst.stderr}`.trim());
+        } finally {
+          rmSync(gate5Env.HOME, { recursive: true, force: true });
+          rmSync(gate5Env.TMPDIR, { recursive: true, force: true });
+        }
+        if (timed.signal.aborted || runDst.exit_code !== 0) {
+          return {
+            verified: false,
+            rejection_reason: timed.signal.aborted
+              ? "Gate 5 timed out or was aborted"
+              : `Gate 5 failed: dst_verify_cmd FAILED (exit ${runDst.exit_code}) after applying 02-fix.patch`,
+            repro_exit_code: runRepro.exit_code,
+            fix_exit_code: runFix.exit_code,
+            ...(suiteExit !== null ? { suite_exit_code: suiteExit } : {}),
+            ...(lintExit !== null ? { lint_exit_code: lintExit } : {}),
+            dst_verify_exit_code: runDst.exit_code,
+            duration_ms: Date.now() - started,
+            verifier_log: logs.join("\n\n"),
+            repro_files: reproFiles,
+            fix_files: fixFiles,
+          };
+        }
+      }
+    } finally {
+      rmSync(gate2Prep.dir, { recursive: true, force: true });
+      rmSync(gate2Env.HOME, { recursive: true, force: true });
+      rmSync(gate2Env.TMPDIR, { recursive: true, force: true });
     }
 
-    // 7. Create self-contained 3-commit git bundle (base -> 01-repro -> 02-fix)
-    //    so the Worker can push directly into an empty Cloudflare Artifacts repo
-    //    (`spock-findings`) without needing external network access in this sandbox.
-    await git(["branch", "-f", "base", baseRev]);
-    await git(["branch", "-f", "repro", "HEAD~1"]);
-    await git(["branch", "-f", "main", "HEAD"]);
-    const bundlePath = join(jobDir, "branch.bundle");
-    const bundleRefs = ["refs/heads/base", "refs/heads/repro", "refs/heads/main"];
-    if (!["base", "repro", "main"].includes(bug_slug)) {
-      bundleRefs.push(`refs/heads/${bug_slug}`);
+    // 6. Build the final self-contained 3-commit git repo and branch.bundle in a CLEAN staging
+    //    directory that NEVER executed any untrusted repro_cmd/suite_cmd/lint_cmd/dst_verify_cmd.
+    const bundlePrep = await prepareFreshRepo("bundle-repo", true, false);
+    if (bundlePrep.rejection) {
+      throw new HttpError(500, `clean bundle staging failed: ${bundlePrep.rejection}`);
     }
-    const bnd = await git(["bundle", "create", bundlePath, ...bundleRefs]);
+    for (const branchArgs of [
+      ["branch", "-f", "base", bundlePrep.baseRev],
+      ["branch", "-f", "repro", "HEAD~1"],
+      ["branch", "-f", "main", "HEAD"],
+    ]) {
+      const brRes = await bundlePrep.git(branchArgs);
+      if (brRes.exit_code !== 0) {
+        throw new HttpError(500, `git ${branchArgs.join(" ")} failed: ${brRes.stderr || brRes.stdout}`);
+      }
+    }
+    const bundlePath = join(jobDir, "branch.bundle");
+    const bundleRefs = ["refs/heads/base", "refs/heads/repro", "refs/heads/main", `refs/heads/${bug_slug}`];
+    const bnd = await bundlePrep.git(["bundle", "create", bundlePath, ...bundleRefs]);
     if (bnd.exit_code !== 0 || !existsSync(bundlePath)) {
       throw new HttpError(500, `git bundle create failed: ${bnd.stderr || bnd.stdout}`);
     }
@@ -830,11 +991,53 @@ async function handleVerify(req, signal) {
   }
 }
 
+const exploreCacheLastAccess = new Map();
+
+function evictExploreCacheLru(cacheRoot, keepHash) {
+  let names;
+  try {
+    names = readdirSync(cacheRoot);
+  } catch {
+    return;
+  }
+  const entries = [];
+  for (const name of names) {
+    if (!HEX_SHA256.test(name)) continue;
+    const full = join(cacheRoot, name);
+    try {
+      const st = statSync(full);
+      if (!st.isDirectory()) continue;
+      entries.push({
+        name,
+        full,
+        lastUsed: exploreCacheLastAccess.get(name) ?? st.mtimeMs,
+      });
+    } catch {
+      // ignore
+    }
+  }
+  if (entries.length <= MAX_EXPLORE_CACHE_ENTRIES) return;
+  entries.sort((a, b) => a.lastUsed - b.lastUsed);
+  let remaining = entries.length;
+  for (const e of entries) {
+    if (remaining <= MAX_EXPLORE_CACHE_ENTRIES) break;
+    if (e.name === keepHash) continue;
+    try {
+      rmSync(e.full, { recursive: true, force: true });
+      exploreCacheLastAccess.delete(e.name);
+      remaining -= 1;
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function ensureReadOnlyExploreTree(repoHash) {
   const cacheRoot = join(WORK_DIR, "explore-cache");
   const targetDir = join(cacheRoot, repoHash);
   const doneMarker = join(targetDir, ".spock-extracted");
   if (existsSync(doneMarker)) {
+    exploreCacheLastAccess.set(repoHash, Date.now());
     return targetDir;
   }
   mkdirSync(cacheRoot, { recursive: true });
@@ -849,6 +1052,8 @@ function ensureReadOnlyExploreTree(repoHash) {
       if (!existsSync(doneMarker)) throw new HttpError(500, "failed to populate explore cache");
       rmSync(stageDir, { recursive: true, force: true });
     }
+    exploreCacheLastAccess.set(repoHash, Date.now());
+    evictExploreCacheLru(cacheRoot, repoHash);
     return targetDir;
   } catch (err) {
     rmSync(stageDir, { recursive: true, force: true });

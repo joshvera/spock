@@ -38,8 +38,11 @@ export function evaluatePublishEligibility(
 ): PublishEligibilityResult {
   const reasons: string[] = [];
 
-  if (finding.status !== "verified" && finding.status !== "review") {
-    reasons.push(`finding status is '${finding.status}' (must be 'verified')`);
+  const isVerified =
+    finding.status === "verified" ||
+    (finding.status === "review" && typeof finding.verifiedAt === "number" && finding.verifiedAt > 0);
+  if (!isVerified) {
+    reasons.push(`finding status is '${finding.status}' (must be 'verified' or reviewed with verifiedAt)`);
   }
   const patchCheck = validateTwoCommitPatches(
     reproPatch,
@@ -52,7 +55,7 @@ export function evaluatePublishEligibility(
   if (!patchCheck.ok) {
     reasons.push(`2-commit patch policy failed: ${patchCheck.reason}`);
   }
-  if (reasons.length > 0) {
+  if (reasons.length > 0 || !patchCheck.ok) {
     return { allowPublicPr: false, recommendedRoute: "blocked", reasons };
   }
 
@@ -69,7 +72,7 @@ export function evaluatePublishEligibility(
       ],
     };
   }
-  if (triage.disclosurePath !== "public_pr") {
+  if (triage.disclosurePath !== "public_pr" || (triage.isSecurityConcern && !triage.overriddenBy)) {
     return {
       allowPublicPr: false,
       recommendedRoute: "private_advisory",
@@ -79,10 +82,11 @@ export function evaluatePublishEligibility(
     };
   }
 
-  // Static belt-and-suspenders guard (honored unless an operator explicitly overrode disclosure_path).
+  // Static belt-and-suspenders guard on BOTH fix & repro files and patches (honored unless overridden).
+  const allTouchedFiles = [...patchCheck.fixFiles, ...patchCheck.reproFiles];
   const staticGuard = inspectPatchSecurityBeltAndSuspenders(
-    finding.fixFiles,
-    fixPatch,
+    allTouchedFiles,
+    `${fixPatch}\n${reproPatch}`,
     reportMd,
     finding.title,
   );
@@ -181,17 +185,23 @@ export async function publishFindingToGithub(opts: {
   let issueNumber: number | undefined;
   let issueUrl: string | undefined;
   if (opts.openIssueFirst) {
-    const issue = await createGithubIssue(
-      opts.token,
-      opts.finding.repo,
-      {
-        title: opts.finding.title,
-        body: `${opts.reportMd.trim()}\n\n---\nFound and verified with [Spock](${SPOCK_CANONICAL_URL}).`,
-      },
-      opts.fetchImpl,
-    );
-    issueNumber = issue.number;
-    issueUrl = issue.htmlUrl;
+    if (opts.finding.githubIssueUrl) {
+      issueUrl = opts.finding.githubIssueUrl;
+      const m = /\/issues\/(\d+)(?:[/?#]|$)/.exec(opts.finding.githubIssueUrl);
+      if (m) issueNumber = Number(m[1]);
+    } else {
+      const issue = await createGithubIssue(
+        opts.token,
+        opts.finding.repo,
+        {
+          title: opts.finding.title,
+          body: `${opts.reportMd.trim()}\n\n---\nFound and verified with [Spock](${SPOCK_CANONICAL_URL}).`,
+        },
+        opts.fetchImpl,
+      );
+      issueNumber = issue.number;
+      issueUrl = issue.htmlUrl;
+    }
   }
 
   const branchName = `fix/${opts.finding.bugSlug.slice(0, 60)}`;
@@ -204,12 +214,15 @@ export async function publishFindingToGithub(opts: {
     issueNumber,
   });
 
+  const trimmedTitle = opts.finding.title.trim();
+  const prTitle = /^fix(?:\([^)]*\))?:/i.test(trimmedTitle) ? trimmedTitle : `fix: ${trimmedTitle}`;
+
   const pr = await createTwoCommitBranchAndPr(opts.token, opts.finding.repo, {
     baseSha: opts.finding.baseSha,
     baseBranch: opts.baseBranch,
     branchName,
     bugSlug: opts.finding.bugSlug,
-    title: `fix: ${opts.finding.title}`,
+    title: prTitle,
     reproPatch: opts.reproPatch,
     fixPatch: opts.fixPatch,
     prBody,

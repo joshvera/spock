@@ -19,6 +19,7 @@ import {
 } from "@phosphor-icons/react";
 import { useEffect, useMemo, useState } from "react";
 import { DiffViewer, diffStats } from "./DiffViewer.tsx";
+import { GITHUB_HOSTS, safeHttpsUrl } from "./helpers.ts";
 import { LangIcon } from "./LangIcon.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { SpockSelect } from "./SpockSelect.tsx";
@@ -621,6 +622,8 @@ export function FindingsTab({
   }
 
   const active = detail?.finding ?? selected;
+  const safeGhsaUrl = safeHttpsUrl(active?.ghsaUrl, GITHUB_HOSTS);
+  const safePrUrl = safeHttpsUrl(active?.prUrl, GITHUB_HOSTS);
   const reproStats = useMemo(() => diffStats(detail?.repro_patch ?? ""), [detail?.repro_patch]);
   const fixStats = useMemo(() => diffStats(detail?.fix_patch ?? ""), [detail?.fix_patch]);
   const totalAdd = reproStats.additions + fixStats.additions;
@@ -926,9 +929,9 @@ export function FindingsTab({
                           : "Create Private GHSA"}
                     </Button>
                   )}
-                {active.ghsaUrl && (
+                {safeGhsaUrl && (
                   <a
-                    href={active.ghsaUrl}
+                    href={safeGhsaUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 h-7 px-2.5 rounded border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 text-[11px] font-mono text-rose-700 dark:text-rose-300 hover:underline"
@@ -937,9 +940,9 @@ export function FindingsTab({
                     <span>{active.ghsaId ?? "GHSA"}</span>
                   </a>
                 )}
-                {active.prUrl && (
+                {safePrUrl && (
                   <a
-                    href={active.prUrl}
+                    href={safePrUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 h-7 px-2.5 rounded border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-[11px] font-mono text-emerald-700 dark:text-emerald-300 hover:underline"

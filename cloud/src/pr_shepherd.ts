@@ -11,10 +11,11 @@
 
 import type { GithubPrFeedbackSnapshot } from "./github_app.ts";
 import { inspectPatchSecurityBeltAndSuspenders } from "./repo_vetting.ts";
-import { parseUnifiedDiff } from "./verifier.ts";
+import { findSpockReferenceInAddedLines, parseUnifiedDiff } from "./verifier.ts";
 
 export const MAX_SHEPHERD_ITERATIONS = 3;
 export const SHEPHERD_MAX_WATCH_MS = 24 * 60 * 60 * 1000;
+export const SHEPHERD_FIXING_STALE_MS = 5 * 60 * 1000;
 export const SHEPHERD_POLL_SCHEDULE_MS: readonly number[] = [
   2 * 60_000,
   5 * 60_000,
@@ -70,6 +71,7 @@ export interface PrShepherdState {
   readonly branchName: string;
   readonly headSha: string;
   readonly status: "watching" | "fixing" | "pr_ready" | "needs_human" | "merged" | "closed";
+  readonly fixingStartedAt?: number;
   readonly iterations: number;
   readonly pollAttempt: number;
   readonly handledItemIds: readonly string[];
@@ -145,6 +147,33 @@ export function classifyPrFeedbackItems(
   readonly checksAllGreen: boolean;
 } {
   const actionable: ActionablePrFeedbackItem[] = [];
+
+  // 0. Pull request reviews (CHANGES_REQUESTED and non-empty COMMENTED reviews).
+  for (const r of snapshot.reviews) {
+    const author = r.author.toLowerCase();
+    if (SELF_AUTHORS.has(author)) continue;
+    const itemId = `rv:${r.id}`;
+    if (handledIds.has(itemId)) continue;
+    const reviewState = (r.state ?? "").toUpperCase();
+    const body = (r.body ?? "").trim();
+    if (reviewState !== "CHANGES_REQUESTED" && !(reviewState === "COMMENTED" && body.length > 0)) {
+      continue;
+    }
+    if (reviewState === "COMMENTED") {
+      if (NOISE_COMMENT_RE.test(body)) continue;
+      if (/^(?:lgtm|looks good|nice catch|thanks|👍)[\s!.]*$/i.test(body)) continue;
+    }
+    const kind: PrFeedbackKind =
+      KNOWN_REVIEW_BOTS.has(author) || isBotLogin(author)
+        ? "bot_code_review"
+        : "maintainer_comment";
+    actionable.push({
+      id: itemId,
+      kind,
+      source: r.author,
+      summary: (body || "Review requested changes.").slice(0, 1200),
+    });
+  }
 
   // 1. Inline code review comments (Codex, CodeRabbit, human maintainers).
   for (const c of snapshot.reviewComments) {
@@ -242,6 +271,7 @@ export function classifyPrFeedbackItems(
 export class PrShepherdCore {
   private readonly deps: PrShepherdDeps;
   private readonly now: () => number;
+  private stepInFlight = false;
 
   constructor(deps: PrShepherdDeps) {
     this.deps = deps;
@@ -294,6 +324,18 @@ export class PrShepherdCore {
 
   /** Run one feedback inspection + bounded auto-fix pass (invoked by webhook OR alarm). */
   async step(reason = "poll"): Promise<PrShepherdState | null> {
+    if (this.stepInFlight) {
+      return this.getState();
+    }
+    this.stepInFlight = true;
+    try {
+      return await this.runStepSerialized(reason);
+    } finally {
+      this.stepInFlight = false;
+    }
+  }
+
+  private async runStepSerialized(reason: string): Promise<PrShepherdState | null> {
     let state = await this.getState();
     if (!state) return null;
     if (state.status === "merged" || state.status === "closed" || state.status === "needs_human") {
@@ -302,22 +344,57 @@ export class PrShepherdCore {
     }
 
     const t = this.now();
+    // Persistent "fixing" lock prevents overlapping webhook/alarm runs across isolate restarts,
+    // with automatic stale-lock recovery after SHEPHERD_FIXING_STALE_MS.
+    if (state.status === "fixing") {
+      const lockAge = t - (state.fixingStartedAt ?? state.updatedAt);
+      if (lockAge < SHEPHERD_FIXING_STALE_MS) {
+        return state;
+      }
+      state = {
+        ...state,
+        status: "watching",
+        fixingStartedAt: undefined,
+        updatedAt: t,
+        lastSummary: "Recovered stale fixing lock; resuming PR watch.",
+      };
+      await this.save(state);
+    }
+
     if (t - state.startedAt > SHEPHERD_MAX_WATCH_MS) {
       await this.deps.storage.deleteAlarm();
       return this.save({
         ...state,
         status: "pr_ready",
+        fixingStartedAt: undefined,
         updatedAt: t,
         lastSummary: "24h automated watch window completed.",
       });
     }
 
-    const snapshot = await this.deps.fetchFeedback(state.repo, state.prNumber);
+    let snapshot: GithubPrFeedbackSnapshot;
+    try {
+      snapshot = await this.deps.fetchFeedback(state.repo, state.prNumber);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const nextAttempt = state.pollAttempt + 1;
+      await this.deps.storage.setAlarm(t + this.nextPollDelayMs(nextAttempt));
+      return this.save({
+        ...state,
+        status: "watching",
+        fixingStartedAt: undefined,
+        pollAttempt: nextAttempt,
+        updatedAt: t,
+        lastSummary: `Transient feedback fetch error (retrying): ${msg.slice(0, 200)}`,
+      });
+    }
+
     if (snapshot.merged) {
       await this.deps.storage.deleteAlarm();
       return this.save({
         ...state,
         status: "merged",
+        fixingStartedAt: undefined,
         headSha: snapshot.headSha,
         updatedAt: t,
         lastSummary: "PR merged.",
@@ -328,6 +405,7 @@ export class PrShepherdCore {
       return this.save({
         ...state,
         status: "closed",
+        fixingStartedAt: undefined,
         headSha: snapshot.headSha,
         updatedAt: t,
         lastSummary: "PR closed.",
@@ -343,6 +421,7 @@ export class PrShepherdCore {
         return this.save({
           ...state,
           status: "pr_ready",
+          fixingStartedAt: undefined,
           headSha: snapshot.headSha,
           updatedAt: t,
           lastSummary: `All ${snapshot.checkRuns.length} CI checks green; zero unresolved bot comments (${reason}).`,
@@ -352,6 +431,8 @@ export class PrShepherdCore {
       await this.deps.storage.setAlarm(t + this.nextPollDelayMs(nextAttempt));
       return this.save({
         ...state,
+        status: "watching",
+        fixingStartedAt: undefined,
         headSha: snapshot.headSha,
         pollAttempt: nextAttempt,
         updatedAt: t,
@@ -367,32 +448,58 @@ export class PrShepherdCore {
       return this.save({
         ...state,
         status: "needs_human",
+        fixingStartedAt: undefined,
         headSha: snapshot.headSha,
         updatedAt: t,
         lastSummary: `Reached max ${MAX_SHEPHERD_ITERATIONS} automated follow-up rounds with ${actionable.length} new feedback item(s); escalated to operator.`,
       });
     }
 
-    // Pause for human review if a human maintainer commented directly (bots are handled autonomously).
+    // ALWAYS pause for human review whenever a human maintainer commented/requested changes,
+    // regardless of whether bots also commented in the same snapshot.
     const humanComments = actionable.filter((i) => i.kind === "maintainer_comment");
-    const botItems = actionable.filter((i) => i.kind !== "maintainer_comment");
-    if (humanComments.length > 0 && botItems.length === 0) {
+    if (humanComments.length > 0) {
       await this.deps.storage.deleteAlarm();
       return this.save({
         ...state,
         status: "needs_human",
+        fixingStartedAt: undefined,
         headSha: snapshot.headSha,
         updatedAt: t,
         lastSummary: `Maintainer ${humanComments[0].source} commented; paused automated loop for human review.`,
       });
     }
 
-    const targetItems = botItems.length > 0 ? botItems : actionable;
-    const outcome = await this.deps.proposeAndVerifyFollowup({
-      state,
-      items: targetItems,
-      snapshot,
+    // Acquire persistent "fixing" lock before proposing/verifying/pushing.
+    state = await this.save({
+      ...state,
+      status: "fixing",
+      fixingStartedAt: t,
+      headSha: snapshot.headSha,
+      updatedAt: t,
     });
+
+    const targetItems = actionable;
+    let outcome: Awaited<ReturnType<PrShepherdDeps["proposeAndVerifyFollowup"]>>;
+    try {
+      outcome = await this.deps.proposeAndVerifyFollowup({
+        state,
+        items: targetItems,
+        snapshot,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const nextAttempt = state.pollAttempt + 1;
+      await this.deps.storage.setAlarm(this.now() + this.nextPollDelayMs(nextAttempt));
+      return this.save({
+        ...state,
+        status: "watching",
+        fixingStartedAt: undefined,
+        pollAttempt: nextAttempt,
+        updatedAt: this.now(),
+        lastSummary: `Follow-up proposal error (will retry): ${msg.slice(0, 200)}`,
+      });
+    }
 
     const nextHandled = Array.from(new Set([...state.handledItemIds, ...targetItems.map((i) => i.id)]));
 
@@ -401,30 +508,55 @@ export class PrShepherdCore {
       return this.save({
         ...state,
         status: "needs_human",
+        fixingStartedAt: undefined,
         headSha: snapshot.headSha,
         handledItemIds: nextHandled,
-        updatedAt: t,
+        updatedAt: this.now(),
         lastSummary: `Escalated: ${outcome.reason}`,
       });
     }
 
     if (outcome.action === "reply_only") {
-      await this.deps.reply(state.repo, state.prNumber, outcome.replyBody, outcome.replyToCommentId);
       const nextAttempt = state.pollAttempt + 1;
-      await this.deps.storage.setAlarm(t + this.nextPollDelayMs(nextAttempt));
-      return this.save({
+      const saved = await this.save({
         ...state,
+        status: "watching",
+        fixingStartedAt: undefined,
         headSha: snapshot.headSha,
         iterations: state.iterations + 1,
         pollAttempt: nextAttempt,
         handledItemIds: nextHandled,
-        updatedAt: t,
+        updatedAt: this.now(),
         lastSummary: `Replied to ${targetItems[0].source} without modifying code.`,
       });
+      await this.deps.storage.setAlarm(this.now() + this.nextPollDelayMs(nextAttempt));
+      try {
+        await this.deps.reply(state.repo, state.prNumber, outcome.replyBody, outcome.replyToCommentId);
+      } catch {
+        // Best-effort reply; state already persisted to avoid retry storms.
+      }
+      return saved;
     }
 
-    // Security belt-and-suspenders check before pushing ANY follow-up patch to a public PR!
+    // Full patch policy + security belt-and-suspenders check before pushing ANY follow-up patch!
     const parsedFollowup = parseUnifiedDiff(outcome.patchText);
+    const patchPolicyViolations: string[] = [];
+    if (parsedFollowup.invalidPath) {
+      patchPolicyViolations.push(`disallowed path: ${parsedFollowup.invalidPath}`);
+    }
+    if (parsedFollowup.hasSymlinkMode) {
+      patchPolicyViolations.push("symlink mode 120000 is forbidden");
+    }
+    if (parsedFollowup.hasBinaryPatch) {
+      patchPolicyViolations.push("binary patches are forbidden");
+    }
+    if (parsedFollowup.files.length === 0) {
+      patchPolicyViolations.push("follow-up patch touched no files");
+    }
+    const spockRef = findSpockReferenceInAddedLines(parsedFollowup.addedLines);
+    if (spockRef) {
+      patchPolicyViolations.push(`Spock reference forbidden in PR diff: ${spockRef}`);
+    }
     const secCheck = inspectPatchSecurityBeltAndSuspenders(
       parsedFollowup.files,
       outcome.patchText,
@@ -432,40 +564,70 @@ export class PrShepherdCore {
       outcome.commitMessage,
     );
     if (!secCheck.allowPublicWrite) {
+      patchPolicyViolations.push(...secCheck.reasons);
+    }
+    if (patchPolicyViolations.length > 0) {
       await this.deps.storage.deleteAlarm();
       return this.save({
         ...state,
         status: "needs_human",
+        fixingStartedAt: undefined,
         headSha: snapshot.headSha,
         handledItemIds: nextHandled,
-        updatedAt: t,
-        lastSummary: `Blocked follow-up push (security/workflow guard): ${secCheck.reasons.join("; ")}`,
+        updatedAt: this.now(),
+        lastSummary: `Blocked follow-up push (patch/security policy): ${patchPolicyViolations.join("; ")}`,
       });
     }
 
-    const pushed = await this.deps.pushCommit(
-      state.repo,
-      state.branchName,
-      snapshot.headSha,
-      outcome.patchText,
-      outcome.commitMessage,
-    );
-    await this.deps.reply(
-      state.repo,
-      state.prNumber,
-      `${outcome.replyBody}\n\nVerified in commit \`${pushed.commitSha.slice(0, 12)}\`.`,
-      outcome.replyToCommentId,
-    );
-    await this.deps.storage.setAlarm(t + this.nextPollDelayMs(0));
-    return this.save({
+    let pushed: { commitSha: string };
+    try {
+      pushed = await this.deps.pushCommit(
+        state.repo,
+        state.branchName,
+        snapshot.headSha,
+        outcome.patchText,
+        outcome.commitMessage,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const nextAttempt = state.pollAttempt + 1;
+      await this.deps.storage.setAlarm(this.now() + this.nextPollDelayMs(nextAttempt));
+      return this.save({
+        ...state,
+        status: "watching",
+        fixingStartedAt: undefined,
+        pollAttempt: nextAttempt,
+        updatedAt: this.now(),
+        lastSummary: `Follow-up push failed (will retry): ${msg.slice(0, 200)}`,
+      });
+    }
+
+    // Persist headSha, iterations, and handledItemIds IMMEDIATELY after pushCommit succeeds!
+    const afterPush = await this.save({
       ...state,
       status: "watching",
+      fixingStartedAt: undefined,
       headSha: pushed.commitSha,
       iterations: state.iterations + 1,
       pollAttempt: 0,
       handledItemIds: nextHandled,
-      updatedAt: t,
+      updatedAt: this.now(),
       lastSummary: `Pushed verified follow-up ${pushed.commitSha.slice(0, 12)} addressing ${targetItems.map((i) => i.source).join(", ")}.`,
     });
+    await this.deps.storage.setAlarm(this.now() + this.nextPollDelayMs(0));
+
+    // Run reply() best-effort so a comment API failure NEVER causes duplicate-push storms.
+    try {
+      await this.deps.reply(
+        state.repo,
+        state.prNumber,
+        `${outcome.replyBody}\n\nVerified in commit \`${pushed.commitSha.slice(0, 12)}\`.`,
+        outcome.replyToCommentId,
+      );
+    } catch {
+      // Non-fatal: commit is already pushed and recorded.
+    }
+
+    return afterPush;
   }
 }

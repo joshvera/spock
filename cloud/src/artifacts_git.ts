@@ -177,20 +177,32 @@ export function buildReceivePackBody(
   return body;
 }
 
-/** Parse pkt-line ref advertisement from `GET <remote>/info/refs?service=git-receive-pack`. */
-export function parseInfoRefs(body: string): Map<string, string> {
-  const refs = new Map<string, string>();
+function decodePktLines(input: Uint8Array | string): Uint8Array[] {
+  const bytes = typeof input === "string" ? new TextEncoder().encode(input) : input;
+  const td = new TextDecoder();
+  const payloads: Uint8Array[] = [];
   let i = 0;
-  while (i + 4 <= body.length) {
-    const lenHex = body.slice(i, i + 4);
-    if (lenHex === "0000") {
+  while (i + 4 <= bytes.byteLength) {
+    const lenHex = td.decode(bytes.subarray(i, i + 4));
+    if (!/^[0-9a-f]{4}$/i.test(lenHex)) break;
+    if (lenHex === "0000" || lenHex === "0001" || lenHex === "0002") {
       i += 4;
       continue;
     }
     const len = parseInt(lenHex, 16);
-    if (!Number.isFinite(len) || len < 4 || i + len > body.length) break;
-    const line = body.slice(i + 4, i + len);
+    if (!Number.isFinite(len) || len < 4 || i + len > bytes.byteLength) break;
+    payloads.push(bytes.subarray(i + 4, i + len));
     i += len;
+  }
+  return payloads;
+}
+
+/** Parse pkt-line ref advertisement from `GET <remote>/info/refs?service=git-receive-pack` using byte lengths. */
+export function parseInfoRefs(body: Uint8Array | string): Map<string, string> {
+  const refs = new Map<string, string>();
+  const td = new TextDecoder();
+  for (const chunk of decodePktLines(body)) {
+    const line = td.decode(chunk);
     if (line.startsWith("#")) continue;
     const nul = line.indexOf("\0");
     const clean = (nul >= 0 ? line.slice(0, nul) : line).trim();
@@ -206,9 +218,72 @@ export function parseInfoRefs(body: string): Map<string, string> {
   return refs;
 }
 
+export interface ReceivePackStatus {
+  readonly unpackOk: boolean;
+  readonly unpackError?: string;
+  readonly okRefs: readonly string[];
+  readonly ngRefs: ReadonlyArray<{ readonly ref: string; readonly reason: string }>;
+}
+
+/** Parse `git-receive-pack` pkt-line report-status response using byte lengths (supports plain & sideband-1). */
+export function parseReceivePackResponse(body: Uint8Array | string): ReceivePackStatus {
+  const td = new TextDecoder();
+  let unpackOk = false;
+  let unpackError: string | undefined;
+  const okRefs = new Set<string>();
+  const ngRefs: Array<{ ref: string; reason: string }> = [];
+
+  const handleStatusLine = (rawLine: string) => {
+    const line = rawLine.replace(/\r?\n$/, "");
+    if (line === "unpack ok") {
+      unpackOk = true;
+    } else if (line.startsWith("unpack ")) {
+      unpackError = line;
+    } else if (line.startsWith("ok ")) {
+      const ref = line.slice(3).trim();
+      if (ref) okRefs.add(ref);
+    } else if (line.startsWith("ng ")) {
+      const rest = line.slice(3);
+      const sp = rest.indexOf(" ");
+      const ref = (sp >= 0 ? rest.slice(0, sp) : rest).trim();
+      const reason = sp >= 0 ? rest.slice(sp + 1).trim() : "rejected";
+      ngRefs.push({ ref, reason });
+    }
+  };
+
+  for (const chunk of decodePktLines(body)) {
+    if (chunk.byteLength === 0) continue;
+    // Sideband channel 1 carries nested pkt-lines; channels 2/3 carry progress/error messages.
+    if (chunk[0] === 1 && chunk.byteLength > 1) {
+      const inner = decodePktLines(chunk.subarray(1));
+      if (inner.length > 0) {
+        for (const innerChunk of inner) {
+          handleStatusLine(td.decode(innerChunk));
+        }
+      } else {
+        for (const l of td.decode(chunk.subarray(1)).split(/\r?\n/)) {
+          handleStatusLine(l);
+        }
+      }
+      continue;
+    }
+    if (chunk[0] === 2 || chunk[0] === 3) {
+      continue;
+    }
+    handleStatusLine(td.decode(chunk));
+  }
+
+  return {
+    unpackOk,
+    ...(unpackError ? { unpackError } : {}),
+    okRefs: Array.from(okRefs),
+    ngRefs,
+  };
+}
+
 export function buildAuthenticatedCloneUrl(remote: string, tokenPlaintext: string): string {
   // Artifacts tokens have format `art_v2_...?expires=<unix>`. Basic auth password uses the secret before `?expires=`.
-  const secret = tokenPlaintext.split("?expires=")[0];
+  const secret = encodeURIComponent(tokenPlaintext.split("?expires=")[0]);
   const stripped = remote.replace(/^https?:\/\//i, "");
   const proto = remote.toLowerCase().startsWith("http://") ? "http://" : "https://";
   return `${proto}x:${secret}@${stripped}`;
@@ -270,7 +345,7 @@ export async function pushFindingBundleToArtifacts(
     const txt = await advRes.text().catch(() => "");
     throw new Error(`Artifacts info/refs failed (HTTP ${advRes.status}): ${txt.slice(0, 200)}`);
   }
-  const existingRefs = parseInfoRefs(await advRes.text());
+  const existingRefs = parseInfoRefs(new Uint8Array(await advRes.arrayBuffer()));
 
   // Normalize refs: ensure `refs/heads/main` always exists (pointing to main or first ref).
   const refMap = new Map<string, string>();
@@ -302,14 +377,29 @@ export async function pushFindingBundleToArtifacts(
       },
       body: new Blob([body as unknown as BlobPart]),
     });
-    const pushText = await pushRes.text().catch(() => "");
+    const pushBytes = new Uint8Array(await pushRes.arrayBuffer());
+    const pushPreview = new TextDecoder().decode(pushBytes).slice(0, 300);
     if (!pushRes.ok) {
       throw new Error(
-        `Artifacts git-receive-pack failed (HTTP ${pushRes.status}): ${pushText.slice(0, 300)}`,
+        `Artifacts git-receive-pack failed (HTTP ${pushRes.status}): ${pushPreview}`,
       );
     }
-    if (!pushText.includes("unpack ok")) {
-      throw new Error(`Artifacts git-receive-pack did not confirm unpack ok: ${pushText.slice(0, 300)}`);
+    const status = parseReceivePackResponse(pushBytes);
+    if (!status.unpackOk) {
+      throw new Error(
+        `Artifacts git-receive-pack did not confirm unpack ok: ${status.unpackError ?? pushPreview}`,
+      );
+    }
+    if (status.ngRefs.length > 0) {
+      const detail = status.ngRefs.map((n) => `${n.ref} (${n.reason})`).join(", ");
+      throw new Error(`Artifacts git-receive-pack rejected ref update(s): ${detail}`);
+    }
+    const okSet = new Set(status.okRefs);
+    const missingRefs = updates.map((u) => u.ref).filter((r) => !okSet.has(r));
+    if (missingRefs.length > 0) {
+      throw new Error(
+        `Artifacts git-receive-pack did not confirm ok for ref(s): ${missingRefs.join(", ")}`,
+      );
     }
   }
 
@@ -364,6 +454,10 @@ export function severityToPriority(sev: FindingRecord["severity"]): string {
   }
 }
 
+function shellSingleQuote(value: string): string {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
 export function buildAgentReproPrompt(opts: {
   finding: FindingRecord;
   cloneUrl?: string | null;
@@ -380,9 +474,20 @@ export function buildAgentReproPrompt(opts: {
     `Verify and review this Spock DST bug finding and proposed fix:`,
     ``,
   ];
-  if (finding.securityTriage?.disclosurePath === "private_advisory") {
+  const triage = finding.securityTriage;
+  if (
+    !triage ||
+    triage.error ||
+    triage.isSecurityConcern ||
+    triage.disclosurePath !== "public_pr"
+  ) {
+    const reasonLabel = !triage
+      ? "Clef-2 triage pending"
+      : triage.error
+        ? `Clef-2 triage error: ${triage.error}`
+        : `Clef-2: \`${triage.vulnerabilityClass}\`, ${Math.round(triage.advisoryProbability * 100)}% private advisory`;
     lines.push(
-      `> **SECURITY DISCLOSURE WARNING (Clef-2: \`${finding.securityTriage.vulnerabilityClass}\`, ${Math.round(finding.securityTriage.advisoryProbability * 100)}% private advisory):**`,
+      `> **SECURITY DISCLOSURE WARNING (${reasonLabel}):**`,
       `> Do **NOT** open a public GitHub issue or public PR first. Disclose privately via a GitHub Security Advisory or the project's security contact.`,
       ``,
     );
@@ -409,8 +514,8 @@ export function buildAgentReproPrompt(opts: {
       `The repository contains 3 commits on \`main\`: \`base\` → \`repro\` (Commit 1: failing test) → \`main\` (Commit 2: minimal fix).`,
       ``,
       "```bash",
-      `git -c credential.helper= clone "${cloneUrl}" ${dirName}`,
-      `cd ${dirName}`,
+      `git -c credential.helper= clone ${shellSingleQuote(cloneUrl)} ${shellSingleQuote(dirName)}`,
+      `cd ${shellSingleQuote(dirName)}`,
       `git log --oneline -n 3`,
       "```",
       ``,
@@ -434,9 +539,9 @@ export function buildAgentReproPrompt(opts: {
       `### 1. Clone upstream and check out base commit`,
       ``,
       "```bash",
-      `git clone "${githubClone}" ${dirName}`,
-      `cd ${dirName}`,
-      `git checkout ${finding.baseSha}`,
+      `git clone ${shellSingleQuote(githubClone)} ${shellSingleQuote(dirName)}`,
+      `cd ${shellSingleQuote(dirName)}`,
+      `git checkout ${shellSingleQuote(finding.baseSha)}`,
       "```",
       ``,
       `### 2. Apply \`01-repro.patch\` and confirm it FAILS`,

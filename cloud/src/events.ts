@@ -4,6 +4,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { CampaignLogEntry } from "./campaign_agent.ts";
+import { isSameOriginWebSocket } from "./protocol.ts";
 import type {
   CampaignDefaults,
   CampaignRecord,
@@ -34,6 +35,12 @@ export class EventHub extends DurableObject {
 
     // WebSocket upgrade from authenticated browser clients.
     if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      if (!isSameOriginWebSocket(request)) {
+        return new Response(JSON.stringify({ error: "cross-origin WebSocket upgrade rejected" }), {
+          status: 403,
+          headers: { "content-type": "application/json; charset=utf-8" },
+        });
+      }
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);

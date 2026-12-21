@@ -519,3 +519,464 @@ fn p2p_mesh_end_to_end_cli_nodes_and_sharded_test() {
     node_1.shutdown();
     node_2.shutdown();
 }
+
+fn raw_http_exchange(addr: std::net::SocketAddr, request: &str) -> String {
+    use std::io::{Read as _, Write as _};
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect mesh");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[test]
+fn p2p_mesh_http_hardening_auth_before_body_health_and_limits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "spk_http_harden_secret";
+    let node = spawn_test_node(tmp.path(), "hardened-node", token, vec![], None, vec![]);
+    let addr = node.local_addr();
+    let url = node.advertise_url().to_owned();
+    let http = agent();
+
+    // 1. CLI-15: GET /health unauthenticated -> 200 with auth_required=true, authenticated=false.
+    let mut h_unauth = http.get(&format!("{url}/health")).call().unwrap();
+    assert_eq!(h_unauth.status().as_u16(), 200);
+    let h_unauth_v: Value =
+        serde_json::from_str(&h_unauth.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(h_unauth_v["auth_required"], true);
+    assert_eq!(h_unauth_v["authenticated"], false);
+
+    // 2. CLI-15: GET /health with valid Bearer -> 200 with authenticated=true.
+    let mut h_ok = http
+        .get(&format!("{url}/health"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap();
+    assert_eq!(h_ok.status().as_u16(), 200);
+    let h_ok_v: Value = serde_json::from_str(&h_ok.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(h_ok_v["auth_required"], true);
+    assert_eq!(h_ok_v["authenticated"], true);
+
+    // 3. CLI-15: GET /health with INVALID Bearer -> 401!
+    let h_bad = http
+        .get(&format!("{url}/health"))
+        .header("Authorization", "Bearer wrong-token")
+        .call()
+        .unwrap();
+    assert_eq!(h_bad.status().as_u16(), 401);
+
+    // 4. CLI-06: Auth MUST run BEFORE `100 Continue` and BEFORE reading/allocating body!
+    let unauth_continue = raw_http_exchange(
+        addr,
+        "POST /v1/artifacts/check HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 999999999\r\n\r\n",
+    );
+    assert!(
+        unauth_continue.starts_with("HTTP/1.1 401 "),
+        "expected immediate 401 without 100 Continue, got: {unauth_continue}"
+    );
+    assert!(
+        !unauth_continue.contains("100 Continue"),
+        "must not send 100 Continue before auth: {unauth_continue}"
+    );
+
+    // 5. CLI-06: Reject invalid Content-Length (400) and Transfer-Encoding: chunked (501).
+    let bad_cl = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /v1/artifacts/check HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: bogus\r\n\r\n"
+        ),
+    );
+    assert!(bad_cl.starts_with("HTTP/1.1 400 "), "expected 400 for invalid CL, got: {bad_cl}");
+
+    let chunked = raw_http_exchange(
+        addr,
+        &format!(
+            "POST /v1/artifacts/check HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ),
+    );
+    assert!(
+        chunked.starts_with("HTTP/1.1 501 "),
+        "expected 501 for chunked Transfer-Encoding, got: {chunked}"
+    );
+
+    // 6. CLI-06: Reject oversized request line (> 8 KiB) and oversized headers (> 64 KiB).
+    let long_path = "a".repeat(9 * 1024);
+    let long_line_resp =
+        raw_http_exchange(addr, &format!("GET /{long_path} HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    assert!(
+        long_line_resp.starts_with("HTTP/1.1 414 "),
+        "expected 414 for oversized request line, got: {long_line_resp}"
+    );
+
+    let big_hdr = "x".repeat(70 * 1024);
+    let big_hdr_resp = raw_http_exchange(
+        addr,
+        &format!("GET /health HTTP/1.1\r\nHost: localhost\r\nX-Pad: {big_hdr}\r\n\r\n"),
+    );
+    assert!(
+        big_hdr_resp.starts_with("HTTP/1.1 431 "),
+        "expected 431 for oversized headers, got: {big_hdr_resp}"
+    );
+
+    node.shutdown();
+}
+
+#[test]
+fn p2p_mesh_rejects_freeform_args_forwards_typed_flags_and_protects_cas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "spk_typed_flags";
+    let node = spawn_test_node(tmp.path(), "typed-box", token, vec![], None, vec![]);
+    let url = node.advertise_url().to_owned();
+    let http = agent();
+
+    let spec_hash = sha256_hex(COUNTER_SPEC);
+    let up = http
+        .post(&format!("{url}/v1/artifacts"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("x-spock-sha256", &spec_hash)
+        .send(COUNTER_SPEC)
+        .unwrap();
+    assert_eq!(up.status().as_u16(), 200);
+
+    // CLI-16: CAS blob must be read-only (0o444 on Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let cas_blob = tmp.path().join("cas-typed-box").join(&spec_hash);
+        let mode = fs::metadata(&cas_blob).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o444, "CAS blob must be read-only 0o444, got {:o}", mode);
+    }
+
+    // CLI-07: Free-form `args` must be rejected with 400!
+    let mut bad_args = http
+        .post(&format!("{url}/v1/check"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": [{ "path": "counter.spock", "hash": spec_hash, "kind": "spec" }],
+            "paths": ["counter.spock"],
+            "args": ["--cache-dir", "/tmp/pwn"]
+        }))
+        .unwrap();
+    assert_eq!(bad_args.status().as_u16(), 400);
+    let bad_txt = bad_args.body_mut().read_to_string().unwrap();
+    assert!(bad_txt.contains("args"), "err={bad_txt}");
+
+    // CLI-07: Invalid `solver` must be rejected with 400!
+    let bad_solver = http
+        .post(&format!("{url}/v1/check"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": [{ "path": "counter.spock", "hash": spec_hash, "kind": "spec" }],
+            "paths": ["counter.spock"],
+            "solver": "evil-shell"
+        }))
+        .unwrap();
+    assert_eq!(bad_solver.status().as_u16(), 400);
+
+    // CLI-07: Typed flags (`json`, `exact`, `no_cache`) are forwarded and respected!
+    let mut ok_chk = http
+        .post(&format!("{url}/v1/check"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": [{ "path": "counter.spock", "hash": spec_hash, "kind": "spec" }],
+            "paths": ["counter.spock"],
+            "model": "counter",
+            "json": true,
+            "exact": true,
+            "no_cache": true
+        }))
+        .unwrap();
+    assert_eq!(ok_chk.status().as_u16(), 200);
+    let ok_val: Value = serde_json::from_str(&ok_chk.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(ok_val["exit_code"].as_i64(), Some(0), "check failed: {ok_val}");
+    let stdout_json: Value =
+        serde_json::from_str(ok_val["stdout"].as_str().unwrap().trim()).expect("JSON check output");
+    assert_eq!(stdout_json["outcome"]["kind"], "ok");
+
+    node.shutdown();
+}
+
+#[test]
+fn p2p_mesh_coverage_aggregation_does_not_stop_early_and_partial_failure_returns_502() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "spk_cov_test";
+    let node = spawn_test_node(tmp.path(), "cov-box", token, vec![], None, vec![]);
+    let url = node.advertise_url().to_owned();
+    let http = agent();
+
+    // Spec with 2 actions (inc, dec) and strict coverage; simulator covers ONLY inc on seed 0
+    // and ONLY dec on seed 1 (so each individual shard fails coverage, but combined they pass!).
+    let cov_spec = br#"
+struct State { count: Int }
+impl State {
+    action init() -> State { State { count: 1 } }
+    action inc(self) -> State { require self.count < 3; State { count: self.count + 1 } }
+    action dec(self) -> State { require self.count > 0; State { count: self.count - 1 } }
+    action next(self) -> State { any { self.inc(), self.dec() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+test split_cov {
+    model = m;
+    mode = dst;
+    runtime = js;
+    entry = "split.mjs";
+    seeds = 2;
+    steps = 2;
+    coverage = strict;
+}
+"#;
+    let cov_sim = br#"
+export function run(ctx) {
+  ctx.init({ count: 1 });
+  if (ctx.seed === 0) {
+    ctx.step("inc", { count: 2 });
+  } else {
+    ctx.step("dec", { count: 0 });
+  }
+}
+"#;
+    let spec_hash = sha256_hex(cov_spec);
+    let sim_hash = sha256_hex(cov_sim);
+    for (hash, bytes) in [(&spec_hash, &cov_spec[..]), (&sim_hash, &cov_sim[..])] {
+        let up = http
+            .post(&format!("{url}/v1/artifacts"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("x-spock-sha256", hash)
+            .send(bytes)
+            .unwrap();
+        assert_eq!(up.status().as_u16(), 200);
+    }
+
+    // CLI-08: With stop_on_fail=true across 2 shards, per-shard coverage misses must NOT stop
+    // early, and top-level missing_actions intersection must produce passed=true, actual="ok"!
+    let mut tst = http
+        .post(&format!("{url}/v1/test"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": [
+                { "path": "cov.spock", "hash": spec_hash, "kind": "spec" },
+                { "path": "split.mjs", "hash": sim_hash, "kind": "entry" }
+            ],
+            "spec": "cov.spock",
+            "test_name": "split_cov",
+            "seed_start": 0,
+            "seed_end": 2,
+            "steps": 2,
+            "shards": 2,
+            "stop_on_fail": true
+        }))
+        .unwrap();
+    assert_eq!(tst.status().as_u16(), 200);
+    let val: Value = serde_json::from_str(&tst.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(val["cloud"]["shards_completed"], 2, "must not stop early on coverage miss: {val}");
+    assert_eq!(val["cloud"]["stopped_early"], false, "val={val}");
+    assert_eq!(val["result"]["passed"], true, "merged coverage should pass: {val}");
+    assert_eq!(val["result"]["actual"], "ok", "val={val}");
+    assert_eq!(val["result"]["missing_actions"], json!([]), "val={val}");
+
+    // CLI-05: Partial shard failure (1 passing shard + 1 shard error) MUST return 502, NEVER passed=true!
+    // Spin up a faulty mock peer that succeeds on shard 0 and returns HTTP 500 on shard 1,
+    // join it into `node`, drain `node` so all shards route to the faulty peer!
+    let shard_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shard_calls_srv = std::sync::Arc::clone(&shard_calls);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let faulty_addr = listener.local_addr().unwrap();
+    let faulty_url = format!("http://{faulty_addr}");
+    let faulty_url_srv = faulty_url.clone();
+    let faulty_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let faulty_stop_srv = std::sync::Arc::clone(&faulty_stop);
+    let faulty_handle = thread::spawn(move || {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        for stream in listener.incoming() {
+            if faulty_stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+            let mut cl = 0usize;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    cl = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; cl];
+            if cl > 0 {
+                let _ = reader.read_exact(&mut body);
+            }
+            let (st, resp_val) = match path.as_str() {
+                "/v1/mesh/gossip" => {
+                    let me = json!({
+                        "node_id": "faulty-peer",
+                        "url": faulty_url_srv,
+                        "incarnation": 1,
+                        "status": "alive",
+                        "drained": false,
+                        "capabilities": {
+                            "os": "linux", "arch": "x86_64", "cores": 4,
+                            "spock_version": env!("CARGO_PKG_VERSION"),
+                            "protocol_version": 1, "tags": []
+                        },
+                        "telemetry": { "slots": 4, "active_jobs": 0, "updated_at_ms": 1 },
+                        "last_seen_ms": 1
+                    });
+                    (200, json!({ "protocol_version": 1, "sender": me, "peers": [me] }))
+                }
+                "/v1/artifacts/check" => (200, json!({ "present": [], "missing": [] })),
+                "/v1/internal/exec-shard" => {
+                    let n = shard_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            200,
+                            json!({
+                                "exit_code": 0,
+                                "result": {
+                                    "passed": true, "expected": "ok", "actual": "ok",
+                                    "seeds_run": 1, "failed_seed": null,
+                                    "actions_total": 2, "actions_covered": 2,
+                                    "fields_total": 1, "fields_covered": 1,
+                                    "missing_actions": [], "missing_fields": []
+                                },
+                                "stdout": "", "stderr": "", "elapsed_ms": 1,
+                                "runner_id": "faulty-peer"
+                            }),
+                        )
+                    } else {
+                        (500, json!({ "error": "injected shard crash" }))
+                    }
+                }
+                _ => (200, json!({ "ok": true })),
+            };
+            let payload = resp_val.to_string();
+            let raw = format!(
+                "HTTP/1.1 {st} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(raw.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    node.join_peer(&faulty_url).expect("join faulty peer");
+    let dr = http
+        .post(&format!("{url}/v1/nodes/cov-box/drain"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_empty()
+        .unwrap();
+    assert_eq!(dr.status().as_u16(), 200);
+
+    let mut partial = http
+        .post(&format!("{url}/v1/test"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": [
+                { "path": "cov.spock", "hash": spec_hash, "kind": "spec" },
+                { "path": "split.mjs", "hash": sim_hash, "kind": "entry" }
+            ],
+            "spec": "cov.spock",
+            "test_name": "split_cov",
+            "seed_start": 0,
+            "seed_end": 2,
+            "steps": 2,
+            "shards": 2,
+            "stop_on_fail": true
+        }))
+        .unwrap();
+    assert_eq!(
+        partial.status().as_u16(),
+        502,
+        "partial shard failure must return 502, body={}",
+        partial.body_mut().read_to_string().unwrap_or_default()
+    );
+
+    faulty_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(faulty_addr);
+    let _ = faulty_handle.join();
+    node.shutdown();
+}
+
+#[test]
+fn p2p_mesh_findings_camelcase_filters_and_link_local_join_rejection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "spk_find_test";
+    let node = spawn_test_node(tmp.path(), "find-box", token, vec![], None, vec![]);
+    let url = node.advertise_url().to_owned();
+    let http = agent();
+
+    // CLI-25: Joining link-local metadata IPv4 / IPv6 URLs must be rejected with 400.
+    for bad in ["http://169.254.169.254:80", "http://[fe80::1]:7420"] {
+        let r = http
+            .post(&format!("{url}/v1/mesh/join"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send_json(json!({ "url": bad }))
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 400, "expected 400 for link-local peer {bad}");
+    }
+
+    // CLI-24: Findings POST normalizes snake_case -> camelCase, PATCH updates prUrl, GET filters!
+    let mut f1 = http
+        .post(&format!("{url}/v1/findings"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "repo": "acme/alpha",
+            "base_sha": "abcdef1",
+            "bug_slug": "race-1",
+            "title": "Race condition",
+            "spock_replay_cmd": "spock test --seed 1"
+        }))
+        .unwrap();
+    assert_eq!(f1.status().as_u16(), 201);
+    let f1_val: Value = serde_json::from_str(&f1.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(f1_val["finding"]["baseSha"], "abcdef1");
+    assert_eq!(f1_val["finding"]["bugSlug"], "race-1");
+    assert_eq!(f1_val["finding"]["spockReplayCmd"], "spock test --seed 1");
+
+    let mut f2 = http
+        .post(&format!("{url}/v1/findings"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "repo": "acme/beta",
+            "base_sha": "1234567",
+            "bug_slug": "deadlock-2",
+            "title": "Deadlock"
+        }))
+        .unwrap();
+    assert_eq!(f2.status().as_u16(), 201);
+    let f2_val: Value = serde_json::from_str(&f2.body_mut().read_to_string().unwrap()).unwrap();
+    let f2_id = f2_val["finding"]["id"].as_str().unwrap().to_owned();
+
+    let mut patched = http
+        .patch(&format!("{url}/v1/findings/{f2_id}"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({ "status": "verified", "pr_url": "https://github.com/acme/beta/pull/9" }))
+        .unwrap();
+    assert_eq!(patched.status().as_u16(), 200);
+    let p_val: Value = serde_json::from_str(&patched.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(p_val["finding"]["status"], "verified");
+    assert_eq!(p_val["finding"]["prUrl"], "https://github.com/acme/beta/pull/9");
+
+    let mut list = http
+        .get(&format!("{url}/v1/findings?status=verified&repo=beta"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .unwrap();
+    assert_eq!(list.status().as_u16(), 200);
+    let list_val: Value = serde_json::from_str(&list.body_mut().read_to_string().unwrap()).unwrap();
+    let arr = list_val["findings"].as_array().unwrap();
+    assert_eq!(arr.len(), 1, "expected 1 filtered finding, got {list_val}");
+    assert_eq!(arr[0]["id"], f2_id);
+
+    node.shutdown();
+}

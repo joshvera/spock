@@ -23,10 +23,11 @@ export function CliLoginView({
 }) {
   const [code, setCode] = useState(initialCode.trim().toUpperCase());
   const [info, setInfo] = useState<DeviceInfo | null>(null);
-  const [loading, setLoading] = useState(Boolean(initialCode.trim()));
-  const [submitting, setSubmitting] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [submittingAction, setSubmittingAction] = useState<"approve" | "deny" | null>(null);
   const [result, setResult] = useState<"approved" | "denied" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const prefilledFromLink = Boolean(initialCode.trim());
 
   const lookup = async (targetCode: string) => {
     const clean = targetCode.trim().toUpperCase();
@@ -52,9 +53,11 @@ export function CliLoginView({
   };
 
   useEffect(() => {
-    if (initialCode.trim()) {
-      void lookup(initialCode);
-    }
+    const normalized = initialCode.trim().toUpperCase();
+    setCode(normalized);
+    setInfo(null);
+    setResult(null);
+    setError(null);
   }, [initialCode]);
 
   const handleLookupSubmit = (e: FormEvent) => {
@@ -63,8 +66,8 @@ export function CliLoginView({
   };
 
   const decide = async (approve: boolean) => {
-    if (!info) return;
-    setSubmitting(true);
+    if (!info || info.status !== "pending") return;
+    setSubmittingAction(approve ? "approve" : "deny");
     setError(null);
     try {
       const res = await fetch("/api/cli/device/approve", {
@@ -79,9 +82,11 @@ export function CliLoginView({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSubmitting(false);
+      setSubmittingAction(null);
     }
   };
+
+  const isExpired = Boolean(info && typeof info.expires_at === "number" && info.expires_at < Date.now());
 
   return (
     <div className="min-h-screen w-screen bg-[var(--spock-paper)] text-[var(--spock-ink)] flex flex-col items-center justify-center p-6">
@@ -140,25 +145,85 @@ export function CliLoginView({
           </div>
         ) : !info ? (
           <form onSubmit={handleLookupSubmit} className="space-y-3">
+            {prefilledFromLink && (
+              <div className="rounded-lg border border-amber-300/70 dark:border-amber-700/60 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
+                This code was pre-filled from a link. Only continue if you personally ran{" "}
+                <code className="font-mono">spock cloud login</code> and this exact code appears in
+                your terminal.
+              </div>
+            )}
             <Input
               label="Verification code"
               placeholder="XXXX-XXXX"
               value={code}
               onChange={(e) => setCode(e.target.value.toUpperCase())}
             />
-            <Button type="submit" variant="primary" size="base" className="w-full justify-center">
+            <Button
+              type="submit"
+              variant="primary"
+              size="base"
+              className="w-full justify-center"
+              disabled={!code.trim()}
+            >
               Continue
             </Button>
           </form>
+        ) : info.status !== "pending" || isExpired ? (
+          <div className="space-y-4 text-center py-3">
+            <div className="flex justify-center text-[var(--spock-ink-3)]">
+              {info.status === "approved" ? (
+                <CheckCircleIcon size={36} weight="fill" className="text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <XCircleIcon size={36} weight="fill" className="text-rose-600 dark:text-rose-400" />
+              )}
+            </div>
+            <div className="space-y-1">
+              <div className="font-display text-sm font-bold">
+                {info.status === "approved"
+                  ? "Code already approved"
+                  : info.status === "denied"
+                    ? "Code already denied"
+                    : "Device code expired"}
+              </div>
+              <p className="text-xs text-[var(--spock-ink-2)]">
+                {info.status === "approved"
+                  ? `Verification code ${info.user_code} has already been used to authorize a CLI session.`
+                  : info.status === "denied"
+                    ? `Verification code ${info.user_code} was denied and can no longer be approved.`
+                    : `Verification code ${info.user_code} has expired. Start a new login from your terminal.`}
+              </p>
+            </div>
+            <div className="flex items-center justify-center gap-2 pt-1">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setInfo(null);
+                  setCode("");
+                  setError(null);
+                }}
+              >
+                Enter another code
+              </Button>
+              <Button variant="primary" size="sm" onClick={onDone}>
+                Return to Dashboard
+              </Button>
+            </div>
+          </div>
         ) : (
           <div className="space-y-4">
-            <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] p-4 text-center space-y-2">
-              <div className="inline-flex items-center gap-1.5 text-[11px] font-mono text-[var(--spock-ink-3)]">
-                <TerminalWindowIcon size={13} />
-                <span>{info.device_name}</span>
-              </div>
+            <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] p-4 text-center space-y-2.5">
               <div className="font-mono text-2xl font-bold tracking-[0.18em] text-[var(--spock-ink)]">
                 {info.user_code}
+              </div>
+              <div className="rounded-md border border-dashed border-[var(--spock-hair-strong)] bg-[var(--spock-surface)] px-2.5 py-1.5 text-left space-y-0.5">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--spock-ink-3)]">
+                  Self-reported device name (unverified)
+                </div>
+                <div className="inline-flex items-center gap-1.5 text-xs font-mono text-[var(--spock-ink-2)] max-w-full break-all">
+                  <TerminalWindowIcon size={13} className="shrink-0" />
+                  <span>{info.device_name || "Unknown device"}</span>
+                </div>
               </div>
               <div className="text-[11px] text-[var(--spock-ink-2)]">
                 Confirm this matches the code shown in your terminal.
@@ -178,19 +243,19 @@ export function CliLoginView({
                 variant="secondary"
                 size="base"
                 className="flex-1 justify-center"
-                disabled={submitting}
+                disabled={submittingAction !== null}
                 onClick={() => void decide(false)}
               >
-                Deny
+                {submittingAction === "deny" ? "Denying…" : "Deny"}
               </Button>
               <Button
                 variant="primary"
                 size="base"
                 className="flex-1 justify-center"
-                disabled={submitting}
+                disabled={submittingAction !== null}
                 onClick={() => void decide(true)}
               >
-                {submitting ? "Approving…" : "Approve CLI"}
+                {submittingAction === "approve" ? "Approving…" : "Approve CLI"}
               </Button>
             </div>
           </div>

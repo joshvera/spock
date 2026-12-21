@@ -13,16 +13,18 @@ use crate::daemon::default_socket_path;
 
 #[cfg(unix)]
 use std::{
-    io::{BufRead as _, BufReader, Write as _},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     os::unix::net::UnixStream,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(unix)]
+const MAX_RPC_LINE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
 pub struct Client {
     #[cfg(unix)]
-    stream: UnixStream,
+    reader: BufReader<UnixStream>,
     #[cfg(not(unix))]
     _unsupported: (),
     next_id: u64,
@@ -37,9 +39,10 @@ impl Client {
             let stream = UnixStream::connect(&path).map_err(|e| {
                 format!("failed to connect to spock daemon at {}: {e}", path.display())
             })?;
+            crate::daemon::verify_peer_uid(&stream)?;
             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            Ok(Self { stream, next_id: 1 })
+            Ok(Self { reader: BufReader::new(stream), next_id: 1 })
         }
         #[cfg(not(unix))]
         {
@@ -90,21 +93,37 @@ impl Client {
             let mut line =
                 serde_json::to_string(&req).map_err(|e| format!("serialize req: {e}"))?;
             line.push('\n');
-            self.stream
-                .write_all(line.as_bytes())
-                .map_err(|e| format!("write to spock daemon: {e}"))?;
-            self.stream.flush().map_err(|e| format!("flush to spock daemon: {e}"))?;
+            {
+                let stream = self.reader.get_mut();
+                stream
+                    .write_all(line.as_bytes())
+                    .map_err(|e| format!("write to spock daemon: {e}"))?;
+                stream.flush().map_err(|e| format!("flush to spock daemon: {e}"))?;
+            }
 
-            let mut reader = BufReader::new(&self.stream);
-            let mut resp_line = String::new();
-            let n = reader
-                .read_line(&mut resp_line)
+            let mut buf = Vec::new();
+            let n = (&mut self.reader)
+                .take(MAX_RPC_LINE_BYTES + 1)
+                .read_until(b'\n', &mut buf)
                 .map_err(|e| format!("read from spock daemon: {e}"))?;
             if n == 0 {
                 return Err("spock daemon closed the connection unexpectedly".into());
             }
+            if (n as u64) > MAX_RPC_LINE_BYTES {
+                return Err(format!(
+                    "spock daemon response exceeded max line size ({MAX_RPC_LINE_BYTES} bytes)"
+                ));
+            }
+            let resp_line = String::from_utf8(buf)
+                .map_err(|e| format!("invalid UTF-8 in spock daemon response: {e}"))?;
             let resp: Value = serde_json::from_str(&resp_line)
                 .map_err(|e| format!("invalid JSON-RPC response from spock daemon: {e}"))?;
+            if resp.get("id").and_then(Value::as_u64) != Some(id) {
+                return Err(format!(
+                    "JSON-RPC response id mismatch: expected {id}, got {}",
+                    resp.get("id").unwrap_or(&Value::Null)
+                ));
+            }
             if let Some(err) = resp.get("error") {
                 let msg =
                     err.get("message").and_then(Value::as_str).unwrap_or("unknown daemon error");

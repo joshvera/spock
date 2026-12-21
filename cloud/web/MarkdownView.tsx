@@ -1,5 +1,6 @@
 import { CheckIcon, CopyIcon } from "@phosphor-icons/react";
 import { type ReactNode, useState } from "react";
+import { parseMarkdownBlocks, safeHttpsUrl } from "./helpers.ts";
 import { LangIcon } from "./LangIcon.tsx";
 import { tokenClass, tokenizeLine } from "./syntax.ts";
 
@@ -93,17 +94,22 @@ function renderInline(text: string): ReactNode[] {
       const sep = token.indexOf("](");
       const label = token.slice(1, sep);
       const url = token.slice(sep + 2, -1);
-      nodes.push(
-        <a
-          key={key++}
-          href={url}
-          target="_blank"
-          rel="noreferrer"
-          className="text-[var(--spock-teal)] underline underline-offset-2 hover:opacity-80"
-        >
-          {label}
-        </a>,
-      );
+      const safeUrl = safeHttpsUrl(url);
+      if (safeUrl) {
+        nodes.push(
+          <a
+            key={key++}
+            href={safeUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="text-[var(--spock-teal)] underline underline-offset-2 hover:opacity-80"
+          >
+            {label}
+          </a>,
+        );
+      } else {
+        nodes.push(label);
+      }
     }
     last = match.index + token.length;
   }
@@ -114,15 +120,6 @@ function renderInline(text: string): ReactNode[] {
   return nodes;
 }
 
-function isTableSeparator(line: string): boolean {
-  return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
-}
-
-function splitTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((c) => c.trim());
-}
-
 export function MarkdownView({
   content,
   defaultCodeLang = "",
@@ -130,179 +127,107 @@ export function MarkdownView({
   content: string;
   defaultCodeLang?: string;
 }) {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  const blocks: ReactNode[] = [];
-  let i = 0;
-  let k = 0;
+  const parsedBlocks = parseMarkdownBlocks(content, defaultCodeLang);
 
-  while (i < lines.length) {
-    const line = lines[i];
-
-    // Blank line
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-
-    // Fenced code block
-    const fence = line.match(/^\s*```([A-Za-z0-9_+-]*)\s*$/);
-    if (fence) {
-      const lang = fence[1] || defaultCodeLang;
-      const buf: string[] = [];
-      i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
-        buf.push(lines[i]);
-        i++;
-      }
-      if (i < lines.length) i++;
-      blocks.push(<CodeFence key={k++} lang={lang} code={buf.join("\n")} />);
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
-      blocks.push(<hr key={k++} className="my-4 border-t border-[var(--spock-hair)]" />);
-      i++;
-      continue;
-    }
-
-    // Heading
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
-    if (heading) {
-      const level = heading[1].length;
-      const text = heading[2].trim();
-      const cls =
-        level === 1
-          ? "font-display text-lg font-bold tracking-tight text-[var(--spock-ink)] mt-4 mb-2 first:mt-0 pb-1.5 border-b border-[var(--spock-hair)]"
-          : level === 2
-            ? "font-display text-[15px] font-bold tracking-tight text-[var(--spock-ink)] mt-4 mb-1.5 first:mt-0"
-            : level === 3
-              ? "font-display text-sm font-semibold text-[var(--spock-ink)] mt-3.5 mb-1 first:mt-0"
-              : "text-xs font-semibold uppercase tracking-wide text-[var(--spock-ink-2)] mt-3 mb-1";
-      blocks.push(
-        <div key={k++} className={cls}>
-          {renderInline(text)}
-        </div>,
-      );
-      i++;
-      continue;
-    }
-
-    // Blockquote
-    if (/^\s*>\s?/.test(line)) {
-      const quoteLines: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
-        quoteLines.push(lines[i].replace(/^\s*>\s?/, ""));
-        i++;
-      }
-      blocks.push(
-        <blockquote
-          key={k++}
-          className="my-2.5 pl-3 border-l-2 border-[var(--spock-teal)] text-[13px] text-[var(--spock-ink-2)] space-y-1"
-        >
-          {quoteLines.map((ql, idx) => (
-            <p key={idx} className="m-0 leading-relaxed">
-              {renderInline(ql)}
-            </p>
-          ))}
-        </blockquote>,
-      );
-      continue;
-    }
-
-    // GitHub-flavored table
-    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-      const header = splitTableRow(line);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
-        rows.push(splitTableRow(lines[i]));
-        i++;
-      }
-      blocks.push(
-        <div key={k++} className="my-3 overflow-x-auto rounded-md border border-[var(--spock-hair)]">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead className="bg-[var(--spock-paper)] border-b border-[var(--spock-hair)]">
-              <tr>
-                {header.map((h, hi) => (
-                  <th key={hi} className="px-3 py-1.5 font-semibold text-[var(--spock-ink)]">
-                    {renderInline(h)}
-                  </th>
+  return (
+    <div className="max-w-4xl">
+      {parsedBlocks.map((block, k) => {
+        switch (block.type) {
+          case "code":
+            return <CodeFence key={k} lang={block.lang} code={block.code} />;
+          case "hr":
+            return <hr key={k} className="my-4 border-t border-[var(--spock-hair)]" />;
+          case "heading": {
+            const cls =
+              block.level === 1
+                ? "font-display text-lg font-bold tracking-tight text-[var(--spock-ink)] mt-4 mb-2 first:mt-0 pb-1.5 border-b border-[var(--spock-hair)]"
+                : block.level === 2
+                  ? "font-display text-[15px] font-bold tracking-tight text-[var(--spock-ink)] mt-4 mb-1.5 first:mt-0"
+                  : block.level === 3
+                    ? "font-display text-sm font-semibold text-[var(--spock-ink)] mt-3.5 mb-1 first:mt-0"
+                    : "text-xs font-semibold uppercase tracking-wide text-[var(--spock-ink-2)] mt-3 mb-1";
+            return (
+              <div key={k} className={cls}>
+                {renderInline(block.text)}
+              </div>
+            );
+          }
+          case "blockquote":
+            return (
+              <blockquote
+                key={k}
+                className="my-2.5 pl-3 border-l-2 border-[var(--spock-teal)] text-[13px] text-[var(--spock-ink-2)] space-y-1"
+              >
+                {block.lines.map((ql, idx) => (
+                  <p key={idx} className="m-0 leading-relaxed">
+                    {renderInline(ql)}
+                  </p>
                 ))}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--spock-hair)]">
-              {rows.map((r, ri) => (
-                <tr key={ri}>
-                  {r.map((cell, ci) => (
-                    <td key={ci} className="px-3 py-1.5 text-[var(--spock-ink-2)]">
-                      {renderInline(cell)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>,
-      );
-      continue;
-    }
-
-    // Unordered list
-    if (/^\s*[-*+]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*[-*+]\s+/, ""));
-        i++;
-      }
-      blocks.push(
-        <ul key={k++} className="my-2 pl-5 list-disc space-y-1 text-[13px] text-[var(--spock-ink)] leading-relaxed">
-          {items.map((item, idx) => (
-            <li key={idx}>{renderInline(item)}</li>
-          ))}
-        </ul>,
-      );
-      continue;
-    }
-
-    // Ordered list
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
-        i++;
-      }
-      blocks.push(
-        <ol key={k++} className="my-2 pl-5 list-decimal space-y-1 text-[13px] text-[var(--spock-ink)] leading-relaxed">
-          {items.map((item, idx) => (
-            <li key={idx}>{renderInline(item)}</li>
-          ))}
-        </ol>,
-      );
-      continue;
-    }
-
-    // Paragraph (join consecutive non-special lines)
-    const para: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^\s*```/.test(lines[i]) &&
-      !/^#{1,4}\s+/.test(lines[i]) &&
-      !/^\s*>\s?/.test(lines[i]) &&
-      !/^\s*[-*+]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i]) &&
-      !/^\s*([-*_])\1{2,}\s*$/.test(lines[i])
-    ) {
-      para.push(lines[i]);
-      i++;
-    }
-    blocks.push(
-      <p key={k++} className="my-2 text-[13px] text-[var(--spock-ink)] leading-[1.65] first:mt-0">
-        {renderInline(para.join(" "))}
-      </p>,
-    );
-  }
-
-  return <div className="max-w-4xl">{blocks}</div>;
+              </blockquote>
+            );
+          case "table":
+            return (
+              <div
+                key={k}
+                className="my-3 overflow-x-auto rounded-md border border-[var(--spock-hair)]"
+              >
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-[var(--spock-paper)] border-b border-[var(--spock-hair)]">
+                    <tr>
+                      {block.header.map((h, hi) => (
+                        <th key={hi} className="px-3 py-1.5 font-semibold text-[var(--spock-ink)]">
+                          {renderInline(h)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--spock-hair)]">
+                    {block.rows.map((r, ri) => (
+                      <tr key={ri}>
+                        {r.map((cell, ci) => (
+                          <td key={ci} className="px-3 py-1.5 text-[var(--spock-ink-2)]">
+                            {renderInline(cell)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          case "ul":
+            return (
+              <ul
+                key={k}
+                className="my-2 pl-5 list-disc space-y-1 text-[13px] text-[var(--spock-ink)] leading-relaxed"
+              >
+                {block.items.map((item, idx) => (
+                  <li key={idx}>{renderInline(item)}</li>
+                ))}
+              </ul>
+            );
+          case "ol":
+            return (
+              <ol
+                key={k}
+                className="my-2 pl-5 list-decimal space-y-1 text-[13px] text-[var(--spock-ink)] leading-relaxed"
+              >
+                {block.items.map((item, idx) => (
+                  <li key={idx}>{renderInline(item)}</li>
+                ))}
+              </ol>
+            );
+          case "paragraph":
+            return (
+              <p
+                key={k}
+                className="my-2 text-[13px] text-[var(--spock-ink)] leading-[1.65] first:mt-0"
+              >
+                {renderInline(block.text)}
+              </p>
+            );
+        }
+      })}
+    </div>
+  );
 }
