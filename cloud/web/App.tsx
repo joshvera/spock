@@ -54,6 +54,7 @@ import { type DashboardTelemetry, DashboardView } from "./DashboardView.tsx";
 import { DataTable } from "./DataTable.tsx";
 import { DiffViewer } from "./DiffViewer.tsx";
 import {
+  buildDurationOptions,
   GITHUB_HOSTS,
   matchesCampaignStatusFilter,
   safeDecode,
@@ -788,14 +789,22 @@ function AppInner() {
   }, [me]);
 
   // Load finding detail when viewing a finding or advisory.
+  const prevFindingIdRef = useRef<string | null>(null);
   useEffect(() => {
+    const nextId = selectedFinding?.id ?? null;
     if (!selectedFinding) {
+      prevFindingIdRef.current = null;
       setDetail(null);
       setReproInfo(null);
       return;
     }
+    const idChanged = prevFindingIdRef.current !== nextId;
+    prevFindingIdRef.current = nextId;
     const controller = new AbortController();
-    setReproInfo(null);
+    if (idChanged) {
+      setDetail(null);
+      setReproInfo(null);
+    }
     fetch(`${apiBase}/findings/${encodeURIComponent(selectedFinding.id)}`, {
       credentials: "same-origin",
       signal: controller.signal,
@@ -810,7 +819,7 @@ function AppInner() {
     return () => {
       controller.abort();
     };
-  }, [selectedFinding?.id]);
+  }, [selectedFinding?.id, selectedFinding?.updatedAt]);
 
   // Auto-load repro info if opened directly on `?tab=reproduce`.
   useEffect(() => {
@@ -907,8 +916,10 @@ function AppInner() {
     return (me?.repos ?? [])
       .filter((r) => {
         if (route.org !== "all" && r.org !== route.org) return false;
-        if (repoScopeTab === "selected" && !r.connected) return false;
-        if (repoScopeTab === "advisory" && !r.hasAdvisory) return false;
+        if (route.nav === "connect") {
+          if (repoScopeTab === "selected" && !r.connected) return false;
+          if (repoScopeTab === "advisory" && !r.hasAdvisory) return false;
+        }
         if (!q) return true;
         return r.repo.toLowerCase().includes(q) || r.ecosystem.toLowerCase().includes(q);
       })
@@ -917,7 +928,7 @@ function AppInner() {
         if (a.connected !== b.connected) return a.connected ? -1 : 1;
         return 0;
       });
-  }, [me?.repos, route.org, route.q, repoScopeTab]);
+  }, [me?.repos, route.nav, route.org, route.q, repoScopeTab]);
 
   const displayedRepos = filteredRepos.slice(0, visibleLimit);
 
@@ -1615,7 +1626,10 @@ function AppInner() {
         {/* Unified paginated DataTable -> dedicated detail page (all tiers)  */}
         {/* ================================================================= */}
         {(route.nav === "findings" || route.nav === "advisories") &&
-          (activeFindingList.length === 0 && !route.q ? (
+          (activeFindingList.length === 0 &&
+          !route.q &&
+          !selectedFinding &&
+          (route.nav === "advisories" || route.scope === "all") ? (
             <main className="flex-1 flex items-center justify-center p-8">
               <div className="max-w-sm text-center space-y-3">
                 <div className="flex justify-center text-[var(--spock-ink-3)]">
@@ -2650,12 +2664,7 @@ function AppInner() {
                                       { repo: r.repo, durationMinutes: Number(val) },
                                     ])
                                   }
-                                  options={[
-                                    { value: "30", label: "30 minutes" },
-                                    { value: "60", label: "1 hour" },
-                                    { value: "120", label: "2 hours" },
-                                    { value: "240", label: "4 hours" },
-                                  ]}
+                                  options={buildDurationOptions(r.durationMinutes ?? 60)}
                                 />
                               </div>
                               <div className="space-y-1">
@@ -2683,6 +2692,17 @@ function AppInner() {
                                       value: n.nodeId,
                                       label: `${n.name} (${n.slots} slots)`,
                                     })),
+                                    ...(r.preferredNodeId &&
+                                    r.preferredNodeId !== "cloud" &&
+                                    r.preferredNodeId !== "auto" &&
+                                    !onlineNodes.some((n) => n.nodeId === r.preferredNodeId)
+                                      ? [
+                                          {
+                                            value: r.preferredNodeId,
+                                            label: `${r.preferredNodeId} (offline)`,
+                                          },
+                                        ]
+                                      : []),
                                   ]}
                                 />
                               </div>
@@ -3313,12 +3333,7 @@ function AppInner() {
                                     defaultDurationMinutes: Number(val),
                                   })
                                 }
-                                options={[
-                                  { value: "30", label: "30 minutes" },
-                                  { value: "60", label: "1 hour" },
-                                  { value: "120", label: "2 hours" },
-                                  { value: "240", label: "4 hours" },
-                                ]}
+                                options={buildDurationOptions(userSettings.defaultDurationMinutes)}
                               />
                             </div>
                           </div>

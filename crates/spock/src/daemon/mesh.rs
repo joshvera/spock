@@ -20,7 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -146,6 +146,7 @@ const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const MAX_HTTP_REQUEST_LINE_BYTES: usize = 8 * 1024; // 8 KiB
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024; // 64 KiB
 const MAX_HTTP_HEADERS: usize = 128;
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const MAX_EXTRACTED_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 const MAX_EXTRACTED_FILES: usize = 10_000;
@@ -165,8 +166,11 @@ pub fn is_valid_node_id(id: &str) -> bool {
 
 fn is_blocked_peer_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V4(v4) => v4.is_link_local() || v4.octets()[0] == 0,
         IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return false;
+            }
             if v6.is_unspecified() {
                 return true;
             }
@@ -175,23 +179,52 @@ fn is_blocked_peer_ip(ip: IpAddr) -> bool {
             if (segs[0] & 0xffc0) == 0xfe80 {
                 return true;
             }
-            // IPv4-mapped ::ffff:a.b.c.d (block 169.254.0.0/16 and 0.0.0.0)
+            // IPv4-mapped ::ffff:a.b.c.d (block 169.254.0.0/16 and 0.0.0.0/8)
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_link_local() || v4.is_unspecified();
+                return is_blocked_peer_ip(IpAddr::V4(v4));
+            }
+            // Deprecated IPv4-compatible ::a.b.c.d (:: and ::1 already handled above)
+            if segs[..6] == [0, 0, 0, 0, 0, 0] {
+                return true;
+            }
+            // Well-known NAT64 prefix 64:ff9b::/96
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+                return true;
             }
             false
         }
     }
 }
 
-/// Validates a peer URL (`http://` or `https://`, valid `host[:port]`, no userinfo/path/query,
-/// and blocks link-local / metadata IP ranges `169.254.0.0/16` and `fe80::/10`).
-pub fn validate_peer_url(raw: &str) -> Result<String, String> {
+/// Detects non-standard/numeric IPv4 representations accepted by `inet_aton` / OS resolvers
+/// (e.g. single-integer `2852039166`, hex `0xa9fea9fe` / `0xa9.0xfe.0xa9.0xfe`, octal leading
+/// zeros `0251.0376.0251.0376` / `0177.0.0.1`, or shortened dotted forms `169.254.43518`).
+fn is_nonstandard_numeric_ipv4(host: &str) -> bool {
+    let mut labels = host.split('.').peekable();
+    if labels.peek().is_none() {
+        return false;
+    }
+    labels.all(|label| {
+        if label.is_empty() {
+            return false;
+        }
+        if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            label.bytes().all(|b| b.is_ascii_digit())
+        }
+    })
+}
+
+fn parse_peer_url_parts(raw: &str) -> Result<(String, String, u16), String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .ok_or_else(|| format!("invalid peer URL '{raw}': expected http:// or https://"))?;
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else {
+        return Err(format!("invalid peer URL '{raw}': expected http:// or https://"));
+    };
     if rest.is_empty()
         || rest.len() > 255
         || rest.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -225,20 +258,23 @@ pub fn validate_peer_url(raw: &str) -> Result<String, String> {
     if host.is_empty() {
         return Err(format!("missing host in peer URL '{raw}'"));
     }
-    if let Some(port_str) = port_opt {
-        let port: u16 =
+    let port = if let Some(port_str) = port_opt {
+        let parsed: u16 =
             port_str.parse().map_err(|_| format!("invalid port in peer URL '{raw}'"))?;
-        if port == 0 {
+        if parsed == 0 {
             return Err(format!("invalid port 0 in peer URL '{raw}'"));
         }
-    }
+        parsed
+    } else {
+        default_port
+    };
 
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_blocked_peer_ip(ip) {
             return Err(format!("blocked link-local or unspecified peer IP '{ip}'"));
         }
     } else {
-        // Validate DNS hostname characters.
+        // Validate DNS hostname characters and reject non-standard/numeric IPv4 forms.
         if host.starts_with('-')
             || host.starts_with('.')
             || host.ends_with('.')
@@ -247,9 +283,57 @@ pub fn validate_peer_url(raw: &str) -> Result<String, String> {
         {
             return Err(format!("invalid hostname '{host}' in peer URL '{raw}'"));
         }
+        if is_nonstandard_numeric_ipv4(host) {
+            return Err(format!("non-standard numeric IPv4 host '{host}' is not allowed"));
+        }
     }
 
-    Ok(trimmed.to_owned())
+    Ok((trimmed.to_owned(), host.to_owned(), port))
+}
+
+/// Validates a peer URL (`http://` or `https://`, valid `host[:port]`, no userinfo/path/query,
+/// rejects non-standard numeric IPv4 forms, and blocks `169.254.0.0/16`, `0.0.0.0/8`,
+/// `fe80::/10`, IPv4-compatible `::a.b.c.d`, and NAT64 `64:ff9b::/96`).
+pub fn validate_peer_url(raw: &str) -> Result<String, String> {
+    parse_peer_url_parts(raw).map(|(normalized, _, _)| normalized)
+}
+
+/// Validates `raw` syntactically and resolves any DNS hostname via `ToSocketAddrs`, verifying
+/// that EVERY resolved IP passes `!is_blocked_peer_ip(ip)` before making an outbound HTTP call.
+fn resolve_and_validate_peer_url(raw: &str) -> Result<String, String> {
+    let (normalized, host, port) = parse_peer_url_parts(raw)?;
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(normalized);
+    }
+    let resolved: Vec<SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve peer host '{host}': {e}"))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!("peer host '{host}' resolved to no addresses"));
+    }
+    for addr in resolved {
+        if is_blocked_peer_ip(addr.ip()) {
+            return Err(format!("peer host '{host}' resolved to blocked IP '{}'", addr.ip()));
+        }
+    }
+    Ok(normalized)
+}
+
+fn sanitize_upstream_error(body: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(body.len().min(max_chars));
+    for (idx, ch) in body.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() && ch != ' ' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,6 +1154,7 @@ impl MeshState {
     fn http_agent(&self, timeout: Duration) -> ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
+            .max_redirects(0)
             .http_status_as_error(false)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
@@ -1081,7 +1166,7 @@ impl MeshState {
     }
 
     fn gossip_with_url(&self, peer_url: &str) -> Result<GossipExchange, String> {
-        let base = validate_peer_url(peer_url)?;
+        let base = resolve_and_validate_peer_url(peer_url)?;
         if base == self.advertise_url.trim_end_matches('/') {
             return Err("cannot gossip with self".to_owned());
         }
@@ -1104,7 +1189,8 @@ impl MeshState {
         let body =
             resp.body_mut().read_to_string().map_err(|e| format!("gossip read body: {e}"))?;
         if !(200..300).contains(&status) {
-            return Err(format!("gossip {base} returned HTTP {status}: {body}"));
+            let safe_body = sanitize_upstream_error(&body, 256);
+            return Err(format!("gossip {base} returned HTTP {status}: {safe_body}"));
         }
         let reply: GossipExchange =
             serde_json::from_str(&body).map_err(|e| format!("invalid gossip JSON: {e}"))?;
@@ -1254,7 +1340,7 @@ impl MeshState {
         }
         let hashes: Vec<String> =
             files.iter().map(|f| f.hash.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-        let base = peer.url.trim_end_matches('/');
+        let base = resolve_and_validate_peer_url(&peer.url)?;
         let agent = self.http_agent(Duration::from_secs(60));
         let mut check_resp = agent
             .post(&format!("{base}/v1/artifacts/check"))
@@ -1530,6 +1616,10 @@ struct CloudTestRequest {
     #[serde(default)]
     single_seed: Option<bool>,
     #[serde(default)]
+    coverage: Option<String>,
+    #[serde(default)]
+    expect: Option<String>,
+    #[serde(default)]
     entry_bins: Vec<String>,
     #[serde(default)]
     runtime_cmds: Vec<String>,
@@ -1576,6 +1666,8 @@ struct ShardResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ExecCmdRequest {
+    #[serde(default)]
+    shard_id: Option<String>,
     #[serde(default)]
     command: String, // "check" | "prove"
     #[serde(default)]
@@ -1634,6 +1726,7 @@ struct ExecCmdRequest {
 // HTTP/1.1 Server & Request Routing
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct HttpHead {
     method: String,
     path: String,
@@ -1665,6 +1758,7 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
             return write_http_json(stream, code, &json!({ "error": msg }));
         }
     };
+    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(60)));
 
     let path_only = head.path.split('?').next().unwrap_or(&head.path).to_owned();
     let auth_header = head.headers.get("authorization").map(String::as_str);
@@ -1910,8 +2004,12 @@ fn route_node_drain(stream: TcpStream, path: &str, state: &MeshState) -> io::Res
         );
     };
     let action = if drain { "drain" } else { "undrain" };
+    let base = match resolve_and_validate_peer_url(&peer.url) {
+        Ok(u) => u,
+        Err(e) => return write_http_json(stream, 400, &json!({ "error": e })),
+    };
     let agent = state.http_agent(Duration::from_secs(5));
-    let url = format!("{}/v1/nodes/{node_id}/{action}", peer.url.trim_end_matches('/'));
+    let url = format!("{base}/v1/nodes/{node_id}/{action}");
     match agent
         .post(&url)
         .header("Authorization", &format!("Bearer {}", state.opts.token))
@@ -2098,7 +2196,7 @@ fn route_internal_exec_cmd(stream: TcpStream, body: &[u8], state: &MeshState) ->
         Ok(r) => r,
         Err(e) => return write_http_json(stream, 400, &json!({ "error": e })),
     };
-    match execute_cmd_locally(state, &req) {
+    match execute_cmd_locally(state, &req, None) {
         Ok(val) => write_http_json(stream, 200, &val),
         Err(e) => write_http_json(stream, 400, &json!({ "error": e })),
     }
@@ -2123,14 +2221,61 @@ impl Drop for ActiveJobGuard<'_> {
     }
 }
 
+/// Registers a shard/command in `state.active_shards` BEFORE `materialize_files` so early
+/// cancellations are never missed, and removes it unconditionally on Drop.
+struct ActiveShardGuard<'a> {
+    state: &'a MeshState,
+    shard_id: String,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl<'a> ActiveShardGuard<'a> {
+    fn register(state: &'a MeshState, shard_id: &str) -> Self {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        lock_or_recover(&state.active_shards).insert(shard_id.to_owned(), Arc::clone(&cancel_flag));
+        Self { state, shard_id: shard_id.to_owned(), cancel_flag }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ActiveShardGuard<'_> {
+    fn drop(&mut self) {
+        lock_or_recover(&self.state.active_shards).remove(&self.shard_id);
+    }
+}
+
 fn execute_shard_locally(
     state: &MeshState,
     req: &ExecShardRequest,
 ) -> Result<ShardResponse, String> {
     let _guard = ActiveJobGuard::enter(state);
+    let shard_guard = ActiveShardGuard::register(state, &req.shard_id);
     let started = Instant::now();
+    if shard_guard.is_cancelled() {
+        return Ok(ShardResponse {
+            exit_code: 143,
+            result: None,
+            stdout: String::new(),
+            stderr: "shard cancelled".to_owned(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            runner_id: state.opts.node_id.clone(),
+        });
+    }
     let work = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     materialize_files(state, work.path(), &req.files, &req.entry_bins)?;
+    if shard_guard.is_cancelled() {
+        return Ok(ShardResponse {
+            exit_code: 143,
+            result: None,
+            stdout: String::new(),
+            stderr: "shard cancelled".to_owned(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            runner_id: state.opts.node_id.clone(),
+        });
+    }
 
     let spec_path = safe_join(work.path(), &req.spec)?;
     let mut args = vec![
@@ -2171,8 +2316,14 @@ fn execute_shard_locally(
     }
 
     let timeout = Duration::from_millis(req.shard_timeout_ms.unwrap_or(DEFAULT_SHARD_TIMEOUT_MS));
-    let (exit_code, stdout, stderr) =
-        run_spock_subprocess(state, Some(&req.shard_id), work.path(), &args, timeout)?;
+    let (exit_code, stdout, stderr) = run_spock_subprocess(
+        state,
+        Some(&shard_guard.cancel_flag),
+        None,
+        work.path(),
+        &args,
+        timeout,
+    )?;
     let parsed: Option<Value> = serde_json::from_str::<Value>(stdout.trim()).ok().and_then(|v| {
         if let Some(arr) = v.as_array() {
             if let Some(ref want) = req.test_name {
@@ -2198,12 +2349,39 @@ fn execute_shard_locally(
     })
 }
 
-fn execute_cmd_locally(state: &MeshState, req: &ExecCmdRequest) -> Result<Value, String> {
+fn execute_cmd_locally(
+    state: &MeshState,
+    req: &ExecCmdRequest,
+    job_cancel: Option<&AtomicBool>,
+) -> Result<Value, String> {
     validate_exec_cmd_request(req)?;
     let _guard = ActiveJobGuard::enter(state);
+    let shard_guard = req.shard_id.as_deref().map(|id| ActiveShardGuard::register(state, id));
     let started = Instant::now();
+    let is_cancelled = || {
+        shard_guard.as_ref().is_some_and(ActiveShardGuard::is_cancelled)
+            || job_cancel.is_some_and(|f| f.load(Ordering::SeqCst))
+    };
+    if is_cancelled() {
+        return Ok(json!({
+            "exit_code": 143,
+            "stdout": "",
+            "stderr": "shard cancelled",
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "runner_id": state.opts.node_id,
+        }));
+    }
     let work = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     materialize_files(state, work.path(), &req.files, &[])?;
+    if is_cancelled() {
+        return Ok(json!({
+            "exit_code": 143,
+            "stdout": "",
+            "stderr": "shard cancelled",
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "runner_id": state.opts.node_id,
+        }));
+    }
 
     let mut args = vec![req.command.clone(), "--local".to_owned()];
     if !req.paths.is_empty() {
@@ -2293,7 +2471,8 @@ fn execute_cmd_locally(state: &MeshState, req: &ExecCmdRequest) -> Result<Value,
 
     let (exit_code, stdout, stderr) = run_spock_subprocess(
         state,
-        None,
+        shard_guard.as_ref().map(|g| g.cancel_flag.as_ref()),
+        job_cancel,
         work.path(),
         &args,
         Duration::from_millis(DEFAULT_SHARD_TIMEOUT_MS),
@@ -2339,11 +2518,19 @@ fn read_capped_stream(mut reader: impl Read, max_bytes: usize) -> String {
 
 fn run_spock_subprocess(
     state: &MeshState,
-    shard_id: Option<&str>,
+    shard_cancel: Option<&AtomicBool>,
+    job_cancel: Option<&AtomicBool>,
     cwd: &Path,
     args: &[String],
     timeout: Duration,
 ) -> Result<(i32, String, String), String> {
+    let is_cancelled = || {
+        shard_cancel.is_some_and(|f| f.load(Ordering::SeqCst))
+            || job_cancel.is_some_and(|f| f.load(Ordering::SeqCst))
+    };
+    if is_cancelled() {
+        return Ok((143, String::new(), "shard cancelled".to_owned()));
+    }
     let mem_budget = spock_engine::memory::Budget::from_max(state.opts.max_memory_bytes);
     if mem_budget.check_host_available().is_err() {
         return Ok((150, String::new(), spock_engine::memory::OUT_OF_MEMORY.to_owned()));
@@ -2374,10 +2561,6 @@ fn run_spock_subprocess(
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", state.opts.spock_bin.display()))?;
     let pid = child.id() as i32;
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    if let Some(id) = shard_id {
-        lock_or_recover(&state.active_shards).insert(id.to_owned(), Arc::clone(&cancel_flag));
-    }
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -2398,7 +2581,7 @@ fn run_spock_subprocess(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if cancel_flag.load(Ordering::SeqCst) {
+                if is_cancelled() {
                     cancelled = true;
                     terminate_child_group(&mut child, pid);
                     break None;
@@ -2418,10 +2601,6 @@ fn run_spock_subprocess(
             Err(_) => break None,
         }
     };
-
-    if let Some(id) = shard_id {
-        lock_or_recover(&state.active_shards).remove(id);
-    }
 
     let stdout = out_handle.join().unwrap_or_default();
     let mut stderr = err_handle.join().unwrap_or_default();
@@ -2462,9 +2641,10 @@ fn cancel_local_shard(state: &MeshState, shard_id: &str) -> bool {
     }
 }
 
-/// Terminates a child process group cleanly without PID reuse races:
-/// sends `SIGTERM` to `-pid`, polls `child.try_wait()` during the grace window, and sends
-/// `SIGKILL` ONLY if the child is still unreaped at the end of the grace window.
+/// Terminates a child process group cleanly without PID reuse races or leaked grandchildren:
+/// sends `SIGTERM` to `-pid`, polls without reaping (`waitid(..., WNOWAIT)`) during the grace
+/// window so `pid` cannot be reused, then sends `SIGKILL` to `-pid` (killing any
+/// `SIGTERM`-ignoring grandchildren still holding stdout/stderr pipes) BEFORE calling `wait()`.
 fn terminate_child_group(child: &mut Child, pid: i32) {
     #[cfg(unix)]
     {
@@ -2473,21 +2653,40 @@ fn terminate_child_group(child: &mut Child, pid: i32) {
                 libc::kill(-pid, libc::SIGTERM);
             }
             let grace_deadline = Instant::now() + Duration::from_millis(KILL_GRACE_MS);
+            let mut leader_exited = false;
             while Instant::now() < grace_deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) => thread::sleep(Duration::from_millis(20)),
-                    Err(_) => return,
+                // Poll without reaping (`WNOWAIT`) so `pid` stays pinned until after `SIGKILL`.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                if rc != 0 {
+                    break;
                 }
+                if info.si_signo == libc::SIGCHLD {
+                    leader_exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
             }
-            // Still unreaped: safe to SIGKILL the process group before reaping.
-            if matches!(child.try_wait(), Ok(None)) {
+            if leader_exited {
+                // Give well-behaved grandchildren a brief moment to finish handling SIGTERM,
+                // then SIGKILL any SIGTERM-ignoring stragglers in `-pid` BEFORE reaping leader.
+                thread::sleep(Duration::from_millis(50));
+            }
+            // Leader is still unreaped, so PID reuse of `pid` / pgrp `-pid` is impossible.
+            if unsafe { libc::kill(-pid, 0) } == 0 {
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                 }
-                let _ = child.kill();
-                let _ = child.wait();
             }
+            let _ = child.kill();
+            let _ = child.wait();
         } else {
             let _ = child.kill();
             let _ = child.wait();
@@ -2610,22 +2809,31 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
                     } else {
                         if let Err(e) = state.sync_artifacts_to_peer(peer, &req_ref.files) {
                             Err(e)
+                        } else if stop_flag.load(Ordering::SeqCst) {
+                            return;
                         } else {
+                            let peer_base = match resolve_and_validate_peer_url(&peer.url) {
+                                Ok(u) => u,
+                                Err(e) => {
+                                    last_err = e;
+                                    continue;
+                                }
+                            };
                             lock_or_recover(&active_remote).push((peer.clone(), shard_id.clone()));
                             state.record_remote_shard(
                                 job_id_ref,
-                                peer.url.clone(),
+                                peer_base.clone(),
                                 shard_id.clone(),
                             );
+                            if stop_flag.load(Ordering::SeqCst) {
+                                return;
+                            }
                             let timeout = Duration::from_millis(
                                 req_ref.shard_timeout_ms.unwrap_or(DEFAULT_SHARD_TIMEOUT_MS)
                                     + 10_000,
                             );
                             let agent = state.http_agent(timeout);
-                            let url = format!(
-                                "{}/v1/internal/exec-shard",
-                                peer.url.trim_end_matches('/')
-                            );
+                            let url = format!("{peer_base}/v1/internal/exec-shard");
                             let rpc = agent
                                 .post(&url)
                                 .header("Authorization", &format!("Bearer {}", state.opts.token))
@@ -2683,13 +2891,12 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
                                 // Cancel all sibling remote & local shards belonging to THIS job.
                                 let targets = lock_or_recover(&active_remote).clone();
                                 for (p, sid) in targets {
-                                    if sid != shard_id {
+                                    if sid != shard_id
+                                        && let Ok(peer_base) = resolve_and_validate_peer_url(&p.url)
+                                    {
                                         let _ = state
                                             .http_agent(Duration::from_secs(2))
-                                            .post(&format!(
-                                                "{}/v1/internal/cancel-shard",
-                                                p.url.trim_end_matches('/')
-                                            ))
+                                            .post(&format!("{peer_base}/v1/internal/cancel-shard"))
                                             .header(
                                                 "Authorization",
                                                 &format!("Bearer {}", state.opts.token),
@@ -2773,7 +2980,12 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
         );
     }
 
-    let merged = aggregate_shard_results(&completed);
+    let merged = aggregate_shard_results(
+        &completed,
+        req.single_seed.unwrap_or(false),
+        req.coverage.as_deref(),
+        req.expect.as_deref(),
+    );
     let passed = merged["passed"].as_bool().unwrap_or(false);
     state.finish_job(
         &job_id,
@@ -2810,7 +3022,7 @@ fn route_distributed_cmd(
     body: &[u8],
     state: &MeshState,
 ) -> io::Result<()> {
-    let req = match parse_exec_cmd_request(body, Some(command)) {
+    let mut req = match parse_exec_cmd_request(body, Some(command)) {
         Ok(r) => r,
         Err(e) => return write_http_json(stream, 400, &json!({ "error": e })),
     };
@@ -2829,12 +3041,33 @@ fn route_distributed_cmd(
     let spec_label =
         req.paths.first().cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| req.spec.clone());
     let started = Instant::now();
-    let (job_id, _cancel) = state.create_job(command, spec_label, req.model.clone(), 1);
+    let (job_id, cancel_flag) = state.create_job(command, spec_label, req.model.clone(), 1);
+    let shard_id = format!("{job_id}-s0");
+    req.shard_id = Some(shard_id.clone());
 
     let mut last_err = String::new();
     for peer in &peers {
+        if cancel_flag.load(Ordering::SeqCst) {
+            state.finish_job(
+                &job_id,
+                "cancelled",
+                started.elapsed().as_millis() as u64,
+                "cancelled before dispatch",
+            );
+            return write_http_json(
+                stream,
+                200,
+                &json!({
+                    "exit_code": 143,
+                    "stdout": "",
+                    "stderr": "shard cancelled",
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "runner_id": state.opts.node_id,
+                }),
+            );
+        }
         if peer.node_id == state.opts.node_id {
-            return match execute_cmd_locally(state, &req) {
+            return match execute_cmd_locally(state, &req, Some(cancel_flag.as_ref())) {
                 Ok(val) => {
                     state.increment_job_shards(&job_id);
                     let ok = val["exit_code"].as_i64() == Some(0);
@@ -2856,8 +3089,54 @@ fn route_distributed_cmd(
             last_err = e;
             continue;
         }
+        if cancel_flag.load(Ordering::SeqCst) {
+            state.finish_job(
+                &job_id,
+                "cancelled",
+                started.elapsed().as_millis() as u64,
+                "cancelled after artifact sync",
+            );
+            return write_http_json(
+                stream,
+                200,
+                &json!({
+                    "exit_code": 143,
+                    "stdout": "",
+                    "stderr": "shard cancelled",
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "runner_id": peer.node_id,
+                }),
+            );
+        }
+        let peer_base = match resolve_and_validate_peer_url(&peer.url) {
+            Ok(u) => u,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        state.record_remote_shard(&job_id, peer_base.clone(), shard_id.clone());
+        if cancel_flag.load(Ordering::SeqCst) {
+            state.finish_job(
+                &job_id,
+                "cancelled",
+                started.elapsed().as_millis() as u64,
+                "cancelled before remote exec",
+            );
+            return write_http_json(
+                stream,
+                200,
+                &json!({
+                    "exit_code": 143,
+                    "stdout": "",
+                    "stderr": "shard cancelled",
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "runner_id": peer.node_id,
+                }),
+            );
+        }
         let agent = state.http_agent(Duration::from_millis(DEFAULT_SHARD_TIMEOUT_MS + 10_000));
-        let url = format!("{}/v1/internal/exec-cmd", peer.url.trim_end_matches('/'));
+        let url = format!("{peer_base}/v1/internal/exec-cmd");
         match agent
             .post(&url)
             .header("Authorization", &format!("Bearer {}", state.opts.token))
@@ -2913,11 +3192,13 @@ fn route_job_cancel(stream: TcpStream, job_id: &str, state: &MeshState) -> io::R
     let remote_shards: Vec<(String, String)> =
         lock_or_recover(&state.job_remote_shards).get(job_id).cloned().unwrap_or_default();
     for (peer_url, sid) in remote_shards {
-        let _ = state
-            .http_agent(Duration::from_secs(2))
-            .post(&format!("{}/v1/internal/cancel-shard", peer_url.trim_end_matches('/')))
-            .header("Authorization", &format!("Bearer {}", state.opts.token))
-            .send_json(json!({ "shard_id": sid }));
+        if let Ok(peer_base) = resolve_and_validate_peer_url(&peer_url) {
+            let _ = state
+                .http_agent(Duration::from_secs(2))
+                .post(&format!("{peer_base}/v1/internal/cancel-shard"))
+                .header("Authorization", &format!("Bearer {}", state.opts.token))
+                .send_json(json!({ "shard_id": sid }));
+        }
     }
     let mut jobs = write_or_recover(&state.jobs);
     match jobs.iter_mut().find(|j| j.id == job_id) {
@@ -3134,7 +3415,43 @@ fn intersect_string_list<'a>(
     acc.map(|s| s.into_iter().collect())
 }
 
-fn aggregate_shard_results(shards: &[ShardResponse]) -> Value {
+fn matches_expect(expected: &str, actual: &str) -> bool {
+    match expected {
+        "ok" | "diverges" | "refused_enabled" | "coverage" => actual == expected,
+        "invariant" => actual.starts_with("invariant("),
+        "property" => actual.starts_with("property("),
+        _ => {
+            if let Some(exp_inner) =
+                expected.strip_prefix("invariant(").and_then(|s| s.strip_suffix(')'))
+            {
+                let Some(got_inner) =
+                    actual.strip_prefix("invariant(").and_then(|s| s.strip_suffix(')'))
+                else {
+                    return false;
+                };
+                return got_inner == exp_inner || got_inner.ends_with(&format!("::{exp_inner}"));
+            }
+            if let Some(exp_inner) =
+                expected.strip_prefix("property(").and_then(|s| s.strip_suffix(')'))
+            {
+                let Some(got_inner) =
+                    actual.strip_prefix("property(").and_then(|s| s.strip_suffix(')'))
+                else {
+                    return false;
+                };
+                return got_inner == exp_inner || got_inner.ends_with(&format!("::{exp_inner}"));
+            }
+            expected == actual
+        }
+    }
+}
+
+fn aggregate_shard_results(
+    shards: &[ShardResponse],
+    single_seed: bool,
+    coverage: Option<&str>,
+    expect_override: Option<&str>,
+) -> Value {
     let parsed: Vec<&Value> = shards.iter().filter_map(|s| s.result.as_ref()).collect();
     if parsed.is_empty() {
         let first = &shards[0];
@@ -3176,6 +3493,11 @@ fn aggregate_shard_results(shards: &[ShardResponse]) -> Value {
             if has_total_steps {
                 obj.insert("total_steps".to_owned(), json!(total_steps));
             }
+            if let Some(exp) = expect_override {
+                let actual = obj.get("actual").and_then(Value::as_str).unwrap_or("").to_owned();
+                obj.insert("expected".to_owned(), json!(exp));
+                obj.insert("passed".to_owned(), json!(matches_expect(exp, &actual)));
+            }
         }
         return base;
     }
@@ -3186,6 +3508,11 @@ fn aggregate_shard_results(shards: &[ShardResponse]) -> Value {
             obj.insert("seeds_run".to_owned(), json!(seeds_run));
             if has_total_steps {
                 obj.insert("total_steps".to_owned(), json!(total_steps));
+            }
+            if let Some(exp) = expect_override {
+                let actual = obj.get("actual").and_then(Value::as_str).unwrap_or("").to_owned();
+                obj.insert("expected".to_owned(), json!(exp));
+                obj.insert("passed".to_owned(), json!(matches_expect(exp, &actual)));
             }
         }
         return base;
@@ -3214,15 +3541,21 @@ fn aggregate_shard_results(shards: &[ShardResponse]) -> Value {
             let actions_covered = actions_total.saturating_sub(ma.len() as u64);
             let fields_covered = fields_total.saturating_sub(mf.len() as u64);
             let cov_ok = ma.is_empty() && mf.is_empty();
-            let expected = obj.get("expected").and_then(Value::as_str).unwrap_or("ok").to_owned();
-            let actual = if cov_ok { "ok" } else { "coverage" };
+            let strict_failed = !single_seed && coverage != Some("partial") && !cov_ok;
+            let expected = expect_override
+                .or_else(|| obj.get("expected").and_then(Value::as_str))
+                .unwrap_or("ok")
+                .to_owned();
+            let actual = if strict_failed { "coverage" } else { "ok" };
+            let passed = matches_expect(&expected, actual);
             obj.insert("missing_actions".to_owned(), json!(ma));
             obj.insert("missing_fields".to_owned(), json!(mf));
             obj.insert("actions_covered".to_owned(), json!(actions_covered));
             obj.insert("fields_covered".to_owned(), json!(fields_covered));
+            obj.insert("expected".to_owned(), json!(expected));
             obj.insert("actual".to_owned(), json!(actual));
-            obj.insert("passed".to_owned(), json!(actual == expected));
-            if cov_ok {
+            obj.insert("passed".to_owned(), json!(passed));
+            if !strict_failed {
                 obj.remove("detail");
             }
         }
@@ -3431,28 +3764,74 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
 // Minimal Hardened HTTP/1.1 Parser & Response Writer
 // ---------------------------------------------------------------------------
 
-fn read_bounded_http_line<R: BufRead>(
-    reader: &mut R,
+fn read_bounded_http_line_with_deadline(
+    reader: &mut BufReader<TcpStream>,
     max_bytes: usize,
     too_large_status: u16,
     label: &str,
+    deadline: Instant,
 ) -> Result<(String, usize), (u16, String)> {
     let mut buf = Vec::new();
-    let n = reader
-        .take((max_bytes + 1) as u64)
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| (400, format!("read {label}: {e}")))?;
-    if n > max_bytes {
-        return Err((too_large_status, format!("{label} exceeds {max_bytes} byte limit")));
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err((408, "request header timeout".to_owned()));
+        };
+        if rem.is_zero() {
+            return Err((408, "request header timeout".to_owned()));
+        }
+        let _ = reader.get_ref().set_read_timeout(Some(rem));
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                return Err((408, "request header timeout".to_owned()));
+            }
+            Err(e) => return Err((400, format!("read {label}: {e}"))),
+        };
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err((too_large_status, format!("{label} exceeds {max_bytes} byte limit")));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let avail_len = avail.len();
+            if buf.len().saturating_add(avail_len) > max_bytes {
+                reader.consume(avail_len);
+                return Err((too_large_status, format!("{label} exceeds {max_bytes} byte limit")));
+            }
+            buf.extend_from_slice(avail);
+            reader.consume(avail_len);
+        }
     }
+    let n = buf.len();
     let text =
         String::from_utf8(buf).map_err(|e| (400, format!("invalid UTF-8 in {label}: {e}")))?;
     Ok((text, n))
 }
 
 fn read_http_headers(reader: &mut BufReader<TcpStream>) -> Result<HttpHead, (u16, String)> {
-    let (req_line, n) =
-        read_bounded_http_line(reader, MAX_HTTP_REQUEST_LINE_BYTES, 414, "request line")?;
+    read_http_headers_with_timeout(reader, HTTP_HEADER_TIMEOUT)
+}
+
+fn read_http_headers_with_timeout(
+    reader: &mut BufReader<TcpStream>,
+    timeout: Duration,
+) -> Result<HttpHead, (u16, String)> {
+    let deadline = Instant::now() + timeout;
+    let (req_line, n) = read_bounded_http_line_with_deadline(
+        reader,
+        MAX_HTTP_REQUEST_LINE_BYTES,
+        414,
+        "request line",
+        deadline,
+    )?;
     if n == 0 {
         return Err((400, "empty request".to_owned()));
     }
@@ -3468,7 +3847,13 @@ fn read_http_headers(reader: &mut BufReader<TcpStream>) -> Result<HttpHead, (u16
 
     loop {
         let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(total_header_bytes);
-        let (line, read) = read_bounded_http_line(reader, remaining.max(2), 431, "header")?;
+        let (line, read) = read_bounded_http_line_with_deadline(
+            reader,
+            remaining.max(2),
+            431,
+            "header",
+            deadline,
+        )?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -3576,6 +3961,7 @@ fn write_http_raw(
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         411 => "Length Required",
         413 => "Payload Too Large",
         414 => "URI Too Long",
@@ -3641,6 +4027,7 @@ mod tests {
     #[test]
     fn validate_peer_url_blocks_link_local_and_invalid_urls() {
         assert_eq!(validate_peer_url("http://127.0.0.1:7420/").unwrap(), "http://127.0.0.1:7420");
+        assert_eq!(validate_peer_url("http://[::1]:7420").unwrap(), "http://[::1]:7420");
         assert_eq!(
             validate_peer_url("https://mac-studio.local:7420").unwrap(),
             "https://mac-studio.local:7420"
@@ -3652,7 +4039,17 @@ mod tests {
             "http://169.254.0.1:7420",
             "http://[fe80::1]:7420",
             "http://[::ffff:169.254.169.254]:80",
+            "http://[::ffff:0.1.2.3]:80",
+            "http://[::169.254.169.254]:80",
+            "http://[64:ff9b::169.254.169.254]:80",
             "http://0.0.0.0:7420",
+            "http://0.1.2.3:7420",
+            "http://2852039166:80",
+            "http://0xa9fea9fe:80",
+            "http://0xa9.0xfe.0xa9.0xfe:80",
+            "http://0251.0376.0251.0376:80",
+            "http://0177.0.0.1:7420",
+            "http://169.254.43518:80",
             "http://user:pass@127.0.0.1:7420",
             "http://127.0.0.1:7420/extra",
             "http://127.0.0.1:7420?q=1",
@@ -3708,7 +4105,7 @@ mod tests {
         };
         assert!(!is_semantic_shard_failure(&s1));
         assert!(!is_semantic_shard_failure(&s2));
-        let merged = aggregate_shard_results(&[s1, s2]);
+        let merged = aggregate_shard_results(&[s1.clone(), s2], false, Some("strict"), None);
         assert_eq!(merged["passed"], json!(true));
         assert_eq!(merged["actual"], json!("ok"));
         assert_eq!(merged["seeds_run"], json!(20));
@@ -3716,6 +4113,89 @@ mod tests {
         assert_eq!(merged["fields_covered"], json!(2));
         assert_eq!(merged["missing_actions"], json!([]));
         assert_eq!(merged["missing_fields"], json!([]));
+
+        // R2-CLI-13: single_seed or coverage=partial must NOT fail strict coverage gate!
+        let partial =
+            aggregate_shard_results(std::slice::from_ref(&s1), false, Some("partial"), None);
+        assert_eq!(partial["actual"], json!("ok"));
+        assert_eq!(partial["passed"], json!(true));
+
+        let single = aggregate_shard_results(std::slice::from_ref(&s1), true, Some("strict"), None);
+        assert_eq!(single["actual"], json!("ok"));
+        assert_eq!(single["passed"], json!(true));
+
+        let strict_fail =
+            aggregate_shard_results(std::slice::from_ref(&s1), false, Some("strict"), None);
+        assert_eq!(strict_fail["actual"], json!("coverage"));
+        assert_eq!(strict_fail["passed"], json!(false));
+
+        let expect_cov = aggregate_shard_results(
+            std::slice::from_ref(&s1),
+            false,
+            Some("strict"),
+            Some("coverage"),
+        );
+        assert_eq!(expect_cov["actual"], json!("coverage"));
+        assert_eq!(expect_cov["expected"], json!("coverage"));
+        assert_eq!(expect_cov["passed"], json!(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_child_group_kills_sigterm_ignoring_grandchild_without_hanging_pipes() {
+        use std::os::unix::process::CommandExt as _;
+
+        // Leader spawns a grandchild that ignores SIGTERM and holds stdout open for 30s,
+        // while the leader itself exits immediately on SIGTERM.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(trap '' TERM; sleep 30) & wait"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn sh");
+        let pid = child.id() as i32;
+        let stdout = child.stdout.take().unwrap();
+        let out_handle = thread::spawn(move || read_capped_stream(stdout, 1024));
+        // Give shell a moment to spawn the grandchild.
+        thread::sleep(Duration::from_millis(80));
+        let started = Instant::now();
+        terminate_child_group(&mut child, pid);
+        let _ = out_handle.join().expect("pipe reader must not hang");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "terminate_child_group took too long ({:?}) — grandchild leaked?",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn read_http_headers_enforces_wall_clock_deadline_with_408() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_handle = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(b"GET /health HTTP/1.1\r\n");
+            let _ = s.flush();
+            // Drip 1 header every 60ms so per-read timeout wouldn't fire unless wall-clock deadline is enforced.
+            for i in 0..10 {
+                thread::sleep(Duration::from_millis(60));
+                if s.write_all(format!("X-Slow-{i}: v\r\n").as_bytes()).is_err() {
+                    break;
+                }
+                let _ = s.flush();
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let err = read_http_headers_with_timeout(&mut reader, Duration::from_millis(200))
+            .expect_err("slowloris headers must time out");
+        assert_eq!(err.0, 408, "expected 408 Request Timeout, got {err:?}");
+        let _ = client_handle.join();
     }
 
     #[test]

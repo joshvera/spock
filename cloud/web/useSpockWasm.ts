@@ -109,7 +109,9 @@ export function useSpockWasm() {
 
   const spawnWorker = useCallback(() => {
     workerRef.current?.terminate();
-    rejectAllPending(new Error("cancelled"));
+    const cancelErr = new Error("cancelled");
+    readyRejectRef.current?.(cancelErr);
+    rejectAllPending(cancelErr);
 
     setStatus("loading");
     setInitError(null);

@@ -54,7 +54,7 @@ function CodeFence({ lang, code }: { lang: string; code: string }) {
 function renderInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   // Matches: `code`, **bold**, *italic*, ~~strike~~, [label](url)
-  const re = /(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*\n]+\*|\[[^\]]+\]\((https?:\/\/[^\s)]+)\))/g;
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*\n]+\*|\[[^\[\]\n]+\]\((https?:\/\/[^\s)]+)\))/g;
   let last = 0;
   let match: RegExpExecArray | null;
   let key = 0;

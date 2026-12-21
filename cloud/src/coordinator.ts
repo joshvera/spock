@@ -168,11 +168,12 @@ export class JobCoordinatorCore {
               const shardAc = new AbortController();
               const onT1Abort = () => shardAc.abort(t1Controller.signal.reason);
               t1Controller.signal.addEventListener("abort", onT1Abort, { once: true });
+              const t1TimeoutMs = Math.min(shardTimeoutMs, 240_000);
+              let shardTimedOut = false;
               const t1Timer = setTimeout(() => {
-                shardAc.abort(
-                  new Error(`tier1 shard timed out after ${Math.min(shardTimeoutMs, 240_000)}ms`),
-                );
-              }, Math.min(shardTimeoutMs, 240_000));
+                shardTimedOut = true;
+                shardAc.abort("tier1_timeout");
+              }, t1TimeoutMs);
               if (typeof (t1Timer as unknown as { unref?: () => void }).unref === "function") {
                 (t1Timer as unknown as { unref: () => void }).unref();
               }
@@ -180,9 +181,12 @@ export class JobCoordinatorCore {
                 const res = await dispatchT1(tier1Meta, body, shard, shardAc.signal);
                 if (t1Controller.signal.aborted || controller.signal.aborted) return;
                 if (!res.ok) {
-                  if (res.promotable) {
+                  if (res.promotable || shardTimedOut) {
+                    const reason = shardTimedOut
+                      ? `tier1 shard timed out after ${t1TimeoutMs}ms`
+                      : res.reason;
                     if (!promoted) {
-                      promoted = `shard ${shard.index}: ${res.reason}`;
+                      promoted = `shard ${shard.index}: ${reason}`;
                       t1Controller.abort(new Error(promoted));
                     }
                     return;
@@ -211,7 +215,11 @@ export class JobCoordinatorCore {
                 }
               } catch (err) {
                 if (!t1Controller.signal.aborted && !controller.signal.aborted) {
-                  const msg = err instanceof Error ? err.message : String(err);
+                  const msg = shardTimedOut
+                    ? `tier1 shard timed out after ${t1TimeoutMs}ms`
+                    : err instanceof Error
+                      ? err.message
+                      : String(err);
                   if (!promoted) {
                     promoted = `shard ${shard.index}: ${msg}`;
                     t1Controller.abort(new Error(promoted));

@@ -78,6 +78,7 @@ struct CacheKey {
     spec: PathBuf,
     model: Option<String>,
     root: Option<PathBuf>,
+    max_states: usize,
 }
 
 struct CachedModel {
@@ -126,7 +127,7 @@ struct EngineState {
     cache: HashMap<CacheKey, CachedModel>,
     sessions: BTreeMap<String, LiveSession>,
     violations: VecDeque<ViolationSummary>,
-    watched_dirs: BTreeSet<PathBuf>,
+    watched_dirs: BTreeMap<PathBuf, RecursiveMode>,
     watcher: Option<RecommendedWatcher>,
 }
 
@@ -559,7 +560,7 @@ fn spawn_engine(
                 cache: HashMap::new(),
                 sessions: BTreeMap::new(),
                 violations: VecDeque::new(),
-                watched_dirs: BTreeSet::new(),
+                watched_dirs: BTreeMap::new(),
                 watcher,
             };
 
@@ -708,7 +709,7 @@ impl EngineState {
             uptime_ms: self.started_at.elapsed().as_millis() as u64,
             requests_served: self.requests_served,
             prewarmed_count: self.prewarmed_count,
-            watched_dirs: self.watched_dirs.iter().map(|d| d.display().to_string()).collect(),
+            watched_dirs: self.watched_dirs.keys().map(|d| d.display().to_string()).collect(),
             cached_models,
             active_sessions: self.sessions.len(),
             recent_violations: self.violations.iter().cloned().collect(),
@@ -750,13 +751,13 @@ impl EngineState {
             return;
         };
         let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        if self.watched_dirs.contains(&canon) {
+        if self.watched_dirs.contains_key(&canon) {
             return;
         }
         if let Some(watcher) = &mut self.watcher
             && watcher.watch(&canon, RecursiveMode::NonRecursive).is_ok()
         {
-            self.watched_dirs.insert(canon);
+            self.watched_dirs.insert(canon, RecursiveMode::NonRecursive);
         }
     }
 
@@ -790,14 +791,17 @@ impl EngineState {
 
     fn ensure_watching_dir(&mut self, dir: &Path) -> Result<(), String> {
         let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        if self.watched_dirs.contains(&canon) {
+        if self.watched_dirs.get(&canon) == Some(&RecursiveMode::Recursive) {
             return Ok(());
         }
         if let Some(watcher) = &mut self.watcher {
+            if self.watched_dirs.contains_key(&canon) {
+                let _ = watcher.unwatch(&canon);
+            }
             watcher
                 .watch(&canon, RecursiveMode::Recursive)
                 .map_err(|e| format!("watch {}: {e}", canon.display()))?;
-            self.watched_dirs.insert(canon);
+            self.watched_dirs.insert(canon, RecursiveMode::Recursive);
         }
         Ok(())
     }
@@ -833,9 +837,12 @@ impl EngineState {
             }
             let spec_str = key.spec.to_string_lossy().to_string();
             let root_str = key.root.as_ref().map(|r| r.to_string_lossy().to_string());
-            if let Ok((_, false)) =
-                self.get_or_compile(&spec_str, key.model.as_deref(), root_str.as_deref(), None)
-            {
+            if let Ok((_, false)) = self.get_or_compile(
+                &spec_str,
+                key.model.as_deref(),
+                root_str.as_deref(),
+                Some(key.max_states),
+            ) {
                 self.prewarmed_count += 1;
             }
         }
@@ -856,10 +863,12 @@ impl EngineState {
             }
             None => None,
         };
+        let resolved_max_states = max_states.unwrap_or_else(|| TraceOptions::default().max_states);
         let key = CacheKey {
             spec: spec_path.clone(),
             model: model.map(ToOwned::to_owned),
             root: root_path.clone(),
+            max_states: resolved_max_states,
         };
         if let Some(entry) = self.cache.get(&key)
             && dependencies_unchanged(entry)
@@ -877,10 +886,7 @@ impl EngineState {
             let fp = file_fingerprint(dep)?;
             dependencies.push((dep.clone(), fp));
         }
-        let opts = TraceOptions {
-            max_states: max_states.unwrap_or_else(|| TraceOptions::default().max_states),
-            ..TraceOptions::default()
-        };
+        let opts = TraceOptions { max_states: resolved_max_states, ..TraceOptions::default() };
         let session = Session::open(&program, &opts).map_err(|outcome| match outcome {
             TraceOutcome::Error { message, .. } => message,
             other => format!("failed to compile trace session: {other:?}"),

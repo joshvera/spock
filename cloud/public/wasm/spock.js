@@ -11,6 +11,7 @@
 // it is.
 import init, {
   __wbg_reset_state as reset,
+  TraceSession as RawTraceSession,
   check as checkText,
   format as formatText,
   initSync,
@@ -53,6 +54,58 @@ export function validate(source, options = {}) {
 /** Run `spock lint` on a model of `source` (static or bounded state-space lints). */
 export function lint(source, options = {}) {
   return JSON.parse(guarded(() => lintText(source, JSON.stringify(options))));
+}
+
+/**
+ * Incremental trace-checking session for Durable Objects and long-lived workers (RFD0008, RFD0011).
+ * Keeps the compiled model warm across `push` calls and supports `frontier()` / `TraceSession.reopen()`
+ * so a Durable Object can survive isolate eviction in O(|frontier|) space and time.
+ */
+export class TraceSession {
+  #inner;
+
+  constructor(inner) {
+    this.#inner = inner;
+  }
+
+  static open(source, options = {}) {
+    const inner = guarded(() => RawTraceSession.open(source, JSON.stringify(options)));
+    return new TraceSession(inner);
+  }
+
+  static reopen(source, snapshot, options = {}) {
+    const snapText = typeof snapshot === "string" ? snapshot : JSON.stringify(snapshot);
+    const inner = guarded(() => RawTraceSession.reopen(source, snapText, JSON.stringify(options)));
+    return new TraceSession(inner);
+  }
+
+  push(event) {
+    const line = typeof event === "string" ? event : JSON.stringify(event);
+    return JSON.parse(guarded(() => this.#inner.push(line)));
+  }
+
+  behavior() {
+    return JSON.parse(guarded(() => this.#inner.behavior()));
+  }
+
+  frontier() {
+    return JSON.parse(guarded(() => this.#inner.frontier()));
+  }
+
+  matched() {
+    return guarded(() => this.#inner.matched());
+  }
+
+  reset() {
+    return guarded(() => this.#inner.reset());
+  }
+
+  free() {
+    if (this.#inner) {
+      this.#inner.free();
+      this.#inner = null;
+    }
+  }
 }
 
 /** Whether the instance is one a call didn't return from: making a new one failed. */

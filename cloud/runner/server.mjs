@@ -287,12 +287,15 @@ function storeArtifact(expectedHash, buf) {
   return { hash: expectedHash, size: buf.length, existed: false };
 }
 
-function safeRelPath(p) {
+function safeRelPath(p, { allowDot = false } = {}) {
   if (typeof p !== "string" || p.length === 0 || p.includes("\0")) {
     throw new HttpError(400, `invalid file path: ${String(p)}`);
   }
   const stripped = p.replace(/^(?:\.\/)+/, "");
   const norm = normalize(stripped);
+  if (allowDot && (p === "." || p === "./" || norm === ".")) {
+    return ".";
+  }
   if (
     !norm ||
     norm === "." ||
@@ -359,6 +362,16 @@ function validatePositiveNumberFlag(val, fieldName, min, max) {
   return String(n);
 }
 
+// Host-only spock-dst-wasm flags that must never be accepted via guest extra_args (R2-BE-04).
+const DISALLOWED_WASM_HOST_FLAGS = [
+  "--vfs-dir",
+  "--vfs-mount",
+  "--warm",
+  "--snapshot-save",
+  "--snapshot-load",
+  "--precompile",
+];
+
 function validateExtraArgs(extraArgs) {
   if (extraArgs === undefined || extraArgs === null) return [];
   if (!Array.isArray(extraArgs) || extraArgs.length > 64) {
@@ -368,6 +381,11 @@ function validateExtraArgs(extraArgs) {
   for (const a of extraArgs) {
     if (typeof a !== "string" || a.length > 1024 || a.includes("\0")) {
       throw new HttpError(400, "invalid element in extra_args");
+    }
+    for (const flag of DISALLOWED_WASM_HOST_FLAGS) {
+      if (a === flag || a.startsWith(`${flag}=`)) {
+        throw new HttpError(400, `disallowed host flag in extra_args: ${flag}`);
+      }
     }
     out.push(a);
   }
@@ -747,7 +765,7 @@ async function handleTest(req, signal) {
       cliArgs.push("--steps", validateIntFlag(steps, "steps", 1, 10_000_000));
     }
     if (typeof root === "string" && root.length > 0) {
-      cliArgs.push("--root", safeRelPath(root));
+      cliArgs.push("--root", safeRelPath(root, { allowDot: true }));
     }
     if (Array.isArray(runtime_cmds) && runtime_cmds.length > 0) {
       throw new HttpError(
@@ -841,7 +859,7 @@ async function handleCheck(req, signal) {
     cliArgs.push("--filter", validateFilter(body.filter));
   }
   if (body.root !== undefined && body.root !== null && body.root !== "") {
-    cliArgs.push("--root", safeRelPath(body.root));
+    cliArgs.push("--root", safeRelPath(body.root, { allowDot: true }));
   }
   if (body.json) cliArgs.push("--json");
   if (body.quiet) cliArgs.push("--quiet");
@@ -876,7 +894,7 @@ async function handleCheck(req, signal) {
   const safePaths = [];
   if (Array.isArray(body.paths)) {
     for (const p of body.paths) {
-      safePaths.push(safeRelPath(p));
+      safePaths.push(safeRelPath(p, { allowDot: true }));
     }
   }
   if (safePaths.length > 0) {
@@ -907,7 +925,7 @@ async function handleProve(req, signal) {
     cliArgs.push("--filter", validateFilter(body.filter));
   }
   if (body.root !== undefined && body.root !== null && body.root !== "") {
-    cliArgs.push("--root", safeRelPath(body.root));
+    cliArgs.push("--root", safeRelPath(body.root, { allowDot: true }));
   }
   if (body.json) cliArgs.push("--json");
   if (body.quiet) cliArgs.push("--quiet");
@@ -930,7 +948,7 @@ async function handleProve(req, signal) {
   const safePaths = [];
   if (Array.isArray(body.paths)) {
     for (const p of body.paths) {
-      safePaths.push(safeRelPath(p));
+      safePaths.push(safeRelPath(p, { allowDot: true }));
     }
   }
   if (safePaths.length > 0) {
@@ -1085,6 +1103,50 @@ export function createRunnerServer() {
           return res.end(bytes);
         } finally {
           rmSync(jobDir, { recursive: true, force: true });
+        }
+      }
+
+      if (method === "POST" && pathname === "/internal/cwasm/check") {
+        const body = await readJson(req);
+        const ids = Array.isArray(body.ids) ? body.ids : [];
+        const present = [];
+        const missing = [];
+        for (const id of ids) {
+          if (hasTrustedCwasm(id)) present.push(id);
+          else missing.push(id);
+        }
+        return sendJson(res, 200, { present, missing });
+      }
+
+      const cwasmMatch = /^\/internal\/cwasm\/([^/]+)$/.exec(pathname);
+      if (cwasmMatch) {
+        let id;
+        try {
+          id = decodeURIComponent(cwasmMatch[1]);
+        } catch {
+          throw new HttpError(400, "invalid cwasm id encoding");
+        }
+        if (!isValidSnapshotId(id)) {
+          throw new HttpError(400, `invalid cwasm id: ${id}`);
+        }
+        if (method === "HEAD") {
+          res.writeHead(hasTrustedCwasm(id) ? 200 : 404);
+          return res.end();
+        }
+        if (method === "PUT") {
+          const buf = await readBody(req);
+          const rawWasmHash =
+            typeof req.headers["x-spock-wasm-hash"] === "string"
+              ? req.headers["x-spock-wasm-hash"].trim()
+              : "";
+          let wasmHash = null;
+          if (rawWasmHash.length > 0) {
+            if (!HEX_SHA256.test(rawWasmHash)) {
+              throw new HttpError(400, `invalid x-spock-wasm-hash header: ${rawWasmHash}`);
+            }
+            wasmHash = rawWasmHash;
+          }
+          return sendJson(res, 200, storeTrustedCwasm(id, buf, wasmHash));
         }
       }
 

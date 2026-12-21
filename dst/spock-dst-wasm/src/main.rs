@@ -1481,6 +1481,10 @@ fn parse_host_flags(raw_args: &[String], skip_vfs_preload: bool) -> Result<HostF
     let mut i = 0;
     while i < raw_args.len() {
         let arg = &raw_args[i];
+        if arg == "--" {
+            guest_args.extend_from_slice(&raw_args[i + 1..]);
+            break;
+        }
         if arg == "--warm" {
             warm = true;
         } else if let Some(dir) = arg.strip_prefix("--vfs-dir=") {
@@ -2219,5 +2223,29 @@ mod tests {
         assert_eq!(out_a1.stdout, "1");
         assert_eq!(out_b.stdout, "1", "memory.size leaked across seeds");
         assert_eq!(out_a2.stdout, "1", "A/B/A replay observed drifted memory.size");
+    }
+
+    #[test]
+    fn parse_host_flags_stops_at_double_dash() {
+        let raw: Vec<String> =
+            vec!["--warm", "--", "--vfs-dir=/etc", "--vfs-mount=/tmp:/mnt", "--warm", "guest-arg"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        let flags = parse_host_flags(&raw, true).expect("parse host flags");
+        assert!(flags.warm);
+        assert!(flags.preopen_dirs.is_empty());
+        assert_eq!(
+            flags.guest_args,
+            vec!["--vfs-dir=/etc", "--vfs-mount=/tmp:/mnt", "--warm", "guest-arg"]
+        );
+
+        // Without leading host flags, `--warm` after `--` stays guest-only and is not enabled.
+        let raw2: Vec<String> =
+            vec!["--", "--warm", "--vfs-dir", "/etc"].into_iter().map(String::from).collect();
+        let flags2 = parse_host_flags(&raw2, true).expect("parse host flags 2");
+        assert!(!flags2.warm);
+        assert!(flags2.preopen_dirs.is_empty());
+        assert_eq!(flags2.guest_args, vec!["--warm", "--vfs-dir", "/etc"]);
     }
 }

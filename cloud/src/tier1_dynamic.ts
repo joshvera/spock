@@ -1521,6 +1521,9 @@ export async function runDstShardInTier1Dynamic(
     return { ok: true, shard };
   } catch (err) {
     if (signal?.aborted) {
+      if (signal.reason === "tier1_timeout") {
+        return { ok: false, promotable: true, reason: "tier1 shard timed out" };
+      }
       return { ok: false, promotable: false, reason: "aborted" };
     }
     const reason = err instanceof Error ? `${err.name}: ${err.message}` : String(err);

@@ -1,6 +1,47 @@
 /* tslint:disable */
 /* eslint-disable */
 
+/**
+ * Incremental trace-checking session for JavaScript, Cloudflare Workers, and Durable Objects
+ * (RFD0008, RFD0011, issue #28). Keeps the compiled model warm across `push` calls and exposes
+ * [`TraceSession::frontier`] + [`TraceSession::reopen`] so a Durable Object can survive isolate
+ * eviction without replaying its entire trace.
+ */
+export class TraceSession {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Returns one matching behavior from the session's current frontier as JSON.
+     */
+    behavior(): string;
+    /**
+     * Serializes the current candidate frontier as JSON for persistence across DO eviction.
+     */
+    frontier(): string;
+    /**
+     * Returns how many events have matched so far (including events before `reopen`).
+     */
+    matched(): number;
+    /**
+     * Opens an incremental trace session for `source` with `options` (JSON [`TraceOptions`]).
+     */
+    static open(source: string, options: string): TraceSession;
+    /**
+     * Pushes one JSONL event line into the session, returning JSON `{ ok, states, matched }` or
+     * `{ ok: false, report }` while leaving the session unchanged on refusal.
+     */
+    push(event: string): string;
+    /**
+     * Reopens a trace session from a JSON snapshot previously returned by [`Self::frontier`].
+     */
+    static reopen(source: string, snapshot: string, options: string): TraceSession;
+    /**
+     * Clears matched events and frontier states while keeping the compiled model warm.
+     */
+    reset(): void;
+}
+
 export function __wbg_reset_state(): void;
 
 /**
@@ -43,10 +84,18 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_tracesession_free: (a: number, b: number) => void;
     readonly check: (a: any, b: any) => [number, number, number, number];
     readonly format: (a: any) => [number, number, number, number];
     readonly lint: (a: any, b: any) => [number, number, number, number];
     readonly trace: (a: any, b: any, c: any) => [number, number, number, number];
+    readonly tracesession_behavior: (a: number) => [number, number, number, number];
+    readonly tracesession_frontier: (a: number) => [number, number, number, number];
+    readonly tracesession_matched: (a: number) => [number, number, number];
+    readonly tracesession_open: (a: any, b: any) => [number, number, number];
+    readonly tracesession_push: (a: number, b: any) => [number, number, number, number];
+    readonly tracesession_reopen: (a: any, b: any, c: any) => [number, number, number];
+    readonly tracesession_reset: (a: number) => [number, number];
     readonly validate: (a: any, b: any) => [number, number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

@@ -9,26 +9,30 @@
 use std::{
     collections::HashMap,
     fs,
+    io::{self, Read as _},
     path::{Component, Path, PathBuf},
+    pin::Pin,
     process::Stdio,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::{
+    io::{AsyncRead, ReadBuf},
     process::Command as TokioCommand,
-    sync::{Mutex, Semaphore, watch},
+    sync::{Mutex, OwnedMutexGuard, Semaphore, watch},
     task::AbortHandle,
 };
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{Message, client::IntoClientRequest as _, http::header::AUTHORIZATION},
+    tungstenite::{self, Message, client::IntoClientRequest as _, http::header::AUTHORIZATION},
 };
 
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 120_000;
@@ -36,6 +40,9 @@ const MIN_RPC_TIMEOUT_MS: u64 = 1_000;
 const MAX_RPC_TIMEOUT_MS: u64 = 600_000;
 const MAX_RPC_STDOUT_CHARS: usize = 256_000;
 const MAX_RPC_STDERR_CHARS: usize = 64_000;
+const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+const MAX_READ_FILE_LINES: usize = 500;
+const MAX_GREP_STDOUT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 
 #[derive(Debug, Clone)]
 pub(crate) struct JoinNodeOptions {
@@ -177,27 +184,60 @@ impl Drop for BusyGuard {
     }
 }
 
+type ActiveTasks = Arc<std::sync::Mutex<HashMap<u64, AbortHandle>>>;
+
 struct TaskRegistryGuard {
     id: u64,
-    tasks: Arc<Mutex<HashMap<u64, AbortHandle>>>,
+    tasks: ActiveTasks,
 }
 
 impl Drop for TaskRegistryGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.tasks.try_lock() {
-            map.remove(&self.id);
-        }
+        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.id);
     }
 }
 
-async fn abort_all_tasks(tasks: &Arc<Mutex<HashMap<u64, AbortHandle>>>) {
+fn abort_all_tasks(tasks: &ActiveTasks) {
     let handles: Vec<AbortHandle> = {
-        let mut map = tasks.lock().await;
+        let mut map = tasks.lock().unwrap_or_else(|e| e.into_inner());
         map.drain().map(|(_, h)| h).collect()
     };
     for h in handles {
         h.abort();
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseDisposition {
+    Reconnect,
+    ReplacedExit,
+    AuthError(String),
+}
+
+fn classify_close_code(code: u16, reason: &str) -> CloseDisposition {
+    match code {
+        4001 => {
+            let suffix = if reason.is_empty() { String::new() } else { format!(": {reason}") };
+            CloseDisposition::AuthError(format!(
+                "spock cloud join: token revoked or unauthorized (close 4001{suffix})"
+            ))
+        }
+        4000 => CloseDisposition::ReplacedExit,
+        _ => CloseDisposition::Reconnect,
+    }
+}
+
+fn fatal_http_connect_error(err: &tungstenite::Error) -> Option<String> {
+    if let tungstenite::Error::Http(resp) = err {
+        let code = resp.status().as_u16();
+        if code == 401 || code == 403 {
+            return Some(format!(
+                "spock cloud join: authentication rejected by server (HTTP {code}); check your token"
+            ));
+        }
+    }
+    None
 }
 
 async fn node_reconnect_loop(
@@ -252,8 +292,7 @@ async fn node_reconnect_loop(
 
                 let (sink, mut stream) = ws_stream.split();
                 let sink = Arc::new(Mutex::new(sink));
-                let active_tasks: Arc<Mutex<HashMap<u64, AbortHandle>>> =
-                    Arc::new(Mutex::new(HashMap::new()));
+                let active_tasks: ActiveTasks = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
                 let hello = HelloFrame {
                     kind: "hello",
@@ -298,6 +337,8 @@ async fn node_reconnect_loop(
                 });
 
                 let mut shutting_down = false;
+                let mut replaced_exit = false;
+                let mut fatal_err: Option<String> = None;
                 loop {
                     let next_msg = tokio::select! {
                         msg = stream.next() => msg,
@@ -335,50 +376,48 @@ async fn node_reconnect_loop(
                                     .unwrap_or(DEFAULT_RPC_TIMEOUT_MS)
                                     .clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS);
 
-                                let tasks_insert = Arc::clone(&active_tasks);
+                                // Hold the std::sync::Mutex across spawn + insert so a fast RPC
+                                // can never drop TaskRegistryGuard before its AbortHandle is inserted.
+                                let mut map =
+                                    active_tasks.lock().unwrap_or_else(|e| e.into_inner());
                                 let jh = tokio::spawn(async move {
                                     let _reg_guard =
                                         TaskRegistryGuard { id: task_id, tasks: tasks_clone };
                                     let started = Instant::now();
-                                    let reply = match sem_clone.acquire_owned().await {
-                                        Ok(_permit) => {
+                                    let outcome = tokio::time::timeout(
+                                        Duration::from_millis(timeout_ms),
+                                        async {
+                                            let _permit =
+                                                sem_clone.acquire_owned().await.map_err(|_| {
+                                                    "node slot semaphore closed".to_owned()
+                                                })?;
                                             let _busy_guard = BusyGuard::enter(busy_clone);
-                                            let outcome = tokio::time::timeout(
-                                                Duration::from_millis(timeout_ms),
-                                                dispatch_rpc(&opts_clone, &method, &frame.params),
-                                            )
-                                            .await;
-                                            let wall_ms = started.elapsed().as_millis() as u64;
-                                            match outcome {
-                                                Ok(Ok(data)) => json!({
-                                                    "type": "rpc_result",
-                                                    "call_id": call_id,
-                                                    "ok": true,
-                                                    "wall_ms": wall_ms,
-                                                    "data": data,
-                                                }),
-                                                Ok(Err(err)) => json!({
-                                                    "type": "rpc_result",
-                                                    "call_id": call_id,
-                                                    "ok": false,
-                                                    "wall_ms": wall_ms,
-                                                    "error": err,
-                                                }),
-                                                Err(_) => json!({
-                                                    "type": "rpc_result",
-                                                    "call_id": call_id,
-                                                    "ok": false,
-                                                    "wall_ms": wall_ms,
-                                                    "error": format!("RPC `{method}` timed out after {timeout_ms}ms"),
-                                                }),
-                                            }
-                                        }
+                                            dispatch_rpc(&opts_clone, &method, &frame.params).await
+                                        },
+                                    )
+                                    .await;
+                                    let wall_ms = started.elapsed().as_millis() as u64;
+                                    let reply = match outcome {
+                                        Ok(Ok(data)) => json!({
+                                            "type": "rpc_result",
+                                            "call_id": call_id,
+                                            "ok": true,
+                                            "wall_ms": wall_ms,
+                                            "data": data,
+                                        }),
+                                        Ok(Err(err)) => json!({
+                                            "type": "rpc_result",
+                                            "call_id": call_id,
+                                            "ok": false,
+                                            "wall_ms": wall_ms,
+                                            "error": err,
+                                        }),
                                         Err(_) => json!({
                                             "type": "rpc_result",
                                             "call_id": call_id,
                                             "ok": false,
-                                            "wall_ms": started.elapsed().as_millis() as u64,
-                                            "error": "node slot semaphore closed",
+                                            "wall_ms": wall_ms,
+                                            "error": format!("RPC `{method}` timed out after {timeout_ms}ms"),
                                         }),
                                     };
                                     let _ = sink_clone
@@ -387,13 +426,31 @@ async fn node_reconnect_loop(
                                         .send(Message::Text(reply.to_string().into()))
                                         .await;
                                 });
-                                tasks_insert.lock().await.insert(task_id, jh.abort_handle());
+                                map.insert(task_id, jh.abort_handle());
                             }
                         }
                         Ok(Message::Ping(p)) => {
                             let _ = sink.lock().await.send(Message::Pong(p)).await;
                         }
-                        Ok(Message::Close(_)) => break,
+                        Ok(Message::Close(frame)) => {
+                            if let Some(cf) = frame {
+                                let code: u16 = cf.code.into();
+                                match classify_close_code(code, cf.reason.as_str()) {
+                                    CloseDisposition::AuthError(msg) => {
+                                        fatal_err = Some(msg);
+                                    }
+                                    CloseDisposition::ReplacedExit => {
+                                        eprintln!(
+                                            "spock cloud join: replaced by newer connection for node `{}` (close 4000); exiting.",
+                                            opts.node_id
+                                        );
+                                        replaced_exit = true;
+                                    }
+                                    CloseDisposition::Reconnect => {}
+                                }
+                            }
+                            break;
+                        }
                         Err(e) => {
                             eprintln!("spock cloud join: connection closed ({e})");
                             break;
@@ -403,7 +460,13 @@ async fn node_reconnect_loop(
                 }
 
                 hb_task.abort();
-                abort_all_tasks(&active_tasks).await;
+                abort_all_tasks(&active_tasks);
+                if let Some(err) = fatal_err {
+                    return Err(err);
+                }
+                if replaced_exit {
+                    return Ok(());
+                }
                 if shutting_down {
                     let _ = sink.lock().await.send(Message::Close(None)).await;
                     eprintln!("\nspock cloud join: disconnected cleanly.");
@@ -411,6 +474,9 @@ async fn node_reconnect_loop(
                 }
             }
             Err(e) => {
+                if let Some(fatal) = fatal_http_connect_error(&e) {
+                    return Err(fatal);
+                }
                 eprintln!("spock cloud join: connect failed ({e}); retrying in {backoff_sec}s…");
             }
         }
@@ -587,62 +653,227 @@ fn safe_rel_path(base: &Path, raw: &str) -> Result<PathBuf, String> {
         return Err("absolute paths are not allowed".into());
     }
     for comp in p.components() {
-        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
-            return Err(format!("path escapes workspace: {raw}"));
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("path escapes workspace: {raw}"));
+            }
+            Component::Normal(seg) if seg == ".git" => {
+                return Err(format!("access to `.git` is not allowed: {raw}"));
+            }
+            _ => {}
         }
     }
     Ok(base.join(p))
 }
 
 /// Resolves `raw` under `base` and verifies after canonicalization that the target stays
-/// strictly inside the canonical `base` directory (preventing symlink escapes).
+/// strictly inside the canonical `base` directory (preventing symlink escapes and `.git` access).
 fn safe_canonical_path(base: &Path, raw: &str) -> Result<PathBuf, String> {
     let joined = safe_rel_path(base, raw)?;
     let canon_root = fs::canonicalize(base).map_err(|e| format!("canonicalize root: {e}"))?;
     let canon_target = fs::canonicalize(&joined).map_err(|e| format!("resolve {raw}: {e}"))?;
-    if !canon_target.starts_with(&canon_root) {
-        return Err(format!("path escapes workspace via symlink: {raw}"));
+    let rel = canon_target
+        .strip_prefix(&canon_root)
+        .map_err(|_| format!("path escapes workspace via symlink: {raw}"))?;
+    if rel.components().any(|c| matches!(c, Component::Normal(seg) if seg == ".git")) {
+        return Err(format!("access to `.git` is not allowed: {raw}"));
     }
     Ok(canon_target)
 }
 
 fn host_git_command() -> TokioCommand {
     let mut cmd = TokioCommand::new("git");
-    cmd.kill_on_drop(true).args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]);
+    cmd.kill_on_drop(true).args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "core.sshCommand=false",
+    ]);
     cmd
 }
 
-async fn ensure_repo_checkout(repo: &str, base_sha: Option<&str>) -> Result<PathBuf, String> {
+fn ensure_private_dir_0700(dir: &Path) -> Result<(), String> {
+    if !dir.exists() && fs::symlink_metadata(dir).is_err() {
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            if let Err(e) = builder.create(dir)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(format!("mkdir {}: {e}", dir.display()));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+    }
+
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("lstat workspace root {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlink workspace root: {}", dir.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!("workspace root is not a directory: {}", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!(
+                "workspace root {} is owned by uid {} (expected {})",
+                dir.display(),
+                meta.uid(),
+                euid
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
+            let refreshed = fs::symlink_metadata(dir)
+                .map_err(|e| format!("re-lstat {}: {e}", dir.display()))?;
+            if refreshed.file_type().is_symlink()
+                || refreshed.uid() != euid
+                || (refreshed.mode() & 0o077) != 0
+            {
+                return Err(format!(
+                    "workspace root {} failed 0700 ownership verification",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verified_workspaces_root() -> Result<PathBuf, String> {
+    let dir = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        PathBuf::from(xdg.trim()).join("spock").join("node-workspaces")
+    } else if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        PathBuf::from(home.trim()).join(".cache").join("spock").join("node-workspaces")
+    } else {
+        #[cfg(unix)]
+        let suffix = format!("spock-node-ws-{}", unsafe { libc::geteuid() });
+        #[cfg(not(unix))]
+        let suffix = format!("spock-node-ws-{}", std::process::id());
+        std::env::temp_dir().join(suffix)
+    };
+    ensure_private_dir_0700(&dir)?;
+    Ok(dir)
+}
+
+fn repo_checkout_mutex(slug: &str) -> Arc<Mutex<()>> {
+    static REPO_LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+        OnceLock::new();
+    let map = REPO_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(slug.to_owned()).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+async fn checkout_base_sha(repo_dir: &Path, raw_sha: &str) -> Result<(), String> {
+    let sha = raw_sha.trim();
+    if sha.is_empty() {
+        return Ok(());
+    }
+    if !(7..=40).contains(&sha.len()) || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("invalid base_sha `{sha}`: expected 7..=40 hex characters"));
+    }
+
+    let has_commit = host_git_command()
+        .current_dir(repo_dir)
+        .args(["rev-parse", "--verify", "--quiet", &format!("{sha}^{{commit}}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !has_commit {
+        let fetch_out = host_git_command()
+            .current_dir(repo_dir)
+            .args(["fetch", "--depth", "1", "origin", sha])
+            .output()
+            .await
+            .map_err(|e| format!("git fetch {sha}: {e}"))?;
+        if !fetch_out.status.success() {
+            return Err(format!(
+                "git fetch {sha} failed (exit {:?}): {}",
+                fetch_out.status.code(),
+                truncate_lossy(&fetch_out.stderr, 2_048).trim()
+            ));
+        }
+    }
+
+    let co_out = host_git_command()
+        .current_dir(repo_dir)
+        .args(["checkout", "--quiet", "--force", "--detach", sha])
+        .output()
+        .await
+        .map_err(|e| format!("git checkout {sha}: {e}"))?;
+    if !co_out.status.success() {
+        return Err(format!(
+            "git checkout {sha} failed (exit {:?}): {}",
+            co_out.status.code(),
+            truncate_lossy(&co_out.stderr, 2_048).trim()
+        ));
+    }
+    Ok(())
+}
+
+async fn ensure_repo_checkout(
+    repo: &str,
+    base_sha: Option<&str>,
+) -> Result<(PathBuf, OwnedMutexGuard<()>), String> {
     let (owner, name) = validate_repo_slug(repo)?;
     let slug = format!("{owner}__{name}");
-    let cache_root = std::env::temp_dir().join("spock-node-workspaces").join(slug);
-    fs::create_dir_all(&cache_root).map_err(|e| format!("mkdir workspace: {e}"))?;
+    let repo_guard = repo_checkout_mutex(&slug).lock_owned().await;
+
+    let ws_root = verified_workspaces_root()?;
+    let cache_root = ws_root.join(&slug);
+    if let Ok(meta) = fs::symlink_metadata(&cache_root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing symlink repo workspace: {}", cache_root.display()));
+    }
+    ensure_private_dir_0700(&cache_root)?;
+
     let git_dir = cache_root.join(".git");
     if !git_dir.exists() {
         let clone_url = format!("https://github.com/{owner}/{name}.git");
-        let status = host_git_command()
+        let out = host_git_command()
             .args(["clone", "--depth", "1", "--", &clone_url])
             .arg(&cache_root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .status()
+            .output()
             .await
             .map_err(|e| format!("git clone failed: {e}"))?;
-        if !status.success() {
-            return Err(format!("git clone {repo} failed (exit {:?})", status.code()));
+        if !out.status.success() {
+            return Err(format!(
+                "git clone {repo} failed (exit {:?}): {}",
+                out.status.code(),
+                truncate_lossy(&out.stderr, 2_048).trim()
+            ));
         }
     }
-    if let Some(sha) = base_sha
-        && (7..=40).contains(&sha.len())
-        && sha.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        let _ = host_git_command()
-            .current_dir(&cache_root)
-            .args(["checkout", "--quiet", sha, "--"])
-            .status()
-            .await;
+    if let Some(sha) = base_sha {
+        checkout_base_sha(&cache_root, sha).await?;
     }
-    Ok(cache_root)
+    Ok((cache_root, repo_guard))
 }
 
 /// Copies a clean snapshot of `src_root` into a fresh ephemeral directory excluding `.git` and
@@ -704,10 +935,88 @@ fn export_clean_snapshot(src_root: &Path) -> Result<(tempfile::TempDir, PathBuf)
     Ok((parent, work_dir))
 }
 
-fn build_hardened_docker_args(work_dir: &Path, cmd_str: &str) -> Vec<String> {
+fn generate_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    let mut ok = false;
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = fs::File::open("/dev/urandom")
+            && f.read_exact(&mut b).is_ok()
+        {
+            ok = true;
+        }
+    }
+    if !ok {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let mut h = Sha256::new();
+        h.update(std::process::id().to_le_bytes());
+        h.update(SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            h.update(d.as_nanos().to_le_bytes());
+        }
+        b.copy_from_slice(&h.finalize()[..16]);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
+/// Ensures an actively running Docker container is force-removed on cancellation/timeout
+/// BEFORE the bind-mounted ephemeral snapshot directory is dropped.
+struct DockerContainerGuard {
+    name: String,
+    active: bool,
+}
+
+impl DockerContainerGuard {
+    fn new(name: String) -> Self {
+        Self { name, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for DockerContainerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", &self.name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn build_hardened_docker_args(container_name: &str, work_dir: &Path, cmd_str: &str) -> Vec<String> {
     vec![
         "run".to_owned(),
         "--rm".to_owned(),
+        "--name".to_owned(),
+        container_name.to_owned(),
+        "--read-only".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp:rw,noexec,nosuid,size=64m".to_owned(),
         "--cap-drop=ALL".to_owned(),
         "--security-opt=no-new-privileges".to_owned(),
         "--memory=1g".to_owned(),
@@ -724,6 +1033,41 @@ fn build_hardened_docker_args(work_dir: &Path, cmd_str: &str) -> Vec<String> {
         "-lc".to_owned(),
         cmd_str.to_owned(),
     ]
+}
+
+async fn read_capped_async<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let n = std::future::poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut *reader).poll_read(cx, &mut rb) {
+                std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(rb.filled().len())),
+                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await?;
+        if n == 0 {
+            break;
+        }
+        if out.len() < max_bytes {
+            let take = n.min(max_bytes - out.len());
+            out.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
+                break;
+            }
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+    Ok((out, truncated))
 }
 
 async fn exec_explore(opts: &JoinNodeOptions, params: &Value) -> Result<Value, String> {
@@ -743,19 +1087,47 @@ async fn exec_explore(opts: &JoinNodeOptions, params: &Value) -> Result<Value, S
         );
     }
 
-    let root = ensure_repo_checkout(repo, base_sha).await?;
-    exec_explore_in_root(opts, action, &root, params).await
+    let (root, repo_guard) = ensure_repo_checkout(repo, base_sha).await?;
+    exec_explore_in_root_with_guard(opts, action, &root, params, Some(repo_guard)).await
 }
 
+#[cfg(test)]
 async fn exec_explore_in_root(
     opts: &JoinNodeOptions,
     action: &str,
     root: &Path,
     params: &Value,
 ) -> Result<Value, String> {
+    exec_explore_in_root_with_guard(opts, action, root, params, None).await
+}
+
+async fn exec_explore_in_root_with_guard(
+    opts: &JoinNodeOptions,
+    action: &str,
+    root: &Path,
+    params: &Value,
+    repo_guard: Option<OwnedMutexGuard<()>>,
+) -> Result<Value, String> {
     let canon_root = fs::canonicalize(root).map_err(|e| format!("canonicalize root: {e}"))?;
 
     match action {
+        "rev_parse_head" => {
+            let out = host_git_command()
+                .current_dir(&canon_root)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .await
+                .map_err(|e| format!("git rev-parse HEAD: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git rev-parse HEAD failed (exit {:?}): {}",
+                    out.status.code(),
+                    truncate_lossy(&out.stderr, 2_048).trim()
+                ));
+            }
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok(json!({ "ok": true, "sha": sha, "stdout": sha }))
+        }
         "list_files" => {
             let subdir = params.get("subdir").and_then(Value::as_str).unwrap_or("");
             let max_entries =
@@ -801,12 +1173,32 @@ async fn exec_explore_in_root(
         "read_file" => {
             let rel = params.get("path").and_then(Value::as_str).unwrap_or("");
             let target = safe_canonical_path(&canon_root, rel)?;
-            let raw = fs::read_to_string(&target).map_err(|e| format!("read {rel}: {e}"))?;
+            let meta = fs::metadata(&target).map_err(|e| format!("stat {rel}: {e}"))?;
+            if meta.len() > MAX_READ_FILE_BYTES {
+                return Err(format!(
+                    "file {rel} exceeds maximum read size ({} > {} bytes)",
+                    meta.len(),
+                    MAX_READ_FILE_BYTES
+                ));
+            }
+            let f = fs::File::open(&target).map_err(|e| format!("open {rel}: {e}"))?;
+            let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+            f.take(MAX_READ_FILE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read {rel}: {e}"))?;
+            if buf.len() as u64 > MAX_READ_FILE_BYTES {
+                return Err(format!(
+                    "file {rel} exceeds maximum read size ({MAX_READ_FILE_BYTES} bytes)"
+                ));
+            }
+            let raw = String::from_utf8(buf).map_err(|e| format!("read {rel} as UTF-8: {e}"))?;
             let start_line =
                 params.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-            let end_line =
+            let requested_end =
                 params.get("end_line").and_then(Value::as_u64).unwrap_or((start_line + 250) as u64)
                     as usize;
+            let end_line =
+                requested_end.clamp(start_line, start_line.saturating_add(MAX_READ_FILE_LINES));
             let lines: Vec<&str> = raw.lines().collect();
             let slice = lines
                 .iter()
@@ -828,13 +1220,38 @@ async fn exec_explore_in_root(
             let max_matches =
                 params.get("max_matches").and_then(Value::as_u64).unwrap_or(60).clamp(1, 500);
             let max_str = max_matches.to_string();
-            let out = host_git_command()
-                .current_dir(&canon_root)
+            let mut cmd = host_git_command();
+            cmd.current_dir(&canon_root)
                 .args(["grep", "-n", "-I", "--max-count", &max_str, "-e", query, "--"])
-                .output()
-                .await
-                .map_err(|e| format!("git grep: {e}"))?;
-            let text = String::from_utf8_lossy(&out.stdout);
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            if let Some(prefix) = params
+                .get("path_prefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let target = safe_canonical_path(&canon_root, prefix)?;
+                let rel = target
+                    .strip_prefix(&canon_root)
+                    .map_err(|_| format!("path_prefix escapes workspace: {prefix}"))?;
+                if !rel.as_os_str().is_empty() {
+                    cmd.arg(rel);
+                }
+            }
+            let mut child = cmd.spawn().map_err(|e| format!("git grep: {e}"))?;
+            let (stdout_buf, truncated) = if let Some(mut stdout) = child.stdout.take() {
+                read_capped_async(&mut stdout, MAX_GREP_STDOUT_BYTES)
+                    .await
+                    .map_err(|e| format!("git grep read: {e}"))?
+            } else {
+                (Vec::new(), false)
+            };
+            if truncated {
+                let _ = child.kill().await;
+            }
+            let _ = child.wait().await;
+            let text = String::from_utf8_lossy(&stdout_buf);
             let matches: Vec<&str> = text.lines().take(max_matches as usize).collect();
             Ok(json!({ "ok": true, "matches": matches }))
         }
@@ -845,14 +1262,21 @@ async fn exec_explore_in_root(
                 );
             }
             let cmd_str = params.get("cmd").and_then(Value::as_str).unwrap_or("");
+            // Declare `_ephemeral_guard` before `container_guard` so on cancellation/drop
+            // `container_guard` runs `docker rm -f <name>` BEFORE `_ephemeral_guard` cleans `/work`.
             let (_ephemeral_guard, snapshot_work) = export_clean_snapshot(&canon_root)?;
-            let docker_args = build_hardened_docker_args(&snapshot_work, cmd_str);
+            // Release the per-repo checkout lock once the clean snapshot is copied.
+            drop(repo_guard);
+            let container_name = format!("spock-node-{}", generate_uuid_v4());
+            let docker_args = build_hardened_docker_args(&container_name, &snapshot_work, cmd_str);
+            let mut container_guard = DockerContainerGuard::new(container_name);
             let out = TokioCommand::new("docker")
                 .kill_on_drop(true)
                 .args(&docker_args)
                 .output()
                 .await
                 .map_err(|e| format!("docker run: {e}"))?;
+            container_guard.disarm();
             Ok(json!({
                 "ok": out.status.success(),
                 "exit_code": out.status.code().unwrap_or(-1),
@@ -942,9 +1366,15 @@ mod tests {
 
     #[test]
     fn hardened_docker_args_include_all_isolation_flags() {
-        let args = build_hardened_docker_args(Path::new("/tmp/snap"), "echo hi");
+        let name = format!("spock-node-{}", generate_uuid_v4());
+        let args = build_hardened_docker_args(&name, Path::new("/tmp/snap"), "echo hi");
         for required in [
             "--rm",
+            "--name",
+            name.as_str(),
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=64m",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--memory=1g",
@@ -1011,5 +1441,171 @@ mod tests {
                 listed["files"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
             assert_eq!(files, vec!["ok.txt"], "list_files must skip symlinks");
         }
+    }
+
+    #[test]
+    fn close_codes_and_http_auth_errors_stop_reconnecting() {
+        assert_eq!(classify_close_code(4000, "replaced"), CloseDisposition::ReplacedExit);
+        assert!(matches!(classify_close_code(4001, "revoked"), CloseDisposition::AuthError(_)));
+        assert_eq!(classify_close_code(1006, "abnormal"), CloseDisposition::Reconnect);
+
+        for code in [401u16, 403] {
+            let resp = tungstenite::http::Response::builder().status(code).body(None).unwrap();
+            let err = tungstenite::Error::Http(resp);
+            assert!(fatal_http_connect_error(&err).is_some(), "HTTP {code} must stop reconnection");
+        }
+        let resp503 = tungstenite::http::Response::builder().status(503).body(None).unwrap();
+        assert!(fatal_http_connect_error(&tungstenite::Error::Http(resp503)).is_none());
+    }
+
+    #[tokio::test]
+    async fn explore_rev_parse_head_grep_path_prefix_git_rejection_and_read_caps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("src/a.txt"), "needle in src\n").unwrap();
+        fs::write(root.join("docs/b.txt"), "needle in docs\n").unwrap();
+
+        // Initialize a real git repo with two commits to test rev_parse_head, checkout_base_sha, and grep.
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "first"]);
+        let sha1_out = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let sha1 = String::from_utf8(sha1_out.stdout).unwrap().trim().to_owned();
+
+        fs::write(root.join("src/a.txt"), "needle in src v2\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "second"]);
+        let sha2_out = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let sha2 = String::from_utf8(sha2_out.stdout).unwrap().trim().to_owned();
+        assert_ne!(sha1, sha2);
+
+        let opts = sample_opts(false);
+
+        // R2-CLI-07: rev_parse_head
+        let rev = exec_explore_in_root(&opts, "rev_parse_head", &root, &json!({})).await.unwrap();
+        assert_eq!(rev["ok"], json!(true));
+        assert_eq!(rev["sha"], json!(sha2));
+        assert_eq!(rev["stdout"], json!(sha2));
+
+        // R2-CLI-07: grep with path_prefix
+        let grep_src = exec_explore_in_root(
+            &opts,
+            "grep",
+            &root,
+            &json!({ "query": "needle", "path_prefix": "src" }),
+        )
+        .await
+        .unwrap();
+        let matches: Vec<&str> =
+            grep_src["matches"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].starts_with("src/a.txt:"), "unexpected match: {matches:?}");
+
+        // R2-CLI-09: checkout non-HEAD base_sha moves HEAD and rejects invalid/missing SHAs
+        checkout_base_sha(&root, &sha1).await.unwrap();
+        let rev_after =
+            exec_explore_in_root(&opts, "rev_parse_head", &root, &json!({})).await.unwrap();
+        assert_eq!(rev_after["sha"], json!(sha1));
+        assert!(
+            checkout_base_sha(&root, "0000000000000000000000000000000000000000").await.is_err()
+        );
+
+        // R2-CLI-11: reject .git paths (direct and via symlink)
+        assert!(
+            exec_explore_in_root(&opts, "read_file", &root, &json!({ "path": ".git/config" }))
+                .await
+                .is_err()
+        );
+        assert!(
+            exec_explore_in_root(&opts, "list_files", &root, &json!({ "subdir": ".git" }))
+                .await
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(".git/config"), root.join("sneaky")).unwrap();
+            let err = exec_explore_in_root(&opts, "read_file", &root, &json!({ "path": "sneaky" }))
+                .await
+                .expect_err("symlink into .git must be rejected");
+            assert!(err.contains(".git"), "unexpected err: {err}");
+        }
+
+        // R2-CLI-11: read_file clamps end_line <= start_line + 500
+        let many_lines: String = (1..=800).map(|i| format!("line-{i}\n")).collect();
+        fs::write(root.join("many.txt"), many_lines).unwrap();
+        let read_res = exec_explore_in_root(
+            &opts,
+            "read_file",
+            &root,
+            &json!({ "path": "many.txt", "start_line": 10, "end_line": 9999 }),
+        )
+        .await
+        .unwrap();
+        let returned_lines: Vec<&str> = read_res["content"].as_str().unwrap().lines().collect();
+        assert_eq!(returned_lines.len(), 501);
+        assert_eq!(returned_lines.first().copied(), Some("10: line-10"));
+        assert_eq!(returned_lines.last().copied(), Some("510: line-510"));
+
+        // R2-CLI-11: read_file rejects files > MAX_READ_FILE_BYTES (2 MiB)
+        fs::write(root.join("huge.txt"), vec![b'a'; (MAX_READ_FILE_BYTES as usize) + 16]).unwrap();
+        let huge_err =
+            exec_explore_in_root(&opts, "read_file", &root, &json!({ "path": "huge.txt" }))
+                .await
+                .expect_err("files > 2 MiB must be rejected");
+        assert!(huge_err.contains("exceeds maximum read size"), "unexpected err: {huge_err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_workspace_dir_enforces_0700_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        ensure_private_dir_0700(&ws).unwrap();
+        let mode = fs::symlink_metadata(&ws).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let link = tmp.path().join("ws-link");
+        std::os::unix::fs::symlink(&ws, &link).unwrap();
+        assert!(ensure_private_dir_0700(&link).is_err());
+    }
+
+    #[tokio::test]
+    async fn active_tasks_std_mutex_never_leaks_fast_rpcs() {
+        let tasks: ActiveTasks = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mut joins = Vec::new();
+        for id in 0..64u64 {
+            let tasks_clone = Arc::clone(&tasks);
+            let mut map = tasks.lock().unwrap();
+            let jh = tokio::spawn(async move {
+                let _guard = TaskRegistryGuard { id, tasks: tasks_clone };
+            });
+            map.insert(id, jh.abort_handle());
+            joins.push(jh);
+        }
+        for jh in joins {
+            jh.await.unwrap();
+        }
+        assert!(tasks.lock().unwrap().is_empty(), "fast RPCs must never leak AbortHandles");
     }
 }

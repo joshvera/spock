@@ -197,7 +197,27 @@ export function DataTable<T>({
                   return (
                     <tr
                       key={key}
+                      tabIndex={onRowClick ? 0 : undefined}
                       onClick={onRowClick ? () => onRowClick(row) : undefined}
+                      onKeyDown={
+                        onRowClick
+                          ? (e) => {
+                              if (e.key !== "Enter" && e.key !== " ") return;
+                              const target = e.target as HTMLElement | null;
+                              if (
+                                target &&
+                                target !== e.currentTarget &&
+                                target.closest(
+                                  "a, button, input, select, textarea, [role='button'], [role='link']",
+                                )
+                              ) {
+                                return;
+                              }
+                              e.preventDefault();
+                              onRowClick(row);
+                            }
+                          : undefined
+                      }
                       className={
                         checked
                           ? "bg-[var(--spock-teal)]/6 hover:bg-[var(--spock-teal)]/10 cursor-pointer transition-colors"

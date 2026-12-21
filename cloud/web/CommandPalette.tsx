@@ -292,6 +292,12 @@ export function CommandPalette({
   }, [query]);
 
   useEffect(() => {
+    setActiveIdx((i) => (results.length === 0 ? 0 : Math.min(i, results.length - 1)));
+  }, [results.length]);
+
+  const clampedActiveIdx = results.length === 0 ? 0 : Math.min(activeIdx, results.length - 1);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -305,14 +311,14 @@ export function CommandPalette({
         setActiveIdx((i) =>
           results.length === 0 ? 0 : (i - 1 + results.length) % results.length,
         );
-      } else if (e.key === "Enter" && results[activeIdx]) {
+      } else if (e.key === "Enter" && results[clampedActiveIdx]) {
         e.preventDefault();
-        results[activeIdx].onSelect();
+        results[clampedActiveIdx].onSelect();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, results, activeIdx, onClose]);
+  }, [open, results, clampedActiveIdx, onClose]);
 
   if (!open) return null;
 
@@ -322,6 +328,9 @@ export function CommandPalette({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command palette"
         className="w-full max-w-xl rounded-xl border border-[var(--spock-hair-strong)] bg-[var(--spock-surface)] shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
@@ -348,7 +357,7 @@ export function CommandPalette({
             results.map((item, idx) => {
               const prevGroup = idx > 0 ? results[idx - 1].group : null;
               const showGroup = item.group !== prevGroup;
-              const active = idx === activeIdx;
+              const active = idx === clampedActiveIdx;
               return (
                 <div key={item.id}>
                   {showGroup && (

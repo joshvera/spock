@@ -61,19 +61,28 @@ RUN ln -sf /opt/zig/zig /usr/local/bin/zig \
  && rustc --version && cargo --version && zig version
 
 RUN useradd --system --uid 10002 --create-home verifier \
- && mkdir -p /opt/spock-verifier /var/cache/spock-artifacts /tmp/spock-verify \
- && chown root:root /opt/spock-verifier \
- && chmod 0755 /opt/spock-verifier \
- && chown -R verifier:verifier /var/cache/spock-artifacts /tmp/spock-verify
+ && groupadd --system --gid 10003 sandbox \
+ && useradd --system --uid 10003 --gid 10003 --create-home sandbox \
+ && mkdir -p /opt/spock-verifier /var/cache/spock-artifacts /tmp/spock-verify /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl \
+ && chown root:root /opt/spock-verifier /var/cache/spock-artifacts /tmp/spock-verify /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl \
+ && chmod 0755 /opt/spock-verifier /tmp/spock-verify \
+ && chmod 0700 /var/cache/spock-artifacts /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl
 
 COPY --chmod=0644 runner/verifier.mjs /opt/spock-verifier/verifier.mjs
 
-USER verifier
+# Controller runs as root solely to drop privileges to unprivileged `sandbox` (10003:10003)
+# for every untrusted subprocess (repro_cmd, suite_cmd, lint_cmd, dst_verify_cmd, explore run_cmd),
+# keeping ARTIFACT_DIR, explore-cache, and SPOCK_CTRL_DIR (0700 root:root) unreadable/unwritable
+# by untrusted code. Container runs with enableInternet: false and zero secrets.
+USER root
 WORKDIR /tmp/spock-verify
 
 ENV PORT=8080 \
     SPOCK_ARTIFACT_DIR=/var/cache/spock-artifacts \
-    SPOCK_WORK_DIR=/tmp/spock-verify
+    SPOCK_WORK_DIR=/tmp/spock-verify \
+    SPOCK_CTRL_DIR=/var/cache/spock-verifier-ctrl \
+    SPOCK_SANDBOX_UID=10003 \
+    SPOCK_SANDBOX_GID=10003
 
 EXPOSE 8080
 

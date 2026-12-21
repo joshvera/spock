@@ -100,6 +100,7 @@ import {
 } from "./protocol.ts";
 import {
   type CampaignDefaults,
+  type CampaignRecord,
   type CampaignStatus,
   type ConnectedRepoRecord,
   DEFAULT_DEVICE_TOKEN_TTL_MS,
@@ -156,21 +157,24 @@ class PayloadTooLargeError extends HttpStatusError {
   }
 }
 
-async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array> {
-  const clHeader = request.headers.get("content-length");
+export async function readBoundedBytes(
+  message: Request | Response,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const clHeader = message.headers.get("content-length");
   if (clHeader !== null) {
     const cl = Number(clHeader);
     if (Number.isFinite(cl) && cl > maxBytes) {
-      await request.body?.cancel().catch(() => undefined);
+      await message.body?.cancel().catch(() => undefined);
       throw new PayloadTooLargeError(maxBytes);
     }
   }
-  if (!request.body) {
-    const buf = new Uint8Array(await request.arrayBuffer());
+  if (!message.body) {
+    const buf = new Uint8Array(await message.arrayBuffer());
     if (buf.byteLength > maxBytes) throw new PayloadTooLargeError(maxBytes);
     return buf;
   }
-  const reader = request.body.getReader();
+  const reader = message.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
@@ -269,7 +273,7 @@ function openStorage(env: Env, waitUntil?: (p: Promise<unknown>) => void): Spock
     get: (key) => cachedArtifacts.get(key),
     put: (key, value, options) => cachedArtifacts.put(key, value, options),
     rm: (key) => cachedArtifacts.rm(key),
-    scan: (prefix, options) => rawArtifacts.scan(prefix, options),
+    scan: (target, options) => rawArtifacts.scan(target, options),
     stats: () => rawArtifacts.stats(),
   };
 
@@ -337,18 +341,21 @@ async function resolveGithubTokenForRepo(
  * for automated bot feedback (Codex, CodeRabbit, changeset-bot, CI failures).
  */
 export class PrShepherd extends DurableObject<Env> {
-  private makeCore(): PrShepherdCore {
-    const storage = openStorage(this.env, (p) => this.ctx.waitUntil(p));
-    const publish = makePublisher(this.env, (p) => this.ctx.waitUntil(p));
-    return new PrShepherdCore({
+  private readonly core: PrShepherdCore;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const storage = openStorage(env, (p) => ctx.waitUntil(p));
+    const publish = makePublisher(env, (p) => ctx.waitUntil(p));
+    this.core = new PrShepherdCore({
       storage: {
-        get: (key) => this.ctx.storage.get(key),
-        put: (key, val) => this.ctx.storage.put(key, val),
-        setAlarm: (at) => this.ctx.storage.setAlarm(at),
-        deleteAlarm: () => this.ctx.storage.deleteAlarm(),
+        get: (key) => ctx.storage.get(key),
+        put: (key, val) => ctx.storage.put(key, val),
+        setAlarm: (at) => ctx.storage.setAlarm(at),
+        deleteAlarm: () => ctx.storage.deleteAlarm(),
       },
       fetchFeedback: async (repo, prNumber) => {
-        const { token } = await resolveGithubTokenForRepo(this.env, repo);
+        const { token } = await resolveGithubTokenForRepo(env, repo);
         return fetchPrFeedbackSnapshot(token, repo, prNumber);
       },
       proposeAndVerifyFollowup: async ({ items }) => {
@@ -358,11 +365,11 @@ export class PrShepherd extends DurableObject<Env> {
         return { action: "escalate", reason: summary };
       },
       pushCommit: async (repo, branchName, headSha, patchText, commitMessage) => {
-        const { token } = await resolveGithubTokenForRepo(this.env, repo);
+        const { token } = await resolveGithubTokenForRepo(env, repo);
         return pushFollowupCommitToBranch(token, repo, branchName, headSha, patchText, commitMessage);
       },
       reply: async (repo, prNumber, body, replyToCommentId) => {
-        const { token } = await resolveGithubTokenForRepo(this.env, repo);
+        const { token } = await resolveGithubTokenForRepo(env, repo);
         return replyToPrFeedback(token, repo, prNumber, body, replyToCommentId);
       },
       onStateChange: async (state: PrShepherdState) => {
@@ -385,15 +392,14 @@ export class PrShepherd extends DurableObject<Env> {
     });
   }
 
-  async alarm(): Promise<void> {
-    await this.makeCore().step("alarm");
+  override async alarm(): Promise<void> {
+    await this.core.step("alarm");
   }
 
-  async fetch(request: Request): Promise<Response> {
+  override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const core = this.makeCore();
     if (request.method === "GET" && url.pathname === "/state") {
-      const state = await core.getState();
+      const state = await this.core.getState();
       return Response.json({ state });
     }
     if (request.method === "POST" && url.pathname === "/start") {
@@ -404,12 +410,12 @@ export class PrShepherd extends DurableObject<Env> {
         branchName: string;
         headSha: string;
       };
-      const state = await core.start(input);
+      const state = await this.core.start(input);
       return Response.json({ state });
     }
     if (request.method === "POST" && url.pathname === "/step") {
       const body = (await request.json().catch(() => ({}))) as { reason?: string };
-      const state = await core.step(body.reason ?? "webhook");
+      const state = await this.core.step(body.reason ?? "webhook");
       return Response.json({ state });
     }
     return Response.json({ error: "not found" }, { status: 404 });
@@ -1119,6 +1125,7 @@ export class SpockRunner extends DurableObject<Env> {
   private monitoring: Promise<void> | undefined;
   private syncedHashes = new Set<string>();
   private syncedSnapshots = new Set<string>();
+  private syncedCwasmSnapshots = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1150,6 +1157,7 @@ export class SpockRunner extends DurableObject<Env> {
         this.monitoring = undefined;
         this.syncedHashes.clear();
         this.syncedSnapshots.clear();
+        this.syncedCwasmSnapshots.clear();
       });
   }
 
@@ -1177,6 +1185,7 @@ export class SpockRunner extends DurableObject<Env> {
     if (!container.running) {
       this.syncedHashes.clear();
       this.syncedSnapshots.clear();
+      this.syncedCwasmSnapshots.clear();
       const image = container.images.runner;
       if (!image) {
         throw new Error("container image 'runner' is not configured in cloudflare.config.ts");
@@ -1311,7 +1320,7 @@ export class SpockRunner extends DurableObject<Env> {
         if (!obj) {
           throw new Error(`snapshot ${id} missing from R2 (${r2Key})`);
         }
-        // Stream directly from R2 to container (supports large .cwasm & memory snapshots without DO OOM).
+        // Stream directly from R2 to container (supports large memory snapshots without DO OOM).
         const putRes = await port.fetch(`http://container/internal/snapshots/${id}`, {
           method: "PUT",
           headers: {
@@ -1329,6 +1338,58 @@ export class SpockRunner extends DurableObject<Env> {
     );
   }
 
+  private async syncCwasmSnapshots(port: Fetcher, cwasmIds: string[]): Promise<void> {
+    const unique = Array.from(new Set(cwasmIds.filter(Boolean)));
+    const unchecked = unique.filter((id) => !this.syncedCwasmSnapshots.has(id));
+    if (unchecked.length === 0) return;
+
+    const checkRes = await port.fetch("http://container/internal/cwasm/check", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ids: unchecked }),
+    });
+    if (!checkRes.ok) {
+      throw new Error(`container cwasm check failed: ${checkRes.status}`);
+    }
+    const { present = [], missing = [] } = (await checkRes.json()) as {
+      present?: string[];
+      missing?: string[];
+    };
+    for (const id of present) this.syncedCwasmSnapshots.add(id);
+    if (missing.length === 0) return;
+
+    if (!this.env.SNAPSHOTS) {
+      throw new Error("SNAPSHOTS R2 bucket binding is not configured");
+    }
+    const storage = openStorage(this.env, (p) => this.ctx.waitUntil(p));
+    await Promise.all(
+      missing.map(async (id) => {
+        const meta = await storage.getSnapshotMeta(id);
+        if (meta && meta.kind !== "cwasm") {
+          throw new Error(`refusing to sync non-cwasm snapshot ${id} into trusted CWASM_DIR`);
+        }
+        const r2Key = meta?.r2Key ?? `snapshots/${id}`;
+        const obj = await this.env.SNAPSHOTS!.get(r2Key);
+        if (!obj) {
+          throw new Error(`cwasm snapshot ${id} missing from R2 (${r2Key})`);
+        }
+        const putRes = await port.fetch(`http://container/internal/cwasm/${id}`, {
+          method: "PUT",
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(obj.size),
+          },
+          body: obj.body,
+        });
+        if (!putRes.ok) {
+          const text = await putRes.text();
+          throw new Error(`failed pushing cwasm snapshot ${id} to container: ${putRes.status} ${text}`);
+        }
+        this.syncedCwasmSnapshots.add(id);
+      }),
+    );
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     try {
@@ -1341,11 +1402,15 @@ export class SpockRunner extends DurableObject<Env> {
         const payload = (await request.json()) as TestShardRequest & { instance_type?: string };
         const port = await this.ensureReady(payload.instance_type);
         await this.syncArtifacts(port, payload.files);
-        const snapIds = [payload.snapshot_id, payload.cwasm_snapshot_id].filter(
-          (v): v is string => typeof v === "string" && v.length > 0,
-        );
-        if (snapIds.length > 0) {
-          await this.syncSnapshots(port, snapIds);
+        const syncTasks: Promise<void>[] = [];
+        if (typeof payload.snapshot_id === "string" && payload.snapshot_id.length > 0) {
+          syncTasks.push(this.syncSnapshots(port, [payload.snapshot_id]));
+        }
+        if (typeof payload.cwasm_snapshot_id === "string" && payload.cwasm_snapshot_id.length > 0) {
+          syncTasks.push(this.syncCwasmSnapshots(port, [payload.cwasm_snapshot_id]));
+        }
+        if (syncTasks.length > 0) {
+          await Promise.all(syncTasks);
         }
         return port.fetch("http://container/internal/test", {
           method: "POST",
@@ -1718,7 +1783,7 @@ function buildHealthPayload(
 // Hono Application
 // ---------------------------------------------------------------------------
 
-const app = new Hono<AppEnv>();
+export const app = new Hono<AppEnv>();
 
 function isPublicPortalOnly(env: Env): boolean {
   return env.SPOCK_PUBLIC_PORTAL === "1" || env.SPOCK_PUBLIC_PORTAL === "true";
@@ -1726,9 +1791,16 @@ function isPublicPortalOnly(env: Env): boolean {
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
-const securityHeadersMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
+export const securityHeadersMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
   await next();
-  if (c.res.status === 101) return;
+  if (!c.res || c.res.status === 101) return;
+  // Clone first because Responses from `env.ASSETS.fetch` and Durable Object `stub.fetch`
+  // carry immutable Headers in workerd; mutating `c.res.headers` directly throws TypeError.
+  c.res = new Response(c.res.body, {
+    status: c.res.status,
+    statusText: c.res.statusText,
+    headers: new Headers(c.res.headers),
+  });
   c.res.headers.set("X-Frame-Options", "DENY");
   c.res.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
   c.res.headers.set("X-Content-Type-Options", "nosniff");
@@ -2983,7 +3055,7 @@ portalApi.post("/nodes/:id/ping", async (c) => {
   return c.json(out, out.ok ? 200 : 503);
 });
 
-async function triggerRepoScanService(
+export async function triggerRepoScanService(
   env: Env,
   storage: SpockStorage,
   publish: (ev: CloudEvent) => void,
@@ -3122,18 +3194,19 @@ async function triggerRepoScanService(
           method: "explore",
           params: {
             repo: opts.repo,
-            action: "run_cmd",
-            cmd: "git rev-parse HEAD",
-            timeout_sec: 30,
+            action: "rev_parse_head",
           },
           timeout_ms: 40_000,
         }),
       });
       const rpcJson = (await rpcRes.json().catch(() => ({}))) as {
         ok?: boolean;
-        data?: { ok?: boolean; stdout?: string };
+        data?: { ok?: boolean; sha?: string; stdout?: string };
       };
-      const candidate = rpcJson.data?.stdout?.trim().split(/\s+/)[0] ?? "";
+      const candidate =
+        rpcJson.data?.sha?.trim() ||
+        rpcJson.data?.stdout?.trim().split(/\s+/)[0] ||
+        "";
       if (rpcRes.ok && rpcJson.ok && GITHUB_SHA_RE.test(candidate)) {
         baseSha = candidate;
       }
@@ -3751,16 +3824,24 @@ portalApi.post("/campaigns/:id/:action", async (c) => {
     return c.json({ error: "forbidden" }, 403);
   }
 
-  if (c.env.CAMPAIGN_AGENT) {
-    await c.env.CAMPAIGN_AGENT
-      .getByName(id)
-      .fetch(`http://campaign/${action}`, { method: "POST" })
-      .catch(() => undefined);
+  const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
+  let reason: string | undefined;
+  try {
+    const txt = await c.req.text();
+    if (txt.trim()) {
+      const parsed = JSON.parse(txt) as { reason?: string };
+      if (typeof parsed.reason === "string") reason = parsed.reason;
+    }
+  } catch {
+    // optional body
   }
-  const nextStatus: CampaignStatus =
-    action === "pause" ? "paused" : action === "resume" ? "active" : "cancelled";
-  const updated = await storage.updateCampaign(id, { status: nextStatus });
-  return c.json({ ok: true, campaign: updated ?? campaign });
+  try {
+    const out = await controlCampaignService(c.env, storage, publish, id, action, reason);
+    return c.json({ ok: true, campaign: out.campaign ?? campaign, state: out.state });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.json({ error: msg }, msg.startsWith("campaign not found") ? 404 : 400);
+  }
 });
 
 portalApi.get("/findings/:id", async (c) => {
@@ -3974,11 +4055,18 @@ app.post("/api/prove", async (c) => {
   return handleInlineProve(c, storage, identity, `op:${identity.user}`);
 });
 
-app.get("/api/nodes", async (c) => {
+const handleListNodes = async (c: AppContext) => {
   const identity = c.get("identity");
-  const nodes = await listOwnerNodes(c.env, `op:${identity.user}`);
+  const ownerKey =
+    typeof identity.githubUserId === "number"
+      ? `gh:${identity.githubUserId}`
+      : `op:${identity.user}`;
+  const nodes = await listOwnerNodes(c.env, ownerKey);
   return c.json({ nodes });
-});
+};
+
+app.get("/api/nodes", handleListNodes);
+app.get("/v1/nodes", handleListNodes);
 
 app.post("/api/nodes/:id/ping", async (c) => {
   const identity = c.get("identity");
@@ -4690,7 +4778,7 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-async function submitFindingService(
+export async function submitFindingService(
   env: Env,
   storage: SpockStorage,
   identity: AuthIdentity,
@@ -4723,6 +4811,21 @@ async function submitFindingService(
   }
   if (input.vendor_artifact_hash && !(await storage.hasArtifact(input.vendor_artifact_hash))) {
     throw new Error(`vendor_artifact_hash ${input.vendor_artifact_hash} not uploaded`);
+  }
+
+  const campaignId = typeof input.campaign_id === "string" ? input.campaign_id.trim() : "";
+  let linkedCampaign: CampaignRecord | null = null;
+  if (campaignId) {
+    linkedCampaign = await storage.getCampaign(campaignId);
+    if (!linkedCampaign) {
+      throw new HttpStatusError(404, `campaign not found: ${campaignId}`);
+    }
+    if (linkedCampaign.repo.toLowerCase() !== repo.toLowerCase()) {
+      throw new HttpStatusError(
+        400,
+        `campaign_id '${campaignId}' belongs to '${linkedCampaign.repo}', not '${repo}'`,
+      );
+    }
   }
 
   const severity: FindingSeverity = VALID_SEVERITIES.has(input.severity as FindingSeverity)
@@ -4778,7 +4881,6 @@ async function submitFindingService(
       }),
     ]);
 
-    const linkedCampaign = input.campaign_id ? await storage.getCampaign(input.campaign_id) : null;
     const submittedBy =
       typeof input.submitted_by === "string" && input.submitted_by.trim()
         ? input.submitted_by.trim().slice(0, 160)
@@ -4797,7 +4899,7 @@ async function submitFindingService(
     const now = Date.now();
     const record: FindingRecord = {
       id,
-      ...(input.campaign_id ? { campaignId: input.campaign_id } : {}),
+      ...(campaignId ? { campaignId } : {}),
       repo,
       baseSha,
       bugSlug,
@@ -4990,7 +5092,7 @@ async function storeArtifactBytes(
  * Worker-side public GitHub source auto-staging so VerifierSandbox stays strictly
  * `enableInternet: false` while 1-click verification works on public GitHub findings.
  */
-async function stagePublicGithubRepo(
+export async function stagePublicGithubRepo(
   env: Env,
   storage: SpockStorage,
   repo: string,
@@ -5003,12 +5105,24 @@ async function stagePublicGithubRepo(
   if (!GITHUB_SHA_RE.test(baseSha)) {
     throw new Error(`cannot auto-stage base_sha '${baseSha}': expected 7..40 hex commit SHA`);
   }
+  let authToken = opts?.githubToken?.trim() || "";
+  if (!authToken) {
+    try {
+      const resolved = await resolveGithubTokenForRepo(env, repo, opts?.installationId);
+      authToken = resolved.token;
+    } catch {
+      // Public fallback below if not private.
+    }
+  }
+
   // Pre-clone supply-chain vetting via GitHub API BEFORE downloading or extracting any untrusted tarball.
   // Fail closed: if vetting throws/is unavailable, refuse to stage untrusted public code.
   if (!opts?.isPrivate) {
     let vetting: Awaited<ReturnType<typeof vetPublicGithubRepo>>;
     try {
-      vetting = await vetPublicGithubRepo(repo, baseSha);
+      vetting = await vetPublicGithubRepo(repo, baseSha, {
+        githubToken: authToken || undefined,
+      });
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       throw new HttpStatusError(
@@ -5022,16 +5136,6 @@ async function stagePublicGithubRepo(
         .map((f) => `${f.file}: ${f.reason}`)
         .join("; ");
       throw new Error(`supply-chain vetting blocked ${repo}@${baseSha.slice(0, 12)}: ${summary}`);
-    }
-  }
-
-  let authToken = opts?.githubToken?.trim() || "";
-  if (!authToken) {
-    try {
-      const resolved = await resolveGithubTokenForRepo(env, repo, opts?.installationId);
-      authToken = resolved.token;
-    } catch {
-      // Public fallback below if not private.
     }
   }
 
@@ -5060,12 +5164,7 @@ async function stagePublicGithubRepo(
     const status = resp?.status ?? 401;
     throw new Error(`failed to auto-stage GitHub tarball ${repo}@${baseSha.slice(0, 12)} (HTTP ${status})`);
   }
-  const cl = Number(resp.headers.get("content-length") ?? "0");
-  if (cl > MAX_ARTIFACT_BYTES) {
-    await resp.body?.cancel().catch(() => undefined);
-    throw new Error(`GitHub tarball exceeds max artifact size (${MAX_ARTIFACT_BYTES} bytes)`);
-  }
-  const bytes = new Uint8Array(await resp.arrayBuffer());
+  const bytes = await readBoundedBytes(resp, MAX_ARTIFACT_BYTES);
   const saved = await storeArtifactBytes(env, storage, {
     kind: "repo-tar",
     name: `${repo.replace("/", "-")}-${baseSha.slice(0, 12)}.tar.gz`,
@@ -5556,7 +5655,7 @@ async function startCampaignService(
   return { campaign: updated as unknown as Record<string, unknown>, state: json.state };
 }
 
-async function controlCampaignService(
+export async function controlCampaignService(
   env: Env,
   storage: SpockStorage,
   publish: (event: CloudEvent) => void,
@@ -5566,12 +5665,29 @@ async function controlCampaignService(
 ): Promise<{ campaign: Record<string, unknown> | null; state: CampaignAgentState | null }> {
   const campaign = await storage.getCampaign(campaignId);
   if (!campaign) throw new Error(`campaign not found: ${campaignId}`);
-  if (!env.CAMPAIGN_AGENT) {
+  const applyFallbackTransition = async () => {
+    const isTerminal =
+      campaign.status === "completed" ||
+      campaign.status === "budget_exhausted" ||
+      campaign.status === "time_expired" ||
+      campaign.status === "cancelled";
+    if (isTerminal) {
+      return { campaign: campaign as unknown as Record<string, unknown>, state: null };
+    }
+    if (action === "pause" && campaign.status !== "running") {
+      return { campaign: campaign as unknown as Record<string, unknown>, state: null };
+    }
+    if (action === "resume" && campaign.status !== "paused") {
+      return { campaign: campaign as unknown as Record<string, unknown>, state: null };
+    }
     const nextStatus: CampaignStatus =
       action === "pause" ? "paused" : action === "resume" ? "running" : "cancelled";
     const updated = await storage.updateCampaign(campaignId, { status: nextStatus });
     if (updated) publish({ type: "campaign:updated", campaign: updated });
-    return { campaign: updated as unknown as Record<string, unknown> | null, state: null };
+    return { campaign: (updated ?? campaign) as unknown as Record<string, unknown>, state: null };
+  };
+  if (!env.CAMPAIGN_AGENT) {
+    return applyFallbackTransition();
   }
   const stub = env.CAMPAIGN_AGENT.getByName(campaignId);
   const res = await stub.fetch(`http://campaign/${action}`, {
@@ -5580,11 +5696,7 @@ async function controlCampaignService(
     body: JSON.stringify(reason ? { reason } : {}),
   });
   if (res.status === 404) {
-    const nextStatus: CampaignStatus =
-      action === "pause" ? "paused" : action === "resume" ? "running" : "cancelled";
-    const updated = await storage.updateCampaign(campaignId, { status: nextStatus });
-    if (updated) publish({ type: "campaign:updated", campaign: updated });
-    return { campaign: updated as unknown as Record<string, unknown> | null, state: null };
+    return applyFallbackTransition();
   }
   const json = (await res.json()) as { state?: CampaignAgentState; error?: string };
   if (!res.ok) throw new Error(json.error ?? `CampaignAgent ${action} failed (HTTP ${res.status})`);
@@ -5785,6 +5897,12 @@ async function handleCreateFinding(c: AppContext) {
     );
     return c.json(out, out.deduplicated ? 200 : 201);
   } catch (err) {
+    if (err instanceof HttpStatusError) {
+      return c.json(
+        { error: err.message },
+        err.status as 400 | 401 | 403 | 404 | 409 | 413 | 502 | 503,
+      );
+    }
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
   }
 }
@@ -6078,8 +6196,15 @@ async function handleVetRepo(c: AppContext) {
   if (baseSha && !GITHUB_SHA_RE.test(baseSha)) {
     return c.json({ error: "invalid base_sha; expected 7..40 hex commit SHA" }, 400);
   }
+  let githubToken: string | undefined;
   try {
-    const report = await vetPublicGithubRepo(repo, baseSha);
+    const resolved = await resolveGithubTokenForRepo(c.env, repo);
+    if (resolved.token) githubToken = resolved.token;
+  } catch {
+    // Public fallback without GitHub token.
+  }
+  try {
+    const report = await vetPublicGithubRepo(repo, baseSha, { githubToken });
     return c.json(report);
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
@@ -6636,7 +6761,25 @@ app.post("/v1/snapshots", async (c) => {
     const kind = body.kind === "cwasm" ? "cwasm" : "wasi-state";
     if (kind === "cwasm") {
       const existing = await storage.findCwasmSnapshot(body.wasm_hash);
-      if (existing) return c.json({ snapshot: existing, cached: true });
+      if (existing) {
+        if (existing.user === identity.user) {
+          return c.json({ snapshot: existing, cached: true });
+        }
+        // Never leak another tenant's SnapshotRecord metadata (user, label, createdAt) on cwasm cache hits.
+        return c.json({
+          snapshot: {
+            id: existing.id,
+            kind: existing.kind,
+            wasmHash: existing.wasmHash,
+            r2Key: existing.r2Key,
+            size: existing.size,
+            ...(body.label ? { label: body.label } : {}),
+            user: identity.user,
+            createdAt: Date.now(),
+          },
+          cached: true,
+        });
+      }
     }
     const runnerCfg = await storage.getRunnerConfig();
     let effectiveInstanceType: InstanceTypeName;
@@ -6738,7 +6881,12 @@ app.post("/v1/snapshots", async (c) => {
     }
     throw err;
   }
-  const id = await sha256Hex(raw);
+  const contentHash = await sha256Hex(raw);
+  // Scope raw wasi-state snapshot IDs per tenant so Tenant B uploading identical bytes
+  // cannot overwrite Tenant A's ownership metadata (`meta.user`).
+  const id = identity.user
+    ? await sha256Hex(new TextEncoder().encode(`${identity.user}:${contentHash}`))
+    : contentHash;
   const kind = "wasi-state" as const;
   const wasmHash = c.req.header("x-spock-wasm-hash") ?? "";
   const label = c.req.header("x-spock-label") ?? undefined;
@@ -6889,7 +7037,9 @@ app.post("/v1/test", async (c) => {
           tier1SkipReason = "spec artifact exceeds 2 MiB Tier-1 read cap";
         } else {
           const specSource = new TextDecoder().decode(specBytes);
-          const elig = classifyTestTier1(specSource, body.test_name, body.files, wasmBytes);
+          const elig = classifyTestTier1(specSource, body.test_name, body.files, wasmBytes, {
+            snapshotId: body.snapshot_id,
+          });
           if (elig.eligible && elig.testConfig) {
             tier1Meta = {
               wasmHash: wasmFile.hash,
@@ -7079,7 +7229,7 @@ portalApi.put("/admin/users/:id/tier", withPortalAdmin(handleUpdateUserTier));
 // Public GitHub Auth Hono app (`SPOCK_PUBLIC_PORTAL=1`): pure Hono sub-router composition.
 // Mounts `/health`, `/auth/*`, `/api/*` (user-scoped + admin-tier routes gated by 403), `/mcp`,
 // `/webhooks/github`, and static SPA assets.
-const publicApp = new Hono<AppEnv>();
+export const publicApp = new Hono<AppEnv>();
 publicApp.use("*", securityHeadersMiddleware);
 publicApp.use("*", csrfProtectionMiddleware);
 publicApp.onError(handleAppError);
@@ -7184,7 +7334,28 @@ publicApp.all("/v1/*", async (c) => {
     }
   };
 
-  // 3. Tenant-scoped own-job polling/logs/cancel (`job.user === tokenRec.user`)
+  // 2b. Tenant-scoped connected local compute nodes (`spock cloud status`)
+  if (method === "GET" && pathname === "/v1/nodes") {
+    const ownerKey =
+      typeof tokenRec.githubUserId === "number"
+        ? `gh:${tokenRec.githubUserId}`
+        : `op:${tokenRec.user}`;
+    const nodes = await listOwnerNodes(c.env, ownerKey);
+    return c.json({ nodes });
+  }
+
+  // 3. Tenant-scoped own-job listing & polling/logs/cancel (`job.user === tokenRec.user`)
+  if (method === "GET" && pathname === "/v1/jobs") {
+    const status = c.req.query("status") ?? "all";
+    const limit = Math.min(100, Math.max(1, Number(c.req.query("limit") ?? "50") || 50));
+    const scanLimit = Math.min(500, Math.max(limit * 5, 200));
+    const all =
+      status === "running"
+        ? await storage.listActiveJobs(scanLimit)
+        : await storage.listRecentJobs(scanLimit);
+    const own = all.filter((job) => job.user === tokenRec.user).slice(0, limit);
+    return c.json({ jobs: own });
+  }
   const jobMatch = /^\/v1\/jobs\/([^/]+)(?:\/(logs|cancel))?$/.exec(pathname);
   if (jobMatch) {
     const jobId = safeDecode(jobMatch[1]);
@@ -7233,14 +7404,21 @@ publicApp.all("/v1/*", async (c) => {
     if (repoParam && !allowedRepos.has(repoParam)) {
       return c.json({ error: "forbidden for repository" }, 403);
     }
+    const rawStatus = c.req.query("status")?.trim() as FindingStatus | undefined;
+    if (rawStatus && !USER_VISIBLE_FINDING_STATUSES.has(rawStatus)) {
+      return c.json({ findings: [] });
+    }
+    const statusParam = rawStatus || undefined;
     const all = await storage.listFindings({
       ...(repoParam ? { repo: repoParam } : {}),
+      ...(statusParam ? { status: statusParam } : {}),
       limit: 200,
     });
     const filtered = all.filter(
       (f) =>
         allowedRepos.has(f.repo.toLowerCase()) &&
         USER_VISIBLE_FINDING_STATUSES.has(f.status) &&
+        (!statusParam || f.status === statusParam) &&
         (!repoParam || f.repo.toLowerCase() === repoParam),
     );
     return c.json({ findings: filtered });
@@ -7259,14 +7437,32 @@ publicApp.all("/v1/*", async (c) => {
         403,
       );
     }
-    // Never trust client-supplied visibility: "public" for non-admin callers.
+    const rawCampaignId = typeof body?.campaign_id === "string" ? body.campaign_id.trim() : "";
+    if (rawCampaignId) {
+      const linkedCampaign = await storage.getCampaign(rawCampaignId);
+      if (!linkedCampaign || !allowedRepos.has(linkedCampaign.repo.toLowerCase())) {
+        return c.json({ error: `campaign not found: ${rawCampaignId}` }, 404);
+      }
+      if (linkedCampaign.repo.toLowerCase() !== repo) {
+        return c.json(
+          { error: `campaign_id '${rawCampaignId}' belongs to '${linkedCampaign.repo}', not '${repo}'` },
+          400,
+        );
+      }
+    }
+    // Never trust client-supplied visibility: "public", verify_now: true, or force: true for non-admin callers.
     const forcedHeaders = new Headers(c.req.raw.headers);
     forcedHeaders.delete("content-length");
     forcedHeaders.set("content-type", "application/json");
     const forcedReq = new Request(c.req.raw.url, {
       method: "POST",
       headers: forcedHeaders,
-      body: JSON.stringify({ ...body, visibility: "private" }),
+      body: JSON.stringify({
+        ...body,
+        visibility: "private",
+        verify_now: false,
+        force: false,
+      }),
     });
     return app.fetch(forcedReq, c.env, c.executionCtx);
   }
@@ -7300,7 +7496,7 @@ publicApp.all("/v1/*", async (c) => {
   }
 
   // Default deny for everything else (including /v1/auth/login, /v1/findings/:id/{publish,verify,triage},
-  // PATCH /v1/findings/:id, /v1/campaigns*, /v1/config*, /v1/jobs, /v1/artifacts/gc, etc.)
+  // PATCH /v1/findings/:id, /v1/campaigns*, /v1/config*, /v1/artifacts/gc, etc.)
   return c.json({ error: "admin tier required" }, 403);
 });
 publicApp.get("/ws/node", handleNodeWebSocket);

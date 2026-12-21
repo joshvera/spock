@@ -503,6 +503,7 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
   const lines = patchText.replace(/\r\n/g, "\n").split("\n");
   const sections: FilePatchSection[] = [];
   let curLines: string[] = [];
+  let curHasPlusOrHunk = false;
   let oldRemaining = 0;
   let newRemaining = 0;
 
@@ -567,6 +568,7 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
       });
     }
     curLines = [];
+    curHasPlusOrHunk = false;
   };
 
   for (const line of lines) {
@@ -596,13 +598,20 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
     if (hm) {
       oldRemaining = hm[2] !== undefined ? Number(hm[2]) : 1;
       newRemaining = hm[4] !== undefined ? Number(hm[4]) : 1;
+      curHasPlusOrHunk = true;
       curLines.push(line);
       continue;
     }
     if (line.startsWith("diff --git ")) {
       flush();
       curLines.push(line);
+    } else if (line.startsWith("--- ") && curHasPlusOrHunk) {
+      flush();
+      curLines.push(line);
     } else if (curLines.length > 0 || line.startsWith("--- ")) {
+      if (line.startsWith("+++ ")) {
+        curHasPlusOrHunk = true;
+      }
       curLines.push(line);
     }
   }

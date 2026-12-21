@@ -127,12 +127,21 @@ export function useCloudSocket(
         if (isAuthCloseCode || consecutiveFastCloses >= MAX_FAST_CLOSES_BEFORE_AUTH_CHECK) {
           setStatus("reconnecting");
           void fetch("/api/me", { credentials: "same-origin" })
-            .then((res) => {
+            .then(async (res) => {
               if (closed) return;
               if (res.status === 401 || res.status === 403) {
                 // Stop reconnecting on confirmed auth failure.
                 closed = true;
                 return;
+              }
+              if (res.status === 200) {
+                const data = (await res.json().catch(() => null)) as { operator?: boolean } | null;
+                if (closed) return;
+                if (data?.operator === false) {
+                  // Stop reconnecting if operator access was revoked.
+                  closed = true;
+                  return;
+                }
               }
               scheduleReconnect();
             })

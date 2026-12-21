@@ -1290,3 +1290,128 @@ fn cloud_join_ws_protocol_call_id_query_params_and_sandbox_guards() {
         assert!(uri.contains(&format!("arch={}", std::env::consts::ARCH)), "missing arch: {uri}");
     });
 }
+
+/// R2-CLI-06: `spock cloud join` must stop reconnecting immediately on HTTP 401/403
+/// handshake rejections and on WebSocket CloseFrame codes 4000 (replaced -> clean exit 0)
+/// and 4001 (revoked -> non-zero error exit).
+#[test]
+fn cloud_node_exits_without_reconnecting_on_401_403_and_close_4000_4001() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio::net::TcpListener as AsyncTcpListener;
+    use tokio_tungstenite::{
+        accept_async,
+        tungstenite::{
+            Message,
+            protocol::{CloseFrame, frame::coding::CloseCode},
+        },
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+
+    // 1. HTTP 401 and 403 handshake rejections must exit non-zero after 1 attempt (no retry loop).
+    for status_line in ["HTTP/1.1 401 Unauthorized", "HTTP/1.1 403 Forbidden"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_srv = Arc::clone(&connects);
+        let status_owned = status_line.to_owned();
+        let srv = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let n = connects_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let resp =
+                    format!("{status_owned}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                if n >= 1 {
+                    break;
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let out = spock_cmd(&cfg_path)
+            .args([
+                "cloud",
+                "join",
+                &format!("http://{addr}"),
+                "--token",
+                "spock_bad",
+                "--foreground",
+            ])
+            .output()
+            .expect("run spock cloud join");
+        let _ = srv.join();
+        assert!(!out.status.success(), "{status_line} must exit non-zero, got {:?}", out.status);
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "{status_line} must not reconnect");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{status_line} hung instead of exiting immediately"
+        );
+    }
+
+    // 2. WebSocket CloseFrame 4001 (revoked -> non-zero) and 4000 (replaced -> clean exit 0).
+    for (code_u16, expect_success, reason) in
+        [(4001u16, false, "token revoked"), (4000u16, true, "duplicate node replaced")]
+    {
+        rt.block_on(async {
+            let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connects = Arc::new(AtomicUsize::new(0));
+            let connects_srv = Arc::clone(&connects);
+            let srv_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                connects_srv.fetch_add(1, Ordering::SeqCst);
+                let ws = accept_async(tcp).await.unwrap();
+                let (mut sink, mut stream) = ws.split();
+                let _ = stream.next().await; // hello
+                let _ = sink
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::from(code_u16),
+                        reason: reason.into(),
+                    })))
+                    .await;
+            });
+
+            let cfg_clone = cfg_path.clone();
+            let started = Instant::now();
+            let out = tokio::task::spawn_blocking(move || {
+                spock_cmd(&cfg_clone)
+                    .args([
+                        "cloud",
+                        "join",
+                        &format!("http://{addr}"),
+                        "--token",
+                        "spock_ws_secret",
+                        "--foreground",
+                    ])
+                    .output()
+                    .expect("run spock cloud join")
+            })
+            .await
+            .unwrap();
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), srv_task)
+                .await
+                .expect("WS close server timed out")
+                .unwrap();
+
+            assert_eq!(
+                out.status.success(),
+                expect_success,
+                "close {code_u16} unexpected status {:?}; stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(connects.load(Ordering::SeqCst), 1, "close {code_u16} must not reconnect");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "close {code_u16} took too long"
+            );
+        });
+    }
+}

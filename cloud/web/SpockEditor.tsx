@@ -213,6 +213,7 @@ export function SpockEditor({
 
         <textarea
           ref={taRef}
+          aria-label="Spock specification editor"
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onScroll={syncScroll}

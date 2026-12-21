@@ -980,3 +980,298 @@ fn p2p_mesh_findings_camelcase_filters_and_link_local_join_rejection() {
 
     node.shutdown();
 }
+
+/// R2-CLI-12: Mesh must block numeric/hex/octal/IPv4-compat/NAT64/0.0.0.0/8 peer URLs,
+/// disable HTTP redirects (`.max_redirects(0)`), and truncate/sanitize upstream gossip error bodies.
+#[test]
+fn mesh_rejects_numeric_ipv4_ssrf_and_does_not_follow_redirects() {
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "spk_ssrf_r2";
+    let node = spawn_test_node(tmp.path(), "ssrf-node", token, vec![], None, vec![]);
+    let url = node.advertise_url().to_owned();
+    let http = agent();
+
+    for bad in [
+        "http://0.1.2.3:7420",
+        "http://2852039166:80",
+        "http://0xa9fea9fe:80",
+        "http://0251.0376.0251.0376:80",
+        "http://[::169.254.169.254]:80",
+        "http://[64:ff9b::169.254.169.254]:80",
+    ] {
+        let r = http
+            .post(&format!("{url}/v1/mesh/join"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send_json(json!({ "url": bad }))
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 400, "expected 400 for SSRF peer `{bad}`");
+    }
+
+    // Redirecting server pointing at link-local metadata IP with huge noisy body.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redir_addr = listener.local_addr().unwrap();
+    let redir_srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let big_body = format!("noisy\x07\r\n{}", "X".repeat(1024));
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                big_body.len(),
+                big_body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+
+    let mut r = http
+        .post(&format!("{url}/v1/mesh/join"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({ "url": format!("http://{redir_addr}") }))
+        .unwrap();
+    let _ = redir_srv.join();
+    assert_eq!(r.status().as_u16(), 502, "302 redirect must not be followed");
+    let body = r.body_mut().read_to_string().unwrap();
+    assert!(body.contains("HTTP 302"), "expected HTTP 302 in error, got: {body}");
+    assert!(body.len() < 600, "upstream error body must be truncated, got len {}", body.len());
+    assert!(!body.contains('\x07'), "control chars must be sanitized: {body}");
+
+    node.shutdown();
+}
+
+/// R2-CLI-13: `POST /v1/test` on mesh respects `coverage = "partial"`, `single_seed = true`,
+/// and `expect` override when aggregating shard coverage.
+#[test]
+fn mesh_test_respects_coverage_partial_and_single_seed_flags() {
+    const INC_ONLY_SIM: &[u8] = br#"
+export function run(ctx) {
+  let count = 0;
+  ctx.init({ count });
+  for (let i = 0; i < Math.min(ctx.steps, 3); i++) {
+    count += 1;
+    ctx.step("inc", { count });
+  }
+}
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "spk_cov_r2";
+    let node = spawn_test_node(tmp.path(), "cov-node", token, vec![], None, vec![]);
+    let url = node.advertise_url().to_owned();
+    let http = agent();
+
+    let spec_hash = sha256_hex(COUNTER_SPEC);
+    let sim_hash = sha256_hex(INC_ONLY_SIM);
+    for (hash, bytes) in [(&spec_hash, COUNTER_SPEC), (&sim_hash, INC_ONLY_SIM)] {
+        let up = http
+            .post(&format!("{url}/v1/artifacts"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("x-spock-sha256", hash)
+            .send(bytes)
+            .unwrap();
+        assert_eq!(up.status().as_u16(), 200);
+    }
+
+    let files = json!([
+        { "path": "counter.spock", "hash": spec_hash, "kind": "spec" },
+        { "path": "sim.mjs", "hash": sim_hash, "kind": "entry" }
+    ]);
+
+    // 1. Strict multi-seed fails coverage because `dec` is never covered.
+    let mut strict = http
+        .post(&format!("{url}/v1/test"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": files,
+            "spec": "counter.spock",
+            "test_name": "failing_on_17",
+            "seed_start": 0,
+            "seed_end": 4,
+            "steps": 3,
+            "shards": 2,
+            "coverage": "strict",
+            "single_seed": false
+        }))
+        .unwrap();
+    assert_eq!(strict.status().as_u16(), 200);
+    let strict_v: Value =
+        serde_json::from_str(&strict.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(strict_v["result"]["actual"], json!("coverage"), "got {strict_v}");
+    assert_eq!(strict_v["result"]["passed"], json!(false), "got {strict_v}");
+
+    // 2. `coverage = "partial"` passes despite missing `dec`.
+    let mut partial = http
+        .post(&format!("{url}/v1/test"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": files,
+            "spec": "counter.spock",
+            "test_name": "failing_on_17",
+            "seed_start": 0,
+            "seed_end": 4,
+            "steps": 3,
+            "shards": 2,
+            "coverage": "partial",
+            "single_seed": false
+        }))
+        .unwrap();
+    assert_eq!(partial.status().as_u16(), 200);
+    let partial_v: Value =
+        serde_json::from_str(&partial.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(partial_v["result"]["actual"], json!("ok"), "got {partial_v}");
+    assert_eq!(partial_v["result"]["passed"], json!(true), "got {partial_v}");
+
+    // 3. `single_seed = true` passes strict coverage check (matching cloud/src/protocol.ts).
+    let mut single = http
+        .post(&format!("{url}/v1/test"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": files,
+            "spec": "counter.spock",
+            "test_name": "failing_on_17",
+            "seed_start": 0,
+            "seed_end": 1,
+            "steps": 3,
+            "shards": 1,
+            "coverage": "strict",
+            "single_seed": true
+        }))
+        .unwrap();
+    assert_eq!(single.status().as_u16(), 200);
+    let single_v: Value =
+        serde_json::from_str(&single.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(single_v["result"]["actual"], json!("ok"), "got {single_v}");
+    assert_eq!(single_v["result"]["passed"], json!(true), "got {single_v}");
+
+    node.shutdown();
+}
+
+/// R2-CLI-14 & R2-CLI-15: `POST /v1/jobs/:id/cancel` must kill running local AND remote
+/// `check`/`prove` subprocesses even if they spawn `SIGTERM`-ignoring grandchildren.
+#[cfg(unix)]
+#[test]
+fn mesh_job_cancel_kills_running_local_and_remote_check_subprocess() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_spock = tmp.path().join("fake-spock.sh");
+    fs::write(&fake_spock, "#!/bin/sh\n(trap '' TERM; sleep 30) & wait\n").unwrap();
+    fs::set_permissions(&fake_spock, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let token = "spk_cancel_r2";
+    let spawn_fake = |id: &str, peers: Vec<String>| {
+        let mut opts = MeshOptions::with_defaults("127.0.0.1:0".to_owned(), token.to_owned());
+        opts.node_id = id.to_owned();
+        opts.slots = 4;
+        opts.initial_peers = peers;
+        opts.state_dir = tmp.path().join(format!("state-{id}"));
+        opts.cas_dir = tmp.path().join(format!("cas-{id}"));
+        opts.spock_bin = fake_spock.clone();
+        opts.gossip_interval = Duration::from_millis(80);
+        opts.suspect_after = Duration::from_millis(400);
+        opts.dead_after = Duration::from_millis(900);
+        spawn_mesh_server(opts).expect("spawn fake mesh node")
+    };
+
+    let node_a = spawn_fake("cancel-a", vec![]);
+    let url_a = node_a.advertise_url().to_owned();
+    let node_b = spawn_fake("cancel-b", vec![url_a.clone()]);
+
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            node_a.peers().iter().filter(|p| p.status == PeerStatus::Alive).count() == 2
+        }),
+        "nodes must discover each other"
+    );
+
+    let http = agent();
+    let spec_hash = sha256_hex(COUNTER_SPEC);
+    let up = http
+        .post(&format!("{url_a}/v1/artifacts"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("x-spock-sha256", &spec_hash)
+        .send(COUNTER_SPEC)
+        .unwrap();
+    assert_eq!(up.status().as_u16(), 200);
+
+    // Test cancelling both a remote `check` job (cancel-a -> cancel-b) and a local `check` job (cancel-a -> cancel-a).
+    for target_node in ["cancel-b", "cancel-a"] {
+        let url_bg = url_a.clone();
+        let hash_bg = spec_hash.clone();
+        let target_owned = target_node.to_owned();
+        let started = Instant::now();
+        let req_thread = thread::spawn(move || {
+            let mut resp = agent()
+                .post(&format!("{url_bg}/v1/check"))
+                .header("Authorization", &format!("Bearer {token}"))
+                .send_json(json!({
+                    "files": [{ "path": "counter.spock", "hash": hash_bg, "kind": "spec" }],
+                    "paths": ["counter.spock"],
+                    "node": target_owned
+                }))
+                .unwrap();
+            let st = resp.status().as_u16();
+            let body: Value =
+                serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+            (st, body)
+        });
+
+        let mut running_job_id = None;
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                let Ok(mut resp) = http
+                    .get(&format!("{url_a}/v1/jobs"))
+                    .header("Authorization", &format!("Bearer {token}"))
+                    .call()
+                else {
+                    return false;
+                };
+                let Ok(txt) = resp.body_mut().read_to_string() else { return false };
+                let Ok(val) = serde_json::from_str::<Value>(&txt) else { return false };
+                if let Some(arr) = val["jobs"].as_array()
+                    && let Some(j) =
+                        arr.iter().find(|j| j["status"] == "running" && j["kind"] == "check")
+                {
+                    running_job_id = j["id"].as_str().map(str::to_owned);
+                    return running_job_id.is_some();
+                }
+                false
+            }),
+            "running check job never appeared for target {target_node}"
+        );
+
+        let jid = running_job_id.unwrap();
+        // Give subprocess a moment to spawn its grandchild before cancelling.
+        thread::sleep(Duration::from_millis(120));
+        let mut cancel_resp = http
+            .post(&format!("{url_a}/v1/jobs/{jid}/cancel"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send_empty()
+            .unwrap();
+        assert_eq!(cancel_resp.status().as_u16(), 200);
+        let c_val: Value =
+            serde_json::from_str(&cancel_resp.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(c_val["cancelled"], json!(true), "cancel response: {c_val}");
+
+        let (st, res_val) = req_thread.join().unwrap();
+        assert_eq!(st, 200, "cancelled check returned unexpected HTTP {st}: {res_val}");
+        assert_eq!(
+            res_val["exit_code"],
+            json!(143),
+            "expected exit_code 143 on cancel for {target_node}, got {res_val}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "cancel on {target_node} took too long ({:?}) — subprocess or grandchild leaked!",
+            started.elapsed()
+        );
+    }
+
+    node_b.shutdown();
+    node_a.shutdown();
+}

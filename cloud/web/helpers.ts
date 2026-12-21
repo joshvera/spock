@@ -190,7 +190,7 @@ export interface DiffFile {
 }
 
 function cleanGitPath(raw: string): string {
-  const s = raw.trim().replace(/^"|"$/g, "");
+  const s = raw.split("\t")[0].trim().replace(/^"|"$/g, "");
   if (s === "/dev/null") return "/dev/null";
   if (s.startsWith("a/") || s.startsWith("b/")) return s.slice(2);
   return s;
@@ -323,7 +323,7 @@ export function parseUnifiedDiff(patch: string): DiffFile[] {
 
     if (line.startsWith("--- ")) {
       const p = cleanGitPath(line.slice(4));
-      if (!cur) {
+      if (!cur || cur.rows.length > 0) {
         cur = {
           path: p,
           oldPath: p,
@@ -333,6 +333,8 @@ export function parseUnifiedDiff(patch: string): DiffFile[] {
           rows: [],
         };
         files.push(cur);
+        oldRemaining = 0;
+        newRemaining = 0;
       } else {
         Object.assign(cur, {
           oldPath: p,

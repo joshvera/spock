@@ -7,7 +7,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import {
+  chmodSync,
+  chownSync,
   existsSync,
+  lchownSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -25,6 +28,10 @@ const PORT = Number(process.env.PORT ?? "8080");
 const HOST = process.env.HOST ?? "0.0.0.0";
 const ARTIFACT_DIR = resolve(process.env.SPOCK_ARTIFACT_DIR ?? "/var/cache/spock-artifacts");
 const WORK_DIR = resolve(process.env.SPOCK_WORK_DIR ?? "/tmp/spock-verify");
+const CTRL_DIR = resolve(process.env.SPOCK_CTRL_DIR ?? join(WORK_DIR, ".ctrl"));
+const EXPLORE_CACHE_DIR = resolve(
+  process.env.SPOCK_EXPLORE_CACHE_DIR ?? join(WORK_DIR, "explore-cache"),
+);
 const VERIFIER_ID = process.env.RUNNER_ID ?? `verifier-${process.pid}`;
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES ?? String(128 * 1024 * 1024));
 const MAX_EXTRACTED_BYTES = Number(process.env.MAX_EXTRACTED_BYTES ?? String(256 * 1024 * 1024));
@@ -35,8 +42,35 @@ const MAX_TAR_META_HEADER_BYTES = 64 * 1024;
 const KILL_GRACE_MS = Number(process.env.SPOCK_KILL_GRACE_MS ?? "2000");
 const DEFAULT_VERIFY_TIMEOUT_MS = Number(process.env.SPOCK_VERIFY_TIMEOUT_MS ?? String(5 * 60 * 1000));
 
-mkdirSync(ARTIFACT_DIR, { recursive: true });
-mkdirSync(WORK_DIR, { recursive: true });
+// Optional privilege drop when the controller runs as root inside the verifier container
+// (SPOCK_SANDBOX_UID / SPOCK_SANDBOX_GID set to the dedicated unprivileged `sandbox` user).
+// Local non-root test runs skip uid/gid dropping automatically while retaining all other isolation.
+const RAW_SANDBOX_UID = process.env.SPOCK_SANDBOX_UID;
+const RAW_SANDBOX_GID = process.env.SPOCK_SANDBOX_GID;
+const PARSED_SANDBOX_UID =
+  RAW_SANDBOX_UID !== undefined && /^\d+$/.test(RAW_SANDBOX_UID) ? Number(RAW_SANDBOX_UID) : null;
+const PARSED_SANDBOX_GID =
+  RAW_SANDBOX_GID !== undefined && /^\d+$/.test(RAW_SANDBOX_GID) ? Number(RAW_SANDBOX_GID) : null;
+const IS_ROOT = typeof process.getuid === "function" && process.getuid() === 0;
+const CAN_DROP_PRIVILEGES =
+  IS_ROOT &&
+  PARSED_SANDBOX_UID !== null &&
+  PARSED_SANDBOX_UID > 0 &&
+  (PARSED_SANDBOX_GID === null || PARSED_SANDBOX_GID > 0);
+const SANDBOX_UID = CAN_DROP_PRIVILEGES ? PARSED_SANDBOX_UID : null;
+const SANDBOX_GID = CAN_DROP_PRIVILEGES ? (PARSED_SANDBOX_GID ?? PARSED_SANDBOX_UID) : null;
+
+mkdirSync(ARTIFACT_DIR, { recursive: true, mode: 0o700 });
+mkdirSync(WORK_DIR, { recursive: true, mode: 0o755 });
+mkdirSync(CTRL_DIR, { recursive: true, mode: 0o700 });
+mkdirSync(EXPLORE_CACHE_DIR, { recursive: true, mode: 0o700 });
+try {
+  chmodSync(ARTIFACT_DIR, 0o700);
+  chmodSync(CTRL_DIR, 0o700);
+  chmodSync(EXPLORE_CACHE_DIR, 0o700);
+} catch {
+  // ignore in restricted environments
+}
 
 const HEX_SHA256 = /^[0-9a-f]{64}$/;
 const SAFE_BUG_SLUG = /^[a-z0-9][a-z0-9._-]{0,79}$/;
@@ -120,17 +154,111 @@ function parseTarOctal(buf, start, len, fieldName = "octal", maxVal = Number.MAX
   return val;
 }
 
+function rmDirForce(target) {
+  if (!target) return;
+  try {
+    rmSync(target, { recursive: true, force: true });
+    return;
+  } catch {
+    // Untrusted code may have chmod'd subdirectories to 0500/0000; restore owner rwx without following symlinks.
+  }
+  const makeWritable = (p) => {
+    let st;
+    try {
+      st = lstatSync(p);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink()) return;
+    if (st.isDirectory()) {
+      try {
+        chmodSync(p, 0o700);
+      } catch {
+        // ignore
+      }
+      let names;
+      try {
+        names = readdirSync(p);
+      } catch {
+        return;
+      }
+      for (const name of names) {
+        makeWritable(join(p, name));
+      }
+    }
+  };
+  makeWritable(target);
+  try {
+    rmSync(target, { recursive: true, force: true });
+  } catch {
+    // best effort
+  }
+}
+
+function chownTree(target, uid, gid) {
+  if (!CAN_DROP_PRIVILEGES || uid === null || gid === null) return;
+  let st;
+  try {
+    st = lstatSync(target);
+  } catch {
+    return;
+  }
+  if (st.isSymbolicLink()) {
+    try {
+      lchownSync(target, uid, gid);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  chownSync(target, uid, gid);
+  if (st.isDirectory()) {
+    for (const name of readdirSync(target)) {
+      chownTree(join(target, name), uid, gid);
+    }
+  }
+}
+
+function readVerifiedArtifact(hash) {
+  const path = artifactPath(hash);
+  let buf;
+  try {
+    buf = readFileSync(path);
+  } catch {
+    throw new HttpError(422, `missing artifact ${hash} in verifier cache`);
+  }
+  const actual = createHash("sha256").update(buf).digest("hex");
+  if (actual !== hash) {
+    // Evict tampered/corrupted blob so subsequent uploads can restore clean content.
+    try {
+      rmSync(path, { force: true });
+    } catch {
+      // ignore
+    }
+    throw new HttpError(
+      500,
+      `cached artifact integrity mismatch for ${hash}: actual sha256 ${actual}`,
+    );
+  }
+  return buf;
+}
+
+function extractVerifiedArtifact(hash, targetDir, opts = {}) {
+  const buf = readVerifiedArtifact(hash);
+  extractArchiveSafe(buf, targetDir, opts);
+}
+
 /**
  * Safe bounded ustar tar / tar.gz extractor for untrusted repo & vendor archives.
  * - Explicitly rejects devices/FIFOs and safely skips symlinks/hardlinks.
  * - Strips any `.git` directory so untrusted `.git/hooks` or `.git/config` can NEVER execute.
  */
 function extractArchiveSafe(
-  archivePath,
+  archivePathOrBuf,
   targetDir,
   { stripGit = true, stripSingleTopDir = false } = {},
 ) {
-  let buf = readFileSync(archivePath);
+  let buf = Buffer.isBuffer(archivePathOrBuf) ? archivePathOrBuf : readFileSync(archivePathOrBuf);
   if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
     try {
       buf = gunzipSync(buf, { maxOutputLength: MAX_EXTRACTED_BYTES });
@@ -326,15 +454,17 @@ function withTimeoutSignal(parentSignal, timeoutMs) {
   };
 }
 
-function runSubprocess(bin, args, cwd, signal, env) {
+function runSubprocess(bin, args, cwd, signal, env, { sandboxed = false } = {}) {
   return new Promise((resolveRun, rejectRun) => {
     const started = Date.now();
-    const child = spawn(bin, args, {
+    const spawnOpts = {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
-    });
+      ...(sandboxed && CAN_DROP_PRIVILEGES ? { uid: SANDBOX_UID, gid: SANDBOX_GID } : {}),
+    };
+    const child = spawn(bin, args, spawnOpts);
     const stdoutChunks = [];
     const stderrChunks = [];
     const MAX_LOG_BYTES = 512 * 1024;
@@ -372,20 +502,34 @@ function runSubprocess(bin, args, cwd, signal, env) {
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
     }
+    let settled = false;
     child.on("error", (err) => {
       clearKillTimer();
       signal?.removeEventListener("abort", onAbort);
-      rejectRun(new HttpError(500, `failed to spawn ${bin}: ${err.message}`));
+      if (child.pid) killProcessGroup(child.pid, "SIGKILL");
+      if (!settled) {
+        settled = true;
+        rejectRun(new HttpError(500, `failed to spawn ${bin}: ${err.message}`));
+      }
+    });
+    child.on("exit", () => {
+      // R2-BE-05: Always SIGKILL the child's entire process group on exit so detached
+      // background grandchildren spawned in Gate 1 cannot survive into Gate 2 or hold stdio open.
+      if (child.pid) killProcessGroup(child.pid, "SIGKILL");
     });
     child.on("close", (code, sig) => {
       clearKillTimer();
       signal?.removeEventListener("abort", onAbort);
-      resolveRun({
-        exit_code: code ?? (sig ? 128 : 1),
-        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-        stderr: Buffer.concat(stderrChunks).toString("utf8"),
-        elapsed_ms: Date.now() - started,
-      });
+      if (child.pid) killProcessGroup(child.pid, "SIGKILL");
+      if (!settled) {
+        settled = true;
+        resolveRun({
+          exit_code: code ?? (sig ? 128 : 1),
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+          stderr: Buffer.concat(stderrChunks).toString("utf8"),
+          elapsed_ms: Date.now() - started,
+        });
+      }
     });
   });
 }
@@ -393,8 +537,11 @@ function runSubprocess(bin, args, cwd, signal, env) {
 function makeSanitizedEnv(jobDir, vendorDir, phase = "base") {
   const homeDir = join(jobDir, `home-${phase}`);
   const tmpDir = join(jobDir, `tmp-${phase}`);
-  mkdirSync(homeDir, { recursive: true });
-  mkdirSync(tmpDir, { recursive: true });
+  // Clean any stale files before recreating empty phase HOME/TMPDIR.
+  rmDirForce(homeDir);
+  rmDirForce(tmpDir);
+  mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
   const env = {
     PATH: process.env.PATH ?? "/opt/zig:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     HOME: homeDir,
@@ -626,10 +773,23 @@ async function handleVerify(req, signal) {
 
   const boundedTimeout = Math.min(15 * 60 * 1000, Math.max(5_000, Math.floor(Number(timeout_ms) || DEFAULT_VERIFY_TIMEOUT_MS)));
   const timed = withTimeoutSignal(signal, boundedTimeout);
-  const jobDir = join(WORK_DIR, `verify-${Date.now()}-${randomBytes(6).toString("hex")}`);
-  const vendorDir = vendor_artifact_hash ? join(jobDir, "vendor") : null;
-  mkdirSync(jobDir, { recursive: true });
-  if (vendorDir) mkdirSync(vendorDir, { recursive: true });
+  const jobId = `${Date.now()}-${randomBytes(6).toString("hex")}`;
+  // R2-BE-05: Keep 01-repro.patch, 02-fix.patch, controller git env, and bundle staging in a
+  // controller-only sibling dir (CTRL_DIR, 0700) — NEVER inside gate1-repo/..
+  const ctrlJobDir = join(CTRL_DIR, `verify-${jobId}`);
+  const gate1JobDir = join(WORK_DIR, `verify-g1-${jobId}`);
+  const gate2JobDir = join(WORK_DIR, `verify-g2-${jobId}`);
+  // Keep vendor/ in a controller-owned sibling dir (NOT inside gate1-repo/..).
+  // When running without UID privilege drop (local non-root tests), extract separate per-gate
+  // vendor sibling dirs so Gate 1 cannot mutate Gate 2's vendor tree either.
+  const sharedVendorDir =
+    vendor_artifact_hash && CAN_DROP_PRIVILEGES ? join(WORK_DIR, `vendor-${jobId}`) : null;
+  const gate1VendorDir =
+    vendor_artifact_hash && !CAN_DROP_PRIVILEGES ? join(WORK_DIR, `vendor-g1-${jobId}`) : sharedVendorDir;
+  const gate2VendorDir =
+    vendor_artifact_hash && !CAN_DROP_PRIVILEGES ? join(WORK_DIR, `vendor-g2-${jobId}`) : sharedVendorDir;
+
+  mkdirSync(ctrlJobDir, { recursive: true, mode: 0o700 });
 
   const logs = [];
   const log = (line) => logs.push(line);
@@ -667,14 +827,15 @@ async function handleVerify(req, signal) {
   };
 
   try {
-    if (vendor_artifact_hash && vendorDir) {
-      extractArchiveSafe(artifactPath(vendor_artifact_hash), vendorDir, { stripGit: true });
+    if (vendor_artifact_hash && sharedVendorDir) {
+      mkdirSync(sharedVendorDir, { recursive: true, mode: 0o755 });
+      extractVerifiedArtifact(vendor_artifact_hash, sharedVendorDir, { stripGit: true });
     }
-    const baseEnv = makeSanitizedEnv(jobDir, vendorDir, "base");
-    const reproFile = join(jobDir, "01-repro.patch");
-    const fixFile = join(jobDir, "02-fix.patch");
-    writeFileSync(reproFile, repro_patch, "utf8");
-    writeFileSync(fixFile, fix_patch, "utf8");
+    const baseEnv = makeSanitizedEnv(ctrlJobDir, null, "base");
+    const reproFile = join(ctrlJobDir, "01-repro.patch");
+    const fixFile = join(ctrlJobDir, "02-fix.patch");
+    writeFileSync(reproFile, repro_patch, { encoding: "utf8", mode: 0o600 });
+    writeFileSync(fixFile, fix_patch, { encoding: "utf8", mode: 0o600 });
     const cleanTitle = String(title).replace(/[\r\n]+/g, " ").trim().slice(0, 120) || bug_slug;
 
     // Always pass `-c core.hooksPath=/dev/null -c core.fsmonitor=false` on EVERY git invocation.
@@ -686,13 +847,13 @@ async function handleVerify(req, signal) {
         timed.signal,
         baseEnv,
       );
-    const shIn = (dir, cmd, env) => runSubprocess("/bin/sh", ["-c", cmd], dir, timed.signal, env);
+    const shIn = (dir, cmd, env) =>
+      runSubprocess("/bin/sh", ["-c", cmd], dir, timed.signal, env, { sandboxed: true });
 
-    // Helper: materialize a fresh git repo from repo_artifact_hash with base + Commit 1 (+ optional Commit 2).
-    const prepareFreshRepo = async (dirName, includeFix, recordApplyLogs = false) => {
-      const dir = join(jobDir, dirName);
+    // Helper: materialize a fresh git repo from verified repo_artifact_hash with base + Commit 1 (+ optional Commit 2).
+    const prepareFreshRepo = async (dir, includeFix, recordApplyLogs = false) => {
       mkdirSync(dir, { recursive: true });
-      extractArchiveSafe(artifactPath(repo_artifact_hash), dir, {
+      extractVerifiedArtifact(repo_artifact_hash, dir, {
         stripGit: true,
         stripSingleTopDir: true,
       });
@@ -770,8 +931,13 @@ async function handleVerify(req, signal) {
       return { dir, git, baseRev, rejection: null };
     };
 
-    // 1. GATE 1 in its OWN fresh repo directory + isolated HOME/TMPDIR -> MUST FAIL (exit != 0)
-    const gate1Prep = await prepareFreshRepo("gate1-repo", false, true);
+    // 1. GATE 1 in its OWN isolated directory + HOME/TMPDIR -> MUST FAIL (exit != 0)
+    mkdirSync(gate1JobDir, { recursive: true, mode: 0o700 });
+    if (vendor_artifact_hash && !CAN_DROP_PRIVILEGES && gate1VendorDir) {
+      mkdirSync(gate1VendorDir, { recursive: true, mode: 0o755 });
+      extractVerifiedArtifact(vendor_artifact_hash, gate1VendorDir, { stripGit: true });
+    }
+    const gate1Prep = await prepareFreshRepo(join(gate1JobDir, "repo"), false, true);
     if (gate1Prep.rejection) {
       return {
         verified: false,
@@ -783,16 +949,20 @@ async function handleVerify(req, signal) {
       };
     }
 
-    const gate1Env = makeSanitizedEnv(jobDir, vendorDir, "gate1");
+    const gate1Env = makeSanitizedEnv(gate1JobDir, gate1VendorDir, "gate1");
+    chownTree(gate1JobDir, SANDBOX_UID, SANDBOX_GID);
     let runRepro;
     try {
       runRepro = await shIn(gate1Prep.dir, repro_cmd, gate1Env);
       log(`=== GATE 1: repro_cmd on base_sha + Commit 1 (exit ${runRepro.exit_code}, ${runRepro.elapsed_ms}ms) ===\n${runRepro.stdout}${runRepro.stderr}`.trim());
     } finally {
-      // Completely destroy Gate 1's repo directory, .git, HOME, and TMPDIR before Gate 2 starts.
-      rmSync(gate1Prep.dir, { recursive: true, force: true });
-      rmSync(gate1Env.HOME, { recursive: true, force: true });
-      rmSync(gate1Env.TMPDIR, { recursive: true, force: true });
+      // Completely destroy Gate 1's repo directory, .git, HOME, TMPDIR, and any sibling files before Gate 2 starts.
+      rmDirForce(gate1Env.HOME);
+      rmDirForce(gate1Env.TMPDIR);
+      rmDirForce(gate1JobDir);
+      if (!CAN_DROP_PRIVILEGES && gate1VendorDir) {
+        rmDirForce(gate1VendorDir);
+      }
     }
 
     if (timed.signal.aborted) {
@@ -819,8 +989,13 @@ async function handleVerify(req, signal) {
       };
     }
 
-    // 2. GATE 2 (+ optional Gates 3/4/5) in a SEPARATE fresh repo directory extracted cleanly from repo_artifact_hash
-    const gate2Prep = await prepareFreshRepo("gate2-repo", true, true);
+    // 2. GATE 2 (+ optional Gates 3/4/5) in a SEPARATE fresh directory extracted cleanly from verified repo_artifact_hash
+    mkdirSync(gate2JobDir, { recursive: true, mode: 0o700 });
+    if (vendor_artifact_hash && !CAN_DROP_PRIVILEGES && gate2VendorDir) {
+      mkdirSync(gate2VendorDir, { recursive: true, mode: 0o755 });
+      extractVerifiedArtifact(vendor_artifact_hash, gate2VendorDir, { stripGit: true });
+    }
+    const gate2Prep = await prepareFreshRepo(join(gate2JobDir, "repo"), true, true);
     if (gate2Prep.rejection) {
       return {
         verified: false,
@@ -833,7 +1008,8 @@ async function handleVerify(req, signal) {
       };
     }
 
-    const gate2Env = makeSanitizedEnv(jobDir, vendorDir, "gate2");
+    const gate2Env = makeSanitizedEnv(gate2JobDir, gate2VendorDir, "gate2");
+    chownTree(gate2JobDir, SANDBOX_UID, SANDBOX_GID);
     let runFix;
     let suiteExit = null;
     let lintExit = null;
@@ -913,15 +1089,17 @@ async function handleVerify(req, signal) {
 
       // 5. GATE 5 (optional): Re-run Spock DST verification against Commit 2 -> MUST PASS
       if (typeof dst_verify_cmd === "string" && dst_verify_cmd.trim()) {
-        const gate5Env = makeSanitizedEnv(jobDir, vendorDir, "gate5");
+        const gate5Env = makeSanitizedEnv(gate2JobDir, gate2VendorDir, "gate5");
+        chownTree(gate5Env.HOME, SANDBOX_UID, SANDBOX_GID);
+        chownTree(gate5Env.TMPDIR, SANDBOX_UID, SANDBOX_GID);
         let runDst;
         try {
           runDst = await shIn(gate2Prep.dir, dst_verify_cmd, gate5Env);
           dstVerifyExit = runDst.exit_code;
           log(`=== GATE 5: dst_verify_cmd (exit ${runDst.exit_code}, ${runDst.elapsed_ms}ms) ===\n${runDst.stdout}${runDst.stderr}`.trim());
         } finally {
-          rmSync(gate5Env.HOME, { recursive: true, force: true });
-          rmSync(gate5Env.TMPDIR, { recursive: true, force: true });
+          rmDirForce(gate5Env.HOME);
+          rmDirForce(gate5Env.TMPDIR);
         }
         if (timed.signal.aborted || runDst.exit_code !== 0) {
           return {
@@ -942,14 +1120,17 @@ async function handleVerify(req, signal) {
         }
       }
     } finally {
-      rmSync(gate2Prep.dir, { recursive: true, force: true });
-      rmSync(gate2Env.HOME, { recursive: true, force: true });
-      rmSync(gate2Env.TMPDIR, { recursive: true, force: true });
+      rmDirForce(gate2Env.HOME);
+      rmDirForce(gate2Env.TMPDIR);
+      rmDirForce(gate2JobDir);
+      if (!CAN_DROP_PRIVILEGES && gate2VendorDir) {
+        rmDirForce(gate2VendorDir);
+      }
     }
 
-    // 6. Build the final self-contained 3-commit git repo and branch.bundle in a CLEAN staging
-    //    directory that NEVER executed any untrusted repro_cmd/suite_cmd/lint_cmd/dst_verify_cmd.
-    const bundlePrep = await prepareFreshRepo("bundle-repo", true, false);
+    // 6. Build the final self-contained 3-commit git repo and branch.bundle in controller-only
+    //    ctrlJobDir that NEVER executed any untrusted repro_cmd/suite_cmd/lint_cmd/dst_verify_cmd.
+    const bundlePrep = await prepareFreshRepo(join(ctrlJobDir, "bundle-repo"), true, false);
     if (bundlePrep.rejection) {
       throw new HttpError(500, `clean bundle staging failed: ${bundlePrep.rejection}`);
     }
@@ -963,7 +1144,7 @@ async function handleVerify(req, signal) {
         throw new HttpError(500, `git ${branchArgs.join(" ")} failed: ${brRes.stderr || brRes.stdout}`);
       }
     }
-    const bundlePath = join(jobDir, "branch.bundle");
+    const bundlePath = join(ctrlJobDir, "branch.bundle");
     const bundleRefs = ["refs/heads/base", "refs/heads/repro", "refs/heads/main", `refs/heads/${bug_slug}`];
     const bnd = await bundlePrep.git(["bundle", "create", bundlePath, ...bundleRefs]);
     if (bnd.exit_code !== 0 || !existsSync(bundlePath)) {
@@ -987,7 +1168,14 @@ async function handleVerify(req, signal) {
     };
   } finally {
     timed.cleanup();
-    rmSync(jobDir, { recursive: true, force: true });
+    rmDirForce(ctrlJobDir);
+    rmDirForce(gate1JobDir);
+    rmDirForce(gate2JobDir);
+    if (sharedVendorDir) rmDirForce(sharedVendorDir);
+    if (!CAN_DROP_PRIVILEGES) {
+      if (gate1VendorDir) rmDirForce(gate1VendorDir);
+      if (gate2VendorDir) rmDirForce(gate2VendorDir);
+    }
   }
 }
 
@@ -1033,30 +1221,30 @@ function evictExploreCacheLru(cacheRoot, keepHash) {
 }
 
 function ensureReadOnlyExploreTree(repoHash) {
-  const cacheRoot = join(WORK_DIR, "explore-cache");
+  const cacheRoot = EXPLORE_CACHE_DIR;
   const targetDir = join(cacheRoot, repoHash);
   const doneMarker = join(targetDir, ".spock-extracted");
   if (existsSync(doneMarker)) {
     exploreCacheLastAccess.set(repoHash, Date.now());
     return targetDir;
   }
-  mkdirSync(cacheRoot, { recursive: true });
+  mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
   const stageDir = join(cacheRoot, `${repoHash}.tmp-${randomBytes(4).toString("hex")}`);
   mkdirSync(stageDir, { recursive: true });
   try {
-    extractArchiveSafe(artifactPath(repoHash), stageDir, { stripSingleTopDir: true });
+    extractVerifiedArtifact(repoHash, stageDir, { stripSingleTopDir: true });
     writeFileSync(join(stageDir, ".spock-extracted"), "1\n");
     try {
       renameSync(stageDir, targetDir);
     } catch {
       if (!existsSync(doneMarker)) throw new HttpError(500, "failed to populate explore cache");
-      rmSync(stageDir, { recursive: true, force: true });
+      rmDirForce(stageDir);
     }
     exploreCacheLastAccess.set(repoHash, Date.now());
     evictExploreCacheLru(cacheRoot, repoHash);
     return targetDir;
   } catch (err) {
-    rmSync(stageDir, { recursive: true, force: true });
+    rmDirForce(stageDir);
     throw err;
   }
 }
@@ -1196,21 +1384,24 @@ async function handleExplore(req, signal) {
     const cmd = typeof body.cmd === "string" ? body.cmd.trim() : "";
     if (!cmd || cmd.length > 4000) throw new HttpError(400, "cmd must be 1..4000 chars");
     const timeoutMs = Math.min(60_000, Math.max(5_000, (Number(body.timeout_sec ?? 45) || 45) * 1000));
-    const jobDir = join(WORK_DIR, `explore-${Date.now()}-${randomBytes(4).toString("hex")}`);
+    const exploreId = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+    const jobDir = join(WORK_DIR, `explore-${exploreId}`);
     const repoDir = join(jobDir, "repo");
-    const vendorDir = join(jobDir, "vendor");
+    const vendorDir = vendorHash ? join(WORK_DIR, `explore-vendor-${exploreId}`) : null;
+    mkdirSync(jobDir, { recursive: true, mode: 0o700 });
     mkdirSync(repoDir, { recursive: true });
     const timed = withTimeoutSignal(signal, timeoutMs);
     try {
-      extractArchiveSafe(artifactPath(repoHash), repoDir, { stripSingleTopDir: true });
-      let hasVendor = false;
-      if (vendorHash) {
-        mkdirSync(vendorDir, { recursive: true });
-        extractArchiveSafe(artifactPath(vendorHash), vendorDir);
-        hasVendor = true;
+      extractVerifiedArtifact(repoHash, repoDir, { stripSingleTopDir: true });
+      if (vendorHash && vendorDir) {
+        mkdirSync(vendorDir, { recursive: true, mode: 0o755 });
+        extractVerifiedArtifact(vendorHash, vendorDir);
       }
-      const env = makeSanitizedEnv(jobDir, hasVendor ? vendorDir : null, "explore");
-      const out = await runSubprocess("/bin/sh", ["-c", cmd], repoDir, timed.signal, env);
+      const env = makeSanitizedEnv(jobDir, vendorDir, "explore");
+      chownTree(jobDir, SANDBOX_UID, SANDBOX_GID);
+      const out = await runSubprocess("/bin/sh", ["-c", cmd], repoDir, timed.signal, env, {
+        sandboxed: true,
+      });
       return {
         ok: out.exit_code === 0,
         action,
@@ -1221,7 +1412,8 @@ async function handleExplore(req, signal) {
       };
     } finally {
       timed.cleanup();
-      rmSync(jobDir, { recursive: true, force: true });
+      rmDirForce(jobDir);
+      if (vendorDir) rmDirForce(vendorDir);
     }
   }
 

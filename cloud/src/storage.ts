@@ -12,13 +12,14 @@ const MAX_TS_INVERT = 9_999_999_999_999; // Year 2286 in ms; yields lexicographi
 export const DEFAULT_DEVICE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 export const CLI_DEVICE_AUTH_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
-function isCasWriteSucceeded(res: unknown): boolean {
+export function isCasWriteSucceeded(res: unknown): boolean {
   if (res && typeof res === "object") {
     const obj = res as Record<string, unknown>;
+    if ("swapped" in obj) return Boolean(obj.swapped);
     if ("written" in obj) return Boolean(obj.written);
     if ("ok" in obj) return Boolean(obj.ok);
   }
-  return true;
+  return false;
 }
 
 function canonicalJsonEqual(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
@@ -44,10 +45,9 @@ async function scanAllEntries(
   const out: Array<{ readonly key: TupleKey; readonly value: JsonValue }> = [];
   let cursor: string | undefined;
   while (out.length < maxTotal) {
-    const res = await table.scan(prefix, {
+    const res = await table.scan(cursor ?? prefix, {
       limit: Math.min(pageSize, maxTotal - out.length),
       direction,
-      ...(cursor ? { cursor } : {}),
     });
     for (const entry of res.entries) out.push(entry);
     if (!res.cursor || res.entries.length === 0) break;
@@ -87,11 +87,10 @@ export interface KeystoneTableLike {
   ): Promise<unknown>;
   rm(key: TupleKey): Promise<unknown>;
   scan(
-    prefix: TupleKey,
+    target: TupleKey | string,
     options?: {
       readonly limit?: number;
       readonly direction?: "asc" | "desc";
-      readonly cursor?: string;
     },
   ): Promise<{
     readonly entries: ReadonlyArray<{ readonly key: TupleKey; readonly value: JsonValue }>;
@@ -954,10 +953,9 @@ export class SpockStorage {
     const out: JobLogEntry[] = [];
     let cursor: string | undefined;
     while (out.length < limit) {
-      const res = await this.jobs.scan(["log", jobId], {
+      const res = await this.jobs.scan(cursor ?? ["log", jobId], {
         limit: 500,
         direction: "asc",
-        ...(cursor ? { cursor } : {}),
       });
       for (const e of res.entries) {
         const entry = e.value as unknown as JobLogEntry;
@@ -1835,10 +1833,9 @@ export class SpockStorage {
     let cursor: string | undefined;
     while (out.length < limit) {
       const pageLimit = predicate ? Math.min(200, Math.max(limit * 2, 50)) : Math.min(200, limit - out.length);
-      const res = await this.findings.scan(prefix, {
+      const res = await this.findings.scan(cursor ?? prefix, {
         limit: pageLimit,
         direction: "asc",
-        ...(cursor ? { cursor } : {}),
       });
       if (res.entries.length > 0) scannedAny = true;
       for (const e of res.entries) {
@@ -2355,16 +2352,20 @@ export class MemoryKeystoneTable implements KeystoneTableLike {
     key: TupleKey,
     value: JsonValue,
     options?: { readonly ifAbsent?: true; readonly expected?: JsonValue; readonly ttlMs?: number },
-  ): Promise<{ written: boolean }> {
+  ): Promise<{
+    readonly swapped: boolean;
+    readonly value: JsonValue | undefined;
+    readonly previous: JsonValue | undefined;
+  }> {
     assertNoUndefinedJson(value);
     const enc = this.encodeKey(key);
     const existing = this.getLiveRow(enc);
     if (options?.ifAbsent && existing) {
-      return { written: false };
+      return { swapped: false, value: existing.value, previous: existing.value };
     }
     if (options && "expected" in options && options.expected !== undefined) {
       if (!existing || !canonicalJsonEqual(existing.value, options.expected)) {
-        return { written: false };
+        return { swapped: false, value: existing?.value, previous: existing?.value };
       }
     }
     const ttlMs =
@@ -2374,7 +2375,7 @@ export class MemoryKeystoneTable implements KeystoneTableLike {
       value,
       ...(ttlMs !== undefined ? { ttlMs, expiresAt: Date.now() + ttlMs } : {}),
     });
-    return { written: true };
+    return { swapped: true, value, previous: existing?.value };
   }
 
   async rm(key: TupleKey): Promise<{ deleted: boolean }> {
@@ -2382,18 +2383,45 @@ export class MemoryKeystoneTable implements KeystoneTableLike {
   }
 
   async scan(
-    prefix: TupleKey,
+    target: TupleKey | string,
     options?: {
       readonly limit?: number;
       readonly direction?: "asc" | "desc";
-      readonly cursor?: string;
     },
   ): Promise<{
     readonly entries: ReadonlyArray<{ readonly key: TupleKey; readonly value: JsonValue }>;
     readonly cursor: string | null;
   }> {
+    let prefix: TupleKey;
+    let afterEnc: string | null = null;
+    let dir: "asc" | "desc";
+    if (typeof target === "string") {
+      if (!target.startsWith("ksc1:")) {
+        throw new Error("invalid KeystoneDB scan cursor token");
+      }
+      let decoded: { p?: unknown; a?: unknown; d?: unknown };
+      try {
+        decoded = JSON.parse(target.slice(5)) as { p?: unknown; a?: unknown; d?: unknown };
+      } catch {
+        throw new Error("malformed KeystoneDB scan cursor token");
+      }
+      if (!Array.isArray(decoded.p) || typeof decoded.a !== "string") {
+        throw new Error("malformed KeystoneDB scan cursor token");
+      }
+      prefix = decoded.p as TupleKey;
+      afterEnc = decoded.a;
+      dir =
+        options?.direction === "desc" || options?.direction === "asc"
+          ? options.direction
+          : decoded.d === "desc"
+            ? "desc"
+            : "asc";
+    } else {
+      prefix = target;
+      dir = options?.direction === "desc" ? "desc" : "asc";
+    }
+
     const now = Date.now();
-    const dir = options?.direction === "desc" ? "desc" : "asc";
     const sorted = Array.from(this.rows.entries())
       .filter(([enc, row]) => {
         if (typeof row.expiresAt === "number" && now > row.expiresAt) {
@@ -2404,16 +2432,20 @@ export class MemoryKeystoneTable implements KeystoneTableLike {
       })
       .sort(([a], [b]) => (dir === "desc" ? b.localeCompare(a) : a.localeCompare(b)));
 
-    const afterCursor = options?.cursor
+    // Deliberately ignore any `options.cursor` to mirror real KeystoneTable.scan(target, options).
+    const afterCursor = afterEnc
       ? sorted.filter(([enc]) =>
-          dir === "desc" ? enc.localeCompare(options.cursor!) < 0 : enc.localeCompare(options.cursor!) > 0,
+          dir === "desc" ? enc.localeCompare(afterEnc!) < 0 : enc.localeCompare(afterEnc!) > 0,
         )
       : sorted;
 
     const limit = options?.limit ?? 100;
     const page = afterCursor.slice(0, limit);
     const hasMore = afterCursor.length > limit;
-    const nextCursor = hasMore && page.length > 0 ? page[page.length - 1][0] : null;
+    const nextCursor =
+      hasMore && page.length > 0
+        ? `ksc1:${JSON.stringify({ p: prefix, a: page[page.length - 1][0], d: dir })}`
+        : null;
     return {
       entries: page.map(([, row]) => ({ key: row.key, value: row.value })),
       cursor: nextCursor,

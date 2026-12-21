@@ -1,5 +1,182 @@
 /* @ts-self-types="./spock_wasm.d.ts" */
 
+/**
+ * Incremental trace-checking session for JavaScript, Cloudflare Workers, and Durable Objects
+ * (RFD0008, RFD0011, issue #28). Keeps the compiled model warm across `push` calls and exposes
+ * [`TraceSession::frontier`] + [`TraceSession::reopen`] so a Durable Object can survive isolate
+ * eviction without replaying its entire trace.
+ */
+export class TraceSession {
+    static __wrap(ptr) {
+        const obj = Object.create(TraceSession.prototype);
+        obj.__wbg_ptr = ptr;
+        Object.defineProperty(obj, '__wbg_inst', { value: __wbg_instance_id, writable: true });
+
+        TraceSessionFinalization.register(obj, { ptr, instance: __wbg_instance_id }, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        TraceSessionFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        __wbg_call_guard();
+        wasm.__wbg_tracesession_free(ptr, 0);
+
+    }
+    /**
+     * Returns one matching behavior from the session's current frontier as JSON.
+     * @returns {string}
+     */
+    behavior() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            if (this.__wbg_inst !== undefined && this.__wbg_inst !== __wbg_instance_id) {
+                throw new Error('Invalid stale object from previous Wasm instance');
+            }
+            let ret;
+            __wbg_call_guard();
+            ret = wasm.tracesession_behavior(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            __wbg_call_guard();
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Serializes the current candidate frontier as JSON for persistence across DO eviction.
+     * @returns {string}
+     */
+    frontier() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            if (this.__wbg_inst !== undefined && this.__wbg_inst !== __wbg_instance_id) {
+                throw new Error('Invalid stale object from previous Wasm instance');
+            }
+            let ret;
+            __wbg_call_guard();
+            ret = wasm.tracesession_frontier(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            __wbg_call_guard();
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Returns how many events have matched so far (including events before `reopen`).
+     * @returns {number}
+     */
+    matched() {
+        if (this.__wbg_inst !== undefined && this.__wbg_inst !== __wbg_instance_id) {
+            throw new Error('Invalid stale object from previous Wasm instance');
+        }
+        let ret;
+        __wbg_call_guard();
+        ret = wasm.tracesession_matched(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
+    }
+    /**
+     * Opens an incremental trace session for `source` with `options` (JSON [`TraceOptions`]).
+     * @param {string} source
+     * @param {string} options
+     * @returns {TraceSession}
+     */
+    static open(source, options) {
+        let ret;
+        __wbg_call_guard();
+        ret = wasm.tracesession_open(source, options);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return TraceSession.__wrap(ret[0]);
+    }
+    /**
+     * Pushes one JSONL event line into the session, returning JSON `{ ok, states, matched }` or
+     * `{ ok: false, report }` while leaving the session unchanged on refusal.
+     * @param {string} event
+     * @returns {string}
+     */
+    push(event) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            if (this.__wbg_inst !== undefined && this.__wbg_inst !== __wbg_instance_id) {
+                throw new Error('Invalid stale object from previous Wasm instance');
+            }
+            let ret;
+            __wbg_call_guard();
+            ret = wasm.tracesession_push(this.__wbg_ptr, event);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            __wbg_call_guard();
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Reopens a trace session from a JSON snapshot previously returned by [`Self::frontier`].
+     * @param {string} source
+     * @param {string} snapshot
+     * @param {string} options
+     * @returns {TraceSession}
+     */
+    static reopen(source, snapshot, options) {
+        let ret;
+        __wbg_call_guard();
+        ret = wasm.tracesession_reopen(source, snapshot, options);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return TraceSession.__wrap(ret[0]);
+    }
+    /**
+     * Clears matched events and frontier states while keeping the compiled model warm.
+     */
+    reset() {
+        if (this.__wbg_inst !== undefined && this.__wbg_inst !== __wbg_instance_id) {
+            throw new Error('Invalid stale object from previous Wasm instance');
+        }
+        let ret;
+        __wbg_call_guard();
+        ret = wasm.tracesession_reset(this.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+}
+if (Symbol.dispose) TraceSession.prototype[Symbol.dispose] = TraceSession.prototype.free;
+
 export function __wbg_reset_state () {
     __wbg_instance_id++;
     cachedDataViewMemory0 = null;
@@ -191,18 +368,18 @@ function __wbg_get_imports() {
             const ret = typeof arg0;
             return ret;
         },
-        __wbg_new_31d3f8ed0b58f1f4: function(arg0, arg1) {
+        __wbg_new_701c9a4172c516d5: function(arg0, arg1) {
             const ret = new Error(getStringFromWasm0(arg0, arg1));
             return ret;
         },
-        __wbg_now_a7f28ba3b8bdd148: function(arg0) {
+        __wbg_now_379ab81660014520: function(arg0) {
             const ret = arg0.now();
             return ret;
         },
-        __wbg_set_name_ea1cc141fda8ce2f: function(arg0, arg1, arg2) {
+        __wbg_set_name_3ff97e9d29c40d05: function(arg0, arg1, arg2) {
             arg0.name = getStringFromWasm0(arg1, arg2);
         },
-        __wbg_static_accessor_PERFORMANCE_a864a6721074bf51: function() {
+        __wbg_static_accessor_PERFORMANCE_74a47bcedbcad0b8: function() {
             const ret = typeof performance === 'undefined' ? undefined : performance;
             return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
         },
@@ -230,6 +407,11 @@ function __wbg_call_guard() {
 
 
 let __wbg_instance_id = 0;
+const TraceSessionFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(({ ptr, instance }) => {
+    if (instance === __wbg_instance_id) wasm.__wbg_tracesession_free(ptr, 1);
+});
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();

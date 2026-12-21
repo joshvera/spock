@@ -237,6 +237,7 @@ export function PlaygroundView({
       });
       setLocalCheck({ report: res.result, ms: res.ms });
     } catch (err) {
+      if (err instanceof Error && err.message === "cancelled") return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);

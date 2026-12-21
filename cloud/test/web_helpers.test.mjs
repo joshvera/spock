@@ -321,3 +321,110 @@ describe("WEB-15, WEB-16, WEB-17: status filters, dynamic select options, and st
     assert.match(workerJs, /UnknownMessageError/);
   });
 });
+
+describe("R2-WEB-01: WASM bundle parity (maxMemoryBytes + TraceSession)", () => {
+  it("exports TraceSession and supports check with maxMemoryBytes", async () => {
+    const wasmMod = await import("../public/wasm/spock.js");
+    assert.equal(typeof wasmMod.TraceSession, "function");
+    assert.equal(typeof wasmMod.TraceSession.open, "function");
+    assert.equal(typeof wasmMod.TraceSession.reopen, "function");
+
+    const wasmBytes = readFileSync(new URL("../public/wasm/spock_wasm_bg.wasm", import.meta.url));
+    wasmMod.initSync({ module: wasmBytes });
+
+    const src = [
+      "struct State { n: 0..=2 }",
+      "impl State {",
+      "  action init() -> State { State { n: 0 } }",
+      "  action next(self) -> State { if self.n < 2 { State { n: self.n + 1 } } else { self } }",
+      "  fn ok(self) -> Bool { self.n <= 2 }",
+      "}",
+      "model m { init = State::init; next = State::next; invariants = [State::ok]; }",
+    ].join("\n");
+
+    const report = wasmMod.check(src, { maxMemoryBytes: 64 * 1024 * 1024 });
+    assert.deepEqual(report.outcome, { kind: "ok" });
+    assert.equal(report.distinct, 3);
+  });
+});
+
+describe("R2-WEB-02: MarkdownView renderInline link regex ReDoS protection", () => {
+  it("runs in linear time (< 50ms) on 80k '[' characters and still matches valid links", () => {
+    const src = readFileSync(new URL("../web/MarkdownView.tsx", import.meta.url), "utf8");
+    const m = src.match(/const re = \/(.+)\/g;/);
+    assert.ok(m, "expected inline regex in MarkdownView.tsx");
+    assert.ok(
+      m[1].includes("\\[[^\\[\\]\\n]+\\]"),
+      `expected non-backtracking link label class in ${m[1]}`,
+    );
+
+    const re = new RegExp(m[1], "g");
+    const adversarial = "[".repeat(80_000);
+    const t0 = performance.now();
+    const matches = Array.from(adversarial.matchAll(re));
+    const elapsedMs = performance.now() - t0;
+    assert.equal(matches.length, 0);
+    assert.ok(elapsedMs < 50, `expected < 50ms on 80k '[', got ${elapsedMs.toFixed(2)}ms`);
+
+    const valid = "See [Spock docs](https://example.com/spock) and `code`.";
+    const validMatches = Array.from(valid.matchAll(re)).map((x) => x[0]);
+    assert.deepEqual(validMatches, ["[Spock docs](https://example.com/spock)", "`code`"]);
+  });
+});
+
+describe("R2-WEB-03: parseUnifiedDiff sequential plain diffs & timestamps", () => {
+  it("separates sequential plain unified diffs and strips tab-separated timestamps", () => {
+    const patch = [
+      "--- a/src/first.ts\t2026-01-01 00:00:00 +0000",
+      "+++ b/src/first.ts\t2026-01-01 00:00:01 +0000",
+      "@@ -1,2 +1,2 @@",
+      "-const one = 1;",
+      "+const one = 10;",
+      " export { one };",
+      "--- a/src/second.ts\t2026-01-01 00:00:00 +0000",
+      "+++ b/src/second.ts\t2026-01-01 00:00:01 +0000",
+      "@@ -1 +1 @@",
+      "-const two = 2;",
+      "+const two = 20;",
+    ].join("\n");
+
+    const files = parseUnifiedDiff(patch);
+    assert.equal(files.length, 2);
+    assert.equal(files[0].path, "src/first.ts");
+    assert.equal(files[0].oldPath, "src/first.ts");
+    assert.equal(files[0].additions, 1);
+    assert.equal(files[0].deletions, 1);
+    assert.equal(files[1].path, "src/second.ts");
+    assert.equal(files[1].oldPath, "src/second.ts");
+    assert.equal(files[1].additions, 1);
+    assert.equal(files[1].deletions, 1);
+    assert.deepEqual(diffStats(patch), { files: 2, additions: 2, deletions: 2 });
+  });
+
+  it("handles concatenated repro_patch + fix_patch without clobbering File 1", () => {
+    const reproPatch = [
+      "--- /dev/null\t1970-01-01 00:00:00 +0000",
+      "+++ b/test/repro.test.ts\t2026-01-02 12:00:00 +0000",
+      "@@ -0,0 +1,2 @@",
+      "+import assert from 'node:assert';",
+      "+assert.equal(1, 2);",
+    ].join("\n");
+    const fixPatch = [
+      "--- a/src/lib.ts\t2026-01-02 12:00:00 +0000",
+      "+++ b/src/lib.ts\t2026-01-02 12:01:00 +0000",
+      "@@ -1 +1 @@",
+      "-export const x = 1;",
+      "+export const x = 2;",
+    ].join("\n");
+
+    const files = parseUnifiedDiff(`${reproPatch}\n${fixPatch}`);
+    assert.equal(files.length, 2);
+    assert.equal(files[0].path, "test/repro.test.ts");
+    assert.equal(files[0].status, "added");
+    assert.equal(files[0].additions, 2);
+    assert.equal(files[1].path, "src/lib.ts");
+    assert.equal(files[1].status, "modified");
+    assert.equal(files[1].additions, 1);
+    assert.equal(files[1].deletions, 1);
+  });
+});

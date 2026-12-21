@@ -1013,3 +1013,132 @@ model m { init = State::init; next = State::next; deadlock = false; }
         .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
         .output();
 }
+
+/// R2-CLI-17 & R2-CLI-18:
+/// - `CacheKey` must include resolved `max_states` so requests with different `max_states` do not
+///   collide on a cached `Session` compiled with a smaller/larger state bound.
+/// - `watch.add` on a directory previously watched `NonRecursive` (via `ensure_watching_parent`)
+///   must upgrade that watch to `Recursive` so edits inside nested subdirectories trigger recompile.
+#[cfg(unix)]
+#[test]
+fn spockd_cache_key_includes_max_states_and_watch_upgrades_to_recursive() {
+    use spock_cli::daemon::protocol::{WatchParams, WatchResult};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let proj = tmp.path().join("proj");
+    let nested_dir = proj.join("sub");
+    fs::create_dir_all(&nested_dir).unwrap();
+
+    let top_spec = proj.join("top.spock");
+    fs::write(&top_spec, LEDGER_SPEC).unwrap();
+
+    let nested_spec = nested_dir.join("nested.spock");
+    fs::write(
+        &nested_spec,
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action inc(self) -> State {
+        require self.x < 1;
+        State { x: self.x + 1 }
+    }
+    action next(self) -> State { self.inc() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("r2-cache-watch.sock");
+    let start = Command::new(spock_bin())
+        .env("SPOCK_NO_MESH", "1")
+        .args(["daemon", "start", "--socket", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "stderr={}", String::from_utf8_lossy(&start.stderr));
+
+    let mut client = Client::connect(Some(&sock)).unwrap();
+    let ndjson = "{\"action\":\"State::init\",\"state\":{\"free\":2,\"held\":0}}\n\
+                  {\"action\":\"State::reserve\",\"state\":{\"free\":1,\"held\":1}}\n";
+
+    // R2-CLI-18: distinct `max_states` values must produce distinct cache entries!
+    let mk = |max_states: Option<usize>| TraceCheckParams {
+        spec: top_spec.to_str().unwrap().into(),
+        model: None,
+        root: None,
+        trace_path: None,
+        ndjson: ndjson.into(),
+        require_all_actions: false,
+        require_actions: Vec::new(),
+        require_all_fields: false,
+        require_fields: Vec::new(),
+        max_stutters: None,
+        max_states,
+        want_json_report: false,
+    };
+
+    // Calling trace.check on `proj/top.spock` also installs a NonRecursive parent watch on `proj`.
+    let r_100_a: TraceCheckResult = client.call("trace.check", &mk(Some(100))).unwrap();
+    assert!(r_100_a.passed && !r_100_a.cache_hit);
+    let r_100_b: TraceCheckResult = client.call("trace.check", &mk(Some(100))).unwrap();
+    assert!(r_100_b.passed && r_100_b.cache_hit);
+
+    // Different `max_states` MUST miss the cache (not reuse the max_states=100 session!).
+    let r_200_a: TraceCheckResult = client.call("trace.check", &mk(Some(200))).unwrap();
+    assert!(r_200_a.passed && !r_200_a.cache_hit, "max_states=200 must not hit max_states=100");
+    let r_200_b: TraceCheckResult = client.call("trace.check", &mk(Some(200))).unwrap();
+    assert!(r_200_b.passed && r_200_b.cache_hit);
+
+    // Default (`None`) also has its own resolved max_states distinct from 100 and 200.
+    let r_def_a: TraceCheckResult = client.call("trace.check", &mk(None)).unwrap();
+    assert!(r_def_a.passed && !r_def_a.cache_hit, "default max_states must not hit 100/200");
+    let r_def_b: TraceCheckResult = client.call("trace.check", &mk(None)).unwrap();
+    assert!(r_def_b.passed && r_def_b.cache_hit);
+
+    // R2-CLI-17: `proj` was previously watched NonRecursive by `ensure_watching_parent`.
+    // Calling `watch.add` on `proj` MUST upgrade the watch to Recursive!
+    let watched: WatchResult =
+        client.call("watch.add", &WatchParams { path: proj.to_str().unwrap().into() }).unwrap();
+    assert!(watched.prewarmed >= 1, "watch.add must prewarm nested specs: {watched:?}");
+    let before: StatusInfo = client.call("status", &json!({})).unwrap();
+    let prewarm_before = before.prewarmed_count;
+
+    // Edit the nested spec inside `proj/sub/nested.spock` (only visible if `proj` watch upgraded to Recursive!).
+    fs::write(
+        &nested_spec,
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action inc(self) -> State {
+        require self.x < 3;
+        State { x: self.x + 1 }
+    }
+    action next(self) -> State { self.inc() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+    )
+    .unwrap();
+
+    // Poll daemon status until the recursive watcher picks up the edit and prewarms it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut observed_reprewarm = false;
+    while std::time::Instant::now() < deadline {
+        let st: StatusInfo = client.call("status", &json!({})).unwrap();
+        if st.prewarmed_count > prewarm_before {
+            observed_reprewarm = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        observed_reprewarm,
+        "recursive watch upgrade on `proj` did not pick up edit to `proj/sub/nested.spock` (prewarmed_count stayed at {prewarm_before})"
+    );
+
+    let _ = Command::new(spock_bin())
+        .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
+        .output();
+}
