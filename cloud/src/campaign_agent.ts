@@ -14,6 +14,36 @@
 
 import type { CampaignStatus, FindingSeverity, ReasoningEffort } from "./storage.ts";
 
+/**
+ * Redact internal control-plane LLM/cost telemetry (`model=...`, `thinking=...`,
+ * `max_tokens=...`, `max_tokens_total=...`, `gateway=...`, `budget=$...`, and
+ * `($X / $Y)` / `(X / Y tokens)` cap figures) from campaign logs and summaries
+ * returned to non-admin / `scope === "user"` callers.
+ */
+export function sanitizeCampaignLogMessageForUser(text: string): string {
+  if (!text) return text;
+  let out = text;
+  out = out.replace(
+    /(?:^|\s*·\s*|[\s,;]+)(?:thinking|max_tokens_total|max_tokens|gateway)=[^\s·,;)]+(?:,\d+)*/gi,
+    "",
+  );
+  out = out.replace(/(?:^|\s*·\s*|[\s,;]+)budget=\$?[^\s·,;)]+(?:,\d+)*/gi, "");
+  // Deliberately requires start, middle-dot, whitespace, comma, or semicolon before `model=`
+  // so user-facing `run_spock_check(model=...)` / `run_spock_prove(model=...)` stays intact.
+  out = out.replace(/(?:^|\s*·\s*|[\s,;]+)model=[^\s·,;)]+(?:,\d+)*/gi, "");
+  out = out.replace(/\s*\(\s*\$[\d.,]+\s*\/\s*\$[\d.,]+\s*\)/g, "");
+  out = out.replace(/\s*\(\s*[\d,]+\s*\/\s*[\d,]+\s*tokens?\s*\)/gi, "");
+  out = out.replace(/(?:\s*·\s*){2,}/g, " · ");
+  out = out.replace(/^\s*[·,;]+\s*|\s*[·,;]+\s*$/g, "");
+  out = out.replace(/\s+([.,;:])/g, "$1");
+  out = out.replace(/[ \t]{2,}/g, " ").trim();
+  return out;
+}
+
+export function sanitizeCampaignSummaryForUser(summary: string): string {
+  return sanitizeCampaignLogMessageForUser(summary);
+}
+
 /** Extract distinct states / seeds checked from Spock or DST stdout/summary text. */
 export function extractStatesChecked(text: string): number {
   if (!text) return 0;
@@ -1103,6 +1133,14 @@ export class CampaignAgentCore {
     const cur = await this.getState();
     if (!cur) return null;
     await this.storage.deleteAlarm();
+    if (
+      cur.status === "completed" ||
+      cur.status === "budget_exhausted" ||
+      cur.status === "time_expired" ||
+      cur.status === "cancelled"
+    ) {
+      return cur;
+    }
     const now = this.now();
     const next: CampaignAgentState = {
       ...cur,

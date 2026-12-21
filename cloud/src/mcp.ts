@@ -1,6 +1,10 @@
 // Remote Streamable HTTP MCP endpoint (/mcp) for spock cloud (JSON-RPC 2.0, MCP 2025-03-26).
 // Allows coding agents & mcpfs to inspect running jobs, tail logs, and run inline check/prove jobs.
 
+import {
+  sanitizeCampaignLogMessageForUser,
+  sanitizeCampaignSummaryForUser,
+} from "./campaign_agent.ts";
 import type { CommandRunResponse } from "./protocol.ts";
 import { isValidGithubPrUrl, sha256Hex } from "./protocol.ts";
 import type { FindingRecord, FindingStatus, SpockStorage } from "./storage.ts";
@@ -645,8 +649,12 @@ export function projectAgentStateForUser(raw: Record<string, unknown>): Record<s
     ...(raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {}),
     ...(raw.findingsSubmitted !== undefined ? { findingsSubmitted: raw.findingsSubmitted } : {}),
     ...(raw.findingsVerified !== undefined ? { findingsVerified: raw.findingsVerified } : {}),
-    ...(typeof raw.summary === "string" ? { summary: raw.summary } : {}),
-    ...(typeof raw.lastError === "string" ? { lastError: raw.lastError } : {}),
+    ...(typeof raw.summary === "string"
+      ? { summary: sanitizeCampaignSummaryForUser(raw.summary) }
+      : {}),
+    ...(typeof raw.lastError === "string"
+      ? { lastError: sanitizeCampaignLogMessageForUser(raw.lastError) }
+      : {}),
   };
 }
 
@@ -1137,6 +1145,28 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         const limit = Math.min(400, Math.max(1, Number(args.limit ?? 100) || 100));
         const afterSeq = Math.max(0, Number(args.after_seq ?? 0) || 0);
         const out = await deps.getCampaignLogs(campaignId, limit, afterSeq);
+        if (scope === "user" && out && typeof out === "object") {
+          const rec = out as Record<string, unknown>;
+          if (Array.isArray(rec.logs)) {
+            const safeLogs = rec.logs.map((entry) => {
+              if (!entry || typeof entry !== "object") return entry;
+              const e = entry as Record<string, unknown>;
+              return {
+                ...e,
+                ...(typeof e.message === "string"
+                  ? { message: sanitizeCampaignLogMessageForUser(e.message) }
+                  : {}),
+                ...(typeof e.summary === "string"
+                  ? { summary: sanitizeCampaignSummaryForUser(e.summary) }
+                  : {}),
+                ...(typeof e.text === "string"
+                  ? { text: sanitizeCampaignLogMessageForUser(e.text) }
+                  : {}),
+              };
+            });
+            return rpcOk(id, toolText({ ...rec, logs: safeLogs }));
+          }
+        }
         return rpcOk(id, toolText(out));
       }
 

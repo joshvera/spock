@@ -152,7 +152,8 @@ impl SpockMcpServer {
             .file_name()
             .ok_or_else(|| format!("{label} `{trimmed}` must include a file name"))?
             .to_owned();
-        let parent = joined.parent().unwrap_or_else(|| Path::new("."));
+        let parent =
+            joined.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let canon_parent = fs::canonicalize(parent).map_err(|e| {
             format!("{label} parent `{}` could not be resolved: {e}", parent.display())
         })?;
@@ -167,6 +168,37 @@ impl SpockMcpServer {
         let target = canon_parent.join(file_name);
         Self::reject_output_symlink(&target, label)?;
         Ok(target)
+    }
+
+    /// Expands a resolved path into canonical `.spock` files using `specs::walk_dir_contained`
+    /// and verifies every discovered file remains inside `workspace_root`.
+    fn expand_contained_spock_files(
+        &self,
+        path: PathBuf,
+        label: &str,
+    ) -> Result<Vec<PathBuf>, String> {
+        let Some(ws_root) = &self.workspace_root else {
+            return Ok(vec![path]);
+        };
+        if !path.is_dir() {
+            return Ok(vec![path]);
+        }
+        let mut found = Vec::new();
+        crate::specs::walk_dir_contained(&path, &mut found)?;
+        let mut verified = Vec::with_capacity(found.len());
+        for f in found {
+            let canon = fs::canonicalize(&f)
+                .map_err(|e| format!("{label} `{}` could not be resolved: {e}", f.display()))?;
+            if !canon.starts_with(ws_root.as_ref()) {
+                return Err(format!(
+                    "{label} `{}` escapes workspace root `{}` (pass `--allow-any-path` or `--root` to allow)",
+                    f.display(),
+                    ws_root.display()
+                ));
+            }
+            verified.push(canon);
+        }
+        Ok(verified)
     }
 
     fn require_session_id(id: &str) -> Result<String, String> {
@@ -631,16 +663,31 @@ impl SpockMcpServer {
     )]
     fn spock_lint(&self, Parameters(args): Parameters<LintToolArgs>) -> Result<String, String> {
         let root_path = self.resolve_opt_path(args.root.as_deref(), "root")?.map(PathBuf::from);
-        let paths = match args.spec.as_deref() {
-            Some(raw) => vec![self.resolve_path(raw, "spec")?],
-            None => {
-                if let Some(root) = &root_path {
-                    vec![root.clone()]
-                } else if let Some(ws) = &self.workspace_root {
-                    vec![self.resolve_path(&ws.join("spec").display().to_string(), "spec")?]
-                } else {
-                    Vec::new()
+        let mut was_dir = false;
+        let paths = if let Some(ws) = &self.workspace_root {
+            let initial = match args.spec.as_deref() {
+                Some(raw) => self.resolve_path(raw, "spec")?,
+                None => {
+                    if let Some(root) = &root_path {
+                        root.clone()
+                    } else {
+                        self.resolve_path(&ws.join("spec").display().to_string(), "spec")?
+                    }
                 }
+            };
+            was_dir = initial.is_dir();
+            let verified = self.expand_contained_spock_files(initial.clone(), "spec")?;
+            if verified.is_empty() {
+                return Err(format!("no `.spock` files found in `{}`", initial.display()));
+            }
+            verified
+        } else {
+            match args.spec.as_deref() {
+                Some(raw) => vec![self.resolve_path(raw, "spec")?],
+                None => match &root_path {
+                    Some(root) => vec![root.clone()],
+                    None => Vec::new(),
+                },
             }
         };
         let selection = crate::suite::select::Selection {
@@ -660,6 +707,9 @@ impl SpockMcpServer {
         for case in &cases {
             match &case.subject {
                 crate::suite::select::Subject::File(problem) => {
+                    if was_dir && problem.message == "this file has no model" {
+                        continue;
+                    }
                     return Err(problem.detail.clone());
                 }
                 crate::suite::select::Subject::Model(model_name) => {
@@ -697,6 +747,9 @@ impl SpockMcpServer {
                     reports.push(spock_lint::to_json(&report));
                 }
             }
+        }
+        if reports.is_empty() {
+            return Err("no models found".into());
         }
         let payload =
             if reports.len() == 1 { reports.pop().unwrap() } else { json!({ "reports": reports }) };
@@ -970,14 +1023,29 @@ impl SpockMcpServer {
                 None => Vec::new(),
             },
         };
-        let discovered = crate::test_cmd::discover_tests(
+        let discovered = crate::test_cmd::discover_tests_with_containment(
             &paths,
             args.filter.as_deref(),
             args.runtime.as_deref(),
             args.mode.as_deref(),
             false,
             false,
+            self.workspace_root.is_some(),
         )?;
+        if let Some(ws_root) = &self.workspace_root {
+            for item in &discovered {
+                let canon = fs::canonicalize(&item.spec).map_err(|e| {
+                    format!("path `{}` could not be resolved: {e}", item.spec.display())
+                })?;
+                if !canon.starts_with(ws_root.as_ref()) {
+                    return Err(format!(
+                        "path `{}` escapes workspace root `{}` (pass `--allow-any-path` or `--root` to allow)",
+                        item.spec.display(),
+                        ws_root.display()
+                    ));
+                }
+            }
+        }
         let listed: Vec<crate::test_cmd::ListedTest> =
             discovered.iter().map(crate::test_cmd::ListedTest::from).collect();
         serde_json::to_string_pretty(&listed).map_err(|e| e.to_string())
@@ -1080,16 +1148,33 @@ impl SpockMcpServer {
             .map_err(|e| format!("failed to locate spock executable: {e}"))?;
         let mut cmd = Command::new(exe);
         cmd.arg("test").arg("--json");
-        if let Some(p) = &args.path {
+        if let Some(root) = &self.workspace_root {
+            let target = if let Some(p) = &args.path {
+                self.resolve_path(p, "path")?
+            } else {
+                let spec_dir = root.join("spec");
+                if fs::symlink_metadata(&spec_dir).is_ok() {
+                    self.resolve_path("spec", "path")?
+                } else {
+                    root.as_ref().clone()
+                }
+            };
+            let verified_files = self.expand_contained_spock_files(target, "path")?;
+            if verified_files.is_empty() {
+                return serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "exit_code": 0,
+                    "report": [],
+                    "stderr": serde_json::Value::Null,
+                }))
+                .map_err(|e| e.to_string());
+            }
+            for f in verified_files {
+                cmd.arg(f);
+            }
+        } else if let Some(p) = &args.path {
             let resolved = self.resolve_path(p, "path")?;
             cmd.arg(resolved);
-        } else if let Some(root) = &self.workspace_root {
-            let spec_dir = root.join("spec");
-            if fs::symlink_metadata(&spec_dir).is_ok() {
-                cmd.arg(self.resolve_path("spec", "path")?);
-            } else {
-                cmd.arg(root.as_ref());
-            }
         }
         if let Some(f) = &args.filter {
             cmd.arg("--filter").arg(f);

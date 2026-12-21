@@ -84,6 +84,9 @@ pub struct TestArgs {
     /// List discovered `test` blocks without executing them.
     #[arg(long)]
     list: bool,
+    /// Stop running remaining tests after the first failure.
+    #[arg(long)]
+    pub fail_fast: bool,
     /// Emit machine-readable JSON (used by IDE/test-runner plugins and CI).
     #[arg(long)]
     json: bool,
@@ -297,13 +300,17 @@ pub fn run(args: TestArgs) -> ExitCode {
         } else {
             res.replay = None;
         }
-        if !res.passed {
+        let failed = !res.passed;
+        if failed {
             all_passed = false;
         }
         if !args.json {
             print_human_result(&res);
         }
         results.push(res);
+        if args.fail_fast && failed {
+            break;
+        }
     }
 
     if args.json {
@@ -323,6 +330,7 @@ pub fn run(args: TestArgs) -> ExitCode {
     if all_passed { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
+#[allow(dead_code)]
 pub(crate) fn discover_tests(
     paths: &[PathBuf],
     filter: Option<&str>,
@@ -331,7 +339,19 @@ pub(crate) fn discover_tests(
     color: bool,
     as_json: bool,
 ) -> Result<Vec<DiscoveredTest>, String> {
-    discover_tests_inner(paths, filter, runtime, mode, color, as_json, false)
+    discover_tests_with_containment(paths, filter, runtime, mode, color, as_json, false)
+}
+
+pub(crate) fn discover_tests_with_containment(
+    paths: &[PathBuf],
+    filter: Option<&str>,
+    runtime: Option<&str>,
+    mode: Option<&str>,
+    color: bool,
+    as_json: bool,
+    contained: bool,
+) -> Result<Vec<DiscoveredTest>, String> {
+    discover_tests_inner(paths, filter, runtime, mode, color, as_json, contained)
 }
 
 fn discover_files_contained(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
@@ -347,22 +367,7 @@ fn discover_files_contained(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     if paths.is_empty() {
         specs::check_default_dir()?;
         let default_dir = Path::new(specs::DEFAULT_DIR);
-        if std::fs::symlink_metadata(default_dir).is_ok_and(|m| m.file_type().is_symlink()) {
-            let target = std::fs::canonicalize(default_dir).map_err(|e| {
-                format!("refusing broken or unreadable symlink '{}': {e}", default_dir.display())
-            })?;
-            let cwd = std::env::current_dir()
-                .and_then(std::fs::canonicalize)
-                .map_err(|e| format!("failed to read cwd: {e}"))?;
-            if !target.starts_with(&cwd) {
-                return Err(format!(
-                    "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
-                    default_dir.display(),
-                    target.display(),
-                    cwd.display(),
-                ));
-            }
-        }
+        crate::cloud_cmd::check_symlink_components_contained(default_dir)?;
         let mut found = Vec::new();
         specs::walk_dir_contained(default_dir, &mut found)?;
         for p in found {
@@ -371,38 +376,7 @@ fn discover_files_contained(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         return Ok(out);
     }
     for root in paths {
-        if let Ok(meta) = std::fs::symlink_metadata(root)
-            && meta.file_type().is_symlink()
-        {
-            let target = std::fs::canonicalize(root).map_err(|e| {
-                format!("refusing broken or unreadable symlink '{}': {e}", root.display())
-            })?;
-            let parent = root
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let canon_parent =
-                std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-            if !target.starts_with(&canon_parent) {
-                return Err(format!(
-                    "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
-                    root.display(),
-                    target.display(),
-                    canon_parent.display(),
-                ));
-            }
-            if !root.is_absolute()
-                && let Ok(cwd) = std::env::current_dir().and_then(std::fs::canonicalize)
-                && !target.starts_with(&cwd)
-            {
-                return Err(format!(
-                    "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
-                    root.display(),
-                    target.display(),
-                    cwd.display(),
-                ));
-            }
-        }
+        crate::cloud_cmd::check_symlink_components_contained(root)?;
         if !root.exists() {
             if root.extension().and_then(|e| e.to_str()) == Some("spock") {
                 push_unique(root.clone());
@@ -2924,6 +2898,7 @@ mod tests {
             cloud: crate::cloud_cmd::CloudTargetArgs { cloud, local },
             list: false,
             json: false,
+            fail_fast: false,
             entry_bins: Vec::new(),
             runtime_cmds: Vec::new(),
             root: None,

@@ -94,6 +94,289 @@ function isValidBearerToken(authHeader, expectedToken) {
   return timingSafeEqual(provided, expected);
 }
 
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export const SANDBOX_SHARED_TMP_DIRS = ["/tmp", "/var/tmp", "/dev/shm", "/run/lock"];
+const PROTECTED_SANDBOX_PATHS = [WORK_DIR, ARTIFACT_DIR, SNAPSHOT_DIR, CWASM_DIR];
+
+/**
+ * FIFO async mutex serializing untrusted sandboxed runs (`/internal/test`,
+ * `/internal/check`, `/internal/prove`, `/internal/snapshots/capture`) so concurrent
+ * requests sharing `SANDBOX_UID` cannot inspect or mutate each other's workspaces,
+ * processes, shared temp dirs, or SysV IPC objects.
+ */
+export function createAsyncMutex() {
+  let tail = Promise.resolve();
+  return async function withLock(signal, fn) {
+    if (signal?.aborted) {
+      throw new HttpError(499, "request aborted while waiting for sandbox lock");
+    }
+    const prev = tail;
+    let release;
+    tail = new Promise((r) => {
+      release = r;
+    });
+    let acquired = false;
+    try {
+      if (signal) {
+        await new Promise((resolveWait, rejectWait) => {
+          const onAbort = () => {
+            rejectWait(new HttpError(499, "request aborted while waiting for sandbox lock"));
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+          prev.then(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolveWait();
+          });
+        });
+      } else {
+        await prev;
+      }
+      acquired = true;
+      if (signal?.aborted) {
+        throw new HttpError(499, "request aborted while waiting for sandbox lock");
+      }
+      return await fn();
+    } finally {
+      if (acquired) {
+        release();
+      } else {
+        prev.then(() => release());
+      }
+    }
+  };
+}
+
+const withSandboxLock = createAsyncMutex();
+
+/**
+ * Scan Linux `/proc/<pid>/status` and terminate every live non-zombie process whose real,
+ * effective, saved, or filesystem UID matches `uid` (defeating `setsid()` / `setpgid()`
+ * survivors and fork-bombs that escape `-child.pid` process-group signaling).
+ * Sends `SIGSTOP` before `SIGKILL` across up to `maxPasses` passes, optionally invoking a
+ * short-lived `uid`-dropped helper executing `kill(-1, SIGKILL)` when running as root.
+ */
+export function killAllSandboxProcesses(
+  uid = SANDBOX_UID,
+  {
+    procRoot = "/proc",
+    killFn = (pid, sig) => process.kill(pid, sig),
+    maxPasses = 10,
+    stopFirst = maxPasses > 1,
+    selfPid = process.pid,
+    gid = uid === SANDBOX_UID ? SANDBOX_GID : null,
+    useUidKillAll = procRoot === "/proc" && IS_ROOT && CAN_DROP_PRIVILEGES && uid === SANDBOX_UID,
+    killAllAsUidFn = null,
+  } = {},
+) {
+  if (typeof uid !== "number" || !Number.isInteger(uid) || uid <= 0) return [];
+  const invokeUidKillAll = () => {
+    if (typeof killAllAsUidFn === "function") {
+      try {
+        killAllAsUidFn(uid);
+      } catch {
+        // best-effort
+      }
+      return;
+    }
+    if (useUidKillAll && typeof gid === "number" && Number.isInteger(gid) && gid > 0) {
+      try {
+        spawnSync(process.execPath, ["-e", 'try { process.kill(-1, "SIGKILL"); } catch {}'], {
+          uid,
+          gid,
+          stdio: "ignore",
+          timeout: 5000,
+        });
+      } catch {
+        // best-effort
+      }
+    }
+  };
+
+  const killed = new Set();
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let entries;
+    try {
+      entries = readdirSync(procRoot);
+    } catch {
+      break;
+    }
+    const livePids = [];
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      if (!Number.isSafeInteger(pid) || pid <= 1 || pid === selfPid) continue;
+      let statusText;
+      try {
+        statusText = readFileSync(join(procRoot, name, "status"), "utf8");
+      } catch {
+        continue;
+      }
+      // Skip zombies (already dead, awaiting reap by tini/init).
+      if (/^State:\s*Z\b/m.test(statusText)) continue;
+      const m = /^Uid:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/m.exec(statusText);
+      if (!m) continue;
+      const matchesUid =
+        Number(m[1]) === uid ||
+        Number(m[2]) === uid ||
+        Number(m[3]) === uid ||
+        Number(m[4]) === uid;
+      if (!matchesUid) continue;
+      livePids.push(pid);
+    }
+    if (livePids.length === 0) break;
+    // Freeze all live matching PIDs first so fork-bombing parents cannot spawn more children.
+    if (stopFirst) {
+      for (const pid of livePids) {
+        try {
+          killFn(pid, "SIGSTOP");
+        } catch {
+          // already exited or inaccessible
+        }
+      }
+    }
+    // Optional kernel-atomic kill(-1, SIGKILL) as SANDBOX_UID when running as root.
+    invokeUidKillAll();
+    // Now SIGKILL every frozen PID.
+    for (const pid of livePids) {
+      try {
+        killFn(pid, "SIGKILL");
+        killed.add(pid);
+      } catch {
+        // already exited or inaccessible
+      }
+    }
+  }
+  return Array.from(killed);
+}
+
+function isProtectedPath(entryPath, protectedPaths) {
+  const resolvedEntry = resolve(entryPath);
+  for (const p of protectedPaths) {
+    if (!p) continue;
+    const rp = resolve(p);
+    if (
+      resolvedEntry === rp ||
+      rp.startsWith(resolvedEntry + sep) ||
+      resolvedEntry.startsWith(rp + sep)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Remove any files, symlinks, or directories owned by `uid` in shared world-writable
+ * directories (`/tmp`, `/var/tmp`, `/dev/shm`, `/run/lock`) while strictly skipping
+ * `WORK_DIR`, `ARTIFACT_DIR`, `SNAPSHOT_DIR`, and `CWASM_DIR`.
+ */
+export function purgeSandboxWritableDirs(
+  uid = SANDBOX_UID,
+  { dirs = SANDBOX_SHARED_TMP_DIRS, protectedPaths = PROTECTED_SANDBOX_PATHS } = {},
+) {
+  if (typeof uid !== "number" || !Number.isInteger(uid) || uid <= 0) return [];
+  const removed = [];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    let names;
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const full = join(dir, name);
+      if (isProtectedPath(full, protectedPaths)) continue;
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.uid !== uid) continue;
+      rmDirForce(full);
+      removed.push(full);
+    }
+  }
+  return removed;
+}
+
+const SYSVIPC_KINDS = [
+  { file: "shm", idCol: "shmid", flag: "-m" },
+  { file: "sem", idCol: "semid", flag: "-s" },
+  { file: "msg", idCol: "msqid", flag: "-q" },
+];
+
+/**
+ * Parse Linux `/proc/sysvipc/{shm,sem,msg}` for SysV IPC objects whose `uid` or `cuid`
+ * equals `uid` and remove them via `ipcrm -m/-s/-q <id>` (best-effort when `/proc/sysvipc`
+ * exists on Linux).
+ */
+export function purgeSandboxSysvIpc(
+  uid = SANDBOX_UID,
+  {
+    procSysvIpcRoot = "/proc/sysvipc",
+    ipcrmFn = (flag, id) => {
+      spawnSync("ipcrm", [flag, String(id)], { stdio: "ignore", timeout: 5000 });
+    },
+  } = {},
+) {
+  if (typeof uid !== "number" || !Number.isInteger(uid) || uid <= 0) return [];
+  const removed = [];
+  for (const { file, idCol, flag } of SYSVIPC_KINDS) {
+    let text;
+    try {
+      text = readFileSync(join(procSysvIpcRoot, file), "utf8");
+    } catch {
+      continue;
+    }
+    const lines = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) continue;
+    const headers = lines[0].split(/\s+/);
+    const idIdx = headers.indexOf(idCol);
+    const uidIdx = headers.indexOf("uid");
+    const cuidIdx = headers.indexOf("cuid");
+    if (idIdx < 0 || (uidIdx < 0 && cuidIdx < 0)) continue;
+    for (let i = 1; i < lines.length; i++) {
+      const cols = lines[i].split(/\s+/);
+      const rawId = cols[idIdx];
+      if (!rawId || !/^\d+$/.test(rawId)) continue;
+      const rowUid = uidIdx >= 0 && /^\d+$/.test(cols[uidIdx] ?? "") ? Number(cols[uidIdx]) : -1;
+      const rowCuid = cuidIdx >= 0 && /^\d+$/.test(cols[cuidIdx] ?? "") ? Number(cols[cuidIdx]) : -1;
+      if (rowUid !== uid && rowCuid !== uid) continue;
+      const id = Number(rawId);
+      if (!Number.isSafeInteger(id) || id < 0) continue;
+      try {
+        ipcrmFn(flag, id);
+        removed.push({ kind: file, flag, id });
+      } catch {
+        // best-effort
+      }
+    }
+  }
+  return removed;
+}
+
+function scrubSandboxEnvironment() {
+  if (!CAN_DROP_PRIVILEGES || SANDBOX_UID === null) return;
+  killAllSandboxProcesses(SANDBOX_UID);
+  purgeSandboxWritableDirs(SANDBOX_UID);
+  purgeSandboxSysvIpc(SANDBOX_UID);
+}
+
 const HEX_SHA256 = /^[0-9a-f]{64}$/;
 // Reject ".", "..", leading ".", and any non-safe characters.
 const SAFE_SNAPSHOT_ID = /^(?!\.\.?$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -208,7 +491,15 @@ function readTrustedCwasmMeta(id) {
   try {
     if (!statSync(binPath).isFile() || !statSync(metaPath).isFile()) return null;
     const meta = JSON.parse(readFileSync(metaPath, "utf8"));
-    if (!meta || meta.precompiled !== true || typeof meta.sha256 !== "string") return null;
+    if (
+      !meta ||
+      meta.precompiled !== true ||
+      typeof meta.sha256 !== "string" ||
+      typeof meta.wasm_hash !== "string" ||
+      !HEX_SHA256.test(meta.wasm_hash)
+    ) {
+      return null;
+    }
     const actualSha = createHash("sha256").update(readFileSync(binPath)).digest("hex");
     if (actualSha !== meta.sha256) return null;
     cwasmLastAccess.set(id, Date.now());
@@ -222,7 +513,10 @@ function hasTrustedCwasm(id) {
   return readTrustedCwasmMeta(id) !== null;
 }
 
-function storeTrustedCwasm(id, buf, wasmHash = null) {
+function storeTrustedCwasm(id, buf, wasmHash) {
+  if (typeof wasmHash !== "string" || !HEX_SHA256.test(wasmHash)) {
+    throw new HttpError(400, `invalid wasm_hash for trusted cwasm: ${String(wasmHash)}`);
+  }
   const binPath = trustedCwasmPath(id);
   const metaPath = trustedCwasmMetaPath(id);
   const sha256 = createHash("sha256").update(buf).digest("hex");
@@ -235,7 +529,7 @@ function storeTrustedCwasm(id, buf, wasmHash = null) {
     JSON.stringify({
       precompiled: true,
       sha256,
-      ...(wasmHash ? { wasm_hash: wasmHash } : {}),
+      wasm_hash: wasmHash,
       created_at: Date.now(),
     }),
   );
@@ -969,13 +1263,6 @@ function runSpock(args, ws, signal, extraEnv = {}) {
   });
 }
 
-class HttpError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
-}
-
 async function readBody(req) {
   const chunks = [];
   let total = 0;
@@ -1036,145 +1323,150 @@ async function handleTest(req, signal) {
     throw new HttpError(400, `invalid seed range [${seed_start}, ${seed_end})`);
   }
 
-  const ws = materializeWorkspace(files);
-  const { jobRoot, jobDir } = ws;
-  let stageDir = null;
-  const stageReadOnlyIfSandboxed = (srcPath, filename) => {
-    if (!CAN_DROP_PRIVILEGES) return srcPath;
-    if (!stageDir) {
-      stageDir = join(WORK_DIR, `stage-${Date.now()}-${randomBytes(6).toString("hex")}`);
-      mkdirSync(stageDir, { recursive: true, mode: 0o711 });
-    }
-    const dest = join(stageDir, filename);
-    copyFileSync(srcPath, dest);
-    chmodSync(dest, 0o444);
-    return dest;
-  };
-  try {
-    const cliArgs = ["test", "--local", "--json", "--test", safeTestName];
-    if (single_seed && end - start === 1) {
-      cliArgs.push("--seed", String(start));
-    } else {
-      cliArgs.push("--seed-start", String(start), "--seeds", String(end - start));
-    }
-    if (steps !== undefined && steps !== null) {
-      cliArgs.push("--steps", validateIntFlag(steps, "steps", 1, 10_000_000));
-    }
-    if (typeof root === "string" && root.length > 0) {
-      cliArgs.push("--root", safeRelPath(root, { allowDot: true }));
-    }
-    if (Array.isArray(runtime_cmds) && runtime_cmds.length > 0) {
-      throw new HttpError(
-        400,
-        "runtime_cmds overrides are disabled in cloud runner for security; use built-in runtimes",
-      );
-    }
-    if (Array.isArray(entry_bins)) {
-      for (const eb of entry_bins) {
-        if (typeof eb !== "string" || !eb.includes("=")) {
-          throw new HttpError(400, `invalid entry_bin '${String(eb)}'`);
-        }
-        const eq = eb.indexOf("=");
-        const name = eb.slice(0, eq).trim();
-        const rel = safeRelPath(eb.slice(eq + 1).trim());
-        if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name) || name.startsWith("-")) {
-          throw new HttpError(400, `invalid entry_bin name '${name}'`);
-        }
-        const dest = resolve(jobDir, rel);
-        const checkRel = relative(jobDir, dest);
-        if (checkRel.startsWith("..") || checkRel.startsWith("/")) {
-          throw new HttpError(400, `entry_bin escapes workspace: ${eb}`);
-        }
-        chmodIfInsideJobDir(jobDir, dest);
-        cliArgs.push("--entry-bin", `${name}=${rel}`);
+  return withSandboxLock(signal, async () => {
+    scrubSandboxEnvironment();
+    const ws = materializeWorkspace(files);
+    const { jobRoot, jobDir } = ws;
+    let stageDir = null;
+    const stageReadOnlyIfSandboxed = (srcPath, filename) => {
+      if (!CAN_DROP_PRIVILEGES) return srcPath;
+      if (!stageDir) {
+        stageDir = join(WORK_DIR, `stage-${Date.now()}-${randomBytes(6).toString("hex")}`);
+        mkdirSync(stageDir, { recursive: true, mode: 0o711 });
       }
-    }
-    // Restore executable bit on `runtime = exec` entry files materialized from content-addressed artifacts.
-    if (Array.isArray(files)) {
-      for (const f of files) {
-        if (!f || f.extract === true || typeof f.path !== "string") continue;
-        if (f.kind === "exec" || f.kind === "bin" || f.executable === true) {
-          chmodIfInsideJobDir(jobDir, resolve(jobDir, safeRelPath(f.path)));
-        }
-      }
-    }
-    const specAbs = resolve(jobDir, safeSpec);
-    try {
-      if (existsSync(specAbs) && statSync(specAbs).size <= 2 * 1024 * 1024) {
-        const execEntry = extractTestBlockExecEntry(readFileSync(specAbs, "utf8"), safeTestName);
-        if (execEntry && !execEntry.startsWith("/") && !execEntry.includes("\0")) {
-          chmodIfInsideJobDir(jobDir, resolve(jobDir, execEntry));
-          chmodIfInsideJobDir(jobDir, resolve(dirname(specAbs), execEntry));
-        }
-      }
-    } catch {
-      // non-fatal; spock itself reports spec parse issues
-    }
-    cliArgs.push("--", safeSpec);
-
-    const extraEnv = {
-      SPOCK_DST_DISABLE_HOST_FLAGS: "1",
+      const dest = join(stageDir, filename);
+      copyFileSync(srcPath, dest);
+      chmodSync(dest, 0o444);
+      return dest;
     };
-    if (typeof snapshot_id === "string" && snapshot_id.length > 0) {
-      const sp = snapshotPath(snapshot_id);
-      if (!existsSync(sp)) {
-        throw new HttpError(422, `missing snapshot ${snapshot_id} in container cache`);
-      }
-      extraEnv.SPOCK_WASI_SNAPSHOT = stageReadOnlyIfSandboxed(sp, `${snapshot_id}.snap`);
-    }
-    // RUN-01 & R4-B-11: NEVER load user-uploaded .cwasm from SNAPSHOT_DIR into SPOCK_CWASM_FILE.
-    // Only load server-precompiled snapshots stored in trusted CWASM_DIR with verified metadata
-    // AND an explicit 64-char hex wasm_hash bound via SPOCK_CWASM_SHA256.
-    if (typeof cwasm_snapshot_id === "string" && cwasm_snapshot_id.length > 0) {
-      const cp = trustedCwasmPath(cwasm_snapshot_id);
-      const cwasmMeta = readTrustedCwasmMeta(cwasm_snapshot_id);
-      if (
-        cwasmMeta &&
-        typeof cwasmMeta.wasm_hash === "string" &&
-        HEX_SHA256.test(cwasmMeta.wasm_hash)
-      ) {
-        extraEnv.SPOCK_CWASM_FILE = stageReadOnlyIfSandboxed(cp, `${cwasm_snapshot_id}.cwasm`);
-        extraEnv.SPOCK_CWASM_SHA256 = cwasmMeta.wasm_hash;
-      }
-    }
-
-    const timeoutMs =
-      typeof shard_timeout_ms === "number" && Number.isFinite(shard_timeout_ms)
-        ? Math.min(3_600_000, Math.max(10_000, Math.floor(shard_timeout_ms)))
-        : null;
-    const timed = withTimeoutSignal(signal, timeoutMs);
-    let res;
     try {
-      res = await runSpock(cliArgs, ws, timed.signal, extraEnv);
+      const cliArgs = ["test", "--local", "--json", "--test", safeTestName];
+      if (single_seed && end - start === 1) {
+        cliArgs.push("--seed", String(start));
+      } else {
+        cliArgs.push("--seed-start", String(start), "--seeds", String(end - start));
+      }
+      if (steps !== undefined && steps !== null) {
+        cliArgs.push("--steps", validateIntFlag(steps, "steps", 1, 10_000_000));
+      }
+      if (typeof root === "string" && root.length > 0) {
+        cliArgs.push("--root", safeRelPath(root, { allowDot: true }));
+      }
+      if (Array.isArray(runtime_cmds) && runtime_cmds.length > 0) {
+        throw new HttpError(
+          400,
+          "runtime_cmds overrides are disabled in cloud runner for security; use built-in runtimes",
+        );
+      }
+      if (Array.isArray(entry_bins)) {
+        for (const eb of entry_bins) {
+          if (typeof eb !== "string" || !eb.includes("=")) {
+            throw new HttpError(400, `invalid entry_bin '${String(eb)}'`);
+          }
+          const eq = eb.indexOf("=");
+          const name = eb.slice(0, eq).trim();
+          const rel = safeRelPath(eb.slice(eq + 1).trim());
+          if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name) || name.startsWith("-")) {
+            throw new HttpError(400, `invalid entry_bin name '${name}'`);
+          }
+          const dest = resolve(jobDir, rel);
+          const checkRel = relative(jobDir, dest);
+          if (checkRel.startsWith("..") || checkRel.startsWith("/")) {
+            throw new HttpError(400, `entry_bin escapes workspace: ${eb}`);
+          }
+          chmodIfInsideJobDir(jobDir, dest);
+          cliArgs.push("--entry-bin", `${name}=${rel}`);
+        }
+      }
+      // Restore executable bit on `runtime = exec` entry files materialized from content-addressed artifacts.
+      if (Array.isArray(files)) {
+        for (const f of files) {
+          if (!f || f.extract === true || typeof f.path !== "string") continue;
+          if (f.kind === "exec" || f.kind === "bin" || f.executable === true) {
+            chmodIfInsideJobDir(jobDir, resolve(jobDir, safeRelPath(f.path)));
+          }
+        }
+      }
+      const specAbs = resolve(jobDir, safeSpec);
+      try {
+        if (existsSync(specAbs) && statSync(specAbs).size <= 2 * 1024 * 1024) {
+          const execEntry = extractTestBlockExecEntry(readFileSync(specAbs, "utf8"), safeTestName);
+          if (execEntry && !execEntry.startsWith("/") && !execEntry.includes("\0")) {
+            chmodIfInsideJobDir(jobDir, resolve(jobDir, execEntry));
+            chmodIfInsideJobDir(jobDir, resolve(dirname(specAbs), execEntry));
+          }
+        }
+      } catch {
+        // non-fatal; spock itself reports spec parse issues
+      }
+      cliArgs.push("--", safeSpec);
+
+      const extraEnv = {
+        SPOCK_DST_DISABLE_HOST_FLAGS: "1",
+      };
+      if (typeof snapshot_id === "string" && snapshot_id.length > 0) {
+        const sp = snapshotPath(snapshot_id);
+        if (!existsSync(sp)) {
+          throw new HttpError(422, `missing snapshot ${snapshot_id} in container cache`);
+        }
+        extraEnv.SPOCK_WASI_SNAPSHOT = stageReadOnlyIfSandboxed(sp, `${snapshot_id}.snap`);
+      }
+      // RUN-01 & R4-B-11: NEVER load user-uploaded .cwasm from SNAPSHOT_DIR into SPOCK_CWASM_FILE.
+      // Only load server-precompiled snapshots stored in trusted CWASM_DIR with verified metadata
+      // AND an explicit 64-char hex wasm_hash bound via SPOCK_CWASM_SHA256.
+      if (typeof cwasm_snapshot_id === "string" && cwasm_snapshot_id.length > 0) {
+        const cp = trustedCwasmPath(cwasm_snapshot_id);
+        const cwasmMeta = readTrustedCwasmMeta(cwasm_snapshot_id);
+        if (
+          cwasmMeta &&
+          typeof cwasmMeta.wasm_hash === "string" &&
+          HEX_SHA256.test(cwasmMeta.wasm_hash)
+        ) {
+          extraEnv.SPOCK_CWASM_FILE = stageReadOnlyIfSandboxed(cp, `${cwasm_snapshot_id}.cwasm`);
+          extraEnv.SPOCK_CWASM_SHA256 = cwasmMeta.wasm_hash;
+        }
+      }
+
+      const timeoutMs =
+        typeof shard_timeout_ms === "number" && Number.isFinite(shard_timeout_ms)
+          ? Math.min(3_600_000, Math.max(10_000, Math.floor(shard_timeout_ms)))
+          : null;
+      const timed = withTimeoutSignal(signal, timeoutMs);
+      let res;
+      try {
+        res = await runSpock(cliArgs, ws, timed.signal, extraEnv);
+      } finally {
+        timed.cleanup();
+      }
+      let results;
+      try {
+        results = JSON.parse(res.stdout);
+      } catch {
+        throw new HttpError(
+          500,
+          `spock test returned non-JSON output (exit ${res.exit_code}): ${res.stderr || res.stdout}`,
+        );
+      }
+      if (!Array.isArray(results) || results.length === 0) {
+        throw new HttpError(404, `test '${test_name}' not found in ${spec}`);
+      }
+      // Select exact test_name match when filter matches multiple names.
+      const matched = results.find((r) => r.name === test_name) ?? results[0];
+      return {
+        result: matched,
+        seed_start: start,
+        seed_end: end,
+        elapsed_ms: res.elapsed_ms,
+        runner_id: RUNNER_ID,
+        exit_code: res.exit_code,
+      };
     } finally {
-      timed.cleanup();
+      scrubSandboxEnvironment();
+      rmDirForce(jobRoot);
+      if (stageDir) rmDirForce(stageDir);
+      scrubSandboxEnvironment();
     }
-    let results;
-    try {
-      results = JSON.parse(res.stdout);
-    } catch {
-      throw new HttpError(
-        500,
-        `spock test returned non-JSON output (exit ${res.exit_code}): ${res.stderr || res.stdout}`,
-      );
-    }
-    if (!Array.isArray(results) || results.length === 0) {
-      throw new HttpError(404, `test '${test_name}' not found in ${spec}`);
-    }
-    // Select exact test_name match when filter matches multiple names.
-    const matched = results.find((r) => r.name === test_name) ?? results[0];
-    return {
-      result: matched,
-      seed_start: start,
-      seed_end: end,
-      elapsed_ms: res.elapsed_ms,
-      runner_id: RUNNER_ID,
-      exit_code: res.exit_code,
-    };
-  } finally {
-    rmDirForce(jobRoot);
-    if (stageDir) rmDirForce(stageDir);
-  }
+  });
 }
 
 async function handleCheck(req, signal) {
@@ -1233,18 +1525,23 @@ async function handleCheck(req, signal) {
     cliArgs.push("--", ...safePaths);
   }
 
-  const ws = materializeWorkspace(body.files);
-  const timeoutMs =
-    typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
-      ? Math.min(3_600_000, Math.max(5_000, Math.floor(body.timeout_ms)))
-      : DEFAULT_CMD_TIMEOUT_MS;
-  const timed = withTimeoutSignal(signal, timeoutMs);
-  try {
-    return await runSpock(cliArgs, ws, timed.signal);
-  } finally {
-    timed.cleanup();
-    rmDirForce(ws.jobRoot);
-  }
+  return withSandboxLock(signal, async () => {
+    scrubSandboxEnvironment();
+    const ws = materializeWorkspace(body.files);
+    const timeoutMs =
+      typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
+        ? Math.min(3_600_000, Math.max(5_000, Math.floor(body.timeout_ms)))
+        : DEFAULT_CMD_TIMEOUT_MS;
+    const timed = withTimeoutSignal(signal, timeoutMs);
+    try {
+      return await runSpock(cliArgs, ws, timed.signal);
+    } finally {
+      timed.cleanup();
+      scrubSandboxEnvironment();
+      rmDirForce(ws.jobRoot);
+      scrubSandboxEnvironment();
+    }
+  });
 }
 
 async function handleProve(req, signal) {
@@ -1287,18 +1584,23 @@ async function handleProve(req, signal) {
     cliArgs.push("--", ...safePaths);
   }
 
-  const ws = materializeWorkspace(body.files);
-  const timeoutMs =
-    typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
-      ? Math.min(3_600_000, Math.max(5_000, Math.floor(body.timeout_ms)))
-      : DEFAULT_CMD_TIMEOUT_MS;
-  const timed = withTimeoutSignal(signal, timeoutMs);
-  try {
-    return await runSpock(cliArgs, ws, timed.signal);
-  } finally {
-    timed.cleanup();
-    rmDirForce(ws.jobRoot);
-  }
+  return withSandboxLock(signal, async () => {
+    scrubSandboxEnvironment();
+    const ws = materializeWorkspace(body.files);
+    const timeoutMs =
+      typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
+        ? Math.min(3_600_000, Math.max(5_000, Math.floor(body.timeout_ms)))
+        : DEFAULT_CMD_TIMEOUT_MS;
+    const timed = withTimeoutSignal(signal, timeoutMs);
+    try {
+      return await runSpock(cliArgs, ws, timed.signal);
+    } finally {
+      timed.cleanup();
+      scrubSandboxEnvironment();
+      rmDirForce(ws.jobRoot);
+      scrubSandboxEnvironment();
+    }
+  });
 }
 
 export function createRunnerServer() {
@@ -1384,95 +1686,101 @@ export function createRunnerServer() {
         const safeExtraArgs = isCwasm ? [] : validateExtraArgs(body.extra_args);
         const capSeed = isCwasm ? "0" : validateIntFlag(body.seed ?? 0, "seed", 0, Number.MAX_SAFE_INTEGER);
         const capSteps = isCwasm ? "0" : validateIntFlag(body.steps ?? 20, "steps", 0, 10_000_000);
-        const ws = materializeWorkspace(files);
-        const { jobRoot, jobDir, homeDir, tmpDir } = ws;
-        const outFile = join(jobDir, kind === "cwasm" ? "out.cwasm" : "out.snap");
-        try {
-          const wasmRel = safeRelPath(body.wasm_path || files[0]?.path || "module.wasm");
-          const wasmAbs = resolve(jobDir, wasmRel);
-          const wasmCheckRel = relative(jobDir, wasmAbs);
-          if (wasmCheckRel.startsWith("..") || wasmCheckRel.startsWith("/")) {
-            throw new HttpError(400, `wasm_path escapes workspace: ${wasmRel}`);
-          }
-          let actualWasmHash = null;
-          if (kind === "cwasm") {
-            let wasmBytes;
-            try {
-              wasmBytes = readFileSync(wasmAbs);
-            } catch {
-              throw new HttpError(400, `missing wasm file for precompile: ${wasmRel}`);
-            }
-            actualWasmHash = createHash("sha256").update(wasmBytes).digest("hex");
-            if (body.wasm_hash !== undefined && body.wasm_hash !== null && body.wasm_hash !== "") {
-              if (typeof body.wasm_hash !== "string" || !HEX_SHA256.test(body.wasm_hash)) {
-                throw new HttpError(400, `invalid wasm_hash: ${String(body.wasm_hash)}`);
-              }
-              if (body.wasm_hash !== actualWasmHash) {
-                throw new HttpError(
-                  400,
-                  `wasm_hash mismatch: body.wasm_hash=${body.wasm_hash} does not match actual sha256(${wasmRel})=${actualWasmHash}`,
-                );
-              }
-            }
-          }
-          // Insert "--" before guest extra_args so spock-dst-wasm never parses them as host flags.
-          const wasmArgs =
-            kind === "cwasm"
-              ? ["--precompile", wasmAbs, outFile]
-              : [
-                  "--snapshot-save",
-                  wasmAbs,
-                  outFile,
-                  capSeed,
-                  capSteps,
-                  ...(safeExtraArgs.length > 0 ? ["--", ...safeExtraArgs] : []),
-                ];
-          const capTimeoutMs =
-            typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
-              ? Math.min(1_800_000, Math.max(5_000, Math.floor(body.timeout_ms)))
-              : 600_000;
-          const timedCap = withTimeoutSignal(ac.signal, capTimeoutMs);
-          chownTree(jobRoot, SANDBOX_UID, SANDBOX_GID);
-          let run;
+        const wasmRel = safeRelPath(body.wasm_path || files[0]?.path || "module.wasm");
+        const captured = await withSandboxLock(ac.signal, async () => {
+          scrubSandboxEnvironment();
+          const ws = materializeWorkspace(files);
+          const { jobRoot, jobDir, homeDir, tmpDir } = ws;
+          const outFile = join(jobDir, kind === "cwasm" ? "out.cwasm" : "out.snap");
           try {
-            run = await runSubprocess(SPOCK_DST_WASM_BIN, wasmArgs, jobDir, timedCap.signal, {}, {
-              sandboxed: true,
-              homeDir,
-              tmpDir,
-            });
-          } finally {
-            timedCap.cleanup();
-          }
-          if (run.exit_code !== 0) {
-            throw new HttpError(500, `spock-dst-wasm snapshot failed: ${run.stderr || run.stdout}`);
-          }
-          const meta = JSON.parse((run.stdout || "{}").trim());
-          const bytes = readFileSync(outFile);
-          // Populate trusted CWASM_DIR strictly from server-side precompilation, always keyed by actualWasmHash.
-          let trustedId = null;
-          if (kind === "cwasm") {
-            const requestedId =
-              typeof body.snapshot_id === "string" && body.snapshot_id.length > 0
-                ? body.snapshot_id
-                : null;
-            if (requestedId) {
-              storeTrustedCwasm(requestedId, bytes, actualWasmHash);
-              trustedId = requestedId;
+            const wasmAbs = resolve(jobDir, wasmRel);
+            const wasmCheckRel = relative(jobDir, wasmAbs);
+            if (wasmCheckRel.startsWith("..") || wasmCheckRel.startsWith("/")) {
+              throw new HttpError(400, `wasm_path escapes workspace: ${wasmRel}`);
             }
-            const canonicalId = `cwasm-${actualWasmHash.slice(0, 32)}`;
-            storeTrustedCwasm(canonicalId, bytes, actualWasmHash);
-            if (!trustedId) trustedId = canonicalId;
+            let actualWasmHash = null;
+            if (kind === "cwasm") {
+              let wasmBytes;
+              try {
+                wasmBytes = readFileSync(wasmAbs);
+              } catch {
+                throw new HttpError(400, `missing wasm file for precompile: ${wasmRel}`);
+              }
+              actualWasmHash = createHash("sha256").update(wasmBytes).digest("hex");
+              if (body.wasm_hash !== undefined && body.wasm_hash !== null && body.wasm_hash !== "") {
+                if (typeof body.wasm_hash !== "string" || !HEX_SHA256.test(body.wasm_hash)) {
+                  throw new HttpError(400, `invalid wasm_hash: ${String(body.wasm_hash)}`);
+                }
+                if (body.wasm_hash !== actualWasmHash) {
+                  throw new HttpError(
+                    400,
+                    `wasm_hash mismatch: body.wasm_hash=${body.wasm_hash} does not match actual sha256(${wasmRel})=${actualWasmHash}`,
+                  );
+                }
+              }
+            }
+            // Insert "--" before guest extra_args so spock-dst-wasm never parses them as host flags.
+            const wasmArgs =
+              kind === "cwasm"
+                ? ["--precompile", wasmAbs, outFile]
+                : [
+                    "--snapshot-save",
+                    wasmAbs,
+                    outFile,
+                    capSeed,
+                    capSteps,
+                    ...(safeExtraArgs.length > 0 ? ["--", ...safeExtraArgs] : []),
+                  ];
+            const capTimeoutMs =
+              typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
+                ? Math.min(1_800_000, Math.max(5_000, Math.floor(body.timeout_ms)))
+                : 600_000;
+            const timedCap = withTimeoutSignal(ac.signal, capTimeoutMs);
+            chownTree(jobRoot, SANDBOX_UID, SANDBOX_GID);
+            let run;
+            try {
+              run = await runSubprocess(SPOCK_DST_WASM_BIN, wasmArgs, jobDir, timedCap.signal, {}, {
+                sandboxed: true,
+                homeDir,
+                tmpDir,
+              });
+            } finally {
+              timedCap.cleanup();
+            }
+            if (run.exit_code !== 0) {
+              throw new HttpError(500, `spock-dst-wasm snapshot failed: ${run.stderr || run.stdout}`);
+            }
+            const meta = JSON.parse((run.stdout || "{}").trim());
+            const bytes = readFileSync(outFile);
+            // Populate trusted CWASM_DIR strictly from server-side precompilation, always keyed by actualWasmHash.
+            let trustedId = null;
+            if (kind === "cwasm") {
+              const requestedId =
+                typeof body.snapshot_id === "string" && body.snapshot_id.length > 0
+                  ? body.snapshot_id
+                  : null;
+              if (requestedId) {
+                storeTrustedCwasm(requestedId, bytes, actualWasmHash);
+                trustedId = requestedId;
+              }
+              const canonicalId = `cwasm-${actualWasmHash.slice(0, 32)}`;
+              storeTrustedCwasm(canonicalId, bytes, actualWasmHash);
+              if (!trustedId) trustedId = canonicalId;
+            }
+            return { bytes, meta, trustedId };
+          } finally {
+            scrubSandboxEnvironment();
+            rmDirForce(jobRoot);
+            scrubSandboxEnvironment();
           }
-          res.writeHead(200, {
-            "content-type": "application/octet-stream",
-            "content-length": bytes.length,
-            "x-spock-snapshot-meta": JSON.stringify(meta),
-            ...(trustedId ? { "x-spock-cwasm-id": trustedId } : {}),
-          });
-          return res.end(bytes);
-        } finally {
-          rmDirForce(jobRoot);
-        }
+        });
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "content-length": captured.bytes.length,
+          "x-spock-snapshot-meta": JSON.stringify(captured.meta),
+          ...(captured.trustedId ? { "x-spock-cwasm-id": captured.trustedId } : {}),
+        });
+        return res.end(captured.bytes);
       }
 
       if (method === "POST" && pathname === "/internal/cwasm/check") {
@@ -1508,14 +1816,15 @@ export function createRunnerServer() {
             typeof req.headers["x-spock-wasm-hash"] === "string"
               ? req.headers["x-spock-wasm-hash"].trim()
               : "";
-          let wasmHash = null;
-          if (rawWasmHash.length > 0) {
-            if (!HEX_SHA256.test(rawWasmHash)) {
-              throw new HttpError(400, `invalid x-spock-wasm-hash header: ${rawWasmHash}`);
-            }
-            wasmHash = rawWasmHash;
+          if (!HEX_SHA256.test(rawWasmHash)) {
+            throw new HttpError(
+              400,
+              rawWasmHash.length === 0
+                ? "missing required x-spock-wasm-hash header (64-hex sha256)"
+                : `invalid x-spock-wasm-hash header: ${rawWasmHash}`,
+            );
           }
-          return sendJson(res, 200, storeTrustedCwasm(id, buf, wasmHash));
+          return sendJson(res, 200, storeTrustedCwasm(id, buf, rawWasmHash));
         }
       }
 

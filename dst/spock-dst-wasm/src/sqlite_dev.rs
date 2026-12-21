@@ -735,12 +735,61 @@ pub(crate) fn format_utc_datetime(wall_ns: u64) -> String {
     }
 }
 
-fn is_now_arg(v: &SqlVal) -> bool {
-    matches!(v, SqlVal::Text(s) if s.trim().eq_ignore_ascii_case("now"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NowKind {
+    Now,
+    Subsec,
 }
 
-fn is_localtime_modifier(v: &SqlVal) -> bool {
-    matches!(v, SqlVal::Text(s) if s.trim().eq_ignore_ascii_case("localtime"))
+fn cstr_bytes(v: &SqlVal) -> Option<&[u8]> {
+    let raw = match v {
+        SqlVal::Text(s) => s.as_bytes(),
+        SqlVal::Blob(b) => b.as_slice(),
+        _ => return None,
+    };
+    Some(raw.split(|&c| c == 0).next().unwrap_or(&[]))
+}
+
+fn trim_c_ascii_ws(bytes: &[u8]) -> &[u8] {
+    let is_ws = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+    let start = bytes.iter().position(|b| !is_ws(b)).unwrap_or(bytes.len());
+    let end = bytes.iter().rposition(|b| !is_ws(b)).map_or(start, |i| i + 1);
+    &bytes[start..end]
+}
+
+fn classify_now_arg(v: &SqlVal) -> Option<NowKind> {
+    let b = trim_c_ascii_ws(cstr_bytes(v)?);
+    if b.eq_ignore_ascii_case(b"now") {
+        Some(NowKind::Now)
+    } else if b.eq_ignore_ascii_case(b"subsec") || b.eq_ignore_ascii_case(b"subsecond") {
+        Some(NowKind::Subsec)
+    } else {
+        None
+    }
+}
+
+fn is_host_tz_modifier(v: &SqlVal) -> bool {
+    cstr_bytes(v).is_some_and(|raw| {
+        let b = trim_c_ascii_ws(raw);
+        b.eq_ignore_ascii_case(b"localtime") || b.eq_ignore_ascii_case(b"utc")
+    })
+}
+
+/// Normalize any `Blob` or NUL-containing `Text` datetime argument into a NUL-free `Text`
+/// truncated at the first `0u8`, so Rust validation and SQLite's C `sqlite3_value_text` parser
+/// always observe identical strings.
+fn normalize_datetime_arg(v: SqlVal) -> SqlVal {
+    match v {
+        SqlVal::Text(s) => match s.as_bytes().iter().position(|&b| b == 0) {
+            Some(nul) => SqlVal::Text(s[..nul].to_owned()),
+            None => SqlVal::Text(s),
+        },
+        SqlVal::Blob(b) => {
+            let prefix = b.split(|&c| c == 0).next().unwrap_or(&[]);
+            SqlVal::Text(String::from_utf8_lossy(prefix).into_owned())
+        }
+        other => other,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -756,18 +805,28 @@ fn register_datetime_override(
 ) -> rusqlite::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS;
     conn.create_scalar_function(fn_name, -1, flags, move |ctx| {
-        let mut args: Vec<SqlVal> =
-            (0..ctx.len()).map(|i| valref_to_owned(ctx.get_raw(i))).collect();
-        if args.iter().skip(time_arg_idx + 1).any(is_localtime_modifier) {
+        let mut args: Vec<SqlVal> = (0..ctx.len())
+            .map(|i| normalize_datetime_arg(valref_to_owned(ctx.get_raw(i))))
+            .collect();
+        if args.iter().skip(time_arg_idx + 1).any(is_host_tz_modifier) {
             return Err(rusqlite::Error::UserFunctionError(
-                "localtime modifier is disallowed in deterministic sandbox".into(),
+                "localtime/utc timezone modifiers are disallowed in deterministic sandbox".into(),
             ));
         }
         let now_str = format_utc_datetime(wall_ns.load(Ordering::Relaxed));
         if args.len() == time_arg_idx {
             args.push(SqlVal::Text(now_str));
-        } else if args.len() > time_arg_idx && is_now_arg(&args[time_arg_idx]) {
-            args[time_arg_idx] = SqlVal::Text(now_str);
+        } else if let Some(time_arg) = args.get(time_arg_idx) {
+            match classify_now_arg(time_arg) {
+                Some(NowKind::Now) => {
+                    args[time_arg_idx] = SqlVal::Text(now_str);
+                }
+                Some(NowKind::Subsec) => {
+                    args[time_arg_idx] = SqlVal::Text(now_str);
+                    args.insert(time_arg_idx + 1, SqlVal::Text("subsec".into()));
+                }
+                None => {}
+            }
         }
         let placeholders = (1..=args.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
         let sql = format!("SELECT {fn_name}({placeholders})");
@@ -799,16 +858,17 @@ fn register_timediff_override(
 ) -> rusqlite::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS;
     conn.create_scalar_function("timediff", 2, flags, move |ctx| {
-        let mut args: Vec<SqlVal> =
-            (0..ctx.len()).map(|i| valref_to_owned(ctx.get_raw(i))).collect();
+        let mut args: Vec<SqlVal> = (0..ctx.len())
+            .map(|i| normalize_datetime_arg(valref_to_owned(ctx.get_raw(i))))
+            .collect();
         let now_str = format_utc_datetime(wall_ns.load(Ordering::Relaxed));
         if let Some(a0) = args.get_mut(0)
-            && is_now_arg(a0)
+            && classify_now_arg(a0).is_some()
         {
             *a0 = SqlVal::Text(now_str.clone());
         }
         if let Some(a1) = args.get_mut(1)
-            && is_now_arg(a1)
+            && classify_now_arg(a1).is_some()
         {
             *a1 = SqlVal::Text(now_str);
         }

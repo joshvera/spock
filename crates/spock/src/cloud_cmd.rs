@@ -2988,7 +2988,6 @@ pub(crate) fn collect_suite_artifacts(
     paths: &[PathBuf],
     root: Option<&Path>,
 ) -> Result<CollectedSuite, String> {
-    let abs_cwd = canonical_or_abs(Path::new("."))?;
     let root_canon = match root {
         Some(r) => {
             if let Some(bad) = has_sensitive_component(r) {
@@ -2997,7 +2996,7 @@ pub(crate) fn collect_suite_artifacts(
                     r.display()
                 ));
             }
-            let r_is_symlink = fs::symlink_metadata(r).is_ok_and(|m| m.file_type().is_symlink());
+            check_symlink_components_contained(r)?;
             let abs_r = fs::canonicalize(r).map_err(|e| format!("{}: {e}", r.display()))?;
             if let Some(bad) = has_sensitive_component(&abs_r) {
                 return Err(format!(
@@ -3005,20 +3004,6 @@ pub(crate) fn collect_suite_artifacts(
                     r.display(),
                     abs_r.display()
                 ));
-            }
-            if r_is_symlink {
-                let parent_canon = r
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .and_then(|p| fs::canonicalize(p).ok())
-                    .unwrap_or_else(|| abs_cwd.clone());
-                if !abs_r.starts_with(&parent_canon) && !abs_r.starts_with(&abs_cwd) {
-                    return Err(format!(
-                        "refusing out-of-root symlink '{}' -> '{}'",
-                        r.display(),
-                        abs_r.display()
-                    ));
-                }
             }
             Some(abs_r)
         }
@@ -3038,17 +3023,9 @@ pub(crate) fn collect_suite_artifacts(
         } else {
             specs::check_default_dir()?;
             let default_dir = Path::new(specs::DEFAULT_DIR);
-            let default_is_symlink =
-                fs::symlink_metadata(default_dir).is_ok_and(|m| m.file_type().is_symlink());
+            check_symlink_components_contained(default_dir)?;
             let abs_default = fs::canonicalize(default_dir)
                 .map_err(|e| format!("{}: {e}", default_dir.display()))?;
-            if default_is_symlink && !abs_default.starts_with(&abs_cwd) {
-                return Err(format!(
-                    "refusing out-of-root symlink '{}' -> '{}'",
-                    default_dir.display(),
-                    abs_default.display()
-                ));
-            }
             if let Some(bad) = has_sensitive_component(&abs_default) {
                 return Err(format!(
                     "refusing to upload sensitive path '{}' (matched '{bad}') to spock cloud",
@@ -3075,10 +3052,10 @@ pub(crate) fn collect_suite_artifacts(
                     p.display()
                 ));
             }
+            check_symlink_components_contained(p)?;
             if !p.exists() {
                 return Err(format!("{}: no such file or directory", p.display()));
             }
-            let p_is_symlink = fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
             let abs_p = fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
             if let Some(bad) = has_sensitive_component(&abs_p) {
                 return Err(format!(
@@ -3086,23 +3063,6 @@ pub(crate) fn collect_suite_artifacts(
                     p.display(),
                     abs_p.display()
                 ));
-            }
-            if p_is_symlink {
-                let parent_canon = p
-                    .parent()
-                    .filter(|par| !par.as_os_str().is_empty())
-                    .and_then(|par| fs::canonicalize(par).ok())
-                    .unwrap_or_else(|| abs_cwd.clone());
-                if !abs_p.starts_with(&parent_canon)
-                    && !abs_p.starts_with(&abs_cwd)
-                    && !root_canon.as_ref().is_some_and(|r| abs_p.starts_with(r))
-                {
-                    return Err(format!(
-                        "refusing out-of-root symlink '{}' -> '{}'",
-                        p.display(),
-                        abs_p.display()
-                    ));
-                }
             }
             anchor_paths.push(abs_p.clone());
             if abs_p.is_dir() {
@@ -3247,6 +3207,61 @@ pub(crate) struct CollectedTestArtifacts {
     pub(crate) remote_entry_bins: Vec<String>,
 }
 
+/// Verifies that every component prefix of `path` (stripping trailing `/` via `Path::components()`)
+/// does not traverse a symlink whose canonical target escapes that symlink's canonical parent
+/// directory (and canonical CWD when `path` is relative).
+pub(crate) fn check_symlink_components_contained(path: &Path) -> Result<(), String> {
+    let canon_cwd = if !path.is_absolute() {
+        Some(
+            std::env::current_dir()
+                .and_then(fs::canonicalize)
+                .map_err(|e| format!("failed to read cwd: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp);
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&prefix)
+            && meta.file_type().is_symlink()
+        {
+            let target = fs::canonicalize(&prefix).map_err(|e| {
+                format!("refusing broken or unreadable symlink '{}': {e}", prefix.display())
+            })?;
+            let parent = prefix
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let canon_parent = fs::canonicalize(parent)
+                .map_err(|e| format!("failed to canonicalize '{}': {e}", parent.display()))?;
+            if !target.starts_with(&canon_parent) {
+                return Err(format!(
+                    "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
+                    prefix.display(),
+                    target.display(),
+                    canon_parent.display(),
+                ));
+            }
+            if let Some(cwd) = &canon_cwd
+                && !target.starts_with(cwd)
+            {
+                return Err(format!(
+                    "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
+                    prefix.display(),
+                    target.display(),
+                    cwd.display(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Collect `.spock` files, entry artifacts, `--vfs-dir` / `--vfs-mount` / `--bundle` directories
 /// (packed into a deterministic POSIX ustar `.tar` bundle), and script args for a single `spock test`.
 #[allow(clippy::too_many_arguments)]
@@ -3266,6 +3281,10 @@ pub(crate) fn collect_test_artifacts(
             spec_path.display()
         ));
     }
+    check_symlink_components_contained(spec_path)?;
+    if let Some(r) = root {
+        check_symlink_components_contained(r)?;
+    }
     let abs_spec = canonical_or_abs(spec_path)?;
     if let Some(bad) = has_sensitive_component(&abs_spec) {
         return Err(format!(
@@ -3276,34 +3295,6 @@ pub(crate) fn collect_test_artifacts(
     }
     let abs_project = canonical_or_abs(project_dir)?;
     let cwd = std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
-    if fs::symlink_metadata(spec_path).is_ok_and(|m| m.file_type().is_symlink()) {
-        let canon_spec = fs::canonicalize(spec_path).map_err(|e| {
-            format!("refusing broken or unreadable symlink '{}': {e}", spec_path.display())
-        })?;
-        let parent = spec_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let canon_parent = fs::canonicalize(parent)
-            .map_err(|e| format!("failed to canonicalize '{}': {e}", parent.display()))?;
-        let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
-        if !canon_spec.starts_with(&canon_parent) {
-            return Err(format!(
-                "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
-                spec_path.display(),
-                canon_spec.display(),
-                canon_parent.display(),
-            ));
-        }
-        if !spec_path.is_absolute() && !canon_spec.starts_with(&canon_cwd) {
-            return Err(format!(
-                "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
-                spec_path.display(),
-                canon_spec.display(),
-                canon_cwd.display(),
-            ));
-        }
-    }
 
     let mut disk_files: BTreeMap<PathBuf, &'static str> = BTreeMap::new();
     let mut bundle_dirs: Vec<PathBuf> = Vec::new();

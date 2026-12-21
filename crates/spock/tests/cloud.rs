@@ -2455,3 +2455,118 @@ fn r4_d_01_and_r4_d_02_findings_submit_and_triage_omit_null_optional_fields() {
     assert_eq!(tr2_body["status"], "pr_opened");
     assert_eq!(tr2_body["pr_url"], "https://github.com/acme/demo/pull/42");
 }
+
+#[cfg(unix)]
+#[test]
+fn r5_d_04_cloud_blocks_intermediate_and_trailing_slash_symlink_bypasses() {
+    let server = MockCloudServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+
+    let conn = spock_cmd(&cfg_path)
+        .args(["cloud", "connect", &server.url, "--token", TEST_TOKEN])
+        .output()
+        .unwrap();
+    assert!(conn.status.success());
+
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("secret.spock"),
+        r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action next(self) -> S { self }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+test leak {
+    model = m;
+    mode = dst;
+    runtime = exec;
+    entry = "secret_bin";
+    seeds = 1;
+    steps = 1;
+}
+"#,
+    )
+    .unwrap();
+
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(proj.join("spec")).unwrap();
+    fs::write(proj.join("spock.toml"), "").unwrap();
+    // Create a directory symlink inside `spec/` pointing outside the workspace.
+    std::os::unix::fs::symlink(&outside, proj.join("spec/linked")).unwrap();
+
+    // 1. `spock check --cloud spec/linked/` (trailing-slash lstat bypass in collect_suite_artifacts)
+    let chk_slash = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["check", "--cloud", "spec/linked/"])
+        .output()
+        .unwrap();
+    assert!(!chk_slash.status.success(), "trailing-slash symlink must fail check --cloud");
+    let chk_slash_err = String::from_utf8_lossy(&chk_slash.stderr);
+    assert!(
+        chk_slash_err.contains("out-of-root symlink"),
+        "expected out-of-root symlink error, got: {chk_slash_err}"
+    );
+    assert_eq!(server.state.upload_count.load(Ordering::Relaxed), 0);
+
+    // 2. `spock check --cloud spec/linked/secret.spock` (intermediate symlink in collect_suite_artifacts)
+    let chk_mid = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["check", "--cloud", "spec/linked/secret.spock"])
+        .output()
+        .unwrap();
+    assert!(!chk_mid.status.success(), "intermediate symlink must fail check --cloud");
+    let chk_mid_err = String::from_utf8_lossy(&chk_mid.stderr);
+    assert!(
+        chk_mid_err.contains("out-of-root symlink"),
+        "expected out-of-root symlink error, got: {chk_mid_err}"
+    );
+    assert_eq!(server.state.upload_count.load(Ordering::Relaxed), 0);
+
+    // 3. `spock check --cloud --root spec/linked/` (trailing-slash symlink in --root)
+    let chk_root = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["check", "--cloud", "--root", "spec/linked/"])
+        .output()
+        .unwrap();
+    assert!(!chk_root.status.success(), "trailing-slash --root symlink must fail check --cloud");
+    let chk_root_err = String::from_utf8_lossy(&chk_root.stderr);
+    assert!(
+        chk_root_err.contains("out-of-root symlink"),
+        "expected out-of-root symlink error, got: {chk_root_err}"
+    );
+    assert_eq!(server.state.upload_count.load(Ordering::Relaxed), 0);
+
+    // 4. `spock test --cloud --json spec/linked/` (trailing-slash lstat bypass in discover_files_contained)
+    let test_slash = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "--cloud", "--json", "spec/linked/"])
+        .output()
+        .unwrap();
+    assert!(!test_slash.status.success(), "trailing-slash symlink must fail test --cloud");
+    let test_slash_err: Value = serde_json::from_slice(&test_slash.stderr)
+        .expect("structured JSON error on stderr for test --cloud --json");
+    assert!(
+        test_slash_err["message"].as_str().unwrap_or("").contains("out-of-root symlink"),
+        "unexpected stderr: {test_slash_err}"
+    );
+    assert_eq!(server.state.upload_count.load(Ordering::Relaxed), 0);
+
+    // 5. `spock test --cloud --json spec/linked/secret.spock` (intermediate symlink in discover_files_contained & collect_test_artifacts)
+    let test_mid = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "--cloud", "--json", "spec/linked/secret.spock"])
+        .output()
+        .unwrap();
+    assert!(!test_mid.status.success(), "intermediate symlink must fail test --cloud");
+    let test_mid_err: Value = serde_json::from_slice(&test_mid.stderr)
+        .expect("structured JSON error on stderr for test --cloud --json");
+    assert!(
+        test_mid_err["message"].as_str().unwrap_or("").contains("out-of-root symlink"),
+        "unexpected stderr: {test_mid_err}"
+    );
+    assert_eq!(server.state.upload_count.load(Ordering::Relaxed), 0);
+}

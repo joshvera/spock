@@ -1913,9 +1913,12 @@ fn host_flags_disabled() -> bool {
 }
 
 fn is_disabled_host_flag(arg: &str) -> bool {
-    matches!(arg, "--vfs-dir" | "--vfs-mount" | "--precompile" | "--snapshot-save" | "--bench")
-        || arg.starts_with("--vfs-dir=")
+    matches!(
+        arg,
+        "--vfs-dir" | "--vfs-mount" | "--precompile" | "--snapshot-save" | "--bench" | "--warm"
+    ) || arg.starts_with("--vfs-dir=")
         || arg.starts_with("--vfs-mount=")
+        || arg.starts_with("--warm=")
 }
 
 fn validate_wasm_path_arg(path: &str, disable_host_flags: bool) -> Result<()> {
@@ -4568,5 +4571,382 @@ mod tests {
         let mut after = [0u8; 16];
         assert_eq!(fs.fd_read(fd_after, &mut after), Ok(11));
         assert_eq!(&after[..11], b"hello world");
+    }
+
+    // -----------------------------------------------------------------------
+    // Round-5 Regression Tests (R5-C-01 .. R5-C-07)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn r5_c_01_02_03_sqlite_subsec_utc_blob_and_nul_hardening() {
+        let mut dev = SqliteDev::new_seeded(77);
+        let t0 = VIRTUAL_EPOCH_NS + 10_250_000_000; // 2025-01-01 00:00:10.250
+        dev.set_wall_ns(t0);
+        let db = sqlite_rpc(&mut dev, json!({"op": "open"}))["db"].as_u64().unwrap();
+
+        // [R5-C-01] `subsec` / `subsecond` time-value synonyms must use virtual clock with ms precision.
+        let sub = sqlite_rpc(
+            &mut dev,
+            json!({
+                "op": "exec",
+                "db": db,
+                "sql": "SELECT datetime('subsec'), datetime('SUBSECOND'), datetime(' subsec ', '+1 day'), time('subsec'), date('subsec'), unixepoch('subsec'), strftime('%Y-%m-%d %H:%M:%f', 'subsec'), timediff('subsec', '2025-01-01 00:00:00.000'), timediff('2025-01-01 00:01:10.250', 'SUBSECOND')"
+            }),
+        );
+        assert_eq!(sub["ok"], json!(true), "subsec queries failed: {sub}");
+        assert_eq!(
+            sub["rows"][0],
+            json!([
+                "2025-01-01 00:00:10.250",
+                "2025-01-01 00:00:10.250",
+                "2025-01-02 00:00:10.250",
+                "00:00:10.250",
+                "2025-01-01",
+                1_735_689_610.25,
+                "2025-01-01 00:00:10.250",
+                "+0000-00-00 00:00:10.250",
+                "+0000-00-00 00:01:00.000"
+            ])
+        );
+
+        // Advance virtual clock and verify `subsec` follows the virtual clock deterministically.
+        dev.set_wall_ns(t0 + 5_500_000_000); // 2025-01-01 00:00:15.750
+        let sub2 = sqlite_rpc(
+            &mut dev,
+            json!({"op": "exec", "db": db, "sql": "SELECT datetime('subsec')"}),
+        );
+        assert_eq!(sub2["rows"][0][0], json!("2025-01-01 00:00:15.750"));
+        dev.set_wall_ns(t0);
+
+        // [R5-C-02] BOTH `utc` and `localtime` modifiers must be rejected across all datetime funcs.
+        for bad_sql in [
+            "SELECT datetime('2025-01-01 00:00:00', 'utc')",
+            "SELECT datetime('now', 'UTC')",
+            "SELECT date('2025-01-01', ' utc ')",
+            "SELECT time('12:00:00', 'utc')",
+            "SELECT strftime('%H:%M', 'now', 'UTC')",
+            "SELECT unixepoch('2025-01-01 00:00:00', 'utc')",
+            "SELECT julianday('subsec', '+1 hour', 'utc')",
+            "SELECT datetime('subsec', 'localtime')",
+        ] {
+            let res = sqlite_rpc(&mut dev, json!({"op": "exec", "db": db, "sql": bad_sql}));
+            assert_eq!(res["ok"], json!(false), "{bad_sql} must reject host tz modifier: {res}");
+        }
+
+        // [R5-C-03] BLOB and NUL-truncated arguments must match SQLite's C-string parsing identically.
+        let blob_and_nul = sqlite_rpc(
+            &mut dev,
+            json!({
+                "op": "exec",
+                "db": db,
+                "sql": "SELECT datetime(X'6e6f77'), datetime(X'737562736563'), datetime(X'6e6f77006a756e6b'), datetime('now' || char(0) || 'trailing'), datetime('subsec' || char(0) || 'trailing'), timediff(X'6e6f770078', '2025-01-01 00:00:00.250'), timediff('2025-01-01 00:00:20.250', 'subsec' || char(0) || 'x'), datetime('2025-01-01 00:00:00', X'2b312064617900757463')"
+            }),
+        );
+        assert_eq!(
+            blob_and_nul["ok"],
+            json!(true),
+            "blob/nul normalized queries failed: {blob_and_nul}"
+        );
+        assert_eq!(
+            blob_and_nul["rows"][0],
+            json!([
+                "2025-01-01 00:00:10",
+                "2025-01-01 00:00:10.250",
+                "2025-01-01 00:00:10",
+                "2025-01-01 00:00:10",
+                "2025-01-01 00:00:10.250",
+                "+0000-00-00 00:00:10.000",
+                "+0000-00-00 00:00:10.000",
+                "2025-01-02 00:00:00"
+            ])
+        );
+
+        // BLOB and NUL-smuggled `localtime` / `utc` modifiers must be rejected.
+        for bad_sql in [
+            "SELECT datetime('2025-01-01 00:00:00', X'6c6f63616c74696d65')",
+            "SELECT datetime('2025-01-01 00:00:00', X'757463')",
+            "SELECT datetime('2025-01-01 00:00:00', 'localtime' || char(0) || 'safe')",
+            "SELECT datetime('2025-01-01 00:00:00', 'utc' || char(0) || 'safe')",
+            "SELECT datetime('2025-01-01 00:00:00', X'75746300616263')",
+            "SELECT strftime('%H:%M', X'6e6f77', X'6c6f63616c74696d650078')",
+        ] {
+            let res = sqlite_rpc(&mut dev, json!({"op": "exec", "db": db, "sql": bad_sql}));
+            assert_eq!(res["ok"], json!(false), "{bad_sql} must reject smuggled host tz: {res}");
+        }
+    }
+
+    #[test]
+    fn r5_c_04_vfs_empty_write_and_corrupt_file_preserve_arc_sharing() {
+        use std::sync::Arc;
+        use vfs::*;
+
+        let mut fs = VirtualFs::new();
+        let fd = fs.path_open(ROOT_FD, "data.bin", OFLAGS_CREAT, 0, 1).unwrap();
+        assert_eq!(fs.fd_write(fd, &[0xAAu8; 100], 2), Ok(100));
+        assert_eq!(fs.fd_sync(fd), ESUCCESS);
+        // "/" (1) + "/data.bin" (9) + shared data (100) = 110.
+        assert_eq!(fs.total_bytes(), 110);
+        assert!(Arc::ptr_eq(
+            &fs.nodes["/data.bin"].dirty_data,
+            &fs.nodes["/data.bin"].durable_data
+        ));
+
+        // Empty write within `cur_file_len` must update mtime without calling `Arc::make_mut`
+        // or splitting the shared Arc even when at exact quota limit.
+        fs.max_bytes = Some(110);
+        assert_eq!(fs.fd_pwrite(fd, 50, b"", 99), Ok(0));
+        assert_eq!(fs.nodes["/data.bin"].mtime_ns, 99);
+        assert!(Arc::ptr_eq(
+            &fs.nodes["/data.bin"].dirty_data,
+            &fs.nodes["/data.bin"].durable_data
+        ));
+        assert_eq!(fs.total_bytes(), 110);
+
+        // Out-of-bounds `corrupt_file` must return false without splitting the shared Arc.
+        assert!(!fs.corrupt_file("/data.bin", 200, 0x01));
+        assert_eq!(fs.corrupt_count, 0);
+        assert!(Arc::ptr_eq(
+            &fs.nodes["/data.bin"].dirty_data,
+            &fs.nodes["/data.bin"].durable_data
+        ));
+        assert_eq!(fs.total_bytes(), 110);
+
+        // In-bounds `corrupt_file` on a synced file clones once, preserves dirty==durable Arc sharing,
+        // does not increase `total_bytes()`, and does not mutate external snapshot clones.
+        let snap = fs.clone();
+        assert!(fs.corrupt_file("/data.bin", 10, 0x5A));
+        assert_eq!(fs.corrupt_count, 1);
+        assert!(Arc::ptr_eq(
+            &fs.nodes["/data.bin"].dirty_data,
+            &fs.nodes["/data.bin"].durable_data
+        ));
+        assert_eq!(fs.total_bytes(), 110);
+        assert_eq!(fs.nodes["/data.bin"].dirty_data[10], 0xAA ^ 0x5A);
+        assert_eq!(fs.nodes["/data.bin"].durable_data[10], 0xAA ^ 0x5A);
+        assert_eq!(snap.nodes["/data.bin"].dirty_data[10], 0xAA);
+    }
+
+    #[test]
+    fn r5_c_05_vfs_cross_node_arc_dedup_and_rename_cow_quota() {
+        use std::sync::Arc;
+        use vfs::*;
+
+        let mut fs = VirtualFs::new();
+        let fd = fs.path_open(ROOT_FD, "a.bin", OFLAGS_CREAT, 0, 1).unwrap();
+        assert_eq!(fs.fd_write(fd, &[1u8; 100], 2), Ok(100));
+        assert_eq!(fs.fd_sync(fd), ESUCCESS);
+        assert_eq!(fs.total_bytes(), 107); // "/" (1) + "/a.bin" (6) + 100
+
+        // Rename synced `/a.bin` -> `/b.bin`: `/a.bin` keeps durable_data and `/b.bin` shares
+        // that exact Arc as dirty_data. `total_bytes()` must deduplicate across nodes!
+        assert_eq!(fs.rename(ROOT_FD, "a.bin", ROOT_FD, "b.bin"), ESUCCESS);
+        assert!(Arc::ptr_eq(&fs.nodes["/a.bin"].durable_data, &fs.nodes["/b.bin"].dirty_data));
+        // "/" (1) + "/a.bin" (6) + "/b.bin" (6) + 100 (shared once!) = 113.
+        assert_eq!(fs.total_bytes(), 113);
+
+        // With max_bytes = 150, overwriting `/b.bin` requires CoW split (+100 -> 213 > 150) => ENOSPC!
+        fs.max_bytes = Some(150);
+        assert_eq!(fs.fd_pwrite(fd, 0, b"x", 3), Err(ENOSPC));
+        assert_eq!(fs.total_bytes(), 113);
+
+        // Resizing `/b.bin` to 50 also requires CoW split (+50 -> 163 > 150) => ENOSPC!
+        assert_eq!(fs.fd_set_size(fd, 50, 4), ENOSPC);
+        assert_eq!(fs.total_bytes(), 113);
+
+        // With max_bytes = 213 (exact fit for CoW split), overwrite succeeds and total_bytes == 213.
+        fs.max_bytes = Some(213);
+        assert_eq!(fs.fd_pwrite(fd, 0, b"x", 5), Ok(1));
+        assert_eq!(fs.total_bytes(), 213);
+        assert!(!Arc::ptr_eq(&fs.nodes["/a.bin"].durable_data, &fs.nodes["/b.bin"].dirty_data));
+
+        // External Arc clones (e.g. BootSnapshot) must NOT affect quota determinism for unshared files.
+        let _external_snap = fs.clone();
+        assert_eq!(fs.fd_pwrite(fd, 1, b"y", 6), Ok(1));
+        assert_eq!(fs.total_bytes(), 213);
+
+        // Truncating to 0 never increases total_bytes, even on a shared renamed file at exact quota.
+        fs.max_bytes = Some(DEFAULT_MAX_BYTES);
+        let fd2 = fs.path_open(ROOT_FD, "c.bin", OFLAGS_CREAT, 0, 7).unwrap();
+        assert_eq!(fs.fd_write(fd2, &[2u8; 50], 8), Ok(50));
+        assert_eq!(fs.fd_sync(fd2), ESUCCESS);
+        assert_eq!(fs.rename(ROOT_FD, "c.bin", ROOT_FD, "d.bin"), ESUCCESS);
+        let cur = fs.total_bytes();
+        fs.max_bytes = Some(cur);
+        assert_eq!(fs.fd_set_size(fd2, 0, 9), ESUCCESS);
+        assert_eq!(fs.total_bytes(), cur);
+    }
+
+    #[test]
+    fn r5_c_06_disable_host_flags_rejects_warm() {
+        assert!(is_disabled_host_flag("--warm"));
+        assert!(is_disabled_host_flag("--warm=1"));
+        assert!(is_disabled_host_flag("--warm=true"));
+
+        assert!(parse_host_flags_with_policy(&["--warm".to_owned()], true, true, None).is_err());
+        assert!(parse_host_flags_with_policy(&["--warm=1".to_owned()], true, true, None).is_err());
+        assert!(validate_wasm_path_arg("--warm", true).is_err());
+        assert!(validate_wasm_path_arg("--warm=1", true).is_err());
+
+        // After `--`, `--warm` is treated as a guest argument, not a host flag.
+        let after_dd = parse_host_flags_with_policy(
+            &["--".to_owned(), "--warm".to_owned(), "--warm=1".to_owned()],
+            true,
+            true,
+            None,
+        )
+        .expect("guest args after `--` must be allowed");
+        assert!(!after_dd.warm);
+        assert_eq!(after_dd.guest_args, vec!["--warm", "--warm=1"]);
+
+        // When host flags are NOT disabled, `--warm` still enables warm mode.
+        let enabled = parse_host_flags_with_policy(&["--warm".to_owned()], true, false, None)
+            .expect("`--warm` allowed when host flags enabled");
+        assert!(enabled.warm);
+    }
+
+    #[test]
+    fn r5_c_07_snapshot_rejects_mutable_ref_globals_and_propagates_set_errors() {
+        let config = build_p1_config();
+        let engine = Engine::new(&config).unwrap();
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        register_deterministic_wasi(&mut linker).unwrap();
+        register_spock_dst_extensions(&mut linker).unwrap();
+
+        // 1. Exported mutable `funcref` global initialized to `(ref.func 1)` (`spock_run`),
+        //    mutated to `(ref.null func)` on first seed call. Must NOT reuse in-place AND
+        //    must NOT attempt cross-store `Global::set` overlay across fresh instances!
+        let mut funcref_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Type section: type 0 = fd_write(i32,i32,i32,i32)->i32, type 1 = spock_run(i64,i64)->()
+        push_wasm_section(
+            &mut funcref_wasm,
+            1,
+            &[2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 2, 0x7e, 0x7e, 0],
+        );
+        // Import fd_write as func 0
+        let mut imp = vec![1];
+        imp.push(b"wasi_snapshot_preview1".len() as u8);
+        imp.extend_from_slice(b"wasi_snapshot_preview1");
+        imp.push(b"fd_write".len() as u8);
+        imp.extend_from_slice(b"fd_write");
+        imp.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut funcref_wasm, 2, &imp);
+        // Function section: func 1 has type 1 (`spock_run`)
+        push_wasm_section(&mut funcref_wasm, 3, &[1, 1]);
+        // Memory section: 1 page
+        push_wasm_section(&mut funcref_wasm, 5, &[1, 0x00, 1]);
+        // Global section: global 0 = (mut funcref) = (ref.func 1)
+        push_wasm_section(&mut funcref_wasm, 6, &[1, 0x70, 0x01, 0xd2, 0x01, 0x0b]);
+        // Export section: memory, spock_run (func 1), cb (global 0)
+        let mut exp = vec![3];
+        exp.push(b"memory".len() as u8);
+        exp.extend_from_slice(b"memory");
+        exp.extend_from_slice(&[0x02, 0x00]);
+        exp.push(b"spock_run".len() as u8);
+        exp.extend_from_slice(b"spock_run");
+        exp.extend_from_slice(&[0x00, 0x01]);
+        exp.push(b"cb".len() as u8);
+        exp.extend_from_slice(b"cb");
+        exp.extend_from_slice(&[0x03, 0x00]);
+        push_wasm_section(&mut funcref_wasm, 7, &exp);
+        // Body: write '0' + ref.is_null(global.get 0) to stdout, then global.set 0 (ref.null func)
+        let body: Vec<u8> = vec![
+            0x00, // 0 locals
+            // mem[16] = '0' + ref.is_null(global.get 0)  ('0' if non-null, '1' if null)
+            0x41, 16, 0x23, 0x00, 0xd1, 0x41, 48, 0x6a, 0x3a, 0x00, 0x00,
+            // global.set 0 (ref.null func)
+            0xd0, 0x70, 0x24, 0x00, // iov = { ptr: 16, len: 1 } at offset 0
+            0x41, 0, 0x41, 16, 0x36, 0x02, 0x00, 0x41, 4, 0x41, 1, 0x36, 0x02, 0x00,
+            // fd_write(1, 0, 1, 8)
+            0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10, 0x00, 0x1a, 0x0b,
+        ];
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        push_wasm_section(&mut funcref_wasm, 10, &code);
+
+        let funcref_mod = Module::new(&engine, &funcref_wasm).unwrap();
+        assert!(
+            !snapshot::module_can_reuse_in_place(&funcref_mod, Some(&funcref_wasm)),
+            "exported mutable funcref global must disable in-place reuse"
+        );
+        let mut runner = SnapshotRunner::try_new_with_bytes(
+            &engine,
+            &linker,
+            &funcref_mod,
+            Some(&funcref_wasm),
+            &[],
+            &VirtualFs::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!runner.can_reuse_in_place());
+        let faults = BTreeMap::new();
+        // Both seeds must observe the non-null initial funcref ('0') and succeed cleanly.
+        assert_eq!(runner.run_seed(0, 1, &faults, &[]).unwrap().stdout, "0");
+        assert_eq!(runner.run_seed(1, 1, &faults, &[]).unwrap().stdout, "0");
+
+        // 2. Immutable `funcref` global is still safe to reuse in-place.
+        let mut imm_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(&mut imm_wasm, 1, &[1, 0x60, 2, 0x7e, 0x7e, 0]);
+        push_wasm_section(&mut imm_wasm, 3, &[1, 0]);
+        push_wasm_section(&mut imm_wasm, 5, &[1, 0x00, 1]);
+        push_wasm_section(&mut imm_wasm, 6, &[1, 0x70, 0x00, 0xd0, 0x70, 0x0b]);
+        let mut exp3 = vec![2];
+        exp3.push(b"memory".len() as u8);
+        exp3.extend_from_slice(b"memory");
+        exp3.extend_from_slice(&[0x02, 0x00]);
+        exp3.push(b"spock_run".len() as u8);
+        exp3.extend_from_slice(b"spock_run");
+        exp3.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut imm_wasm, 7, &exp3);
+        push_wasm_section(&mut imm_wasm, 10, &[1, 2, 0x00, 0x0b]);
+        let imm_mod = Module::new(&engine, &imm_wasm).unwrap();
+        assert!(
+            snapshot::module_can_reuse_in_place(&imm_mod, Some(&imm_wasm)),
+            "immutable funcref global should still allow in-place reuse"
+        );
+
+        // 3. Exported mutable `externref` global (defined in section 6 or imported in section 2)
+        //    must also be rejected by `has_unrestorable_instance_state`.
+        let mut externref_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(&mut externref_wasm, 1, &[1, 0x60, 2, 0x7e, 0x7e, 0]);
+        push_wasm_section(&mut externref_wasm, 3, &[1, 0]);
+        push_wasm_section(&mut externref_wasm, 5, &[1, 0x00, 1]);
+        // Global section: global 0 = (mut externref) = (ref.null extern)
+        push_wasm_section(&mut externref_wasm, 6, &[1, 0x6f, 0x01, 0xd0, 0x6f, 0x0b]);
+        let mut exp2 = vec![3];
+        exp2.push(b"memory".len() as u8);
+        exp2.extend_from_slice(b"memory");
+        exp2.extend_from_slice(&[0x02, 0x00]);
+        exp2.push(b"spock_run".len() as u8);
+        exp2.extend_from_slice(b"spock_run");
+        exp2.extend_from_slice(&[0x00, 0x00]);
+        exp2.push(b"ext".len() as u8);
+        exp2.extend_from_slice(b"ext");
+        exp2.extend_from_slice(&[0x03, 0x00]);
+        push_wasm_section(&mut externref_wasm, 7, &exp2);
+        push_wasm_section(&mut externref_wasm, 10, &[1, 2, 0x00, 0x0b]);
+        assert!(
+            !snapshot::module_can_reuse_in_place(&imm_mod, Some(&externref_wasm)),
+            "exported mutable externref global must disable in-place reuse"
+        );
+
+        let mut imp_externref_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_wasm_section(&mut imp_externref_wasm, 1, &[1, 0x60, 2, 0x7e, 0x7e, 0]);
+        // Import section: 1 imported mutable externref global (`env.g`)
+        let mut imp_ext = vec![1];
+        imp_ext.push(b"env".len() as u8);
+        imp_ext.extend_from_slice(b"env");
+        imp_ext.push(b"g".len() as u8);
+        imp_ext.extend_from_slice(b"g");
+        imp_ext.extend_from_slice(&[0x03, 0x6f, 0x01]);
+        push_wasm_section(&mut imp_externref_wasm, 2, &imp_ext);
+        push_wasm_section(&mut imp_externref_wasm, 3, &[1, 0]);
+        push_wasm_section(&mut imp_externref_wasm, 5, &[1, 0x00, 1]);
+        push_wasm_section(&mut imp_externref_wasm, 7, &exp2);
+        push_wasm_section(&mut imp_externref_wasm, 10, &[1, 2, 0x00, 0x0b]);
+        assert!(
+            !snapshot::module_can_reuse_in_place(&imm_mod, Some(&imp_externref_wasm)),
+            "imported mutable externref global must disable in-place reuse"
+        );
     }
 }

@@ -23,6 +23,13 @@ export function isCasWriteSucceeded(res: unknown): boolean {
   return false;
 }
 
+export function isCasRmDeleted(res: unknown): boolean {
+  if (res && typeof res === "object" && "deleted" in res) {
+    return Boolean((res as Record<string, unknown>).deleted);
+  }
+  return false;
+}
+
 function canonicalJsonEqual(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
   const stable = (v: unknown): string => {
     if (v === null || typeof v !== "object") return JSON.stringify(v);
@@ -86,7 +93,7 @@ export interface KeystoneTableLike {
     value: JsonValue,
     options?: { readonly ifAbsent?: true; readonly expected?: JsonValue; readonly ttlMs?: number },
   ): Promise<unknown>;
-  rm(key: TupleKey): Promise<unknown>;
+  rm(key: TupleKey, options?: { readonly expected?: JsonValue }): Promise<unknown>;
   scan(
     target: TupleKey | string,
     options?: {
@@ -797,6 +804,82 @@ export class SpockStorage {
     return record;
   }
 
+  private async syncJobSecondaryIndexes(
+    jobId: string,
+    inv: string,
+    prevJson: JsonValue,
+    nextJson: JsonValue,
+    nextWrap: JsonValue,
+    isTerminal: boolean,
+  ): Promise<void> {
+    const syncActive = async () => {
+      if (isTerminal) {
+        try {
+          const res = await this.jobs.rm(["active", jobId], { expected: prevJson });
+          if (isCasRmDeleted(res)) return;
+        } catch {
+          // fall through to conditional drain
+        }
+        for (let retry = 0; retry < 4; retry++) {
+          const cur = await this.jobs.get(["active", jobId]);
+          if (!cur.found) return;
+          try {
+            const res = await this.jobs.rm(["active", jobId], { expected: cur.value });
+            if (isCasRmDeleted(res)) return;
+          } catch {
+            // retry
+          }
+        }
+        return;
+      }
+
+      try {
+        const res = await this.jobs.put(["active", jobId], nextJson, { expected: prevJson });
+        if (isCasWriteSucceeded(res)) return;
+      } catch {
+        // fall through to primary verification
+      }
+      for (let retry = 0; retry < 4; retry++) {
+        const primary = await this.jobs.get(["job_by_id", jobId]);
+        if (!primary.found || !canonicalJsonEqual(primary.value, nextWrap)) return;
+        const cur = await this.jobs.get(["active", jobId]);
+        if (!cur.found) return; // Never resurrect an active entry after deletion.
+        try {
+          const res = await this.jobs.put(["active", jobId], nextJson, { expected: cur.value });
+          if (isCasWriteSucceeded(res)) return;
+        } catch {
+          // retry
+        }
+      }
+    };
+
+    const syncJobRow = async () => {
+      const key: TupleKey = ["job", inv, jobId];
+      try {
+        const res = await this.jobs.put(key, nextJson, { expected: prevJson });
+        if (isCasWriteSucceeded(res)) return;
+      } catch {
+        // fall through to primary verification
+      }
+      for (let retry = 0; retry < 4; retry++) {
+        const primary = await this.jobs.get(["job_by_id", jobId]);
+        if (!primary.found || !canonicalJsonEqual(primary.value, nextWrap)) return;
+        const cur = await this.jobs.get(key);
+        if (cur.found && canonicalJsonEqual(cur.value, nextJson)) return;
+        try {
+          const res = cur.found
+            ? await this.jobs.put(key, nextJson, { expected: cur.value })
+            : await this.jobs.put(key, nextJson, { ifAbsent: true });
+          if (isCasWriteSucceeded(res)) return;
+        } catch {
+          // retry
+        }
+      }
+    };
+
+    await Promise.all([syncActive(), syncJobRow()]);
+  }
+
   async updateJobProgress(
     jobId: string,
     patch: {
@@ -811,7 +894,8 @@ export class SpockStorage {
       const existing = await this.jobs.get(["job_by_id", jobId]);
       const wrap = asRecord(existing.value);
       if (!existing.found || !wrap || typeof wrap.inv !== "string") return;
-      const prev = wrap.record as unknown as JobRecord;
+      const prevJson = wrap.record as JsonValue;
+      const prev = prevJson as unknown as JobRecord;
       if (prev.status !== "running") return;
       const next: JobRecord = {
         ...prev,
@@ -834,10 +918,7 @@ export class SpockStorage {
         swapped = false;
       }
       if (!swapped) continue;
-      await Promise.all([
-        this.jobs.put(["active", jobId], json),
-        this.jobs.put(["job", wrap.inv, jobId], json),
-      ]);
+      await this.syncJobSecondaryIndexes(jobId, wrap.inv, prevJson, json, nextWrap, false);
       return;
     }
   }
@@ -860,7 +941,8 @@ export class SpockStorage {
       const existing = await this.jobs.get(["job_by_id", jobId]);
       const wrap = asRecord(existing.value);
       if (!existing.found || !wrap || typeof wrap.inv !== "string") return null;
-      const prev = wrap.record as unknown as JobRecord;
+      const prevJson = wrap.record as JsonValue;
+      const prev = prevJson as unknown as JobRecord;
       if (prev.status !== "running") return null;
       const now = Date.now();
       const next: JobRecord = {
@@ -889,10 +971,7 @@ export class SpockStorage {
         swapped = false;
       }
       if (!swapped) continue;
-      await Promise.all([
-        this.jobs.rm(["active", jobId]),
-        this.jobs.put(["job", wrap.inv, jobId], json),
-      ]);
+      await this.syncJobSecondaryIndexes(jobId, wrap.inv, prevJson, json, nextWrap, true);
       await this.appendLog(
         jobId,
         outcome.status === "error" ? "error" : outcome.status === "cancelled" ? "warn" : "info",
@@ -909,7 +988,8 @@ export class SpockStorage {
       const existing = await this.jobs.get(["job_by_id", jobId]);
       const wrap = asRecord(existing.value);
       if (!existing.found || !wrap || typeof wrap.inv !== "string") return null;
-      const prev = wrap.record as unknown as JobRecord;
+      const prevJson = wrap.record as JsonValue;
+      const prev = prevJson as unknown as JobRecord;
       if (prev.status !== "running") return prev;
       const now = Date.now();
       const wallMs = Math.max(0, now - prev.startedAt);
@@ -933,10 +1013,7 @@ export class SpockStorage {
         swapped = false;
       }
       if (!swapped) continue;
-      await Promise.all([
-        this.jobs.rm(["active", jobId]),
-        this.jobs.put(["job", wrap.inv, jobId], json),
-      ]);
+      await this.syncJobSecondaryIndexes(jobId, wrap.inv, prevJson, json, nextWrap, true);
       await this.appendLog(jobId, "warn", "coordinator", `cancelled after ${wallMs}ms: ${reason}`);
       return next;
     }
@@ -1832,30 +1909,51 @@ export class SpockStorage {
   }
 
   async releaseFindingDedupKey(dedupKey: string, expectedFindingId: string): Promise<void> {
-    const idx = await this.findings.get(["dedup", dedupKey]);
-    if (idx.found && idx.value === expectedFindingId) {
-      await this.findings.rm(["dedup", dedupKey]).catch(() => undefined);
-    }
+    await this.findings
+      .rm(["dedup", dedupKey], { expected: expectedFindingId })
+      .catch(() => undefined);
   }
 
   async createFinding(
     record: FindingRecord,
     opts?: { force?: boolean; dedupClaimed?: boolean },
   ): Promise<{ finding: FindingRecord; deduplicated: boolean }> {
+    const clean = sanitizeKeystoneJson(record) as unknown as FindingRecord;
     if (!opts?.force && !opts?.dedupClaimed) {
-      const existing = await this.findFindingByDedupKey(record.dedupKey);
+      const existing = await this.findFindingByDedupKey(clean.dedupKey);
       if (existing) {
         return { finding: existing, deduplicated: true };
       }
     }
-    const clean = sanitizeKeystoneJson(record) as unknown as FindingRecord;
+    if (opts?.dedupClaimed && !opts?.force) {
+      let committed = false;
+      try {
+        const putRes = await this.findings.put(["dedup", clean.dedupKey], clean.id, {
+          expected: clean.id,
+        });
+        committed = isCasWriteSucceeded(putRes);
+      } catch {
+        committed = false;
+      }
+      if (!committed) {
+        const existing = await this.findFindingByDedupKey(clean.dedupKey);
+        if (existing) {
+          return { finding: existing, deduplicated: true };
+        }
+        throw new Error(
+          `dedup claim lost for finding ${clean.id} (key=${clean.dedupKey}) before commit`,
+        );
+      }
+    }
     const inv = invertTs(clean.createdAt);
     const json = clean as unknown as JsonValue;
     const repoLower = clean.repo.trim().toLowerCase();
     const writes: Promise<unknown>[] = [
       this.findings.put(["finding", inv, clean.id], json),
       this.findings.put(["finding_by_id", clean.id], { inv, record: json }),
-      this.findings.put(["dedup", clean.dedupKey], clean.id),
+      ...(!opts?.dedupClaimed || opts?.force
+        ? [this.findings.put(["dedup", clean.dedupKey], clean.id)]
+        : []),
       this.findings.put(["finding_by_repo", repoLower, inv, clean.id], json),
       this.findings.put(["finding_by_status", clean.status, inv, clean.id], json),
     ];
@@ -1997,12 +2095,15 @@ export class SpockStorage {
         | "securityTriage"
       >
     >,
+    guard?: (prev: FindingRecord) => boolean,
   ): Promise<FindingRecord | null> {
     for (let attempt = 0; attempt < 8; attempt++) {
       const res = await this.findings.get(["finding_by_id", id]);
       const wrap = asRecord(res.value);
       if (!res.found || !wrap || typeof wrap.inv !== "string") return null;
-      const prev = wrap.record as unknown as FindingRecord;
+      const prevJson = wrap.record as JsonValue;
+      const prev = prevJson as unknown as FindingRecord;
+      if (guard && !guard(prev)) return null;
       const next = sanitizeKeystoneJson({
         ...prev,
         ...patch,
@@ -2021,19 +2122,108 @@ export class SpockStorage {
       }
       if (!swapped) continue;
 
+      const inv = wrap.inv;
       const repoLower = next.repo.trim().toLowerCase();
+      const syncFindingRow = async (key: TupleKey) => {
+        try {
+          const putRes = await this.findings.put(key, json, { expected: prevJson });
+          if (isCasWriteSucceeded(putRes)) return;
+        } catch {
+          // fall through to primary verification
+        }
+        for (let retry = 0; retry < 4; retry++) {
+          const primary = await this.findings.get(["finding_by_id", id]);
+          if (!primary.found || !canonicalJsonEqual(primary.value, nextWrap)) return;
+          const cur = await this.findings.get(key);
+          if (cur.found && canonicalJsonEqual(cur.value, json)) return;
+          try {
+            const putRes = cur.found
+              ? await this.findings.put(key, json, { expected: cur.value })
+              : await this.findings.put(key, json, { ifAbsent: true });
+            if (isCasWriteSucceeded(putRes)) return;
+          } catch {
+            // retry
+          }
+        }
+      };
+
       const ops: Promise<unknown>[] = [
-        this.findings.put(["finding", wrap.inv, id], json),
-        this.findings.put(["finding_by_repo", repoLower, wrap.inv, id], json),
-        this.findings.put(["finding_by_status", next.status, wrap.inv, id], json),
+        syncFindingRow(["finding", inv, id]),
+        syncFindingRow(["finding_by_repo", repoLower, inv, id]),
       ];
-      if (prev.status !== next.status) {
+      if (prev.status === next.status) {
+        ops.push(syncFindingRow(["finding_by_status", next.status, inv, id]));
+      } else {
+        const oldStatusKey: TupleKey = ["finding_by_status", prev.status, inv, id];
+        const newStatusKey: TupleKey = ["finding_by_status", next.status, inv, id];
         ops.push(
-          this.findings.rm(["finding_by_status", prev.status, wrap.inv, id]).catch(() => undefined),
+          (async () => {
+            try {
+              const rmRes = await this.findings.rm(oldStatusKey, { expected: prevJson });
+              if (isCasRmDeleted(rmRes)) return;
+            } catch {
+              // fall through
+            }
+            for (let retry = 0; retry < 4; retry++) {
+              const primary = await this.findings.get(["finding_by_id", id]);
+              const pWrap = asRecord(primary.value);
+              const pRec = pWrap?.record as unknown as FindingRecord | undefined;
+              if (!primary.found || !pRec || pRec.status === prev.status) return;
+              const cur = await this.findings.get(oldStatusKey);
+              if (!cur.found) return;
+              try {
+                const rmRes = await this.findings.rm(oldStatusKey, { expected: cur.value });
+                if (isCasRmDeleted(rmRes)) return;
+              } catch {
+                // retry
+              }
+            }
+          })(),
+        );
+        ops.push(
+          (async () => {
+            const postCheckAndCleanup = async () => {
+              const primary = await this.findings.get(["finding_by_id", id]);
+              const pWrap = asRecord(primary.value);
+              const pRec = pWrap?.record as unknown as FindingRecord | undefined;
+              if (primary.found && pRec && pRec.status !== next.status) {
+                await this.findings.rm(newStatusKey, { expected: json }).catch(() => undefined);
+              }
+            };
+            try {
+              const putRes = await this.findings.put(newStatusKey, json, { ifAbsent: true });
+              if (isCasWriteSucceeded(putRes)) {
+                await postCheckAndCleanup();
+                return;
+              }
+            } catch {
+              // fall through
+            }
+            for (let retry = 0; retry < 4; retry++) {
+              const primary = await this.findings.get(["finding_by_id", id]);
+              if (!primary.found || !canonicalJsonEqual(primary.value, nextWrap)) return;
+              const cur = await this.findings.get(newStatusKey);
+              if (cur.found && canonicalJsonEqual(cur.value, json)) {
+                await postCheckAndCleanup();
+                return;
+              }
+              try {
+                const putRes = cur.found
+                  ? await this.findings.put(newStatusKey, json, { expected: cur.value })
+                  : await this.findings.put(newStatusKey, json, { ifAbsent: true });
+                if (isCasWriteSucceeded(putRes)) {
+                  await postCheckAndCleanup();
+                  return;
+                }
+              } catch {
+                // retry
+              }
+            }
+          })(),
         );
       }
       if (next.campaignId) {
-        ops.push(this.findings.put(["finding_by_campaign", next.campaignId, wrap.inv, id], json));
+        ops.push(syncFindingRow(["finding_by_campaign", next.campaignId, inv, id]));
       }
       await Promise.all(ops);
       const verifiedStatuses = new Set<FindingStatus>(["verified", "review", "pr_opened", "merged"]);
@@ -2262,10 +2452,14 @@ export class SpockStorage {
     for (const e of entries) {
       const f = e.value as unknown as FindingRecord;
       if (f && f.status === "verifying" && now - f.updatedAt > staleMs) {
-        const updated = await this.updateFinding(f.id, {
-          status: "rejected",
-          rejectionReason: `verifier timed out (stalled >${Math.round(staleMs / 60_000)}m)`,
-        });
+        const updated = await this.updateFinding(
+          f.id,
+          {
+            status: "rejected",
+            rejectionReason: `verifier timed out (stalled >${Math.round(staleMs / 60_000)}m)`,
+          },
+          (prev) => prev.status === "verifying" && Date.now() - prev.updatedAt > staleMs,
+        );
         if (updated) reaped.push(updated);
       }
     }
@@ -2456,8 +2650,22 @@ export class MemoryKeystoneTable implements KeystoneTableLike {
     return { swapped: true, value, previous: existing?.value };
   }
 
-  async rm(key: TupleKey): Promise<{ deleted: boolean }> {
-    return { deleted: this.rows.delete(this.encodeKey(key)) };
+  async rm(
+    key: TupleKey,
+    options?: { readonly expected?: JsonValue },
+  ): Promise<{ readonly deleted: boolean; readonly previous: JsonValue | undefined }> {
+    const enc = this.encodeKey(key);
+    const existing = this.getLiveRow(enc);
+    if (options && "expected" in options && options.expected !== undefined) {
+      if (!existing || !canonicalJsonEqual(existing.value, options.expected)) {
+        return { deleted: false, previous: existing?.value };
+      }
+    }
+    if (!existing) {
+      return { deleted: false, previous: undefined };
+    }
+    this.rows.delete(enc);
+    return { deleted: true, previous: existing.value };
   }
 
   async scan(

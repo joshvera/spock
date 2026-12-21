@@ -580,9 +580,10 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
     }
     const isDelete = newPath === "/dev/null";
     const isNew = oldPath === "/dev/null";
-    const raw = isDelete ? oldPath : newPath || renameToRaw;
-    const cleanPath = raw.replace(/^[ab]\//, "");
-    const cleanRenameFrom = renameFromRaw.replace(/^[ab]\//, "");
+    const cleanOldPath = oldPath === "/dev/null" ? oldPath : oldPath.replace(/^[ab]\//, "");
+    const cleanNewPath = newPath === "/dev/null" ? newPath : newPath.replace(/^[ab]\//, "");
+    const cleanPath = isDelete ? cleanOldPath : cleanNewPath || renameToRaw;
+    const cleanRenameFrom = renameFromRaw;
     if (cleanPath && cleanPath !== "/dev/null") {
       const safePath = assertSafeGithubRelPath(cleanPath);
       const safeRenameFrom =
@@ -634,6 +635,9 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
       continue;
     }
     if (line.startsWith("diff --git ")) {
+      if (!/^diff --git\s+(?:"?a\/(.+?)"?)\s+(?:"?b\/(.+?)"?)$/.test(line)) {
+        throw new Error(`invalid diff --git header (expected a/ and b/ prefixes): ${line}`);
+      }
       flush();
       curLines.push(line);
     } else if (line.startsWith("--- ") && curHasPlusOrHunk) {

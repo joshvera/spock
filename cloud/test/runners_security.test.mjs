@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -2890,13 +2891,24 @@ if (args[0] === "--precompile") {
       assert.ok(env1.HOME && env1.HOME.startsWith(workDir), `expected per-job HOME under ${workDir}, got ${env1.HOME}`);
       assert.ok(env1.TMPDIR && env1.TMPDIR.startsWith(workDir), `expected per-job TMPDIR under ${workDir}, got ${env1.TMPDIR}`);
 
-      // R4-B-11: PUT /internal/cwasm/:id WITHOUT x-spock-wasm-hash -> handleTest MUST refuse to set SPOCK_CWASM_FILE
+      // R4-B-11 & R5-B-03: PUT /internal/cwasm/:id WITHOUT x-spock-wasm-hash MUST reject with HTTP 400,
+      // and even a legacy unhashed entry on disk must be treated as absent by readTrustedCwasmMeta / handleTest.
       const noHashPut = await fetch(`${url}/internal/cwasm/cwasm-missing-hash`, {
         method: "PUT",
         headers: authHeaders,
         body: Buffer.from("NO_WASM_HASH_BLOB"),
       });
-      assert.equal(noHashPut.status, 200);
+      assert.equal(noHashPut.status, 400, "R5-B-03: PUT /internal/cwasm/:id without x-spock-wasm-hash must return 400");
+      const legacyBlob = Buffer.from("NO_WASM_HASH_BLOB");
+      writeFileSync(join(cwasmDir, "cwasm-missing-hash"), legacyBlob);
+      writeFileSync(
+        join(cwasmDir, "cwasm-missing-hash.meta.json"),
+        JSON.stringify({
+          precompiled: true,
+          sha256: createHash("sha256").update(legacyBlob).digest("hex"),
+          created_at: Date.now(),
+        }),
+      );
       const testNoHash = await fetch(`${url}/internal/test`, {
         method: "POST",
         headers: { ...authHeaders, "content-type": "application/json" },
@@ -2909,7 +2921,7 @@ if (args[0] === "--precompile") {
       });
       assert.equal(testNoHash.status, 200);
       const envNoHash = JSON.parse(readFileSync(recordedEnvFile, "utf8"));
-      assert.equal(envNoHash.SPOCK_CWASM_FILE, null, "R4-B-11: must refuse SPOCK_CWASM_FILE when meta.wasm_hash is missing");
+      assert.equal(envNoHash.SPOCK_CWASM_FILE, null, "R4-B-11/R5-B-03: must refuse SPOCK_CWASM_FILE when meta.wasm_hash is missing");
       assert.equal(envNoHash.SPOCK_CWASM_SHA256, null);
 
       // R4-B-10: Tampered cached artifact in ARTIFACT_DIR fails closed with HTTP 500 and evicts corrupt blob
@@ -3437,4 +3449,824 @@ describe("R4-B-14: runCheckInTier1Dynamic and TIER1_CHECK_HARNESS_JS render huma
     }
   });
 });
+
+// ===========================================================================
+// Round-5 Runner, Verifier Sandbox & Tier-1 Regressions (R5-B-01 .. R5-B-06)
+// ===========================================================================
+
+describe("R5-B-01 & R5-B-03: runner sandbox mutex/scrubber serialization and strict PUT /internal/cwasm/:id hash validation", () => {
+  it("R5-B-01: serializes concurrent /internal/test, /internal/check, /internal/prove, and /internal/snapshots/capture via withSandboxLock and scrubs before & after jobs", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "spock-r5-b01-"));
+    const activeLockDir = join(tmp, "active-job-lock");
+    const eventsLog = join(tmp, "events.log");
+    const mockSpock = join(tmp, "mock-spock");
+    const mockDst = join(tmp, "mock-dst");
+
+    const overlapScript = `
+const fs = require("node:fs");
+const lockDir = ${JSON.stringify(activeLockDir)};
+const eventsLog = ${JSON.stringify(eventsLog)};
+try {
+  fs.mkdirSync(lockDir);
+} catch {
+  fs.appendFileSync(eventsLog, "OVERLAP\\n");
+}
+const endAt = Date.now() + 50;
+while (Date.now() < endAt) {}
+try { fs.rmdirSync(lockDir); } catch {}
+`;
+
+    writeFileSync(
+      mockSpock,
+      `#!/usr/bin/env node
+if (process.argv.includes("--version")) { console.log("spock mock"); process.exit(0); }
+${overlapScript}
+fs.appendFileSync(eventsLog, "SPOCK:" + process.argv[2] + "\\n");
+if (process.argv[2] === "test") {
+  console.log(JSON.stringify([{ name: "t1", passed: true, actual: "ok", expected: "ok" }]));
+} else {
+  console.log(JSON.stringify({ ok: true }));
+}
+`,
+      { mode: 0o755 },
+    );
+
+    writeFileSync(
+      mockDst,
+      `#!/usr/bin/env node
+${overlapScript}
+const args = process.argv.slice(2);
+fs.appendFileSync(eventsLog, "DST:" + args[0] + "\\n");
+fs.writeFileSync(args[2], Buffer.from("SNAP_BYTES"));
+console.log(JSON.stringify({ kind: args[0] === "--precompile" ? "cwasm" : "wasi-state" }));
+`,
+      { mode: 0o755 },
+    );
+
+    const prevEnv = {
+      SPOCK_BIN: process.env.SPOCK_BIN,
+      SPOCK_DST_WASM_BIN: process.env.SPOCK_DST_WASM_BIN,
+      SPOCK_ARTIFACT_DIR: process.env.SPOCK_ARTIFACT_DIR,
+      SPOCK_SNAPSHOT_DIR: process.env.SPOCK_SNAPSHOT_DIR,
+      SPOCK_CWASM_DIR: process.env.SPOCK_CWASM_DIR,
+      SPOCK_WORK_DIR: process.env.SPOCK_WORK_DIR,
+      SPOCK_RUNNER_TOKEN: process.env.SPOCK_RUNNER_TOKEN,
+    };
+    process.env.SPOCK_BIN = mockSpock;
+    process.env.SPOCK_DST_WASM_BIN = mockDst;
+    process.env.SPOCK_ARTIFACT_DIR = join(tmp, "artifacts");
+    process.env.SPOCK_SNAPSHOT_DIR = join(tmp, "snapshots");
+    process.env.SPOCK_CWASM_DIR = join(tmp, "cwasm");
+    process.env.SPOCK_WORK_DIR = join(tmp, "work");
+    delete process.env.SPOCK_RUNNER_TOKEN;
+
+    const mod = await import(`../runner/server.mjs?r5b01=${Date.now()}`);
+    assert.equal(typeof mod.createAsyncMutex, "function");
+    assert.equal(typeof mod.killAllSandboxProcesses, "function");
+    assert.equal(typeof mod.purgeSandboxWritableDirs, "function");
+    assert.equal(typeof mod.purgeSandboxSysvIpc, "function");
+    assert.deepEqual(mod.SANDBOX_SHARED_TMP_DIRS, ["/tmp", "/var/tmp", "/dev/shm", "/run/lock"]);
+
+    // Unit-test createAsyncMutex FIFO ordering + abort while waiting
+    {
+      const lock = mod.createAsyncMutex();
+      const order = [];
+      let releaseFirst;
+      const p1 = lock(null, async () => {
+        order.push("1-start");
+        await new Promise((r) => {
+          releaseFirst = r;
+        });
+        order.push("1-end");
+      });
+      const acAbort = new AbortController();
+      const pAborted = lock(acAbort.signal, async () => {
+        order.push("aborted-should-not-run");
+      });
+      const p2 = lock(null, async () => {
+        order.push("2-run");
+      });
+      acAbort.abort();
+      await assert.rejects(() => pAborted, (err) => err && err.status === 499);
+      releaseFirst();
+      await Promise.all([p1, p2]);
+      assert.deepEqual(order, ["1-start", "1-end", "2-run"]);
+    }
+
+    const srv = mod.createRunnerServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    const putBlob = async (buf) => {
+      const hash = createHash("sha256").update(buf).digest("hex");
+      const r = await fetch(`${url}/internal/artifacts/${hash}`, { method: "PUT", body: buf });
+      assert.equal(r.status, 200);
+      return hash;
+    };
+
+    try {
+      const specHash = await putBlob(Buffer.from("model M { init = S::init; next = S::next; }\n"));
+      const wasmHash = await putBlob(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+
+      // Fire all 4 sandboxed endpoints concurrently -> mutex MUST serialize them with zero overlap
+      const responses = await Promise.all([
+        fetch(`${url}/internal/test`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "spec.spock", hash: specHash }],
+            spec: "spec.spock",
+            test_name: "t1",
+          }),
+        }),
+        fetch(`${url}/internal/check`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "spec.spock", hash: specHash }],
+            paths: ["spec.spock"],
+          }),
+        }),
+        fetch(`${url}/internal/prove`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "spec.spock", hash: specHash }],
+            paths: ["spec.spock"],
+          }),
+        }),
+        fetch(`${url}/internal/snapshots/capture`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            wasm_hash: wasmHash,
+            wasm_path: "app.wasm",
+            kind: "wasi-state",
+          }),
+        }),
+      ]);
+      for (const r of responses) {
+        assert.equal(r.status, 200, `expected 200 for serialized endpoint, got ${r.status}`);
+      }
+      const events = readFileSync(eventsLog, "utf8").trim().split("\n");
+      assert.equal(
+        events.includes("OVERLAP"),
+        false,
+        `expected zero concurrent sandbox execution overlap, got events: ${JSON.stringify(events)}`,
+      );
+      assert.equal(events.length, 4);
+
+      // Verify server.mjs scrubs before starting and in finally before rmDirForce for all 4 endpoints
+      const serverSrc = readFileSync(resolve(import.meta.dirname, "../runner/server.mjs"), "utf8");
+      const finallyScrubMatches = serverSrc.match(/scrubSandboxEnvironment\(\);\s*\n\s*rmDirForce\(/g) ?? [];
+      assert.ok(
+        finallyScrubMatches.length >= 4,
+        `expected scrubSandboxEnvironment() before rmDirForce in all 4 finally blocks, found ${finallyScrubMatches.length}`,
+      );
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((r) => srv.close(r));
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("R5-B-03: rejects PUT /internal/cwasm/:id with HTTP 400 when x-spock-wasm-hash is missing/invalid and hides invalid on-disk meta from HEAD, /check, and handleTest", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "spock-r5-b03-"));
+    const cwasmDir = join(tmp, "cwasm-trusted");
+    const prevEnv = {
+      SPOCK_ARTIFACT_DIR: process.env.SPOCK_ARTIFACT_DIR,
+      SPOCK_SNAPSHOT_DIR: process.env.SPOCK_SNAPSHOT_DIR,
+      SPOCK_CWASM_DIR: process.env.SPOCK_CWASM_DIR,
+      SPOCK_WORK_DIR: process.env.SPOCK_WORK_DIR,
+      SPOCK_RUNNER_TOKEN: process.env.SPOCK_RUNNER_TOKEN,
+    };
+    process.env.SPOCK_ARTIFACT_DIR = join(tmp, "artifacts");
+    process.env.SPOCK_SNAPSHOT_DIR = join(tmp, "snapshots");
+    process.env.SPOCK_CWASM_DIR = cwasmDir;
+    process.env.SPOCK_WORK_DIR = join(tmp, "work");
+    delete process.env.SPOCK_RUNNER_TOKEN;
+
+    const mod = await import(`../runner/server.mjs?r5b03=${Date.now()}`);
+    const srv = mod.createRunnerServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+      // Missing header -> 400
+      const missingRes = await fetch(`${url}/internal/cwasm/cwasm-no-hdr`, {
+        method: "PUT",
+        body: Buffer.from("BLOB"),
+      });
+      assert.equal(missingRes.status, 400);
+
+      // Empty / malformed / uppercase / short header -> 400
+      for (const badHdr of ["", "   ", "not-hex", "a".repeat(63), "A".repeat(64), "g".repeat(64)]) {
+        const res = await fetch(`${url}/internal/cwasm/cwasm-bad-hdr`, {
+          method: "PUT",
+          headers: { "x-spock-wasm-hash": badHdr },
+          body: Buffer.from("BLOB"),
+        });
+        assert.equal(res.status, 400, `expected 400 for x-spock-wasm-hash='${badHdr}', got ${res.status}`);
+      }
+
+      // Valid 64-hex lowercase SHA-256 -> 200 & present
+      const validHash = "0123456789abcdef".repeat(4);
+      const okPut = await fetch(`${url}/internal/cwasm/cwasm-valid`, {
+        method: "PUT",
+        headers: { "x-spock-wasm-hash": validHash },
+        body: Buffer.from("VALID_CWASM"),
+      });
+      assert.equal(okPut.status, 200);
+      assert.equal((await fetch(`${url}/internal/cwasm/cwasm-valid`, { method: "HEAD" })).status, 200);
+
+      // On-disk unhashed or invalid-hash entries MUST be treated as absent by readTrustedCwasmMeta
+      const blob = Buffer.from("DISK_CWASM");
+      const sha256 = createHash("sha256").update(blob).digest("hex");
+      writeFileSync(join(cwasmDir, "cwasm-disk-unhashed"), blob);
+      writeFileSync(
+        join(cwasmDir, "cwasm-disk-unhashed.meta.json"),
+        JSON.stringify({ precompiled: true, sha256 }),
+      );
+      writeFileSync(join(cwasmDir, "cwasm-disk-badhash"), blob);
+      writeFileSync(
+        join(cwasmDir, "cwasm-disk-badhash.meta.json"),
+        JSON.stringify({ precompiled: true, sha256, wasm_hash: "short" }),
+      );
+
+      assert.equal((await fetch(`${url}/internal/cwasm/cwasm-disk-unhashed`, { method: "HEAD" })).status, 404);
+      assert.equal((await fetch(`${url}/internal/cwasm/cwasm-disk-badhash`, { method: "HEAD" })).status, 404);
+      const chk = await fetch(`${url}/internal/cwasm/check`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ids: ["cwasm-valid", "cwasm-disk-unhashed", "cwasm-disk-badhash"],
+        }),
+      }).then((r) => r.json());
+      assert.deepEqual(chk.present, ["cwasm-valid"]);
+      assert.deepEqual(chk.missing, ["cwasm-disk-unhashed", "cwasm-disk-badhash"]);
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((r) => srv.close(r));
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("R5-B-02: SysV IPC scrubber, hardened SIGSTOP->SIGKILL multi-pass process reaper, and Gate 2 finally scrub", () => {
+  it("parses /proc/sysvipc/{shm,sem,msg} matching uid or cuid, sends SIGSTOP before SIGKILL across passes while skipping zombies, and scrubs in Gate 2 finally", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "spock-r5-b02-"));
+    const prevEnv = {
+      SPOCK_ARTIFACT_DIR: process.env.SPOCK_ARTIFACT_DIR,
+      SPOCK_WORK_DIR: process.env.SPOCK_WORK_DIR,
+      SPOCK_CTRL_DIR: process.env.SPOCK_CTRL_DIR,
+      SPOCK_SNAPSHOT_DIR: process.env.SPOCK_SNAPSHOT_DIR,
+      SPOCK_CWASM_DIR: process.env.SPOCK_CWASM_DIR,
+    };
+    process.env.SPOCK_ARTIFACT_DIR = join(tmp, "artifacts");
+    process.env.SPOCK_WORK_DIR = join(tmp, "work");
+    process.env.SPOCK_CTRL_DIR = join(tmp, "ctrl");
+    process.env.SPOCK_SNAPSHOT_DIR = join(tmp, "snapshots");
+    process.env.SPOCK_CWASM_DIR = join(tmp, "cwasm");
+
+    try {
+      const verifierMod = await import(`../runner/verifier.mjs?r5b02=${Date.now()}`);
+      const serverMod = await import(`../runner/server.mjs?r5b02=${Date.now()}`);
+
+      // 1. Test SysV IPC parser on BOTH verifier.mjs and server.mjs
+      const fakeSysv = join(tmp, "sysvipc");
+      mkdirSync(fakeSysv, { recursive: true });
+      writeFileSync(
+        join(fakeSysv, "shm"),
+        [
+          "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap",
+          "         0      32768   600                  4096   100   101      0 10003 10003     0     0          0          0 1700000000                  4096                     0",
+          "         0      32769   600                  4096   102   103      0     0     0 10003 10003          0          0 1700000000                  4096                     0",
+          "         0      32770   600                  4096   104   105      0  1000  1000  1000  1000          0          0 1700000000                  4096                     0",
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        join(fakeSysv, "sem"),
+        [
+          "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime",
+          "         0      65536   600          1 10003 10003 10003 10003          0 1700000000",
+          "         0      65537   600          1     0     0     0     0          0 1700000000",
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        join(fakeSysv, "msg"),
+        [
+          "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime",
+          "         0      98304   600           0          0     0     0     0     0 10003 10003          0          0 1700000000",
+          "         0      98305   600           0          0     0     0  1000  1000  1000  1000          0          0 1700000000",
+        ].join("\n") + "\n",
+      );
+
+      for (const [label, mod] of [["verifier", verifierMod], ["server", serverMod]]) {
+        const calls = [];
+        const removed = mod.purgeSandboxSysvIpc(10003, {
+          procSysvIpcRoot: fakeSysv,
+          ipcrmFn: (flag, id) => calls.push([flag, id]),
+        });
+        assert.deepEqual(
+          calls,
+          [
+            ["-m", 32768],
+            ["-m", 32769],
+            ["-s", 65536],
+            ["-q", 98304],
+          ],
+          `${label}: purgeSandboxSysvIpc must remove matching uid/cuid shm, sem, msg only`,
+        );
+        assert.equal(removed.length, 4);
+      }
+
+      // 2. Test hardened killAllSandboxProcesses (SIGSTOP before SIGKILL, multi-pass fork-bomb, skip zombies)
+      for (const [label, mod] of [["verifier", verifierMod], ["server", serverMod]]) {
+        const fakeProc = join(tmp, `proc-${label}`);
+        mkdirSync(join(fakeProc, "2001"), { recursive: true });
+        mkdirSync(join(fakeProc, "2002"), { recursive: true });
+        mkdirSync(join(fakeProc, "2003"), { recursive: true });
+        writeFileSync(join(fakeProc, "2001", "status"), "Name:\tforker\nState:\tR (running)\nUid:\t10003\t10003\t10003\t10003\n");
+        writeFileSync(join(fakeProc, "2002", "status"), "Name:\tzombie\nState:\tZ (zombie)\nUid:\t10003\t10003\t10003\t10003\n");
+        writeFileSync(join(fakeProc, "2003", "status"), "Name:\trootproc\nState:\tS (sleeping)\nUid:\t0\t0\t0\t0\n");
+
+        const signalLog = [];
+        let uidHelperCalls = 0;
+        let spawnedChild = false;
+        const killed = mod.killAllSandboxProcesses(10003, {
+          procRoot: fakeProc,
+          selfPid: 999999,
+          killAllAsUidFn: (u) => {
+            uidHelperCalls += 1;
+            signalLog.push(["UID_KILLALL", u]);
+          },
+          killFn: (pid, sig) => {
+            signalLog.push([pid, sig]);
+            if (pid === 2001 && sig === "SIGSTOP" && !spawnedChild) {
+              // Simulate a child forked just before SIGSTOP froze 2001
+              spawnedChild = true;
+              mkdirSync(join(fakeProc, "2004"), { recursive: true });
+              writeFileSync(join(fakeProc, "2004", "status"), "Name:\tchild\nState:\tR (running)\nUid:\t10003\t10003\t10003\t10003\n");
+            }
+            if (sig === "SIGKILL") {
+              rmSync(join(fakeProc, String(pid)), { recursive: true, force: true });
+            }
+          },
+        });
+
+        assert.deepEqual(killed.sort((a, b) => a - b), [2001, 2004], `${label}: must kill live 2001 and forked 2004, skipping zombie 2002 and root 2003`);
+        assert.equal(uidHelperCalls, 2, `${label}: expected uid kill(-1) helper on both live passes`);
+        assert.deepEqual(
+          signalLog,
+          [
+            [2001, "SIGSTOP"],
+            ["UID_KILLALL", 10003],
+            [2001, "SIGKILL"],
+            [2004, "SIGSTOP"],
+            ["UID_KILLALL", 10003],
+            [2004, "SIGKILL"],
+          ],
+          `${label}: SIGSTOP must precede SIGKILL in every pass`,
+        );
+      }
+
+      // 3. Verify Gate 2 finally calls scrubSandboxEnvironment() BEFORE rmDirForce(gate2JobDir)
+      const verifierSrc = readFileSync(resolve(import.meta.dirname, "../runner/verifier.mjs"), "utf8");
+      assert.match(
+        verifierSrc,
+        /finally\s*\{\s*scrubSandboxEnvironment\(\);\s*rmDirForce\(gate2Env\.HOME\);\s*rmDirForce\(gate2Env\.TMPDIR\);\s*rmDirForce\(gate2JobDir\);/,
+        "R5-B-02: Gate 2 finally must call scrubSandboxEnvironment() before rmDirForce(gate2JobDir)",
+      );
+      assert.match(
+        verifierSrc,
+        /function scrubSandboxEnvironment\(\)\s*\{[\s\S]*?purgeSandboxSysvIpc\(SANDBOX_UID\);/,
+        "R5-B-02: scrubSandboxEnvironment() must invoke purgeSandboxSysvIpc(SANDBOX_UID)",
+      );
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("R5-B-04/05/06: Tier-1 mutable v128 globals, VirtualFs.syncAll() before powerLoss, CPU clock IDs 2/3, and net_send OOB trap", () => {
+  async function extractHarnessHelpers() {
+    const nodeCryptoMod = await import("node:crypto");
+    const prefixEnd = TIER1_DST_HARNESS_JS.indexOf("let warmSnap = null;");
+    assert.ok(prefixEnd > 0);
+    const runtimeBody =
+      TIER1_DST_HARNESS_JS.slice(0, prefixEnd)
+        .replace(/^import targetModule from "\.\/target\.wasm";\s*$/m, "")
+        .replace(/^import spockWasmModule from "\.\/spock_wasm_bg\.wasm";\s*$/m, "")
+        .replace(/^import \{ initSync, trace as spockTrace \} from "\.\/spock\.js";\s*$/m, "")
+        .replace(/^import nodeCrypto from "node:crypto";\s*$/m, "") +
+      "\nreturn { createWasiRuntime, wasmCanReuseInPlace, VirtualFs };";
+    return new Function("nodeCrypto", runtimeBody)(nodeCryptoMod.default ?? nodeCryptoMod);
+  }
+
+  it("R5-B-04: rejects mutable v128 globals in BOTH copies of wasmCanReuseInPlace (Section 2 & 6) and disables in-place reuse on unreadable globals in createWarmSnapshot", async () => {
+    const { wasmCanReuseInPlace: harnessCanReuse } = await extractHarnessHelpers();
+
+    // Section 6 exported mutable v128 global (valtype=0x7b, mut=0x01, init=v128.const 0)
+    const mutV128DefWasm = buildMinimalWasm([
+      wasmSection(5, [0x01, 0x00, 0x01]),
+      wasmSection(6, [
+        0x01,
+        0x7b, 0x01,
+        0xfd, 0x0c, ...new Array(16).fill(0),
+        0x0b,
+      ]),
+      wasmSection(7, [
+        0x02,
+        ...wasmStr("memory"), 0x02, 0x00,
+        ...wasmStr("v"), 0x03, 0x00,
+      ]),
+    ]);
+    assert.equal(wasmCanReuseInPlace(mutV128DefWasm), false, "host wasmCanReuseInPlace must reject Sec 6 mutable v128");
+    assert.equal(harnessCanReuse(mutV128DefWasm), false, "harness wasmCanReuseInPlace must reject Sec 6 mutable v128");
+
+    // Section 2 imported mutable v128 global (kind=0x03, valtype=0x7b, mut=0x01)
+    const mutV128ImpWasm = buildMinimalWasm([
+      wasmSection(2, [
+        0x01,
+        ...wasmStr("env"), ...wasmStr("vg"), 0x03, 0x7b, 0x01,
+      ]),
+      wasmSection(5, [0x01, 0x00, 0x01]),
+      wasmSection(7, [
+        0x02,
+        ...wasmStr("memory"), 0x02, 0x00,
+        ...wasmStr("vg"), 0x03, 0x00,
+      ]),
+    ]);
+    assert.equal(wasmCanReuseInPlace(mutV128ImpWasm), false, "host wasmCanReuseInPlace must reject Sec 2 mutable v128");
+    assert.equal(harnessCanReuse(mutV128ImpWasm), false, "harness wasmCanReuseInPlace must reject Sec 2 mutable v128");
+
+    // Section 6 immutable v128 global (valtype=0x7b, mut=0x00) -> wasmCanReuseInPlace allows (not mutable)
+    const constV128DefWasm = buildMinimalWasm([
+      wasmSection(5, [0x01, 0x00, 0x01]),
+      wasmSection(6, [
+        0x01,
+        0x7b, 0x00,
+        0xfd, 0x0c, ...new Array(16).fill(0),
+        0x0b,
+      ]),
+      wasmSection(7, [0x01, ...wasmStr("memory"), 0x02, 0x00]),
+    ]);
+    assert.equal(wasmCanReuseInPlace(constV128DefWasm), true);
+    assert.equal(harnessCanReuse(constV128DefWasm), true);
+
+    // Runtime test: real WASM module with an exported mutable v128 global that increments lane 0 on each spock_run
+    // and prints ('0' + lane0). Even if caller forces `can_reuse_in_place: true`, createWarmSnapshot catches
+    // `v.value` throwing on v128 and disables in-place reuse so EVERY seed prints "0" with zero leak!
+    const v128LeakWasm = buildMinimalWasm([
+      wasmSection(1, [
+        0x02,
+        0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, // type 0: fd_write
+        0x60, 0x02, 0x7e, 0x7e, 0x00,                   // type 1: spock_run
+      ]),
+      wasmSection(2, [
+        0x01,
+        ...wasmStr("wasi_snapshot_preview1"), ...wasmStr("fd_write"), 0x00, 0x00,
+      ]),
+      wasmSection(3, [0x01, 0x01]),
+      wasmSection(5, [0x01, 0x00, 0x01]),
+      // Global 0: exported mutable v128 = zero
+      wasmSection(6, [
+        0x01,
+        0x7b, 0x01,
+        0xfd, 0x0c, ...new Array(16).fill(0),
+        0x0b,
+      ]),
+      wasmSection(7, [
+        0x03,
+        ...wasmStr("memory"), 0x02, 0x00,
+        ...wasmStr("spock_run"), 0x00, 0x01,
+        ...wasmStr("g_v128"), 0x03, 0x00,
+      ]),
+      // spock_run:
+      //   lane0 = i32x4.extract_lane 0 (global.get 0)  [0xfd, 0x1b, 0x00]
+      //   mem[0] = 48 + lane0
+      //   fd_write(1, iov(0, 1), 1, 32)
+      //   global.set 0 (i32x4.replace_lane 0 (global.get 0) (lane0 + 1)) [0xfd, 0x1c, 0x00]
+      wasmSection(10, [
+        0x01,
+        ...(() => {
+          const body = [
+            0x01, 0x01, 0x7f, // 1 local i32 (idx 2)
+            0x23, 0x00, 0xfd, 0x1b, 0x00, 0x21, 0x02, // local.set 2 = extract_lane 0 (g0)
+            0x41, 0x00, 0x41, 48, 0x20, 0x02, 0x6a, 0x3a, 0x00, 0x00, // mem[0] = 48 + local2
+            0x41, 16, 0x41, 0x00, 0x36, 0x02, 0x00,
+            0x41, 20, 0x41, 0x01, 0x36, 0x02, 0x00,
+            0x41, 0x01, 0x41, 16, 0x41, 0x01, 0x41, 32, 0x10, 0x00, 0x1a,
+            0x23, 0x00, 0x20, 0x02, 0x41, 0x01, 0x6a, 0xfd, 0x1c, 0x00, 0x24, 0x00, // g0 = replace_lane 0 (g0, local2+1)
+            0x0b,
+          ];
+          return [...lebU32(body.length), ...body];
+        })(),
+      ]),
+    ]);
+
+    const seen = [];
+    const harness = await loadDstHarnessInstance(v128LeakWasm, (_src, traceText) => {
+      seen.push(traceText);
+      return { outcome: { kind: "matches" } };
+    });
+    const res = await harness.fetch(
+      new Request("https://tier1-dst.internal/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          seed_start: 0,
+          seed_end: 3,
+          steps: 5,
+          wasm_hash: "d".repeat(64),
+          can_reuse_in_place: true, // force warmSnap path to exercise createWarmSnapshot fallback!
+          spec_source: "model M { init = S::init; next = S::next; }",
+        }),
+      }),
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(seen, ["0", "0", "0"], "unreadable v128 global must disable in-place reuse and never leak");
+
+    // Verify exported immutable i32 global still permits in-place reuse while mutable i32 global is restored
+    const mixedI32Wasm = buildMinimalWasm([
+      wasmSection(1, [
+        0x02,
+        0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f,
+        0x60, 0x02, 0x7e, 0x7e, 0x00,
+      ]),
+      wasmSection(2, [
+        0x01,
+        ...wasmStr("wasi_snapshot_preview1"), ...wasmStr("fd_write"), 0x00, 0x00,
+      ]),
+      wasmSection(3, [0x01, 0x01]),
+      wasmSection(5, [0x01, 0x00, 0x01]),
+      wasmSection(6, [
+        0x02,
+        0x7f, 0x00, 0x41, 0x05, 0x0b, // global 0: const i32 = 5 (exported)
+        0x7f, 0x01, 0x41, 0x00, 0x0b, // global 1: mut i32 = 0 (exported)
+      ]),
+      wasmSection(7, [
+        0x04,
+        ...wasmStr("memory"), 0x02, 0x00,
+        ...wasmStr("spock_run"), 0x00, 0x01,
+        ...wasmStr("g_const"), 0x03, 0x00,
+        ...wasmStr("g_mut"), 0x03, 0x01,
+      ]),
+      wasmSection(10, [
+        0x01,
+        ...(() => {
+          const body = [
+            0x00,
+            0x41, 0x00, 0x41, 48, 0x23, 0x01, 0x6a, 0x3a, 0x00, 0x00,
+            0x41, 16, 0x41, 0x00, 0x36, 0x02, 0x00,
+            0x41, 20, 0x41, 0x01, 0x36, 0x02, 0x00,
+            0x41, 0x01, 0x41, 16, 0x41, 0x01, 0x41, 32, 0x10, 0x00, 0x1a,
+            0x23, 0x01, 0x41, 0x01, 0x6a, 0x24, 0x01,
+            0x0b,
+          ];
+          return [...lebU32(body.length), ...body];
+        })(),
+      ]),
+    ]);
+    const origWasmInstance = WebAssembly.Instance;
+    let mixedInstances = 0;
+    const mixedSeen = [];
+    const harnessMixed = await loadDstHarnessInstance(mixedI32Wasm, (_src, traceText) => {
+      mixedSeen.push(traceText);
+      return { outcome: { kind: "matches" } };
+    });
+    globalThis.WebAssembly.Instance = new Proxy(origWasmInstance, {
+      construct(target, args) {
+        mixedInstances += 1;
+        return new target(...args);
+      },
+    });
+    try {
+      const r = await harnessMixed.fetch(
+        new Request("https://tier1-dst.internal/run", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            seed_start: 0,
+            seed_end: 3,
+            steps: 5,
+            wasm_hash: "e".repeat(64),
+            can_reuse_in_place: wasmCanReuseInPlace(mixedI32Wasm),
+            spec_source: "model M { init = S::init; next = S::next; }",
+          }),
+        }),
+      );
+      assert.equal(r.status, 200);
+      assert.equal(mixedInstances, 1, "exported immutable i32 global must still permit in-place reuse");
+      assert.deepEqual(mixedSeen, ["0", "0", "0"], "exported mutable i32 global must be restored across seeds");
+    } finally {
+      globalThis.WebAssembly.Instance = origWasmInstance;
+    }
+  });
+
+  it("R5-B-05: calls VirtualFs.syncAll() before clone() so boot-written files survive vfs_power_loss() in both reusable and non-reusable hasSpockRun branches", async () => {
+    // 1. Unit test VirtualFs.syncAll() directly
+    const { VirtualFs } = await extractHarnessHelpers();
+    const vfs = new VirtualFs();
+    vfs.files.set("/boot.cfg", { dirty: new Uint8Array([65, 66]), durable: null });
+    vfs.syncAll();
+    vfs.files.set("/ephemeral.tmp", { dirty: new Uint8Array([99]), durable: null });
+    vfs.powerLoss();
+    assert.deepEqual(Array.from(vfs.files.get("/boot.cfg")?.dirty ?? []), [65, 66]);
+    assert.equal(vfs.files.has("/ephemeral.tmp"), false);
+
+    // 2. End-to-end WASM test for BOTH reusable (no hidden mutable globals) and non-reusable (hidden mutable global)
+    //    _start writes "OK" to "boot.dat" without fd_sync; spock_run calls vfs_power_loss(),
+    //    then opens & reads "boot.dat" and writes it to stdout!
+    const buildPowerLossBootWasm = (includeHiddenMutGlobal) => {
+      const sections = [
+        wasmSection(1, [
+          0x06,
+          // type 0: path_open(i32,i32,i32,i32,i32,i64,i64,i32,i32)->i32
+          0x60, 0x09, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 0x01, 0x7f,
+          // type 1: fd_write / fd_read (i32,i32,i32,i32)->i32
+          0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f,
+          // type 2: fd_close (i32)->i32
+          0x60, 0x01, 0x7f, 0x01, 0x7f,
+          // type 3: vfs_power_loss ()->i32
+          0x60, 0x00, 0x01, 0x7f,
+          // type 4: _start ()->()
+          0x60, 0x00, 0x00,
+          // type 5: spock_run (i64,i64)->()
+          0x60, 0x02, 0x7e, 0x7e, 0x00,
+        ]),
+        wasmSection(2, [
+          0x05,
+          ...wasmStr("wasi_snapshot_preview1"), ...wasmStr("path_open"), 0x00, 0x00, // func 0
+          ...wasmStr("wasi_snapshot_preview1"), ...wasmStr("fd_write"), 0x00, 0x01,  // func 1
+          ...wasmStr("wasi_snapshot_preview1"), ...wasmStr("fd_read"), 0x00, 0x01,   // func 2
+          ...wasmStr("wasi_snapshot_preview1"), ...wasmStr("fd_close"), 0x00, 0x02,  // func 3
+          ...wasmStr("spock_dst"), ...wasmStr("vfs_power_loss"), 0x00, 0x03,         // func 4
+        ]),
+        wasmSection(3, [0x02, 0x04, 0x05]), // func 5=_start, func 6=spock_run
+        wasmSection(5, [0x01, 0x00, 0x01]),
+      ];
+      if (includeHiddenMutGlobal) {
+        sections.push(wasmSection(6, [0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b]));
+      }
+      sections.push(
+        wasmSection(7, [
+          0x03,
+          ...wasmStr("memory"), 0x02, 0x00,
+          ...wasmStr("_start"), 0x00, 0x05,
+          ...wasmStr("spock_run"), 0x00, 0x06,
+        ]),
+        wasmSection(10, [
+          0x02,
+          // _start:
+          //   mem[0..8] = "boot.dat", mem[8..10] = "OK"
+          //   path_open(3, 0, 0, 8, 1(CREAT), 0n, 0n, 0, 32) -> fd at mem[32]
+          //   iov at mem[16] = (8, 2)
+          //   fd_write(mem[32], 16, 1, 36)
+          //   fd_close(mem[32])  (NO fd_sync!)
+          ...(() => {
+            const body = [
+              0x00,
+              0x41, 0x03, 0x41, 0x00, 0x41, 0x00, 0x41, 0x08, 0x41, 0x01,
+              0x42, 0x00, 0x42, 0x00, 0x41, 0x00, 0x41, 32, 0x10, 0x00, 0x1a,
+              0x41, 16, 0x41, 8, 0x36, 0x02, 0x00,
+              0x41, 20, 0x41, 2, 0x36, 0x02, 0x00,
+              0x41, 32, 0x28, 0x02, 0x00, 0x41, 16, 0x41, 1, 0x41, 36, 0x10, 0x01, 0x1a,
+              0x41, 32, 0x28, 0x02, 0x00, 0x10, 0x03, 0x1a,
+              0x0b,
+            ];
+            return [...lebU32(body.length), ...body];
+          })(),
+          // spock_run:
+          //   vfs_power_loss()
+          //   path_open(3, 0, 0, 8, 0, 0n, 0n, 0, 32) -> fd at mem[32]
+          //   iov at mem[16] = (48, 2)
+          //   fd_read(mem[32], 16, 1, 36) -> bytes read at mem[36]
+          //   iov at mem[24] = (48, mem[36])
+          //   fd_write(1, 24, 1, 40)
+          ...(() => {
+            const body = [
+              0x00,
+              0x10, 0x04, 0x1a, // vfs_power_loss()
+              0x41, 0x03, 0x41, 0x00, 0x41, 0x00, 0x41, 0x08, 0x41, 0x00,
+              0x42, 0x00, 0x42, 0x00, 0x41, 0x00, 0x41, 32, 0x10, 0x00, 0x1a,
+              0x41, 16, 0x41, 48, 0x36, 0x02, 0x00,
+              0x41, 20, 0x41, 2, 0x36, 0x02, 0x00,
+              0x41, 32, 0x28, 0x02, 0x00, 0x41, 16, 0x41, 1, 0x41, 36, 0x10, 0x02, 0x1a,
+              0x41, 24, 0x41, 48, 0x36, 0x02, 0x00,
+              0x41, 28, 0x41, 36, 0x28, 0x02, 0x00, 0x36, 0x02, 0x00,
+              0x41, 1, 0x41, 24, 0x41, 1, 0x41, 40, 0x10, 0x01, 0x1a,
+              0x0b,
+            ];
+            return [...lebU32(body.length), ...body];
+          })(),
+        ]),
+        // Data section: mem[0]="boot.dat", mem[8]="OK"
+        wasmSection(11, [
+          0x02,
+          0x00, 0x41, 0x00, 0x0b, 0x08, ...Buffer.from("boot.dat"),
+          0x00, 0x41, 8, 0x0b, 0x02, ...Buffer.from("OK"),
+        ]),
+      );
+      return buildMinimalWasm(sections);
+    };
+
+    for (const [label, hiddenMut] of [["reusable", false], ["non-reusable", true]]) {
+      const wasmBytes = buildPowerLossBootWasm(hiddenMut);
+      assert.equal(wasmCanReuseInPlace(wasmBytes), !hiddenMut);
+      const outputs = [];
+      const h = await loadDstHarnessInstance(wasmBytes, (_src, traceText) => {
+        outputs.push(traceText);
+        return { outcome: { kind: "matches" } };
+      });
+      const r = await h.fetch(
+        new Request("https://tier1-dst.internal/run", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            seed_start: 0,
+            seed_end: 2,
+            steps: 5,
+            wasm_hash: hiddenMut ? "1".repeat(64) : "2".repeat(64),
+            can_reuse_in_place: wasmCanReuseInPlace(wasmBytes),
+            spec_source: "model M { init = S::init; next = S::next; }",
+          }),
+        }),
+      );
+      assert.equal(r.status, 200);
+      assert.deepEqual(
+        outputs,
+        ["OK", "OK"],
+        `R5-B-05 (${label}): boot-written file must survive vfs_power_loss() via syncAll()`,
+      );
+    }
+  });
+
+  it("R5-B-06: accepts WASI CPU clock IDs 2 and 3 mapped to virtualNs and traps with RangeError on net_send OOB before slicing/accounting", async () => {
+    const { createWasiRuntime } = await extractHarnessHelpers();
+    const rt = createWasiRuntime(7, 10, [], "{}", null);
+    rt.state.memory = new WebAssembly.Memory({ initial: 1 }); // 65536 bytes
+    const { wasi_snapshot_preview1: wasi, spock_dst: ext } = rt.imports;
+    const dv = new DataView(rt.state.memory.buffer);
+
+    // 1. CPU clock IDs 2 (process_cputime_id) & 3 (thread_cputime_id)
+    ext.clock_skew_ns(999999n); // skew wall clock so clockId 0 != virtualNs
+    wasi.sched_yield(); // virtualNs = 1000001000n
+    for (const cid of [0, 1, 2, 3]) {
+      assert.equal(wasi.clock_res_get(cid, 0), 0, `clock_res_get(${cid}) must succeed`);
+      assert.equal(dv.getBigUint64(0, true), 1000n);
+    }
+    for (const badCid of [-1, 4, 99]) {
+      assert.equal(wasi.clock_res_get(badCid, 0), 28, `clock_res_get(${badCid}) must return EINVAL`);
+      assert.equal(wasi.clock_time_get(badCid, 0n, 8), 28, `clock_time_get(${badCid}) must return EINVAL`);
+    }
+    assert.equal(wasi.clock_time_get(1, 0n, 8), 0);
+    assert.equal(wasi.clock_time_get(2, 0n, 16), 0);
+    assert.equal(wasi.clock_time_get(3, 0n, 24), 0);
+    const mono = dv.getBigUint64(8, true);
+    const procCpu = dv.getBigUint64(16, true);
+    const threadCpu = dv.getBigUint64(24, true);
+    assert.equal(mono, 1000001000n);
+    assert.equal(procCpu, mono, "clockId 2 must map to state.virtualNs");
+    assert.equal(threadCpu, mono, "clockId 3 must map to state.virtualNs");
+
+    // 2. spock_dst.net_send OOB trap BEFORE slicing/accounting
+    const memLen = rt.state.memory.buffer.byteLength;
+    assert.throws(
+      () => ext.net_send(1, 2, memLen - 2, 8),
+      (err) => err instanceof RangeError && /net_send oob/.test(err.message),
+      "partial OOB net_send must throw RangeError('net_send oob')",
+    );
+    assert.throws(
+      () => ext.net_send(1, 2, memLen + 16, 4),
+      (err) => err instanceof RangeError && /net_send oob/.test(err.message),
+      "fully OOB net_send must throw RangeError('net_send oob')",
+    );
+    assert.throws(
+      () => ext.net_send(1, 2, 0xfffffff0, 32),
+      (err) => err instanceof RangeError && /net_send oob/.test(err.message),
+      "u32-wrapping OOB net_send must throw RangeError('net_send oob')",
+    );
+    assert.equal(ext.net_pending(2), 0, "OOB net_send must not enqueue any packet");
+    assert.equal(rt.state.netQueuedBytes, 0, "OOB net_send must not increment netQueuedBytes");
+
+    // In-bounds send right at the end of memory still succeeds
+    assert.equal(ext.net_send(1, 2, memLen - 4, 4), 1);
+    assert.equal(ext.net_pending(2), 1);
+    assert.equal(rt.state.netQueuedBytes, 4);
+  });
+});
+
 

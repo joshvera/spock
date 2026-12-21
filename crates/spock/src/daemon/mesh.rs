@@ -110,7 +110,11 @@ pub fn save_seed_peer_url(peer_url: &str) -> Result<(), String> {
     let prev = fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str::<PersistedPeers>(&s).ok());
-    let incarnation = prev.as_ref().map(|p| p.incarnation).unwrap_or(1);
+    let incarnation = prev
+        .as_ref()
+        .map(|p| p.incarnation)
+        .filter(|&i| i > 0 && i < MAX_GOSSIP_INCARNATION)
+        .unwrap_or(1);
     let mut existing: Vec<PeerRecord> = prev.map(|p| p.peers).unwrap_or_default();
     if !existing.iter().any(|p| p.url.trim_end_matches('/') == normalized) {
         existing.push(PeerRecord {
@@ -151,6 +155,7 @@ const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const MAX_EXTRACTED_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 const MAX_EXTRACTED_FILES: usize = 10_000;
 const MAX_GOSSIP_PEERS: usize = 256;
+const MAX_GOSSIP_INCARNATION: u64 = u64::MAX - 1;
 const KILL_GRACE_MS: u64 = 2_000;
 const DEFAULT_SHARD_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 const MAX_HTTP_CONNS: u32 = 128;
@@ -787,18 +792,28 @@ impl GossipTable {
         };
         // Load previously persisted peers (excluding stale self).
         let mut self_rec = self_record;
+        if self_rec.incarnation == 0 || self_rec.incarnation > MAX_GOSSIP_INCARNATION {
+            self_rec.incarnation = 1;
+        }
         if let Ok(raw) = fs::read_to_string(&table.peers_file)
             && let Ok(saved) = serde_json::from_str::<PersistedPeers>(&raw)
         {
-            if saved.incarnation >= self_rec.incarnation {
-                self_rec.incarnation = saved.incarnation.saturating_add(1);
+            // Ignore/reset persisted incarnations at or above MAX_GOSSIP_INCARNATION so a
+            // persisted u64::MAX (or ceiling value) can never wedge restarts.
+            if saved.incarnation > 0
+                && saved.incarnation < MAX_GOSSIP_INCARNATION
+                && saved.incarnation >= self_rec.incarnation
+            {
+                self_rec.incarnation =
+                    saved.incarnation.saturating_add(1).min(MAX_GOSSIP_INCARNATION);
             }
             for mut p in saved.peers {
                 if table.peers.len() + 1 >= MAX_GOSSIP_PEERS {
                     break;
                 }
                 if p.node_id != self_rec.node_id
-                    && p.incarnation != u64::MAX
+                    && p.incarnation <= MAX_GOSSIP_INCARNATION
+                    && !(p.status != PeerStatus::Alive && p.incarnation >= MAX_GOSSIP_INCARNATION)
                     && is_valid_node_id(&p.node_id)
                     && let Ok(valid_url) = validate_peer_url(&p.url)
                 {
@@ -846,7 +861,7 @@ impl GossipTable {
                 && me.drained != d
             {
                 me.drained = d;
-                me.incarnation = me.incarnation.saturating_add(1);
+                me.incarnation = me.incarnation.saturating_add(1).min(MAX_GOSSIP_INCARNATION);
             }
         }
     }
@@ -865,7 +880,8 @@ impl GossipTable {
         let mut changed = false;
         for rec in incoming {
             if rec.incarnation == 0
-                || rec.incarnation == u64::MAX
+                || rec.incarnation > MAX_GOSSIP_INCARNATION
+                || (rec.status != PeerStatus::Alive && rec.incarnation >= MAX_GOSSIP_INCARNATION)
                 || !is_valid_node_id(&rec.node_id)
             {
                 continue;
@@ -882,12 +898,14 @@ impl GossipTable {
             }
             if rec.node_id == self.self_id {
                 // SWIM refutation: if someone thinks we are Suspect or Dead at >= our incarnation,
-                // bump our incarnation so the cluster converges back to Alive!
+                // bump our incarnation (capped at MAX_GOSSIP_INCARNATION, never reaching u64::MAX)
+                // so the cluster converges back to Alive!
                 if let Some(me) = self.peers.get_mut(&self.self_id)
                     && rec.status != PeerStatus::Alive
+                    && rec.incarnation < MAX_GOSSIP_INCARNATION
                     && rec.incarnation >= me.incarnation
                 {
-                    me.incarnation = rec.incarnation.saturating_add(1);
+                    me.incarnation = rec.incarnation.saturating_add(1).min(MAX_GOSSIP_INCARNATION);
                     me.status = PeerStatus::Alive;
                     me.last_seen_ms = now;
                     me.telemetry.updated_at_ms = now;
@@ -942,7 +960,7 @@ impl GossipTable {
     pub fn mark_direct_contact(&mut self, sender: &PeerRecord, now: u64) -> bool {
         if sender.node_id == self.self_id
             || sender.incarnation == 0
-            || sender.incarnation == u64::MAX
+            || sender.incarnation > MAX_GOSSIP_INCARNATION
             || !is_valid_node_id(&sender.node_id)
         {
             return false;
@@ -2816,7 +2834,7 @@ fn is_semantic_shard_failure(shard: &ShardResponse) -> bool {
             let has_failed_seed = res.get("failed_seed").and_then(Value::as_u64).is_some();
             has_failed_seed && actual != "ok" && actual != "coverage"
         }
-        None => shard.exit_code != 0,
+        None => true,
     }
 }
 
@@ -2977,6 +2995,7 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
                         Ok(shard_res) => {
                             let semantic_fail = is_semantic_shard_failure(&shard_res);
                             let any_fail = shard_res.exit_code != 0
+                                || shard_res.result.is_none()
                                 || shard_res
                                     .result
                                     .as_ref()
@@ -3060,10 +3079,7 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
     }
 
     let has_semantic_failure = completed.iter().any(is_semantic_shard_failure);
-    if !stopped_early
-        && (!errors.is_empty() || completed.len() < ranges.len())
-        && !has_semantic_failure
-    {
+    if (!errors.is_empty() || completed.len() < ranges.len()) && !has_semantic_failure {
         let msg = if errors.is_empty() {
             format!(
                 "incomplete distributed run: {}/{} shards completed",
@@ -3611,9 +3627,9 @@ fn aggregate_shard_results(
     semantic_failures.sort_by_key(|(seed, _)| *seed);
 
     let has_winning_failure = !semantic_failures.is_empty() || pre_seed_error.is_some();
-    if let Some(bad) = shards.iter().find(|s| {
-        s.result.is_none() && s.exit_code != 0 && !(s.exit_code == 143 && has_winning_failure)
-    }) {
+    if let Some(bad) =
+        shards.iter().find(|s| s.result.is_none() && !(s.exit_code == 143 && has_winning_failure))
+    {
         let detail = if !bad.stderr.trim().is_empty() {
             format!("shard failed (exit {}): {}", bad.exit_code, bad.stderr.trim())
         } else {
@@ -4680,33 +4696,37 @@ mod tests {
             last_seen_ms: 1,
         };
 
-        // Persisted incarnation == u64::MAX must saturate instead of panicking on boot.
+        // Persisted incarnation >= MAX_GOSSIP_INCARNATION (including u64::MAX) must be ignored/reset
+        // so a persisted ceiling value can never wedge restarts.
         let peers_file = tmp.path().join("peers.json");
         let persisted = PersistedPeers {
             version: MESH_PROTOCOL_VERSION,
             incarnation: u64::MAX,
-            peers: vec![make_peer("bad-max", 7421, u64::MAX, PeerStatus::Alive)],
+            peers: vec![
+                make_peer("bad-max", 7421, u64::MAX, PeerStatus::Alive),
+                make_peer("bad-suspect-ceil", 7426, MAX_GOSSIP_INCARNATION, PeerStatus::Suspect),
+            ],
         };
         fs::write(&peers_file, serde_json::to_vec(&persisted).unwrap()).unwrap();
         let mut tbl =
             GossipTable::new(make_peer("self-node", 7420, 1, PeerStatus::Alive), peers_file);
-        assert_eq!(tbl.self_record().incarnation, u64::MAX);
+        assert_eq!(tbl.self_record().incarnation, 1);
         assert!(tbl.get_peer("bad-max").is_none());
+        assert!(tbl.get_peer("bad-suspect-ceil").is_none());
 
-        // update_self_telemetry drain toggle must saturate instead of overflowing.
-        tbl.update_self_telemetry(0, Some(true));
-        assert_eq!(tbl.self_record().incarnation, u64::MAX);
-
-        // Incoming gossip with incarnation == 0 or u64::MAX must be ignored (including SWIM refutation).
+        // Incoming gossip with incarnation == 0 or u64::MAX, or non-Alive at >= MAX_GOSSIP_INCARNATION,
+        // must be ignored (including SWIM refutation).
         let changed = tbl.merge(
             &[
                 make_peer("peer-zero", 7422, 0, PeerStatus::Alive),
                 make_peer("peer-max", 7423, u64::MAX, PeerStatus::Alive),
                 make_peer("self-node", 7420, u64::MAX, PeerStatus::Dead),
+                make_peer("self-node", 7420, MAX_GOSSIP_INCARNATION, PeerStatus::Suspect),
             ],
             100,
         );
         assert!(!changed);
+        assert_eq!(tbl.self_record().incarnation, 1);
         assert!(tbl.get_peer("peer-zero").is_none());
         assert!(tbl.get_peer("peer-max").is_none());
         assert!(!tbl.mark_direct_contact(&make_peer("peer-zero", 7422, 0, PeerStatus::Alive), 100));
@@ -4717,16 +4737,24 @@ mod tests {
             )
         );
 
-        // SWIM refutation near u64::MAX - 1 saturates cleanly.
+        // SWIM refutation at MAX_GOSSIP_INCARNATION - 1 bumps to MAX_GOSSIP_INCARNATION (never u64::MAX),
+        // remains accepted by peers, and drain toggles stay capped at MAX_GOSSIP_INCARNATION.
         let mut tbl2 = GossipTable::new(
             make_peer("self-2", 7425, 1, PeerStatus::Alive),
             tmp.path().join("p2.json"),
         );
-        let refut =
-            tbl2.merge(&[make_peer("self-2", 7425, u64::MAX - 1, PeerStatus::Suspect)], 200);
+        let refut = tbl2.merge(
+            &[make_peer("self-2", 7425, MAX_GOSSIP_INCARNATION - 1, PeerStatus::Suspect)],
+            200,
+        );
         assert!(refut);
-        assert_eq!(tbl2.self_record().incarnation, u64::MAX);
+        assert_eq!(tbl2.self_record().incarnation, MAX_GOSSIP_INCARNATION);
         assert_eq!(tbl2.self_record().status, PeerStatus::Alive);
+        tbl2.update_self_telemetry(0, Some(true));
+        assert_eq!(tbl2.self_record().incarnation, MAX_GOSSIP_INCARNATION);
+        // Another peer must still accept self-2's Alive record at MAX_GOSSIP_INCARNATION!
+        assert!(tbl.mark_direct_contact(&tbl2.self_record(), 210));
+        assert_eq!(tbl.get_peer("self-2").unwrap().incarnation, MAX_GOSSIP_INCARNATION);
 
         // ActiveConnGuard decrements `active_conns` even if the connection handler panics.
         let mut opts = MeshOptions::with_defaults("127.0.0.1:0".to_owned(), "tok".to_owned());
@@ -4757,5 +4785,80 @@ mod tests {
             0,
             "ActiveConnGuard must release slot on unwind"
         );
+    }
+
+    #[test]
+    fn r5_d_02_missing_json_result_fails_closed_even_with_exit_zero() {
+        let ok_shard = ShardResponse {
+            runner_id: "node-a".to_owned(),
+            exit_code: 0,
+            result: Some(json!({
+                "name": "t",
+                "passed": true,
+                "actual": "ok",
+                "seeds_run": 10,
+                "total_steps": 20,
+            })),
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 5,
+        };
+        let empty_exit0 = ShardResponse {
+            runner_id: "node-b".to_owned(),
+            exit_code: 0,
+            result: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 5,
+        };
+        assert!(
+            is_semantic_shard_failure(&empty_exit0),
+            "shard with result: None and exit_code 0 must be treated as failure"
+        );
+        let merged = aggregate_shard_results(&[ok_shard.clone(), empty_exit0], false, None, None);
+        assert_eq!(
+            merged["passed"],
+            json!(false),
+            "exit 0 missing JSON must fail closed: {merged}"
+        );
+        assert_eq!(merged["actual"], json!("error"));
+
+        // Killed shard (exit 143) WITHOUT a winning failure must ALSO fail closed.
+        let sigterm_shard = ShardResponse {
+            runner_id: "node-c".to_owned(),
+            exit_code: 143,
+            result: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 5,
+        };
+        let merged_cancel =
+            aggregate_shard_results(&[ok_shard, sigterm_shard.clone()], false, None, None);
+        assert_eq!(
+            merged_cancel["passed"],
+            json!(false),
+            "SIGTERM shard without winning failure must fail closed: {merged_cancel}"
+        );
+        assert_eq!(merged_cancel["actual"], json!("error"));
+
+        // Killed shard (exit 143) WITH a real winning failure preserves the winning counterexample.
+        let winning_fail = ShardResponse {
+            runner_id: "node-a".to_owned(),
+            exit_code: 1,
+            result: Some(json!({
+                "name": "t",
+                "passed": false,
+                "actual": "invariant(ok)",
+                "failed_seed": 7,
+                "seeds_run": 8,
+            })),
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 5,
+        };
+        let merged_win = aggregate_shard_results(&[winning_fail, sigterm_shard], false, None, None);
+        assert_eq!(merged_win["passed"], json!(false));
+        assert_eq!(merged_win["actual"], json!("invariant(ok)"));
+        assert_eq!(merged_win["failed_seed"], json!(7));
     }
 }

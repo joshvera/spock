@@ -5,7 +5,7 @@
 // Zero external npm dependencies: uses only Node.js built-in modules.
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   chownSync,
@@ -141,15 +141,49 @@ export function createAsyncMutex() {
 const withSandboxLock = createAsyncMutex();
 
 /**
- * Scan Linux `/proc/<pid>/status` and SIGKILL every process whose real, effective, saved,
- * or filesystem UID matches `uid` (defeating `setsid()` / `setpgid()` survivors that escape
- * `-child.pid` process-group signaling).
+ * Scan Linux `/proc/<pid>/status` and terminate every live non-zombie process whose real,
+ * effective, saved, or filesystem UID matches `uid` (defeating `setsid()` / `setpgid()`
+ * survivors and fork-bombs that escape `-child.pid` process-group signaling).
+ * Sends `SIGSTOP` before `SIGKILL` across up to `maxPasses` passes, optionally invoking a
+ * short-lived `uid`-dropped helper executing `kill(-1, SIGKILL)` when running as root.
  */
 export function killAllSandboxProcesses(
   uid = SANDBOX_UID,
-  { procRoot = "/proc", killFn = (pid, sig) => process.kill(pid, sig), maxPasses = 3, selfPid = process.pid } = {},
+  {
+    procRoot = "/proc",
+    killFn = (pid, sig) => process.kill(pid, sig),
+    maxPasses = 10,
+    stopFirst = maxPasses > 1,
+    selfPid = process.pid,
+    gid = uid === SANDBOX_UID ? SANDBOX_GID : null,
+    useUidKillAll = procRoot === "/proc" && IS_ROOT && CAN_DROP_PRIVILEGES && uid === SANDBOX_UID,
+    killAllAsUidFn = null,
+  } = {},
 ) {
   if (typeof uid !== "number" || !Number.isInteger(uid) || uid <= 0) return [];
+  const invokeUidKillAll = () => {
+    if (typeof killAllAsUidFn === "function") {
+      try {
+        killAllAsUidFn(uid);
+      } catch {
+        // best-effort
+      }
+      return;
+    }
+    if (useUidKillAll && typeof gid === "number" && Number.isInteger(gid) && gid > 0) {
+      try {
+        spawnSync(process.execPath, ["-e", 'try { process.kill(-1, "SIGKILL"); } catch {}'], {
+          uid,
+          gid,
+          stdio: "ignore",
+          timeout: 5000,
+        });
+      } catch {
+        // best-effort
+      }
+    }
+  };
+
   const killed = new Set();
   for (let pass = 0; pass < maxPasses; pass++) {
     let entries;
@@ -158,7 +192,7 @@ export function killAllSandboxProcesses(
     } catch {
       break;
     }
-    let foundThisPass = 0;
+    const livePids = [];
     for (const name of entries) {
       if (!/^\d+$/.test(name)) continue;
       const pid = Number(name);
@@ -169,6 +203,8 @@ export function killAllSandboxProcesses(
       } catch {
         continue;
       }
+      // Skip zombies (already dead, awaiting reap by tini/init).
+      if (/^State:\s*Z\b/m.test(statusText)) continue;
       const m = /^Uid:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/m.exec(statusText);
       if (!m) continue;
       const matchesUid =
@@ -177,7 +213,23 @@ export function killAllSandboxProcesses(
         Number(m[3]) === uid ||
         Number(m[4]) === uid;
       if (!matchesUid) continue;
-      foundThisPass += 1;
+      livePids.push(pid);
+    }
+    if (livePids.length === 0) break;
+    // Freeze all live matching PIDs first so fork-bombing parents cannot spawn more children.
+    if (stopFirst) {
+      for (const pid of livePids) {
+        try {
+          killFn(pid, "SIGSTOP");
+        } catch {
+          // already exited or inaccessible
+        }
+      }
+    }
+    // Optional kernel-atomic kill(-1, SIGKILL) as SANDBOX_UID when running as root.
+    invokeUidKillAll();
+    // Now SIGKILL every frozen PID.
+    for (const pid of livePids) {
       try {
         killFn(pid, "SIGKILL");
         killed.add(pid);
@@ -185,7 +237,6 @@ export function killAllSandboxProcesses(
         // already exited or inaccessible
       }
     }
-    if (foundThisPass === 0) break;
   }
   return Array.from(killed);
 }
@@ -242,10 +293,70 @@ export function purgeSandboxWritableDirs(
   return removed;
 }
 
+const SYSVIPC_KINDS = [
+  { file: "shm", idCol: "shmid", flag: "-m" },
+  { file: "sem", idCol: "semid", flag: "-s" },
+  { file: "msg", idCol: "msqid", flag: "-q" },
+];
+
+/**
+ * Parse Linux `/proc/sysvipc/{shm,sem,msg}` for SysV IPC objects whose `uid` or `cuid`
+ * equals `uid` and remove them via `ipcrm -m/-s/-q <id>` (best-effort when `/proc/sysvipc`
+ * exists on Linux).
+ */
+export function purgeSandboxSysvIpc(
+  uid = SANDBOX_UID,
+  {
+    procSysvIpcRoot = "/proc/sysvipc",
+    ipcrmFn = (flag, id) => {
+      spawnSync("ipcrm", [flag, String(id)], { stdio: "ignore", timeout: 5000 });
+    },
+  } = {},
+) {
+  if (typeof uid !== "number" || !Number.isInteger(uid) || uid <= 0) return [];
+  const removed = [];
+  for (const { file, idCol, flag } of SYSVIPC_KINDS) {
+    let text;
+    try {
+      text = readFileSync(join(procSysvIpcRoot, file), "utf8");
+    } catch {
+      continue;
+    }
+    const lines = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) continue;
+    const headers = lines[0].split(/\s+/);
+    const idIdx = headers.indexOf(idCol);
+    const uidIdx = headers.indexOf("uid");
+    const cuidIdx = headers.indexOf("cuid");
+    if (idIdx < 0 || (uidIdx < 0 && cuidIdx < 0)) continue;
+    for (let i = 1; i < lines.length; i++) {
+      const cols = lines[i].split(/\s+/);
+      const rawId = cols[idIdx];
+      if (!rawId || !/^\d+$/.test(rawId)) continue;
+      const rowUid = uidIdx >= 0 && /^\d+$/.test(cols[uidIdx] ?? "") ? Number(cols[uidIdx]) : -1;
+      const rowCuid = cuidIdx >= 0 && /^\d+$/.test(cols[cuidIdx] ?? "") ? Number(cols[cuidIdx]) : -1;
+      if (rowUid !== uid && rowCuid !== uid) continue;
+      const id = Number(rawId);
+      if (!Number.isSafeInteger(id) || id < 0) continue;
+      try {
+        ipcrmFn(flag, id);
+        removed.push({ kind: file, flag, id });
+      } catch {
+        // best-effort
+      }
+    }
+  }
+  return removed;
+}
+
 function scrubSandboxEnvironment() {
   if (!CAN_DROP_PRIVILEGES || SANDBOX_UID === null) return;
   killAllSandboxProcesses(SANDBOX_UID);
   purgeSandboxWritableDirs(SANDBOX_UID);
+  purgeSandboxSysvIpc(SANDBOX_UID);
 }
 
 const HEX_SHA256 = /^[0-9a-f]{64}$/;
@@ -1316,12 +1427,14 @@ async function handleVerify(req, signal) {
         }
       }
     } finally {
+      scrubSandboxEnvironment();
       rmDirForce(gate2Env.HOME);
       rmDirForce(gate2Env.TMPDIR);
       rmDirForce(gate2JobDir);
       if (!CAN_DROP_PRIVILEGES && gate2VendorDir) {
         rmDirForce(gate2VendorDir);
       }
+      scrubSandboxEnvironment();
     }
 
     // 6. Build the final self-contained 3-commit git repo and branch.bundle in controller-only

@@ -162,7 +162,15 @@ impl SnapshotRunner {
                 && g.ty(&store).mutability().is_var()
             {
                 let val = g.get(&mut store);
-                exported_globals.push((exp.name().to_owned(), val));
+                // Exclude store-bound reference types (`funcref`, `externref`, etc.) from
+                // snapshot overlay; `has_unrestorable_instance_state` already forces fresh
+                // re-instantiation for modules with mutable reference-type globals.
+                if matches!(
+                    val,
+                    Val::I32(_) | Val::I64(_) | Val::F32(_) | Val::F64(_) | Val::V128(_)
+                ) {
+                    exported_globals.push((exp.name().to_owned(), val));
+                }
             }
         }
 
@@ -260,7 +268,8 @@ impl SnapshotRunner {
         // 3. Restore exported mutable globals.
         for (name, val) in &self.snapshot.exported_globals {
             if let Some(g) = self.instance.get_global(&mut self.store, name) {
-                let _ = g.set(&mut self.store, *val);
+                g.set(&mut self.store, *val)
+                    .with_context(|| format!("failed to restore exported global `{name}`"))?;
             }
         }
 
@@ -380,11 +389,11 @@ fn skip_limits(bytes: &[u8], pos: &mut usize) -> Option<()> {
     }
 }
 
-fn skip_valtype(bytes: &[u8], pos: &mut usize) -> Option<()> {
+fn read_valtype(bytes: &[u8], pos: &mut usize) -> Option<u8> {
     let b = *bytes.get(*pos)?;
     *pos += 1;
     match b {
-        0x7f | 0x7e | 0x7d | 0x7c | 0x7b | 0x70 | 0x6f => Some(()),
+        0x7f | 0x7e | 0x7d | 0x7c | 0x7b | 0x70 | 0x6f => Some(b),
         _ => None,
     }
 }
@@ -430,9 +439,10 @@ fn skip_const_expr(bytes: &[u8], pos: &mut usize) -> Option<()> {
     }
 }
 
-/// Inspect a core Wasm binary and return `Some(true)` if any mutable global is not exported
-/// or any passive data segment (`flags == 0x01` in section 11) exists, `Some(false)` if no
-/// unrestorable instance state is present, or `None` if parsing encounters an unfamiliar or
+/// Inspect a core Wasm binary and return `Some(true)` if any mutable global is not exported,
+/// any mutable global has a reference type (`0x70` `funcref`, `0x6f` `externref`), or any
+/// passive data segment (`flags == 0x01` in section 11) exists; `Some(false)` if no
+/// unrestorable instance state is present; or `None` if parsing encounters an unfamiliar or
 /// malformed construct (caller should conservatively assume non-reusable).
 fn has_unrestorable_instance_state(wasm: &[u8]) -> Option<bool> {
     if wasm.len() < 8 || &wasm[..8] != b"\0asm\x01\x00\x00\x00" {
@@ -442,6 +452,7 @@ fn has_unrestorable_instance_state(wasm: &[u8]) -> Option<bool> {
     let mut next_global_idx = 0u32;
     let mut mutable_globals: Vec<u32> = Vec::new();
     let mut exported_globals: BTreeSet<u32> = BTreeSet::new();
+    let mut has_mutable_ref_global = false;
     let mut has_passive_data = false;
 
     while pos < wasm.len() {
@@ -471,17 +482,20 @@ fn has_unrestorable_instance_state(wasm: &[u8]) -> Option<bool> {
                             let _ = read_leb_u32(sec, &mut s)?;
                         }
                         0x01 => {
-                            skip_valtype(sec, &mut s)?;
+                            let _ = read_valtype(sec, &mut s)?;
                             skip_limits(sec, &mut s)?;
                         }
                         0x02 => {
                             skip_limits(sec, &mut s)?;
                         }
                         0x03 => {
-                            skip_valtype(sec, &mut s)?;
+                            let valtype = read_valtype(sec, &mut s)?;
                             let mutability = *sec.get(s)?;
                             s += 1;
                             if mutability == 0x01 {
+                                if matches!(valtype, 0x70 | 0x6f) {
+                                    has_mutable_ref_global = true;
+                                }
                                 mutable_globals.push(next_global_idx);
                             } else if mutability != 0x00 {
                                 return None;
@@ -501,10 +515,13 @@ fn has_unrestorable_instance_state(wasm: &[u8]) -> Option<bool> {
             6 => {
                 let count = read_leb_u32(sec, &mut s)?;
                 for _ in 0..count {
-                    skip_valtype(sec, &mut s)?;
+                    let valtype = read_valtype(sec, &mut s)?;
                     let mutability = *sec.get(s)?;
                     s += 1;
                     if mutability == 0x01 {
+                        if matches!(valtype, 0x70 | 0x6f) {
+                            has_mutable_ref_global = true;
+                        }
                         mutable_globals.push(next_global_idx);
                     } else if mutability != 0x00 {
                         return None;
@@ -572,5 +589,9 @@ fn has_unrestorable_instance_state(wasm: &[u8]) -> Option<bool> {
         pos = sec_end;
     }
 
-    Some(has_passive_data || mutable_globals.iter().any(|idx| !exported_globals.contains(idx)))
+    Some(
+        has_passive_data
+            || has_mutable_ref_global
+            || mutable_globals.iter().any(|idx| !exported_globals.contains(idx)),
+    )
 }

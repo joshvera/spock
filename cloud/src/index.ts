@@ -71,6 +71,8 @@ import {
   extractStatesChecked,
   type CampaignStartInput,
   listAvailableModels,
+  sanitizeCampaignLogMessageForUser,
+  sanitizeCampaignSummaryForUser,
 } from "./campaign_agent.ts";
 import { type CloudEvent, EventHub } from "./events.ts";
 import {
@@ -175,6 +177,7 @@ function campaignBelongsToUser(camp: CampaignRecord, loginLower: string): boolea
 const DEFAULT_RUNTIMES = ["wasm", "check", "prove", "js", "python"];
 const R2_ARTIFACT_THRESHOLD_BYTES = 1024 * 1024; // Store artifacts > 1 MiB in R2 (streamed, zero DO RAM spike).
 const MAX_ARTIFACT_BYTES = 128 * 1024 * 1024; // 128 MiB hard per-artifact ceiling (fits Ruby/CPython + rootfs).
+const MAX_INLINE_PROVE_BYTES = 2 * 1024 * 1024; // 2 MiB hard limit for inline prove source payloads.
 const DEFAULT_ARTIFACT_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14-day metadata TTL / R2 lifecycle alignment.
 const DEFAULT_SHARD_TIMEOUT_MS = 15 * 60 * 1000; // 15-minute bounded per-shard timeout.
 const MAX_SHARD_TIMEOUT_MS = 60 * 60 * 1000; // 60-minute max per-shard timeout.
@@ -316,7 +319,7 @@ function openStorage(env: Env, waitUntil?: (p: Promise<unknown>) => void): Spock
   const artifactsAdapter: KeystoneTableLike = {
     get: (key) => cachedArtifacts.get(key),
     put: (key, value, options) => cachedArtifacts.put(key, value, options),
-    rm: (key) => cachedArtifacts.rm(key),
+    rm: (key, options) => cachedArtifacts.rm(key, options),
     scan: (target, options) => rawArtifacts.scan(target, options),
     stats: () => rawArtifacts.stats(),
   };
@@ -1492,11 +1495,16 @@ export class SpockRunner extends DurableObject<Env> {
         if (!obj) {
           throw new Error(`cwasm snapshot ${id} missing from R2 (${r2Key})`);
         }
+        const wasmHash = (meta?.wasmHash ?? obj.customMetadata?.wasmHash ?? "").trim().toLowerCase();
+        if (!HEX_SHA256.test(wasmHash)) {
+          throw new Error(`cwasm snapshot ${id} missing valid 64-hex wasmHash metadata`);
+        }
         const putRes = await this.fetchInternal(port, `/internal/cwasm/${id}`, {
           method: "PUT",
           headers: {
             "content-type": "application/octet-stream",
             "content-length": String(obj.size),
+            "x-spock-wasm-hash": wasmHash,
           },
           body: obj.body,
         });
@@ -3066,6 +3074,19 @@ async function handleInlineProve(
   }
   const source = typeof body.source === "string" ? body.source : "";
   if (!source.trim()) return c.json({ error: "source is required" }, 400);
+  if (source.length > MAX_INLINE_PROVE_BYTES) {
+    return c.json(
+      { error: `source exceeds max size (${MAX_INLINE_PROVE_BYTES} bytes)` },
+      413,
+    );
+  }
+  const sourceBytes = new TextEncoder().encode(source);
+  if (sourceBytes.byteLength > MAX_INLINE_PROVE_BYTES) {
+    return c.json(
+      { error: `source exceeds max size (${MAX_INLINE_PROVE_BYTES} bytes)` },
+      413,
+    );
+  }
   const solver =
     body.solver === "z3" || body.solver === "cvc5" || body.solver === "native"
       ? body.solver
@@ -3124,9 +3145,12 @@ async function handleInlineProve(
 
   // Fallback: execute `spock prove` (defaults to native solver) in SpockRunner container.
   const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
-  const bytes = new TextEncoder().encode(source);
-  const hash = await sha256Hex(bytes);
-  await storage.putArtifact(hash, "spock", filename, bytes);
+  const saved = await storeArtifactBytes(c.env, storage, {
+    kind: "spock",
+    name: filename,
+    bytes: sourceBytes,
+  });
+  const hash = saved.artifact_hash;
   const out = await runCommandInContainer(
     "prove",
     {
@@ -3449,12 +3473,17 @@ export async function triggerRepoScanService(
     });
     return { status: 201, body: formatBody(started as unknown as Record<string, unknown>) };
   } catch (err) {
-    await storage.updateCampaign(campaign.id, { status: "cancelled" }).catch(() => undefined);
+    const cancelled =
+      (await storage.updateCampaign(campaign.id, { status: "cancelled" }).catch(() => null)) ?? {
+        ...campaign,
+        status: "cancelled" as const,
+      };
+    publish({ type: "campaign:updated", campaign: cancelled });
     const status = err instanceof HttpStatusError ? err.status : 400;
     return {
       status,
       body: formatBody({
-        campaign: campaign as unknown as Record<string, unknown>,
+        campaign: cancelled as unknown as Record<string, unknown>,
         error: err instanceof Error ? err.message : String(err),
       }),
     };
@@ -3834,7 +3863,7 @@ portalApi.post("/repos/scan", async (c) => {
   });
   const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
   const responseBody = tier === "admin" ? out.body : sanitizeCampaignResponseForUser(out.body);
-  return c.json(responseBody, out.status as 200 | 201 | 400 | 402 | 429 | 502 | 503);
+  return c.json(responseBody, out.status as 200 | 201 | 400 | 402 | 409 | 429 | 502 | 503);
 });
 
 portalApi.post("/repos/scan/stop", async (c) => {
@@ -3853,18 +3882,34 @@ portalApi.post("/repos/scan/stop", async (c) => {
 
   const campaign = await storage.getCampaign(campaignId);
   if (!campaign) return c.json({ error: "campaign not found" }, 404);
+  const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
   const allowed = new Set(resolved.session.maintainedRepos.map((r) => r.repo.toLowerCase()));
-  if (!allowed.has(campaign.repo.toLowerCase())) {
+  if (tier !== "admin" && !allowed.has(campaign.repo.toLowerCase())) {
     return c.json({ error: "forbidden" }, 403);
   }
-  if (c.env.CAMPAIGN_AGENT) {
-    await c.env.CAMPAIGN_AGENT
-      .getByName(campaignId)
-      .fetch("http://campaign/stop", { method: "POST" })
-      .catch(() => undefined);
+  const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
+  try {
+    const out = await controlCampaignService(
+      c.env,
+      storage,
+      publish,
+      campaignId,
+      "stop",
+      "Stopped via portal",
+    );
+    const rawCampaign = (out.campaign ?? campaign) as unknown as Record<string, unknown>;
+    const safeCampaign = tier === "admin" ? rawCampaign : sanitizeCampaignForUser(rawCampaign);
+    return c.json({ ok: true, campaign: safeCampaign });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const status =
+      err instanceof HttpStatusError
+        ? err.status
+        : msg.startsWith("campaign not found")
+          ? 404
+          : 400;
+    return c.json({ error: msg }, status as 400 | 404 | 409 | 429 | 503);
   }
-  const updated = await storage.updateCampaign(campaignId, { status: "cancelled" });
-  return c.json({ ok: true, campaign: updated ?? campaign });
 });
 
 portalApi.get("/campaigns/:id", async (c) => {
@@ -3919,8 +3964,12 @@ portalApi.get("/campaigns/:id", async (c) => {
           durationMs: raw.durationMs,
           findingsSubmitted: raw.findingsSubmitted,
           findingsVerified: raw.findingsVerified,
-          ...(typeof raw.summary === "string" ? { summary: raw.summary } : {}),
-          ...(typeof raw.lastError === "string" ? { lastError: raw.lastError } : {}),
+          ...(typeof raw.summary === "string"
+            ? { summary: isAdmin ? raw.summary : sanitizeCampaignSummaryForUser(raw.summary) }
+            : {}),
+          ...(typeof raw.lastError === "string"
+            ? { lastError: isAdmin ? raw.lastError : sanitizeCampaignLogMessageForUser(raw.lastError) }
+            : {}),
         };
       }
     }
@@ -3935,9 +3984,18 @@ portalApi.get("/campaigns/:id", async (c) => {
         level: entry.level,
         kind: entry.kind,
         tool: entry.tool,
-        message: entry.message,
-        summary: entry.summary,
-        text: entry.text,
+        message:
+          !isAdmin && typeof entry.message === "string"
+            ? sanitizeCampaignLogMessageForUser(entry.message)
+            : entry.message,
+        summary:
+          !isAdmin && typeof entry.summary === "string"
+            ? sanitizeCampaignSummaryForUser(entry.summary)
+            : entry.summary,
+        text:
+          !isAdmin && typeof entry.text === "string"
+            ? sanitizeCampaignLogMessageForUser(entry.text)
+            : entry.text,
       }));
     }
   }
@@ -5649,9 +5707,10 @@ async function handleCreateCampaign(c: AppContext) {
       });
       return c.json(started, 201);
     } catch (err) {
+      const status = err instanceof HttpStatusError ? err.status : 400;
       return c.json(
         { campaign, error: err instanceof Error ? err.message : String(err) },
-        400,
+        status as 400 | 409 | 429,
       );
     }
   }
@@ -5705,7 +5764,7 @@ async function handlePatchCampaign(c: AppContext) {
   return c.json({ campaign: updated });
 }
 
-async function startCampaignService(
+export async function startCampaignService(
   env: Env,
   storage: SpockStorage,
   publish: (event: CloudEvent) => void,
@@ -5735,18 +5794,28 @@ async function startCampaignService(
   const [campaign, defaults, existingCampaigns, pacing] = await Promise.all([
     storage.getCampaign(campaignId),
     storage.getCampaignDefaults(),
-    storage.listCampaigns(50),
+    storage.listCampaigns(200),
     storage.getAiPacing(),
   ]);
   if (!campaign) throw new Error(`campaign not found: ${campaignId}`);
 
   // Prevent starting more concurrent campaigns than the inference window can sustain
-  // (avoids 3021 rate-limit storms and wasted idle container time).
+  // (avoids 3021 rate-limit storms and wasted idle container time) and prevent duplicate
+  // active/running campaigns for the same repository.
   const activeOthers = existingCampaigns.filter(
-    (c) => c.status === "running" && c.id !== campaignId,
+    (c) => (c.status === "running" || c.status === "active") && c.id !== campaignId,
   );
+  const repoLower = campaign.repo.trim().toLowerCase();
+  const sameRepoActive = activeOthers.find((c) => c.repo.trim().toLowerCase() === repoLower);
+  if (sameRepoActive) {
+    throw new HttpStatusError(
+      409,
+      `another campaign (${sameRepoActive.id}) is already ${sameRepoActive.status} for ${campaign.repo}; stop it before starting another`,
+    );
+  }
   if (activeOthers.length >= defaults.maxConcurrentCampaigns) {
-    throw new Error(
+    throw new HttpStatusError(
+      429,
       `rate_limit: max concurrent campaigns reached (${activeOthers.length}/${defaults.maxConcurrentCampaigns} running). Pause or stop an active campaign before starting another.`,
     );
   }
@@ -5847,7 +5916,11 @@ export async function controlCampaignService(
     campaign.status === "time_expired" ||
     campaign.status === "cancelled";
 
-  if (action === "resume" && !isTerminal) {
+  if (isTerminal) {
+    return { campaign: campaign as unknown as Record<string, unknown>, state: null };
+  }
+
+  if (action === "resume") {
     const [defaults, allCampaigns] = await Promise.all([
       storage.getCampaignDefaults(),
       storage.listCampaigns(200),
@@ -6015,7 +6088,7 @@ async function handleStartCampaign(c: AppContext) {
           : msg.startsWith("rate_limit:")
             ? 429
             : 400;
-    return c.json({ error: msg }, status as 400 | 404 | 429 | 503);
+    return c.json({ error: msg }, status as 400 | 404 | 409 | 429 | 503);
   }
 }
 

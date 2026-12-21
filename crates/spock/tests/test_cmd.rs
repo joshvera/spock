@@ -1205,3 +1205,99 @@ test broken {
     });
     assert_eq!(mode_json["kind"], "error");
 }
+
+#[cfg(unix)]
+#[test]
+fn r5_d_05_test_fail_fast_stops_after_first_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("second_ran.marker");
+
+    // Failing worker violates invariant `x <= 1` on first step.
+    let fail_worker = dir.path().join("fail_worker.sh");
+    fs::write(
+        &fail_worker,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"action":"init","state":{"x":0}}\n'
+  printf '{"action":"inc","state":{"x":5}}\n'
+  printf '{"__spock_done":true}\n'
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fail_worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Passing worker touches `second_ran.marker` when executed.
+    let pass_worker = dir.path().join("pass_worker.sh");
+    fs::write(
+        &pass_worker,
+        format!(
+            r#"#!/bin/sh
+touch "{}"
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{{"action":"init","state":{{"x":0}}}}\n'
+  printf '{{"action":"inc","state":{{"x":1}}}}\n'
+  printf '{{"__spock_done":true}}\n'
+done
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&pass_worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        dir.path().join("suite.spock"),
+        r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action inc(self) -> S { require self.x < 1; S { x: self.x + 1 } }
+    action next(self) -> S { self.inc() }
+    fn small(self) -> Bool { self.x <= 1 }
+}
+model m { init = S::init; next = S::next; invariants = [S::small]; deadlock = false; }
+test first_fails {
+    model = m;
+    mode = dst;
+    runtime = exec;
+    entry = "fail_worker.sh";
+    seeds = 1;
+    steps = 2;
+    coverage = partial;
+}
+test second_passes {
+    model = m;
+    mode = dst;
+    runtime = exec;
+    entry = "pass_worker.sh";
+    seeds = 1;
+    steps = 2;
+    coverage = partial;
+}
+"#,
+    )
+    .unwrap();
+
+    // Without `--fail-fast`, both tests execute.
+    let all = run_spock(dir.path(), &["test", "suite.spock", "--local", "--json"]);
+    assert_eq!(all.code, 1);
+    let all_json: Value = serde_json::from_str(&all.stdout).expect("valid JSON");
+    assert_eq!(all_json.as_array().unwrap().len(), 2, "expected both tests to run: {all_json}");
+    assert!(marker.exists(), "expected second test to run without --fail-fast");
+
+    // With `--fail-fast`, execution stops immediately after `first_fails`.
+    fs::remove_file(&marker).unwrap();
+    let ff = run_spock(dir.path(), &["test", "suite.spock", "--local", "--fail-fast", "--json"]);
+    assert_eq!(ff.code, 1);
+    let ff_json: Value = serde_json::from_str(&ff.stdout).expect("valid JSON");
+    let arr = ff_json.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "expected --fail-fast to stop after first failure: {ff_json}");
+    assert_eq!(arr[0]["name"], "first_fails");
+    assert_eq!(arr[0]["passed"], false);
+    assert!(!marker.exists(), "second test must NOT execute when --fail-fast trips");
+}

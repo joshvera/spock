@@ -117,10 +117,13 @@ export function wasmCanReuseInPlace(bytes: Uint8Array): boolean {
     }
     return false;
   };
-  const skipValtype = (end: number): boolean => {
-    if (st.pos >= end) return false;
+  const readValtype = (end: number): number | null => {
+    if (st.pos >= end) return null;
     const b = bytes[st.pos++];
-    return b === 0x7f || b === 0x7e || b === 0x7d || b === 0x7c || b === 0x7b || b === 0x70 || b === 0x6f;
+    if (b === 0x7f || b === 0x7e || b === 0x7d || b === 0x7c || b === 0x7b || b === 0x70 || b === 0x6f) {
+      return b;
+    }
+    return null;
   };
   const skipLimits = (end: number): boolean => {
     if (st.pos >= end) return false;
@@ -190,15 +193,20 @@ export function wasmCanReuseInPlace(bytes: Uint8Array): boolean {
           if (readLebU32(secEnd) === null) return false;
         } else if (kind === 0x01) {
           tableCount += 1;
-          if (!skipValtype(secEnd) || !skipLimits(secEnd)) return false;
+          if (readValtype(secEnd) === null || !skipLimits(secEnd)) return false;
         } else if (kind === 0x02) {
           memoryCount += 1;
           if (!skipLimits(secEnd)) return false;
         } else if (kind === 0x03) {
-          if (!skipValtype(secEnd) || st.pos >= secEnd) return false;
+          const valtype = readValtype(secEnd);
+          if (valtype === null || st.pos >= secEnd) return false;
           const mut = bytes[st.pos++];
-          if (mut === 0x01) mutableGlobals.push(nextGlobalIdx);
-          else if (mut !== 0x00) return false;
+          if (mut === 0x01) {
+            if (valtype === 0x7b) return false;
+            mutableGlobals.push(nextGlobalIdx);
+          } else if (mut !== 0x00) {
+            return false;
+          }
           nextGlobalIdx += 1;
         } else if (kind === 0x04) {
           if (st.pos >= secEnd) return false;
@@ -220,10 +228,15 @@ export function wasmCanReuseInPlace(bytes: Uint8Array): boolean {
       const count = readLebU32(secEnd);
       if (count === null) return false;
       for (let i = 0; i < count; i++) {
-        if (!skipValtype(secEnd) || st.pos >= secEnd) return false;
+        const valtype = readValtype(secEnd);
+        if (valtype === null || st.pos >= secEnd) return false;
         const mut = bytes[st.pos++];
-        if (mut === 0x01) mutableGlobals.push(nextGlobalIdx);
-        else if (mut !== 0x00) return false;
+        if (mut === 0x01) {
+          if (valtype === 0x7b) return false;
+          mutableGlobals.push(nextGlobalIdx);
+        } else if (mut !== 0x00) {
+          return false;
+        }
         if (!skipConstExpr(secEnd)) return false;
         nextGlobalIdx += 1;
       }
@@ -855,10 +868,13 @@ function wasmCanReuseInPlace(bytes) {
     }
     return false;
   };
-  const skipValtype = (end) => {
-    if (st.pos >= end) return false;
+  const readValtype = (end) => {
+    if (st.pos >= end) return null;
     const b = bytes[st.pos++];
-    return b === 0x7f || b === 0x7e || b === 0x7d || b === 0x7c || b === 0x7b || b === 0x70 || b === 0x6f;
+    if (b === 0x7f || b === 0x7e || b === 0x7d || b === 0x7c || b === 0x7b || b === 0x70 || b === 0x6f) {
+      return b;
+    }
+    return null;
   };
   const skipLimits = (end) => {
     if (st.pos >= end) return false;
@@ -928,15 +944,20 @@ function wasmCanReuseInPlace(bytes) {
           if (readLebU32(secEnd) === null) return false;
         } else if (kind === 0x01) {
           tableCount += 1;
-          if (!skipValtype(secEnd) || !skipLimits(secEnd)) return false;
+          if (readValtype(secEnd) === null || !skipLimits(secEnd)) return false;
         } else if (kind === 0x02) {
           memoryCount += 1;
           if (!skipLimits(secEnd)) return false;
         } else if (kind === 0x03) {
-          if (!skipValtype(secEnd) || st.pos >= secEnd) return false;
+          const valtype = readValtype(secEnd);
+          if (valtype === null || st.pos >= secEnd) return false;
           const mut = bytes[st.pos++];
-          if (mut === 0x01) mutableGlobals.push(nextGlobalIdx);
-          else if (mut !== 0x00) return false;
+          if (mut === 0x01) {
+            if (valtype === 0x7b) return false;
+            mutableGlobals.push(nextGlobalIdx);
+          } else if (mut !== 0x00) {
+            return false;
+          }
           nextGlobalIdx += 1;
         } else if (kind === 0x04) {
           if (st.pos >= secEnd) return false;
@@ -958,10 +979,15 @@ function wasmCanReuseInPlace(bytes) {
       const count = readLebU32(secEnd);
       if (count === null) return false;
       for (let i = 0; i < count; i++) {
-        if (!skipValtype(secEnd) || st.pos >= secEnd) return false;
+        const valtype = readValtype(secEnd);
+        if (valtype === null || st.pos >= secEnd) return false;
         const mut = bytes[st.pos++];
-        if (mut === 0x01) mutableGlobals.push(nextGlobalIdx);
-        else if (mut !== 0x00) return false;
+        if (mut === 0x01) {
+          if (valtype === 0x7b) return false;
+          mutableGlobals.push(nextGlobalIdx);
+        } else if (mut !== 0x00) {
+          return false;
+        }
         if (!skipConstExpr(secEnd)) return false;
         nextGlobalIdx += 1;
       }
@@ -1104,6 +1130,11 @@ class VirtualFs {
     }
     return "/" + parts.join("/");
   }
+  syncAll() {
+    for (const entry of this.files.values()) {
+      entry.durable = entry.dirty.slice();
+    }
+  }
   powerLoss() {
     this.writeErrCountdown = null;
     for (const [p, entry] of Array.from(this.files.entries())) {
@@ -1240,12 +1271,12 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
       return ESUCCESS;
     },
     clock_res_get(clockId, resPtr) {
-      if (clockId !== 0 && clockId !== 1) return EINVAL;
+      if (clockId !== 0 && clockId !== 1 && clockId !== 2 && clockId !== 3) return EINVAL;
       mem().dv.setBigUint64(resPtr, 1000n, true);
       return ESUCCESS;
     },
     clock_time_get(clockId, _precision, timePtr) {
-      if (clockId !== 0 && clockId !== 1) return EINVAL;
+      if (clockId !== 0 && clockId !== 1 && clockId !== 2 && clockId !== 3) return EINVAL;
       const val =
         clockId === 0
           ? VIRTUAL_EPOCH_NS + state.virtualNs + state.wallOffsetNs
@@ -1594,7 +1625,12 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
     net_send(fromNode, toNode, ptr, len) {
       const from = fromNode >>> 0;
       const to = toNode >>> 0;
+      const start = ptr >>> 0;
       const byteLen = len >>> 0;
+      const { u8 } = mem();
+      if (start + byteLen > u8.byteLength) {
+        throw new RangeError("net_send oob");
+      }
       if (byteLen > MAX_NET_PACKET_BYTES) return 0;
       if (state.partitionedNodes.has(from) || state.partitionedNodes.has(to)) return 0;
       if (state.netDropPct > 0 && (state.rng.nextU64() % 100n) < BigInt(state.netDropPct)) {
@@ -1607,8 +1643,7 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
       ) {
         return 0;
       }
-      const { u8 } = mem();
-      const payload = u8.slice(ptr >>> 0, (ptr >>> 0) + byteLen);
+      const payload = u8.slice(start, start + byteLen);
       let baseDelay;
       if (state.netReorderPct > 0 && (state.rng.nextU64() % 100n) < BigInt(state.netReorderPct)) {
         baseDelay = ((state.rng.nextU64() % 20n) + 1n) * 1000000n;
@@ -1699,21 +1734,33 @@ function createWarmSnapshot(steps, extraArgs, faultsJson, configKey) {
   }
   const memSnap = new Uint8Array(rt.state.memory.buffer).slice();
   const globalSnaps = [];
+  let canReuse = true;
   for (const [, v] of Object.entries(instance.exports)) {
     if (v instanceof WebAssembly.Global) {
+      let orig;
       try {
-        const orig = v.value;
+        orig = v.value;
+      } catch {
+        // Unreadable exported global (e.g. v128): disable in-place reuse fail-closed.
+        canReuse = false;
+        break;
+      }
+      try {
         v.value = orig;
         globalSnaps.push([v, orig]);
-      } catch {}
+      } catch {
+        // Immutable global: setter throws TypeError, no restoration needed.
+      }
     }
   }
+  rt.state.vfs.syncAll();
   return {
     configKey,
     instance,
     rt,
     memSnap,
     globalSnaps,
+    canReuse,
     vfsSnap: rt.state.vfs.clone(),
     virtualNs: rt.state.virtualNs,
     wallOffsetNs: rt.state.wallOffsetNs,
@@ -1812,6 +1859,10 @@ export default {
             { status: 500 },
           );
         }
+        if (!warmSnap.canReuse) {
+          canReuseInPlace = false;
+          warmSnap = null;
+        }
       }
 
       for (let seed = seedStart; seed < seedEnd; seed++) {
@@ -1839,8 +1890,12 @@ export default {
               );
             }
           }
-          new Uint8Array(warmSnap.rt.state.memory.buffer).set(warmSnap.memSnap);
-          for (const [g, val] of warmSnap.globalSnaps) g.value = val;
+          if (warmSnap.canReuse) {
+            new Uint8Array(warmSnap.rt.state.memory.buffer).set(warmSnap.memSnap);
+            for (const [g, val] of warmSnap.globalSnaps) g.value = val;
+          } else {
+            canReuseInPlace = false;
+          }
           warmSnap.rt.resetForSeed(
             seed,
             steps,
@@ -1865,9 +1920,10 @@ export default {
           outText = warmSnap.rt.stdoutText();
           errText = warmSnap.rt.stderrText();
           enosysHit = warmSnap.rt.state.enosysHit;
-          // Invalidate warmSnap on ANY WasiExit (including exit code 0) or if linear memory grew
-          // so stack/unwind/memory state can never leak across seeds.
+          // Invalidate warmSnap on ANY WasiExit (including exit code 0), unreadable global,
+          // or if linear memory grew so stack/unwind/memory state can never leak across seeds.
           if (
+            !canReuseInPlace ||
             exitedViaWasi ||
             exitCode !== 0 ||
             warmSnap.rt.state.memory.buffer.byteLength !== warmSnap.memSnap.byteLength
@@ -1890,6 +1946,7 @@ export default {
           if (rt.state.enosysHit !== null) {
             enosysHit = rt.state.enosysHit;
           } else {
+            rt.state.vfs.syncAll();
             const bootVfs = rt.state.vfs.clone();
             const bootVirtualNs = rt.state.virtualNs;
             const bootWallOffsetNs = rt.state.wallOffsetNs;

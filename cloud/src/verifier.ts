@@ -17,10 +17,10 @@ export interface ParsedDiff {
   readonly invalidPath?: string;
 }
 
-function normalizeDiffPath(raw: string): string | null {
+function normalizeDiffPath(raw: string, stripPrefix: boolean): string | null {
   const trimmed = raw.trim().replace(/^"|"$/g, "");
   if (trimmed === "/dev/null") return null;
-  const stripped = trimmed.replace(/^[ab]\//, "");
+  const stripped = stripPrefix ? trimmed.replace(/^[ab]\//, "") : trimmed;
   if (
     !stripped ||
     stripped.startsWith("/") ||
@@ -79,15 +79,32 @@ export function parseUnifiedDiff(patchText: string): ParsedDiff {
     }
     if (line.startsWith("diff --git ")) {
       const m = /^diff --git\s+(?:"?a\/(.+?)"?)\s+(?:"?b\/(.+?)"?)$/.exec(line);
-      if (m) {
-        for (const p of [m[1], m[2]]) {
-          const norm = normalizeDiffPath(p);
-          if (norm?.startsWith("__INVALID__:")) {
-            invalidPath = norm.slice("__INVALID__:".length);
-          } else if (norm) {
-            files.add(norm);
-          }
+      if (!m) {
+        invalidPath = line;
+        continue;
+      }
+      for (const p of [m[1], m[2]]) {
+        const norm = normalizeDiffPath(p, false);
+        if (norm?.startsWith("__INVALID__:")) {
+          invalidPath = norm.slice("__INVALID__:".length);
+        } else if (norm) {
+          files.add(norm);
         }
+      }
+      continue;
+    }
+    if (
+      line.startsWith("rename from ") ||
+      line.startsWith("rename to ") ||
+      line.startsWith("copy from ") ||
+      line.startsWith("copy to ")
+    ) {
+      const rawPath = line.replace(/^(?:rename|copy) (?:from|to) /, "");
+      const norm = normalizeDiffPath(rawPath, false);
+      if (norm?.startsWith("__INVALID__:")) {
+        invalidPath = norm.slice("__INVALID__:".length);
+      } else if (norm) {
+        files.add(norm);
       }
       continue;
     }
@@ -101,7 +118,7 @@ export function parseUnifiedDiff(patchText: string): ParsedDiff {
     }
     if (line.startsWith("+++ ") || line.startsWith("--- ")) {
       const rawPath = line.slice(4).split("\t")[0] ?? "";
-      const norm = normalizeDiffPath(rawPath);
+      const norm = normalizeDiffPath(rawPath, true);
       if (norm?.startsWith("__INVALID__:")) {
         invalidPath = norm.slice("__INVALID__:".length);
       } else if (norm) {

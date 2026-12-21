@@ -9,7 +9,12 @@
 //!   every file to its last `fsync`'d `durable` state.
 //! - `inject_write_err_countdown` injects real POSIX `EIO` (`errno = 29`) on the Nth write.
 
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::{Context as _, Result, bail};
 
@@ -208,17 +213,45 @@ impl VirtualFs {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.nodes
-            .iter()
-            .map(|(path, n)| {
-                let mut bytes = path.len() as u64;
-                bytes = bytes.saturating_add(n.dirty_data.len() as u64);
-                if !Arc::ptr_eq(&n.dirty_data, &n.durable_data) {
-                    bytes = bytes.saturating_add(n.durable_data.len() as u64);
+        let mut seen_arcs: BTreeSet<usize> = BTreeSet::new();
+        let mut total = 0u64;
+        for (path, n) in &self.nodes {
+            total = total.saturating_add(path.len() as u64);
+            if !n.dirty_data.is_empty() && seen_arcs.insert(Arc::as_ptr(&n.dirty_data) as usize) {
+                total = total.saturating_add(n.dirty_data.len() as u64);
+            }
+            if !n.durable_data.is_empty() && seen_arcs.insert(Arc::as_ptr(&n.durable_data) as usize)
+            {
+                total = total.saturating_add(n.durable_data.len() as u64);
+            }
+        }
+        total
+    }
+
+    /// Returns `true` if `data` is non-empty and its backing `Arc` pointer appears more than
+    /// once across all `dirty_data` / `durable_data` slots in `self.nodes`.
+    /// Deterministic: depends only on `self.nodes`, never on external `Arc::strong_count`.
+    fn dirty_data_is_shared_in_vfs(&self, data: &Arc<Vec<u8>>) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let target = Arc::as_ptr(data) as usize;
+        let mut refs = 0usize;
+        for n in self.nodes.values() {
+            if !n.dirty_data.is_empty() && Arc::as_ptr(&n.dirty_data) as usize == target {
+                refs += 1;
+                if refs > 1 {
+                    return true;
                 }
-                bytes
-            })
-            .sum()
+            }
+            if !n.durable_data.is_empty() && Arc::as_ptr(&n.durable_data) as usize == target {
+                refs += 1;
+                if refs > 1 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn dirty_file_count(&self) -> u64 {
@@ -246,14 +279,26 @@ impl VirtualFs {
         }
         let mask = if xor_mask == 0 { 0xFF } else { xor_mask };
         let mut changed = false;
-        let dirty = Arc::make_mut(&mut node.dirty_data);
-        if offset < dirty.len() {
-            dirty[offset] ^= mask;
-            changed = true;
-        }
-        if node.durable_exists && !node.durable_is_dir {
-            let durable = Arc::make_mut(&mut node.durable_data);
-            if offset < durable.len() {
+        if node.durable_exists
+            && !node.durable_is_dir
+            && Arc::ptr_eq(&node.dirty_data, &node.durable_data)
+        {
+            if offset < node.dirty_data.len() {
+                let mut buf = (*node.dirty_data).clone();
+                buf[offset] ^= mask;
+                let corrupted = Arc::new(buf);
+                node.dirty_data = corrupted.clone();
+                node.durable_data = corrupted;
+                changed = true;
+            }
+        } else {
+            if offset < node.dirty_data.len() {
+                let dirty = Arc::make_mut(&mut node.dirty_data);
+                dirty[offset] ^= mask;
+                changed = true;
+            }
+            if node.durable_exists && !node.durable_is_dir && offset < node.durable_data.len() {
+                let durable = Arc::make_mut(&mut node.durable_data);
                 durable[offset] ^= mask;
                 changed = true;
             }
@@ -605,17 +650,13 @@ impl VirtualFs {
             let cur_file_len = node.dirty_data.len() as u64;
             let end = start.checked_add(len).ok_or(EINVAL)?;
             let new_file_len = cur_file_len.max(end);
+            let shared = self.dirty_data_is_shared_in_vfs(&node.dirty_data);
             let delta = if len == 0 && new_file_len == cur_file_len {
                 0
+            } else if shared {
+                new_file_len
             } else {
-                let durable_len = node.durable_data.len() as u64;
-                let old_contrib = if Arc::ptr_eq(&node.dirty_data, &node.durable_data) {
-                    cur_file_len
-                } else {
-                    cur_file_len.saturating_add(durable_len)
-                };
-                let new_contrib = new_file_len.saturating_add(durable_len);
-                new_contrib.saturating_sub(old_contrib)
+                new_file_len.saturating_sub(cur_file_len)
             };
             if cur_total.saturating_add(delta) > limit {
                 self.enospc_count += 1;
@@ -675,6 +716,10 @@ impl VirtualFs {
         let start = usize::try_from(start_u64).map_err(|_| EINVAL)?;
         let end = start.checked_add(bytes.len()).ok_or(EINVAL)?;
         let node = self.nodes.get_mut(path).ok_or(EBADF)?;
+        if bytes.is_empty() && end <= cur_file_len as usize {
+            node.mtime_ns = now_ns;
+            return Ok(0);
+        }
         let data = Arc::make_mut(&mut node.dirty_data);
         if end > data.len() {
             data.resize(end, 0);
@@ -776,24 +821,21 @@ impl VirtualFs {
             return EISDIR;
         }
         let path = f.path.clone();
-        let (cur_len, durable_len, shared) = match self.nodes.get(&path) {
-            Some(node) if node.dirty_exists && !node.dirty_is_dir => (
-                node.dirty_data.len() as u64,
-                node.durable_data.len() as u64,
-                Arc::ptr_eq(&node.dirty_data, &node.durable_data),
-            ),
+        let (cur_len, shared) = match self.nodes.get(&path) {
+            Some(node) if node.dirty_exists && !node.dirty_is_dir => {
+                (node.dirty_data.len() as u64, self.dirty_data_is_shared_in_vfs(&node.dirty_data))
+            }
             Some(node) if node.dirty_exists => return EISDIR,
             Some(_) => return ENOENT,
             None => return EBADF,
         };
         if let Some(limit) = self.max_bytes {
-            let delta = if size == cur_len {
+            let delta = if size == cur_len || size == 0 {
                 0
+            } else if shared {
+                size
             } else {
-                let old_contrib =
-                    if shared { cur_len } else { cur_len.saturating_add(durable_len) };
-                let new_contrib = size.saturating_add(durable_len);
-                new_contrib.saturating_sub(old_contrib)
+                size.saturating_sub(cur_len)
             };
             if self.total_bytes().saturating_add(delta) > limit {
                 self.enospc_count += 1;

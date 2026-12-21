@@ -1388,3 +1388,409 @@ fn r4_a_05_mcp_rejects_output_symlinks_and_escaping_default_spec_dir() {
         .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
         .output();
 }
+
+#[cfg(unix)]
+#[test]
+fn r5_d_03_mcp_contained_dir_discovery_blocks_escaping_symlinks() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("r5_d_03.sock");
+    let workspace = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(workspace.join("spec")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let worker = workspace.join("worker.sh");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"action":"init","state":{"x":0}}\n'
+  printf '{"action":"inc","state":{"x":1}}\n'
+  printf '{"__spock_done":true}\n'
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let good_spec = format!(
+        r#"
+struct Good {{ x: Int }}
+impl Good {{
+    action init() -> Good {{ Good {{ x: 0 }} }}
+    action inc(self) -> Good {{ require self.x < 1; Good {{ x: self.x + 1 }} }}
+    action next(self) -> Good {{ self.inc() }}
+}}
+model good_model {{ init = Good::init; next = Good::next; deadlock = false; }}
+test good_test {{
+    model = good_model;
+    mode = dst;
+    runtime = exec;
+    entry = "{}";
+    seeds = 1;
+    steps = 2;
+    coverage = partial;
+}}
+"#,
+        worker.display()
+    );
+    fs::write(workspace.join("spec/good.spock"), &good_spec).unwrap();
+    fs::write(
+        outside.join("secret.spock"),
+        r#"
+struct Secret { x: Int }
+impl Secret {
+    action init() -> Secret { Secret { x: 0 } }
+    action next(self) -> Secret { self }
+}
+model secret_model { init = Secret::init; next = Secret::next; deadlock = false; }
+test secret_test {
+    model = secret_model;
+    mode = dst;
+    runtime = exec;
+    entry = "nope";
+    seeds = 1;
+    steps = 1;
+}
+"#,
+    )
+    .unwrap();
+    // Place an escaping `.spock` symlink AND an escaping directory symlink inside `ws/spec/`.
+    let escape_file = workspace.join("spec/escape.spock");
+    std::os::unix::fs::symlink(outside.join("secret.spock"), &escape_file).unwrap();
+    std::os::unix::fs::symlink(&outside, workspace.join("spec/dir_escape")).unwrap();
+
+    let mut child = Command::new(spock_bin())
+        .args(["mcp", "--socket", sock.to_str().unwrap(), "--root", workspace.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn spock mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let rpc = |stdin: &mut std::process::ChildStdin,
+               stdout: &mut BufReader<std::process::ChildStdout>,
+               msg: Value|
+     -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC response")
+    };
+
+    let init = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "r5-d-03-test", "version": "1.0" }
+            }
+        }),
+    );
+    assert!(init.get("result").is_some(), "init failed: {init}");
+    writeln!(stdin, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .unwrap();
+    stdin.flush().unwrap();
+
+    // 1. With escaping `.spock` symlink inside `spec/`, all three tools must reject directory traversal!
+    let lint_esc = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "spock_lint", "arguments": { "spec": "spec", "no_search": true } }
+        }),
+    );
+    assert!(
+        lint_esc.get("error").is_some() || lint_esc["result"]["isError"] == json!(true),
+        "spock_lint on directory with escaping .spock symlink must fail: {lint_esc}"
+    );
+
+    let list_esc = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "spock_test_list", "arguments": { "path": "spec" } }
+        }),
+    );
+    assert!(
+        list_esc.get("error").is_some() || list_esc["result"]["isError"] == json!(true),
+        "spock_test_list on directory with escaping .spock symlink must fail: {list_esc}"
+    );
+
+    let run_esc = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "spock_test_run", "arguments": { "path": "spec" } }
+        }),
+    );
+    assert!(
+        run_esc.get("error").is_some() || run_esc["result"]["isError"] == json!(true),
+        "spock_test_run on directory with escaping .spock symlink must fail: {run_esc}"
+    );
+
+    // 2. Remove the `.spock` symlink (leaving the escaping directory symlink `spec/dir_escape`):
+    //    `walk_dir_contained` never follows directory symlinks, so all three succeed and NEVER see `secret_model`/`secret_test`.
+    fs::remove_file(&escape_file).unwrap();
+
+    let lint_ok = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "spock_lint", "arguments": { "spec": "spec", "no_search": true } }
+        }),
+    );
+    assert_ne!(lint_ok["result"]["isError"], json!(true), "spock_lint should succeed: {lint_ok}");
+    let lint_text = lint_ok["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(!lint_text.contains("secret_model"), "dir symlink leaked into spock_lint: {lint_text}");
+
+    let list_ok = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "spock_test_list", "arguments": { "path": "spec" } }
+        }),
+    );
+    assert_ne!(
+        list_ok["result"]["isError"],
+        json!(true),
+        "spock_test_list should succeed: {list_ok}"
+    );
+    let list_text = list_ok["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(list_text.contains("good_test"), "expected good_test in list: {list_text}");
+    assert!(
+        !list_text.contains("secret_test"),
+        "dir symlink leaked into spock_test_list: {list_text}"
+    );
+
+    let run_ok = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "spock_test_run", "arguments": { "path": "spec" } }
+        }),
+    );
+    assert_ne!(run_ok["result"]["isError"], json!(true), "spock_test_run should succeed: {run_ok}");
+    let run_text = run_ok["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(run_text.contains("good_test"), "expected good_test in run: {run_text}");
+    assert!(
+        !run_text.contains("secret_test"),
+        "dir symlink leaked into spock_test_run: {run_text}"
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = Command::new(spock_bin())
+        .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
+        .output();
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_d_05_and_r5_d_06_mcp_fail_fast_and_allow_any_path_bare_output() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("r5_d_05_06.sock");
+    let workspace = tmp.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+
+    fs::write(workspace.join("ledger.spock"), LEDGER_SPEC).unwrap();
+
+    let fail_worker = workspace.join("fail.sh");
+    fs::write(
+        &fail_worker,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"action":"init","state":{"x":0}}\n'
+  printf '{"action":"inc","state":{"x":99}}\n'
+  printf '{"__spock_done":true}\n'
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fail_worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pass_worker = workspace.join("pass.sh");
+    fs::write(
+        &pass_worker,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"action":"init","state":{"x":0}}\n'
+  printf '{"action":"inc","state":{"x":1}}\n'
+  printf '{"__spock_done":true}\n'
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&pass_worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        workspace.join("fail_fast.spock"),
+        format!(
+            r#"
+struct S {{ x: Int }}
+impl S {{
+    action init() -> S {{ S {{ x: 0 }} }}
+    action inc(self) -> S {{ require self.x < 1; S {{ x: self.x + 1 }} }}
+    action next(self) -> S {{ self.inc() }}
+    fn small(self) -> Bool {{ self.x <= 1 }}
+}}
+model m {{ init = S::init; next = S::next; invariants = [S::small]; deadlock = false; }}
+test first_fails {{
+    model = m;
+    mode = dst;
+    runtime = exec;
+    entry = "{}";
+    seeds = 1;
+    steps = 2;
+    coverage = partial;
+}}
+test second_skipped {{
+    model = m;
+    mode = dst;
+    runtime = exec;
+    entry = "{}";
+    seeds = 1;
+    steps = 2;
+    coverage = partial;
+}}
+"#,
+            fail_worker.display(),
+            pass_worker.display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(spock_bin())
+        .current_dir(&workspace)
+        .args(["mcp", "--socket", sock.to_str().unwrap(), "--allow-any-path"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn spock mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let rpc = |stdin: &mut std::process::ChildStdin,
+               stdout: &mut BufReader<std::process::ChildStdout>,
+               msg: Value|
+     -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC response")
+    };
+
+    let init = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "r5-d-05-06-test", "version": "1.0" }
+            }
+        }),
+    );
+    assert!(init.get("result").is_some(), "init failed: {init}");
+    writeln!(stdin, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .unwrap();
+    stdin.flush().unwrap();
+
+    // R5-D-06: bare relative output filename under `--allow-any-path` must resolve parent `.` cleanly!
+    let mig = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_migrate",
+                "arguments": { "input": "ledger.spock", "to": "tla", "output": "bare_out.tla" }
+            }
+        }),
+    );
+    assert_ne!(
+        mig["result"]["isError"],
+        json!(true),
+        "bare relative output under --allow-any-path must succeed: {mig}"
+    );
+    assert!(workspace.join("bare_out.tla").is_file(), "expected bare_out.tla to be written");
+
+    // R5-D-05: `spock_test_run { fail_fast: true }` must work cleanly and stop after first failure!
+    let ff = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_test_run",
+                "arguments": { "path": "fail_fast.spock", "fail_fast": true }
+            }
+        }),
+    );
+    assert_ne!(
+        ff["result"]["isError"],
+        json!(true),
+        "spock_test_run with fail_fast: true must return structured result: {ff}"
+    );
+    let ff_payload: Value =
+        serde_json::from_str(ff["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("valid JSON tool payload");
+    assert_eq!(
+        ff_payload["exit_code"],
+        json!(1),
+        "expected failing test exit_code 1: {ff_payload}"
+    );
+    let report = ff_payload["report"].as_array().expect("report array");
+    assert_eq!(report.len(), 1, "expected fail_fast to stop after first failure: {ff_payload}");
+    assert_eq!(report[0]["name"], "first_fails");
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = Command::new(spock_bin())
+        .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
+        .output();
+}

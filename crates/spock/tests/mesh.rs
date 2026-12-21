@@ -1473,3 +1473,322 @@ done
 
     node.shutdown();
 }
+
+#[test]
+fn r5_d_01_gossip_incarnation_ceiling_never_wedges_node_or_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = "r5-d-01-token".to_owned();
+
+    // Seed peers.json with a persisted u64::MAX incarnation before boot.
+    let state_a = dir.path().join("node-a");
+    fs::create_dir_all(&state_a).unwrap();
+    fs::write(
+        state_a.join("peers.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "incarnation": u64::MAX,
+            "peers": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut opts_a = MeshOptions::with_defaults("127.0.0.1:0".to_owned(), token.clone());
+    opts_a.node_id = "r5-node-a".to_owned();
+    opts_a.state_dir = state_a;
+    opts_a.cas_dir = dir.path().join("cas-a");
+    opts_a.spock_bin = spock_bin();
+    let node_a = spawn_mesh_server(opts_a).expect("spawn node_a");
+    let url_a = node_a.advertise_url().to_owned();
+
+    let mut opts_b = MeshOptions::with_defaults("127.0.0.1:0".to_owned(), token.clone());
+    opts_b.node_id = "r5-node-b".to_owned();
+    opts_b.state_dir = dir.path().join("node-b");
+    opts_b.cas_dir = dir.path().join("cas-b");
+    opts_b.spock_bin = spock_bin();
+    let node_b = spawn_mesh_server(opts_b).expect("spawn node_b");
+    let url_b = node_b.advertise_url().to_owned();
+
+    let http = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    let get_self = |base: &str, id: &str| -> Value {
+        let mut r = http
+            .get(&format!("{base}/v1/nodes"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap();
+        v["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == id)
+            .cloned()
+            .expect("self node in /v1/nodes")
+    };
+
+    // 1. Restart with persisted u64::MAX must reset incarnation to 1 (never wedge at u64::MAX).
+    let self_a0 = get_self(&url_a, "r5-node-a");
+    assert_eq!(
+        self_a0["incarnation"],
+        json!(1),
+        "persisted u64::MAX must reset on boot: {self_a0}"
+    );
+
+    // 2. Suspect/Dead gossip at MAX_GOSSIP_INCARNATION (u64::MAX - 1) and u64::MAX must be ignored.
+    let mut g1 = http
+        .post(&format!("{url_a}/v1/mesh/gossip"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "protocol_version": 1,
+            "sender": {
+                "node_id": "r5-node-b",
+                "url": url_b,
+                "incarnation": 1,
+                "status": "alive",
+                "drained": false,
+                "capabilities": NodeCapabilities::default(),
+                "telemetry": { "slots": 2, "active_jobs": 0, "updated_at_ms": 1 },
+                "last_seen_ms": 1
+            },
+            "peers": [
+                {
+                    "node_id": "r5-node-a",
+                    "url": url_a,
+                    "incarnation": u64::MAX - 1,
+                    "status": "suspect",
+                    "drained": false,
+                    "capabilities": NodeCapabilities::default(),
+                    "telemetry": { "slots": 2, "active_jobs": 0, "updated_at_ms": 1 },
+                    "last_seen_ms": 1
+                },
+                {
+                    "node_id": "r5-node-a",
+                    "url": url_a,
+                    "incarnation": u64::MAX,
+                    "status": "dead",
+                    "drained": false,
+                    "capabilities": NodeCapabilities::default(),
+                    "telemetry": { "slots": 2, "active_jobs": 0, "updated_at_ms": 1 },
+                    "last_seen_ms": 1
+                }
+            ]
+        }))
+        .unwrap();
+    assert_eq!(g1.status().as_u16(), 200);
+    let _ = g1.body_mut().read_to_string();
+    let self_a1 = get_self(&url_a, "r5-node-a");
+    assert_eq!(
+        self_a1["incarnation"],
+        json!(1),
+        "suspect/dead at >= MAX_GOSSIP_INCARNATION must not bump self: {self_a1}"
+    );
+
+    // 3. SWIM refutation at u64::MAX - 2 caps at MAX_GOSSIP_INCARNATION (u64::MAX - 1), NOT u64::MAX,
+    //    and peer B still accepts A's gossip!
+    let mut g2 = http
+        .post(&format!("{url_a}/v1/mesh/gossip"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "protocol_version": 1,
+            "sender": {
+                "node_id": "r5-node-b",
+                "url": url_b,
+                "incarnation": 1,
+                "status": "alive",
+                "drained": false,
+                "capabilities": NodeCapabilities::default(),
+                "telemetry": { "slots": 2, "active_jobs": 0, "updated_at_ms": 2 },
+                "last_seen_ms": 2
+            },
+            "peers": [
+                {
+                    "node_id": "r5-node-a",
+                    "url": url_a,
+                    "incarnation": u64::MAX - 2,
+                    "status": "suspect",
+                    "drained": false,
+                    "capabilities": NodeCapabilities::default(),
+                    "telemetry": { "slots": 2, "active_jobs": 0, "updated_at_ms": 2 },
+                    "last_seen_ms": 2
+                }
+            ]
+        }))
+        .unwrap();
+    assert_eq!(g2.status().as_u16(), 200);
+    let _ = g2.body_mut().read_to_string();
+    let self_a2 = get_self(&url_a, "r5-node-a");
+    assert_eq!(
+        self_a2["incarnation"],
+        json!(u64::MAX - 1),
+        "SWIM refutation must cap at MAX_GOSSIP_INCARNATION (never u64::MAX): {self_a2}"
+    );
+
+    // Peer B must still accept A's direct gossip at MAX_GOSSIP_INCARNATION.
+    let mut g3 = http
+        .post(&format!("{url_b}/v1/mesh/gossip"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "protocol_version": 1,
+            "sender": self_a2,
+            "peers": [self_a2]
+        }))
+        .unwrap();
+    assert_eq!(g3.status().as_u16(), 200);
+    let _ = g3.body_mut().read_to_string();
+    let a_on_b = get_self(&url_b, "r5-node-a");
+    assert_eq!(a_on_b["incarnation"], json!(u64::MAX - 1));
+    assert_eq!(a_on_b["status"], json!("alive"));
+
+    node_a.shutdown();
+    node_b.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_d_02_cancelled_partial_distributed_run_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = "r5-d-02-token".to_owned();
+    let mut opts = MeshOptions::with_defaults("127.0.0.1:0".to_owned(), token.clone());
+    opts.node_id = "r5-cancel-node".to_owned();
+    opts.slots = 2;
+    opts.state_dir = dir.path().join("state");
+    opts.cas_dir = dir.path().join("cas");
+    opts.spock_bin = spock_bin();
+    let node = spawn_mesh_server(opts).expect("spawn mesh node");
+    let url = node.advertise_url().to_owned();
+
+    let http = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    let spec_bytes = br#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action inc(self) -> S { require self.x < 2; S { x: self.x + 1 } }
+    action next(self) -> S { self.inc() }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+test slow_split {
+    model = m;
+    mode = dst;
+    runtime = exec;
+    entry = "worker.sh";
+    seeds = 2;
+    steps = 2;
+    coverage = partial;
+}
+"#;
+    // Seed 0 passes immediately; seed 1 blocks until cancelled (SIGTERM).
+    let worker_bytes = br#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  case "$line" in
+    *'"seed":0'*)
+      printf '{"action":"init","state":{"x":0}}\n'
+      printf '{"action":"inc","state":{"x":1}}\n'
+      printf '{"__spock_done":true}\n'
+      ;;
+    *)
+      exec tail -f /dev/null
+      ;;
+  esac
+done
+"#;
+    let upload = |bytes: &[u8]| -> String {
+        let mut r = http
+            .post(&format!("{url}/v1/artifacts"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send(bytes)
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap();
+        v["hash"].as_str().unwrap().to_owned()
+    };
+    let spec_hash = upload(spec_bytes);
+    let worker_hash = upload(worker_bytes);
+
+    let url_bg = url.clone();
+    let tok_bg = token.clone();
+    let req_thread = thread::spawn(move || {
+        let client = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let mut resp = client
+            .post(&format!("{url_bg}/v1/test"))
+            .header("Authorization", &format!("Bearer {tok_bg}"))
+            .send_json(json!({
+                "files": [
+                    { "path": "spec.spock", "hash": spec_hash, "kind": "spock" },
+                    { "path": "worker.sh", "hash": worker_hash, "kind": "exec" }
+                ],
+                "spec": "spec.spock",
+                "test_name": "slow_split",
+                "seeds": 2,
+                "steps": 2,
+                "shards": 2,
+                "coverage": "partial"
+            }))
+            .unwrap();
+        let st = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().unwrap();
+        (st, body)
+    });
+
+    // Wait until shard 0 completes (shards_completed >= 1) while job is still running, then cancel.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut cancelled_job = None;
+    while Instant::now() < deadline {
+        let mut r = http
+            .get(&format!("{url}/v1/jobs"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap();
+        if r.status().as_u16() == 200 {
+            let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap();
+            if let Some(job) = v["jobs"].as_array().and_then(|arr| arr.first())
+                && job["status"] == "running"
+                && job["shardsCompleted"].as_u64().unwrap_or(0) >= 1
+            {
+                let jid = job["id"].as_str().unwrap().to_owned();
+                let mut cr = http
+                    .post(&format!("{url}/v1/jobs/{jid}/cancel"))
+                    .header("Authorization", &format!("Bearer {token}"))
+                    .send_json(json!({}))
+                    .unwrap();
+                assert_eq!(cr.status().as_u16(), 200);
+                let _ = cr.body_mut().read_to_string();
+                cancelled_job = Some(jid);
+                break;
+            }
+        }
+        thread::yield_now();
+    }
+    assert!(cancelled_job.is_some(), "timed out waiting for shard 0 to complete before cancel");
+
+    let (status, body) = req_thread.join().unwrap();
+    let parsed: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|e| panic!("expected JSON response (status {status}), got {body:?}: {e}"));
+    // Cancelled partial run must NEVER return HTTP 200 with passed: true!
+    if status == 200 {
+        assert_eq!(
+            parsed["result"]["passed"],
+            json!(false),
+            "cancelled partial distributed run must fail closed, never passed=true: {parsed}"
+        );
+    } else {
+        assert_eq!(status, 502, "expected 502 incomplete error on cancelled partial run: {parsed}");
+    }
+
+    node.shutdown();
+}
