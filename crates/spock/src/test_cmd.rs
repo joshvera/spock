@@ -181,17 +181,47 @@ struct TestResultJson {
 
 pub fn run(args: TestArgs) -> ExitCode {
     let color = !args.json && in_color(&std::io::stderr());
-    let mut discovered = match discover_tests(
+
+    let target = if args.list {
+        crate::cloud_cmd::Target::Local
+    } else {
+        match crate::cloud_cmd::resolve_target(args.cloud) {
+            Ok(t) => t,
+            Err(e) => {
+                if args.json {
+                    eprintln!("{}", crate::json_stderr_error(&e));
+                } else {
+                    eprintln!("error: {e}");
+                }
+                return ExitCode::from(SPEC_ERROR);
+            }
+        }
+    };
+
+    let mut cloud_client = match &target {
+        crate::cloud_cmd::Target::Cloud(cfg) => {
+            Some(crate::cloud_cmd::CloudClient::new(cfg).with_quiet_json(args.json))
+        }
+        crate::cloud_cmd::Target::Local => None,
+    };
+
+    let mut discovered = match discover_tests_inner(
         &args.paths,
         args.filter.as_deref(),
         args.runtime.as_deref(),
         args.mode.as_deref(),
         color,
+        args.json,
+        cloud_client.is_some(),
     ) {
         Ok(items) => items,
         Err(msg) => {
             if !msg.is_empty() {
-                eprintln!("{msg}");
+                if args.json {
+                    eprintln!("{}", crate::json_stderr_error(&msg));
+                } else {
+                    eprintln!("{msg}");
+                }
             }
             return ExitCode::from(SPEC_ERROR);
         }
@@ -234,25 +264,6 @@ pub fn run(args: TestArgs) -> ExitCode {
             }
             return ExitCode::from(2);
         }
-    };
-
-    let target = match crate::cloud_cmd::resolve_target(args.cloud) {
-        Ok(t) => t,
-        Err(e) => {
-            if args.json {
-                eprintln!("{}", crate::json_stderr_error(&e));
-            } else {
-                eprintln!("error: {e}");
-            }
-            return ExitCode::from(SPEC_ERROR);
-        }
-    };
-
-    let mut cloud_client = match &target {
-        crate::cloud_cmd::Target::Cloud(cfg) => {
-            Some(crate::cloud_cmd::CloudClient::new(cfg).with_quiet_json(args.json))
-        }
-        crate::cloud_cmd::Target::Local => None,
     };
 
     if cloud_client.is_none() && args.snapshot.is_some() {
@@ -318,30 +329,157 @@ pub(crate) fn discover_tests(
     runtime: Option<&str>,
     mode: Option<&str>,
     color: bool,
+    as_json: bool,
+) -> Result<Vec<DiscoveredTest>, String> {
+    discover_tests_inner(paths, filter, runtime, mode, color, as_json, false)
+}
+
+fn discover_files_contained(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        let id = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if !seen.contains(&id) {
+            seen.push(id);
+            out.push(p);
+        }
+    };
+    if paths.is_empty() {
+        specs::check_default_dir()?;
+        let default_dir = Path::new(specs::DEFAULT_DIR);
+        if std::fs::symlink_metadata(default_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            let target = std::fs::canonicalize(default_dir).map_err(|e| {
+                format!("refusing broken or unreadable symlink '{}': {e}", default_dir.display())
+            })?;
+            let cwd = std::env::current_dir()
+                .and_then(std::fs::canonicalize)
+                .map_err(|e| format!("failed to read cwd: {e}"))?;
+            if !target.starts_with(&cwd) {
+                return Err(format!(
+                    "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
+                    default_dir.display(),
+                    target.display(),
+                    cwd.display(),
+                ));
+            }
+        }
+        let mut found = Vec::new();
+        specs::walk_dir_contained(default_dir, &mut found)?;
+        for p in found {
+            push_unique(p);
+        }
+        return Ok(out);
+    }
+    for root in paths {
+        if let Ok(meta) = std::fs::symlink_metadata(root)
+            && meta.file_type().is_symlink()
+        {
+            let target = std::fs::canonicalize(root).map_err(|e| {
+                format!("refusing broken or unreadable symlink '{}': {e}", root.display())
+            })?;
+            let parent = root
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let canon_parent =
+                std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            if !target.starts_with(&canon_parent) {
+                return Err(format!(
+                    "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
+                    root.display(),
+                    target.display(),
+                    canon_parent.display(),
+                ));
+            }
+            if !root.is_absolute()
+                && let Ok(cwd) = std::env::current_dir().and_then(std::fs::canonicalize)
+                && !target.starts_with(&cwd)
+            {
+                return Err(format!(
+                    "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
+                    root.display(),
+                    target.display(),
+                    cwd.display(),
+                ));
+            }
+        }
+        if !root.exists() {
+            if root.extension().and_then(|e| e.to_str()) == Some("spock") {
+                push_unique(root.clone());
+                continue;
+            }
+            return Err(format!("{}: no such file or directory", root.display()));
+        }
+        if root.is_file() {
+            push_unique(root.clone());
+        } else if root.is_dir() {
+            let mut found = Vec::new();
+            specs::walk_dir_contained(root, &mut found)?;
+            for p in found {
+                push_unique(p);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn discover_tests_inner(
+    paths: &[PathBuf],
+    filter: Option<&str>,
+    runtime: Option<&str>,
+    mode: Option<&str>,
+    color: bool,
+    as_json: bool,
+    contained: bool,
 ) -> Result<Vec<DiscoveredTest>, String> {
     if let Some(m) = mode
         && !matches!(m, "dst" | "drive")
     {
         return Err(format!("unknown --mode `{m}`; expected `dst` or `drive`"));
     }
-    let files =
-        if paths.is_empty() { specs::default_files()? } else { specs::discover_files(paths)? };
+    let files: Vec<PathBuf> = if contained {
+        discover_files_contained(paths)?
+    } else if paths.is_empty() {
+        specs::default_files()?.into_iter().map(|f| f.path().to_path_buf()).collect()
+    } else {
+        specs::discover_files(paths)?.into_iter().map(|f| f.path().to_path_buf()).collect()
+    };
     let mut out = Vec::new();
-    for spec_file in files {
-        let path = spec_file.path();
+    for path in files {
         let spec_str = path.to_string_lossy();
-        let source = std::fs::read_to_string(path).map_err(|e| format!("{spec_str}: {e}"))?;
+        let source = std::fs::read_to_string(&path).map_err(|e| format!("{spec_str}: {e}"))?;
         let parsed = match spock_syntax::parse(&source) {
             Ok(file) => file,
             Err(diag) => {
-                eprint!("{}", spock_report::diagnostics(&[diag], &spec_str, &source, color));
+                let message = diag.message.clone();
+                let rendered = spock_report::diagnostics(&[diag], &spec_str, &source, color);
+                if as_json {
+                    eprintln!(
+                        "{}",
+                        crate::json_stderr_diagnostic(&spec_str, None, &message, &rendered)
+                    );
+                } else {
+                    eprint!("{rendered}");
+                }
                 return Err(String::new());
             }
         };
         let resolved = match spock_types::resolve_tests(&parsed) {
             Ok(tests) => tests,
             Err(diags) => {
-                eprint!("{}", spock_report::diagnostics(&diags, &spec_str, &source, color));
+                let message = diags
+                    .first()
+                    .map(|d| d.message.clone())
+                    .unwrap_or_else(|| "test resolution failed".to_owned());
+                let rendered = spock_report::diagnostics(&diags, &spec_str, &source, color);
+                if as_json {
+                    eprintln!(
+                        "{}",
+                        crate::json_stderr_diagnostic(&spec_str, None, &message, &rendered)
+                    );
+                } else {
+                    eprint!("{rendered}");
+                }
                 return Err(String::new());
             }
         };
@@ -2236,14 +2374,47 @@ fn print_human_result(r: &TestResultJson) {
 // Runtime resolution
 // ---------------------------------------------------------------------------
 
+fn resolve_entry_bin_path(bin: &str, project_dir: &Path) -> String {
+    let p = Path::new(bin);
+    if p.is_absolute() {
+        return bin.to_owned();
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let from_cwd = cwd.join(p);
+        if from_cwd.exists() {
+            return from_cwd.to_string_lossy().into_owned();
+        }
+    }
+    let from_project = project_dir.join(p);
+    if from_project.exists() {
+        return from_project.to_string_lossy().into_owned();
+    }
+    if !bin.contains('/') && !bin.contains('\\') {
+        return format!("./{bin}");
+    }
+    bin.to_owned()
+}
+
+fn dst_host_flags_disabled() -> bool {
+    std::env::var("SPOCK_DST_DISABLE_HOST_FLAGS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
 fn resolve_launch(
     spec_path: &Path,
     test: &ResolvedTest,
     entry_bins: &HashMap<String, String>,
     runtime_cmds: &HashMap<String, String>,
 ) -> Result<LaunchSpec, String> {
+    let project_dir = project_root_for(spec_path);
+
     if let Some(bin) = entry_bins.get(&test.entry) {
-        return Ok(LaunchSpec { program: bin.clone(), args: test.args.clone(), cwd: None });
+        return Ok(LaunchSpec {
+            program: resolve_entry_bin_path(bin, &project_dir),
+            args: test.args.clone(),
+            cwd: None,
+        });
     }
     let env_key = format!(
         "SPOCK_ENTRY_BIN_{}",
@@ -2255,10 +2426,12 @@ fn resolve_launch(
     if let Ok(bin) = std::env::var(&env_key)
         && !bin.is_empty()
     {
-        return Ok(LaunchSpec { program: bin, args: test.args.clone(), cwd: None });
+        return Ok(LaunchSpec {
+            program: resolve_entry_bin_path(&bin, &project_dir),
+            args: test.args.clone(),
+            cwd: None,
+        });
     }
-
-    let project_dir = project_root_for(spec_path);
 
     if let Some(cmd) = runtime_cmds.get(&test.runtime) {
         let parts: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
@@ -2377,15 +2550,28 @@ fn resolve_launch(
             Ok(LaunchSpec { program: "mix".into(), args, cwd: Some(project_dir) })
         }
         "wasm" => {
+            let disable_host_flags = dst_host_flags_disabled();
             let entry_arg = resolve_entry_path(&project_dir, &test.entry);
+            if disable_host_flags && (test.entry.starts_with('-') || entry_arg.starts_with('-')) {
+                return Err(format!(
+                    "wasm test entry `{}` must not start with `-` when SPOCK_DST_DISABLE_HOST_FLAGS is enabled",
+                    test.entry
+                ));
+            }
             if let Some(plugin) = find_dst_plugin("wasm") {
                 let mut args = vec![entry_arg];
+                if disable_host_flags {
+                    args.push("--".into());
+                }
                 args.extend(test.args.iter().cloned());
                 return Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) });
             }
             // Built-in deterministic WASI DST host embedded in the `spock` binary.
             let exe = find_self_spock_binary();
             let mut args = vec!["x".into(), "dst-wasm".into(), entry_arg];
+            if disable_host_flags {
+                args.push("--".into());
+            }
             args.extend(test.args.iter().cloned());
             Ok(LaunchSpec { program: exe, args, cwd: Some(project_dir) })
         }
@@ -2822,5 +3008,26 @@ test t_beam {
                 launch.args
             );
         }
+    }
+
+    #[test]
+    fn r4_c_03_resolve_entry_bin_path_never_returns_bare_path_lookup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let local_bin = proj.join("my_entry_bin");
+        std::fs::write(&local_bin, "#!/bin/sh\n").unwrap();
+
+        // Existing relative file in project_dir resolves to explicit path containing project_dir.
+        let resolved_existing = resolve_entry_bin_path("my_entry_bin", &proj);
+        assert_eq!(PathBuf::from(&resolved_existing), local_bin);
+
+        // Non-existent bare name gets `./` prefix so Command::new never searches $PATH.
+        let resolved_missing = resolve_entry_bin_path("definitely_nonexistent_spock_bin", &proj);
+        assert_eq!(resolved_missing, "./definitely_nonexistent_spock_bin");
+
+        // Absolute path stays untouched.
+        let abs = local_bin.to_string_lossy().into_owned();
+        assert_eq!(resolve_entry_bin_path(&abs, &proj), abs);
     }
 }

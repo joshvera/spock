@@ -1905,29 +1905,64 @@ impl EngineState {
             .remove(&p.session_id)
             .ok_or_else(|| format!("unknown session `{}`", p.session_id))?;
         let matched = sess.session.matched();
-        let coverage = if sess.status == "active" && matched > 0 {
-            let behavior = sess.session.behavior().ok();
-            let trace = spock_types::trace(&sess.program, "<session>", &sess.events_ndjson).ok();
-            match (trace, behavior) {
-                (Some(t), Some(b)) => Some(TraceCoverage::of(&sess.program, &t, &b)),
-                _ => None,
+        let mut coverage: Option<TraceCoverage> = None;
+        let mut coverage_errors: Vec<String> = Vec::new();
+        let mut reconstruction_failed = false;
+
+        if sess.status == "active" {
+            if matched == 0 {
+                let empty_cov = TraceCoverage::of(&sess.program, &spock_ir::Trace::default(), &[]);
+                coverage_errors = evaluate_coverage_gates(
+                    &empty_cov,
+                    p.require_all_actions,
+                    &p.require_actions,
+                    p.require_all_fields,
+                    &p.require_fields,
+                    p.max_stutters,
+                );
+                coverage = Some(empty_cov);
+            } else {
+                let behavior = sess.session.behavior();
+                let trace = spock_types::trace(&sess.program, "<session>", &sess.events_ndjson);
+                match (trace, behavior) {
+                    (Ok(t), Ok(b)) => {
+                        let cov = TraceCoverage::of(&sess.program, &t, &b);
+                        coverage_errors = evaluate_coverage_gates(
+                            &cov,
+                            p.require_all_actions,
+                            &p.require_actions,
+                            p.require_all_fields,
+                            &p.require_fields,
+                            p.max_stutters,
+                        );
+                        coverage = Some(cov);
+                    }
+                    (trace_res, behavior_res) => {
+                        reconstruction_failed = true;
+                        let mut reasons = Vec::new();
+                        if let Err(diags) = trace_res {
+                            reasons.push(format!(
+                                "trace parse failed ({} diagnostic(s))",
+                                diags.len()
+                            ));
+                        }
+                        if let Err(err) = behavior_res {
+                            reasons.push(format!("behavior reconstruction failed: {err:?}"));
+                        }
+                        coverage_errors.push(format!(
+                            "failed to reconstruct trace/behavior for coverage: {}",
+                            reasons.join("; ")
+                        ));
+                    }
+                }
             }
-        } else {
-            None
-        };
-        let coverage_errors = coverage.as_ref().map_or_else(Vec::new, |cov| {
-            evaluate_coverage_gates(
-                cov,
-                p.require_all_actions,
-                &p.require_actions,
-                p.require_all_fields,
-                &p.require_fields,
-                p.max_stutters,
-            )
-        });
-        let passed = sess.status == "active" && coverage_errors.is_empty();
+        }
+        let passed =
+            sess.status == "active" && !reconstruction_failed && coverage_errors.is_empty();
         let status = if passed {
             "passed".to_owned()
+        } else if reconstruction_failed {
+            "error".to_owned()
         } else if !coverage_errors.is_empty() {
             "coverage_failed".to_owned()
         } else {
@@ -2142,13 +2177,18 @@ fn collect_spock_files(dir: &Path, out: &mut Vec<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !name.starts_with('.') && name != "target" && name != "node_modules" {
                 collect_spock_files(&p, out);
             }
-        } else if p.extension().and_then(|e| e.to_str()) == Some("spock") {
+        } else if (ft.is_file() || (ft.is_symlink() && p.is_file()))
+            && p.extension().and_then(|e| e.to_str()) == Some("spock")
+        {
             out.push(p);
         }
     }
@@ -2505,5 +2545,121 @@ mod tests {
         assert!(is_mutation_event(&EventKind::Create(CreateKind::File)));
         assert!(is_mutation_event(&EventKind::Modify(ModifyKind::Any)));
         assert!(is_mutation_event(&EventKind::Remove(RemoveKind::File)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r4_c_07_collect_spock_files_ignores_directory_symlink_cycles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let real = sub.join("a.spock");
+        fs::write(&real, "struct S { x: Int }\n").unwrap();
+        // Self-referencing directory symlink cycle!
+        std::os::unix::fs::symlink(tmp.path(), sub.join("cycle_parent")).unwrap();
+        std::os::unix::fs::symlink(&sub, sub.join("cycle_self")).unwrap();
+
+        let mut out = Vec::new();
+        collect_spock_files(tmp.path(), &mut out);
+        assert_eq!(out, vec![real]);
+    }
+
+    #[test]
+    fn r4_c_05_session_finish_fails_closed_on_zero_matched_and_reconstruction_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = tmp.path().join("counter.spock");
+        fs::write(
+            &spec,
+            r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action inc(self) -> S { require self.x < 2; S { x: self.x + 1 } }
+    action next(self) -> S { self.inc() }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+"#,
+        )
+        .unwrap();
+
+        let now = Instant::now();
+        let mut server = EngineState {
+            socket: tmp.path().join("unit.sock"),
+            max_memory_bytes: None,
+            started_at: now,
+            last_activity: now,
+            requests_served: 0,
+            prewarmed_count: 0,
+            next_session_id: 1,
+            next_violation_id: 1,
+            cache: HashMap::new(),
+            sessions: BTreeMap::new(),
+            violations: VecDeque::new(),
+            watched_dirs: BTreeMap::new(),
+            watcher: None,
+        };
+        let open_res = server
+            .handle_session_open(SessionOpenParams {
+                spec: spec.to_string_lossy().into_owned(),
+                model: Some("m".to_owned()),
+                root: None,
+                name: None,
+            })
+            .expect("session open");
+
+        // 1. Finishing with 0 matched events and coverage gates enabled MUST fail closed.
+        let fin = server
+            .handle_session_finish(SessionFinishParams {
+                session_id: open_res.session_id,
+                require_all_actions: true,
+                require_actions: vec!["inc".to_owned()],
+                require_all_fields: true,
+                require_fields: vec!["x".to_owned()],
+                max_stutters: None,
+            })
+            .expect("session finish");
+        assert!(!fin.passed, "enabled coverage gates with matched=0 must fail closed");
+        assert_eq!(fin.status, "coverage_failed");
+        assert!(!fin.coverage_errors.is_empty());
+        let cov = fin.coverage.expect("empty coverage summary populated");
+        assert!(cov.missing_actions.iter().any(|a| a.ends_with("inc")));
+        assert!(cov.missing_fields.iter().any(|f| f == "x"));
+
+        // 2. If matched > 0 and trace reconstruction fails, MUST record error and return passed: false.
+        let open2 = server
+            .handle_session_open(SessionOpenParams {
+                spec: spec.to_string_lossy().into_owned(),
+                model: Some("m".to_owned()),
+                root: None,
+                name: None,
+            })
+            .expect("session open 2");
+        let push = server
+            .handle_session_push(SessionPushParams {
+                session_id: open2.session_id.clone(),
+                event_json: r#"{"state":{"x":0}}"#.to_owned(),
+            })
+            .expect("session push");
+        assert!(push.accepted);
+        // Corrupt stored events_ndjson to force spock_types::trace() reconstruction failure.
+        server.sessions.get_mut(&open2.session_id).unwrap().events_ndjson =
+            "{not-valid-ndjson".to_owned();
+        let fin2 = server
+            .handle_session_finish(SessionFinishParams {
+                session_id: open2.session_id,
+                require_all_actions: false,
+                require_actions: Vec::new(),
+                require_all_fields: false,
+                require_fields: Vec::new(),
+                max_stutters: None,
+            })
+            .expect("session finish 2");
+        assert!(!fin2.passed, "reconstruction failure with matched>0 must fail closed");
+        assert_eq!(fin2.status, "error");
+        assert!(
+            fin2.coverage_errors.iter().any(|e| e.contains("failed to reconstruct")),
+            "expected reconstruction error, got {:?}",
+            fin2.coverage_errors
+        );
     }
 }

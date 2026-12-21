@@ -87,6 +87,199 @@ export function isWasmComponent(bytes: Uint8Array): boolean {
   );
 }
 
+/**
+ * Lightweight core WASM binary inspector (mirrors `dst_wasm/snapshot.rs` + passive data check).
+ * Returns `true` ONLY if the module has at most 1 memory, 0 tables, 0 element segments,
+ * 0 passive data segments (section 11 flag 1), and 0 non-exported mutable globals.
+ * Fails closed (`false`) on any invalid or unfamiliar construct so the harness re-instantiates cleanly.
+ */
+export function wasmCanReuseInPlace(bytes: Uint8Array): boolean {
+  if (!isCoreWasmModule(bytes)) return false;
+  const st = { pos: 8, end: bytes.byteLength };
+  const readLebU32 = (end: number): number | null => {
+    let result = 0;
+    let shift = 0;
+    for (let i = 0; i < 5; i++) {
+      if (st.pos >= end) return null;
+      const b = bytes[st.pos++];
+      if (i === 4 && (b & 0xf0) !== 0) return null;
+      result = (result | ((b & 0x7f) << shift)) >>> 0;
+      if ((b & 0x80) === 0) return result;
+      shift += 7;
+    }
+    return null;
+  };
+  const skipLebSigned = (end: number, maxBytes: number): boolean => {
+    for (let i = 0; i < maxBytes; i++) {
+      if (st.pos >= end) return false;
+      const b = bytes[st.pos++];
+      if ((b & 0x80) === 0) return true;
+    }
+    return false;
+  };
+  const skipValtype = (end: number): boolean => {
+    if (st.pos >= end) return false;
+    const b = bytes[st.pos++];
+    return b === 0x7f || b === 0x7e || b === 0x7d || b === 0x7c || b === 0x7b || b === 0x70 || b === 0x6f;
+  };
+  const skipLimits = (end: number): boolean => {
+    if (st.pos >= end) return false;
+    const flags = bytes[st.pos++];
+    if (flags === 0x00) return readLebU32(end) !== null;
+    if (flags === 0x01) return readLebU32(end) !== null && readLebU32(end) !== null;
+    return false;
+  };
+  const skipConstExpr = (end: number): boolean => {
+    while (st.pos < end) {
+      const op = bytes[st.pos++];
+      if (op === 0x0b) return true;
+      if (op === 0x41) {
+        if (!skipLebSigned(end, 5)) return false;
+      } else if (op === 0x42) {
+        if (!skipLebSigned(end, 10)) return false;
+      } else if (op === 0x43) {
+        st.pos += 4;
+        if (st.pos > end) return false;
+      } else if (op === 0x44) {
+        st.pos += 8;
+        if (st.pos > end) return false;
+      } else if (op === 0x23 || op === 0xd2) {
+        if (readLebU32(end) === null) return false;
+      } else if (op === 0xd0) {
+        if (!skipLebSigned(end, 5)) return false;
+      } else if (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e) {
+        // extended-const arithmetic ops take no immediates
+      } else if (op === 0xfd) {
+        const sub = readLebU32(end);
+        if (sub !== 12) return false;
+        st.pos += 16;
+        if (st.pos > end) return false;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  let tableCount = 0;
+  let memoryCount = 0;
+  let nextGlobalIdx = 0;
+  const mutableGlobals: number[] = [];
+  const exportedGlobals = new Set<number>();
+
+  while (st.pos < bytes.byteLength) {
+    const secId = bytes[st.pos++];
+    const secLen = readLebU32(bytes.byteLength);
+    if (secLen === null) return false;
+    const secEnd = st.pos + secLen;
+    if (secEnd > bytes.byteLength) return false;
+
+    if (secId === 2) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      for (let i = 0; i < count; i++) {
+        const modLen = readLebU32(secEnd);
+        if (modLen === null || st.pos + modLen > secEnd) return false;
+        st.pos += modLen;
+        const nameLen = readLebU32(secEnd);
+        if (nameLen === null || st.pos + nameLen > secEnd) return false;
+        st.pos += nameLen;
+        if (st.pos >= secEnd) return false;
+        const kind = bytes[st.pos++];
+        if (kind === 0x00) {
+          if (readLebU32(secEnd) === null) return false;
+        } else if (kind === 0x01) {
+          tableCount += 1;
+          if (!skipValtype(secEnd) || !skipLimits(secEnd)) return false;
+        } else if (kind === 0x02) {
+          memoryCount += 1;
+          if (!skipLimits(secEnd)) return false;
+        } else if (kind === 0x03) {
+          if (!skipValtype(secEnd) || st.pos >= secEnd) return false;
+          const mut = bytes[st.pos++];
+          if (mut === 0x01) mutableGlobals.push(nextGlobalIdx);
+          else if (mut !== 0x00) return false;
+          nextGlobalIdx += 1;
+        } else if (kind === 0x04) {
+          if (st.pos >= secEnd) return false;
+          st.pos += 1;
+          if (readLebU32(secEnd) === null) return false;
+        } else {
+          return false;
+        }
+      }
+    } else if (secId === 4) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      tableCount += count;
+    } else if (secId === 5) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      memoryCount += count;
+    } else if (secId === 6) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      for (let i = 0; i < count; i++) {
+        if (!skipValtype(secEnd) || st.pos >= secEnd) return false;
+        const mut = bytes[st.pos++];
+        if (mut === 0x01) mutableGlobals.push(nextGlobalIdx);
+        else if (mut !== 0x00) return false;
+        if (!skipConstExpr(secEnd)) return false;
+        nextGlobalIdx += 1;
+      }
+    } else if (secId === 7) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      for (let i = 0; i < count; i++) {
+        const nameLen = readLebU32(secEnd);
+        if (nameLen === null || st.pos + nameLen > secEnd) return false;
+        st.pos += nameLen;
+        if (st.pos >= secEnd) return false;
+        const kind = bytes[st.pos++];
+        const idx = readLebU32(secEnd);
+        if (idx === null) return false;
+        if (kind === 0x03) exportedGlobals.add(idx);
+      }
+    } else if (secId === 9) {
+      const count = readLebU32(secEnd);
+      if (count === null || count > 0) return false;
+    } else if (secId === 11) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      for (let i = 0; i < count; i++) {
+        const flags = readLebU32(secEnd);
+        if (flags === null) return false;
+        if (flags === 0) {
+          if (!skipConstExpr(secEnd)) return false;
+          const dataLen = readLebU32(secEnd);
+          if (dataLen === null || st.pos + dataLen > secEnd) return false;
+          st.pos += dataLen;
+        } else if (flags === 1) {
+          // Passive data segment (memory.init / data.drop mutates instance state).
+          return false;
+        } else if (flags === 2) {
+          const memIdx = readLebU32(secEnd);
+          if (memIdx === null || memIdx !== 0) return false;
+          if (!skipConstExpr(secEnd)) return false;
+          const dataLen = readLebU32(secEnd);
+          if (dataLen === null || st.pos + dataLen > secEnd) return false;
+          st.pos += dataLen;
+        } else {
+          return false;
+        }
+      }
+    }
+
+    st.pos = secEnd;
+  }
+
+  if (tableCount > 0 || memoryCount > 1) return false;
+  for (const idx of mutableGlobals) {
+    if (!exportedGlobals.has(idx)) return false;
+  }
+  return true;
+}
+
 export function stripSpockLineComments(src: string): string {
   let out = "";
   let inStr = false;
@@ -549,7 +742,7 @@ export default {
       const opts = {
         path: body.path || "spec.spock",
         ...(body.model ? { model: body.model } : {}),
-        text: body.json === false,
+        text: body.json !== true,
       };
       const report = check(body.source, opts);
       const outcomeKind = report && report.outcome && report.outcome.kind ? report.outcome.kind : "ok";
@@ -559,7 +752,7 @@ export default {
           : outcomeKind === "error" || outcomeKind === "limit" || outcomeKind === "out_of_memory"
             ? 150
             : 1;
-      const stdout = body.json === false && typeof report.text === "string"
+      const stdout = body.json !== true && typeof report.text === "string"
         ? report.text
         : JSON.stringify(report) + "\\n";
       return Response.json({
@@ -620,6 +813,226 @@ const ENOSYS = 52;
 const FILETYPE_CHARACTER_DEVICE = 2;
 const FILETYPE_DIRECTORY = 3;
 const FILETYPE_REGULAR_FILE = 4;
+const MAX_NET_PACKET_BYTES = 1024 * 1024;
+const MAX_NET_PACKETS_PER_NODE = 4096;
+const MAX_NET_TOTAL_BYTES = 16 * 1024 * 1024;
+const RESERVED_SPOCK_DEVS = new Set(["/dev/spock_ctl", "/dev/spock_sqlite", "/dev/spock_seed"]);
+
+function wasmCanReuseInPlace(bytes) {
+  if (
+    !bytes ||
+    bytes.byteLength < 8 ||
+    bytes[0] !== 0x00 ||
+    bytes[1] !== 0x61 ||
+    bytes[2] !== 0x73 ||
+    bytes[3] !== 0x6d ||
+    bytes[4] !== 0x01 ||
+    bytes[5] !== 0x00 ||
+    bytes[6] !== 0x00 ||
+    bytes[7] !== 0x00
+  ) {
+    return false;
+  }
+  const st = { pos: 8 };
+  const readLebU32 = (end) => {
+    let result = 0;
+    let shift = 0;
+    for (let i = 0; i < 5; i++) {
+      if (st.pos >= end) return null;
+      const b = bytes[st.pos++];
+      if (i === 4 && (b & 0xf0) !== 0) return null;
+      result = (result | ((b & 0x7f) << shift)) >>> 0;
+      if ((b & 0x80) === 0) return result;
+      shift += 7;
+    }
+    return null;
+  };
+  const skipLebSigned = (end, maxBytes) => {
+    for (let i = 0; i < maxBytes; i++) {
+      if (st.pos >= end) return false;
+      const b = bytes[st.pos++];
+      if ((b & 0x80) === 0) return true;
+    }
+    return false;
+  };
+  const skipValtype = (end) => {
+    if (st.pos >= end) return false;
+    const b = bytes[st.pos++];
+    return b === 0x7f || b === 0x7e || b === 0x7d || b === 0x7c || b === 0x7b || b === 0x70 || b === 0x6f;
+  };
+  const skipLimits = (end) => {
+    if (st.pos >= end) return false;
+    const flags = bytes[st.pos++];
+    if (flags === 0x00) return readLebU32(end) !== null;
+    if (flags === 0x01) return readLebU32(end) !== null && readLebU32(end) !== null;
+    return false;
+  };
+  const skipConstExpr = (end) => {
+    while (st.pos < end) {
+      const op = bytes[st.pos++];
+      if (op === 0x0b) return true;
+      if (op === 0x41) {
+        if (!skipLebSigned(end, 5)) return false;
+      } else if (op === 0x42) {
+        if (!skipLebSigned(end, 10)) return false;
+      } else if (op === 0x43) {
+        st.pos += 4;
+        if (st.pos > end) return false;
+      } else if (op === 0x44) {
+        st.pos += 8;
+        if (st.pos > end) return false;
+      } else if (op === 0x23 || op === 0xd2) {
+        if (readLebU32(end) === null) return false;
+      } else if (op === 0xd0) {
+        if (!skipLebSigned(end, 5)) return false;
+      } else if (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e) {
+        // extended-const ops
+      } else if (op === 0xfd) {
+        const sub = readLebU32(end);
+        if (sub !== 12) return false;
+        st.pos += 16;
+        if (st.pos > end) return false;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  let tableCount = 0;
+  let memoryCount = 0;
+  let nextGlobalIdx = 0;
+  const mutableGlobals = [];
+  const exportedGlobals = new Set();
+
+  while (st.pos < bytes.byteLength) {
+    const secId = bytes[st.pos++];
+    const secLen = readLebU32(bytes.byteLength);
+    if (secLen === null) return false;
+    const secEnd = st.pos + secLen;
+    if (secEnd > bytes.byteLength) return false;
+
+    if (secId === 2) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      for (let i = 0; i < count; i++) {
+        const modLen = readLebU32(secEnd);
+        if (modLen === null || st.pos + modLen > secEnd) return false;
+        st.pos += modLen;
+        const nameLen = readLebU32(secEnd);
+        if (nameLen === null || st.pos + nameLen > secEnd) return false;
+        st.pos += nameLen;
+        if (st.pos >= secEnd) return false;
+        const kind = bytes[st.pos++];
+        if (kind === 0x00) {
+          if (readLebU32(secEnd) === null) return false;
+        } else if (kind === 0x01) {
+          tableCount += 1;
+          if (!skipValtype(secEnd) || !skipLimits(secEnd)) return false;
+        } else if (kind === 0x02) {
+          memoryCount += 1;
+          if (!skipLimits(secEnd)) return false;
+        } else if (kind === 0x03) {
+          if (!skipValtype(secEnd) || st.pos >= secEnd) return false;
+          const mut = bytes[st.pos++];
+          if (mut === 0x01) mutableGlobals.push(nextGlobalIdx);
+          else if (mut !== 0x00) return false;
+          nextGlobalIdx += 1;
+        } else if (kind === 0x04) {
+          if (st.pos >= secEnd) return false;
+          st.pos += 1;
+          if (readLebU32(secEnd) === null) return false;
+        } else {
+          return false;
+        }
+      }
+    } else if (secId === 4) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      tableCount += count;
+    } else if (secId === 5) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      memoryCount += count;
+    } else if (secId === 6) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      for (let i = 0; i < count; i++) {
+        if (!skipValtype(secEnd) || st.pos >= secEnd) return false;
+        const mut = bytes[st.pos++];
+        if (mut === 0x01) mutableGlobals.push(nextGlobalIdx);
+        else if (mut !== 0x00) return false;
+        if (!skipConstExpr(secEnd)) return false;
+        nextGlobalIdx += 1;
+      }
+    } else if (secId === 7) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      for (let i = 0; i < count; i++) {
+        const nameLen = readLebU32(secEnd);
+        if (nameLen === null || st.pos + nameLen > secEnd) return false;
+        st.pos += nameLen;
+        if (st.pos >= secEnd) return false;
+        const kind = bytes[st.pos++];
+        const idx = readLebU32(secEnd);
+        if (idx === null) return false;
+        if (kind === 0x03) exportedGlobals.add(idx);
+      }
+    } else if (secId === 9) {
+      const count = readLebU32(secEnd);
+      if (count === null || count > 0) return false;
+    } else if (secId === 11) {
+      const count = readLebU32(secEnd);
+      if (count === null) return false;
+      for (let i = 0; i < count; i++) {
+        const flags = readLebU32(secEnd);
+        if (flags === null) return false;
+        if (flags === 0) {
+          if (!skipConstExpr(secEnd)) return false;
+          const dataLen = readLebU32(secEnd);
+          if (dataLen === null || st.pos + dataLen > secEnd) return false;
+          st.pos += dataLen;
+        } else if (flags === 1) {
+          return false;
+        } else if (flags === 2) {
+          const memIdx = readLebU32(secEnd);
+          if (memIdx === null || memIdx !== 0) return false;
+          if (!skipConstExpr(secEnd)) return false;
+          const dataLen = readLebU32(secEnd);
+          if (dataLen === null || st.pos + dataLen > secEnd) return false;
+          st.pos += dataLen;
+        } else {
+          return false;
+        }
+      }
+    }
+
+    st.pos = secEnd;
+  }
+
+  if (tableCount > 0 || memoryCount > 1) return false;
+  for (const idx of mutableGlobals) {
+    if (!exportedGlobals.has(idx)) return false;
+  }
+  return true;
+}
+
+function parseFaultsJson(raw) {
+  if (!raw || typeof raw !== "string") return {};
+  try {
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === "object" ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseFaultPct(faultsObj, key) {
+  if (!faultsObj || typeof faultsObj !== "object") return 0;
+  const v = faultsObj[key];
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return 0;
+  return Math.min(100, Math.floor(v));
+}
 
 let spockInited = false;
 function ensureSpock() {
@@ -667,11 +1080,12 @@ class VirtualFs {
     this.fds = new Map();
     this.fds.set(3, { kind: "dir", path: "/" });
     this.nextFd = 4;
-    this.failNextWrite = false;
+    this.writeErrCountdown = null;
   }
   clone() {
     const out = new VirtualFs();
     out.dirs = new Set(this.dirs);
+    out.writeErrCountdown = this.writeErrCountdown;
     for (const [p, entry] of this.files.entries()) {
       out.files.set(p, {
         dirty: entry.dirty.slice(),
@@ -691,6 +1105,7 @@ class VirtualFs {
     return "/" + parts.join("/");
   }
   powerLoss() {
+    this.writeErrCountdown = null;
     for (const [p, entry] of Array.from(this.files.entries())) {
       if (entry.durable === null) this.files.delete(p);
       else entry.dirty = entry.durable.slice();
@@ -704,6 +1119,7 @@ class VirtualFs {
 function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
   const te = new TextEncoder();
   const td = new TextDecoder();
+  const initialFaults = parseFaultsJson(faultsJson);
   const state = {
     rng: new SplitMix64(BigInt(seed)),
     vfs: initialVfs ? initialVfs.clone() : new VirtualFs(),
@@ -722,7 +1138,11 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
     stderrChunks: [],
     memory: null,
     netQueues: new Map(),
-    partitions: new Set(),
+    netQueuedBytes: 0,
+    partitionedNodes: new Set(),
+    netDropPct: parseFaultPct(initialFaults, "drop"),
+    netReorderPct: parseFaultPct(initialFaults, "reorder"),
+    netDuplicatePct: parseFaultPct(initialFaults, "duplicate"),
     enosysHit: null,
   };
 
@@ -731,11 +1151,20 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
     return { u8: new Uint8Array(buf), dv: new DataView(buf) };
   }
 
-  function resetForSeed(nextSeed, nextSteps, nextExtraArgs, nextFaultsJson, snapVfs) {
+  function resetForSeed(
+    nextSeed,
+    nextSteps,
+    nextExtraArgs,
+    nextFaultsJson,
+    snapVfs,
+    snapVirtualNs = 1000000000n,
+    snapWallOffsetNs = 0n,
+  ) {
+    const nextFaults = parseFaultsJson(nextFaultsJson);
     state.rng = new SplitMix64(BigInt(nextSeed));
     state.vfs = snapVfs ? snapVfs.clone() : new VirtualFs();
-    state.virtualNs = 1000000000n;
-    state.wallOffsetNs = 0n;
+    state.virtualNs = BigInt(snapVirtualNs);
+    state.wallOffsetNs = BigInt(snapWallOffsetNs);
     state.warpedNs = 0n;
     state.args = ["spock-dst-wasm", ...(nextExtraArgs || [])];
     state.envs[0] = "SPOCK_SEED=" + nextSeed;
@@ -744,7 +1173,11 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
     state.stdoutChunks = [];
     state.stderrChunks = [];
     state.netQueues.clear();
-    state.partitions.clear();
+    state.netQueuedBytes = 0;
+    state.partitionedNodes.clear();
+    state.netDropPct = parseFaultPct(nextFaults, "drop");
+    state.netReorderPct = parseFaultPct(nextFaults, "reorder");
+    state.netDuplicatePct = parseFaultPct(nextFaults, "duplicate");
     state.enosysHit = null;
   }
 
@@ -806,12 +1239,13 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
       }
       return ESUCCESS;
     },
-    clock_res_get(_id, resPtr) {
-      mem().dv.setBigUint64(resPtr, 1n, true);
+    clock_res_get(clockId, resPtr) {
+      if (clockId !== 0 && clockId !== 1) return EINVAL;
+      mem().dv.setBigUint64(resPtr, 1000n, true);
       return ESUCCESS;
     },
     clock_time_get(clockId, _precision, timePtr) {
-      state.virtualNs += 1000n;
+      if (clockId !== 0 && clockId !== 1) return EINVAL;
       const val =
         clockId === 0
           ? VIRTUAL_EPOCH_NS + state.virtualNs + state.wallOffsetNs
@@ -863,7 +1297,10 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
       dv.setUint32(neventsPtr, 1, true);
       return ESUCCESS;
     },
-    sched_yield: () => ESUCCESS,
+    sched_yield() {
+      state.virtualNs += 1000n;
+      return ESUCCESS;
+    },
     proc_exit(code) {
       throw new WasiExit(code);
     },
@@ -915,6 +1352,10 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
       if (!desc || desc.kind !== "dir") return EBADF;
       const { u8, dv } = mem();
       const full = state.vfs.normalize(desc.path, td.decode(u8.subarray(pathPtr, pathPtr + pathLen)));
+      if (RESERVED_SPOCK_DEVS.has(full)) {
+        state.enosysHit = "path_filestat_get(" + full + ")";
+        return ENOSYS;
+      }
       u8.fill(0, bufPtr, bufPtr + 64);
       if (state.vfs.dirs.has(full)) {
         u8[bufPtr + 16] = FILETYPE_DIRECTORY;
@@ -931,6 +1372,10 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
       if (!desc || desc.kind !== "dir") return EBADF;
       const { u8, dv } = mem();
       const full = state.vfs.normalize(desc.path, td.decode(u8.subarray(pathPtr, pathPtr + pathLen)));
+      if (RESERVED_SPOCK_DEVS.has(full)) {
+        state.enosysHit = "path_open(" + full + ")";
+        return ENOSYS;
+      }
       const creat = (oflags & 1) !== 0;
       const dir = (oflags & 2) !== 0;
       const excl = (oflags & 4) !== 0;
@@ -985,9 +1430,12 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
       }
       const desc = state.vfs.fds.get(fd);
       if (!desc || desc.kind !== "file") return EBADF;
-      if (state.vfs.failNextWrite) {
-        state.vfs.failNextWrite = false;
-        return EIO;
+      if (state.vfs.writeErrCountdown !== null) {
+        if (state.vfs.writeErrCountdown === 0) {
+          state.vfs.writeErrCountdown = null;
+          return EIO;
+        }
+        state.vfs.writeErrCountdown -= 1;
       }
       const entry = state.vfs.files.get(desc.path);
       if (!entry) return EBADF;
@@ -1128,8 +1576,9 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
       state.vfs.powerLoss();
       return 0;
     },
-    vfs_inject_write_err() {
-      state.vfs.failNextWrite = true;
+    vfs_inject_write_err(countdown) {
+      const c = countdown | 0;
+      state.vfs.writeErrCountdown = c < 0 ? null : c;
       return 0;
     },
     clock_now_ns() {
@@ -1139,38 +1588,90 @@ function createWasiRuntime(seed, steps, extraArgs, faultsJson, initialVfs) {
       state.wallOffsetNs += BigInt(deltaBig);
       return 0;
     },
+    checkpoint() {
+      throw new WasiExit(0);
+    },
     net_send(fromNode, toNode, ptr, len) {
-      if (state.partitions.has(fromNode + "->" + toNode)) return 1;
+      const from = fromNode >>> 0;
+      const to = toNode >>> 0;
+      const byteLen = len >>> 0;
+      if (byteLen > MAX_NET_PACKET_BYTES) return 0;
+      if (state.partitionedNodes.has(from) || state.partitionedNodes.has(to)) return 0;
+      if (state.netDropPct > 0 && (state.rng.nextU64() % 100n) < BigInt(state.netDropPct)) {
+        return 0;
+      }
+      const q = state.netQueues.get(to) || [];
+      if (
+        q.length >= MAX_NET_PACKETS_PER_NODE ||
+        state.netQueuedBytes + byteLen > MAX_NET_TOTAL_BYTES
+      ) {
+        return 0;
+      }
       const { u8 } = mem();
-      const q = state.netQueues.get(toNode) || [];
-      q.push({ from: fromNode, payload: u8.slice(ptr, ptr + len) });
-      state.netQueues.set(toNode, q);
-      return 0;
+      const payload = u8.slice(ptr >>> 0, (ptr >>> 0) + byteLen);
+      let baseDelay;
+      if (state.netReorderPct > 0 && (state.rng.nextU64() % 100n) < BigInt(state.netReorderPct)) {
+        baseDelay = ((state.rng.nextU64() % 20n) + 1n) * 1000000n;
+      } else {
+        baseDelay = 1000000n;
+      }
+      const wantDup =
+        state.netDuplicatePct > 0 &&
+        (state.rng.nextU64() % 100n) < BigInt(state.netDuplicatePct);
+      const dupDelay = wantDup ? ((state.rng.nextU64() % 25n) + 1n) * 1000000n : 0n;
+      const nowNs = state.virtualNs;
+      q.push({ from, payload: payload.slice(), deliverAtNs: nowNs + baseDelay });
+      state.netQueuedBytes += byteLen;
+      if (
+        wantDup &&
+        q.length < MAX_NET_PACKETS_PER_NODE &&
+        state.netQueuedBytes + byteLen <= MAX_NET_TOTAL_BYTES
+      ) {
+        q.push({ from, payload, deliverAtNs: nowNs + dupDelay });
+        state.netQueuedBytes += byteLen;
+      }
+      state.netQueues.set(to, q);
+      return 1;
     },
     net_recv(nodeId, outFromPtr, outBufPtr, outBufCap) {
-      const q = state.netQueues.get(nodeId);
+      const node = nodeId >>> 0;
+      const q = state.netQueues.get(node);
       if (!q || q.length === 0) return -1;
-      const msg = q.shift();
+      let pick = 0;
+      if (
+        state.netReorderPct > 0 &&
+        q.length > 1 &&
+        (state.rng.nextU64() % 100n) < BigInt(state.netReorderPct)
+      ) {
+        pick = Number(state.rng.nextU64() % BigInt(q.length));
+      } else {
+        let bestIdx = 0;
+        for (let i = 1; i < q.length; i++) {
+          if (q[i].deliverAtNs < q[bestIdx].deliverAtNs) {
+            bestIdx = i;
+          }
+        }
+        pick = bestIdx;
+      }
+      const msg = q.splice(pick, 1)[0];
+      state.netQueuedBytes = Math.max(0, state.netQueuedBytes - msg.payload.byteLength);
       const { u8, dv } = mem();
-      dv.setInt32(outFromPtr, msg.from, true);
-      const take = Math.min(outBufCap, msg.payload.byteLength);
-      u8.set(msg.payload.subarray(0, take), outBufPtr);
+      dv.setUint32(outFromPtr >>> 0, msg.from, true);
+      const take = Math.min(outBufCap >>> 0, msg.payload.byteLength);
+      u8.set(msg.payload.subarray(0, take), outBufPtr >>> 0);
       return take;
     },
-    net_partition(a, b, enabled) {
-      const k1 = a + "->" + b;
-      const k2 = b + "->" + a;
-      if (enabled) {
-        state.partitions.add(k1);
-        state.partitions.add(k2);
+    net_partition(node, isolated) {
+      const n = node >>> 0;
+      if (isolated !== 0) {
+        state.partitionedNodes.add(n);
       } else {
-        state.partitions.delete(k1);
-        state.partitions.delete(k2);
+        state.partitionedNodes.delete(n);
       }
       return 0;
     },
     net_pending(nodeId) {
-      const q = state.netQueues.get(nodeId);
+      const q = state.netQueues.get(nodeId >>> 0);
       return q ? q.length : 0;
     },
   };
@@ -1214,6 +1715,8 @@ function createWarmSnapshot(steps, extraArgs, faultsJson, configKey) {
     memSnap,
     globalSnaps,
     vfsSnap: rt.state.vfs.clone(),
+    virtualNs: rt.state.virtualNs,
+    wallOffsetNs: rt.state.wallOffsetNs,
     enosysHit: rt.state.enosysHit,
   };
 }
@@ -1254,7 +1757,7 @@ export default {
       const extraArgs = Array.isArray(req.args) ? req.args : [];
       const faultsJson = req.faults ? JSON.stringify(req.faults) : "{}";
       const wasmHash = String(req.wasm_hash ?? "");
-      const configKey = JSON.stringify({ wasmHash, args: extraArgs, faults: faultsJson });
+      const configKey = JSON.stringify({ wasmHash, steps, args: extraArgs, faults: faultsJson });
       const specSource = String(req.spec_source ?? "");
       const specPath = String(req.spec_path ?? "spec.spock");
       const testName = String(req.test_name ?? "test");
@@ -1265,6 +1768,28 @@ export default {
       const exportsList = WebAssembly.Module.exports(targetModule);
       const hasSpockRun = exportsList.some((e) => e.name === "spock_run" && e.kind === "function");
 
+      let canReuseInPlace = false;
+      if (req.wasm_bytes instanceof Uint8Array) {
+        canReuseInPlace = wasmCanReuseInPlace(req.wasm_bytes);
+      } else if (Array.isArray(req.wasm_bytes)) {
+        canReuseInPlace = wasmCanReuseInPlace(new Uint8Array(req.wasm_bytes));
+      } else if (typeof req.can_reuse_in_place === "boolean") {
+        canReuseInPlace = req.can_reuse_in_place;
+      }
+      if (canReuseInPlace) {
+        const importsList = WebAssembly.Module.imports(targetModule);
+        let memCount = 0;
+        for (const imp of importsList) {
+          if (imp.kind === "table") canReuseInPlace = false;
+          if (imp.kind === "memory") memCount += 1;
+        }
+        for (const exp of exportsList) {
+          if (exp.kind === "table") canReuseInPlace = false;
+          if (exp.kind === "memory") memCount += 1;
+        }
+        if (memCount > 1) canReuseInPlace = false;
+      }
+
       let seedsRun = 0;
       let failedSeed = null;
       let actual = "ok";
@@ -1274,7 +1799,7 @@ export default {
       let missingActionsSet = null;
       let missingFieldsSet = null;
 
-      if (hasSpockRun && (!warmSnap || warmSnap.configKey !== configKey)) {
+      if (hasSpockRun && canReuseInPlace && (!warmSnap || warmSnap.configKey !== configKey)) {
         warmSnap = createWarmSnapshot(steps, extraArgs, faultsJson, configKey);
         if (warmSnap.enosysHit !== null) {
           const hit = warmSnap.enosysHit;
@@ -1295,21 +1820,42 @@ export default {
         let exitCode = 0;
         let enosysHit = null;
 
-        if (hasSpockRun) {
+        if (hasSpockRun && canReuseInPlace) {
           if (
             !warmSnap ||
             warmSnap.configKey !== configKey ||
             warmSnap.rt.state.memory.buffer.byteLength !== warmSnap.memSnap.byteLength
           ) {
             warmSnap = createWarmSnapshot(steps, extraArgs, faultsJson, configKey);
+            if (warmSnap.enosysHit !== null) {
+              const hit = warmSnap.enosysHit;
+              warmSnap = null;
+              return Response.json(
+                {
+                  tier1_promotable: true,
+                  error: "unsupported WASI syscall ENOSYS: " + hit,
+                },
+                { status: 500 },
+              );
+            }
           }
           new Uint8Array(warmSnap.rt.state.memory.buffer).set(warmSnap.memSnap);
           for (const [g, val] of warmSnap.globalSnaps) g.value = val;
-          warmSnap.rt.resetForSeed(seed, steps, extraArgs, faultsJson, warmSnap.vfsSnap);
+          warmSnap.rt.resetForSeed(
+            seed,
+            steps,
+            extraArgs,
+            faultsJson,
+            warmSnap.vfsSnap,
+            warmSnap.virtualNs,
+            warmSnap.wallOffsetNs,
+          );
+          let exitedViaWasi = false;
           try {
             warmSnap.instance.exports.spock_run(BigInt(seed), BigInt(steps));
           } catch (err) {
             if (err instanceof WasiExit) {
+              exitedViaWasi = true;
               exitCode = err.code;
             } else {
               warmSnap = null;
@@ -1319,12 +1865,52 @@ export default {
           outText = warmSnap.rt.stdoutText();
           errText = warmSnap.rt.stderrText();
           enosysHit = warmSnap.rt.state.enosysHit;
-          // Invalidate warmSnap if linear memory grew or execution exited non-zero so the next seed re-instantiates cleanly.
+          // Invalidate warmSnap on ANY WasiExit (including exit code 0) or if linear memory grew
+          // so stack/unwind/memory state can never leak across seeds.
           if (
+            exitedViaWasi ||
             exitCode !== 0 ||
             warmSnap.rt.state.memory.buffer.byteLength !== warmSnap.memSnap.byteLength
           ) {
             warmSnap = null;
+          }
+        } else if (hasSpockRun) {
+          // Module cannot be safely reused in-place (non-exported mutable globals, tables,
+          // multi-memory, or passive data segments): re-instantiate cleanly per seed.
+          warmSnap = null;
+          const rt = createWasiRuntime(0, steps, extraArgs, faultsJson, null);
+          const instance = new WebAssembly.Instance(targetModule, rt.imports);
+          rt.state.memory = instance.exports.memory;
+          try {
+            if (typeof instance.exports._initialize === "function") instance.exports._initialize();
+            else if (typeof instance.exports._start === "function") instance.exports._start();
+          } catch (err) {
+            if (!(err instanceof WasiExit) || err.code !== 0) throw err;
+          }
+          if (rt.state.enosysHit !== null) {
+            enosysHit = rt.state.enosysHit;
+          } else {
+            const bootVfs = rt.state.vfs.clone();
+            const bootVirtualNs = rt.state.virtualNs;
+            const bootWallOffsetNs = rt.state.wallOffsetNs;
+            rt.resetForSeed(
+              seed,
+              steps,
+              extraArgs,
+              faultsJson,
+              bootVfs,
+              bootVirtualNs,
+              bootWallOffsetNs,
+            );
+            try {
+              instance.exports.spock_run(BigInt(seed), BigInt(steps));
+            } catch (err) {
+              if (err instanceof WasiExit) exitCode = err.code;
+              else throw err;
+            }
+            outText = rt.stdoutText();
+            errText = rt.stderrText();
+            enosysHit = rt.state.enosysHit;
           }
         } else {
           const rt = createWasiRuntime(seed, steps, extraArgs, faultsJson, null);
@@ -1489,7 +2075,7 @@ export async function runCheckInTier1Dynamic(
           source: specSource,
           path: specPath,
           model: body.model,
-          json: body.json !== false,
+          json: body.json === true,
         }),
       }),
     );
@@ -1607,6 +2193,7 @@ export async function runDstShardInTier1Dynamic(
           args: input.testConfig.args,
           faults: input.testConfig.faults,
           wasm_hash: input.wasmHash,
+          can_reuse_in_place: wasmCanReuseInPlace(input.wasmBytes),
           spec_source: input.specSource,
           spec_path: input.specPath,
           test_name: input.testName,

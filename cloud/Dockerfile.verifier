@@ -63,11 +63,12 @@ RUN ln -sf /opt/zig/zig /usr/local/bin/zig \
 RUN useradd --system --uid 10002 --create-home verifier \
  && groupadd --system --gid 10003 sandbox \
  && useradd --system --uid 10003 --gid 10003 --no-create-home --home-dir /nonexistent sandbox \
- && mkdir -p /opt/spock-verifier /var/cache/spock-artifacts /tmp/spock-verify /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl \
+ && mkdir -p /opt/spock-verifier /var/cache/spock-artifacts /tmp/spock-verify /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl /run/lock \
  && chown root:root /opt/spock-verifier /var/cache/spock-artifacts /tmp/spock-verify /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl \
  && chmod 0755 /opt/spock-verifier \
  && chmod 0711 /tmp/spock-verify \
- && chmod 0700 /var/cache/spock-artifacts /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl
+ && chmod 0700 /var/cache/spock-artifacts /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl \
+ && chmod 0755 /run/lock
 
 COPY --chmod=0644 runner/verifier.mjs /opt/spock-verifier/verifier.mjs
 

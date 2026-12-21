@@ -121,6 +121,18 @@ impl SpockMcpServer {
         }
     }
 
+    fn reject_output_symlink(target: &Path, label: &str) -> Result<(), String> {
+        if let Ok(meta) = fs::symlink_metadata(target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "{label} `{}` is a symlink; refusing to write through symlink",
+                target.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// Resolves a writable output file path (which may not exist yet) and verifies its parent
     /// directory remains contained within `workspace_root` when containment is enabled.
     fn resolve_output_path(&self, raw: &str, label: &str) -> Result<PathBuf, String> {
@@ -152,7 +164,9 @@ impl SpockMcpServer {
                 root.display()
             ));
         }
-        Ok(canon_parent.join(file_name))
+        let target = canon_parent.join(file_name);
+        Self::reject_output_symlink(&target, label)?;
+        Ok(target)
     }
 
     fn require_session_id(id: &str) -> Result<String, String> {
@@ -947,7 +961,11 @@ impl SpockMcpServer {
             None => match &self.workspace_root {
                 Some(root) => {
                     let spec_dir = root.join("spec");
-                    if spec_dir.exists() { vec![spec_dir] } else { vec![root.as_ref().clone()] }
+                    if fs::symlink_metadata(&spec_dir).is_ok() {
+                        vec![self.resolve_path("spec", "path")?]
+                    } else {
+                        vec![root.as_ref().clone()]
+                    }
                 }
                 None => Vec::new(),
             },
@@ -957,6 +975,7 @@ impl SpockMcpServer {
             args.filter.as_deref(),
             args.runtime.as_deref(),
             args.mode.as_deref(),
+            false,
             false,
         )?;
         let listed: Vec<crate::test_cmd::ListedTest> =
@@ -1066,8 +1085,8 @@ impl SpockMcpServer {
             cmd.arg(resolved);
         } else if let Some(root) = &self.workspace_root {
             let spec_dir = root.join("spec");
-            if spec_dir.exists() {
-                cmd.arg(spec_dir);
+            if fs::symlink_metadata(&spec_dir).is_ok() {
+                cmd.arg(self.resolve_path("spec", "path")?);
             } else {
                 cmd.arg(root.as_ref());
             }
@@ -1226,7 +1245,11 @@ impl SpockMcpServer {
             if let Some(cfg_src) = &exported.cfg {
                 let cfg_path = match &args.cfg_output {
                     Some(c) => self.resolve_output_path(c, "cfg_output")?,
-                    None => out_path.with_extension("cfg"),
+                    None => {
+                        let derived = out_path.with_extension("cfg");
+                        Self::reject_output_symlink(&derived, "cfg_output")?;
+                        derived
+                    }
                 };
                 fs::write(&cfg_path, cfg_src)
                     .map_err(|e| format!("write `{}`: {e}", cfg_path.display()))?;

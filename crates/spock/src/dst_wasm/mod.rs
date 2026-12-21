@@ -556,11 +556,17 @@ fn read_u16(mem: &[u8], ptr: u32) -> Result<u16> {
     Ok(u16::from_le_bytes(bytes))
 }
 
-fn read_str(mem: &[u8], ptr: u32, len: u32) -> Result<String> {
+fn read_str(mem: &[u8], ptr: u32, len: u32) -> Result<std::result::Result<String, i32>> {
     let start = ptr as usize;
     let end = start.checked_add(len as usize).context("str overflow")?;
-    let bytes = mem.get(start..end).context("str oob")?;
-    Ok(String::from_utf8_lossy(bytes).into_owned())
+    if end > mem.len() {
+        bail!("str oob");
+    }
+    if (len as usize) > vfs::MAX_PATH_BYTES {
+        return Ok(Err(vfs::ENAMETOOLONG));
+    }
+    let bytes = &mem[start..end];
+    Ok(Ok(String::from_utf8_lossy(bytes).into_owned()))
 }
 
 fn write_filestat(mem: &mut [u8], ptr: u32, filetype: u8, size: u64, mtime_ns: u64) -> Result<()> {
@@ -923,7 +929,10 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          opened_fd_ptr: u32|
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
-            let rel_path = read_str(mem.data(&caller), path_ptr, path_len)?;
+            let rel_path = match read_str(mem.data(&caller), path_ptr, path_len)? {
+                Ok(s) => s,
+                Err(errno) => return Ok(errno),
+            };
             if let Ok(resolved) = caller.data().vfs.resolve_path(dirfd, &rel_path) {
                 if resolved == SQLITE_DEV_PATH {
                     write_u32(mem.data_mut(&mut caller), opened_fd_ptr, SQLITE_DEV_FD as u32)?;
@@ -1383,7 +1392,10 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          stat_ptr: u32|
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
-            let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
+            let rel = match read_str(mem.data(&caller), path_ptr, path_len)? {
+                Ok(s) => s,
+                Err(errno) => return Ok(errno),
+            };
             if let Ok(resolved) = caller.data().vfs.resolve_path(dirfd, &rel)
                 && (resolved == SQLITE_DEV_PATH
                     || resolved == WARM_DEV_PATH
@@ -1417,7 +1429,10 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          path_len: u32|
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
-            let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
+            let rel = match read_str(mem.data(&caller), path_ptr, path_len)? {
+                Ok(s) => s,
+                Err(errno) => return Ok(errno),
+            };
             let now = caller.data().wall_now_ns();
             Ok(caller.data_mut().vfs.create_dir(dirfd, &rel, now))
         },
@@ -1432,7 +1447,10 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          path_len: u32|
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
-            let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
+            let rel = match read_str(mem.data(&caller), path_ptr, path_len)? {
+                Ok(s) => s,
+                Err(errno) => return Ok(errno),
+            };
             Ok(caller.data_mut().vfs.unlink_file(dirfd, &rel))
         },
     )?;
@@ -1446,7 +1464,10 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          path_len: u32|
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
-            let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
+            let rel = match read_str(mem.data(&caller), path_ptr, path_len)? {
+                Ok(s) => s,
+                Err(errno) => return Ok(errno),
+            };
             Ok(caller.data_mut().vfs.remove_dir(dirfd, &rel))
         },
     )?;
@@ -1463,8 +1484,14 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          new_len: u32|
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
-            let old_rel = read_str(mem.data(&caller), old_ptr, old_len)?;
-            let new_rel = read_str(mem.data(&caller), new_ptr, new_len)?;
+            let old_rel = match read_str(mem.data(&caller), old_ptr, old_len)? {
+                Ok(s) => s,
+                Err(errno) => return Ok(errno),
+            };
+            let new_rel = match read_str(mem.data(&caller), new_ptr, new_len)? {
+                Ok(s) => s,
+                Err(errno) => return Ok(errno),
+            };
             Ok(caller.data_mut().vfs.rename(old_dirfd, &old_rel, new_dirfd, &new_rel))
         },
     )?;
@@ -1877,23 +1904,67 @@ impl HostFlags {
     }
 }
 
+fn parse_disable_host_flags(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("1" | "true"))
+}
+
+fn host_flags_disabled() -> bool {
+    parse_disable_host_flags(std::env::var("SPOCK_DST_DISABLE_HOST_FLAGS").ok().as_deref())
+}
+
+fn is_disabled_host_flag(arg: &str) -> bool {
+    matches!(arg, "--vfs-dir" | "--vfs-mount" | "--precompile" | "--snapshot-save" | "--bench")
+        || arg.starts_with("--vfs-dir=")
+        || arg.starts_with("--vfs-mount=")
+}
+
+fn validate_wasm_path_arg(path: &str, disable_host_flags: bool) -> Result<()> {
+    if disable_host_flags {
+        if is_disabled_host_flag(path) {
+            bail!("host flag `{path}` is disabled by SPOCK_DST_DISABLE_HOST_FLAGS");
+        }
+        if path.starts_with('-') {
+            bail!(
+                "wasm path `{path}` cannot start with '-' when SPOCK_DST_DISABLE_HOST_FLAGS is enabled"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Extract host-side `--vfs-dir=<path>`, `--vfs-mount=<host>:<guest>`, and `--warm` flags from argv,
 /// preloading them into a Copy-on-Write `VirtualFs` (for WASI P1) and recording read-only
 /// preopen dirs (for WASI P2 components).
 fn parse_host_flags(raw_args: &[String], skip_vfs_preload: bool) -> Result<HostFlags> {
+    let env_vfs_dir = std::env::var("SPOCK_VFS_DIR").ok();
+    parse_host_flags_with_policy(
+        raw_args,
+        skip_vfs_preload,
+        host_flags_disabled(),
+        env_vfs_dir.as_deref(),
+    )
+}
+
+fn parse_host_flags_with_policy(
+    raw_args: &[String],
+    skip_vfs_preload: bool,
+    disable_host_flags: bool,
+    env_vfs_dir: Option<&str>,
+) -> Result<HostFlags> {
     let mut vfs = VirtualFs::new();
     let mut preopen_dirs = Vec::new();
     let mut guest_args = Vec::with_capacity(raw_args.len());
     let mut has_mounts = false;
     let mut warm = false;
 
-    if let Ok(env_dir) = std::env::var("SPOCK_VFS_DIR")
+    if !disable_host_flags
+        && let Some(env_dir) = env_vfs_dir
         && !env_dir.is_empty()
     {
         if !skip_vfs_preload {
-            vfs.mount_host_dir(Path::new(&env_dir), "/")?;
+            vfs.mount_host_dir(Path::new(env_dir), "/")?;
         }
-        preopen_dirs.push((PathBuf::from(&env_dir), "/".to_owned()));
+        preopen_dirs.push((PathBuf::from(env_dir), "/".to_owned()));
         has_mounts = true;
     }
 
@@ -1903,6 +1974,9 @@ fn parse_host_flags(raw_args: &[String], skip_vfs_preload: bool) -> Result<HostF
         if arg == "--" {
             guest_args.extend_from_slice(&raw_args[i + 1..]);
             break;
+        }
+        if disable_host_flags && is_disabled_host_flag(arg) {
+            bail!("host flag `{arg}` is disabled by SPOCK_DST_DISABLE_HOST_FLAGS");
         }
         if arg == "--warm" {
             warm = true;
@@ -2358,12 +2432,14 @@ fn default_steps() -> u64 {
 }
 
 pub fn run(argv: Vec<String>) -> Result<()> {
-    if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
+    let disable_host_flags = host_flags_disabled();
+    if argv.is_empty() || (!disable_host_flags && (argv[0] == "--help" || argv[0] == "-h")) {
         eprintln!(
             "Usage:\n  spock x dst-wasm <MODULE.wasm> [GUEST_ARGS...]          (spock test worker mode)\n  spock x dst-wasm --bench <MODULE.wasm> <SEEDS> [STEPS]  (standalone benchmark)"
         );
         return Ok(());
     }
+    validate_wasm_path_arg(&argv[0], disable_host_flags)?;
 
     let config = build_p1_config();
     let engine = Engine::new(&config)?;
@@ -2547,6 +2623,13 @@ pub fn run(argv: Vec<String>) -> Result<()> {
             }
         };
 
+        if let Some(entry) = req.entry.as_deref()
+            && let Err(e) = validate_wasm_path_arg(entry, disable_host_flags)
+        {
+            writeln!(stdout, "{}", json!({ "__spock_error": format!("{e:#}") }))?;
+            stdout.flush()?;
+            continue;
+        }
         let wasm_path =
             req.entry.as_deref().map(PathBuf::from).unwrap_or_else(|| default_wasm.clone());
         let is_default_wasm = wasm_path == default_wasm;
@@ -2869,7 +2952,8 @@ mod tests {
         assert_eq!(&pbuf, b"world");
         assert_eq!(fs.stat_fd(fd).unwrap().1, 11);
         assert_eq!(fs.stat_path(ROOT_FD, "/data/wal.log").unwrap().1, 11);
-        assert_eq!(fs.total_bytes(), 11);
+        // Key lengths ("/" = 1, "/data" = 5, "/data/wal.log" = 13) + 11 data bytes = 30.
+        assert_eq!(fs.total_bytes(), 30);
         assert_eq!(fs.dirty_file_count(), 1);
 
         // fsync commits durable layer; subsequent unsynced write is reverted by power_loss
@@ -4051,5 +4135,437 @@ mod tests {
             .err()
             .expect("SnapshotRunner with SPOCK_WASI_SNAPSHOT must return an error");
         assert!(err.to_string().contains("SPOCK_WASI_SNAPSHOT"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Round-4 Regression Tests (R4-B-01 .. R4-B-05, R4-B-09)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn r4_b_09_disable_host_flags_blocks_flags_env_and_dash_paths() {
+        assert!(parse_disable_host_flags(Some("1")));
+        assert!(parse_disable_host_flags(Some("true")));
+        assert!(parse_disable_host_flags(Some(" TRUE ")));
+        assert!(!parse_disable_host_flags(None));
+        assert!(!parse_disable_host_flags(Some("")));
+        assert!(!parse_disable_host_flags(Some("0")));
+        assert!(!parse_disable_host_flags(Some("false")));
+
+        let tmp = TestTempDir::new("r4-b-09");
+        fs::write(tmp.path().join("secret.txt"), b"host").unwrap();
+        let tmp_str = tmp.path().display().to_string();
+
+        // When disabled, SPOCK_VFS_DIR is ignored and no host files are mounted.
+        let flags = parse_host_flags_with_policy(
+            &["guest1".to_owned(), "--".to_owned(), "--vfs-dir=/etc".to_owned()],
+            false,
+            true,
+            Some(&tmp_str),
+        )
+        .expect("guest args and ignored SPOCK_VFS_DIR should succeed");
+        assert!(flags.preopen_dirs.is_empty());
+        assert!(flags.vfs.stat_path(ROOT_FD, "/secret.txt").is_err());
+        assert_eq!(flags.guest_args, vec!["guest1", "--vfs-dir=/etc"]);
+
+        // Every disallowed host flag before `--` is rejected.
+        for bad_argv in [
+            vec![format!("--vfs-dir={tmp_str}")],
+            vec!["--vfs-dir".to_owned(), tmp_str.clone()],
+            vec!["--vfs-dir".to_owned()],
+            vec![format!("--vfs-mount={tmp_str}:/mnt")],
+            vec!["--vfs-mount".to_owned()],
+            vec!["--precompile".to_owned()],
+            vec!["--snapshot-save".to_owned()],
+            vec!["--bench".to_owned()],
+        ] {
+            assert!(
+                parse_host_flags_with_policy(&bad_argv, true, true, None).is_err(),
+                "expected {bad_argv:?} to be rejected when host flags disabled"
+            );
+        }
+
+        // `wasm_path` / worker `entry` starting with `-` is rejected when disabled.
+        for bad_path in [
+            "--precompile",
+            "--snapshot-save",
+            "--bench",
+            "--vfs-dir=/etc",
+            "--vfs-mount=/tmp:/mnt",
+            "--help",
+            "-h",
+            "-malicious.wasm",
+            "-",
+        ] {
+            assert!(
+                validate_wasm_path_arg(bad_path, true).is_err(),
+                "expected {bad_path:?} to be rejected"
+            );
+        }
+        assert!(validate_wasm_path_arg("app.wasm", true).is_ok());
+        assert!(validate_wasm_path_arg("./dir/app.wasm", true).is_ok());
+        assert!(validate_wasm_path_arg("/abs/app.wasm", true).is_ok());
+
+        // When NOT disabled, SPOCK_VFS_DIR and `-`-prefixed paths behave normally.
+        assert!(validate_wasm_path_arg("-weird.wasm", false).is_ok());
+        let enabled = parse_host_flags_with_policy(&[], false, false, Some(&tmp_str)).unwrap();
+        assert_eq!(enabled.vfs.stat_path(ROOT_FD, "/secret.txt").unwrap().1, 4);
+    }
+
+    #[test]
+    fn r4_b_01_sqlite_current_time_timediff_and_localtime_rejection() {
+        let mut dev_a = SqliteDev::new_seeded(99);
+        let mut dev_b = SqliteDev::new_seeded(99);
+        let t0 = VIRTUAL_EPOCH_NS + 5_500_000_000; // 2025-01-01 00:00:05.500
+        dev_a.set_wall_ns(t0);
+        dev_b.set_wall_ns(t0);
+
+        let dba = sqlite_rpc(&mut dev_a, json!({"op": "open"}))["db"].as_u64().unwrap();
+        let dbb = sqlite_rpc(&mut dev_b, json!({"op": "open"}))["db"].as_u64().unwrap();
+
+        let sql = "SELECT CURRENT_TIMESTAMP, CURRENT_DATE, CURRENT_TIME";
+        let ra = sqlite_rpc(&mut dev_a, json!({"op": "exec", "db": dba, "sql": sql}));
+        let rb = sqlite_rpc(&mut dev_b, json!({"op": "exec", "db": dbb, "sql": sql}));
+        assert_eq!(ra["ok"], json!(true), "current_* query failed: {ra}");
+        assert_eq!(ra["rows"], rb["rows"]);
+        assert_eq!(ra["rows"][0], json!(["2025-01-01 00:00:05", "2025-01-01", "00:00:05"]));
+
+        // Works inside table DEFAULT CURRENT_TIMESTAMP under trusted_schema = OFF.
+        assert_eq!(
+            sqlite_rpc(
+                &mut dev_a,
+                json!({
+                    "op": "exec_batch",
+                    "db": dba,
+                    "sql": "CREATE TABLE ev(id INT, ts TEXT DEFAULT CURRENT_TIMESTAMP); INSERT INTO ev(id) VALUES (1);"
+                })
+            )["ok"],
+            json!(true)
+        );
+        let def_res =
+            sqlite_rpc(&mut dev_a, json!({"op": "exec", "db": dba, "sql": "SELECT ts FROM ev"}));
+        assert_eq!(def_res["rows"][0][0], json!("2025-01-01 00:00:05"));
+
+        // Advance virtual clock by 60 seconds and verify `timediff` replaces `'now'` in both args 0 and 1.
+        dev_a.set_wall_ns(t0 + 60_000_000_000); // 2025-01-01 00:01:05.500
+        let td = sqlite_rpc(
+            &mut dev_a,
+            json!({
+                "op": "exec",
+                "db": dba,
+                "sql": "SELECT CURRENT_TIMESTAMP, timediff('now', '2025-01-01 00:00:05.500'), timediff('2025-01-01 00:02:05.500', 'now'), timediff('now', 'now')"
+            }),
+        );
+        assert_eq!(td["ok"], json!(true), "timediff failed: {td}");
+        assert_eq!(
+            td["rows"][0],
+            json!([
+                "2025-01-01 00:01:05",
+                "+0000-00-00 00:01:00.000",
+                "+0000-00-00 00:01:00.000",
+                "+0000-00-00 00:00:00.000"
+            ])
+        );
+
+        // `localtime` modifier must be rejected across all datetime functions.
+        for bad_sql in [
+            "SELECT datetime('now', 'localtime')",
+            "SELECT date('2025-01-01', 'LOCALTIME')",
+            "SELECT time('12:00:00', ' localtime ')",
+            "SELECT strftime('%H:%M', 'now', 'localtime')",
+            "SELECT unixepoch('2025-01-01 00:00:00', 'localtime')",
+            "SELECT julianday('now', '+1 hour', 'localtime')",
+        ] {
+            let res = sqlite_rpc(&mut dev_a, json!({"op": "exec", "db": dba, "sql": bad_sql}));
+            assert_eq!(res["ok"], json!(false), "{bad_sql} must reject localtime: {res}");
+        }
+    }
+
+    #[test]
+    fn r4_b_02_sqlite_udf_cap_shared_helper_and_shared_progress() {
+        let mut dev = SqliteDev::new_seeded(42);
+        dev.set_wall_ns(VIRTUAL_EPOCH_NS + 10_000_000_000);
+        let db1 = sqlite_rpc(&mut dev, json!({"op": "open"}))["db"].as_u64().unwrap();
+        let db2 = sqlite_rpc(&mut dev, json!({"op": "open"}))["db"].as_u64().unwrap();
+
+        // Register 3 UDFs on db1 and verify they all reuse the single shared helper Connection.
+        assert_eq!(
+            sqlite_rpc(
+                &mut dev,
+                json!({
+                    "op": "create_sql_function",
+                    "db": db1,
+                    "name": "burn",
+                    "argc": 1,
+                    "sql": "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < ?1) SELECT SUM(x) FROM c"
+                })
+            )["ok"],
+            json!(true)
+        );
+        assert_eq!(
+            sqlite_rpc(
+                &mut dev,
+                json!({
+                    "op": "create_sql_function",
+                    "db": db1,
+                    "name": "double_it",
+                    "argc": 1,
+                    "sql": "SELECT ?1 * 2"
+                })
+            )["ok"],
+            json!(true)
+        );
+        assert_eq!(
+            sqlite_rpc(
+                &mut dev,
+                json!({
+                    "op": "create_sql_function",
+                    "db": db1,
+                    "name": "udf_now",
+                    "argc": 0,
+                    "sql": "SELECT datetime('now')"
+                })
+            )["ok"],
+            json!(true)
+        );
+
+        let r1 = sqlite_rpc(&mut dev, json!({"op": "exec", "db": db1, "sql": "SELECT burn(10)"}));
+        assert_eq!(r1["rows"][0][0], json!(55));
+        let helper_ptr_1 = dev.udf_helper_ptr(db1 as u32).expect("helper initialized");
+
+        let r2 = sqlite_rpc(
+            &mut dev,
+            json!({"op": "exec", "db": db1, "sql": "SELECT double_it(21), udf_now()"}),
+        );
+        assert_eq!(r2["ok"], json!(true), "udf call failed: {r2}");
+        assert_eq!(r2["rows"][0][0], json!(42));
+        assert_eq!(r2["rows"][0][1], json!("2025-01-01 00:00:10"));
+        let helper_ptr_2 = dev.udf_helper_ptr(db1 as u32).expect("helper still initialized");
+        assert_eq!(
+            helper_ptr_1, helper_ptr_2,
+            "all UDFs on a ManagedConn must share a single helper Connection"
+        );
+
+        // Single call `burn(5000)` succeeds under MAX_SQLITE_VM_STEPS,
+        // but calling it 200 times in one parent query must accumulate into the SHARED
+        // ProgressState (never resetting inside UDF callbacks) and abort!
+        let single =
+            sqlite_rpc(&mut dev, json!({"op": "exec", "db": db1, "sql": "SELECT burn(5000)"}));
+        assert_eq!(single["ok"], json!(true), "single burn(5000) should succeed: {single}");
+
+        let nested_dos = sqlite_rpc(
+            &mut dev,
+            json!({
+                "op": "exec",
+                "db": db1,
+                "sql": "WITH RECURSIVE o(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM o WHERE i < 200) SELECT SUM(burn(5000 + i)) FROM o"
+            }),
+        );
+        assert_eq!(
+            nested_dos["ok"],
+            json!(false),
+            "nested UDF loop must hit shared ProgressState limit and abort"
+        );
+
+        // Top-level exec resets ProgressState so subsequent normal queries still work.
+        let after =
+            sqlite_rpc(&mut dev, json!({"op": "exec", "db": db1, "sql": "SELECT burn(10)"}));
+        assert_eq!(after["ok"], json!(true));
+        assert_eq!(after["rows"][0][0], json!(55));
+
+        // Total UDF cap (MAX_SQLITE_UDFS = 64) enforced across the entire SqliteDev.
+        for i in 3..sqlite_dev::MAX_SQLITE_UDFS {
+            let target_db = if i % 2 == 0 { db1 } else { db2 };
+            let res = sqlite_rpc(
+                &mut dev,
+                json!({
+                    "op": "create_sql_function",
+                    "db": target_db,
+                    "name": format!("f_{i}"),
+                    "argc": 1,
+                    "sql": "SELECT ?1"
+                }),
+            );
+            assert_eq!(res["ok"], json!(true), "udf {i} should succeed: {res}");
+        }
+        let over_cap = sqlite_rpc(
+            &mut dev,
+            json!({
+                "op": "create_sql_function",
+                "db": db2,
+                "name": "one_too_many",
+                "argc": 1,
+                "sql": "SELECT ?1"
+            }),
+        );
+        assert_eq!(over_cap["ok"], json!(false), "UDF beyond MAX_SQLITE_UDFS must be rejected");
+    }
+
+    #[test]
+    fn r4_b_03_vfs_durable_key_accounting_node_cap_and_path_limit() {
+        use vfs::*;
+
+        let mut fs = VirtualFs::new();
+        assert_eq!(fs.total_bytes(), 1); // "/" key length = 1
+
+        let fd = fs.path_open(ROOT_FD, "a.bin", OFLAGS_CREAT, 0, 1).unwrap();
+        assert_eq!(fs.fd_write(fd, &[7u8; 100], 2), Ok(100));
+        // "/" (1) + "/a.bin" (6) + dirty_data (100) = 107.
+        assert_eq!(fs.total_bytes(), 107);
+
+        // After fsync, dirty_data and durable_data share the same Arc: must NOT double-count.
+        assert_eq!(fs.fd_sync(fd), ESUCCESS);
+        assert_eq!(fs.total_bytes(), 107);
+
+        // CoW split quota check: overwriting a synced 100-byte file duplicates the buffer (+100 -> 207).
+        fs.max_bytes = Some(150);
+        assert_eq!(fs.fd_pwrite(fd, 0, b"x", 3), Err(ENOSPC));
+        fs.max_bytes = Some(DEFAULT_MAX_BYTES);
+
+        // Overwriting now splits dirty_data from durable_data: both 100-byte buffers are counted (207).
+        assert_eq!(fs.fd_pwrite(fd, 0, b"x", 4), Ok(1));
+        assert_eq!(fs.total_bytes(), 207);
+
+        // Unlinking clears dirty_data, but durable_data (100 bytes) + keys (7) remain counted (107).
+        assert_eq!(fs.unlink_file(ROOT_FD, "a.bin"), ESUCCESS);
+        assert_eq!(fs.total_bytes(), 107);
+
+        // MAX_PATH_BYTES enforced in `read_str` and all VFS path ops.
+        let overlong = "a".repeat(MAX_PATH_BYTES + 1);
+        let mem = vec![b'a'; MAX_PATH_BYTES + 16];
+        assert_eq!(read_str(&mem, 0, (MAX_PATH_BYTES + 1) as u32).unwrap(), Err(ENAMETOOLONG));
+        assert_eq!(fs.resolve_path(ROOT_FD, &overlong), Err(ENAMETOOLONG));
+        assert_eq!(fs.path_open(ROOT_FD, &overlong, OFLAGS_CREAT, 0, 5), Err(ENAMETOOLONG));
+        assert_eq!(fs.create_dir(ROOT_FD, &overlong, 5), ENAMETOOLONG);
+        assert_eq!(fs.unlink_file(ROOT_FD, &overlong), ENAMETOOLONG);
+        assert_eq!(fs.remove_dir(ROOT_FD, &overlong), ENAMETOOLONG);
+        assert_eq!(fs.rename(ROOT_FD, "a.bin", ROOT_FD, &overlong), ENAMETOOLONG);
+
+        // MAX_VFS_NODES enforced on path_open, create_dir, and rename.
+        let mut cap_fs = VirtualFs::new();
+        let existing_fd = cap_fs.path_open(ROOT_FD, "src", OFLAGS_CREAT, 0, 1).unwrap();
+        let _ = cap_fs.fd_close(existing_fd);
+        let template = cap_fs.nodes.get("/src").unwrap().clone();
+        for i in 0..(MAX_VFS_NODES - cap_fs.nodes.len()) {
+            cap_fs.nodes.insert(format!("/n{i}"), template.clone());
+        }
+        assert_eq!(cap_fs.nodes.len(), MAX_VFS_NODES);
+        assert_eq!(cap_fs.path_open(ROOT_FD, "overflow", OFLAGS_CREAT, 0, 2), Err(ENOSPC));
+        assert_eq!(cap_fs.create_dir(ROOT_FD, "overflow_dir", 2), ENOSPC);
+        assert_eq!(cap_fs.rename(ROOT_FD, "src", ROOT_FD, "overflow_dst"), ENOSPC);
+    }
+
+    #[test]
+    fn r4_b_04_snapshot_rejects_in_place_reuse_for_passive_or_malformed_data_section() {
+        let config = build_p1_config();
+        let engine = Engine::new(&config).unwrap();
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        register_deterministic_wasi(&mut linker).unwrap();
+        register_spock_dst_extensions(&mut linker).unwrap();
+
+        let make_base = || {
+            let mut w = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+            push_wasm_section(&mut w, 1, &[1, 0x60, 2, 0x7e, 0x7e, 0]);
+            push_wasm_section(&mut w, 3, &[1, 0]);
+            push_wasm_section(&mut w, 5, &[1, 0x00, 1]);
+            let mut exp = vec![2];
+            exp.push(b"memory".len() as u8);
+            exp.extend_from_slice(b"memory");
+            exp.extend_from_slice(&[0x02, 0x00]);
+            exp.push(b"spock_run".len() as u8);
+            exp.extend_from_slice(b"spock_run");
+            exp.extend_from_slice(&[0x00, 0x00]);
+            push_wasm_section(&mut w, 7, &exp);
+            w
+        };
+
+        // 1. Active data segment (flags == 0x00): safe to reuse in-place.
+        let mut active_wasm = make_base();
+        push_wasm_section(&mut active_wasm, 10, &[1, 2, 0x00, 0x0b]);
+        // Section 11: 1 active segment at i32.const 0, 2 bytes "ok".
+        push_wasm_section(&mut active_wasm, 11, &[1, 0x00, 0x41, 0x00, 0x0b, 2, b'o', b'k']);
+        let active_mod = Module::new(&engine, &active_wasm).unwrap();
+        assert!(snapshot::module_can_reuse_in_place(&active_mod, Some(&active_wasm)));
+
+        // 2. Passive data segment (flags == 0x01) with `memory.init` + `data.drop`:
+        //    must return `false` and cleanly re-instantiate so seed 1 does NOT trap!
+        let mut passive_wasm = make_base();
+        // Section 12 (DataCount = 1) must precede Section 10 (Code) for bulk-memory validation.
+        push_wasm_section(&mut passive_wasm, 12, &[1]);
+        // Body: memory.init seg=0 mem=0 (dest=0, src=0, len=2); data.drop seg=0; end
+        let body = [
+            0x00, // 0 locals
+            0x41, 0x00, // i32.const 0 (dest)
+            0x41, 0x00, // i32.const 0 (src)
+            0x41, 0x02, // i32.const 2 (len)
+            0xfc, 0x08, 0x00, 0x00, // memory.init 0 0
+            0xfc, 0x09, 0x00, // data.drop 0
+            0x0b, // end
+        ];
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        push_wasm_section(&mut passive_wasm, 10, &code);
+        // Section 11: 1 passive segment (flags = 0x01), 2 bytes "hi".
+        push_wasm_section(&mut passive_wasm, 11, &[1, 0x01, 2, b'h', b'i']);
+
+        let passive_mod = Module::new(&engine, &passive_wasm).unwrap();
+        assert!(!snapshot::module_can_reuse_in_place(&passive_mod, Some(&passive_wasm)));
+
+        let mut runner = SnapshotRunner::try_new_with_bytes(
+            &engine,
+            &linker,
+            &passive_mod,
+            Some(&passive_wasm),
+            &[],
+            &VirtualFs::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!runner.can_reuse_in_place());
+        let faults = BTreeMap::new();
+        assert_eq!(runner.run_seed(0, 1, &faults, &[]).unwrap().exit_code, 0);
+        assert_eq!(runner.run_seed(1, 1, &faults, &[]).unwrap().exit_code, 0);
+
+        // 3. Malformed section 11 (unknown flags / truncated) conservatively returns `false`.
+        let mut bad_flags_wasm = make_base();
+        push_wasm_section(&mut bad_flags_wasm, 10, &[1, 2, 0x00, 0x0b]);
+        push_wasm_section(&mut bad_flags_wasm, 11, &[1, 0x03, 0x00]);
+        assert!(!snapshot::module_can_reuse_in_place(&active_mod, Some(&bad_flags_wasm)));
+
+        let mut trunc_data_wasm = make_base();
+        push_wasm_section(&mut trunc_data_wasm, 10, &[1, 2, 0x00, 0x0b]);
+        push_wasm_section(&mut trunc_data_wasm, 11, &[1, 0x00, 0x41, 0x00, 0x0b, 10, b'x']);
+        assert!(!snapshot::module_can_reuse_in_place(&active_mod, Some(&trunc_data_wasm)));
+    }
+
+    #[test]
+    fn r4_b_05_vfs_rename_regular_file_updates_open_fds() {
+        use vfs::*;
+
+        let mut fs = VirtualFs::new();
+        let fd1 = fs.path_open(ROOT_FD, "a.txt", OFLAGS_CREAT, 0, 1).unwrap();
+        assert_eq!(fs.fd_write(fd1, b"hello", 2), Ok(5));
+        assert_eq!(fs.fd_seek(fd1, 0, WHENCE_SET), Ok(0));
+        let fd2 = fs.path_open(ROOT_FD, "a.txt", 0, FDFLAGS_APPEND, 3).unwrap();
+        let fd_other = fs.path_open(ROOT_FD, "other.txt", OFLAGS_CREAT, 0, 4).unwrap();
+        assert_eq!(fs.fd_write(fd_other, b"stay", 5), Ok(4));
+
+        assert_eq!(fs.rename(ROOT_FD, "a.txt", ROOT_FD, "b.txt"), ESUCCESS);
+        assert!(fs.stat_path(ROOT_FD, "a.txt").is_err());
+
+        // Both open FDs for `a.txt` now track `b.txt`, while `other.txt` is untouched.
+        let mut buf = [0u8; 16];
+        assert_eq!(fs.fd_read(fd1, &mut buf), Ok(5));
+        assert_eq!(&buf[..5], b"hello");
+        assert_eq!(fs.fd_write(fd2, b" world", 6), Ok(6));
+        assert_eq!(fs.stat_fd(fd1).unwrap().1, 11);
+        assert_eq!(fs.stat_path(ROOT_FD, "b.txt").unwrap().1, 11);
+        assert_eq!(fs.fd_sync(fd1), ESUCCESS);
+
+        // After power loss, durable `b.txt` persists with `"hello world"`.
+        fs.power_loss();
+        let fd_after = fs.path_open(ROOT_FD, "b.txt", 0, 0, 7).unwrap();
+        let mut after = [0u8; 16];
+        assert_eq!(fs.fd_read(fd_after, &mut after), Ok(11));
+        assert_eq!(&after[..11], b"hello world");
     }
 }

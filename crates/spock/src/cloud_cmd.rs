@@ -2221,26 +2221,38 @@ fn run_findings(cmd: FindingsCommand) -> ExitCode {
                 }
             }
 
-            let payload = serde_json::json!({
-                "repo": repo,
-                "base_sha": base_sha,
-                "bug_slug": bug_slug,
-                "title": title,
-                "severity": severity,
-                "ecosystem": ecosystem,
-                "visibility": visibility,
-                "repro_cmd": repro_cmd,
-                "suite_cmd": suite_cmd,
-                "repro_patch": repro_text,
-                "fix_patch": fix_text,
-                "report_md": report_text,
-                "repo_artifact_hash": repo_artifact_hash,
-                "vendor_artifact_hash": vendor_artifact_hash,
-                "spock_seed": seed,
-                "spock_replay_cmd": replay_cmd,
-                "force": force,
-                "verify_now": verify,
-            });
+            let mut payload_map = serde_json::Map::new();
+            payload_map.insert("repo".to_owned(), serde_json::json!(repo));
+            payload_map.insert("base_sha".to_owned(), serde_json::json!(base_sha));
+            payload_map.insert("bug_slug".to_owned(), serde_json::json!(bug_slug));
+            payload_map.insert("title".to_owned(), serde_json::json!(title));
+            payload_map.insert("severity".to_owned(), serde_json::json!(severity));
+            payload_map.insert("ecosystem".to_owned(), serde_json::json!(ecosystem));
+            payload_map.insert("visibility".to_owned(), serde_json::json!(visibility));
+            payload_map.insert("repro_cmd".to_owned(), serde_json::json!(repro_cmd));
+            if let Some(cmd) = suite_cmd {
+                payload_map.insert("suite_cmd".to_owned(), serde_json::json!(cmd));
+            }
+            payload_map.insert("repro_patch".to_owned(), serde_json::json!(repro_text));
+            payload_map.insert("fix_patch".to_owned(), serde_json::json!(fix_text));
+            if let Some(md) = report_text {
+                payload_map.insert("report_md".to_owned(), serde_json::json!(md));
+            }
+            if let Some(hash) = repo_artifact_hash {
+                payload_map.insert("repo_artifact_hash".to_owned(), serde_json::json!(hash));
+            }
+            if let Some(hash) = vendor_artifact_hash {
+                payload_map.insert("vendor_artifact_hash".to_owned(), serde_json::json!(hash));
+            }
+            if let Some(s) = seed {
+                payload_map.insert("spock_seed".to_owned(), serde_json::json!(s));
+            }
+            if let Some(rc) = replay_cmd {
+                payload_map.insert("spock_replay_cmd".to_owned(), serde_json::json!(rc));
+            }
+            payload_map.insert("force".to_owned(), serde_json::json!(force));
+            payload_map.insert("verify_now".to_owned(), serde_json::json!(verify));
+            let payload = serde_json::Value::Object(payload_map);
             match client.post_json("/v1/findings", &payload) {
                 Ok(val) => {
                     if json {
@@ -2273,7 +2285,11 @@ fn run_findings(cmd: FindingsCommand) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let payload = serde_json::json!({ "instance_type": instance_type });
+            let mut payload_map = serde_json::Map::new();
+            if let Some(it) = instance_type {
+                payload_map.insert("instance_type".to_owned(), serde_json::json!(it));
+            }
+            let payload = serde_json::Value::Object(payload_map);
             match client.post_json(&format!("/v1/findings/{encoded_id}/verify"), &payload) {
                 Ok(val) => {
                     if json {
@@ -2306,7 +2322,12 @@ fn run_findings(cmd: FindingsCommand) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let payload = serde_json::json!({ "status": status, "pr_url": pr_url });
+            let mut payload_map = serde_json::Map::new();
+            payload_map.insert("status".to_owned(), serde_json::json!(status));
+            if let Some(url) = pr_url {
+                payload_map.insert("pr_url".to_owned(), serde_json::json!(url));
+            }
+            let payload = serde_json::Value::Object(payload_map);
             match client.patch_json(&format!("/v1/findings/{encoded_id}"), &payload) {
                 Ok(val) => {
                     if json {
@@ -3239,9 +3260,50 @@ pub(crate) fn collect_test_artifacts(
     entry_bins: &std::collections::HashMap<String, String>,
     root: Option<&Path>,
 ) -> Result<CollectedTestArtifacts, String> {
+    if let Some(bad) = has_sensitive_component(spec_path) {
+        return Err(format!(
+            "refusing to upload sensitive path '{}' (matched '{bad}') to spock cloud",
+            spec_path.display()
+        ));
+    }
     let abs_spec = canonical_or_abs(spec_path)?;
+    if let Some(bad) = has_sensitive_component(&abs_spec) {
+        return Err(format!(
+            "refusing to upload sensitive path '{}' (resolved to '{}', matched '{bad}') to spock cloud",
+            spec_path.display(),
+            abs_spec.display()
+        ));
+    }
     let abs_project = canonical_or_abs(project_dir)?;
     let cwd = std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
+    if fs::symlink_metadata(spec_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let canon_spec = fs::canonicalize(spec_path).map_err(|e| {
+            format!("refusing broken or unreadable symlink '{}': {e}", spec_path.display())
+        })?;
+        let parent = spec_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canon_parent = fs::canonicalize(parent)
+            .map_err(|e| format!("failed to canonicalize '{}': {e}", parent.display()))?;
+        let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        if !canon_spec.starts_with(&canon_parent) {
+            return Err(format!(
+                "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
+                spec_path.display(),
+                canon_spec.display(),
+                canon_parent.display(),
+            ));
+        }
+        if !spec_path.is_absolute() && !canon_spec.starts_with(&canon_cwd) {
+            return Err(format!(
+                "refusing out-of-root symlink '{}' -> '{}' outside '{}'",
+                spec_path.display(),
+                canon_spec.display(),
+                canon_cwd.display(),
+            ));
+        }
+    }
 
     let mut disk_files: BTreeMap<PathBuf, &'static str> = BTreeMap::new();
     let mut bundle_dirs: Vec<PathBuf> = Vec::new();
@@ -3382,7 +3444,13 @@ pub(crate) fn collect_test_artifacts(
     };
 
     // Include the test entry file (e.g. `.wasm`, `.js`, `.py`, binary).
-    let entry_kind = if runtime == "wasm" { "wasm" } else { "file" };
+    let entry_kind = if runtime == "wasm" {
+        "wasm"
+    } else if runtime == "exec" {
+        "exec"
+    } else {
+        "file"
+    };
     register_candidate(Path::new(entry), entry_kind, false)?;
 
     // Auto-collect host files & directories referenced in test `args` (e.g. `--vfs-dir=...`,
@@ -4498,5 +4566,119 @@ mod tests {
             !root_collected.artifacts.iter().any(|a| a.rel_path == "spock.toml"),
             "must not synthesize spock.toml when spec is already in project root"
         );
+    }
+
+    #[test]
+    fn r4_c_01_collect_test_artifacts_checks_spec_sensitive_and_symlink_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(proj.join("spec")).unwrap();
+        fs::create_dir_all(proj.join(".ssh")).unwrap();
+
+        // 1. Sensitive component directly in `spec_path` must be rejected.
+        let sens_spec = proj.join(".ssh/a.spock");
+        fs::write(&sens_spec, "struct S { x: Int }\n").unwrap();
+        let err = collect_test_artifacts(
+            &sens_spec,
+            &proj,
+            "sim",
+            "exec",
+            &[],
+            &[],
+            &HashMap::new(),
+            None,
+        )
+        .err()
+        .expect("sensitive spec_path must be rejected");
+        assert!(err.contains("sensitive path"), "unexpected err: {err}");
+
+        // 2. Symlink `spec_path` escaping its canonical parent must be rejected with out-of-root symlink error.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let outside_spec = outside.join("real.spock");
+            fs::write(&outside_spec, "struct S { x: Int }\n").unwrap();
+            let link_spec = proj.join("spec/escape.spock");
+            std::os::unix::fs::symlink(&outside_spec, &link_spec).unwrap();
+            let err = collect_test_artifacts(
+                &link_spec,
+                &outside,
+                "sim",
+                "exec",
+                &[],
+                &[],
+                &HashMap::new(),
+                None,
+            )
+            .err()
+            .expect("escaping spec symlink must be rejected");
+            assert!(err.contains("out-of-root symlink"), "unexpected err: {err}");
+
+            // 3. Symlink `spec_path` resolving to a sensitive file inside parent must also be rejected.
+            let secret_in_spec = proj.join("spec/.env");
+            fs::write(&secret_in_spec, "SECRET=1\n").unwrap();
+            let link_sens = proj.join("spec/harmless.spock");
+            std::os::unix::fs::symlink(&secret_in_spec, &link_sens).unwrap();
+            let err2 = collect_test_artifacts(
+                &link_sens,
+                &proj,
+                "sim",
+                "exec",
+                &[],
+                &[],
+                &HashMap::new(),
+                None,
+            )
+            .err()
+            .expect("symlink spec_path to sensitive file must be rejected");
+            assert!(err2.contains("sensitive path"), "unexpected err: {err2}");
+        }
+    }
+
+    #[test]
+    fn r4_d_03_collect_test_artifacts_marks_exec_entry_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let spec = proj.join("a.spock");
+        fs::write(&spec, "struct S { x: Int }\n").unwrap();
+        fs::write(proj.join("my_worker"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(proj.join("app.wasm"), b"\0asm").unwrap();
+        fs::write(proj.join("app.js"), "export function run() {}\n").unwrap();
+
+        let exec_col = collect_test_artifacts(
+            &spec,
+            &proj,
+            "my_worker",
+            "exec",
+            &[],
+            &[],
+            &HashMap::new(),
+            None,
+        )
+        .unwrap();
+        let exec_art = exec_col.artifacts.iter().find(|a| a.rel_path == "my_worker").unwrap();
+        assert_eq!(exec_art.kind, "exec");
+
+        let wasm_col = collect_test_artifacts(
+            &spec,
+            &proj,
+            "app.wasm",
+            "wasm",
+            &[],
+            &[],
+            &HashMap::new(),
+            None,
+        )
+        .unwrap();
+        let wasm_art = wasm_col.artifacts.iter().find(|a| a.rel_path == "app.wasm").unwrap();
+        assert_eq!(wasm_art.kind, "wasm");
+
+        let js_col =
+            collect_test_artifacts(&spec, &proj, "app.js", "js", &[], &[], &HashMap::new(), None)
+                .unwrap();
+        let js_art = js_col.artifacts.iter().find(|a| a.rel_path == "app.js").unwrap();
+        assert_eq!(js_art.kind, "file");
     }
 }

@@ -51,16 +51,23 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --system --uid 10001 --create-home spock \
- && mkdir -p /opt/spock-runner /var/cache/spock-artifacts /var/cache/spock-snapshots /tmp/spock-jobs \
- && chown root:root /opt/spock-runner \
+ && groupadd --system --gid 10003 sandbox \
+ && useradd --system --uid 10003 --gid 10003 --no-create-home --home-dir /nonexistent sandbox \
+ && mkdir -p /opt/spock-runner /var/cache/spock-artifacts /var/cache/spock-snapshots /var/cache/spock-snapshots/.cwasm-trusted /tmp/spock-jobs /run/lock \
+ && chown root:root /opt/spock-runner /var/cache/spock-artifacts /var/cache/spock-snapshots /var/cache/spock-snapshots/.cwasm-trusted /tmp/spock-jobs \
  && chmod 0755 /opt/spock-runner \
- && chown -R spock:spock /var/cache/spock-artifacts /var/cache/spock-snapshots /tmp/spock-jobs
+ && chmod 0700 /var/cache/spock-artifacts /var/cache/spock-snapshots /var/cache/spock-snapshots/.cwasm-trusted \
+ && chmod 0711 /tmp/spock-jobs \
+ && chmod 0755 /run/lock
 
 COPY --from=builder-cli /usr/local/bin/spock /usr/local/bin/spock
 COPY --from=builder-dst /usr/local/bin/spock-dst-wasm /usr/local/bin/spock-dst-wasm
 COPY --chmod=0644 cloud/runner/server.mjs /opt/spock-runner/server.mjs
 
-USER spock
+# Controller runs as root solely to drop privileges to unprivileged `sandbox` (10003:10003)
+# for every untrusted subprocess (`spock`, `spock-dst-wasm`), keeping ARTIFACT_DIR, SNAPSHOT_DIR,
+# and CWASM_DIR (0700 root:root) unreadable/unwritable by untrusted code.
+USER root
 WORKDIR /tmp/spock-jobs
 
 ENV PORT=8080 \
@@ -68,7 +75,9 @@ ENV PORT=8080 \
     SPOCK_DST_WASM_BIN=/usr/local/bin/spock-dst-wasm \
     SPOCK_ARTIFACT_DIR=/var/cache/spock-artifacts \
     SPOCK_SNAPSHOT_DIR=/var/cache/spock-snapshots \
-    SPOCK_WORK_DIR=/tmp/spock-jobs
+    SPOCK_WORK_DIR=/tmp/spock-jobs \
+    SPOCK_SANDBOX_UID=10003 \
+    SPOCK_SANDBOX_GID=10003
 
 EXPOSE 8080
 

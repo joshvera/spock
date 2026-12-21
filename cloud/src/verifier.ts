@@ -21,11 +21,17 @@ function normalizeDiffPath(raw: string): string | null {
   const trimmed = raw.trim().replace(/^"|"$/g, "");
   if (trimmed === "/dev/null") return null;
   const stripped = trimmed.replace(/^[ab]\//, "");
-  if (!stripped || stripped.startsWith("/") || stripped.includes("\0")) {
+  if (
+    !stripped ||
+    stripped.startsWith("/") ||
+    stripped.endsWith("/") ||
+    stripped.includes("\0") ||
+    stripped.includes("\\")
+  ) {
     return "__INVALID__:" + raw;
   }
   const parts = stripped.split("/");
-  if (parts.some((p) => p === ".." || p === ".git")) {
+  if (parts.some((p) => p.length === 0 || p === "." || p === ".." || p.toLowerCase() === ".git")) {
     return "__INVALID__:" + raw;
   }
   return stripped;
@@ -179,9 +185,9 @@ export function validateTwoCommitPatches(
   reproPatch: string,
   fixPatch: string,
   reproCmd: string,
-  suiteCmd?: string,
-  lintCmd?: string,
-  dstVerifyCmd?: string,
+  suiteCmd?: string | null,
+  lintCmd?: string | null,
+  dstVerifyCmd?: string | null,
 ): PatchPolicyResult {
   if (typeof reproPatch !== "string" || !reproPatch.trim()) {
     return { ok: false, reason: "01-repro.patch must be non-empty" };
@@ -198,14 +204,29 @@ export function validateTwoCommitPatches(
   if (typeof reproCmd !== "string" || !reproCmd.trim() || reproCmd.length > MAX_CMD_LENGTH) {
     return { ok: false, reason: `repro_cmd must be 1..${MAX_CMD_LENGTH} characters` };
   }
-  if (suiteCmd !== undefined && suiteCmd.length > MAX_CMD_LENGTH) {
-    return { ok: false, reason: `suite_cmd exceeds ${MAX_CMD_LENGTH} characters` };
+  if (suiteCmd !== undefined && suiteCmd !== null) {
+    if (typeof suiteCmd !== "string") {
+      return { ok: false, reason: "suite_cmd must be a string" };
+    }
+    if (suiteCmd.length > MAX_CMD_LENGTH) {
+      return { ok: false, reason: `suite_cmd exceeds ${MAX_CMD_LENGTH} characters` };
+    }
   }
-  if (lintCmd !== undefined && lintCmd.length > MAX_CMD_LENGTH) {
-    return { ok: false, reason: `lint_cmd exceeds ${MAX_CMD_LENGTH} characters` };
+  if (lintCmd !== undefined && lintCmd !== null) {
+    if (typeof lintCmd !== "string") {
+      return { ok: false, reason: "lint_cmd must be a string" };
+    }
+    if (lintCmd.length > MAX_CMD_LENGTH) {
+      return { ok: false, reason: `lint_cmd exceeds ${MAX_CMD_LENGTH} characters` };
+    }
   }
-  if (dstVerifyCmd !== undefined && dstVerifyCmd.length > MAX_CMD_LENGTH) {
-    return { ok: false, reason: `dst_verify_cmd exceeds ${MAX_CMD_LENGTH} characters` };
+  if (dstVerifyCmd !== undefined && dstVerifyCmd !== null) {
+    if (typeof dstVerifyCmd !== "string") {
+      return { ok: false, reason: "dst_verify_cmd must be a string" };
+    }
+    if (dstVerifyCmd.length > MAX_CMD_LENGTH) {
+      return { ok: false, reason: `dst_verify_cmd exceeds ${MAX_CMD_LENGTH} characters` };
+    }
   }
 
   const repro = parseUnifiedDiff(reproPatch);

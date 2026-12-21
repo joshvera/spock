@@ -791,13 +791,14 @@ impl GossipTable {
             && let Ok(saved) = serde_json::from_str::<PersistedPeers>(&raw)
         {
             if saved.incarnation >= self_rec.incarnation {
-                self_rec.incarnation = saved.incarnation + 1;
+                self_rec.incarnation = saved.incarnation.saturating_add(1);
             }
             for mut p in saved.peers {
                 if table.peers.len() + 1 >= MAX_GOSSIP_PEERS {
                     break;
                 }
                 if p.node_id != self_rec.node_id
+                    && p.incarnation != u64::MAX
                     && is_valid_node_id(&p.node_id)
                     && let Ok(valid_url) = validate_peer_url(&p.url)
                 {
@@ -845,7 +846,7 @@ impl GossipTable {
                 && me.drained != d
             {
                 me.drained = d;
-                me.incarnation += 1;
+                me.incarnation = me.incarnation.saturating_add(1);
             }
         }
     }
@@ -863,7 +864,10 @@ impl GossipTable {
     pub fn merge(&mut self, incoming: &[PeerRecord], now: u64) -> bool {
         let mut changed = false;
         for rec in incoming {
-            if rec.incarnation == 0 || !is_valid_node_id(&rec.node_id) {
+            if rec.incarnation == 0
+                || rec.incarnation == u64::MAX
+                || !is_valid_node_id(&rec.node_id)
+            {
                 continue;
             }
             let Ok(norm_url) = validate_peer_url(&rec.url) else {
@@ -883,7 +887,7 @@ impl GossipTable {
                     && rec.status != PeerStatus::Alive
                     && rec.incarnation >= me.incarnation
                 {
-                    me.incarnation = rec.incarnation + 1;
+                    me.incarnation = rec.incarnation.saturating_add(1);
                     me.status = PeerStatus::Alive;
                     me.last_seen_ms = now;
                     me.telemetry.updated_at_ms = now;
@@ -936,7 +940,11 @@ impl GossipTable {
 
     /// Record a direct successful contact with `sender` (always promotes to Alive at latest incarnation).
     pub fn mark_direct_contact(&mut self, sender: &PeerRecord, now: u64) -> bool {
-        if sender.node_id == self.self_id || !is_valid_node_id(&sender.node_id) {
+        if sender.node_id == self.self_id
+            || sender.incarnation == 0
+            || sender.incarnation == u64::MAX
+            || !is_valid_node_id(&sender.node_id)
+        {
             return false;
         }
         let Ok(norm_url) = validate_peer_url(&sender.url) else {
@@ -1557,20 +1565,17 @@ pub fn spawn_mesh_server(opts: MeshOptions) -> Result<MeshHandle, String> {
                 break;
             }
             let Ok(stream) = stream else { continue };
-            let cur = accept_state.active_conns.fetch_add(1, Ordering::SeqCst);
-            if cur >= MAX_HTTP_CONNS {
-                accept_state.active_conns.fetch_sub(1, Ordering::SeqCst);
+            let Some(conn_guard) = ActiveConnGuard::try_acquire(&accept_state) else {
                 let _ = write_http_json(
                     stream,
                     503,
                     &json!({ "error": "too many concurrent mesh connections" }),
                 );
                 continue;
-            }
-            let st = Arc::clone(&accept_state);
-            thread::spawn(move || {
-                let _ = handle_connection(stream, &st);
-                st.active_conns.fetch_sub(1, Ordering::SeqCst);
+            };
+            let _ = thread::Builder::new().spawn(move || {
+                let _conn_guard = conn_guard;
+                let _ = handle_connection(stream, &_conn_guard.state);
             });
         }
     });
@@ -1745,6 +1750,8 @@ struct ExecCmdRequest {
     #[serde(default)]
     max_distinct: Option<u64>,
     #[serde(default)]
+    max_memory: Option<String>,
+    #[serde(default)]
     symbolic: bool,
     #[serde(default)]
     depth: Option<usize>,
@@ -1760,6 +1767,8 @@ struct ExecCmdRequest {
     no_por: bool,
     #[serde(default)]
     exact: bool,
+    #[serde(default)]
+    auto_symmetry: bool,
     #[serde(default)]
     no_vacuity: bool,
     #[serde(default)]
@@ -2228,6 +2237,22 @@ fn validate_exec_cmd_request(req: &ExecCmdRequest) -> Result<(), String> {
     if req.command == "check" && req.symbolic && (req.exact || req.no_coi || req.no_por) {
         return Err("`symbolic` cannot be combined with `exact`, `no_coi`, or `no_por`".to_owned());
     }
+    if req.auto_symmetry && (req.exact || req.symbolic) {
+        return Err("`auto_symmetry` cannot be combined with `exact` or `symbolic`".to_owned());
+    }
+    if let Some(ref mm) = req.max_memory {
+        if mm.chars().any(char::is_control) {
+            return Err("invalid control character in `max_memory`".to_owned());
+        }
+        let trimmed = mm.trim();
+        if !trimmed.is_empty() {
+            if trimmed.starts_with('-') {
+                return Err(format!("invalid `max_memory` value '{trimmed}'"));
+            }
+            spock_engine::memory::parse_size(trimmed)
+                .map_err(|e| format!("invalid `max_memory` '{trimmed}': {e}"))?;
+        }
+    }
     if let Some(ref m) = req.model
         && m.contains('\0')
     {
@@ -2249,6 +2274,28 @@ fn route_internal_exec_cmd(stream: TcpStream, body: &[u8], state: &MeshState) ->
     match execute_cmd_locally(state, &req, None) {
         Ok(val) => write_http_json(stream, 200, &val),
         Err(e) => write_http_json(stream, 400, &json!({ "error": e })),
+    }
+}
+
+struct ActiveConnGuard {
+    state: Arc<MeshState>,
+}
+
+impl ActiveConnGuard {
+    fn try_acquire(state: &Arc<MeshState>) -> Option<Self> {
+        let cur = state.active_conns.fetch_add(1, Ordering::SeqCst);
+        if cur >= MAX_HTTP_CONNS {
+            state.active_conns.fetch_sub(1, Ordering::SeqCst);
+            None
+        } else {
+            Some(Self { state: Arc::clone(state) })
+        }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.state.active_conns.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -2337,7 +2384,7 @@ fn execute_shard_locally(
     if let Some(ref name) = req.test_name
         && !name.is_empty()
     {
-        args.push(format!("--filter={name}"));
+        args.push(format!("--test={name}"));
     }
     if req.single_seed && req.seed_end == req.seed_start + 1 {
         args.push("--seed".to_owned());
@@ -2359,9 +2406,9 @@ fn execute_shard_locally(
     }
     for eb in &req.entry_bins {
         if let Some((name, rel)) = eb.split_once('=') {
-            let _ = safe_join(work.path(), rel)?;
+            let abs = safe_join(work.path(), rel)?;
             args.push("--entry-bin".to_owned());
-            args.push(format!("{name}={rel}"));
+            args.push(format!("{name}={}", abs.to_string_lossy()));
         }
     }
 
@@ -2493,6 +2540,12 @@ fn execute_cmd_locally(
             args.push("--max-distinct".to_owned());
             args.push(max_distinct.to_string());
         }
+        if let Some(ref max_memory) = req.max_memory
+            && !max_memory.trim().is_empty()
+        {
+            args.push("--max-memory".to_owned());
+            args.push(max_memory.trim().to_owned());
+        }
         if req.symbolic {
             args.push("--symbolic".to_owned());
         }
@@ -2508,6 +2561,9 @@ fn execute_cmd_locally(
         }
         if req.exact {
             args.push("--exact".to_owned());
+        }
+        if req.auto_symmetry {
+            args.push("--auto-symmetry".to_owned());
         }
     } else if req.command == "prove" {
         if req.no_vacuity {
@@ -2751,12 +2807,17 @@ fn terminate_child_group(child: &mut Child, pid: i32) {
 }
 
 fn is_semantic_shard_failure(shard: &ShardResponse) -> bool {
-    if let Some(ref res) = shard.result {
-        let has_failed_seed = res.get("failed_seed").and_then(Value::as_u64).is_some();
-        let actual = res.get("actual").and_then(Value::as_str).unwrap_or("");
-        return has_failed_seed && actual != "ok" && actual != "coverage";
+    match shard.result.as_ref() {
+        Some(res) => {
+            let actual = res.get("actual").and_then(Value::as_str).unwrap_or("");
+            if actual == "error" {
+                return true;
+            }
+            let has_failed_seed = res.get("failed_seed").and_then(Value::as_u64).is_some();
+            has_failed_seed && actual != "ok" && actual != "coverage"
+        }
+        None => shard.exit_code != 0,
     }
-    false
 }
 
 // ---------------------------------------------------------------------------
@@ -3505,9 +3566,16 @@ fn aggregate_shard_results(
     let parsed: Vec<&Value> = shards.iter().filter_map(|s| s.result.as_ref()).collect();
     if parsed.is_empty() {
         let first = &shards[0];
+        let detail = if !first.stderr.trim().is_empty() {
+            first.stderr.trim().to_owned()
+        } else {
+            format!("shard exited with code {} without JSON result", first.exit_code)
+        };
         return json!({
             "passed": false,
-            "status": if first.exit_code == 0 { "pass" } else { "error" },
+            "actual": "error",
+            "status": "error",
+            "detail": detail,
             "error": first.stderr,
         });
     }
@@ -3515,6 +3583,7 @@ fn aggregate_shard_results(
     let mut total_steps: u64 = 0;
     let mut has_total_steps = false;
     let mut semantic_failures: Vec<(u64, &Value)> = Vec::new();
+    let mut pre_seed_error: Option<&Value> = None;
     let mut other_non_coverage_fail: Option<&Value> = None;
 
     for r in &parsed {
@@ -3525,7 +3594,12 @@ fn aggregate_shard_results(
         }
         let actual = r["actual"].as_str().unwrap_or("");
         let passed = r["passed"].as_bool().unwrap_or(true);
-        if let Some(fs) = r["failed_seed"].as_u64()
+        let failed_seed = r["failed_seed"].as_u64();
+        if actual == "error" && failed_seed.is_none() {
+            if pre_seed_error.is_none() {
+                pre_seed_error = Some(r);
+            }
+        } else if let Some(fs) = failed_seed
             && actual != "ok"
             && actual != "coverage"
         {
@@ -3535,6 +3609,58 @@ fn aggregate_shard_results(
         }
     }
     semantic_failures.sort_by_key(|(seed, _)| *seed);
+
+    let has_winning_failure = !semantic_failures.is_empty() || pre_seed_error.is_some();
+    if let Some(bad) = shards.iter().find(|s| {
+        s.result.is_none() && s.exit_code != 0 && !(s.exit_code == 143 && has_winning_failure)
+    }) {
+        let detail = if !bad.stderr.trim().is_empty() {
+            format!("shard failed (exit {}): {}", bad.exit_code, bad.stderr.trim())
+        } else {
+            format!("shard exited with code {} without JSON result", bad.exit_code)
+        };
+        let mut base = parsed[0].clone();
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert("passed".to_owned(), json!(false));
+            obj.insert("actual".to_owned(), json!("error"));
+            obj.insert("failed_seed".to_owned(), Value::Null);
+            obj.insert("detail".to_owned(), json!(detail));
+            obj.insert("seeds_run".to_owned(), json!(seeds_run));
+            if has_total_steps {
+                obj.insert("total_steps".to_owned(), json!(total_steps));
+            }
+            if let Some(exp) = expect_override {
+                obj.insert("expected".to_owned(), json!(exp));
+            }
+            return base;
+        }
+        return json!({
+            "passed": false,
+            "actual": "error",
+            "detail": detail,
+            "seeds_run": seeds_run,
+        });
+    }
+
+    if let Some(err) = pre_seed_error {
+        let mut base = err.clone();
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert("passed".to_owned(), json!(false));
+            obj.insert("actual".to_owned(), json!("error"));
+            obj.insert("failed_seed".to_owned(), Value::Null);
+            if obj.get("detail").and_then(Value::as_str).is_none_or(|d| d.trim().is_empty()) {
+                obj.insert("detail".to_owned(), json!("shard reported pre-seed error"));
+            }
+            obj.insert("seeds_run".to_owned(), json!(seeds_run));
+            if has_total_steps {
+                obj.insert("total_steps".to_owned(), json!(total_steps));
+            }
+            if let Some(exp) = expect_override {
+                obj.insert("expected".to_owned(), json!(exp));
+            }
+        }
+        return base;
+    }
 
     if let Some((_, winner)) = semantic_failures.first() {
         let mut base = (*winner).clone();
@@ -3665,7 +3791,9 @@ fn materialize_files(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
+                let mode =
+                    if matches!(f.kind.as_deref(), Some("exec" | "bin")) { 0o755 } else { 0o644 };
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(mode));
             }
         }
     }
@@ -4404,5 +4532,230 @@ mod tests {
             (1..=300).map(|i| make_peer(&format!("peer-{i}"), 10_000 + i as u16)).collect();
         tbl.merge(&incoming, 100);
         assert_eq!(tbl.snapshot().len(), MAX_GOSSIP_PEERS);
+    }
+
+    #[test]
+    fn r4_c_02_shard_failure_and_aggregation_fail_closed() {
+        let ok_shard = ShardResponse {
+            exit_code: 0,
+            result: Some(json!({
+                "passed": true,
+                "expected": "ok",
+                "actual": "ok",
+                "seeds_run": 10,
+                "failed_seed": null,
+                "actions_total": 1,
+                "actions_covered": 1,
+                "fields_total": 1,
+                "fields_covered": 1,
+                "missing_actions": [],
+                "missing_fields": [],
+            })),
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 10,
+            runner_id: "n1".to_owned(),
+        };
+        let crashed_shard = ShardResponse {
+            exit_code: 124,
+            result: None,
+            stdout: String::new(),
+            stderr: "shard timed out".to_owned(),
+            elapsed_ms: 5000,
+            runner_id: "n2".to_owned(),
+        };
+        let cancelled_shard = ShardResponse {
+            exit_code: 143,
+            result: None,
+            stdout: String::new(),
+            stderr: "shard cancelled".to_owned(),
+            elapsed_ms: 50,
+            runner_id: "n2".to_owned(),
+        };
+        let pre_seed_err_shard = ShardResponse {
+            exit_code: 1,
+            result: Some(json!({
+                "passed": false,
+                "expected": "ok",
+                "actual": "error",
+                "seeds_run": 0,
+                "failed_seed": null,
+                "detail": "worker failed to boot",
+            })),
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 5,
+            runner_id: "n2".to_owned(),
+        };
+        let seed_fail_shard = ShardResponse {
+            exit_code: 1,
+            result: Some(json!({
+                "passed": false,
+                "expected": "ok",
+                "actual": "invariant(Safety)",
+                "seeds_run": 3,
+                "failed_seed": 2,
+                "detail": "invariant Safety violated",
+            })),
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 12,
+            runner_id: "n1".to_owned(),
+        };
+
+        assert!(!is_semantic_shard_failure(&ok_shard));
+        assert!(is_semantic_shard_failure(&crashed_shard));
+        assert!(is_semantic_shard_failure(&pre_seed_err_shard));
+        assert!(is_semantic_shard_failure(&seed_fail_shard));
+
+        // 1. Passing shard + crashed unparsed shard must fail closed (never pass!).
+        let m1 = aggregate_shard_results(&[ok_shard.clone(), crashed_shard], false, None, None);
+        assert_eq!(m1["passed"], json!(false));
+        assert_eq!(m1["actual"], json!("error"));
+        assert!(m1["detail"].as_str().unwrap_or("").contains("shard timed out"));
+
+        // 2. Passing shard + cancelled shard (no winning failure) must also fail closed.
+        let m2 = aggregate_shard_results(
+            &[ok_shard.clone(), cancelled_shard.clone()],
+            false,
+            None,
+            None,
+        );
+        assert_eq!(m2["passed"], json!(false));
+        assert_eq!(m2["actual"], json!("error"));
+
+        // 3. Passing shard + pre-seed error (actual == "error", failed_seed: None) must fail closed.
+        let m3 =
+            aggregate_shard_results(&[ok_shard, pre_seed_err_shard.clone()], false, None, None);
+        assert_eq!(m3["passed"], json!(false));
+        assert_eq!(m3["actual"], json!("error"));
+        assert!(m3["detail"].as_str().unwrap_or("").contains("worker failed to boot"));
+
+        // 4. Lower-seed semantic failure + cancelled sibling (exit 143) preserves the winning failure.
+        let m4 =
+            aggregate_shard_results(&[seed_fail_shard, cancelled_shard.clone()], false, None, None);
+        assert_eq!(m4["passed"], json!(false));
+        assert_eq!(m4["actual"], json!("invariant(Safety)"));
+        assert_eq!(m4["failed_seed"], json!(2));
+
+        // 5. Pre-seed error + cancelled sibling preserves the pre-seed error detail.
+        let m5 = aggregate_shard_results(&[pre_seed_err_shard, cancelled_shard], false, None, None);
+        assert_eq!(m5["passed"], json!(false));
+        assert_eq!(m5["actual"], json!("error"));
+        assert!(m5["detail"].as_str().unwrap_or("").contains("worker failed to boot"));
+    }
+
+    #[test]
+    fn r4_c_04_exec_cmd_validation_auto_symmetry_and_max_memory() {
+        let base =
+            |raw: Value| parse_exec_cmd_request(&serde_json::to_vec(&raw).unwrap(), Some("check"));
+
+        let ok = base(json!({ "spec": "a.spock", "auto_symmetry": true, "max_memory": "256M" }))
+            .expect("valid auto_symmetry + max_memory");
+        assert!(ok.auto_symmetry);
+        assert_eq!(ok.max_memory.as_deref(), Some("256M"));
+
+        for bad in [
+            json!({ "spec": "a.spock", "auto_symmetry": true, "exact": true }),
+            json!({ "spec": "a.spock", "auto_symmetry": true, "symbolic": true }),
+            json!({ "spec": "a.spock", "max_memory": "-64M" }),
+            json!({ "spec": "a.spock", "max_memory": "64M\n--exact" }),
+            json!({ "spec": "a.spock", "max_memory": "not_a_size" }),
+        ] {
+            assert!(base(bad.clone()).is_err(), "expected validation error for {bad}");
+        }
+    }
+
+    #[test]
+    fn r4_c_08_gossip_incarnation_bounds_and_active_conn_drop_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_peer = |id: &str, port: u16, inc: u64, status: PeerStatus| PeerRecord {
+            node_id: id.to_owned(),
+            url: format!("http://127.0.0.1:{port}"),
+            incarnation: inc,
+            status,
+            drained: false,
+            capabilities: NodeCapabilities::default(),
+            telemetry: NodeTelemetry { slots: 4, active_jobs: 0, updated_at_ms: 1 },
+            last_seen_ms: 1,
+        };
+
+        // Persisted incarnation == u64::MAX must saturate instead of panicking on boot.
+        let peers_file = tmp.path().join("peers.json");
+        let persisted = PersistedPeers {
+            version: MESH_PROTOCOL_VERSION,
+            incarnation: u64::MAX,
+            peers: vec![make_peer("bad-max", 7421, u64::MAX, PeerStatus::Alive)],
+        };
+        fs::write(&peers_file, serde_json::to_vec(&persisted).unwrap()).unwrap();
+        let mut tbl =
+            GossipTable::new(make_peer("self-node", 7420, 1, PeerStatus::Alive), peers_file);
+        assert_eq!(tbl.self_record().incarnation, u64::MAX);
+        assert!(tbl.get_peer("bad-max").is_none());
+
+        // update_self_telemetry drain toggle must saturate instead of overflowing.
+        tbl.update_self_telemetry(0, Some(true));
+        assert_eq!(tbl.self_record().incarnation, u64::MAX);
+
+        // Incoming gossip with incarnation == 0 or u64::MAX must be ignored (including SWIM refutation).
+        let changed = tbl.merge(
+            &[
+                make_peer("peer-zero", 7422, 0, PeerStatus::Alive),
+                make_peer("peer-max", 7423, u64::MAX, PeerStatus::Alive),
+                make_peer("self-node", 7420, u64::MAX, PeerStatus::Dead),
+            ],
+            100,
+        );
+        assert!(!changed);
+        assert!(tbl.get_peer("peer-zero").is_none());
+        assert!(tbl.get_peer("peer-max").is_none());
+        assert!(!tbl.mark_direct_contact(&make_peer("peer-zero", 7422, 0, PeerStatus::Alive), 100));
+        assert!(
+            !tbl.mark_direct_contact(
+                &make_peer("peer-max", 7423, u64::MAX, PeerStatus::Alive),
+                100
+            )
+        );
+
+        // SWIM refutation near u64::MAX - 1 saturates cleanly.
+        let mut tbl2 = GossipTable::new(
+            make_peer("self-2", 7425, 1, PeerStatus::Alive),
+            tmp.path().join("p2.json"),
+        );
+        let refut =
+            tbl2.merge(&[make_peer("self-2", 7425, u64::MAX - 1, PeerStatus::Suspect)], 200);
+        assert!(refut);
+        assert_eq!(tbl2.self_record().incarnation, u64::MAX);
+        assert_eq!(tbl2.self_record().status, PeerStatus::Alive);
+
+        // ActiveConnGuard decrements `active_conns` even if the connection handler panics.
+        let mut opts = MeshOptions::with_defaults("127.0.0.1:0".to_owned(), "tok".to_owned());
+        opts.node_id = "guard-node".to_owned();
+        opts.state_dir = tmp.path().join("guard-state");
+        let state = Arc::new(MeshState {
+            opts,
+            advertise_url: "http://127.0.0.1:7420".to_owned(),
+            table: RwLock::new(tbl2),
+            active_jobs: AtomicU32::new(0),
+            active_shards: Mutex::new(HashMap::new()),
+            jobs: RwLock::new(VecDeque::new()),
+            job_cancels: Mutex::new(HashMap::new()),
+            job_remote_shards: Mutex::new(HashMap::new()),
+            findings_lock: Mutex::new(()),
+            active_conns: AtomicU32::new(0),
+            job_seq: AtomicU64::new(1),
+            shutdown: AtomicBool::new(false),
+        });
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ActiveConnGuard::try_acquire(&state).expect("acquire");
+            assert_eq!(state.active_conns.load(Ordering::SeqCst), 1);
+            panic!("simulated handler panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(
+            state.active_conns.load(Ordering::SeqCst),
+            0,
+            "ActiveConnGuard must release slot on unwind"
+        );
     }
 }

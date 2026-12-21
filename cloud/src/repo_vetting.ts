@@ -75,7 +75,16 @@ export function isValidGithubRepo(repo: string): boolean {
 }
 
 export function isWorkflowPath(relPath: string): boolean {
-  return WORKFLOW_PATH_RE.test(relPath.replace(/^\.?\//, ""));
+  const normalizedSegments: string[] = [];
+  for (const seg of relPath.replace(/\\/g, "/").split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (normalizedSegments.length > 0) normalizedSegments.pop();
+      continue;
+    }
+    normalizedSegments.push(seg);
+  }
+  return WORKFLOW_PATH_RE.test(normalizedSegments.join("/"));
 }
 
 /**
@@ -199,13 +208,18 @@ async function fetchGithubJson<T>(
   }
 }
 
+type GithubRawTextResult =
+  | { readonly kind: "ok"; readonly text: string; readonly truncated: boolean }
+  | { readonly kind: "not_found" }
+  | { readonly kind: "error"; readonly status: number; readonly reason: string };
+
 async function fetchGithubRawText(
   repo: string,
   ref: string,
   path: string,
   fetchImpl: typeof fetch,
   githubToken?: string,
-): Promise<{ text: string; truncated: boolean } | null> {
+): Promise<GithubRawTextResult> {
   const encodedPath = path.split("/").map(encodeURIComponent).join("/");
   const url = `https://api.github.com/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`;
   const headers: Record<string, string> = {
@@ -213,16 +227,36 @@ async function fetchGithubRawText(
     "user-agent": "spock-cloud-vetter/0.18",
   };
   if (githubToken) headers.authorization = `Bearer ${githubToken}`;
-  const res = await fetchImpl(url, {
-    headers,
-    signal: AbortSignal.timeout(8_000),
-  });
-  if (!res.ok) return null;
-  const text = await res.text();
-  if (text.length > MAX_VETTING_TEXT_BYTES) {
-    return { text: text.slice(0, MAX_VETTING_TEXT_BYTES), truncated: true };
+  let res: Response;
+  try {
+    res = await fetchImpl(url, {
+      headers,
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch (err) {
+    return {
+      kind: "error",
+      status: 0,
+      reason: err instanceof Error ? err.message : String(err),
+    };
   }
-  return { text, truncated: false };
+  if (res.status === 404) return { kind: "not_found" };
+  if (!res.ok) {
+    return { kind: "error", status: res.status, reason: `HTTP ${res.status}` };
+  }
+  try {
+    const text = await res.text();
+    if (text.length > MAX_VETTING_TEXT_BYTES) {
+      return { kind: "ok", text: text.slice(0, MAX_VETTING_TEXT_BYTES), truncated: true };
+    }
+    return { kind: "ok", text, truncated: false };
+  } catch (err) {
+    return {
+      kind: "error",
+      status: res.status,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /**
@@ -331,15 +365,15 @@ export async function vetPublicGithubRepo(
       fetchImpl,
       token,
     ).catch(() => ({ status: 0, data: null })),
-    fetchGithubRawText(repo, ref, "package.json", fetchImpl, token).catch(() => null),
-    fetchGithubRawText(repo, ref, "build.rs", fetchImpl, token).catch(() => null),
-    fetchGithubRawText(repo, ref, ".cargo/config.toml", fetchImpl, token).catch(() => null),
-    fetchGithubRawText(repo, ref, "Makefile", fetchImpl, token).catch(() => null),
-    fetchGithubRawText(repo, ref, "GNUmakefile", fetchImpl, token).catch(() => null),
-    fetchGithubRawText(repo, ref, "Dockerfile", fetchImpl, token).catch(() => null),
-    fetchGithubRawText(repo, ref, "setup.py", fetchImpl, token).catch(() => null),
-    fetchGithubRawText(repo, ref, "pyproject.toml", fetchImpl, token).catch(() => null),
-    fetchGithubRawText(repo, ref, "build.zig", fetchImpl, token).catch(() => null),
+    fetchGithubRawText(repo, ref, "package.json", fetchImpl, token),
+    fetchGithubRawText(repo, ref, "build.rs", fetchImpl, token),
+    fetchGithubRawText(repo, ref, ".cargo/config.toml", fetchImpl, token),
+    fetchGithubRawText(repo, ref, "Makefile", fetchImpl, token),
+    fetchGithubRawText(repo, ref, "GNUmakefile", fetchImpl, token),
+    fetchGithubRawText(repo, ref, "Dockerfile", fetchImpl, token),
+    fetchGithubRawText(repo, ref, "setup.py", fetchImpl, token),
+    fetchGithubRawText(repo, ref, "pyproject.toml", fetchImpl, token),
+    fetchGithubRawText(repo, ref, "build.zig", fetchImpl, token),
   ]);
 
   if (rootRes.status !== 200 || !Array.isArray(rootRes.data)) {
@@ -350,31 +384,48 @@ export async function vetPublicGithubRepo(
     });
   }
 
-  if (pkgFile) {
-    if (pkgFile.truncated) {
-      flags.push({
-        severity: "high",
-        file: "package.json",
-        reason: "package.json exceeded vetting size limit and was truncated; failing closed",
-      });
-    } else {
-      flags.push(...scanPackageJsonForSupplyChain(pkgFile.text));
-    }
-  }
-  if (buildRsFile) flags.push(...scanBuildFileForSupplyChain("build.rs", buildRsFile.text));
-  if (cargoConfigFile) flags.push(...scanBuildFileForSupplyChain(".cargo/config.toml", cargoConfigFile.text));
-  if (makefileFile) flags.push(...scanBuildFileForSupplyChain("Makefile", makefileFile.text));
-  if (gnuMakefileFile) flags.push(...scanBuildFileForSupplyChain("GNUmakefile", gnuMakefileFile.text));
-  if (dockerfileFile) flags.push(...scanBuildFileForSupplyChain("Dockerfile", dockerfileFile.text));
-  if (setupPyFile) flags.push(...scanBuildFileForSupplyChain("setup.py", setupPyFile.text));
-  if (pyprojectFile) flags.push(...scanBuildFileForSupplyChain("pyproject.toml", pyprojectFile.text));
-  if (buildZigFile) flags.push(...scanBuildFileForSupplyChain("build.zig", buildZigFile.text));
-
   const rootNames = new Set(
     (Array.isArray(rootRes.data) ? rootRes.data : [])
       .map((e) => (e.name ?? "").toLowerCase())
       .filter(Boolean),
   );
+
+  const vettedFiles: ReadonlyArray<{
+    readonly file: string;
+    readonly rootKey: string;
+    readonly res: GithubRawTextResult;
+    readonly scan: (text: string) => RepoVettingFlag[];
+  }> = [
+    { file: "package.json", rootKey: "package.json", res: pkgFile, scan: scanPackageJsonForSupplyChain },
+    { file: "build.rs", rootKey: "build.rs", res: buildRsFile, scan: (t) => scanBuildFileForSupplyChain("build.rs", t) },
+    { file: ".cargo/config.toml", rootKey: ".cargo", res: cargoConfigFile, scan: (t) => scanBuildFileForSupplyChain(".cargo/config.toml", t) },
+    { file: "Makefile", rootKey: "makefile", res: makefileFile, scan: (t) => scanBuildFileForSupplyChain("Makefile", t) },
+    { file: "GNUmakefile", rootKey: "gnumakefile", res: gnuMakefileFile, scan: (t) => scanBuildFileForSupplyChain("GNUmakefile", t) },
+    { file: "Dockerfile", rootKey: "dockerfile", res: dockerfileFile, scan: (t) => scanBuildFileForSupplyChain("Dockerfile", t) },
+    { file: "setup.py", rootKey: "setup.py", res: setupPyFile, scan: (t) => scanBuildFileForSupplyChain("setup.py", t) },
+    { file: "pyproject.toml", rootKey: "pyproject.toml", res: pyprojectFile, scan: (t) => scanBuildFileForSupplyChain("pyproject.toml", t) },
+    { file: "build.zig", rootKey: "build.zig", res: buildZigFile, scan: (t) => scanBuildFileForSupplyChain("build.zig", t) },
+  ];
+
+  for (const item of vettedFiles) {
+    if (item.res.kind === "ok") {
+      if (item.res.truncated) {
+        flags.push({
+          severity: "high",
+          file: item.file,
+          reason: `${item.file} exceeded vetting size limit and was truncated; failing closed`,
+        });
+      } else {
+        flags.push(...item.scan(item.res.text));
+      }
+    } else if (item.res.kind === "error" && rootNames.has(item.rootKey)) {
+      flags.push({
+        severity: "high",
+        file: item.file,
+        reason: `failed to fetch ${item.file} (${item.res.reason}); failing closed`,
+      });
+    }
+  }
 
   let hasGithubWorkflows = false;
   if (rootNames.has(".github")) {
@@ -459,7 +510,7 @@ export function inspectPatchSecurityBeltAndSuspenders(
     reasons.push(`report/title references security vulnerability class: "${kw[0]}"`);
   }
 
-  if (/\.github\/workflows\//i.test(fixPatch)) {
+  if (/\.github[/\\]+(?:\.[/\\]+)*workflows[/\\]/i.test(fixPatch)) {
     const msg = "patch diff references .github/workflows/";
     if (!reasons.includes(msg)) reasons.push(msg);
   }

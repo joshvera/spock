@@ -19,7 +19,7 @@ use std::{
     collections::BTreeMap,
     ffi::{CStr, c_char, c_int, c_void},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -38,6 +38,7 @@ pub const SQLITE_DEV_PATH: &str = "/dev/spock_sqlite";
 pub const SQLITE_DEV_FD: i32 = 1_000_000;
 
 pub const MAX_SQLITE_CONNS: usize = 64;
+pub const MAX_SQLITE_UDFS: usize = 64;
 pub const MAX_SQLITE_ROWS: usize = 100_000;
 pub const MAX_SQLITE_VM_STEPS: u64 = 1_000_000;
 const PROGRESS_STEP_INTERVAL: c_int = 1_000;
@@ -57,9 +58,69 @@ struct ProgressState {
     limit: u64,
 }
 
+type SharedHelper = Arc<Mutex<Option<HelperConn>>>;
+
+struct HelperConn {
+    conn: Connection,
+    _progress: Arc<ProgressState>,
+}
+
+impl HelperConn {
+    fn open(
+        seed: u64,
+        conn_id: u32,
+        wall_ns: Arc<AtomicU64>,
+        progress: Arc<ProgressState>,
+        dt_helper: Option<SharedHelper>,
+    ) -> rusqlite::Result<Self> {
+        let conn = open_hardened_conn(seed, conn_id, wall_ns, &progress, dt_helper)?;
+        Ok(Self { conn, _progress: progress })
+    }
+}
+
+impl Drop for HelperConn {
+    fn drop(&mut self) {
+        // Uninstall callbacks before `_progress` or `conn` are dropped.
+        unsafe {
+            let db = self.conn.handle();
+            ffi::sqlite3_progress_handler(db, 0, None, std::ptr::null_mut());
+            ffi::sqlite3_set_authorizer(db, None, std::ptr::null_mut());
+        }
+    }
+}
+
+fn open_hardened_conn(
+    seed: u64,
+    conn_id: u32,
+    wall_ns: Arc<AtomicU64>,
+    progress: &Arc<ProgressState>,
+    dt_helper: Option<SharedHelper>,
+) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    harden_connection_base(&conn)?;
+    register_default_functions(&conn, seed, conn_id, wall_ns, progress, dt_helper)?;
+    // Install strict authorizer AFTER setting PRAGMA temp_store = MEMORY.
+    install_authorizer(&conn)?;
+    let ptr = Arc::as_ptr(progress) as *mut c_void;
+    unsafe {
+        ffi::sqlite3_progress_handler(
+            conn.handle(),
+            PROGRESS_STEP_INTERVAL,
+            Some(spock_sqlite_progress),
+            ptr,
+        );
+    }
+    Ok(conn)
+}
+
 struct ManagedConn {
     conn: Connection,
-    progress: Box<ProgressState>,
+    udf_helper: SharedHelper,
+    dt_helper: SharedHelper,
+    progress: Arc<ProgressState>,
+    seed: u64,
+    conn_id: u32,
+    wall_ns: Arc<AtomicU64>,
 }
 
 impl ManagedConn {
@@ -67,29 +128,60 @@ impl ManagedConn {
         seed: u64,
         conn_id: u32,
         wall_ns: Arc<AtomicU64>,
-        install_datetime_overrides: bool,
         step_limit: u64,
     ) -> rusqlite::Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        harden_connection_base(&conn)?;
-        register_default_functions(&conn, seed, conn_id, wall_ns, install_datetime_overrides)?;
-        // Install strict authorizer AFTER setting PRAGMA temp_store = MEMORY.
-        install_authorizer(&conn)?;
-        let progress = Box::new(ProgressState { steps: AtomicU64::new(0), limit: step_limit });
-        let ptr = (&*progress as *const ProgressState) as *mut c_void;
-        unsafe {
-            ffi::sqlite3_progress_handler(
-                conn.handle(),
-                PROGRESS_STEP_INTERVAL,
-                Some(spock_sqlite_progress),
-                ptr,
-            );
-        }
-        Ok(Self { conn, progress })
+        let progress = Arc::new(ProgressState { steps: AtomicU64::new(0), limit: step_limit });
+        let dt_helper: SharedHelper = Arc::new(Mutex::new(None));
+        let udf_helper: SharedHelper = Arc::new(Mutex::new(None));
+        let conn =
+            open_hardened_conn(seed, conn_id, wall_ns.clone(), &progress, Some(dt_helper.clone()))?;
+        Ok(Self { conn, udf_helper, dt_helper, progress, seed, conn_id, wall_ns })
     }
 
     fn reset_progress(&self) {
         self.progress.steps.store(0, Ordering::Relaxed);
+    }
+
+    /// Register a guest-defined deterministic scalar SQLite UDF backed by a pure SQL expression
+    /// evaluated on this connection's single shared, hardened helper `:memory:` connection
+    /// (parameters bound as `?1..?N`), sharing the parent's `ProgressState` without resetting it.
+    fn register_sql_udf(&self, name: &str, argc: i32, expr_sql: &str) -> rusqlite::Result<()> {
+        let helper = self.udf_helper.clone();
+        let dt_helper = self.dt_helper.clone();
+        let progress = self.progress.clone();
+        let seed = self.seed ^ 0x5544_4600;
+        let conn_id = self.conn_id;
+        let wall_ns = self.wall_ns.clone();
+        let sql = expr_sql.to_owned();
+        self.conn.create_scalar_function(
+            name,
+            argc,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |ctx| {
+                let n = ctx.len();
+                let mut vals = Vec::with_capacity(n);
+                for i in 0..n {
+                    vals.push(valref_to_owned(ctx.get_raw(i)));
+                }
+                let mut guard = helper.lock().expect("udf helper lock");
+                if guard.is_none() {
+                    *guard = Some(HelperConn::open(
+                        seed,
+                        conn_id,
+                        wall_ns.clone(),
+                        progress.clone(),
+                        Some(dt_helper.clone()),
+                    )?);
+                }
+                let hconn = &guard.as_ref().expect("udf helper initialized").conn;
+                // Never reset `progress` inside nested UDF callbacks: VM steps accumulate
+                // against the parent top-level `exec`/`exec_batch` budget.
+                let mut stmt = hconn.prepare_cached(&sql)?;
+                let out: SqlVal =
+                    stmt.query_row(params_from_iter(vals.iter()), |row| row.get(0))?;
+                Ok(out)
+            },
+        )
     }
 }
 
@@ -168,6 +260,13 @@ impl SqliteDev {
         self.seed = seed;
     }
 
+    #[cfg(test)]
+    pub(crate) fn udf_helper_ptr(&self, db_id: u32) -> Option<usize> {
+        let managed = self.conns.get(&db_id)?;
+        let guard = managed.udf_helper.lock().expect("udf helper lock");
+        guard.as_ref().map(|h| (&h.conn as *const Connection) as usize)
+    }
+
     /// Snapshot every open `:memory:` DB into host-owned `boot_snapshots` (called once post-boot).
     pub fn snapshot_all(&mut self) {
         self.boot_snapshots.clear();
@@ -197,28 +296,16 @@ impl SqliteDev {
         self.next_id = self.boot_next_id;
 
         for (&id, snap) in &self.boot_snapshots {
-            if let Ok(mut fresh) = ManagedConn::open_hardened(
-                self.seed,
-                id,
-                self.wall_ns.clone(),
-                true,
-                MAX_SQLITE_VM_STEPS,
-            ) {
+            if let Ok(mut fresh) =
+                ManagedConn::open_hardened(self.seed, id, self.wall_ns.clone(), MAX_SQLITE_VM_STEPS)
+            {
                 let ok = Backup::new(snap, &mut fresh.conn)
                     .and_then(|b| b.run_to_completion(1024, Duration::ZERO, None))
                     .is_ok();
                 if ok {
                     if let Some(defs) = self.boot_udfs.get(&id) {
                         for def in defs {
-                            let _ = register_sql_udf(
-                                &fresh.conn,
-                                &def.name,
-                                def.argc,
-                                &def.expr_sql,
-                                self.seed,
-                                id,
-                                self.wall_ns.clone(),
-                            );
+                            let _ = fresh.register_sql_udf(&def.name, def.argc, &def.expr_sql);
                         }
                         self.udfs.insert(id, defs.clone());
                     }
@@ -254,28 +341,16 @@ impl SqliteDev {
         self.next_id = self.snap_next_id;
 
         for (&id, snap) in &self.snapshots {
-            if let Ok(mut fresh) = ManagedConn::open_hardened(
-                self.seed,
-                id,
-                self.wall_ns.clone(),
-                true,
-                MAX_SQLITE_VM_STEPS,
-            ) {
+            if let Ok(mut fresh) =
+                ManagedConn::open_hardened(self.seed, id, self.wall_ns.clone(), MAX_SQLITE_VM_STEPS)
+            {
                 let ok = Backup::new(snap, &mut fresh.conn)
                     .and_then(|b| b.run_to_completion(1024, Duration::ZERO, None))
                     .is_ok();
                 if ok {
                     if let Some(defs) = self.snap_udfs.get(&id) {
                         for def in defs {
-                            let _ = register_sql_udf(
-                                &fresh.conn,
-                                &def.name,
-                                def.argc,
-                                &def.expr_sql,
-                                self.seed,
-                                id,
-                                self.wall_ns.clone(),
-                            );
+                            let _ = fresh.register_sql_udf(&def.name, def.argc, &def.expr_sql);
                         }
                         self.udfs.insert(id, defs.clone());
                     }
@@ -366,7 +441,6 @@ impl SqliteDev {
                     self.seed,
                     id,
                     self.wall_ns.clone(),
-                    true,
                     MAX_SQLITE_VM_STEPS,
                 ) {
                     Ok(managed) => {
@@ -392,6 +466,14 @@ impl SqliteDev {
                 let Some(managed) = self.conns.get(&id) else {
                     return json!({ "ok": false, "code": 21, "error": "closed db" });
                 };
+                let total_udfs: usize = self.udfs.values().map(Vec::len).sum();
+                if total_udfs >= MAX_SQLITE_UDFS {
+                    return json!({
+                        "ok": false,
+                        "code": 1,
+                        "error": format!("too many sqlite UDFs (max {MAX_SQLITE_UDFS})"),
+                    });
+                }
                 let Some(name) = req.name.as_deref() else {
                     return json!({ "ok": false, "code": 1, "error": "missing fn name" });
                 };
@@ -402,15 +484,7 @@ impl SqliteDev {
                     return json!({ "ok": false, "code": 18, "error": "udf sql too long" });
                 }
                 let argc = req.argc.unwrap_or(-1);
-                match register_sql_udf(
-                    &managed.conn,
-                    name,
-                    argc,
-                    expr_sql,
-                    self.seed,
-                    id,
-                    self.wall_ns.clone(),
-                ) {
+                match managed.register_sql_udf(name, argc, expr_sql) {
                     Ok(()) => {
                         self.udfs.entry(id).or_default().push(UdfDef {
                             name: name.to_owned(),
@@ -665,19 +739,30 @@ fn is_now_arg(v: &SqlVal) -> bool {
     matches!(v, SqlVal::Text(s) if s.trim().eq_ignore_ascii_case("now"))
 }
 
+fn is_localtime_modifier(v: &SqlVal) -> bool {
+    matches!(v, SqlVal::Text(s) if s.trim().eq_ignore_ascii_case("localtime"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn register_datetime_override(
     conn: &Connection,
     fn_name: &'static str,
     time_arg_idx: usize,
     wall_ns: Arc<AtomicU64>,
-    helper_cell: Arc<OnceLock<Mutex<ManagedConn>>>,
+    helper_cell: SharedHelper,
+    progress: Arc<ProgressState>,
     seed: u64,
     conn_id: u32,
 ) -> rusqlite::Result<()> {
-    let flags = FunctionFlags::SQLITE_UTF8;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS;
     conn.create_scalar_function(fn_name, -1, flags, move |ctx| {
         let mut args: Vec<SqlVal> =
             (0..ctx.len()).map(|i| valref_to_owned(ctx.get_raw(i))).collect();
+        if args.iter().skip(time_arg_idx + 1).any(is_localtime_modifier) {
+            return Err(rusqlite::Error::UserFunctionError(
+                "localtime modifier is disallowed in deterministic sandbox".into(),
+            ));
+        }
         let now_str = format_utc_datetime(wall_ns.load(Ordering::Relaxed));
         if args.len() == time_arg_idx {
             args.push(SqlVal::Text(now_str));
@@ -686,20 +771,60 @@ fn register_datetime_override(
         }
         let placeholders = (1..=args.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
         let sql = format!("SELECT {fn_name}({placeholders})");
-        let helper_lock = helper_cell.get_or_init(|| {
-            let h = ManagedConn::open_hardened(
+        let mut guard = helper_cell.lock().expect("datetime helper lock");
+        if guard.is_none() {
+            *guard = Some(HelperConn::open(
                 seed ^ 0x4441_5445,
                 conn_id,
                 wall_ns.clone(),
-                false,
-                MAX_SQLITE_VM_STEPS,
-            )
-            .expect("datetime helper sqlite connection");
-            Mutex::new(h)
-        });
-        let guard = helper_lock.lock().expect("datetime helper lock");
-        guard.reset_progress();
-        let mut stmt = guard.conn.prepare_cached(&sql)?;
+                progress.clone(),
+                None,
+            )?);
+        }
+        let hconn = &guard.as_ref().expect("datetime helper initialized").conn;
+        // Never reset `progress` inside nested datetime callbacks.
+        let mut stmt = hconn.prepare_cached(&sql)?;
+        let out: SqlVal = stmt.query_row(params_from_iter(args.iter()), |row| row.get(0))?;
+        Ok(out)
+    })
+}
+
+fn register_timediff_override(
+    conn: &Connection,
+    wall_ns: Arc<AtomicU64>,
+    helper_cell: SharedHelper,
+    progress: Arc<ProgressState>,
+    seed: u64,
+    conn_id: u32,
+) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("timediff", 2, flags, move |ctx| {
+        let mut args: Vec<SqlVal> =
+            (0..ctx.len()).map(|i| valref_to_owned(ctx.get_raw(i))).collect();
+        let now_str = format_utc_datetime(wall_ns.load(Ordering::Relaxed));
+        if let Some(a0) = args.get_mut(0)
+            && is_now_arg(a0)
+        {
+            *a0 = SqlVal::Text(now_str.clone());
+        }
+        if let Some(a1) = args.get_mut(1)
+            && is_now_arg(a1)
+        {
+            *a1 = SqlVal::Text(now_str);
+        }
+        let mut guard = helper_cell.lock().expect("datetime helper lock");
+        if guard.is_none() {
+            *guard = Some(HelperConn::open(
+                seed ^ 0x4441_5445,
+                conn_id,
+                wall_ns.clone(),
+                progress.clone(),
+                None,
+            )?);
+        }
+        let hconn = &guard.as_ref().expect("datetime helper initialized").conn;
+        // Never reset `progress` inside nested datetime callbacks.
+        let mut stmt = hconn.prepare_cached("SELECT timediff(?1, ?2)")?;
         let out: SqlVal = stmt.query_row(params_from_iter(args.iter()), |row| row.get(0))?;
         Ok(out)
     })
@@ -712,7 +837,8 @@ fn register_default_functions(
     seed: u64,
     conn_id: u32,
     wall_ns: Arc<AtomicU64>,
-    install_datetime_overrides: bool,
+    progress: &Arc<ProgressState>,
+    dt_helper: Option<SharedHelper>,
 ) -> rusqlite::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     conn.create_scalar_function("if", 3, flags, |ctx| {
@@ -763,8 +889,39 @@ fn register_default_functions(
         })?;
     }
 
-    if install_datetime_overrides {
-        let helper_cell = Arc::new(OnceLock::new());
+    if let Some(helper_cell) = dt_helper {
+        let dt_flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS;
+        {
+            let w = wall_ns.clone();
+            conn.create_scalar_function("current_timestamp", 0, dt_flags, move |_| {
+                let dt = format_utc_datetime(w.load(Ordering::Relaxed));
+                Ok(dt.split('.').next().unwrap_or(&dt).to_owned())
+            })?;
+        }
+        {
+            let w = wall_ns.clone();
+            conn.create_scalar_function("current_date", 0, dt_flags, move |_| {
+                let dt = format_utc_datetime(w.load(Ordering::Relaxed));
+                let base = dt.split('.').next().unwrap_or(&dt);
+                Ok(base.split_once(' ').map(|(d, _)| d).unwrap_or(base).to_owned())
+            })?;
+        }
+        {
+            let w = wall_ns.clone();
+            conn.create_scalar_function("current_time", 0, dt_flags, move |_| {
+                let dt = format_utc_datetime(w.load(Ordering::Relaxed));
+                let base = dt.split('.').next().unwrap_or(&dt);
+                Ok(base.split_once(' ').map(|(_, t)| t).unwrap_or(base).to_owned())
+            })?;
+        }
+        register_timediff_override(
+            conn,
+            wall_ns.clone(),
+            helper_cell.clone(),
+            progress.clone(),
+            seed,
+            conn_id,
+        )?;
         for (name, idx) in [
             ("date", 0usize),
             ("time", 0),
@@ -779,6 +936,7 @@ fn register_default_functions(
                 idx,
                 wall_ns.clone(),
                 helper_cell.clone(),
+                progress.clone(),
                 seed,
                 conn_id,
             )?;
@@ -786,45 +944,6 @@ fn register_default_functions(
     }
 
     Ok(())
-}
-
-/// Register any guest-defined deterministic scalar SQLite UDF backed by a pure SQL expression
-/// evaluated on an isolated, fully hardened helper `:memory:` connection (parameters bound as `?1..?N`).
-fn register_sql_udf(
-    conn: &Connection,
-    name: &str,
-    argc: i32,
-    expr_sql: &str,
-    seed: u64,
-    conn_id: u32,
-    wall_ns: Arc<AtomicU64>,
-) -> rusqlite::Result<()> {
-    let helper_conn = ManagedConn::open_hardened(
-        seed ^ 0x5544_4600,
-        conn_id,
-        wall_ns,
-        true,
-        MAX_SQLITE_VM_STEPS,
-    )?;
-    let helper = Mutex::new(helper_conn);
-    let sql = expr_sql.to_owned();
-    conn.create_scalar_function(
-        name,
-        argc,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        move |ctx| {
-            let n = ctx.len();
-            let mut vals = Vec::with_capacity(n);
-            for i in 0..n {
-                vals.push(valref_to_owned(ctx.get_raw(i)));
-            }
-            let guard = helper.lock().expect("udf helper lock");
-            guard.reset_progress();
-            let mut stmt = guard.conn.prepare_cached(&sql)?;
-            let out: SqlVal = stmt.query_row(params_from_iter(vals.iter()), |row| row.get(0))?;
-            Ok(out)
-        },
-    )
 }
 
 #[derive(Deserialize)]

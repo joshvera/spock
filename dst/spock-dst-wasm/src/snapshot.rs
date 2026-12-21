@@ -322,9 +322,9 @@ impl SnapshotRunner {
     }
 }
 
-/// Returns `true` only if `module` has at most 1 memory, 0 tables, and zero non-exported
-/// mutable globals (proven from `wasm_bytes`). Otherwise returns `false` so the runner
-/// cleanly re-instantiates from `InstancePre` between seeds.
+/// Returns `true` only if `module` has at most 1 memory, 0 tables, zero non-exported
+/// mutable globals, and zero passive data segments (proven from `wasm_bytes`). Otherwise
+/// returns `false` so the runner cleanly re-instantiates from `InstancePre` between seeds.
 pub(crate) fn module_can_reuse_in_place(module: &Module, wasm_bytes: Option<&[u8]>) -> bool {
     let req = module.resources_required();
     if req.num_tables > 0 || req.num_memories > 1 {
@@ -333,7 +333,7 @@ pub(crate) fn module_can_reuse_in_place(module: &Module, wasm_bytes: Option<&[u8
     let Some(bytes) = wasm_bytes else {
         return false;
     };
-    matches!(has_non_exported_mutable_globals(bytes), Some(false))
+    matches!(has_unrestorable_instance_state(bytes), Some(false))
 }
 
 fn read_leb_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
@@ -430,10 +430,11 @@ fn skip_const_expr(bytes: &[u8], pos: &mut usize) -> Option<()> {
     }
 }
 
-/// Inspect a core Wasm binary and return `Some(true)` if any mutable global is not exported,
-/// `Some(false)` if all mutable globals (if any) are exported, or `None` if parsing encounters
-/// an unfamiliar construct (caller should conservatively assume non-reusable).
-fn has_non_exported_mutable_globals(wasm: &[u8]) -> Option<bool> {
+/// Inspect a core Wasm binary and return `Some(true)` if any mutable global is not exported
+/// or any passive data segment (`flags == 0x01` in section 11) exists, `Some(false)` if no
+/// unrestorable instance state is present, or `None` if parsing encounters an unfamiliar or
+/// malformed construct (caller should conservatively assume non-reusable).
+fn has_unrestorable_instance_state(wasm: &[u8]) -> Option<bool> {
     if wasm.len() < 8 || &wasm[..8] != b"\0asm\x01\x00\x00\x00" {
         return None;
     }
@@ -441,6 +442,7 @@ fn has_non_exported_mutable_globals(wasm: &[u8]) -> Option<bool> {
     let mut next_global_idx = 0u32;
     let mut mutable_globals: Vec<u32> = Vec::new();
     let mut exported_globals: BTreeSet<u32> = BTreeSet::new();
+    let mut has_passive_data = false;
 
     while pos < wasm.len() {
         let sec_id = *wasm.get(pos)?;
@@ -525,11 +527,50 @@ fn has_non_exported_mutable_globals(wasm: &[u8]) -> Option<bool> {
                     }
                 }
             }
+            // Data section (section 11): passive data segments (`flags == 0x01`) hold hidden
+            // per-instance dropped state (`data.drop`) that linear-memory memcpy cannot restore.
+            11 => {
+                let count = read_leb_u32(sec, &mut s)?;
+                for _ in 0..count {
+                    let flags = read_leb_u32(sec, &mut s)?;
+                    match flags {
+                        0x00 => {
+                            skip_const_expr(sec, &mut s)?;
+                            let len = read_leb_u32(sec, &mut s)? as usize;
+                            s = s.checked_add(len)?;
+                            if s > sec.len() {
+                                return None;
+                            }
+                        }
+                        0x01 => {
+                            has_passive_data = true;
+                            let len = read_leb_u32(sec, &mut s)? as usize;
+                            s = s.checked_add(len)?;
+                            if s > sec.len() {
+                                return None;
+                            }
+                        }
+                        0x02 => {
+                            let _memidx = read_leb_u32(sec, &mut s)?;
+                            skip_const_expr(sec, &mut s)?;
+                            let len = read_leb_u32(sec, &mut s)? as usize;
+                            s = s.checked_add(len)?;
+                            if s > sec.len() {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                if s != sec.len() {
+                    return None;
+                }
+            }
             _ => {}
         }
 
         pos = sec_end;
     }
 
-    Some(mutable_globals.iter().any(|idx| !exported_globals.contains(idx)))
+    Some(has_passive_data || mutable_globals.iter().any(|idx| !exported_globals.contains(idx)))
 }

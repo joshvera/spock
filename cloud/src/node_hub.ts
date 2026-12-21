@@ -54,6 +54,16 @@ function clampField(value: unknown, maxLen: number, fallback: string): string {
 export class NodeHub extends DurableObject {
   private readonly pending = new Map<string, PendingRpc>();
 
+  private failPendingForSocket(ws: WebSocket, reason: string): void {
+    for (const [callId, entry] of this.pending.entries()) {
+      if (entry.ws === ws) {
+        clearTimeout(entry.timer);
+        this.pending.delete(callId);
+        entry.reject(new Error(reason));
+      }
+    }
+  }
+
   private listLiveNodes(): Array<{ ws: WebSocket; info: ConnectedNodeInfo }> {
     const out: Array<{ ws: WebSocket; info: ConnectedNodeInfo }> = [];
     for (const ws of this.ctx.getWebSockets()) {
@@ -76,8 +86,10 @@ export class NodeHub extends DurableObject {
       const tokenId = clampField(url.searchParams.get("token_id"), MAX_TOKEN_ID_LEN, "");
       const now = Date.now();
 
+      const nodeTag = `node:${nodeId}`;
       // Close any previous stale connection for the exact same nodeId.
-      for (const existing of this.ctx.getWebSockets(nodeId)) {
+      for (const existing of this.ctx.getWebSockets(nodeTag)) {
+        this.failPendingForSocket(existing, `node '${nodeId}' replaced by newer connection`);
         try {
           existing.close(4000, "replaced by newer connection");
         } catch {
@@ -99,7 +111,7 @@ export class NodeHub extends DurableObject {
         busyCount: 0,
         tags: [],
       };
-      const wsTags = tokenId ? [nodeId, `tok:${tokenId}`] : [nodeId];
+      const wsTags = tokenId ? [nodeTag, `tok:${tokenId}`] : [nodeTag];
       this.ctx.acceptWebSocket(server, wsTags);
       server.serializeAttachment(initial);
       server.send(
@@ -127,13 +139,7 @@ export class NodeHub extends DurableObject {
       const sockets = this.ctx.getWebSockets(`tok:${tokenId}`);
       let closed = 0;
       for (const ws of sockets) {
-        for (const [callId, entry] of this.pending.entries()) {
-          if (entry.ws === ws) {
-            clearTimeout(entry.timer);
-            this.pending.delete(callId);
-            entry.reject(new Error("node token revoked"));
-          }
-        }
+        this.failPendingForSocket(ws, "node token revoked");
         try {
           ws.close(4001, "token revoked");
           closed++;
@@ -372,13 +378,7 @@ export class NodeHub extends DurableObject {
     } catch {
       // ignore
     }
-    for (const [callId, entry] of this.pending.entries()) {
-      if (entry.ws === ws) {
-        clearTimeout(entry.timer);
-        this.pending.delete(callId);
-        entry.reject(new Error(`node '${nodeName}' disconnected during RPC`));
-      }
-    }
+    this.failPendingForSocket(ws, `node '${nodeName}' disconnected during RPC`);
     try {
       ws.close();
     } catch {

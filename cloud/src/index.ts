@@ -73,7 +73,12 @@ import {
   listAvailableModels,
 } from "./campaign_agent.ts";
 import { type CloudEvent, EventHub } from "./events.ts";
-import { handleMcpRequest, type McpFindingSubmitInput } from "./mcp.ts";
+import {
+  handleMcpRequest,
+  type McpFindingSubmitInput,
+  projectAgentStateForUser,
+  sanitizeCampaignForUser,
+} from "./mcp.ts";
 import { NodeHub } from "./node_hub.ts";
 import {
   type ArtifactRef,
@@ -82,6 +87,7 @@ import {
   type CloudTestRequest,
   type CommandRunResponse,
   GITHUB_REPO_RE,
+  HEX_SHA256,
   SAFE_SNAPSHOT_ID_RE,
   type SnapshotCaptureRequest,
   type TestShardRequest,
@@ -129,6 +135,43 @@ import {
 export { EventHub, Keystone, KeystoneOutboxDrainerDO, KeystoneRouterDO, KeystoneShardDO, NodeHub };
 
 const CONTAINER_PORT = 8080;
+
+export function shepherdDoName(repo: string, prNumber: number): string {
+  return `${repo.trim().toLowerCase()}#${prNumber}`;
+}
+
+function generateContainerAuthToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function sanitizeCampaignResponseForUser(body: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...body };
+  if (out.campaign && typeof out.campaign === "object") {
+    out.campaign = sanitizeCampaignForUser(out.campaign as Record<string, unknown>);
+  }
+  if (out.state && typeof out.state === "object") {
+    out.state = projectAgentStateForUser(out.state as Record<string, unknown>);
+  }
+  return out;
+}
+
+function campaignBelongsToUser(camp: CampaignRecord, loginLower: string): boolean {
+  const u = (camp.user ?? "").trim().toLowerCase();
+  const sb = (camp.startedBy ?? "").trim().toLowerCase();
+  const attr = (camp.attributedTo ?? "").trim().toLowerCase();
+  return (
+    u === loginLower ||
+    u === `github:${loginLower}` ||
+    u === `mcp:${loginLower}` ||
+    sb === loginLower ||
+    sb === `github:${loginLower}` ||
+    sb === `mcp:${loginLower}` ||
+    attr === `@${loginLower}` ||
+    attr === loginLower
+  );
+}
 const DEFAULT_RUNTIMES = ["wasm", "check", "prove", "js", "python"];
 const R2_ARTIFACT_THRESHOLD_BYTES = 1024 * 1024; // Store artifacts > 1 MiB in R2 (streamed, zero DO RAM spike).
 const MAX_ARTIFACT_BYTES = 128 * 1024 * 1024; // 128 MiB hard per-artifact ceiling (fits Ruby/CPython + rootfs).
@@ -595,7 +638,35 @@ export class SpockJobCoordinator extends DurableObject<Env> {
 export class VerifierSandbox extends DurableObject<Env> {
   private starting: Promise<void> | undefined;
   private monitoring: Promise<void> | undefined;
+  private authToken: string | undefined;
   private readonly syncedHashes = new Set<string>();
+
+  private async getAuthToken(): Promise<string> {
+    if (this.authToken) return this.authToken;
+    const stored = await this.ctx.storage?.get<string>("verifierAuthToken").catch(() => undefined);
+    if (typeof stored === "string" && stored.length > 0) {
+      this.authToken = stored;
+      return stored;
+    }
+    const fresh = generateContainerAuthToken();
+    this.authToken = fresh;
+    await this.ctx.storage?.put("verifierAuthToken", fresh).catch(() => undefined);
+    return fresh;
+  }
+
+  private async rotateAuthToken(): Promise<string> {
+    const fresh = generateContainerAuthToken();
+    this.authToken = fresh;
+    await this.ctx.storage?.put("verifierAuthToken", fresh);
+    return fresh;
+  }
+
+  private async fetchInternal(port: Fetcher, path: string, init: RequestInit = {}): Promise<Response> {
+    const token = await this.getAuthToken();
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${token}`);
+    return port.fetch(`http://container${path}`, { ...init, headers });
+  }
 
   private getContainer(): Container {
     const container = this.ctx.container;
@@ -613,6 +684,7 @@ export class VerifierSandbox extends DurableObject<Env> {
       .catch(() => undefined)
       .finally(() => {
         this.monitoring = undefined;
+        this.authToken = undefined;
         this.syncedHashes.clear();
       });
   }
@@ -658,6 +730,7 @@ export class VerifierSandbox extends DurableObject<Env> {
     }
     if (!container.running) {
       this.syncedHashes.clear();
+      const verifierToken = await this.rotateAuthToken();
       container.start({
         image,
         instance: instanceType,
@@ -665,9 +738,12 @@ export class VerifierSandbox extends DurableObject<Env> {
         env: {
           PORT: String(CONTAINER_PORT),
           RUNNER_ID: `verifier-${this.ctx.id.toString().slice(0, 12)}`,
+          SPOCK_VERIFIER_TOKEN: verifierToken,
         },
       });
       await this.ctx.storage.put("verifierImage", imageKey).catch(() => undefined);
+    } else {
+      await this.getAuthToken();
     }
     this.observeExit();
     await container.setInactivityTimeout(timeoutMs);
@@ -697,7 +773,7 @@ export class VerifierSandbox extends DurableObject<Env> {
     const unchecked = unique.filter((h) => !this.syncedHashes.has(h));
     if (unchecked.length === 0) return;
 
-    const checkRes = await port.fetch("http://container/internal/artifacts/check", {
+    const checkRes = await this.fetchInternal(port, "/internal/artifacts/check", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ hashes: unchecked }),
@@ -724,7 +800,7 @@ export class VerifierSandbox extends DurableObject<Env> {
           }
           const obj = await this.env.SNAPSHOTS.get(meta.r2Key);
           if (!obj) throw new Error(`artifact ${hash} missing from R2 (${meta.r2Key})`);
-          putRes = await port.fetch(`http://container/internal/artifacts/${hash}`, {
+          putRes = await this.fetchInternal(port, `/internal/artifacts/${hash}`, {
             method: "PUT",
             headers: {
               "content-type": "application/octet-stream",
@@ -735,7 +811,7 @@ export class VerifierSandbox extends DurableObject<Env> {
         } else {
           const bytes = await storage.getArtifact(hash);
           if (!bytes) throw new Error(`artifact ${hash} missing from KeystoneDB`);
-          putRes = await port.fetch(`http://container/internal/artifacts/${hash}`, {
+          putRes = await this.fetchInternal(port, `/internal/artifacts/${hash}`, {
             method: "PUT",
             headers: { "content-type": "application/octet-stream" },
             body: bytes,
@@ -765,7 +841,7 @@ export class VerifierSandbox extends DurableObject<Env> {
       const hashes = [parsed.repo_artifact_hash ?? ""];
       if (parsed.vendor_artifact_hash) hashes.push(parsed.vendor_artifact_hash);
       await this.syncHashes(port, hashes);
-      return port.fetch(`http://container${url.pathname}`, {
+      return this.fetchInternal(port, url.pathname, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: rawBody,
@@ -991,6 +1067,13 @@ export class CampaignAgent extends DurableObject<Env> {
           };
         },
         submitAndVerifyFinding: async (input) => {
+          const hasValidRepoArtifactHash =
+            typeof input.repoArtifactHash === "string" &&
+            HEX_SHA256.test(input.repoArtifactHash);
+          const hasValidVendorArtifactHash =
+            typeof input.vendorArtifactHash === "string" &&
+            HEX_SHA256.test(input.vendorArtifactHash);
+          const canVerifyNow = hasValidRepoArtifactHash || input.visibility === "public";
           const submitted = await submitFindingService(
             env,
             storage,
@@ -1014,14 +1097,16 @@ export class CampaignAgent extends DurableObject<Env> {
               suite_cmd: input.suiteCmd,
               lint_cmd: input.lintCmd,
               dst_verify_cmd: input.dstVerifyCmd,
-              repo_artifact_hash: input.repoArtifactHash,
-              vendor_artifact_hash: input.vendorArtifactHash,
+              ...(hasValidRepoArtifactHash ? { repo_artifact_hash: input.repoArtifactHash } : {}),
+              ...(hasValidVendorArtifactHash
+                ? { vendor_artifact_hash: input.vendorArtifactHash }
+                : {}),
               repro_patch: input.reproPatch,
               fix_patch: input.fixPatch,
               report_md: input.reportMd,
               submitted_by: input.submittedBy,
               attributed_to: input.attributedTo,
-              verify_now: true,
+              verify_now: canVerifyNow,
             },
           );
           const f = submitted.finding;
@@ -1124,9 +1209,37 @@ export class CampaignAgent extends DurableObject<Env> {
 export class SpockRunner extends DurableObject<Env> {
   private starting: Promise<void> | undefined;
   private monitoring: Promise<void> | undefined;
+  private authToken: string | undefined;
   private syncedHashes = new Set<string>();
   private syncedSnapshots = new Set<string>();
   private syncedCwasmSnapshots = new Set<string>();
+
+  private async getAuthToken(): Promise<string> {
+    if (this.authToken) return this.authToken;
+    const stored = await this.ctx.storage?.get<string>("runnerAuthToken").catch(() => undefined);
+    if (typeof stored === "string" && stored.length > 0) {
+      this.authToken = stored;
+      return stored;
+    }
+    const fresh = generateContainerAuthToken();
+    this.authToken = fresh;
+    await this.ctx.storage?.put("runnerAuthToken", fresh).catch(() => undefined);
+    return fresh;
+  }
+
+  private async rotateAuthToken(): Promise<string> {
+    const fresh = generateContainerAuthToken();
+    this.authToken = fresh;
+    await this.ctx.storage?.put("runnerAuthToken", fresh);
+    return fresh;
+  }
+
+  private async fetchInternal(port: Fetcher, path: string, init: RequestInit = {}): Promise<Response> {
+    const token = await this.getAuthToken();
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${token}`);
+    return port.fetch(`http://container${path}`, { ...init, headers });
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1156,6 +1269,7 @@ export class SpockRunner extends DurableObject<Env> {
       .catch(() => undefined)
       .finally(() => {
         this.monitoring = undefined;
+        this.authToken = undefined;
         this.syncedHashes.clear();
         this.syncedSnapshots.clear();
         this.syncedCwasmSnapshots.clear();
@@ -1191,6 +1305,7 @@ export class SpockRunner extends DurableObject<Env> {
       if (!image) {
         throw new Error("container image 'runner' is not configured in cloudflare.config.ts");
       }
+      const runnerToken = await this.rotateAuthToken();
       container.start({
         image,
         instance: instanceType,
@@ -1198,8 +1313,11 @@ export class SpockRunner extends DurableObject<Env> {
         env: {
           PORT: String(CONTAINER_PORT),
           RUNNER_ID: this.ctx.id.toString(),
+          SPOCK_RUNNER_TOKEN: runnerToken,
         },
       });
+    } else {
+      await this.getAuthToken();
     }
     this.observeExit();
     await container.setInactivityTimeout(timeoutMs);
@@ -1229,7 +1347,7 @@ export class SpockRunner extends DurableObject<Env> {
     const unchecked = uniqueHashes.filter((h) => !this.syncedHashes.has(h));
     if (unchecked.length === 0) return;
 
-    const checkRes = await port.fetch("http://container/internal/artifacts/check", {
+    const checkRes = await this.fetchInternal(port, "/internal/artifacts/check", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ hashes: unchecked }),
@@ -1261,7 +1379,7 @@ export class SpockRunner extends DurableObject<Env> {
             throw new Error(`artifact ${hash} missing from R2 (${meta.r2Key})`);
           }
           // Stream directly from R2 to the container HTTP port (zero DO memory buffering).
-          putRes = await port.fetch(`http://container/internal/artifacts/${hash}`, {
+          putRes = await this.fetchInternal(port, `/internal/artifacts/${hash}`, {
             method: "PUT",
             headers: {
               "content-type": "application/octet-stream",
@@ -1274,7 +1392,7 @@ export class SpockRunner extends DurableObject<Env> {
           if (!bytes) {
             throw new Error(`artifact ${hash} missing from KeystoneDB`);
           }
-          putRes = await port.fetch(`http://container/internal/artifacts/${hash}`, {
+          putRes = await this.fetchInternal(port, `/internal/artifacts/${hash}`, {
             method: "PUT",
             headers: { "content-type": "application/octet-stream" },
             body: bytes,
@@ -1294,7 +1412,7 @@ export class SpockRunner extends DurableObject<Env> {
     const unchecked = unique.filter((id) => !this.syncedSnapshots.has(id));
     if (unchecked.length === 0) return;
 
-    const checkRes = await port.fetch("http://container/internal/snapshots/check", {
+    const checkRes = await this.fetchInternal(port, "/internal/snapshots/check", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ids: unchecked }),
@@ -1322,7 +1440,7 @@ export class SpockRunner extends DurableObject<Env> {
           throw new Error(`snapshot ${id} missing from R2 (${r2Key})`);
         }
         // Stream directly from R2 to container (supports large memory snapshots without DO OOM).
-        const putRes = await port.fetch(`http://container/internal/snapshots/${id}`, {
+        const putRes = await this.fetchInternal(port, `/internal/snapshots/${id}`, {
           method: "PUT",
           headers: {
             "content-type": "application/octet-stream",
@@ -1344,7 +1462,7 @@ export class SpockRunner extends DurableObject<Env> {
     const unchecked = unique.filter((id) => !this.syncedCwasmSnapshots.has(id));
     if (unchecked.length === 0) return;
 
-    const checkRes = await port.fetch("http://container/internal/cwasm/check", {
+    const checkRes = await this.fetchInternal(port, "/internal/cwasm/check", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ids: unchecked }),
@@ -1374,7 +1492,7 @@ export class SpockRunner extends DurableObject<Env> {
         if (!obj) {
           throw new Error(`cwasm snapshot ${id} missing from R2 (${r2Key})`);
         }
-        const putRes = await port.fetch(`http://container/internal/cwasm/${id}`, {
+        const putRes = await this.fetchInternal(port, `/internal/cwasm/${id}`, {
           method: "PUT",
           headers: {
             "content-type": "application/octet-stream",
@@ -1413,7 +1531,7 @@ export class SpockRunner extends DurableObject<Env> {
         if (syncTasks.length > 0) {
           await Promise.all(syncTasks);
         }
-        return port.fetch("http://container/internal/test", {
+        return this.fetchInternal(port, "/internal/test", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload),
@@ -1438,7 +1556,7 @@ export class SpockRunner extends DurableObject<Env> {
           files,
           wasm_path: payload.wasm_path || files[0].path,
         };
-        return port.fetch("http://container/internal/snapshots/capture", {
+        return this.fetchInternal(port, "/internal/snapshots/capture", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(normalized),
@@ -1454,7 +1572,7 @@ export class SpockRunner extends DurableObject<Env> {
         };
         const port = await this.ensureReady(payload.instance_type);
         await this.syncArtifacts(port, payload.files);
-        return port.fetch(`http://container${url.pathname}`, {
+        return this.fetchInternal(port, url.pathname, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload),
@@ -1825,14 +1943,15 @@ export const securityHeadersMiddleware: MiddlewareHandler<AppEnv> = async (c, ne
 const csrfProtectionMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => {
   if (MUTATING_METHODS.has(c.req.method.toUpperCase())) {
     const pathname = new URL(c.req.url).pathname;
-    const hasBearer = Boolean(extractBearerToken(c.req.header("authorization") ?? null));
-    if (!hasBearer && pathname !== "/webhooks/github") {
+    if (pathname !== "/webhooks/github") {
       const cookieHeader = c.req.header("cookie");
       const hasSessionCookie = Boolean(
         readCookie(cookieHeader, PORTAL_SESSION_COOKIE) ||
           readCookie(cookieHeader, "CF_Authorization"),
       );
       if (hasSessionCookie) {
+        // NEVER skip Origin/Referer validation when a browser session cookie is present,
+        // even if an Authorization: Bearer header is also attached.
         const check = verifyCsrfOriginOrReferer(c.req.raw);
         if (!check.ok) {
           return c.json({ error: check.reason }, 403);
@@ -1890,7 +2009,7 @@ async function handleGithubWebhook(c: AppContext) {
       event === "check_suite" ||
       event === "pull_request")
   ) {
-    const stub = c.env.PR_SHEPHERD.getByName(`${repo}#${prNumber}`);
+    const stub = c.env.PR_SHEPHERD.getByName(shepherdDoName(repo, prNumber));
     c.executionCtx.waitUntil(
       stub
         .fetch("http://shepherd/step", {
@@ -3093,45 +3212,60 @@ export async function triggerRepoScanService(
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const repoLower = opts.repo.trim().toLowerCase();
   const allCampaigns = await storage.listCampaigns(200);
+  let effectiveDurationMinutes = Math.max(15, Math.min(240, Math.round(opts.durationMinutes)));
+  let tierLimits: ReturnType<typeof tierLimitsFor> | null = null;
+  let userTier: UserTier | null = null;
+  if (opts.enforceTierForUser) {
+    userTier = await resolvePortalUserTier(env, storage, opts.enforceTierForUser);
+    tierLimits = tierLimitsFor(userTier);
+    effectiveDurationMinutes = Math.min(effectiveDurationMinutes, tierLimits.maxDurationMinutes);
+  }
+  const shouldSanitizeForUser = Boolean(opts.enforceTierForUser && userTier !== "admin");
+  const formatBody = (body: Record<string, unknown>) =>
+    shouldSanitizeForUser ? sanitizeCampaignResponseForUser(body) : body;
+
   const running = allCampaigns.find(
     (camp) =>
       camp.repo.toLowerCase() === repoLower &&
       (camp.status === "active" || camp.status === "running"),
   );
   if (running) {
-    return { status: 200, body: { campaign: running, already_running: true } };
+    return {
+      status: 200,
+      body: formatBody({
+        campaign: running as unknown as Record<string, unknown>,
+        already_running: true,
+      }),
+    };
   }
 
-  let effectiveDurationMinutes = Math.max(15, Math.min(240, Math.round(opts.durationMinutes)));
-  let tierLimits: ReturnType<typeof tierLimitsFor> | null = null;
-  if (opts.enforceTierForUser) {
-    const tier = await resolvePortalUserTier(env, storage, opts.enforceTierForUser);
-    tierLimits = tierLimitsFor(tier);
-    effectiveDurationMinutes = Math.min(effectiveDurationMinutes, tierLimits.maxDurationMinutes);
-
-    // Enforce per-user concurrent campaign limit identically across Portal API and public MCP.
+  if (opts.enforceTierForUser && tierLimits) {
+    // Enforce per-user concurrent campaign limit identically across Portal API and public MCP,
+    // including paused campaigns so `scan -> pause -> scan -> resume` cannot bypass quotas.
     const loginLower = opts.enforceTierForUser.login.trim().toLowerCase();
-    const userActiveCount = allCampaigns.filter((camp) => {
-      if (camp.status !== "active" && camp.status !== "running") return false;
-      const u = (camp.user ?? "").trim().toLowerCase();
-      const sb = (camp.startedBy ?? "").trim().toLowerCase();
-      const attr = (camp.attributedTo ?? "").trim().toLowerCase();
-      return (
-        u === loginLower ||
-        u === `github:${loginLower}` ||
-        u === `mcp:${loginLower}` ||
-        sb === loginLower ||
-        sb === `github:${loginLower}` ||
-        sb === `mcp:${loginLower}` ||
-        attr === `@${loginLower}` ||
-        attr === loginLower
-      );
-    }).length;
+    const userActiveCount = allCampaigns.filter(
+      (camp) =>
+        (camp.status === "active" || camp.status === "running") &&
+        campaignBelongsToUser(camp, loginLower),
+    ).length;
     if (userActiveCount >= tierLimits.maxConcurrentCampaigns) {
       return {
         status: 429,
         body: {
           error: `${tierLimits.label} tier allows at most ${tierLimits.maxConcurrentCampaigns} concurrent campaign(s); stop an active campaign or wait for it to finish.`,
+        },
+      };
+    }
+    const userActiveOrPausedCount = allCampaigns.filter(
+      (camp) =>
+        (camp.status === "active" || camp.status === "running" || camp.status === "paused") &&
+        campaignBelongsToUser(camp, loginLower),
+    ).length;
+    if (userTier !== "admin" && userActiveOrPausedCount >= tierLimits.maxConcurrentCampaigns) {
+      return {
+        status: 429,
+        body: {
+          error: `${tierLimits.label} tier allows at most ${tierLimits.maxConcurrentCampaigns} active or paused campaign(s); resume or stop a paused campaign before starting another.`,
         },
       };
     }
@@ -3313,13 +3447,16 @@ export async function triggerRepoScanService(
       ...(opts.installationId ? { installationId: opts.installationId } : {}),
       ...(opts.nodeOwnerKey && opts.nodeId ? { nodeOwnerKey: opts.nodeOwnerKey, nodeId: opts.nodeId } : {}),
     });
-    return { status: 201, body: started as unknown as Record<string, unknown> };
+    return { status: 201, body: formatBody(started as unknown as Record<string, unknown>) };
   } catch (err) {
     await storage.updateCampaign(campaign.id, { status: "cancelled" }).catch(() => undefined);
     const status = err instanceof HttpStatusError ? err.status : 400;
     return {
       status,
-      body: { campaign, error: err instanceof Error ? err.message : String(err) },
+      body: formatBody({
+        campaign: campaign as unknown as Record<string, unknown>,
+        error: err instanceof Error ? err.message : String(err),
+      }),
     };
   }
 }
@@ -3456,6 +3593,8 @@ async function handlePublicMcpRequest(c: AppContext): Promise<Response> {
           typeof input.max_open_prs === "number"
             ? Math.max(1, Math.min(5, Math.round(input.max_open_prs)))
             : (prev?.maxOpenPrs ?? settings.defaultMaxOpenPrs),
+        ...(prev?.installationId !== undefined ? { installationId: prev.installationId } : {}),
+        ...(prev?.preferredNodeId !== undefined ? { preferredNodeId: prev.preferredNodeId } : {}),
         connectedBy: rec.user,
         updatedAt: Date.now(),
       });
@@ -3483,7 +3622,7 @@ async function handlePublicMcpRequest(c: AppContext): Promise<Response> {
         enforceTierForUser: { githubUserId: ghUserId, login: rec.user },
       });
       if (res.status >= 400) throw new Error(String(res.body.error ?? `HTTP ${res.status}`));
-      return res.body;
+      return sanitizeCampaignResponseForUser(res.body);
     },
     getFindingDetail: (id) => getFindingDetailService(c.env, storage, id),
     getFindingReproPrompt: async (id) => {
@@ -3540,7 +3679,9 @@ async function handlePublicMcpRequest(c: AppContext): Promise<Response> {
       return { finding: updated ?? existing };
     },
     controlCampaign: (id, action, reason) =>
-      controlCampaignService(c.env, storage, publish, id, action, reason),
+      controlCampaignService(c.env, storage, publish, id, action, reason, {
+        enforceTierForUser: { githubUserId: ghUserId, login: rec.user },
+      }),
     getCampaignStatus: (id) => getCampaignStatusService(c.env, storage, id),
     getCampaignLogs: (id, limit, afterSeq) => getCampaignLogsService(c.env, id, limit, afterSeq),
     runInlineCommand: async (kind, input) => {
@@ -3691,7 +3832,9 @@ portalApi.post("/repos/scan", async (c) => {
         }
       : {}),
   });
-  return c.json(out.body, out.status as 200 | 201 | 400 | 402 | 429 | 502 | 503);
+  const tier = await resolvePortalUserTier(c.env, storage, resolved.session);
+  const responseBody = tier === "admin" ? out.body : sanitizeCampaignResponseForUser(out.body);
+  return c.json(responseBody, out.status as 200 | 201 | 400 | 402 | 429 | 502 | 503);
 });
 
 portalApi.post("/repos/scan/stop", async (c) => {
@@ -3851,11 +3994,28 @@ portalApi.post("/campaigns/:id/:action", async (c) => {
     // optional body
   }
   try {
-    const out = await controlCampaignService(c.env, storage, publish, id, action, reason);
-    return c.json({ ok: true, campaign: out.campaign ?? campaign, state: out.state });
+    const out = await controlCampaignService(c.env, storage, publish, id, action, reason, {
+      enforceTierForUser: {
+        githubUserId: resolved.session.githubUserId,
+        login: resolved.session.login,
+      },
+    });
+    const rawCampaign = (out.campaign ?? campaign) as unknown as Record<string, unknown>;
+    const safeCampaign = tier === "admin" ? rawCampaign : sanitizeCampaignForUser(rawCampaign);
+    const safeState =
+      tier === "admin" || !out.state
+        ? out.state
+        : projectAgentStateForUser(out.state as unknown as Record<string, unknown>);
+    return c.json({ ok: true, campaign: safeCampaign, state: safeState });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return c.json({ error: msg }, msg.startsWith("campaign not found") ? 404 : 400);
+    const status =
+      err instanceof HttpStatusError
+        ? err.status
+        : msg.startsWith("campaign not found")
+          ? 404
+          : 400;
+    return c.json({ error: msg }, status as 400 | 404 | 409 | 429 | 503);
   }
 });
 
@@ -5677,15 +5837,57 @@ export async function controlCampaignService(
   campaignId: string,
   action: "pause" | "resume" | "stop",
   reason?: string,
+  opts?: { enforceTierForUser?: { githubUserId: number; login: string } },
 ): Promise<{ campaign: Record<string, unknown> | null; state: CampaignAgentState | null }> {
   const campaign = await storage.getCampaign(campaignId);
   if (!campaign) throw new Error(`campaign not found: ${campaignId}`);
+  const isTerminal =
+    campaign.status === "completed" ||
+    campaign.status === "budget_exhausted" ||
+    campaign.status === "time_expired" ||
+    campaign.status === "cancelled";
+
+  if (action === "resume" && !isTerminal) {
+    const [defaults, allCampaigns] = await Promise.all([
+      storage.getCampaignDefaults(),
+      storage.listCampaigns(200),
+    ]);
+    const activeOthers = allCampaigns.filter(
+      (c) => (c.status === "running" || c.status === "active") && c.id !== campaignId,
+    );
+    const repoLower = campaign.repo.trim().toLowerCase();
+    const sameRepoRunning = activeOthers.find((c) => c.repo.trim().toLowerCase() === repoLower);
+    if (sameRepoRunning) {
+      throw new HttpStatusError(
+        409,
+        `another campaign (${sameRepoRunning.id}) is already running for ${campaign.repo}; stop it before resuming`,
+      );
+    }
+    if (activeOthers.length >= defaults.maxConcurrentCampaigns) {
+      throw new HttpStatusError(
+        429,
+        `rate_limit: max concurrent campaigns reached (${activeOthers.length}/${defaults.maxConcurrentCampaigns} running). Pause or stop an active campaign before resuming.`,
+      );
+    }
+    if (opts?.enforceTierForUser) {
+      const tier = await resolvePortalUserTier(env, storage, opts.enforceTierForUser);
+      if (tier !== "admin") {
+        const tierLimits = tierLimitsFor(tier);
+        const loginLower = opts.enforceTierForUser.login.trim().toLowerCase();
+        const userActiveOthers = activeOthers.filter((c) =>
+          campaignBelongsToUser(c, loginLower),
+        ).length;
+        if (userActiveOthers >= tierLimits.maxConcurrentCampaigns) {
+          throw new HttpStatusError(
+            429,
+            `${tierLimits.label} tier allows at most ${tierLimits.maxConcurrentCampaigns} concurrent campaign(s); stop an active campaign before resuming.`,
+          );
+        }
+      }
+    }
+  }
+
   const applyFallbackTransition = async () => {
-    const isTerminal =
-      campaign.status === "completed" ||
-      campaign.status === "budget_exhausted" ||
-      campaign.status === "time_expired" ||
-      campaign.status === "cancelled";
     if (isTerminal) {
       return { campaign: campaign as unknown as Record<string, unknown>, state: null };
     }
@@ -5842,7 +6044,13 @@ function makeCampaignControlHandler(action: "pause" | "resume" | "stop") {
       return c.json(out);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return c.json({ error: msg }, msg.startsWith("campaign not found") ? 404 : 400);
+      const status =
+        err instanceof HttpStatusError
+          ? err.status
+          : msg.startsWith("campaign not found")
+            ? 404
+            : 400;
+      return c.json({ error: msg }, status as 400 | 404 | 409 | 429 | 503);
     }
   };
 }
@@ -5973,10 +6181,10 @@ async function handleVerifyFinding(c: AppContext) {
 async function handlePatchFinding(c: AppContext) {
   const id = c.req.param("id") ?? "";
   let body: {
-    status?: string;
-    summary?: string;
-    pr_url?: string;
-    attributed_to?: string;
+    status?: string | null;
+    summary?: string | null;
+    pr_url?: string | null;
+    attributed_to?: string | null;
     tags?: string[];
     disclosure_path?: "private_advisory" | "public_pr";
   };
@@ -5985,13 +6193,15 @@ async function handlePatchFinding(c: AppContext) {
   } catch {
     return c.json({ error: "invalid JSON body" }, 400);
   }
-  if (body.status !== undefined && !VALID_TRIAGE_STATUSES.has(body.status as FindingStatus)) {
-    return c.json(
-      { error: `invalid triage status '${body.status}'; allowed: ${Array.from(VALID_TRIAGE_STATUSES).join(", ")}` },
-      400,
-    );
+  if (body.status !== undefined && body.status !== null) {
+    if (typeof body.status !== "string" || !VALID_TRIAGE_STATUSES.has(body.status as FindingStatus)) {
+      return c.json(
+        { error: `invalid triage status '${body.status}'; allowed: ${Array.from(VALID_TRIAGE_STATUSES).join(", ")}` },
+        400,
+      );
+    }
   }
-  if (body.pr_url !== undefined) {
+  if (body.pr_url !== undefined && body.pr_url !== null) {
     if (typeof body.pr_url !== "string") {
       return c.json({ error: "pr_url must be a string" }, 400);
     }
@@ -6292,7 +6502,7 @@ async function handlePublishFinding(c: AppContext) {
       result.headSha &&
       c.env.PR_SHEPHERD
     ) {
-      const stub = c.env.PR_SHEPHERD.getByName(`${detail.finding.repo}#${result.prNumber}`);
+      const stub = c.env.PR_SHEPHERD.getByName(shepherdDoName(detail.finding.repo, result.prNumber));
       c.executionCtx.waitUntil(
         stub
           .fetch("http://shepherd/start", {
@@ -6326,7 +6536,7 @@ async function handleGetFindingShepherd(c: AppContext) {
   if (!finding.githubPrNumber || !c.env.PR_SHEPHERD) {
     return c.json({ state: null });
   }
-  const stub = c.env.PR_SHEPHERD.getByName(`${finding.repo}#${finding.githubPrNumber}`);
+  const stub = c.env.PR_SHEPHERD.getByName(shepherdDoName(finding.repo, finding.githubPrNumber));
   const res = await stub.fetch("http://shepherd/state");
   return new Response(await res.text(), {
     status: res.status,
@@ -6341,7 +6551,7 @@ async function handlePollFindingShepherd(c: AppContext) {
   if (!finding.githubPrNumber || !c.env.PR_SHEPHERD) {
     return c.json({ error: "finding has no tracked GitHub PR" }, 400);
   }
-  const stub = c.env.PR_SHEPHERD.getByName(`${finding.repo}#${finding.githubPrNumber}`);
+  const stub = c.env.PR_SHEPHERD.getByName(shepherdDoName(finding.repo, finding.githubPrNumber));
   const res = await stub.fetch("http://shepherd/step", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -6426,6 +6636,8 @@ app.all("/mcp", async (c) => {
           typeof input.max_open_prs === "number"
             ? Math.max(1, Math.min(5, Math.round(input.max_open_prs)))
             : (prev?.maxOpenPrs ?? settings.defaultMaxOpenPrs),
+        ...(prev?.installationId !== undefined ? { installationId: prev.installationId } : {}),
+        ...(prev?.preferredNodeId !== undefined ? { preferredNodeId: prev.preferredNodeId } : {}),
         connectedBy: identity.user,
         updatedAt: Date.now(),
       });

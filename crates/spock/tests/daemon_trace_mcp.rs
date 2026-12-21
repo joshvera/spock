@@ -1142,3 +1142,249 @@ model m { init = State::init; next = State::next; deadlock = false; }
         .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
         .output();
 }
+
+#[test]
+fn r4_c_05_and_r4_c_07_daemon_session_finish_zero_matched_and_symlink_cycle_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("r4-daemon.sock");
+    let proj = dir.path().join("proj");
+    fs::create_dir_all(proj.join("sub")).unwrap();
+    let spec = proj.join("sub/ledger.spock");
+    fs::write(&spec, LEDGER_SPEC).unwrap();
+
+    // R4-C-07: directory symlink cycle inside watched tree must NOT recurse infinitely!
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&proj, proj.join("sub/cycle_root")).unwrap();
+        std::os::unix::fs::symlink(proj.join("sub"), proj.join("sub/cycle_self")).unwrap();
+    }
+
+    let start = Command::new(spock_bin())
+        .env("SPOCK_NO_MESH", "1")
+        .args(["daemon", "start", "--socket", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "stderr={}", String::from_utf8_lossy(&start.stderr));
+    let mut client = Client::connect(Some(&sock)).expect("connect to r4 daemon");
+
+    let watched: spock_cli::daemon::protocol::WatchResult = client
+        .call(
+            "watch.add",
+            &spock_cli::daemon::protocol::WatchParams { path: proj.to_str().unwrap().into() },
+        )
+        .expect("watch.add with directory symlink cycle must complete without looping");
+    assert!(watched.prewarmed >= 1, "must still prewarm real spec: {watched:?}");
+
+    // R4-C-05: open a session and finish immediately (matched == 0) with coverage gates enabled -> fail closed!
+    let opened: SessionOpenResult = client
+        .call(
+            "session.open",
+            &SessionOpenParams {
+                spec: spec.to_str().unwrap().into(),
+                model: Some("small".into()),
+                root: None,
+                name: None,
+            },
+        )
+        .unwrap();
+    let fin: SessionFinishResult = client
+        .call(
+            "session.finish",
+            &SessionFinishParams {
+                session_id: opened.session_id,
+                require_all_actions: true,
+                require_actions: vec!["reserve".into()],
+                require_all_fields: true,
+                require_fields: vec!["free".into()],
+                max_stutters: None,
+            },
+        )
+        .unwrap();
+    assert!(!fin.passed, "matched==0 with enabled coverage gates must fail closed: {fin:?}");
+    assert_eq!(fin.status, "coverage_failed");
+    assert!(!fin.coverage_errors.is_empty());
+    let cov = fin.coverage.expect("empty TraceCoverage must be reported");
+    assert!(!cov.missing_actions.is_empty());
+    assert!(!cov.missing_fields.is_empty());
+
+    // Open a second session and finish with matched == 0 and NO coverage gates -> passes.
+    let opened2: SessionOpenResult = client
+        .call(
+            "session.open",
+            &SessionOpenParams {
+                spec: spec.to_str().unwrap().into(),
+                model: Some("small".into()),
+                root: None,
+                name: None,
+            },
+        )
+        .unwrap();
+    let fin2: SessionFinishResult = client
+        .call(
+            "session.finish",
+            &SessionFinishParams {
+                session_id: opened2.session_id,
+                require_all_actions: false,
+                require_actions: Vec::new(),
+                require_all_fields: false,
+                require_fields: Vec::new(),
+                max_stutters: None,
+            },
+        )
+        .unwrap();
+    assert!(fin2.passed, "matched==0 with no gates should pass: {fin2:?}");
+
+    let _ = Command::new(spock_bin())
+        .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
+        .output();
+}
+
+#[cfg(unix)]
+#[test]
+fn r4_a_05_mcp_rejects_output_symlinks_and_escaping_default_spec_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let spec = workspace.join("ledger.spock");
+    fs::write(&spec, LEDGER_SPEC).unwrap();
+
+    let outside_tla = outside.join("victim.tla");
+    let outside_cfg = outside.join("victim.cfg");
+    fs::write(&outside_tla, "ORIGINAL_TLA").unwrap();
+    fs::write(&outside_cfg, "ORIGINAL_CFG").unwrap();
+
+    // Symlink at output leaf (`out.tla -> outside/victim.tla`) and derived `.cfg` leaf (`Derived.cfg -> outside/victim.cfg`).
+    std::os::unix::fs::symlink(&outside_tla, workspace.join("out.tla")).unwrap();
+    std::os::unix::fs::symlink(&outside_cfg, workspace.join("Derived.cfg")).unwrap();
+    // Escaping default `spec` directory symlink (`ws/spec -> outside`).
+    std::os::unix::fs::symlink(&outside, workspace.join("spec")).unwrap();
+
+    let sock = dir.path().join("r4-mcp.sock");
+    let mut child = Command::new(spock_bin())
+        .args(["mcp", "--socket", sock.to_str().unwrap(), "--root", workspace.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn spock mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let rpc = |stdin: &mut std::process::ChildStdin,
+               stdout: &mut BufReader<std::process::ChildStdout>,
+               msg: Value|
+     -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC response")
+    };
+
+    let init = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "r4-a-05-test", "version": "1.0" }
+            }
+        }),
+    );
+    assert!(init.get("result").is_some(), "init failed: {init}");
+    writeln!(stdin, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .unwrap();
+    stdin.flush().unwrap();
+
+    // 1. `spock_migrate` writing directly to a symlink output leaf must be rejected!
+    let mig_sym = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_migrate",
+                "arguments": { "input": "ledger.spock", "to": "tla", "output": "out.tla" }
+            }
+        }),
+    );
+    assert!(
+        mig_sym.get("error").is_some() || mig_sym["result"]["isError"] == json!(true),
+        "symlink output leaf must be rejected: {mig_sym}"
+    );
+    assert_eq!(fs::read_to_string(&outside_tla).unwrap(), "ORIGINAL_TLA");
+
+    // 2. `spock_migrate` writing derived `.cfg` where `Derived.cfg` is a symlink must be rejected!
+    let mig_cfg_sym = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_migrate",
+                "arguments": { "input": "ledger.spock", "to": "tla", "output": "Derived.tla" }
+            }
+        }),
+    );
+    assert!(
+        mig_cfg_sym.get("error").is_some() || mig_cfg_sym["result"]["isError"] == json!(true),
+        "derived .cfg symlink must be rejected: {mig_cfg_sym}"
+    );
+    assert_eq!(fs::read_to_string(&outside_cfg).unwrap(), "ORIGINAL_CFG");
+
+    // 3. `spock_test_list` with default `spec` symlink escaping root must be rejected!
+    let list_esc = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_test_list",
+                "arguments": {}
+            }
+        }),
+    );
+    assert!(
+        list_esc.get("error").is_some() || list_esc["result"]["isError"] == json!(true),
+        "escaping default spec symlink in spock_test_list must be rejected: {list_esc}"
+    );
+
+    // 4. `spock_test_run` with default `spec` symlink escaping root must be rejected!
+    let run_esc = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_test_run",
+                "arguments": {}
+            }
+        }),
+    );
+    assert!(
+        run_esc.get("error").is_some() || run_esc["result"]["isError"] == json!(true),
+        "escaping default spec symlink in spock_test_run must be rejected: {run_esc}"
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = Command::new(spock_bin())
+        .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
+        .output();
+}

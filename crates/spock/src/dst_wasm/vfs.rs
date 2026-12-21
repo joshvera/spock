@@ -21,6 +21,7 @@ pub const EINVAL: i32 = 28;
 pub const EIO: i32 = 29;
 pub const EISDIR: i32 = 31;
 pub const EMFILE: i32 = 33;
+pub const ENAMETOOLONG: i32 = 37;
 pub const ENOENT: i32 = 44;
 pub const ENOSPC: i32 = 51;
 pub const ENOTDIR: i32 = 54;
@@ -32,6 +33,10 @@ pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_MOUNT_DEPTH: usize = 64;
 /// Maximum open file descriptors per sandbox instance.
 pub const MAX_OPEN_FDS: usize = 4096;
+/// Maximum total VFS nodes (files + directories) stored in `VirtualFs::nodes`.
+pub const MAX_VFS_NODES: usize = 65_536;
+/// Maximum VFS path length in bytes (POSIX `PATH_MAX`).
+pub const MAX_PATH_BYTES: usize = 4_096;
 /// Start of reserved virtual device FD range (`/dev/spock_sqlite`, `/dev/spock_seed`, `/dev/spock_ctl`).
 pub const RESERVED_DEV_FD_START: i32 = 1_000_000;
 
@@ -204,9 +209,15 @@ impl VirtualFs {
 
     pub fn total_bytes(&self) -> u64 {
         self.nodes
-            .values()
-            .filter(|n| n.dirty_exists && !n.dirty_is_dir)
-            .map(|n| n.dirty_data.len() as u64)
+            .iter()
+            .map(|(path, n)| {
+                let mut bytes = path.len() as u64;
+                bytes = bytes.saturating_add(n.dirty_data.len() as u64);
+                if !Arc::ptr_eq(&n.dirty_data, &n.durable_data) {
+                    bytes = bytes.saturating_add(n.durable_data.len() as u64);
+                }
+                bytes
+            })
             .sum()
     }
 
@@ -278,19 +289,33 @@ impl VirtualFs {
         max_bytes: u64,
     ) -> Result<()> {
         let norm_prefix = normalize_guest_prefix(guest_prefix);
+        if norm_prefix.len() > MAX_PATH_BYTES {
+            bail!(
+                "VFS mount prefix exceeded maximum path length ({MAX_PATH_BYTES} bytes): {norm_prefix}"
+            );
+        }
+        let mut total_bytes = self.total_bytes();
         // Ensure all ancestor directories of `norm_prefix` exist durably.
         if norm_prefix != "/" {
             let mut cur = String::new();
             for seg in norm_prefix.split('/').filter(|s| !s.is_empty()) {
                 cur.push('/');
                 cur.push_str(seg);
-                self.nodes
-                    .entry(cur.clone())
-                    .or_insert_with(|| VfsNode::new_dir(1_735_689_600_000_000_000, true));
+                if !self.nodes.contains_key(&cur) {
+                    if self.nodes.len() >= MAX_VFS_NODES {
+                        bail!("VFS mount exceeded maximum node limit ({MAX_VFS_NODES})");
+                    }
+                    let next_total = total_bytes.saturating_add(cur.len() as u64);
+                    if next_total > max_bytes {
+                        bail!("VFS mount exceeded byte budget ({max_bytes} bytes) at {cur}");
+                    }
+                    total_bytes = next_total;
+                    self.nodes
+                        .insert(cur.clone(), VfsNode::new_dir(1_735_689_600_000_000_000, true));
+                }
             }
         }
 
-        let mut total_bytes = self.total_bytes();
         let mut stack = vec![(host_dir.to_path_buf(), norm_prefix, 0usize)];
         while let Some((cur_host, cur_guest, depth)) = stack.pop() {
             if depth > max_depth {
@@ -299,10 +324,17 @@ impl VirtualFs {
                     cur_host.display()
                 );
             }
-            if cur_guest != "/" {
+            if cur_guest != "/" && !self.nodes.contains_key(&cur_guest) {
+                if self.nodes.len() >= MAX_VFS_NODES {
+                    bail!("VFS mount exceeded maximum node limit ({MAX_VFS_NODES})");
+                }
+                let next_total = total_bytes.saturating_add(cur_guest.len() as u64);
+                if next_total > max_bytes {
+                    bail!("VFS mount exceeded byte budget ({max_bytes} bytes) at {cur_guest}");
+                }
+                total_bytes = next_total;
                 self.nodes
-                    .entry(cur_guest.clone())
-                    .or_insert_with(|| VfsNode::new_dir(1_735_689_600_000_000_000, true));
+                    .insert(cur_guest.clone(), VfsNode::new_dir(1_735_689_600_000_000_000, true));
             }
             let mut entries: Vec<_> = fs::read_dir(&cur_host)
                 .with_context(|| format!("failed to read VFS host dir {}", cur_host.display()))?
@@ -319,6 +351,12 @@ impl VirtualFs {
                 } else {
                     format!("{cur_guest}/{name_str}")
                 };
+                if guest_path.len() > MAX_PATH_BYTES {
+                    bail!(
+                        "VFS mount path exceeded maximum length ({MAX_PATH_BYTES} bytes) at {}",
+                        path.display()
+                    );
+                }
                 // Use `symlink_metadata` so symlinks are never followed outside the mounted tree.
                 let Ok(meta) = fs::symlink_metadata(&path) else { continue };
                 if meta.file_type().is_symlink() {
@@ -333,8 +371,16 @@ impl VirtualFs {
                     }
                     stack.push((path, guest_path, depth + 1));
                 } else if meta.is_file() {
+                    let is_new_node = !self.nodes.contains_key(&guest_path);
+                    if is_new_node && self.nodes.len() >= MAX_VFS_NODES {
+                        bail!(
+                            "VFS mount exceeded maximum node limit ({MAX_VFS_NODES}) at {}",
+                            path.display()
+                        );
+                    }
+                    let key_delta = if is_new_node { guest_path.len() as u64 } else { 0 };
                     let file_len = meta.len();
-                    let next_total = total_bytes.saturating_add(file_len);
+                    let next_total = total_bytes.saturating_add(key_delta).saturating_add(file_len);
                     if next_total > max_bytes {
                         bail!(
                             "VFS mount exceeded byte budget ({max_bytes} bytes) at {}",
@@ -343,7 +389,8 @@ impl VirtualFs {
                     }
                     let bytes = fs::read(&path)
                         .with_context(|| format!("failed to read VFS file {}", path.display()))?;
-                    let actual_next = total_bytes.saturating_add(bytes.len() as u64);
+                    let actual_next =
+                        total_bytes.saturating_add(key_delta).saturating_add(bytes.len() as u64);
                     if actual_next > max_bytes {
                         bail!(
                             "VFS mount exceeded byte budget ({max_bytes} bytes) at {}",
@@ -360,6 +407,9 @@ impl VirtualFs {
 
     /// Normalize a relative or absolute path anchored at `dir_path`.
     pub fn resolve_path(&self, dirfd: i32, rel: &str) -> Result<String, i32> {
+        if rel.len() > MAX_PATH_BYTES {
+            return Err(ENAMETOOLONG);
+        }
         let dir = self.fds.get(&dirfd).ok_or(EBADF)?;
         if !dir.is_dir {
             return Err(ENOTDIR);
@@ -381,7 +431,12 @@ impl VirtualFs {
                 other => parts.push(other),
             }
         }
-        if parts.is_empty() { Ok("/".to_owned()) } else { Ok(format!("/{}", parts.join("/"))) }
+        let resolved =
+            if parts.is_empty() { "/".to_owned() } else { format!("/{}", parts.join("/")) };
+        if resolved.len() > MAX_PATH_BYTES {
+            return Err(ENAMETOOLONG);
+        }
+        Ok(resolved)
     }
 
     fn parent_dir(path: &str) -> String {
@@ -424,7 +479,7 @@ impl VirtualFs {
                     if node.dirty_is_dir {
                         return Err(EISDIR);
                     }
-                    Arc::make_mut(&mut node.dirty_data).clear();
+                    node.dirty_data = Arc::new(Vec::new());
                     node.mtime_ns = now_ns;
                 }
                 node.dirty_is_dir
@@ -445,10 +500,22 @@ impl VirtualFs {
             if self.fds.len() >= MAX_OPEN_FDS {
                 return Err(EMFILE);
             }
+            if !self.nodes.contains_key(&path) {
+                if self.nodes.len() >= MAX_VFS_NODES {
+                    self.enospc_count += 1;
+                    return Err(ENOSPC);
+                }
+                if let Some(limit) = self.max_bytes
+                    && self.total_bytes().saturating_add(path.len() as u64) > limit
+                {
+                    self.enospc_count += 1;
+                    return Err(ENOSPC);
+                }
+            }
             let entry = self.nodes.entry(path.clone()).or_insert_with(|| VfsNode::new_file(now_ns));
             entry.dirty_is_dir = false;
             entry.dirty_exists = true;
-            Arc::make_mut(&mut entry.dirty_data).clear();
+            entry.dirty_data = Arc::new(Vec::new());
             entry.mtime_ns = now_ns;
             self.alloc_fd(OpenFd {
                 path,
@@ -532,10 +599,24 @@ impl VirtualFs {
     fn check_quota_for_write(&mut self, path: &str, start: u64, len: u64) -> Result<(), i32> {
         if let Some(limit) = self.max_bytes {
             let cur_total = self.total_bytes();
-            let cur_file_len = self.nodes.get(path).map(|n| n.dirty_data.len() as u64).unwrap_or(0);
+            let Some(node) = self.nodes.get(path) else {
+                return Err(EBADF);
+            };
+            let cur_file_len = node.dirty_data.len() as u64;
             let end = start.checked_add(len).ok_or(EINVAL)?;
             let new_file_len = cur_file_len.max(end);
-            let delta = new_file_len.saturating_sub(cur_file_len);
+            let delta = if len == 0 && new_file_len == cur_file_len {
+                0
+            } else {
+                let durable_len = node.durable_data.len() as u64;
+                let old_contrib = if Arc::ptr_eq(&node.dirty_data, &node.durable_data) {
+                    cur_file_len
+                } else {
+                    cur_file_len.saturating_add(durable_len)
+                };
+                let new_contrib = new_file_len.saturating_add(durable_len);
+                new_contrib.saturating_sub(old_contrib)
+            };
             if cur_total.saturating_add(delta) > limit {
                 self.enospc_count += 1;
                 return Err(ENOSPC);
@@ -695,16 +776,25 @@ impl VirtualFs {
             return EISDIR;
         }
         let path = f.path.clone();
-        let cur_len = match self.nodes.get(&path) {
-            Some(node) if node.dirty_exists && !node.dirty_is_dir => node.dirty_data.len() as u64,
+        let (cur_len, durable_len, shared) = match self.nodes.get(&path) {
+            Some(node) if node.dirty_exists && !node.dirty_is_dir => (
+                node.dirty_data.len() as u64,
+                node.durable_data.len() as u64,
+                Arc::ptr_eq(&node.dirty_data, &node.durable_data),
+            ),
             Some(node) if node.dirty_exists => return EISDIR,
             Some(_) => return ENOENT,
             None => return EBADF,
         };
-        if let Some(limit) = self.max_bytes
-            && size > cur_len
-        {
-            let delta = size - cur_len;
+        if let Some(limit) = self.max_bytes {
+            let delta = if size == cur_len {
+                0
+            } else {
+                let old_contrib =
+                    if shared { cur_len } else { cur_len.saturating_add(durable_len) };
+                let new_contrib = size.saturating_add(durable_len);
+                new_contrib.saturating_sub(old_contrib)
+            };
             if self.total_bytes().saturating_add(delta) > limit {
                 self.enospc_count += 1;
                 return ENOSPC;
@@ -716,7 +806,13 @@ impl VirtualFs {
         let Some(node) = self.nodes.get_mut(&path) else {
             return EBADF;
         };
-        Arc::make_mut(&mut node.dirty_data).resize(new_len, 0);
+        if new_len != cur_len as usize {
+            if new_len == 0 {
+                node.dirty_data = Arc::new(Vec::new());
+            } else {
+                Arc::make_mut(&mut node.dirty_data).resize(new_len, 0);
+            }
+        }
         node.mtime_ns = now_ns;
         ESUCCESS
     }
@@ -742,8 +838,9 @@ impl VirtualFs {
     }
 
     pub fn create_dir(&mut self, dirfd: i32, rel: &str, now_ns: u64) -> i32 {
-        let Ok(path) = self.resolve_path(dirfd, rel) else {
-            return EBADF;
+        let path = match self.resolve_path(dirfd, rel) {
+            Ok(p) => p,
+            Err(e) => return e,
         };
         if self.nodes.get(&path).is_some_and(|n| n.dirty_exists) {
             return EEXIST;
@@ -751,6 +848,18 @@ impl VirtualFs {
         let parent = Self::parent_dir(&path);
         if !self.nodes.get(&parent).is_some_and(|n| n.dirty_exists && n.dirty_is_dir) {
             return ENOENT;
+        }
+        if !self.nodes.contains_key(&path) {
+            if self.nodes.len() >= MAX_VFS_NODES {
+                self.enospc_count += 1;
+                return ENOSPC;
+            }
+            if let Some(limit) = self.max_bytes
+                && self.total_bytes().saturating_add(path.len() as u64) > limit
+            {
+                self.enospc_count += 1;
+                return ENOSPC;
+            }
         }
         let entry = self.nodes.entry(path).or_insert_with(|| VfsNode::new_dir(now_ns, false));
         entry.dirty_exists = true;
@@ -761,8 +870,9 @@ impl VirtualFs {
     }
 
     pub fn unlink_file(&mut self, dirfd: i32, rel: &str) -> i32 {
-        let Ok(path) = self.resolve_path(dirfd, rel) else {
-            return EBADF;
+        let path = match self.resolve_path(dirfd, rel) {
+            Ok(p) => p,
+            Err(e) => return e,
         };
         let Some(node) = self.nodes.get_mut(&path) else {
             return ENOENT;
@@ -779,8 +889,9 @@ impl VirtualFs {
     }
 
     pub fn remove_dir(&mut self, dirfd: i32, rel: &str) -> i32 {
-        let Ok(path) = self.resolve_path(dirfd, rel) else {
-            return EBADF;
+        let path = match self.resolve_path(dirfd, rel) {
+            Ok(p) => p,
+            Err(e) => return e,
         };
         if path == "/" {
             return EINVAL;
@@ -803,11 +914,13 @@ impl VirtualFs {
     }
 
     pub fn rename(&mut self, old_dirfd: i32, old_rel: &str, new_dirfd: i32, new_rel: &str) -> i32 {
-        let Ok(old_path) = self.resolve_path(old_dirfd, old_rel) else {
-            return EBADF;
+        let old_path = match self.resolve_path(old_dirfd, old_rel) {
+            Ok(p) => p,
+            Err(e) => return e,
         };
-        let Ok(new_path) = self.resolve_path(new_dirfd, new_rel) else {
-            return EBADF;
+        let new_path = match self.resolve_path(new_dirfd, new_rel) {
+            Ok(p) => p,
+            Err(e) => return e,
         };
         if old_path == "/" || new_path == "/" {
             return EINVAL;
@@ -849,6 +962,32 @@ impl VirtualFs {
                 .filter(|(k, v)| k.starts_with(&old_prefix) && v.dirty_exists)
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+
+            let mut new_nodes_needed = usize::from(!self.nodes.contains_key(&new_path));
+            let mut extra_key_bytes =
+                if self.nodes.contains_key(&new_path) { 0u64 } else { new_path.len() as u64 };
+            for (child_old_path, _) in &children {
+                let suffix = &child_old_path[old_path.len()..];
+                let child_new_len = new_path.len().saturating_add(suffix.len());
+                if child_new_len > MAX_PATH_BYTES {
+                    return ENAMETOOLONG;
+                }
+                let child_new_path = format!("{new_path}{suffix}");
+                if !self.nodes.contains_key(&child_new_path) {
+                    new_nodes_needed = new_nodes_needed.saturating_add(1);
+                    extra_key_bytes = extra_key_bytes.saturating_add(child_new_len as u64);
+                }
+            }
+            if self.nodes.len().saturating_add(new_nodes_needed) > MAX_VFS_NODES {
+                self.enospc_count += 1;
+                return ENOSPC;
+            }
+            if let Some(limit) = self.max_bytes
+                && self.total_bytes().saturating_add(extra_key_bytes) > limit
+            {
+                self.enospc_count += 1;
+                return ENOSPC;
+            }
 
             if let Some(old_mut) = self.nodes.get_mut(&old_path) {
                 old_mut.dirty_exists = false;
@@ -898,17 +1037,36 @@ impl VirtualFs {
         {
             return EISDIR;
         }
+        if !self.nodes.contains_key(&new_path) {
+            if self.nodes.len() >= MAX_VFS_NODES {
+                self.enospc_count += 1;
+                return ENOSPC;
+            }
+            if let Some(limit) = self.max_bytes
+                && self.total_bytes().saturating_add(new_path.len() as u64) > limit
+            {
+                self.enospc_count += 1;
+                return ENOSPC;
+            }
+        }
         // Mark old path absent in dirty layer, copy dirty data to new path.
         if let Some(old_mut) = self.nodes.get_mut(&old_path) {
             old_mut.dirty_exists = false;
             old_mut.dirty_data = Arc::new(Vec::new());
         }
-        let dst =
-            self.nodes.entry(new_path).or_insert_with(|| VfsNode::new_file(old_node.mtime_ns));
+        let dst = self
+            .nodes
+            .entry(new_path.clone())
+            .or_insert_with(|| VfsNode::new_file(old_node.mtime_ns));
         dst.dirty_is_dir = false;
         dst.dirty_exists = true;
         dst.dirty_data = old_node.dirty_data;
         dst.mtime_ns = old_node.mtime_ns;
+        for open in self.fds.values_mut() {
+            if !open.is_dir && open.path == old_path {
+                open.path = new_path.clone();
+            }
+        }
         ESUCCESS
     }
 

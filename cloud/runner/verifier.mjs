@@ -4,7 +4,7 @@
 //
 // Zero external npm dependencies: uses only Node.js built-in modules.
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
 import {
   chmodSync,
@@ -73,8 +73,19 @@ try {
   // ignore in restricted environments
 }
 
-const SANDBOX_SHARED_TMP_DIRS = ["/tmp", "/var/tmp", "/dev/shm"];
+export const SANDBOX_SHARED_TMP_DIRS = ["/tmp", "/var/tmp", "/dev/shm", "/run/lock"];
 const PROTECTED_SANDBOX_PATHS = [WORK_DIR, ARTIFACT_DIR, CTRL_DIR, EXPLORE_CACHE_DIR];
+
+function isValidBearerToken(authHeader, expectedToken) {
+  if (!expectedToken) return true;
+  if (typeof authHeader !== "string") return false;
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+  if (!match) return false;
+  const provided = Buffer.from(match[1], "utf8");
+  const expected = Buffer.from(expectedToken, "utf8");
+  if (provided.length !== expected.length) return false;
+  return timingSafeEqual(provided, expected);
+}
 
 /**
  * FIFO async mutex serializing untrusted sandboxed runs (`/internal/verify` and
@@ -772,6 +783,7 @@ function sendJson(res, status, body) {
 // Inline defense-in-depth static patch check (mirrors cloud/src/verifier.ts)
 const TEST_DIRS = new Set(["test", "tests", "__tests__", "spec", "specs", "testing", "e2e", "integration_tests", "unit_tests"]);
 const SPOCK_RE = /(?:\bspock\b|spock[_.-]|_spock\b|spock\.ctl)/i;
+const ALLOWED_GIT_FILE_MODES = new Set(["100644", "100755"]);
 
 function isTestPath(relPath) {
   const parts = relPath.split("/").filter(Boolean);
@@ -831,12 +843,19 @@ function checkPatchesDefenseInDepth(reproPatch, fixPatch) {
         newRemaining = hunkMatch[4] !== undefined ? Number(hunkMatch[4]) : 1;
         continue;
       }
-      if (
-        line.startsWith("new file mode 120") ||
-        line.startsWith("old mode 120") ||
-        line.startsWith("new mode 120")
-      ) {
-        throw new HttpError(400, "patch may not create symlinks");
+      const modeHeaderMatch = /^(?:new file mode|deleted file mode|old mode|new mode)\s+(\S+)\s*$/.exec(line);
+      if (modeHeaderMatch && !ALLOWED_GIT_FILE_MODES.has(modeHeaderMatch[1])) {
+        throw new HttpError(
+          400,
+          `patch contains disallowed file mode '${modeHeaderMatch[1]}' (only 100644 and 100755 regular files are allowed)`,
+        );
+      }
+      const indexModeMatch = /^index\s+[0-9a-f]+\.\.[0-9a-f]+\s+(\S+)\s*$/.exec(line);
+      if (indexModeMatch && !ALLOWED_GIT_FILE_MODES.has(indexModeMatch[1])) {
+        throw new HttpError(
+          400,
+          `patch contains disallowed index file mode '${indexModeMatch[1]}' (only 100644 and 100755 regular files are allowed)`,
+        );
       }
       if (line === "GIT binary patch" || /^Binary files .+ differ$/.test(line)) {
         throw new HttpError(400, "patch may not contain binary diffs");
@@ -985,9 +1004,15 @@ async function handleVerify(req, signal) {
       }
     }
     const lsOut = await gitFn(["ls-files", "-s", "--cached"]);
+    if (lsOut.exit_code !== 0) {
+      return `${label}: git ls-files -s --cached failed: ${lsOut.stderr}`;
+    }
     for (const line of lsOut.stdout.split(/\r?\n/)) {
-      if (line.startsWith("120000 ")) {
-        return `${label}: symlink staged in git index (forbidden): ${line}`;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const mode = trimmed.split(/\s+/, 1)[0];
+      if (!ALLOWED_GIT_FILE_MODES.has(mode)) {
+        return `${label}: disallowed mode '${mode}' staged in git index (only 100644 and 100755 allowed): ${trimmed}`;
       }
     }
     return null;
@@ -1600,6 +1625,7 @@ async function handleExplore(req, signal) {
 }
 
 export function createVerifierServer() {
+  const verifierToken = process.env.SPOCK_VERIFIER_TOKEN || "";
   return createServer(async (req, res) => {
     const ac = new AbortController();
     res.on("close", () => {
@@ -1612,6 +1638,15 @@ export function createVerifierServer() {
 
       if (method === "GET" && pathname === "/health") {
         return sendJson(res, 200, { ok: true, verifier_id: VERIFIER_ID });
+      }
+      if (pathname.startsWith("/internal/")) {
+        if (verifierToken && !isValidBearerToken(req.headers.authorization, verifierToken)) {
+          if (method === "HEAD") {
+            res.writeHead(401);
+            return res.end();
+          }
+          return sendJson(res, 401, { error: "unauthorized" });
+        }
       }
       if (method === "POST" && pathname === "/internal/artifacts/check") {
         const body = await readJson(req);

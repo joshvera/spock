@@ -950,6 +950,7 @@ export class CampaignAgentCore {
         outputTokens: Math.max(persisted.outputTokens, candidate.outputTokens),
         spentUsd: Math.max(persisted.spentUsd, candidate.spentUsd),
         containerMs: Math.max(persisted.containerMs, candidate.containerMs),
+        pausedDurationMs: Math.max(persisted.pausedDurationMs ?? 0, candidate.pausedDurationMs ?? 0),
         ...(modelsRun > 0 ? { modelsRun } : {}),
         ...(statesChecked > 0 ? { statesChecked } : {}),
         ...(proofsRun > 0 ? { proofsRun } : {}),
@@ -960,10 +961,14 @@ export class CampaignAgentCore {
       };
       return this.saveState(merged);
     }
-    const saved = await this.saveState(candidate);
-    if (scheduleAlarmAt !== null && saved.status === "running") {
-      await this.storage.setAlarm(scheduleAlarmAt);
-    } else if (scheduleAlarmAt === null || saved.status !== "running") {
+    const mergedRunning: CampaignAgentState = {
+      ...candidate,
+      pausedDurationMs: Math.max(persisted?.pausedDurationMs ?? 0, candidate.pausedDurationMs ?? 0),
+    };
+    const saved = await this.saveState(mergedRunning);
+    if (saved.status === "running") {
+      await this.storage.setAlarm(scheduleAlarmAt ?? this.now() + STEP_ALARM_DELAY_MS);
+    } else {
       await this.storage.deleteAlarm();
     }
     return saved;
@@ -1344,6 +1349,16 @@ export class CampaignAgentCore {
     ) {
       return this.commitTurnState(state, null);
     }
+
+    // Persist an immediate checkpoint of LLM iteration/token/USD spend before entering the tool
+    // loop so DO eviction mid-tool never loses AI billing accounting.
+    state = await this.saveState({
+      ...state,
+      pausedDurationMs: Math.max(
+        postAiPersisted?.pausedDurationMs ?? 0,
+        state.pausedDurationMs ?? 0,
+      ),
+    });
 
     if (turn.content && turn.content.trim()) {
       await this.appendLog(

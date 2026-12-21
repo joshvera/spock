@@ -11,6 +11,7 @@ const CHUNK_BYTES = 256 * 1024; // 256 KiB raw -> ~341 KiB base64 JSON string pe
 const MAX_TS_INVERT = 9_999_999_999_999; // Year 2286 in ms; yields lexicographic newest-first scans.
 export const DEFAULT_DEVICE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 export const CLI_DEVICE_AUTH_TTL_MS = 10 * 60 * 1000; // 10 minutes
+export const FINDING_DEDUP_CLAIM_LEASE_MS = 120_000; // 120s lease before createFinding commits
 
 export function isCasWriteSucceeded(res: unknown): boolean {
   if (res && typeof res === "object") {
@@ -806,26 +807,39 @@ export class SpockStorage {
       summary?: string;
     },
   ): Promise<void> {
-    const existing = await this.jobs.get(["job_by_id", jobId]);
-    const wrap = asRecord(existing.value);
-    if (!existing.found || !wrap || typeof wrap.inv !== "string") return;
-    const prev = wrap.record as unknown as JobRecord;
-    if (prev.status !== "running") return;
-    const next: JobRecord = {
-      ...prev,
-      shardsCompleted: patch.shardsCompleted ?? prev.shardsCompleted,
-      runnerIds: patch.runnerIds ?? prev.runnerIds,
-      ...(patch.executionTier !== undefined ? { executionTier: patch.executionTier } : {}),
-      ...(patch.promotionReason !== undefined ? { promotionReason: patch.promotionReason } : {}),
-      ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
-      updatedAt: Date.now(),
-    };
-    const json = sanitizeKeystoneJson(next);
-    await Promise.all([
-      this.jobs.put(["active", jobId], json),
-      this.jobs.put(["job", wrap.inv, jobId], json),
-      this.jobs.put(["job_by_id", jobId], { inv: wrap.inv, record: json }),
-    ]);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const existing = await this.jobs.get(["job_by_id", jobId]);
+      const wrap = asRecord(existing.value);
+      if (!existing.found || !wrap || typeof wrap.inv !== "string") return;
+      const prev = wrap.record as unknown as JobRecord;
+      if (prev.status !== "running") return;
+      const next: JobRecord = {
+        ...prev,
+        shardsCompleted: patch.shardsCompleted ?? prev.shardsCompleted,
+        runnerIds: patch.runnerIds ?? prev.runnerIds,
+        ...(patch.executionTier !== undefined ? { executionTier: patch.executionTier } : {}),
+        ...(patch.promotionReason !== undefined ? { promotionReason: patch.promotionReason } : {}),
+        ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+        updatedAt: Date.now(),
+      };
+      const json = sanitizeKeystoneJson(next);
+      const nextWrap: JsonValue = { inv: wrap.inv, record: json };
+      let swapped = false;
+      try {
+        const putRes = await this.jobs.put(["job_by_id", jobId], nextWrap, {
+          expected: existing.value,
+        });
+        swapped = isCasWriteSucceeded(putRes);
+      } catch {
+        swapped = false;
+      }
+      if (!swapped) continue;
+      await Promise.all([
+        this.jobs.put(["active", jobId], json),
+        this.jobs.put(["job", wrap.inv, jobId], json),
+      ]);
+      return;
+    }
   }
 
   async finishJob(
@@ -842,65 +856,91 @@ export class SpockStorage {
       output?: JsonValue;
     },
   ): Promise<JobRecord | null> {
-    const existing = await this.jobs.get(["job_by_id", jobId]);
-    const wrap = asRecord(existing.value);
-    if (!existing.found || !wrap || typeof wrap.inv !== "string") return null;
-    const prev = wrap.record as unknown as JobRecord;
-    if (prev.status !== "running") return null;
-    const now = Date.now();
-    const next: JobRecord = {
-      ...prev,
-      status: outcome.status,
-      shardsCompleted: outcome.shardsCompleted,
-      finishedAt: now,
-      updatedAt: now,
-      wallMs: outcome.wallMs,
-      runnerIds: outcome.runnerIds,
-      ...(outcome.failedSeed !== undefined ? { failedSeed: outcome.failedSeed } : {}),
-      ...(outcome.executionTier !== undefined ? { executionTier: outcome.executionTier } : {}),
-      ...(outcome.promotionReason !== undefined ? { promotionReason: outcome.promotionReason } : {}),
-      summary: outcome.summary,
-      ...(outcome.output !== undefined ? { output: outcome.output } : {}),
-    };
-    const json = sanitizeKeystoneJson(next);
-    await Promise.all([
-      this.jobs.rm(["active", jobId]),
-      this.jobs.put(["job", wrap.inv, jobId], json),
-      this.jobs.put(["job_by_id", jobId], { inv: wrap.inv, record: json }),
-    ]);
-    await this.appendLog(
-      jobId,
-      outcome.status === "error" ? "error" : outcome.status === "cancelled" ? "warn" : "info",
-      "coordinator",
-      `finished (${outcome.status}) in ${outcome.wallMs}ms: ${outcome.summary}`,
-    );
-    return next;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const existing = await this.jobs.get(["job_by_id", jobId]);
+      const wrap = asRecord(existing.value);
+      if (!existing.found || !wrap || typeof wrap.inv !== "string") return null;
+      const prev = wrap.record as unknown as JobRecord;
+      if (prev.status !== "running") return null;
+      const now = Date.now();
+      const next: JobRecord = {
+        ...prev,
+        status: outcome.status,
+        shardsCompleted: outcome.shardsCompleted,
+        finishedAt: now,
+        updatedAt: now,
+        wallMs: outcome.wallMs,
+        runnerIds: outcome.runnerIds,
+        ...(outcome.failedSeed !== undefined ? { failedSeed: outcome.failedSeed } : {}),
+        ...(outcome.executionTier !== undefined ? { executionTier: outcome.executionTier } : {}),
+        ...(outcome.promotionReason !== undefined ? { promotionReason: outcome.promotionReason } : {}),
+        summary: outcome.summary,
+        ...(outcome.output !== undefined ? { output: outcome.output } : {}),
+      };
+      const json = sanitizeKeystoneJson(next);
+      const nextWrap: JsonValue = { inv: wrap.inv, record: json };
+      let swapped = false;
+      try {
+        const putRes = await this.jobs.put(["job_by_id", jobId], nextWrap, {
+          expected: existing.value,
+        });
+        swapped = isCasWriteSucceeded(putRes);
+      } catch {
+        swapped = false;
+      }
+      if (!swapped) continue;
+      await Promise.all([
+        this.jobs.rm(["active", jobId]),
+        this.jobs.put(["job", wrap.inv, jobId], json),
+      ]);
+      await this.appendLog(
+        jobId,
+        outcome.status === "error" ? "error" : outcome.status === "cancelled" ? "warn" : "info",
+        "coordinator",
+        `finished (${outcome.status}) in ${outcome.wallMs}ms: ${outcome.summary}`,
+      );
+      return next;
+    }
+    return null;
   }
 
   async cancelJob(jobId: string, reason = "cancelled by user"): Promise<JobRecord | null> {
-    const existing = await this.jobs.get(["job_by_id", jobId]);
-    const wrap = asRecord(existing.value);
-    if (!existing.found || !wrap || typeof wrap.inv !== "string") return null;
-    const prev = wrap.record as unknown as JobRecord;
-    if (prev.status !== "running") return prev;
-    const now = Date.now();
-    const wallMs = Math.max(0, now - prev.startedAt);
-    const next: JobRecord = {
-      ...prev,
-      status: "cancelled",
-      finishedAt: now,
-      updatedAt: now,
-      wallMs,
-      summary: reason,
-    };
-    const json = next as unknown as JsonValue;
-    await Promise.all([
-      this.jobs.rm(["active", jobId]),
-      this.jobs.put(["job", wrap.inv, jobId], json),
-      this.jobs.put(["job_by_id", jobId], { inv: wrap.inv, record: json }),
-    ]);
-    await this.appendLog(jobId, "warn", "coordinator", `cancelled after ${wallMs}ms: ${reason}`);
-    return next;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const existing = await this.jobs.get(["job_by_id", jobId]);
+      const wrap = asRecord(existing.value);
+      if (!existing.found || !wrap || typeof wrap.inv !== "string") return null;
+      const prev = wrap.record as unknown as JobRecord;
+      if (prev.status !== "running") return prev;
+      const now = Date.now();
+      const wallMs = Math.max(0, now - prev.startedAt);
+      const next: JobRecord = {
+        ...prev,
+        status: "cancelled",
+        finishedAt: now,
+        updatedAt: now,
+        wallMs,
+        summary: reason,
+      };
+      const json = sanitizeKeystoneJson(next);
+      const nextWrap: JsonValue = { inv: wrap.inv, record: json };
+      let swapped = false;
+      try {
+        const putRes = await this.jobs.put(["job_by_id", jobId], nextWrap, {
+          expected: existing.value,
+        });
+        swapped = isCasWriteSucceeded(putRes);
+      } catch {
+        swapped = false;
+      }
+      if (!swapped) continue;
+      await Promise.all([
+        this.jobs.rm(["active", jobId]),
+        this.jobs.put(["job", wrap.inv, jobId], json),
+      ]);
+      await this.appendLog(jobId, "warn", "coordinator", `cancelled after ${wallMs}ms: ${reason}`);
+      return next;
+    }
+    return this.getJob(jobId);
   }
 
   async appendLog(
@@ -919,17 +959,36 @@ export class SpockStorage {
         prevSeq = 0;
       }
     }
-    const seq = prevSeq + 1;
+    const base = Math.max(prevSeq, this.logSeqs.get(jobId) ?? 0);
+    let seq = base + 1;
     this.logSeqs.set(jobId, seq);
-    const entry: JobLogEntry = {
-      seq,
-      ts: Date.now(),
-      level,
-      runnerId,
-      message,
-    };
-    await this.jobs.put(["log", jobId, seq], entry as unknown as JsonValue);
-    return entry;
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const entry: JobLogEntry = {
+        seq,
+        ts: Date.now(),
+        level,
+        runnerId,
+        message,
+      };
+      try {
+        const res = await this.jobs.put(["log", jobId, seq], entry as unknown as JsonValue, {
+          ifAbsent: true,
+        });
+        if (isCasWriteSucceeded(res)) {
+          this.logSeqs.set(jobId, Math.max(seq, this.logSeqs.get(jobId) ?? 0));
+          return entry;
+        }
+      } catch {
+        // CAS conflict -> retry with a higher sequence number
+      }
+      const last = await this.jobs.scan(["log", jobId], { limit: 1, direction: "desc" });
+      const lastEntry =
+        last.entries.length > 0 ? (last.entries[0].value as unknown as JobLogEntry) : null;
+      const observed = typeof lastEntry?.seq === "number" ? lastEntry.seq : seq;
+      seq = Math.max(seq + 1, observed + 1, (this.logSeqs.get(jobId) ?? 0) + 1);
+      this.logSeqs.set(jobId, seq);
+    }
+    throw new Error(`CAS conflict appending log for job ${jobId} after retries`);
   }
 
   async listActiveJobs(limit = 50): Promise<JobRecord[]> {
@@ -1755,7 +1814,10 @@ export class SpockStorage {
     findingId: string,
   ): Promise<{ claimed: boolean; existingId?: string }> {
     try {
-      const res = await this.findings.put(["dedup", dedupKey], findingId, { ifAbsent: true });
+      const res = await this.findings.put(["dedup", dedupKey], findingId, {
+        ifAbsent: true,
+        ttlMs: FINDING_DEDUP_CLAIM_LEASE_MS,
+      });
       if (isCasWriteSucceeded(res)) {
         return { claimed: true };
       }
@@ -1936,42 +1998,58 @@ export class SpockStorage {
       >
     >,
   ): Promise<FindingRecord | null> {
-    const res = await this.findings.get(["finding_by_id", id]);
-    const wrap = asRecord(res.value);
-    if (!res.found || !wrap || typeof wrap.inv !== "string") return null;
-    const prev = wrap.record as unknown as FindingRecord;
-    const next = sanitizeKeystoneJson({
-      ...prev,
-      ...patch,
-      updatedAt: Date.now(),
-    }) as unknown as FindingRecord;
-    const json = next as unknown as JsonValue;
-    const repoLower = next.repo.trim().toLowerCase();
-    const ops: Promise<unknown>[] = [
-      this.findings.put(["finding", wrap.inv, id], json),
-      this.findings.put(["finding_by_id", id], { inv: wrap.inv, record: json }),
-      this.findings.put(["finding_by_repo", repoLower, wrap.inv, id], json),
-      this.findings.put(["finding_by_status", next.status, wrap.inv, id], json),
-    ];
-    if (prev.status !== next.status) {
-      ops.push(this.findings.rm(["finding_by_status", prev.status, wrap.inv, id]).catch(() => undefined));
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const res = await this.findings.get(["finding_by_id", id]);
+      const wrap = asRecord(res.value);
+      if (!res.found || !wrap || typeof wrap.inv !== "string") return null;
+      const prev = wrap.record as unknown as FindingRecord;
+      const next = sanitizeKeystoneJson({
+        ...prev,
+        ...patch,
+        updatedAt: Date.now(),
+      }) as unknown as FindingRecord;
+      const json = next as unknown as JsonValue;
+      const nextWrap: JsonValue = { inv: wrap.inv, record: json };
+      let swapped = false;
+      try {
+        const putRes = await this.findings.put(["finding_by_id", id], nextWrap, {
+          expected: res.value,
+        });
+        swapped = isCasWriteSucceeded(putRes);
+      } catch {
+        swapped = false;
+      }
+      if (!swapped) continue;
+
+      const repoLower = next.repo.trim().toLowerCase();
+      const ops: Promise<unknown>[] = [
+        this.findings.put(["finding", wrap.inv, id], json),
+        this.findings.put(["finding_by_repo", repoLower, wrap.inv, id], json),
+        this.findings.put(["finding_by_status", next.status, wrap.inv, id], json),
+      ];
+      if (prev.status !== next.status) {
+        ops.push(
+          this.findings.rm(["finding_by_status", prev.status, wrap.inv, id]).catch(() => undefined),
+        );
+      }
+      if (next.campaignId) {
+        ops.push(this.findings.put(["finding_by_campaign", next.campaignId, wrap.inv, id], json));
+      }
+      await Promise.all(ops);
+      const verifiedStatuses = new Set<FindingStatus>(["verified", "review", "pr_opened", "merged"]);
+      const wasVerified = verifiedStatuses.has(prev.status);
+      const nowVerified = verifiedStatuses.has(next.status);
+      if (wasVerified !== nowVerified) {
+        await this.bumpAnalytics({
+          repo: next.repo,
+          visibility: next.visibility,
+          findingsVerifiedDelta: nowVerified ? 1 : -1,
+          ts: next.updatedAt,
+        }).catch(() => undefined);
+      }
+      return next;
     }
-    if (next.campaignId) {
-      ops.push(this.findings.put(["finding_by_campaign", next.campaignId, wrap.inv, id], json));
-    }
-    await Promise.all(ops);
-    const verifiedStatuses = new Set<FindingStatus>(["verified", "review", "pr_opened", "merged"]);
-    const wasVerified = verifiedStatuses.has(prev.status);
-    const nowVerified = verifiedStatuses.has(next.status);
-    if (wasVerified !== nowVerified) {
-      await this.bumpAnalytics({
-        repo: next.repo,
-        visibility: next.visibility,
-        findingsVerifiedDelta: nowVerified ? 1 : -1,
-        ts: next.updatedAt,
-      }).catch(() => undefined);
-    }
-    return next;
+    throw new Error(`CAS conflict updating finding ${id} after retries`);
   }
 
   // -------------------------------------------------------------------------

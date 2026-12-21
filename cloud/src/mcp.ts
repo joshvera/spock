@@ -610,7 +610,7 @@ function repoAllowed(repo: string, allowedRepos?: ReadonlySet<string>): boolean 
   return allowedRepos.has(repo.trim().toLowerCase());
 }
 
-function sanitizeCampaignForUser(c: Record<string, unknown>): Record<string, unknown> {
+export function sanitizeCampaignForUser(c: Record<string, unknown>): Record<string, unknown> {
   const {
     model: _m,
     gatewayId: _g,
@@ -633,7 +633,7 @@ function sanitizeCampaignForUser(c: Record<string, unknown>): Record<string, unk
   return rest;
 }
 
-function projectAgentStateForUser(raw: Record<string, unknown>): Record<string, unknown> {
+export function projectAgentStateForUser(raw: Record<string, unknown>): Record<string, unknown> {
   return {
     ...(raw.status !== undefined ? { status: raw.status } : {}),
     ...(raw.iteration !== undefined ? { iteration: raw.iteration } : {}),
@@ -812,6 +812,17 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
           return rpcOk(id, toolText({ error: `repository not accessible: ${repo}` }, true));
         }
         const out = await deps.scanRepo(repo);
+        if (scope === "user" && out && typeof out === "object") {
+          const rec = out as Record<string, unknown>;
+          const sanitized: Record<string, unknown> = { ...rec };
+          if (rec.campaign && typeof rec.campaign === "object") {
+            sanitized.campaign = sanitizeCampaignForUser(rec.campaign as Record<string, unknown>);
+          }
+          if (rec.state && typeof rec.state === "object") {
+            sanitized.state = projectAgentStateForUser(rec.state as Record<string, unknown>);
+          }
+          return rpcOk(id, toolText(sanitized));
+        }
         return rpcOk(id, toolText(out));
       }
 
@@ -1050,6 +1061,17 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
           action,
           typeof args.reason === "string" ? args.reason : undefined,
         );
+        if (scope === "user" && out && typeof out === "object") {
+          const rec = out as Record<string, unknown>;
+          const sanitized: Record<string, unknown> = { ...rec };
+          if (rec.campaign && typeof rec.campaign === "object") {
+            sanitized.campaign = sanitizeCampaignForUser(rec.campaign as Record<string, unknown>);
+          }
+          if (rec.state && typeof rec.state === "object") {
+            sanitized.state = projectAgentStateForUser(rec.state as Record<string, unknown>);
+          }
+          return rpcOk(id, toolText(sanitized));
+        }
         return rpcOk(id, toolText(out));
       }
 

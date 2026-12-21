@@ -2234,3 +2234,224 @@ test t {
     assert!(uploads.load(Ordering::SeqCst) > 0, "expected artifacts uploaded");
     assert!(polls.load(Ordering::SeqCst) > 0, "expected async job polled");
 }
+
+#[cfg(unix)]
+#[test]
+fn r4_c_01_cloud_test_rejects_escaping_spec_symlinks_before_upload() {
+    let server = MockCloudServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+
+    let conn = spock_cmd(&cfg_path)
+        .args(["cloud", "connect", &server.url, "--token", TEST_TOKEN])
+        .output()
+        .unwrap();
+    assert!(conn.status.success());
+
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_spec = outside.join("secret.spock");
+    fs::write(
+        &outside_spec,
+        r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action next(self) -> S { self }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+test leak {
+    model = m;
+    mode = dst;
+    runtime = exec;
+    entry = "secret_bin";
+    seeds = 1;
+    steps = 1;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(outside.join("secret_bin"), "#!/bin/sh\n").unwrap();
+
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(proj.join("spec")).unwrap();
+    fs::write(proj.join("spock.toml"), "").unwrap();
+    let escape_link = proj.join("spec/escape.spock");
+    std::os::unix::fs::symlink(&outside_spec, &escape_link).unwrap();
+
+    // 1. Default discovery (`spock test --cloud --json`) uses `walk_dir_contained` and rejects escaping symlink.
+    let def_run = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "--cloud", "--json"])
+        .output()
+        .unwrap();
+    assert!(!def_run.status.success(), "escaping symlink in default spec/ must fail");
+    let def_err: Value = serde_json::from_slice(&def_run.stderr)
+        .expect("discovery error with --json must be structured JSON on stderr");
+    assert_eq!(def_err["kind"], "error");
+    assert!(
+        def_err["message"].as_str().unwrap_or("").contains("out-of-root symlink"),
+        "unexpected stderr: {def_err}"
+    );
+    assert_eq!(server.state.upload_count.load(Ordering::Relaxed), 0);
+
+    // 2. Explicit directory path (`spock test spec --cloud --json`) also rejects escaping symlink with 0 uploads.
+    let dir_run = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "spec", "--cloud", "--json"])
+        .output()
+        .unwrap();
+    assert!(!dir_run.status.success(), "escaping symlink in explicit dir must fail");
+    let dir_err: Value = serde_json::from_slice(&dir_run.stderr)
+        .expect("discovery error with --json must be structured JSON on stderr");
+    assert!(
+        dir_err["message"].as_str().unwrap_or("").contains("out-of-root symlink"),
+        "unexpected stderr: {dir_err}"
+    );
+    assert_eq!(server.state.upload_count.load(Ordering::Relaxed), 0);
+
+    // 3. Direct symlink file path (`spock test spec/escape.spock --cloud --json`) also rejected with 0 uploads.
+    let file_run = spock_cmd(&cfg_path)
+        .current_dir(&proj)
+        .args(["test", "spec/escape.spock", "--cloud", "--json"])
+        .output()
+        .unwrap();
+    assert!(!file_run.status.success(), "direct escaping spec symlink must fail");
+    let file_err: Value = serde_json::from_slice(&file_run.stderr)
+        .expect("direct escaping spec symlink error with --json must be structured JSON");
+    assert!(
+        file_err["message"].as_str().unwrap_or("").contains("out-of-root symlink"),
+        "unexpected stderr: {file_err}"
+    );
+    assert_eq!(server.state.upload_count.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn r4_d_01_and_r4_d_02_findings_submit_and_triage_omit_null_optional_fields() {
+    let captured_submit: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_triage_none: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_triage_some: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let cap_sub = Arc::clone(&captured_submit);
+    let cap_tn = Arc::clone(&captured_triage_none);
+    let cap_ts = Arc::clone(&captured_triage_some);
+    let triage_calls = Arc::new(AtomicUsize::new(0));
+    let tc_srv = Arc::clone(&triage_calls);
+
+    let srv = CustomHttpServer::start(move |method, path, _headers, body| match (method, path) {
+        ("GET", "/health") => (200, json!({ "ok": true, "authenticated": true })),
+        ("POST", "/v1/findings") => {
+            let val: Value = serde_json::from_slice(body).unwrap();
+            *cap_sub.lock().unwrap() = Some(val);
+            (
+                200,
+                json!({
+                    "deduplicated": false,
+                    "finding": {
+                        "id": "find_r4_1",
+                        "status": "pending_verify",
+                        "repo": "acme/demo",
+                        "bugSlug": "bug-1",
+                    }
+                }),
+            )
+        }
+        ("PATCH", "/v1/findings/find_r4_1") => {
+            let val: Value = serde_json::from_slice(body).unwrap();
+            let n = tc_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                *cap_tn.lock().unwrap() = Some(val);
+            } else {
+                *cap_ts.lock().unwrap() = Some(val);
+            }
+            (200, json!({ "finding": { "id": "find_r4_1", "status": "review" } }))
+        }
+        _ => (404, json!({ "error": format!("unexpected {method} {path}") })),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cloud.json");
+    let conn = spock_cmd(&cfg_path)
+        .args(["cloud", "connect", &srv.url, "--token", "r4-d-token"])
+        .output()
+        .unwrap();
+    assert!(conn.status.success());
+
+    let repro = tmp.path().join("01-repro.patch");
+    let fix = tmp.path().join("02-fix.patch");
+    fs::write(&repro, "diff --git a/a b/a\n").unwrap();
+    fs::write(&fix, "diff --git a/a b/a\n").unwrap();
+
+    // 1. Submit without optional flags must omit None fields (never emit `"suite_cmd": null`, etc.).
+    let sub = spock_cmd(&cfg_path)
+        .args([
+            "cloud",
+            "findings",
+            "submit",
+            "--repo",
+            "acme/demo",
+            "--base-sha",
+            "0123456789abcdef",
+            "--bug-slug",
+            "bug-1",
+            "--title",
+            "null optional test",
+            "--repro-patch",
+            repro.to_str().unwrap(),
+            "--fix-patch",
+            fix.to_str().unwrap(),
+            "--repro-cmd",
+            "cargo test",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sub.status.success(), "submit failed: {}", String::from_utf8_lossy(&sub.stderr));
+    let sub_body = captured_submit.lock().unwrap().clone().expect("submit payload captured");
+    let sub_obj = sub_body.as_object().expect("submit payload is object");
+    for omitted in [
+        "suite_cmd",
+        "report_md",
+        "repo_artifact_hash",
+        "vendor_artifact_hash",
+        "spock_seed",
+        "spock_replay_cmd",
+    ] {
+        assert!(
+            !sub_obj.contains_key(omitted),
+            "submit payload must omit None field `{omitted}`: {sub_body}"
+        );
+    }
+
+    // 2. Triage without `--pr-url` must omit `"pr_url"` completely.
+    let tr1 = spock_cmd(&cfg_path)
+        .args(["cloud", "findings", "triage", "find_r4_1", "--status", "review", "--json"])
+        .output()
+        .unwrap();
+    assert!(tr1.status.success(), "triage 1 failed: {}", String::from_utf8_lossy(&tr1.stderr));
+    let tr1_body = captured_triage_none.lock().unwrap().clone().expect("triage 1 payload");
+    assert_eq!(tr1_body["status"], "review");
+    assert!(
+        !tr1_body.as_object().unwrap().contains_key("pr_url"),
+        "triage payload without --pr-url must omit `pr_url`: {tr1_body}"
+    );
+
+    // 3. Triage with `--pr-url` includes `"pr_url"`.
+    let tr2 = spock_cmd(&cfg_path)
+        .args([
+            "cloud",
+            "findings",
+            "triage",
+            "find_r4_1",
+            "--status",
+            "pr_opened",
+            "--pr-url",
+            "https://github.com/acme/demo/pull/42",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(tr2.status.success(), "triage 2 failed: {}", String::from_utf8_lossy(&tr2.stderr));
+    let tr2_body = captured_triage_some.lock().unwrap().clone().expect("triage 2 payload");
+    assert_eq!(tr2_body["status"], "pr_opened");
+    assert_eq!(tr2_body["pr_url"], "https://github.com/acme/demo/pull/42");
+}

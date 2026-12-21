@@ -5198,27 +5198,21 @@ describe("Round-2 Control Plane & Storage regressions (R2-BE-* & R2-CLI-*)", () 
         repo: "org/repo-a",
         baseSha: "a".repeat(40),
         visibility: "private",
-        status: "completed",
         budgetUsd: 5,
-        spentUsd: 1,
         durationMs: 60_000,
         user: "alice",
-        createdAt: 1000,
-        updatedAt: 1000,
       });
+      await storage.updateCampaign("camp-a", { status: "completed", spentUsd: 1 });
       await storage.createCampaign({
         id: "camp-b",
         repo: "org/repo-b",
         baseSha: "b".repeat(40),
         visibility: "private",
-        status: "paused",
         budgetUsd: 5,
-        spentUsd: 0.5,
         durationMs: 60_000,
         user: "alice",
-        createdAt: 1000,
-        updatedAt: 1000,
       });
+      await storage.updateCampaign("camp-b", { status: "paused", spentUsd: 0.5 });
 
       const baseFindingInput = {
         repo: "org/repo-a",
@@ -6090,4 +6084,1264 @@ test t {
     });
   });
   });
+
+  describe("Round-4 Control-Plane, DO, Storage CAS, Vetting, GitHub App & Wire regressions (R4-*)", () => {
+  it("R4-A-01 & R4-D-07: PrShepherdCore arms stale-lock recovery alarm when locked in fixing and survives transient onStateChange errors", async () => {
+    const { PrShepherdCore, SHEPHERD_FIXING_STALE_MS } = await import("../src/pr_shepherd.ts");
+    const mem = new Map();
+    const alarms = [];
+    let clock = 100_000;
+    let throwMirror = true;
+
+    const shepherd = new PrShepherdCore({
+      storage: {
+        get: async (k) => mem.get(k),
+        put: async (k, v) => {
+          mem.set(k, v);
+        },
+        setAlarm: async (t) => {
+          alarms.push(t);
+        },
+        deleteAlarm: async () => {
+          alarms.push(null);
+        },
+      },
+      now: () => clock,
+      fetchFeedback: async () => ({
+        repo: "acme/repo",
+        prNumber: 7,
+        prState: "open",
+        merged: false,
+        headSha: "abc1234",
+        reviews: [],
+        reviewComments: [],
+        issueComments: [],
+        checkRuns: [],
+      }),
+      proposeAndVerifyFollowup: async () => ({ action: "escalate", reason: "noop" }),
+      pushCommit: async () => ({ commitSha: "def5678" }),
+      reply: async () => undefined,
+      onStateChange: async () => {
+        if (throwMirror) throw new Error("KeystoneDB transient 503");
+      },
+    });
+
+    // [R4-D-07] start() must still schedule its alarm even if onStateChange throws.
+    const started = await shepherd.start({
+      findingId: "f-r4-1",
+      repo: "acme/repo",
+      prNumber: 7,
+      branchName: "spock/fix-1",
+      headSha: "abc1234",
+    });
+    assert.equal(started.status, "watching");
+    assert.equal(alarms.length, 1, "start() must still schedule alarm despite onStateChange error");
+    assert.ok(typeof alarms[0] === "number" && alarms[0] > clock);
+
+    // [R4-A-01] Simulate DO crash while locked in status === "fixing" with lockAge < SHEPHERD_FIXING_STALE_MS.
+    throwMirror = false;
+    mem.set("state", {
+      ...started,
+      status: "fixing",
+      fixingStartedAt: 100_000,
+      updatedAt: 100_000,
+    });
+    clock = 115_000; // 15s < 5m stale threshold
+    alarms.length = 0;
+    const locked = await shepherd.step("webhook:issue_comment");
+    assert.equal(locked.status, "fixing");
+    assert.equal(alarms.length, 1, "must arm recovery alarm before returning while fixing lock is fresh");
+    assert.equal(alarms[0], 100_000 + SHEPHERD_FIXING_STALE_MS + 1_000);
+  });
+
+  it("R4-A-02 & R4-A-06: CampaignAgentCore preserves pausedDurationMs, always arms alarm when running, and checkpoints LLM spend before tool execution", async () => {
+    const { CampaignAgentCore } = await import("../src/campaign_agent.ts");
+    const mem = new Map();
+    const alarmEvents = [];
+    let clock = 1_000_000;
+    let stateObservedInsideTool = null;
+
+    const core = new CampaignAgentCore(
+      {
+        get: async (k) => mem.get(k),
+        put: async (k, v) => {
+          mem.set(k, v);
+        },
+        setAlarm: async (t) => {
+          alarmEvents.push({ type: "set", t });
+        },
+        deleteAlarm: async () => {
+          alarmEvents.push({ type: "delete" });
+        },
+      },
+      {
+        run: async () => {
+          // [R4-A-02] Simulate a concurrent pause+resume bumping persisted pausedDurationMs mid-AI call.
+          const cur = mem.get("state");
+          mem.set("state", { ...cur, pausedDurationMs: 42_000, status: "running" });
+          return {
+            response: "Checking file before testing.",
+            tool_calls: [
+              {
+                id: "tc-1",
+                name: "read_file",
+                arguments: { path: "src/lib.rs" },
+              },
+            ],
+            usage: { prompt_tokens: 1200, completion_tokens: 300 },
+          };
+        },
+      },
+      {
+        explore: async () => {
+          // [R4-A-06] Inspect persisted state BEFORE tool finishes to verify pre-tool spend checkpoint.
+          stateObservedInsideTool = structuredClone(mem.get("state"));
+          return { ok: true, exit_code: 0, stdout: "fn main() {}", stderr: "", duration_ms: 5 };
+        },
+        submitAndVerifyFinding: async () => ({
+          findingId: "f-unused",
+          verified: false,
+          status: "rejected",
+          verifierLogTail: "",
+        }),
+        syncCampaignRecord: async () => undefined,
+      },
+      () => clock,
+    );
+
+    await core.start({
+      campaignId: "camp-r4-a02",
+      repo: "acme/widget",
+      baseSha: "a".repeat(40),
+      visibility: "public",
+      ecosystem: "rust",
+      repoArtifactHash: "b".repeat(64),
+      budgetUsd: 5,
+      durationMs: 600_000,
+    });
+    alarmEvents.length = 0;
+
+    const afterStep = await core.step();
+    assert.ok(stateObservedInsideTool, "tool must have run");
+    assert.equal(stateObservedInsideTool.iteration, 1, "R4-A-06: iteration checkpointed before tool loop");
+    assert.equal(stateObservedInsideTool.inputTokens, 1200, "R4-A-06: inputTokens checkpointed before tool loop");
+    assert.equal(stateObservedInsideTool.outputTokens, 300, "R4-A-06: outputTokens checkpointed before tool loop");
+    assert.ok(stateObservedInsideTool.spentUsd > 0, "R4-A-06: spentUsd checkpointed before tool loop");
+    assert.equal(afterStep.pausedDurationMs, 42_000, "R4-A-02: pausedDurationMs merged instead of overwritten");
+    assert.equal(afterStep.status, "running");
+    assert.ok(
+      alarmEvents.length > 0 && alarmEvents[alarmEvents.length - 1].type === "set",
+      "R4-A-02: running state must always end with setAlarm",
+    );
+
+    // Directly exercise commitTurnState with scheduleAlarmAt = null while status === "running".
+    alarmEvents.length = 0;
+    await core.commitTurnState({ ...afterStep, pausedDurationMs: 0 }, null);
+    assert.equal(mem.get("state").pausedDurationMs, 42_000, "R4-A-02: commitTurnState merges pausedDurationMs");
+    assert.equal(alarmEvents.length, 1);
+    assert.equal(alarmEvents[0].type, "set", "R4-A-02: running status must NEVER deleteAlarm");
+  });
+
+  it("R4-A-08, R4-A-09 & R4-D-01: hardened diff path & workflow checks, null/non-string optional cmds, fail-closed vetting truncation & non-404 errors", async () => {
+    const { parseUnifiedDiff, validateTwoCommitPatches } = await import("../src/verifier.ts");
+    const { isWorkflowPath, vetPublicGithubRepo } = await import("../src/repo_vetting.ts");
+
+    // [R4-A-08] normalizeDiffPath rejects backslashes, trailing /, empty segments, `.`, `..`, `.git`
+    for (const badPath of [
+      "tests\\evil.test.ts",
+      "tests/dir/",
+      "tests//double.test.ts",
+      "./tests/dot.test.ts",
+      "tests/./dot.test.ts",
+      "../escape.test.ts",
+      ".git/hooks/pre-commit",
+      ".GIT/config",
+    ]) {
+      const diff = `diff --git a/${badPath} b/${badPath}\n--- a/${badPath}\n+++ b/${badPath}\n@@ -0,0 +1 @@\n+x\n`;
+      const parsed = parseUnifiedDiff(diff);
+      assert.ok(parsed.invalidPath, `expected invalidPath for ${badPath}`);
+    }
+
+    // [R4-A-08] isWorkflowPath normalizes `.`, `//`, `\\`, and `..`
+    assert.equal(isWorkflowPath(".github/workflows/ci.yml"), true);
+    assert.equal(isWorkflowPath(".github\\workflows\\ci.yml"), true);
+    assert.equal(isWorkflowPath(".github//workflows/ci.yml"), true);
+    assert.equal(isWorkflowPath("./.github/./workflows//deploy.yml"), true);
+    assert.equal(isWorkflowPath("src/../.github/workflows/ci.yml"), true);
+    assert.equal(isWorkflowPath("src/.github/workflows/ci.yml"), false);
+
+    // [R4-D-01] validateTwoCommitPatches treats null as absent and rejects non-strings cleanly
+    const goodRepro =
+      "diff --git a/tests/repro.test.ts b/tests/repro.test.ts\n--- /dev/null\n+++ b/tests/repro.test.ts\n@@ -0,0 +1 @@\n+assert(true);\n";
+    const goodFix =
+      "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-a\n+b\n";
+    const withNulls = validateTwoCommitPatches(goodRepro, goodFix, "npm test", null, null, null);
+    assert.equal(withNulls.ok, true, "null optional commands must be treated as absent");
+    assert.equal(validateTwoCommitPatches(goodRepro, goodFix, "npm test", 123).ok, false);
+    assert.equal(validateTwoCommitPatches(goodRepro, goodFix, "npm test", undefined, {}).ok, false);
+    assert.equal(validateTwoCommitPatches(goodRepro, goodFix, "npm test", undefined, undefined, []).ok, false);
+
+    // [R4-A-09] Fail closed on truncated non-package.json build file (e.g. build.rs > 128KiB)
+    const oversizedBuildRs = "// comment\n".repeat(20_000);
+    const truncRes = await vetPublicGithubRepo("acme/oversized", "a".repeat(40), {
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === "https://api.github.com/repos/acme/oversized") {
+          return Response.json({ default_branch: "main", stargazers_count: 50 });
+        }
+        if (u.includes("/contents?ref=")) {
+          return Response.json([{ name: "build.rs", type: "file" }]);
+        }
+        if (u.includes("/contents/build.rs?")) {
+          return new Response(oversizedBuildRs, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(truncRes.safe, false, "truncated build.rs must fail closed");
+    assert.equal(truncRes.riskLevel, "high");
+    assert.ok(truncRes.flags.some((f) => f.severity === "high" && f.file === "build.rs"));
+
+    // [R4-A-09] Fail closed on non-404 error/timeout for file present in rootNames or .cargo/config.toml when .cargo exists
+    const errRes = await vetPublicGithubRepo("acme/flaky", "a".repeat(40), {
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === "https://api.github.com/repos/acme/flaky") {
+          return Response.json({ default_branch: "main", stargazers_count: 50 });
+        }
+        if (u.includes("/contents?ref=")) {
+          return Response.json([
+            { name: "Makefile", type: "file" },
+            { name: ".cargo", type: "dir" },
+          ]);
+        }
+        if (u.includes("/contents/Makefile?")) {
+          return new Response("gateway error", { status: 502 });
+        }
+        if (u.includes("/contents/.cargo/config.toml?")) {
+          throw new Error("timeout");
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(errRes.safe, false, "non-404 fetch failure on present build files must fail closed");
+    assert.ok(errRes.flags.some((f) => f.severity === "high" && f.file === "Makefile"));
+    assert.ok(errRes.flags.some((f) => f.severity === "high" && f.file === ".cargo/config.toml"));
+
+    // 404 on .cargo/config.toml when .cargo exists is legitimately absent (safe: true).
+    const absentCargoCfg = await vetPublicGithubRepo("acme/clean-cargo", "a".repeat(40), {
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === "https://api.github.com/repos/acme/clean-cargo") {
+          return Response.json({ default_branch: "main", stargazers_count: 50 });
+        }
+        if (u.includes("/contents?ref=")) {
+          return Response.json([{ name: ".cargo", type: "dir" }]);
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(absentCargoCfg.safe, true);
+  });
+
+  it("R4-A-13: NodeHub prefixes node tags as node:<id> and fails pending RPCs on duplicate node replacement", async () => {
+    class FakeWS {
+      constructor() {
+        this.attachment = null;
+        this.closedWith = null;
+        this.sent = [];
+        this.waiters = [];
+      }
+      serializeAttachment(v) { this.attachment = structuredClone(v); }
+      deserializeAttachment() { return this.attachment ? structuredClone(this.attachment) : null; }
+      send(msg) {
+        this.sent.push(msg);
+        const w = this.waiters.shift();
+        if (w) w(msg);
+      }
+      nextSent() {
+        return new Promise((resolve) => this.waiters.push(resolve));
+      }
+      close(code = 1000, reason = "") {
+        this.closedWith = { code, reason };
+      }
+    }
+    const origWSP = globalThis.WebSocketPair;
+    const origResp = globalThis.Response;
+    globalThis.WebSocketPair = class {
+      constructor() {
+        const client = new FakeWS();
+        const server = new FakeWS();
+        return { 0: client, 1: server };
+      }
+    };
+    globalThis.Response = class extends origResp {
+      constructor(body, init) {
+        if (init && init.status === 101) {
+          super(null, { status: 200 });
+          this._wsStatus = 101;
+          this.webSocket = init.webSocket;
+          return;
+        }
+        super(body, init);
+      }
+      get status() { return this._wsStatus ?? super.status; }
+    };
+
+    try {
+      const { NodeHub } = await import("../src/node_hub.ts");
+      const sockets = [];
+      const ctx = {
+        acceptWebSocket(ws, tags = []) {
+          sockets.push({ ws, tags });
+        },
+        getWebSockets(tag) {
+          return sockets
+            .filter((s) => !s.ws.closedWith && (!tag || s.tags.includes(tag)))
+            .map((s) => s.ws);
+        },
+      };
+      const hub = new NodeHub(ctx, {});
+
+      // Connect a node whose node_id starts with "tok:" — must NOT collide with tok:<tokenId> tag!
+      await hub.fetch(
+        new Request("https://spock.cloud/ws/node?node_id=tok:collide-1&token_id=real-tok", {
+          headers: { upgrade: "websocket" },
+        }),
+      );
+      assert.deepEqual(sockets[0].tags, ["node:tok:collide-1", "tok:real-tok"]);
+
+      // Start an RPC on that socket, then replace it with a newer connection for the exact same node_id.
+      const ws1 = sockets[0].ws;
+      const rpcSentPromise = ws1.nextSent();
+      const rpcPromise = hub.fetch(
+        new Request("http://nodehub/rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ node_id: "tok:collide-1", method: "ping", timeout_ms: 30_000 }),
+        }),
+      );
+      await rpcSentPromise;
+
+      // Reconnect with same node_id -> must fail pending RPC immediately and close old socket with 4000.
+      const reconnect = await hub.fetch(
+        new Request("https://spock.cloud/ws/node?node_id=tok:collide-1&token_id=real-tok-2", {
+          headers: { upgrade: "websocket" },
+        }),
+      );
+      assert.equal(reconnect.status, 101);
+      assert.equal(ws1.closedWith?.code, 4000);
+      const rpcRes = await rpcPromise;
+      assert.equal(rpcRes.status, 504);
+      const rpcBody = await rpcRes.json();
+      assert.match(rpcBody.error, /replaced by newer connection/);
+    } finally {
+      globalThis.WebSocketPair = origWSP;
+      globalThis.Response = origResp;
+    }
+  });
+
+  it("R4-D-04 & R4-D-05: Storage CAS retry loops on jobs/findings/appendLog and 120s dedup claim lease", async () => {
+    const {
+      SpockStorage,
+      MemoryKeystoneTable,
+      FINDING_DEDUP_CLAIM_LEASE_MS,
+    } = await import("../src/storage.ts");
+
+    const jobsTable = new MemoryKeystoneTable();
+    const findingsTable = new MemoryKeystoneTable();
+    const configTable = new MemoryKeystoneTable();
+    const makeStore = () =>
+      new SpockStorage({
+        artifacts: new MemoryKeystoneTable(),
+        jobs: jobsTable,
+        deviceTokens: new MemoryKeystoneTable(),
+        config: configTable,
+        findings: findingsTable,
+      });
+
+    const storage = makeStore();
+
+    // 1. [R4-D-04] updateJobProgress vs cancelJob race: CAS retry sees cancelled and never resurrects ["active", jobId].
+    await storage.createJob({
+      id: "job-cas-1",
+      kind: "test",
+      spec: "a.spock",
+      user: "alice",
+      shardsRequested: 4,
+    });
+    const origJobsPut = jobsTable.put.bind(jobsTable);
+    let injectedCancel = false;
+    jobsTable.put = async (key, value, options) => {
+      if (!injectedCancel && key[0] === "job_by_id" && key[1] === "job-cas-1" && options?.expected) {
+        injectedCancel = true;
+        // Concurrent cancel wins before updateJobProgress's CAS write!
+        await storage.cancelJob("job-cas-1", "concurrent cancel");
+      }
+      return origJobsPut(key, value, options);
+    };
+    await storage.updateJobProgress("job-cas-1", { shardsCompleted: 2, summary: "stale progress" });
+    jobsTable.put = origJobsPut;
+    assert.equal((await storage.getJob("job-cas-1"))?.status, "cancelled");
+    assert.equal((await jobsTable.get(["active", "job-cas-1"])).found, false, "must not resurrect active row");
+
+    // 2. [R4-D-04] finishJob vs cancelJob race: finishJob returns null and does not overwrite cancelled.
+    await storage.createJob({
+      id: "job-cas-2",
+      kind: "test",
+      spec: "b.spock",
+      user: "alice",
+      shardsRequested: 2,
+    });
+    let injectedCancel2 = false;
+    jobsTable.put = async (key, value, options) => {
+      if (!injectedCancel2 && key[0] === "job_by_id" && key[1] === "job-cas-2" && options?.expected) {
+        injectedCancel2 = true;
+        await storage.cancelJob("job-cas-2", "cancel beat finish");
+      }
+      return origJobsPut(key, value, options);
+    };
+    const finishRes = await storage.finishJob("job-cas-2", {
+      status: "passed",
+      shardsCompleted: 2,
+      wallMs: 500,
+      runnerIds: ["r1"],
+      summary: "passed late",
+    });
+    jobsTable.put = origJobsPut;
+    assert.equal(finishRes, null);
+    assert.equal((await storage.getJob("job-cas-2"))?.status, "cancelled");
+
+    // 3. [R4-D-04] appendLog CAS across two independent SpockStorage instances sharing one table.
+    const storage2 = makeStore();
+    const appended = await Promise.all([
+      storage.appendLog("job-log-cas", "info", "r1", "m1"),
+      storage2.appendLog("job-log-cas", "info", "r2", "m2"),
+      storage.appendLog("job-log-cas", "info", "r1", "m3"),
+      storage2.appendLog("job-log-cas", "info", "r2", "m4"),
+    ]);
+    const seqs = appended.map((e) => e.seq).sort((a, b) => a - b);
+    assert.deepEqual(seqs, [1, 2, 3, 4], "concurrent appendLog must allocate unique contiguous seqs");
+    const allLogs = await storage.getJobLogs("job-log-cas", 0);
+    assert.equal(allLogs.length, 4, "zero log entries overwritten");
+
+    // 4. [R4-D-05] claimFindingDedupKey sets 120s TTL lease, cleared when createFinding commits.
+    const dedupKey = "d".repeat(64);
+    const claim = await storage.claimFindingDedupKey(dedupKey, "f-cas-1");
+    assert.equal(claim.claimed, true);
+    const claimMeta = findingsTable.getRowMetaForTest(["dedup", dedupKey]);
+    assert.equal(claimMeta?.ttlMs, FINDING_DEDUP_CLAIM_LEASE_MS);
+    assert.equal(claimMeta?.ttlMs, 120_000);
+
+    await storage.createFinding(
+      {
+        id: "f-cas-1",
+        repo: "acme/cas",
+        baseSha: "a".repeat(40),
+        bugSlug: "cas-bug",
+        title: "CAS bug",
+        severity: "high",
+        ecosystem: "rust",
+        visibility: "public",
+        status: "pending_verify",
+        dedupKey,
+        reproCmd: "cargo test",
+        reproFiles: ["tests/repro.rs"],
+        fixFiles: ["src/lib.rs"],
+        r2Prefix: "findings/f-cas-1",
+        hasBundle: false,
+        user: "alice",
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      { dedupClaimed: true },
+    );
+    const committedMeta = findingsTable.getRowMetaForTest(["dedup", dedupKey]);
+    assert.equal(committedMeta?.ttlMs, undefined, "committed dedup key must have no TTL");
+    assert.equal(committedMeta?.expiresAt, undefined);
+
+    // 5. [R4-D-04] updateFinding CAS retry preserves disjoint concurrent patches and cleans stale status index.
+    const origFindingsPut = findingsTable.put.bind(findingsTable);
+    let injectedFindingRace = false;
+    findingsTable.put = async (key, value, options) => {
+      if (!injectedFindingRace && key[0] === "finding_by_id" && key[1] === "f-cas-1" && options?.expected) {
+        injectedFindingRace = true;
+        // Concurrent update sets summary while our update transitions status -> verified.
+        await storage2.updateFinding("f-cas-1", { summary: "concurrent-summary" });
+      }
+      return origFindingsPut(key, value, options);
+    };
+    const updated = await storage.updateFinding("f-cas-1", { status: "verified" });
+    findingsTable.put = origFindingsPut;
+    assert.equal(updated?.status, "verified");
+    assert.equal(updated?.summary, "concurrent-summary", "CAS retry must preserve concurrent patch");
+    const pendingList = await storage.listFindings({ status: "pending_verify" });
+    assert.equal(pendingList.some((f) => f.id === "f-cas-1"), false, "stale pending_verify index removed");
+    const verifiedList = await storage.listFindings({ status: "verified" });
+    assert.equal(verifiedList.some((f) => f.id === "f-cas-1"), true);
+  });
+
+  it("R4-D-06: github_app.ts handles rename from/to in splitUnifiedDiffByFile and deletes old path in createCommitFromPatch", async () => {
+    const { splitUnifiedDiffByFile, createTwoCommitBranchAndPr } = await import("../src/github_app.ts");
+
+    const pureRenameDiff = [
+      "diff --git a/src/old_name.ts b/src/new_name.ts",
+      "similarity index 100%",
+      "rename from src/old_name.ts",
+      "rename to src/new_name.ts",
+    ].join("\n");
+    const pureSections = splitUnifiedDiffByFile(pureRenameDiff);
+    assert.equal(pureSections.length, 1);
+    assert.equal(pureSections[0].path, "src/new_name.ts");
+    assert.equal(pureSections[0].renameFrom, "src/old_name.ts");
+
+    // Unsafe renameFrom path must throw via assertSafeGithubRelPath
+    assert.throws(() =>
+      splitUnifiedDiffByFile(
+        "diff --git a/../escape.ts b/src/safe.ts\nrename from ../escape.ts\nrename to src/safe.ts\n",
+      ),
+    );
+
+    const renameWithEditDiff = [
+      "diff --git a/src/old_mod.ts b/src/new_mod.ts",
+      "similarity index 80%",
+      "rename from src/old_mod.ts",
+      "rename to src/new_mod.ts",
+      "--- a/src/old_mod.ts",
+      "+++ b/src/new_mod.ts",
+      "@@ -1,2 +1,2 @@",
+      " export const a = 1;",
+      "-export const b = 2;",
+      "+export const b = 3;",
+    ].join("\n");
+    const reproDiff =
+      "diff --git a/tests/repro.test.ts b/tests/repro.test.ts\n--- /dev/null\n+++ b/tests/repro.test.ts\n@@ -0,0 +1 @@\n+test();\n";
+
+    const fetchedContentPaths = [];
+    const createdTrees = [];
+    const createdBlobs = [];
+    const mockFetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? "GET";
+      if (u.includes("/git/commits/") && method === "GET") {
+        return Response.json({ sha: "base000", tree: { sha: "tree0" } });
+      }
+      if (u.includes("/git/trees/")) {
+        return Response.json({ tree: [{ path: "src/old_mod.ts", mode: "100644" }] });
+      }
+      if (u.includes("/contents/")) {
+        fetchedContentPaths.push(u);
+        if (u.includes("src/old_mod.ts")) {
+          return new Response("export const a = 1;\nexport const b = 2;\n", { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }
+      if (u.endsWith("/git/blobs") && method === "POST") {
+        const body = JSON.parse(String(init.body));
+        createdBlobs.push(body.content);
+        return Response.json({ sha: `blob-${createdBlobs.length}` });
+      }
+      if (u.endsWith("/git/trees") && method === "POST") {
+        const body = JSON.parse(String(init.body));
+        createdTrees.push(body.tree);
+        return Response.json({ sha: `tree-${createdTrees.length}` });
+      }
+      if (u.endsWith("/git/commits") && method === "POST") {
+        return Response.json({ sha: `commit-${createdTrees.length}` });
+      }
+      if (u.endsWith("/git/refs") && method === "POST") {
+        return Response.json({ ref: "refs/heads/spock/rename-fix" });
+      }
+      if (u.endsWith("/pulls") && method === "POST") {
+        return Response.json({ number: 12, html_url: "https://github.com/acme/repo/pull/12" });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    await createTwoCommitBranchAndPr("ghs_tok", "acme/repo", {
+      baseSha: "base000",
+      baseBranch: "main",
+      branchName: "spock/rename-fix",
+      bugSlug: "rename-bug",
+      title: "Fix rename bug",
+      reproPatch: reproDiff,
+      fixPatch: renameWithEditDiff,
+      body: "Summary",
+      fetchImpl: mockFetch,
+    });
+
+    assert.ok(
+      fetchedContentPaths.some((u) => u.includes("/contents/src/old_mod.ts?")),
+      "base content must be fetched from renameFrom path",
+    );
+    assert.ok(
+      createdBlobs.some((b) => b.includes("export const b = 3;")),
+      "new renamed file blob must contain patched content",
+    );
+    const fixTree = createdTrees[1];
+    assert.ok(
+      fixTree.some((e) => e.path === "src/new_mod.ts" && typeof e.sha === "string"),
+      "fix tree must create new renamed path",
+    );
+    assert.ok(
+      fixTree.some((e) => e.path === "src/old_mod.ts" && e.sha === null && e.mode === "100644"),
+      "fix tree must emit deletion entry (sha: null) for old renamed path",
+    );
+  });
+
+  it("R4-A-03, R4-A-04, R4-A-07, R4-A-10, R4-A-11, R4-A-12, R4-D-02: control-plane quotas, local-node findings, CSRF, shepherdDoName, sanitization, repo connect, PATCH nulls", async () => {
+    const { sha256Hex } = await import("../src/protocol.ts");
+    const { handleMcpRequest } = await import("../src/mcp.ts");
+
+    await withWorkerModule(async (mod) => {
+      const { tables, storage } = makeStorageTables();
+      const fakeR2 = makeFakeR2();
+
+      // [R4-A-10] shepherdDoName lowercases and trims repo
+      assert.equal(mod.shepherdDoName("  AcMe/My-Repo ", 42), "acme/my-repo#42");
+      const seenShepherdNames = [];
+      const shepherdEnv = {
+        __tables: tables,
+        GITHUB_WEBHOOK_SECRET: "whsec_r4_test",
+        PR_SHEPHERD: {
+          getByName(name) {
+            seenShepherdNames.push(name);
+            return {
+              async fetch() {
+                return Response.json({ state: { status: "watching" } });
+              },
+            };
+          },
+        },
+      };
+      const webhookPayload = JSON.stringify({
+        repository: { full_name: "AcMe/My-Repo" },
+        pull_request: { number: 42 },
+      });
+      const macKey = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode("whsec_r4_test"),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+      );
+      const macBuf = await crypto.subtle.sign("HMAC", macKey, new TextEncoder().encode(webhookPayload));
+      const macHex = Array.from(new Uint8Array(macBuf), (b) => b.toString(16).padStart(2, "0")).join("");
+      const whRes = await mod.app.fetch(
+        new Request("https://spock.cloud/webhooks/github", {
+          method: "POST",
+          headers: {
+            "x-github-event": "pull_request",
+            "x-hub-signature-256": `sha256=${macHex}`,
+          },
+          body: webhookPayload,
+        }),
+        shepherdEnv,
+        fakeExecCtx,
+      );
+      assert.equal(whRes.status, 200);
+      assert.deepEqual(seenShepherdNames, ["acme/my-repo#42"]);
+
+      // [R4-A-07] CSRF middleware NEVER skips Origin/Referer check when a session cookie is present,
+      // even if an Authorization: Bearer header is also attached!
+      for (const cookieHdr of ["spock_gh_session=sess-tok", "CF_Authorization=cf-jwt"]) {
+        const csrfRes = await mod.publicApp.fetch(
+          new Request("https://spock.cloud/api/tokens", {
+            method: "POST",
+            headers: {
+              cookie: cookieHdr,
+              authorization: "Bearer spk_attacker_bypass",
+              origin: "https://evil.example",
+              "content-type": "application/json",
+            },
+            body: "{}",
+          }),
+          { __tables: tables },
+          fakeExecCtx,
+        );
+        assert.equal(csrfRes.status, 403, `CSRF must block cross-origin with ${cookieHdr} + Bearer`);
+      }
+
+      // [R4-A-03] Quota enforcement:
+      // 1) triggerRepoScanService counts paused campaigns for non-admin user (FOSS limit = 1) -> 429
+      await storage.createCampaign({
+        id: "camp-paused-1",
+        repo: "acme/repo-1",
+        baseSha: "a".repeat(40),
+        visibility: "public",
+        durationMs: 60_000,
+        budgetUsd: 5,
+        user: "github:bob",
+        startedBy: "github:bob",
+        attributedTo: "@bob",
+      });
+      await storage.updateCampaign("camp-paused-1", { status: "paused" });
+      const scanWhilePaused = await mod.triggerRepoScanService(
+        { __tables: tables },
+        storage,
+        () => {},
+        {
+          repo: "acme/repo-2",
+          actor: "github:bob",
+          attributedTo: "@bob",
+          durationMinutes: 30,
+          enforceTierForUser: { githubUserId: 202, login: "bob" },
+        },
+      );
+      assert.equal(scanWhilePaused.status, 429, "R4-A-03: paused campaign must count toward non-admin quota");
+
+      // 2) controlCampaignService resume enforces single-running-per-repo (409), global limit (429), and per-user tier limit (429)
+      await storage.createCampaign({
+        id: "camp-run-same-repo",
+        repo: "acme/repo-1",
+        baseSha: "a".repeat(40),
+        visibility: "public",
+        durationMs: 60_000,
+        user: "github:carol",
+      });
+      await storage.updateCampaign("camp-run-same-repo", { status: "running" });
+      await assert.rejects(
+        () => mod.controlCampaignService({ __tables: tables }, storage, () => {}, "camp-paused-1", "resume"),
+        (err) => err?.status === 409,
+        "R4-A-03: resume must reject with 409 when another campaign is running on the same repo",
+      );
+
+      // Different repo running -> global maxConcurrentCampaigns (default 2) and per-user FOSS limit (1)
+      await storage.updateCampaign("camp-run-same-repo", { status: "cancelled" });
+      await storage.createCampaign({
+        id: "camp-bob-run",
+        repo: "acme/repo-other",
+        baseSha: "b".repeat(40),
+        visibility: "public",
+        durationMs: 60_000,
+        user: "github:bob",
+        startedBy: "github:bob",
+        attributedTo: "@bob",
+      });
+      await storage.updateCampaign("camp-bob-run", { status: "running" });
+      await assert.rejects(
+        () =>
+          mod.controlCampaignService({ __tables: tables }, storage, () => {}, "camp-paused-1", "resume", undefined, {
+            enforceTierForUser: { githubUserId: 202, login: "bob" },
+          }),
+        (err) => err?.status === 429,
+        "R4-A-03: resume must enforce non-admin per-user tier maxConcurrentCampaigns (429)",
+      );
+
+      // Global maxConcurrentCampaigns = 1 blocks even operator/admin resume
+      await storage.updateCampaignDefaults({ maxConcurrentCampaigns: 1 });
+      await assert.rejects(
+        () => mod.controlCampaignService({ __tables: tables }, storage, () => {}, "camp-paused-1", "resume"),
+        (err) => err?.status === 429,
+        "R4-A-03: resume must enforce global defaults.maxConcurrentCampaigns (429)",
+      );
+      await storage.updateCampaignDefaults({ maxConcurrentCampaigns: 5 });
+
+      // [R4-A-11] Sanitization of non-admin responses:
+      // 1) MCP spock_cloud_campaign_stop & spock_repo_scan (scope: "user")
+      const leakedCampaign = {
+        id: "camp-leak-1",
+        repo: "acme/repo-1",
+        status: "paused",
+        model: "@cf/secret-model",
+        gatewayId: "secret-gw",
+        budgetUsd: 99,
+        spentUsd: 12.34,
+        repoArtifactHash: "e".repeat(64),
+        nodeOwnerKey: "gh:202",
+      };
+      const leakedState = {
+        status: "paused",
+        iteration: 3,
+        maxIterations: 100,
+        model: "@cf/secret-model",
+        budgetUsd: 99,
+        spentUsd: 12.34,
+        inputTokens: 5000,
+        outputTokens: 2000,
+        nodeOwnerKey: "gh:202",
+      };
+      const mcpStopRes = await handleMcpRequest(
+        new Request("https://spock.cloud/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "spock_cloud_campaign_stop", arguments: { campaign_id: "camp-paused-1", action: "pause" } },
+          }),
+        }),
+        {
+          storage,
+          version: "0.18.0",
+          runtimes: [],
+          user: "bob",
+          scope: "user",
+          allowedRepos: new Set(["acme/repo-1"]),
+          controlCampaign: async () => ({ campaign: leakedCampaign, state: leakedState }),
+        },
+      );
+      const mcpStopParsed = JSON.parse((await mcpStopRes.json()).result.content[0].text);
+      for (const secretKey of ["model", "gatewayId", "budgetUsd", "spentUsd", "repoArtifactHash", "nodeOwnerKey"]) {
+        assert.equal(mcpStopParsed.campaign[secretKey], undefined, `spock_cloud_campaign_stop leaked campaign.${secretKey}`);
+      }
+      for (const secretKey of ["model", "budgetUsd", "spentUsd", "inputTokens", "outputTokens", "nodeOwnerKey"]) {
+        assert.equal(mcpStopParsed.state[secretKey], undefined, `spock_cloud_campaign_stop leaked state.${secretKey}`);
+      }
+
+      const mcpScanRes = await handleMcpRequest(
+        new Request("https://spock.cloud/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "spock_repo_scan", arguments: { repo: "acme/repo-1" } },
+          }),
+        }),
+        {
+          storage,
+          version: "0.18.0",
+          runtimes: [],
+          user: "bob",
+          scope: "user",
+          allowedRepos: new Set(["acme/repo-1"]),
+          scanRepo: async () => ({ campaign: leakedCampaign, state: leakedState }),
+        },
+      );
+      const mcpScanParsed = JSON.parse((await mcpScanRes.json()).result.content[0].text);
+      assert.equal(mcpScanParsed.campaign.spentUsd, undefined, "spock_repo_scan must strip spentUsd");
+      assert.equal(mcpScanParsed.state.inputTokens, undefined, "spock_repo_scan must strip inputTokens");
+
+      // 2) Portal POST /api/campaigns/:id/:action & POST /api/repos/scan sanitize for non-admin
+      const bobSid = "sess-bob-r4-sanitize-token";
+      await storage.putPortalSession(await sha256Hex(new TextEncoder().encode(bobSid)), {
+        id: "s-bob",
+        githubUserId: 202,
+        login: "bob",
+        name: "Bob",
+        maintainedRepos: [
+          { repo: "acme/repo-1", role: "admin", installationId: 777, private: false },
+          { repo: "acme/repo-other", role: "admin", installationId: 778, private: false },
+        ],
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 3600_000,
+      });
+      await storage.upsertConnectedRepo({
+        repo: "acme/repo-other",
+        org: "acme",
+        name: "repo-other",
+        ecosystem: "rust",
+        role: "admin",
+        installationId: 778,
+        preferredNodeId: "mac-studio-1",
+        connected: true,
+        pvrEnabled: false,
+        hasSecurityMd: false,
+        trigger: "manual",
+        allowAutoPr: false,
+        prAsDraft: true,
+        maxOpenPrs: 2,
+        connectedBy: "bob",
+        updatedAt: Date.now(),
+      });
+      const portalEnv = {
+        __tables: tables,
+        CAMPAIGN_AGENT: {
+          getByName: () => ({
+            fetch: async () => Response.json({ state: leakedState }),
+          }),
+        },
+      };
+      const portalActionRes = await mod.publicApp.fetch(
+        new Request("https://spock.cloud/api/campaigns/camp-paused-1/pause", {
+          method: "POST",
+          headers: { cookie: `spock_gh_session=${bobSid}`, origin: "https://spock.cloud" },
+        }),
+        portalEnv,
+        fakeExecCtx,
+      );
+      assert.equal(portalActionRes.status, 200);
+      const portalActionJson = await portalActionRes.json();
+      assert.equal(portalActionJson.campaign.budgetUsd, undefined, "portal control must strip budgetUsd");
+      assert.equal(portalActionJson.campaign.spentUsd, undefined, "portal control must strip spentUsd");
+      assert.equal(portalActionJson.state.model, undefined, "portal control must strip state.model");
+      assert.equal(portalActionJson.state.inputTokens, undefined, "portal control must strip state.inputTokens");
+
+      const portalScanAlreadyRunningRes = await mod.publicApp.fetch(
+        new Request("https://spock.cloud/api/repos/scan", {
+          method: "POST",
+          headers: {
+            cookie: `spock_gh_session=${bobSid}`,
+            origin: "https://spock.cloud",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ repo: "acme/repo-other" }),
+        }),
+        portalEnv,
+        fakeExecCtx,
+      );
+      assert.equal(portalScanAlreadyRunningRes.status, 200);
+      const portalScanJson = await portalScanAlreadyRunningRes.json();
+      assert.equal(portalScanJson.already_running, true);
+      assert.equal(portalScanJson.campaign.spentUsd, undefined, "portal /api/repos/scan must strip spentUsd");
+
+      // [R4-A-12] Public & Operator MCP spock_repo_connect preserve prev.installationId and prev.preferredNodeId
+      const userMcpRawTok = "spk_r4_user_mcp_tok";
+      await storage.saveDeviceToken(await sha256Hex(new TextEncoder().encode(userMcpRawTok)), {
+        id: "tok-r4-user",
+        user: "bob",
+        deviceName: "Bob MCP",
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 3600_000,
+        revoked: false,
+        scope: "user",
+        githubUserId: 202,
+        allowedRepos: ["acme/repo-other"],
+      });
+      const pubConnRes = await mod.publicApp.fetch(
+        new Request("https://spock.cloud/mcp", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${userMcpRawTok}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 10,
+            method: "tools/call",
+            params: { name: "spock_repo_connect", arguments: { repo: "acme/repo-other", trigger: "nightly" } },
+          }),
+        }),
+        { __tables: tables },
+        fakeExecCtx,
+      );
+      assert.equal(pubConnRes.status, 200);
+      const afterPubConn = await storage.getConnectedRepo("acme/repo-other");
+      assert.equal(afterPubConn?.trigger, "nightly");
+      assert.equal(afterPubConn?.installationId, 778, "public MCP spock_repo_connect must preserve installationId");
+      assert.equal(afterPubConn?.preferredNodeId, "mac-studio-1", "public MCP spock_repo_connect must preserve preferredNodeId");
+
+      const opConnRes = await mod.app.fetch(
+        new Request("http://127.0.0.1/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 11,
+            method: "tools/call",
+            params: { name: "spock_repo_connect", arguments: { repo: "acme/repo-other", trigger: "on_push" } },
+          }),
+        }),
+        { __tables: tables },
+        fakeExecCtx,
+      );
+      assert.equal(opConnRes.status, 200);
+      const afterOpConn = await storage.getConnectedRepo("acme/repo-other");
+      assert.equal(afterOpConn?.trigger, "on_push");
+      assert.equal(afterOpConn?.installationId, 778, "operator MCP spock_repo_connect must preserve installationId");
+      assert.equal(afterOpConn?.preferredNodeId, "mac-studio-1", "operator MCP spock_repo_connect must preserve preferredNodeId");
+
+      // [R4-A-04] CampaignAgent submitAndVerifyFinding omits sentinel "local-node" repo_artifact_hash
+      // and sets verify_now: false for private local-node campaigns so findings submit cleanly!
+      await storage.createCampaign({
+        id: "camp-local-1",
+        repo: "acme/private-local",
+        baseSha: "c".repeat(40),
+        visibility: "private",
+        durationMs: 60_000,
+        user: "bob",
+      });
+      const agentStore = new Map();
+      let verifierCalled = false;
+      const agentCtx = {
+        waitUntil() {},
+        storage: {
+          get: async (k) => agentStore.get(k),
+          put: async (k, v) => { agentStore.set(k, v); },
+          setAlarm: async () => undefined,
+          deleteAlarm: async () => undefined,
+        },
+      };
+      let aiCall = 0;
+      const agentEnv = {
+        __tables: tables,
+        SNAPSHOTS: fakeR2,
+        VERIFIER_SANDBOX: {
+          getByName() {
+            verifierCalled = true;
+            throw new Error("VERIFIER_SANDBOX must NOT be called for private local-node finding");
+          },
+        },
+        AI: {
+          async run() {
+            aiCall += 1;
+            if (aiCall === 1) {
+              return {
+                response: "",
+                tool_calls: [
+                  {
+                    id: "tc-submit",
+                    name: "submit_finding",
+                    arguments: {
+                      bug_slug: "local-node-bug",
+                      title: "Local node finding",
+                      severity: "high",
+                      repro_cmd: "cargo test --test repro_bug",
+                      repro_patch: VALID_REPRO_PATCH,
+                      fix_patch: VALID_FIX_PATCH,
+                      report_md: "Found on local node.",
+                    },
+                  },
+                ],
+                usage: { prompt_tokens: 100, completion_tokens: 50 },
+              };
+            }
+            return { response: "done", tool_calls: [], usage: { prompt_tokens: 10, completion_tokens: 5 } };
+          },
+        },
+      };
+      const agent = new mod.CampaignAgent(agentCtx, agentEnv);
+      const startRes = await agent.fetch(
+        new Request("http://campaign/start", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            campaignId: "camp-local-1",
+            repo: "acme/private-local",
+            baseSha: "c".repeat(40),
+            visibility: "private",
+            ecosystem: "rust",
+            repoArtifactHash: "local-node",
+            budgetUsd: 5,
+            durationMs: 60_000,
+          }),
+        }),
+      );
+      assert.equal(startRes.status, 200);
+      await agent.alarm();
+      assert.equal(verifierCalled, false, "private local-node finding must not attempt cloud verify_now");
+      const localFindings = await storage.listFindings({ campaignId: "camp-local-1" });
+      assert.equal(localFindings.length, 1, "R4-A-04: local-node finding must submit cleanly");
+      assert.equal(localFindings[0].repoArtifactHash, undefined, "sentinel 'local-node' must be omitted");
+      assert.equal(localFindings[0].status, "pending_verify");
+
+      // [R4-D-02] handlePatchFinding treats null as absent for body.pr_url and body.status
+      const patchNullRes = await mod.app.fetch(
+        new Request(`http://127.0.0.1/v1/findings/${localFindings[0].id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ status: null, pr_url: null, summary: "patched with nulls" }),
+        }),
+        { __tables: tables },
+        fakeExecCtx,
+      );
+      assert.equal(patchNullRes.status, 200, "R4-D-02: PATCH finding must treat null status/pr_url as absent");
+      const patchedFinding = (await patchNullRes.json()).finding;
+      assert.equal(patchedFinding.summary, "patched with nulls");
+      assert.equal(patchedFinding.status, "pending_verify");
+    });
+  });
+
+  it("R4-B-06 & R4-B-10: VerifierSandbox and SpockRunner wire per-container secret tokens via env and Bearer auth across all /internal/* calls", async () => {
+    await withWorkerModule(async (mod) => {
+      const { tables, storage } = makeStorageTables();
+      const fakeR2 = makeFakeR2();
+      const repoHash = "a".repeat(64);
+      const specHash = "b".repeat(64);
+      await storage.putArtifact(repoHash, "repo-tar", "repo.tar.gz", new TextEncoder().encode("tar-bytes"));
+      await storage.putArtifact(specHash, "spec", "app.spock", new TextEncoder().encode("spec-bytes"));
+      await fakeR2.put("snapshots/wasi-1", new Uint8Array([1, 2, 3]));
+      await fakeR2.put("snapshots/cwasm-1", new Uint8Array([4, 5, 6]));
+      await storage.saveSnapshotMeta({
+        id: "wasi-1",
+        kind: "wasi-state",
+        wasmHash: specHash,
+        r2Key: "snapshots/wasi-1",
+        size: 3,
+        user: "op",
+        createdAt: Date.now(),
+      });
+      await storage.saveSnapshotMeta({
+        id: "cwasm-1",
+        kind: "cwasm",
+        wasmHash: specHash,
+        r2Key: "snapshots/cwasm-1",
+        size: 3,
+        user: "op",
+        createdAt: Date.now(),
+      });
+
+      // 1. VerifierSandbox: cold start injects SPOCK_VERIFIER_TOKEN, persists in DO storage, sends Bearer on all /internal/*
+      const verifierStorage = new Map();
+      let verifierStartEnv = null;
+      const verifierInternalCalls = [];
+      let verifierRunning = false;
+      const verifierPort = {
+        async fetch(url, init) {
+          const u = new URL(String(url));
+          if (u.pathname === "/health") return Response.json({ ok: true });
+          const auth = new Headers(init?.headers).get("authorization");
+          verifierInternalCalls.push({ pathname: u.pathname, method: init?.method ?? "GET", auth });
+          if (u.pathname === "/internal/artifacts/check") {
+            return Response.json({ present: [], missing: [repoHash] });
+          }
+          return Response.json({ ok: true });
+        },
+      };
+      const makeVerifierCtx = () => ({
+        id: { toString: () => "verifier-do-1" },
+        waitUntil() {},
+        storage: {
+          get: async (k) => verifierStorage.get(k),
+          put: async (k, v) => { verifierStorage.set(k, v); },
+        },
+        container: {
+          get running() { return verifierRunning; },
+          images: { verifier: "verifier-img:v1" },
+          start(opts) {
+            verifierStartEnv = opts.env;
+            verifierRunning = true;
+          },
+          destroy: async () => { verifierRunning = false; },
+          setInactivityTimeout: async () => {},
+          monitor: () => new Promise(() => {}),
+          getTcpPort: () => verifierPort,
+        },
+      });
+
+      const verifier1 = new mod.VerifierSandbox(makeVerifierCtx(), { __tables: tables, SNAPSHOTS: fakeR2 });
+      const vRes1 = await verifier1.fetch(
+        new Request("http://verifier/internal/verify", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ repo_artifact_hash: repoHash }),
+        }),
+      );
+      assert.equal(vRes1.status, 200);
+      assert.ok(
+        typeof verifierStartEnv?.SPOCK_VERIFIER_TOKEN === "string" &&
+          /^[0-9a-f]{64}$/.test(verifierStartEnv.SPOCK_VERIFIER_TOKEN),
+        "VerifierSandbox must pass 64-hex SPOCK_VERIFIER_TOKEN in container env",
+      );
+      const vTok = verifierStartEnv.SPOCK_VERIFIER_TOKEN;
+      assert.equal(verifierStorage.get("verifierAuthToken"), vTok);
+      assert.ok(verifierInternalCalls.length >= 3, "expected check + put + verify calls");
+      for (const call of verifierInternalCalls) {
+        assert.equal(call.auth, `Bearer ${vTok}`, `VerifierSandbox ${call.pathname} missing Bearer token`);
+      }
+
+      // Simulate DO isolate restart while container stays running -> must reuse exact persisted token!
+      verifierInternalCalls.length = 0;
+      const verifier2 = new mod.VerifierSandbox(makeVerifierCtx(), { __tables: tables, SNAPSHOTS: fakeR2 });
+      const vRes2 = await verifier2.fetch(
+        new Request("http://verifier/internal/explore", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ repo_artifact_hash: repoHash }),
+        }),
+      );
+      assert.equal(vRes2.status, 200);
+      assert.ok(verifierInternalCalls.length >= 1);
+      for (const call of verifierInternalCalls) {
+        assert.equal(call.auth, `Bearer ${vTok}`, "restarted VerifierSandbox DO must reuse persisted token");
+      }
+
+      // 2. SpockRunner: cold start injects SPOCK_RUNNER_TOKEN, persists in DO storage, sends Bearer on all /internal/*
+      const runnerStorage = new Map();
+      let runnerStartEnv = null;
+      const runnerInternalCalls = [];
+      let runnerRunning = false;
+      const runnerPort = {
+        async fetch(url, init) {
+          const u = new URL(String(url));
+          if (u.pathname === "/health") return Response.json({ ok: true });
+          const auth = new Headers(init?.headers).get("authorization");
+          runnerInternalCalls.push({ pathname: u.pathname, method: init?.method ?? "GET", auth });
+          if (u.pathname === "/internal/artifacts/check") {
+            return Response.json({ present: [], missing: [specHash] });
+          }
+          if (u.pathname === "/internal/snapshots/check") {
+            return Response.json({ present: [], missing: ["wasi-1"] });
+          }
+          if (u.pathname === "/internal/cwasm/check") {
+            return Response.json({ present: [], missing: ["cwasm-1"] });
+          }
+          return Response.json({ ok: true });
+        },
+      };
+      const makeRunnerCtx = () => ({
+        id: { toString: () => "runner-do-1" },
+        waitUntil() {},
+        blockConcurrencyWhile: (fn) => fn(),
+        storage: {
+          get: async (k) => runnerStorage.get(k),
+          put: async (k, v) => { runnerStorage.set(k, v); },
+        },
+        container: {
+          get running() { return runnerRunning; },
+          images: { runner: "runner-img:v1" },
+          start(opts) {
+            runnerStartEnv = opts.env;
+            runnerRunning = true;
+          },
+          setInactivityTimeout: async () => {},
+          monitor: () => new Promise(() => {}),
+          getTcpPort: () => runnerPort,
+        },
+      });
+
+      const runner1 = new mod.SpockRunner(makeRunnerCtx(), { __tables: tables, SNAPSHOTS: fakeR2 });
+      const rRes1 = await runner1.fetch(
+        new Request("http://runner/internal/test", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "app.spock", hash: specHash }],
+            spec: "app.spock",
+            test_name: "t",
+            seed_start: 0,
+            seed_end: 1,
+            snapshot_id: "wasi-1",
+            cwasm_snapshot_id: "cwasm-1",
+          }),
+        }),
+      );
+      assert.equal(rRes1.status, 200);
+      assert.ok(
+        typeof runnerStartEnv?.SPOCK_RUNNER_TOKEN === "string" &&
+          /^[0-9a-f]{64}$/.test(runnerStartEnv.SPOCK_RUNNER_TOKEN),
+        "SpockRunner must pass 64-hex SPOCK_RUNNER_TOKEN in container env",
+      );
+      const rTok = runnerStartEnv.SPOCK_RUNNER_TOKEN;
+      assert.equal(runnerStorage.get("runnerAuthToken"), rTok);
+      assert.ok(runnerInternalCalls.length >= 7, "expected artifacts/snapshots/cwasm checks+puts+test");
+      for (const call of runnerInternalCalls) {
+        assert.equal(call.auth, `Bearer ${rTok}`, `SpockRunner ${call.pathname} missing Bearer token`);
+      }
+
+      // Simulate DO isolate restart while runner container stays running -> must reuse exact persisted token!
+      runnerInternalCalls.length = 0;
+      const runner2 = new mod.SpockRunner(makeRunnerCtx(), { __tables: tables, SNAPSHOTS: fakeR2 });
+      const rRes2 = await runner2.fetch(
+        new Request("http://runner/internal/check", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            files: [{ path: "app.spock", hash: specHash }],
+            paths: ["app.spock"],
+          }),
+        }),
+      );
+      assert.equal(rRes2.status, 200);
+      assert.ok(runnerInternalCalls.length >= 1);
+      for (const call of runnerInternalCalls) {
+        assert.equal(call.auth, `Bearer ${rTok}`, "restarted SpockRunner DO must reuse persisted token");
+      }
+    });
+  });
+  });
 });
+

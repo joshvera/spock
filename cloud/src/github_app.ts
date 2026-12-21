@@ -511,6 +511,7 @@ export interface FilePatchSection {
   readonly path: string;
   readonly isDelete: boolean;
   readonly isNew: boolean;
+  readonly renameFrom?: string;
   readonly mode?: "100644" | "100755";
   readonly patchText: string;
 }
@@ -528,6 +529,8 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
     if (curLines.length === 0) return;
     let oldPath = "";
     let newPath = "";
+    let renameFromRaw = "";
+    let renameToRaw = "";
     let mode: "100644" | "100755" | undefined;
     let inHunkOld = 0;
     let inHunkNew = 0;
@@ -560,6 +563,10 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
         oldPath = (l.slice(4).split("\t")[0] ?? "").trim().replace(/^"|"$/g, "");
       } else if (l.startsWith("+++ ")) {
         newPath = (l.slice(4).split("\t")[0] ?? "").trim().replace(/^"|"$/g, "");
+      } else if (l.startsWith("rename from ")) {
+        renameFromRaw = l.slice("rename from ".length).trim().replace(/^"|"$/g, "");
+      } else if (l.startsWith("rename to ")) {
+        renameToRaw = l.slice("rename to ".length).trim().replace(/^"|"$/g, "");
       } else if (l.startsWith("new file mode 100755") || l.startsWith("new mode 100755")) {
         mode = "100755";
       } else if (l.startsWith("new file mode 100644") || l.startsWith("new mode 100644")) {
@@ -573,14 +580,20 @@ export function splitUnifiedDiffByFile(patchText: string): FilePatchSection[] {
     }
     const isDelete = newPath === "/dev/null";
     const isNew = oldPath === "/dev/null";
-    const raw = isDelete ? oldPath : newPath;
+    const raw = isDelete ? oldPath : newPath || renameToRaw;
     const cleanPath = raw.replace(/^[ab]\//, "");
+    const cleanRenameFrom = renameFromRaw.replace(/^[ab]\//, "");
     if (cleanPath && cleanPath !== "/dev/null") {
       const safePath = assertSafeGithubRelPath(cleanPath);
+      const safeRenameFrom =
+        cleanRenameFrom && cleanRenameFrom !== "/dev/null"
+          ? assertSafeGithubRelPath(cleanRenameFrom)
+          : undefined;
       sections.push({
         path: safePath,
         isDelete,
         isNew,
+        ...(safeRenameFrom ? { renameFrom: safeRenameFrom } : {}),
         ...(mode ? { mode } : {}),
         patchText: curLines.join("\n"),
       });
@@ -712,17 +725,21 @@ async function createCommitFromPatch(
       treeEntries.push({ path: sec.path, mode: "100644", type: "blob", sha: null });
       continue;
     }
+    const sourcePath = sec.renameFrom ?? sec.path;
     const baseText = sec.isNew
       ? ""
-      : await fetchRepoFileAtRef(token, repo, sec.path, parentCommitSha, fetchImpl);
+      : await fetchRepoFileAtRef(token, repo, sourcePath, parentCommitSha, fetchImpl);
     const updatedText = applySingleFileUnifiedDiff(baseText, sec.patchText);
     const blob = await ghFetch<{ sha: string }>(
       `https://api.github.com/repos/${repo}/git/blobs`,
       token,
       { method: "POST", fetchImpl, body: { content: updatedText, encoding: "utf-8" } },
     );
-    const fileMode: "100644" | "100755" = sec.mode ?? existingModes.get(sec.path) ?? "100644";
+    const fileMode: "100644" | "100755" = sec.mode ?? existingModes.get(sourcePath) ?? "100644";
     treeEntries.push({ path: sec.path, mode: fileMode, type: "blob", sha: blob.sha });
+    if (sec.renameFrom && sec.renameFrom !== sec.path) {
+      treeEntries.push({ path: sec.renameFrom, mode: "100644", type: "blob", sha: null });
+    }
   }
 
   const tree = await ghFetch<{ sha: string }>(

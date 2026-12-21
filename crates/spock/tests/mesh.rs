@@ -1302,3 +1302,174 @@ fn r3_swp_02_mesh_blocks_ipv6_imds_siit_and_local_nat64_peers() {
 
     node.shutdown();
 }
+
+#[cfg(unix)]
+#[test]
+fn r4_c_03_04_and_r4_d_03_mesh_exact_test_exec_chmod_entry_bin_and_check_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = "r4-mesh-parity-token";
+    let node = spawn_test_node(dir.path(), "r4-node", token, vec![], None, vec![]);
+    let url = node.advertise_url().to_owned();
+    let http = agent();
+
+    // Spec with two prefix-overlapping tests (`foo` and `foo_bar`) + `runtime = exec` + a model for check.
+    let spec_bytes = br#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action inc(self) -> State {
+        require self.x < 2;
+        State { x: self.x + 1 }
+    }
+    action next(self) -> State { self.inc() }
+    fn bound(self) -> Bool { self.x <= 2 }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::bound];
+    deadlock = false;
+}
+test foo {
+    model = m;
+    mode = dst;
+    runtime = exec;
+    entry = "worker.sh";
+    seeds = 1;
+    steps = 2;
+    coverage = partial;
+}
+test foo_bar {
+    model = m;
+    mode = dst;
+    runtime = exec;
+    entry = "does_not_exist_exec";
+    seeds = 1;
+    steps = 2;
+    coverage = partial;
+}
+"#;
+    // Executable shell DST worker (emits valid init + inc + done for each stdin seed line).
+    let worker_bytes = br#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"action":"init","state":{"x":0}}\n'
+  printf '{"action":"inc","state":{"x":1}}\n'
+  printf '{"__spock_done":true}\n'
+done
+"#;
+    let upload_blob = |bytes: &[u8]| -> String {
+        let mut r = http
+            .post(&format!("{url}/v1/artifacts"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send(bytes)
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap();
+        v["hash"].as_str().unwrap().to_owned()
+    };
+    let spec_hash = upload_blob(spec_bytes);
+    let worker_hash = upload_blob(worker_bytes);
+
+    // 1. Exact `--test=foo` must run ONLY `foo` (never `foo_bar`), and `kind: "exec"` must chmod 0o755!
+    let mut exec_resp = http
+        .post(&format!("{url}/v1/test"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": [
+                { "path": "spec.spock", "hash": spec_hash, "kind": "spock" },
+                { "path": "worker.sh", "hash": worker_hash, "kind": "exec" }
+            ],
+            "spec": "spec.spock",
+            "test_name": "foo",
+            "seeds": 2,
+            "steps": 2,
+            "shards": 1,
+            "coverage": "partial"
+        }))
+        .unwrap();
+    let st = exec_resp.status().as_u16();
+    let txt = exec_resp.body_mut().read_to_string().unwrap();
+    assert_eq!(st, 200, "exec test on mesh failed ({st}): {txt}");
+    let val: Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(val["result"]["name"], "foo", "expected exact test `foo`: {val}");
+    assert_eq!(val["result"]["passed"], true, "expected `foo` to pass with chmod 0755: {val}");
+
+    // 2. `--entry-bin` with bare relative path (`does_not_exist_exec=worker.sh`) resolves via
+    //    validated absolute `safe_join(work.path(), rel)` and passes without searching $PATH!
+    let mut eb_resp = http
+        .post(&format!("{url}/v1/test"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": [
+                { "path": "spec.spock", "hash": spec_hash, "kind": "spock" },
+                { "path": "worker.sh", "hash": worker_hash, "kind": "file" }
+            ],
+            "spec": "spec.spock",
+            "test_name": "foo_bar",
+            "seeds": 1,
+            "steps": 2,
+            "shards": 1,
+            "coverage": "partial",
+            "entry_bins": ["does_not_exist_exec=worker.sh"]
+        }))
+        .unwrap();
+    let eb_st = eb_resp.status().as_u16();
+    let eb_txt = eb_resp.body_mut().read_to_string().unwrap();
+    assert_eq!(eb_st, 200, "entry-bin test on mesh failed ({eb_st}): {eb_txt}");
+    let eb_val: Value = serde_json::from_str(&eb_txt).unwrap();
+    assert_eq!(eb_val["result"]["name"], "foo_bar");
+    assert_eq!(eb_val["result"]["passed"], true, "bare relative --entry-bin must run: {eb_val}");
+
+    // 3. `/v1/check` accepts `auto_symmetry: true` and `max_memory: "128M"`, and rejects invalid combos/values!
+    let mut chk_ok = http
+        .post(&format!("{url}/v1/check"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(json!({
+            "files": [{ "path": "spec.spock", "hash": spec_hash, "kind": "spock" }],
+            "spec": "spec.spock",
+            "json": true,
+            "auto_symmetry": true,
+            "max_memory": "128M"
+        }))
+        .unwrap();
+    let chk_st = chk_ok.status().as_u16();
+    let chk_txt = chk_ok.body_mut().read_to_string().unwrap();
+    assert_eq!(chk_st, 200, "check with auto_symmetry + max_memory failed ({chk_st}): {chk_txt}");
+    let chk_val: Value = serde_json::from_str(&chk_txt).unwrap();
+    assert_eq!(chk_val["exit_code"], 0, "expected check exit_code 0: {chk_val}");
+
+    for bad_req in [
+        json!({
+            "files": [{ "path": "spec.spock", "hash": spec_hash }],
+            "spec": "spec.spock",
+            "auto_symmetry": true,
+            "exact": true
+        }),
+        json!({
+            "files": [{ "path": "spec.spock", "hash": spec_hash }],
+            "spec": "spec.spock",
+            "auto_symmetry": true,
+            "symbolic": true
+        }),
+        json!({
+            "files": [{ "path": "spec.spock", "hash": spec_hash }],
+            "spec": "spec.spock",
+            "max_memory": "-128M"
+        }),
+    ] {
+        let mut bad_resp = http
+            .post(&format!("{url}/v1/check"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .send_json(bad_req.clone())
+            .unwrap();
+        assert_eq!(
+            bad_resp.status().as_u16(),
+            400,
+            "invalid check payload must return 400: {bad_req}"
+        );
+        let _ = bad_resp.body_mut().read_to_string();
+    }
+
+    node.shutdown();
+}

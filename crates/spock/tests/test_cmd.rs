@@ -981,3 +981,227 @@ for line in sys.stdin:
         run2.stdout, run2.stderr
     );
 }
+
+#[test]
+fn r4_b_09_wasm_disable_host_flags_blocks_dash_entry_and_inserts_separator() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action next(self) -> S { self }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+test dash_entry {
+    model = m;
+    mode = dst;
+    runtime = wasm;
+    entry = "--precompile";
+    args = ["a.wasm", "out.cwasm"];
+    seeds = 1;
+    steps = 1;
+}
+"#;
+    fs::write(dir.path().join("dash.spock"), spec).unwrap();
+
+    for val in ["1", "true"] {
+        let out = Command::new(spock_bin())
+            .current_dir(dir.path())
+            .env("SPOCK_DST_DISABLE_HOST_FLAGS", val)
+            .args(["test", "dash.spock", "--local", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "dash entry with SPOCK_DST_DISABLE_HOST_FLAGS={val} must fail"
+        );
+        let arr: Vec<Value> = serde_json::from_slice(&out.stdout).expect("valid json result");
+        assert_eq!(arr[0]["actual"], "error");
+        let detail = arr[0]["detail"].as_str().unwrap_or("");
+        assert!(
+            detail.contains("SPOCK_DST_DISABLE_HOST_FLAGS") && detail.contains("--precompile"),
+            "expected SPOCK_DST_DISABLE_HOST_FLAGS rejection, got: {detail}"
+        );
+    }
+
+    // With a non-dash wasm entry and host flag `--vfs-dir=/etc` in `test.args`,
+    // `SPOCK_DST_DISABLE_HOST_FLAGS=1` inserts `--` before `test.args` so `spock-dst-wasm`
+    // does NOT reject or mount `--vfs-dir=/etc` as a host flag (instead fails only on missing wasm).
+    let spec2 = r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action next(self) -> S { self }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+test vfs_arg {
+    model = m;
+    mode = dst;
+    runtime = wasm;
+    entry = "missing.wasm";
+    args = ["--vfs-dir=/etc", "--warm"];
+    seeds = 1;
+    steps = 1;
+}
+"#;
+    fs::write(dir.path().join("vfs.spock"), spec2).unwrap();
+    let out2 = Command::new(spock_bin())
+        .current_dir(dir.path())
+        .env("SPOCK_DST_DISABLE_HOST_FLAGS", "1")
+        .args(["test", "vfs.spock", "--local", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out2.status.success());
+    let arr2: Vec<Value> = serde_json::from_slice(&out2.stdout).expect("valid json result");
+    let detail2 = arr2[0]["detail"].as_str().unwrap_or("");
+    assert!(
+        !detail2.contains("is disabled by SPOCK_DST_DISABLE_HOST_FLAGS"),
+        "`--` must be inserted before test.args so host flags are treated as guest args: {detail2}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r4_c_03_entry_bin_never_searches_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    let fake_path_dir = dir.path().join("fake_path");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&fake_path_dir).unwrap();
+
+    // Put a decoy executable with the same bare name earlier in PATH that ALWAYS fails/diverges!
+    let decoy = fake_path_dir.join("spock_r4_worker");
+    fs::write(&decoy, "#!/bin/sh\necho 'RAN_PATH_DECOY' >&2\nexit 42\n").unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Put the real local worker in `proj` with the exact same bare name.
+    let local_worker = proj.join("spock_r4_worker");
+    fs::write(
+        &local_worker,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"action":"init","state":{"x":0}}\n'
+  printf '{"action":"inc","state":{"x":1}}\n'
+  printf '{"__spock_done":true}\n'
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&local_worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        proj.join("a.spock"),
+        r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action inc(self) -> S { require self.x < 2; S { x: self.x + 1 } }
+    action next(self) -> S { self.inc() }
+}
+model m { init = S::init; next = S::next; deadlock = false; }
+test t {
+    model = m;
+    mode = dst;
+    runtime = exec;
+    entry = "sim";
+    seeds = 1;
+    steps = 2;
+    coverage = partial;
+}
+"#,
+    )
+    .unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let poisoned_path = format!("{}:{orig_path}", fake_path_dir.display());
+
+    // 1. `--entry-bin sim=spock_r4_worker` must run `./spock_r4_worker`, NOT the decoy in PATH!
+    let out = Command::new(spock_bin())
+        .current_dir(&proj)
+        .env("PATH", &poisoned_path)
+        .args(["test", "a.spock", "--local", "--entry-bin", "sim=spock_r4_worker", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "bare --entry-bin must resolve locally and not run PATH decoy; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. `SPOCK_ENTRY_BIN_SIM=spock_r4_worker` must also resolve locally and not run PATH decoy!
+    let out2 = Command::new(spock_bin())
+        .current_dir(&proj)
+        .env("PATH", &poisoned_path)
+        .env("SPOCK_ENTRY_BIN_SIM", "spock_r4_worker")
+        .args(["test", "a.spock", "--local", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "bare SPOCK_ENTRY_BIN_* must resolve locally and not run PATH decoy; stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 3. Bare name that exists ONLY in PATH (not locally) must NOT fall back to PATH!
+    fs::remove_file(&local_worker).unwrap();
+    let out3 = Command::new(spock_bin())
+        .current_dir(&proj)
+        .env("PATH", &poisoned_path)
+        .args(["test", "a.spock", "--local", "--entry-bin", "sim=spock_r4_worker", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out3.status.success(), "missing local --entry-bin must not execute PATH decoy");
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(!stderr3.contains("RAN_PATH_DECOY"), "PATH decoy was executed! stderr={stderr3}");
+}
+
+#[test]
+fn r4_c_06_json_mode_emits_structured_stderr_on_discovery_errors() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Parse error with `--json` must emit structured JSON diagnostic on stderr.
+    fs::write(dir.path().join("bad_syntax.spock"), "struct Broken { x: }\n").unwrap();
+    let parse_out = run_spock(dir.path(), &["test", "bad_syntax.spock", "--json"]);
+    assert_ne!(parse_out.code, 0);
+    let parse_json: Value = serde_json::from_str(parse_out.stderr.trim()).unwrap_or_else(|e| {
+        panic!("expected JSON diagnostic on stderr, got {:?} ({e})", parse_out.stderr)
+    });
+    assert_eq!(parse_json["kind"], "diagnostic");
+    assert_eq!(parse_json["version"], 1);
+
+    // 2. Test-resolution error with `--json` must emit structured JSON diagnostic on stderr.
+    fs::write(
+        dir.path().join("bad_test.spock"),
+        r#"
+struct S { x: Int }
+impl S { action init() -> S { S { x: 0 } } action next(self) -> S { self } }
+model m { init = S::init; next = S::next; }
+test broken {
+    model = m;
+    mode = bogus_mode;
+    runtime = python;
+    entry = "a.py";
+}
+"#,
+    )
+    .unwrap();
+    let res_out = run_spock(dir.path(), &["test", "bad_test.spock", "--json"]);
+    assert_ne!(res_out.code, 0);
+    let res_json: Value = serde_json::from_str(res_out.stderr.trim()).unwrap_or_else(|e| {
+        panic!("expected JSON diagnostic on stderr, got {:?} ({e})", res_out.stderr)
+    });
+    assert_eq!(res_json["kind"], "diagnostic");
+
+    // 3. Invalid `--mode` CLI flag with `--json` must emit structured JSON error on stderr.
+    let mode_out = run_spock(dir.path(), &["test", "bad_syntax.spock", "--mode", "nope", "--json"]);
+    assert_ne!(mode_out.code, 0);
+    let mode_json: Value = serde_json::from_str(mode_out.stderr.trim()).unwrap_or_else(|e| {
+        panic!("expected JSON error on stderr, got {:?} ({e})", mode_out.stderr)
+    });
+    assert_eq!(mode_json["kind"], "error");
+}

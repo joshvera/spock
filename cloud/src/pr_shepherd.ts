@@ -285,7 +285,11 @@ export class PrShepherdCore {
   private async save(state: PrShepherdState): Promise<PrShepherdState> {
     await this.deps.storage.put("state", state);
     if (this.deps.onStateChange) {
-      await this.deps.onStateChange(state);
+      try {
+        await this.deps.onStateChange(state);
+      } catch {
+        // Best-effort KeystoneDB mirror: never skip alarm scheduling on transient storage failures.
+      }
     }
     return state;
   }
@@ -347,8 +351,10 @@ export class PrShepherdCore {
     // Persistent "fixing" lock prevents overlapping webhook/alarm runs across isolate restarts,
     // with automatic stale-lock recovery after SHEPHERD_FIXING_STALE_MS.
     if (state.status === "fixing") {
-      const lockAge = t - (state.fixingStartedAt ?? state.updatedAt);
+      const lockStartedAt = state.fixingStartedAt ?? state.updatedAt;
+      const lockAge = t - lockStartedAt;
       if (lockAge < SHEPHERD_FIXING_STALE_MS) {
+        await this.deps.storage.setAlarm(lockStartedAt + SHEPHERD_FIXING_STALE_MS + 1_000);
         return state;
       }
       state = {
@@ -470,7 +476,8 @@ export class PrShepherdCore {
       });
     }
 
-    // Acquire persistent "fixing" lock before proposing/verifying/pushing.
+    // Acquire persistent "fixing" lock before proposing/verifying/pushing and arm a recovery
+    // alarm so DO eviction/crash mid-fix cannot permanently wedge the shepherd.
     state = await this.save({
       ...state,
       status: "fixing",
@@ -478,6 +485,7 @@ export class PrShepherdCore {
       headSha: snapshot.headSha,
       updatedAt: t,
     });
+    await this.deps.storage.setAlarm(t + SHEPHERD_FIXING_STALE_MS + 1_000);
 
     const targetItems = actionable;
     let outcome: Awaited<ReturnType<PrShepherdDeps["proposeAndVerifyFollowup"]>>;
