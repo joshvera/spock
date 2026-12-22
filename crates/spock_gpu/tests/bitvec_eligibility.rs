@@ -31,6 +31,15 @@ fn assert_gpu_parity(name: &str, src: &str, expect_gpu_direct: bool) {
                 }
             }
             GpuCheckResult::Ineligible(why) => {
+                // Headless Linux CI runners lack an NVIDIA CUDA driver (`libcuda.so.1`);
+                // `Backend::PackedCpu` already exercised full GPU lowering + packed execution above.
+                let msg = why.to_string();
+                if !cfg!(target_os = "macos")
+                    && matches!(backend, Backend::Auto)
+                    && (msg.contains("CUDA") || msg.contains("libcuda"))
+                {
+                    continue;
+                }
                 panic!("{name} ({backend:?}): unexpected GPU ineligibility: {why}");
             }
         }
