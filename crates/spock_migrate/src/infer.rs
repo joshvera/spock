@@ -237,6 +237,9 @@ pub struct TypeEnv {
     /// Zero-arg operators whose body is a single string literal (e.g. `Red == "Red"`,
     /// `QueryMessageType == "QueryMessageType"` in SlushProtocol): maps op name -> raw string.
     pub str_const_ops: HashMap<String, String>,
+    /// Inferred types for temporally-quantified variables (`\EE x : F` / `\AA x : F`),
+    /// keyed by `(quant_expr.span.start, tla_var_name)`.
+    pub temporal_var_tys: HashMap<(usize, String), Ty>,
 }
 
 impl TypeEnv {
@@ -1197,6 +1200,12 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         if let Some(mut si) = env.sentinels.remove(&sn) {
             si.base_ty = solver.resolve(&si.base_ty);
             env.sentinels.insert(sn, si);
+        }
+    }
+    let tv_keys: Vec<_> = env.temporal_var_tys.keys().cloned().collect();
+    for k in tv_keys {
+        if let Some(ty) = env.temporal_var_tys.get(&k).cloned() {
+            env.temporal_var_tys.insert(k, solver.resolve(&ty));
         }
     }
 
@@ -3238,7 +3247,7 @@ fn infer_expr(
                     solver.unify(&rt, &Ty::Set(Box::new(b.clone())));
                     Ty::Set(Box::new(Ty::Tuple(vec![solver.resolve(&a), solver.resolve(&b)])))
                 }
-                InfixOp::LeadsTo => Ty::Temporal,
+                InfixOp::LeadsTo | InfixOp::Guarantees => Ty::Temporal,
                 InfixOp::MapTo => Ty::Map(Box::new(lt), Box::new(rt)),
                 InfixOp::FuncOverride => solver.unify(&lt, &rt),
                 _ => solver.fresh(),
@@ -3543,6 +3552,27 @@ fn infer_expr(
             }
             infer_expr(body, &mut inner_locals, defs, op_sigs, var_set, env, solver);
             Ty::Bool
+        }
+        ExprKind::TemporalQuant { vars, body, .. } => {
+            let mut inner_locals = locals.clone();
+            let mut domain_tys: HashMap<String, Ty> = HashMap::new();
+            collect_temporal_var_domains(body, vars, defs, env, solver, &mut domain_tys, 0);
+            for v in vars {
+                let ty = domain_tys.remove(v).unwrap_or_else(|| solver.fresh());
+                inner_locals.insert(v.clone(), ty);
+            }
+            infer_expr(body, &mut inner_locals, defs, op_sigs, var_set, env, solver);
+            for v in vars {
+                let resolved = solver.resolve(&inner_locals[v]);
+                let key = (expr.span.start, v.clone());
+                let merged = if let Some(prev) = env.temporal_var_tys.get(&key).cloned() {
+                    solver.unify(&prev, &resolved)
+                } else {
+                    resolved
+                };
+                env.temporal_var_tys.insert(key, merged);
+            }
+            Ty::Temporal
         }
         ExprKind::Choose { pat, domain, body } => {
             let mut inner_locals = locals.clone();
@@ -4497,7 +4527,7 @@ fn scan_expr_class(
             scan_expr_class(action, vars, bound, c);
             scan_expr_class(v, vars, bound, c);
         }
-        ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
+        ExprKind::Infix(InfixOp::LeadsTo | InfixOp::Guarantees, a, b) => {
             c.is_temporal = true;
             scan_expr_class(a, vars, bound, c);
             scan_expr_class(b, vars, bound, c);
@@ -4533,6 +4563,12 @@ fn scan_expr_class(
             scan_expr_class(body, vars, &mut inner, c);
         }
         ExprKind::UnboundedQuant { vars: qvars, body, .. } => {
+            let mut inner = bound.clone();
+            inner.extend(qvars.iter().cloned());
+            scan_expr_class(body, vars, &mut inner, c);
+        }
+        ExprKind::TemporalQuant { vars: qvars, body, .. } => {
+            c.is_temporal = true;
             let mut inner = bound.clone();
             inner.extend(qvars.iter().cloned());
             scan_expr_class(body, vars, &mut inner, c);
@@ -4672,7 +4708,9 @@ fn propagate_calls(expr: &Expr, known: &HashMap<String, OpClass>, c: &mut OpClas
             }
             propagate_calls(body, known, c);
         }
-        ExprKind::UnboundedQuant { body, .. } => propagate_calls(body, known, c),
+        ExprKind::UnboundedQuant { body, .. } | ExprKind::TemporalQuant { body, .. } => {
+            propagate_calls(body, known, c)
+        }
         ExprKind::Choose { domain, body, .. } => {
             if let Some(d) = domain {
                 propagate_calls(d, known, c);
@@ -4967,7 +5005,7 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
                 }
                 walk_mv(body, bare_mvs, env, mv_sets, atom_attachments);
             }
-            ExprKind::UnboundedQuant { body, .. } => {
+            ExprKind::UnboundedQuant { body, .. } | ExprKind::TemporalQuant { body, .. } => {
                 walk_mv(body, bare_mvs, env, mv_sets, atom_attachments);
             }
             ExprKind::Choose { domain, body, .. } => {
@@ -6040,7 +6078,9 @@ fn expand_enum_variants_from_struct_uses(module: &TlaModule, env: &mut TypeEnv) 
                 }
                 walk(body, ufe, out);
             }
-            ExprKind::UnboundedQuant { body, .. } => walk(body, ufe, out),
+            ExprKind::UnboundedQuant { body, .. } | ExprKind::TemporalQuant { body, .. } => {
+                walk(body, ufe, out)
+            }
             ExprKind::SetFilter { bound, filter } => {
                 walk(&bound.domain, ufe, out);
                 walk(filter, ufe, out);
@@ -6209,7 +6249,7 @@ fn detect_polymorphic_struct_ops(
                 }
                 walk_calls(body, &mut inner, defs, var_set, op_sigs, env, solver, seen);
             }
-            ExprKind::UnboundedQuant { body, .. } => {
+            ExprKind::UnboundedQuant { body, .. } | ExprKind::TemporalQuant { body, .. } => {
                 walk_calls(body, locals, defs, var_set, op_sigs, env, solver, seen);
             }
             ExprKind::SetFilter { bound, filter } => {
@@ -6867,4 +6907,82 @@ fn synthesize_tagged_enums_from_clashes(
         synthesized = true;
     }
     synthesized
+}
+
+/// Scan the body of `\EE vars : body` / `\AA vars : body` for explicit domain membership
+/// constraints (`v \in S` or `v' \in S`) so temporally-quantified variables get tight finite
+/// types (e.g., `Bool`, `0..=2`, atom types, enums) instead of falling back to generic `Int`.
+fn collect_temporal_var_domains(
+    expr: &Expr,
+    vars: &[String],
+    defs: &HashMap<String, &OpDef>,
+    env: &mut TypeEnv,
+    solver: &mut Solver,
+    out: &mut HashMap<String, Ty>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    match &expr.kind {
+        ExprKind::Infix(InfixOp::In, lhs, rhs) => {
+            let vname = match &lhs.kind {
+                ExprKind::Ident(v) => Some(v.as_str()),
+                ExprKind::Postfix(PostfixOp::Prime, inner) => match &inner.kind {
+                    ExprKind::Ident(v) => Some(v.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(v) = vname
+                && vars.iter().any(|x| x == v)
+            {
+                let ty = type_from_set_expr(rhs, v, defs, env, solver);
+                if !matches!(ty, Ty::Var(_)) {
+                    let resolved = solver.resolve(&ty);
+                    match out.get(v) {
+                        Some(prev) if prev.is_finite_type(env) && !resolved.is_finite_type(env) => {
+                        }
+                        Some(prev) => {
+                            let merged = solver.unify(prev, &resolved);
+                            out.insert(v.to_string(), merged);
+                        }
+                        None => {
+                            out.insert(v.to_string(), resolved);
+                        }
+                    }
+                }
+            }
+        }
+        ExprKind::Infix(InfixOp::And | InfixOp::Implies | InfixOp::Guarantees, a, b) => {
+            collect_temporal_var_domains(a, vars, defs, env, solver, out, depth + 1);
+            collect_temporal_var_domains(b, vars, defs, env, solver, out, depth + 1);
+        }
+        ExprKind::ConjList(xs) => {
+            for x in xs {
+                collect_temporal_var_domains(x, vars, defs, env, solver, out, depth + 1);
+            }
+        }
+        ExprKind::Prefix(PrefixOp::Always | PrefixOp::Eventually, inner) => {
+            collect_temporal_var_domains(inner, vars, defs, env, solver, out, depth + 1);
+        }
+        ExprKind::Stutter { action, .. } => {
+            collect_temporal_var_domains(action, vars, defs, env, solver, out, depth + 1);
+        }
+        ExprKind::TemporalQuant { vars: inner_vars, body, .. } => {
+            let shadowed: Vec<String> =
+                vars.iter().filter(|v| !inner_vars.contains(v)).cloned().collect();
+            if !shadowed.is_empty() {
+                collect_temporal_var_domains(body, &shadowed, defs, env, solver, out, depth + 1);
+            }
+        }
+        ExprKind::Ident(name) => {
+            if let Some(d) = defs.get(name)
+                && d.params.is_empty()
+            {
+                collect_temporal_var_domains(&d.body, vars, defs, env, solver, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }

@@ -145,6 +145,7 @@ pub enum InfixOp {
     Concat,
     CartProd,
     LeadsTo,
+    Guarantees,   // -+->
     MapTo,        // :>
     FuncOverride, // @@
     Compose,      // \cdot
@@ -193,6 +194,12 @@ pub enum ExprKind {
         body: Box<Expr>,
     },
     UnboundedQuant {
+        kind: QuantKind,
+        vars: Vec<String>,
+        body: Box<Expr>,
+    },
+    /// Behavioral temporal quantifier (`\EE x : F` or `\AA x : F`).
+    TemporalQuant {
         kind: QuantKind,
         vars: Vec<String>,
         body: Box<Expr>,

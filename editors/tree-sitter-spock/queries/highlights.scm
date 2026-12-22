@@ -49,6 +49,7 @@
   "send_all"
   "refines"
   "via"
+  "hiding"
 ] @keyword
 
 [
@@ -64,6 +65,8 @@
 [
   "all"
   "exists"
+  "exists_var"
+  "forall_var"
   "choose"
   "any"
   "in"
@@ -219,17 +222,17 @@
 (call_expression
   function: (identifier) @function.builtin
   (#any-of? @function.builtin
-    "always" "eventually" "leads_to" "weakly_fair" "strongly_fair" "enabled" "steps_to"
-    "maps" "one_of" "possibly" "possibly_fair" "inevitably" "within" "once" "historically"
-    "previously" "weak_previously" "prev_distinct" "since" "almost_surely"))
+    "always" "eventually" "leads_to" "guarantees" "after" "weakly_fair" "strongly_fair" "enabled"
+    "steps_to" "maps" "one_of" "possibly" "possibly_fair" "inevitably" "within" "once"
+    "historically" "previously" "weak_previously" "prev_distinct" "since" "almost_surely"))
 
 (call_expression
   function: (identifier) @function.call
   (#match? @function.call "^[a-z_]")
   (#not-any-of? @function.call
-    "always" "eventually" "leads_to" "weakly_fair" "strongly_fair" "enabled" "steps_to"
-    "maps" "one_of" "possibly" "possibly_fair" "inevitably" "within" "once" "historically"
-    "previously" "weak_previously" "prev_distinct" "since" "almost_surely"))
+    "always" "eventually" "leads_to" "guarantees" "after" "weakly_fair" "strongly_fair" "enabled"
+    "steps_to" "maps" "one_of" "possibly" "possibly_fair" "inevitably" "within" "once"
+    "historically" "previously" "weak_previously" "prev_distinct" "since" "almost_surely"))
 
 (call_expression
   function: (identifier) @constructor

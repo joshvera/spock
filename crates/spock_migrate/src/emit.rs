@@ -100,6 +100,9 @@ struct Scope {
     local_tys: HashMap<String, Ty>,
     /// Substitutions for primed variables that were bound via `let x_next = ...;` (topo-sort).
     primed_locals: HashMap<String, String>,
+    /// Temporally-quantified variables (`exists_var` / `forall_var`) in scope:
+    /// TLA+ name -> Spock local name. Inside step predicates (`in_step_prop`), `x'` -> `after(sp)`.
+    temporal_vars: HashMap<String, String>,
     /// Current `@` replacement inside `EXCEPT`.
     at_expr: Option<String>,
     /// Type of `@` inside `EXCEPT` (so `@[2]` on a Tuple emits `.1`!).
@@ -116,6 +119,7 @@ impl Scope {
             locals: HashMap::new(),
             local_tys: HashMap::new(),
             primed_locals: HashMap::new(),
+            temporal_vars: HashMap::new(),
             at_expr: None,
             at_ty: None,
             destructured_fields: HashMap::new(),
@@ -2204,55 +2208,158 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_temporal_expr(&mut self, expr: &Expr) -> String {
+        self.emit_temporal_expr_in(expr, &Scope::new(false))
+    }
+
+    fn emit_temporal_expr_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
         match &expr.kind {
             ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
-                let lhs = self.emit_state_pred_arg(a);
-                let rhs = self.emit_state_pred_arg(b);
+                let lhs = self.emit_state_pred_arg_in(a, tscope);
+                let rhs = self.emit_state_pred_arg_in(b, tscope);
                 format!("leads_to({lhs}, {rhs})")
             }
+            ExprKind::Infix(InfixOp::Guarantees, a, b) => {
+                let lhs = self.emit_temporal_arg_in(a, tscope);
+                let rhs = self.emit_temporal_arg_in(b, tscope);
+                format!("guarantees({lhs}, {rhs})")
+            }
+            ExprKind::TemporalQuant { kind, vars, body } => {
+                self.emit_temporal_quant(*kind, vars, body, expr.span, tscope)
+            }
             ExprKind::Prefix(PrefixOp::Always, inner) => {
-                format!("always({})", self.emit_temporal_arg(inner))
+                let arg = if let ExprKind::Stutter { no_stutter, action, vars } = &inner.kind {
+                    self.emit_step_temporal_arg_in(action, vars, *no_stutter, tscope)
+                } else if !expr_has_temporal(inner) && self.is_step_pred_expr(inner) {
+                    self.emit_step_pred_arg_in(inner, tscope)
+                } else {
+                    self.emit_temporal_arg_in(inner, tscope)
+                };
+                format!("always({arg})")
             }
             ExprKind::Prefix(PrefixOp::Eventually, inner) => {
-                format!("eventually({})", self.emit_temporal_arg(inner))
+                let arg = if let ExprKind::Stutter { no_stutter, action, vars } = &inner.kind {
+                    self.emit_step_temporal_arg_in(action, vars, *no_stutter, tscope)
+                } else if !expr_has_temporal(inner) && self.is_step_pred_expr(inner) {
+                    self.emit_step_pred_arg_in(inner, tscope)
+                } else {
+                    self.emit_temporal_arg_in(inner, tscope)
+                };
+                format!("eventually({arg})")
             }
-            ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
-                let scope = Scope::new(false);
-                let bs = self.emit_binders(bounds, &scope);
-                let inner = self.emit_temporal_expr(body);
-                format!("all {bs} {{ {inner} }}")
+            ExprKind::Prefix(PrefixOp::Not, inner) => {
+                format!("!({})", self.emit_temporal_arg_in(inner, tscope))
+            }
+            ExprKind::Quant { kind, bounds, body } => {
+                let kw = match kind {
+                    QuantKind::Forall => "all",
+                    QuantKind::Exists => "exists",
+                };
+                let mut inner_scope = tscope.clone();
+                let bs = self.emit_binders_into(bounds, tscope, &mut inner_scope);
+                let inner = self.emit_temporal_arg_in(body, &inner_scope);
+                format!("{kw} {bs} {{ {inner} }}")
             }
             ExprKind::If { cond, then_br, else_br } => {
-                let c_pos = self.emit_state_pred_arg(cond);
+                let c_pos = self.emit_state_pred_arg_in(cond, tscope);
                 let c_neg = if c_pos.starts_with("fn(st: State) {") {
-                    let scope = Scope::new(true);
+                    let mut scope = tscope.clone();
+                    scope.in_state_method = true;
+                    scope.in_step_prop = false;
                     let body =
                         self.emit_expr(cond, &scope, Some(&Ty::Bool)).replace("self.", "st.");
                     format!("fn(st: State) {{ !({body}) }}")
                 } else {
                     format!("!{c_pos}")
                 };
-                let t = self.emit_temporal_expr(then_br);
-                let e = self.emit_temporal_expr(else_br);
+                let t = self.emit_temporal_expr_in(then_br, tscope);
+                let e = self.emit_temporal_expr_in(else_br, tscope);
                 format!("({c_pos} ==> {t}) && ({c_neg} ==> {e})")
             }
-            ExprKind::ConjList(cs) => {
-                cs.iter().map(|c| self.emit_temporal_arg(c)).collect::<Vec<_>>().join(" && ")
-            }
-            ExprKind::DisjList(ds) => {
-                ds.iter().map(|d| self.emit_temporal_arg(d)).collect::<Vec<_>>().join(" || ")
-            }
+            ExprKind::ConjList(cs) => cs
+                .iter()
+                .map(|c| {
+                    let s = self.emit_temporal_arg_in(c, tscope);
+                    if matches!(
+                        c.kind,
+                        ExprKind::DisjList(_)
+                            | ExprKind::Infix(InfixOp::Or | InfixOp::Implies | InfixOp::Iff, _, _)
+                    ) {
+                        format!("({s})")
+                    } else {
+                        s
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" && "),
+            ExprKind::DisjList(ds) => ds
+                .iter()
+                .map(|d| {
+                    let s = self.emit_temporal_arg_in(d, tscope);
+                    if matches!(d.kind, ExprKind::Infix(InfixOp::Implies | InfixOp::Iff, _, _)) {
+                        format!("({s})")
+                    } else {
+                        s
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" || "),
             ExprKind::Infix(InfixOp::And, a, b) => {
-                format!("{} && {}", self.emit_temporal_arg(a), self.emit_temporal_arg(b))
+                let la = self.emit_temporal_arg_in(a, tscope);
+                let lb = self.emit_temporal_arg_in(b, tscope);
+                let la = if matches!(
+                    a.kind,
+                    ExprKind::DisjList(_)
+                        | ExprKind::Infix(InfixOp::Or | InfixOp::Implies | InfixOp::Iff, _, _)
+                ) {
+                    format!("({la})")
+                } else {
+                    la
+                };
+                let lb = if matches!(
+                    b.kind,
+                    ExprKind::DisjList(_)
+                        | ExprKind::Infix(InfixOp::Or | InfixOp::Implies | InfixOp::Iff, _, _)
+                ) {
+                    format!("({lb})")
+                } else {
+                    lb
+                };
+                format!("{la} && {lb}")
             }
             ExprKind::Infix(InfixOp::Or, a, b) => {
-                format!("{} || {}", self.emit_temporal_arg(a), self.emit_temporal_arg(b))
+                let la = self.emit_temporal_arg_in(a, tscope);
+                let lb = self.emit_temporal_arg_in(b, tscope);
+                let la = if matches!(a.kind, ExprKind::Infix(InfixOp::Implies | InfixOp::Iff, _, _))
+                {
+                    format!("({la})")
+                } else {
+                    la
+                };
+                let lb = if matches!(b.kind, ExprKind::Infix(InfixOp::Implies | InfixOp::Iff, _, _))
+                {
+                    format!("({lb})")
+                } else {
+                    lb
+                };
+                format!("{la} || {lb}")
             }
             ExprKind::Infix(InfixOp::Implies, a, b) => {
-                format!("{} ==> {}", self.emit_temporal_arg(a), self.emit_temporal_arg(b))
+                let la = self.emit_temporal_arg_in(a, tscope);
+                let lb = self.emit_temporal_arg_in(b, tscope);
+                let la = if matches!(a.kind, ExprKind::Infix(InfixOp::Implies, _, _)) {
+                    format!("({la})")
+                } else {
+                    la
+                };
+                format!("{la} ==> {lb}")
+            }
+            ExprKind::Infix(InfixOp::Iff, a, b) => {
+                let la = self.emit_temporal_arg_in(a, tscope);
+                let lb = self.emit_temporal_arg_in(b, tscope);
+                format!("(({la}) ==> ({lb})) && (({lb}) ==> ({la}))")
             }
             ExprKind::Stutter { no_stutter, action, vars } => {
-                self.emit_step_temporal_arg(action, vars, *no_stutter)
+                self.emit_step_temporal_arg_in(action, vars, *no_stutter, tscope)
             }
             ExprKind::Fairness { strong, vars, action } => {
                 let kw = if *strong { "strongly_fair" } else { "weakly_fair" };
@@ -2268,10 +2375,12 @@ impl<'a> Emitter<'a> {
                     //   WF_v(A) == ◇□(Enabled(A)) => □◇<<A>>_v
                     //   SF_v(A) == □◇(Enabled(A)) => □◇<<A>>_v
                     let expanded = self.inline_step_action(action, 8);
-                    let scope = Scope::new(true);
+                    let mut scope = tscope.clone();
+                    scope.in_state_method = true;
+                    scope.in_step_prop = false;
                     let guard_body = self.emit_enabled_body(&expanded, &scope, true);
                     let guard_str = format!("fn(st: State) {{ {guard_body} }}");
-                    let step_str = self.emit_step_temporal_arg(action, vars, true);
+                    let step_str = self.emit_step_temporal_arg_in(action, vars, true, tscope);
                     if *strong {
                         format!(
                             "(always(eventually({guard_str})) ==> always(eventually({step_str})))"
@@ -2289,15 +2398,305 @@ impl<'a> Emitter<'a> {
                     && sub.params.is_empty()
                     && self.env.ops.get(n).is_some_and(|s| s.is_temporal)
                 {
-                    return self.emit_temporal_expr(&sub.body);
+                    return self.emit_temporal_expr_in(&sub.body, tscope);
                 }
-                let pred = self.emit_state_pred_arg(expr);
+                let pred = self.emit_state_pred_arg_in(expr, tscope);
                 format!("always({pred})")
             }
             _ => {
-                let pred = self.emit_state_pred_arg(expr);
+                let pred = self.emit_state_pred_arg_in(expr, tscope);
                 format!("always({pred})")
             }
+        }
+    }
+
+    fn emit_temporal_quant(
+        &mut self,
+        kind: QuantKind,
+        vars: &[String],
+        body: &Expr,
+        span: Span,
+        tscope: &Scope,
+    ) -> String {
+        let kw = match kind {
+            QuantKind::Exists => "exists_var",
+            QuantKind::Forall => "forall_var",
+        };
+        let mut inner_scope = tscope.clone();
+        let mut binders: Vec<String> = Vec::with_capacity(vars.len());
+        // Track exact bound domains per variable so redundant `v \in D` / `[](v' \in D)` guards
+        // emitted by untyped TLA+ (and by our TLA+ exporter) can be stripped cleanly.
+        let mut bound_domains: HashMap<String, (Option<Ty>, Option<Expr>)> = HashMap::new();
+
+        for v in vars {
+            let sp_v = fresh_local_name(v, &inner_scope);
+            let inferred_ty = self.env.temporal_var_tys.get(&(span.start, v.clone())).cloned();
+            let explicit_set = self.find_temporal_var_const_set(body, v, &inner_scope);
+
+            let (binder_str, effective_ty, matched_set) = if let Some(ty) =
+                inferred_ty.as_ref().filter(|t| t.is_finite_type(self.env))
+            {
+                (format!("{sp_v}: {}", ty.render()), ty.clone(), explicit_set)
+            } else if let Some(dom_expr) = explicit_set {
+                let dom_s = self.emit_set_value(&dom_expr, &inner_scope);
+                let elem_ty = inferred_ty
+                    .clone()
+                    .filter(|t| !matches!(t, Ty::Var(_) | Ty::Unknown(_)))
+                    .or_else(|| match self.guess_expr_ty(&dom_expr, &inner_scope) {
+                        Some(Ty::Set(e)) => Some(*e),
+                        _ => None,
+                    })
+                    .unwrap_or(Ty::Int);
+                (format!("{sp_v} in {dom_s}"), elem_ty, Some(dom_expr))
+            } else if matches!(inferred_ty, Some(Ty::Int | Ty::Nat))
+                && let Some(ov) =
+                    self.env.nat_override.as_ref().filter(|t| t.is_finite_type(self.env))
+            {
+                (format!("{sp_v}: {}", ov.render()), ov.clone(), None)
+            } else {
+                self.diagnostics.push(Diagnostic {
+                        message: format!(
+                            "could not infer a finite domain for temporal variable `{v}`; replace the placeholder type with a finite type or set domain"
+                        ),
+                        span: Some(span),
+                    });
+                if matches!(inferred_ty, Some(Ty::Int | Ty::Nat)) {
+                    (
+                        format!(
+                            "{sp_v}: Int /* TODO(migrate): specify finite domain for temporal var `{v}` */"
+                        ),
+                        Ty::Int,
+                        None,
+                    )
+                } else {
+                    (
+                        format!(
+                            "{sp_v}: Bool /* TODO(migrate): specify finite domain for temporal var `{v}` */"
+                        ),
+                        Ty::Bool,
+                        None,
+                    )
+                }
+            };
+
+            bound_domains.insert(
+                v.clone(),
+                (inferred_ty.filter(|t| t.is_finite_type(self.env)), matched_set),
+            );
+            inner_scope.locals.insert(v.clone(), sp_v.clone());
+            inner_scope.temporal_vars.insert(v.clone(), sp_v);
+            inner_scope.local_tys.insert(v.clone(), effective_ty);
+            binders.push(binder_str);
+        }
+
+        let stripped = self.strip_redundant_temporal_guards(kind, body, &bound_domains);
+        let inner = self.emit_temporal_arg_in(&stripped, &inner_scope);
+        format!("{kw} {} {{ {inner} }}", binders.join(", "))
+    }
+
+    /// Find an explicit constant finite set domain `v \in S` (or `v' \in S`) for temporal var `v`
+    /// inside `body`, suitable for emitting `v in S` when `S` isn't a named Spock type.
+    fn find_temporal_var_const_set(&self, expr: &Expr, var: &str, scope: &Scope) -> Option<Expr> {
+        fn is_const_finite_set(
+            e: &Expr,
+            var_set: &HashSet<&str>,
+            scope: &Scope,
+            bound_var: &str,
+        ) -> bool {
+            let mut ids = HashSet::new();
+            free_idents(e, &mut ids);
+            if ids.contains(bound_var)
+                || ids
+                    .iter()
+                    .any(|id| var_set.contains(id.as_str()) || scope.temporal_vars.contains_key(id))
+            {
+                return false;
+            }
+            matches!(
+                e.kind,
+                ExprKind::SetLit(_)
+                    | ExprKind::BoolSet
+                    | ExprKind::Infix(InfixOp::Range, _, _)
+                    | ExprKind::Ident(_)
+            )
+        }
+        match &expr.kind {
+            ExprKind::Infix(InfixOp::In, lhs, rhs) => {
+                let matches_var = match &lhs.kind {
+                    ExprKind::Ident(n) => n == var,
+                    ExprKind::Postfix(PostfixOp::Prime, inner) => {
+                        matches!(&inner.kind, ExprKind::Ident(n) if n == var)
+                    }
+                    _ => false,
+                };
+                if matches_var && is_const_finite_set(rhs, &self.var_set, scope, var) {
+                    return Some((**rhs).clone());
+                }
+                None
+            }
+            ExprKind::Infix(InfixOp::And | InfixOp::Implies, a, b) => self
+                .find_temporal_var_const_set(a, var, scope)
+                .or_else(|| self.find_temporal_var_const_set(b, var, scope)),
+            ExprKind::ConjList(xs) => {
+                xs.iter().find_map(|x| self.find_temporal_var_const_set(x, var, scope))
+            }
+            ExprKind::Prefix(PrefixOp::Always, inner) => {
+                self.find_temporal_var_const_set(inner, var, scope)
+            }
+            _ => None,
+        }
+    }
+
+    /// Strip redundant domain-membership guards (`v \in D` and `[](v' \in D)`) from the top level
+    /// of a temporal quantifier body when `v` is already statically bound to the exact domain `D`.
+    fn strip_redundant_temporal_guards(
+        &self,
+        kind: QuantKind,
+        body: &Expr,
+        bound_domains: &HashMap<String, (Option<Ty>, Option<Expr>)>,
+    ) -> Expr {
+        let is_redundant_domain = |v: &str, rhs: &Expr| -> bool {
+            let Some((ty_opt, set_opt)) = bound_domains.get(v) else {
+                return false;
+            };
+            if let Some(ty) = ty_opt {
+                match (&rhs.kind, ty) {
+                    (ExprKind::BoolSet, Ty::Bool) => return true,
+                    (ExprKind::Ident(tn), _) if self.env.set_def_types.get(tn) == Some(ty) => {
+                        return true;
+                    }
+                    (
+                        ExprKind::Infix(InfixOp::Range, lo, hi),
+                        Ty::Range { lo: rlo, hi: rhi, inclusive: true },
+                    ) => {
+                        let lo_s = match &lo.kind {
+                            ExprKind::Int(n) => Some(n.to_string()),
+                            ExprKind::Ident(c) => Some(c.clone()),
+                            _ => None,
+                        };
+                        let hi_s = match &hi.kind {
+                            ExprKind::Int(n) => Some(n.to_string()),
+                            ExprKind::Ident(c) => Some(c.clone()),
+                            _ => None,
+                        };
+                        if lo_s.as_deref() == Some(rlo.as_str())
+                            && hi_s.as_deref() == Some(rhi.as_str())
+                        {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(dom_e) = set_opt
+                && format!("{:?}", rhs.kind) == format!("{:?}", dom_e.kind)
+            {
+                return true;
+            }
+            false
+        };
+
+        let is_redundant_guard = |e: &Expr| -> bool {
+            let inner = match &e.kind {
+                ExprKind::Prefix(PrefixOp::Always, x) => x.as_ref(),
+                _ => e,
+            };
+            if let ExprKind::Infix(InfixOp::In, lhs, rhs) = &inner.kind {
+                let v = match &lhs.kind {
+                    ExprKind::Ident(n) => Some(n.as_str()),
+                    ExprKind::Postfix(PostfixOp::Prime, p) => match &p.kind {
+                        ExprKind::Ident(n) => Some(n.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(vname) = v {
+                    return is_redundant_domain(vname, rhs);
+                }
+            }
+            false
+        };
+
+        fn flatten_and<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            match &e.kind {
+                ExprKind::ConjList(xs) => {
+                    for x in xs {
+                        flatten_and(x, out);
+                    }
+                }
+                ExprKind::Infix(InfixOp::And, a, b) => {
+                    flatten_and(a, out);
+                    flatten_and(b, out);
+                }
+                _ => out.push(e),
+            }
+        }
+
+        match kind {
+            QuantKind::Exists => {
+                let mut parts = Vec::new();
+                flatten_and(body, &mut parts);
+                let kept: Vec<Expr> =
+                    parts.into_iter().filter(|p| !is_redundant_guard(p)).cloned().collect();
+                if kept.is_empty() {
+                    body.clone()
+                } else if kept.len() == 1 {
+                    kept.into_iter().next().unwrap()
+                } else {
+                    Expr::new(ExprKind::ConjList(kept), body.span)
+                }
+            }
+            QuantKind::Forall => {
+                if let ExprKind::Infix(InfixOp::Implies, ant, cons) = &body.kind {
+                    let mut ant_parts = Vec::new();
+                    flatten_and(ant, &mut ant_parts);
+                    let kept_ant: Vec<Expr> =
+                        ant_parts.into_iter().filter(|p| !is_redundant_guard(p)).cloned().collect();
+                    if kept_ant.is_empty() {
+                        return (**cons).clone();
+                    }
+                    let new_ant = if kept_ant.len() == 1 {
+                        kept_ant.into_iter().next().unwrap()
+                    } else {
+                        Expr::new(ExprKind::ConjList(kept_ant), ant.span)
+                    };
+                    return Expr::new(
+                        ExprKind::Infix(InfixOp::Implies, Box::new(new_ant), cons.clone()),
+                        body.span,
+                    );
+                }
+                body.clone()
+            }
+        }
+    }
+
+    fn is_step_pred_expr(&self, expr: &Expr) -> bool {
+        if expr_has_prime(expr) {
+            return true;
+        }
+        match &expr.kind {
+            ExprKind::Ident(n) => {
+                self.env.ops.get(n).is_some_and(|s| s.is_action || s.is_step_prop)
+            }
+            ExprKind::Apply { callee, .. } => {
+                if let ExprKind::Ident(n) = &callee.kind {
+                    self.env.ops.get(n).is_some_and(|s| s.is_action || s.is_step_prop)
+                } else {
+                    false
+                }
+            }
+            ExprKind::Prefix(PrefixOp::Not, e) => self.is_step_pred_expr(e),
+            ExprKind::Infix(_, a, b) => self.is_step_pred_expr(a) || self.is_step_pred_expr(b),
+            ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => {
+                xs.iter().any(|x| self.is_step_pred_expr(x))
+            }
+            ExprKind::Quant { body, .. } => self.is_step_pred_expr(body),
+            ExprKind::If { cond, then_br, else_br } => {
+                self.is_step_pred_expr(cond)
+                    || self.is_step_pred_expr(then_br)
+                    || self.is_step_pred_expr(else_br)
+            }
+            _ => false,
         }
     }
 
@@ -2583,35 +2982,42 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_step_temporal_arg(&mut self, action: &Expr, vars: &Expr, non_stutter: bool) -> String {
+    fn emit_step_temporal_arg_in(
+        &mut self,
+        action: &Expr,
+        vars: &Expr,
+        non_stutter: bool,
+        tscope: &Scope,
+    ) -> String {
         // Compute stuttering equality on `vars` (`t == s` ONLY if `vars` actually covers ALL
-        // state variables of the spec, otherwise compare the mapped `vars` expression in `t` vs `s`
-        // — e.g. LockHS has `vars == <<pc, lock>>` while State also has auxiliary `s, h_turn`!).
-        let covers_all_vars = if let ExprKind::Ident(vn) = &vars.kind
+        // state variables of the spec and doesn't mention hidden temporal variables, otherwise
+        // compare the mapped `vars` expression in `(_t, after(x))` vs `(_s, x)`!).
+        let vars_expr = if let ExprKind::Ident(vn) = &vars.kind
             && let Some(&vd) = self.defs.get(vn.as_str())
             && vd.params.is_empty()
         {
-            let mut vrefs = HashSet::new();
-            free_idents(&vd.body, &mut vrefs);
-            self.module.variables.iter().all(|v| vrefs.contains(v))
+            &vd.body
         } else {
-            false
+            vars
         };
+        let mut vrefs = HashSet::new();
+        free_idents(vars_expr, &mut vrefs);
+        let vars_has_temporal = vrefs.iter().any(|v| tscope.temporal_vars.contains_key(v));
+        let covers_all_vars = !vars_has_temporal
+            && matches!(&vars.kind, ExprKind::Ident(vn) if self.defs.get(vn.as_str()).is_some_and(|vd| vd.params.is_empty()))
+            && self.module.variables.iter().all(|v| vrefs.contains(v));
         let stutter_eq = if covers_all_vars {
             if non_stutter { "_t != _s".to_string() } else { "_t == _s".to_string() }
         } else {
-            let vars_expr = if let ExprKind::Ident(vn) = &vars.kind
-                && let Some(&vd) = self.defs.get(vn.as_str())
-                && vd.params.is_empty()
-            {
-                &vd.body
-            } else {
-                vars
-            };
-            let scope = Scope::new(true);
-            let vs = self.emit_expr(vars_expr, &scope, None);
-            let s_v = vs.replace("self.", "_s.");
-            let t_v = vs.replace("self.", "_t.");
+            let mut cur_scope = tscope.clone();
+            cur_scope.in_state_method = true;
+            cur_scope.in_step_prop = false;
+            let s_v = self.emit_expr(vars_expr, &cur_scope, None).replace("self.", "_s.");
+            let mut prime_scope = cur_scope.clone();
+            for (tla_v, sp_v) in &tscope.temporal_vars {
+                prime_scope.locals.insert(tla_v.clone(), format!("after({sp_v})"));
+            }
+            let t_v = self.emit_expr(vars_expr, &prime_scope, None).replace("self.", "_t.");
             if non_stutter { format!("{t_v} != {s_v}") } else { format!("{t_v} == {s_v}") }
         };
 
@@ -2629,7 +3035,8 @@ impl<'a> Emitter<'a> {
         } else {
             // Inline instanced/abstract refinement action as a boolean step predicate over `(_s, _t)`!
             let expanded = self.inline_step_action(action, 8);
-            let mut scope = Scope::new(true);
+            let mut scope = tscope.clone();
+            scope.in_state_method = true;
             scope.in_step_prop = true;
             let body = self
                 .emit_expr(&expanded, &scope, Some(&Ty::Bool))
@@ -2644,26 +3051,40 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_temporal_arg(&mut self, expr: &Expr) -> String {
+    fn emit_step_pred_arg_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
+        let expanded = self.inline_step_action(expr, 8);
+        let mut scope = tscope.clone();
+        scope.in_state_method = true;
+        scope.in_step_prop = true;
+        let body = self
+            .emit_expr(&expanded, &scope, Some(&Ty::Bool))
+            .replace("self.", "_s.")
+            .replace("next.", "_t.");
+        format!("fn(_s: State, _t: State) {{ {body} }}")
+    }
+
+    fn emit_temporal_arg_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
         match &expr.kind {
             ExprKind::Prefix(PrefixOp::Always | PrefixOp::Eventually, _)
-            | ExprKind::Infix(InfixOp::LeadsTo, _, _)
+            | ExprKind::Infix(InfixOp::LeadsTo | InfixOp::Guarantees, _, _)
+            | ExprKind::TemporalQuant { .. }
             | ExprKind::Stutter { .. }
-            | ExprKind::Fairness { .. } => self.emit_temporal_expr(expr),
+            | ExprKind::Fairness { .. } => self.emit_temporal_expr_in(expr, tscope),
             ExprKind::Ident(n) if self.env.ops.get(n).is_some_and(|s| s.is_step_prop) => {
                 let sp = &self.op_names[n];
                 format!("always(State::{sp})")
             }
             ExprKind::Ident(n) if self.env.ops.get(n).is_some_and(|s| s.is_temporal) => {
-                self.emit_temporal_expr(expr)
+                self.emit_temporal_expr_in(expr, tscope)
             }
-            _ if expr_has_temporal(expr) => self.emit_temporal_expr(expr),
-            _ => self.emit_state_pred_arg(expr),
+            _ if expr_has_temporal(expr) => self.emit_temporal_expr_in(expr, tscope),
+            _ => self.emit_state_pred_arg_in(expr, tscope),
         }
     }
 
-    fn emit_state_pred_arg(&mut self, expr: &Expr) -> String {
-        if let ExprKind::Ident(n) = &expr.kind
+    fn emit_state_pred_arg_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
+        if tscope.locals.is_empty()
+            && let ExprKind::Ident(n) = &expr.kind
             && self.spec.init_op.as_deref() != Some(n.as_str())
             && !n.ends_with("_Init")
             && let Some(sig) = self.env.ops.get(n)
@@ -2683,7 +3104,9 @@ impl<'a> Emitter<'a> {
         } else {
             expr
         };
-        let scope = Scope::new(true);
+        let mut scope = tscope.clone();
+        scope.in_state_method = true;
+        scope.in_step_prop = false;
         let body = self.emit_expr(target, &scope, Some(&Ty::Bool));
         let replaced = body.replace("self.", "st.");
         format!("fn(st: State) {{ {replaced} }}")
@@ -4753,6 +5176,19 @@ impl<'a> Emitter<'a> {
                     return pl.clone();
                 }
                 if scope.in_step_prop {
+                    if let ExprKind::Ident(v) = &inner.kind
+                        && let Some(tv) = scope.temporal_vars.get(v)
+                    {
+                        return format!("after({tv})");
+                    }
+                    if !scope.temporal_vars.is_empty() {
+                        let mut prime_scope = scope.clone();
+                        for (tla_v, sp_v) in &scope.temporal_vars {
+                            prime_scope.locals.insert(tla_v.clone(), format!("after({sp_v})"));
+                        }
+                        let s = self.emit_expr(inner, &prime_scope, expected);
+                        return s.replace("self.", "next.");
+                    }
                     let s = self.emit_expr(inner, scope, expected);
                     return s.replace("self.", "next.");
                 }
@@ -4925,13 +5361,21 @@ impl<'a> Emitter<'a> {
                         "true".into()
                     } else if scope.in_step_prop {
                         let s = self.emit_expr(rhs, scope, None);
-                        let next_s = s.replace("self.", "next.");
+                        let next_s = if !scope.temporal_vars.is_empty() {
+                            let mut prime_scope = scope.clone();
+                            for (tla_v, sp_v) in &scope.temporal_vars {
+                                prime_scope.locals.insert(tla_v.clone(), format!("after({sp_v})"));
+                            }
+                            self.emit_expr(rhs, &prime_scope, None).replace("self.", "next.")
+                        } else {
+                            s.replace("self.", "next.")
+                        };
                         format!("{next_s} == {s}")
                     } else {
                         "true /* UNCHANGED */".into()
                     }
                 }
-                PrefixOp::Always | PrefixOp::Eventually => self.emit_temporal_expr(expr),
+                PrefixOp::Always | PrefixOp::Eventually => self.emit_temporal_expr_in(expr, scope),
             },
             ExprKind::ConjList(xs) => {
                 let parts: Vec<String> = xs
@@ -4974,6 +5418,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Infix(op, lhs, rhs) => self.emit_infix(op, lhs, rhs, scope, expected),
             ExprKind::Apply { callee, args } => self.emit_apply(callee, args, scope, expected),
             ExprKind::Quant { kind, bounds, body } => self.emit_quant(*kind, bounds, body, scope),
+            ExprKind::TemporalQuant { .. } => self.emit_temporal_expr_in(expr, scope),
             ExprKind::Choose { pat, domain, body } => {
                 let mut inner = scope.clone();
                 let dom_ty = domain.as_deref().and_then(|d| self.guess_expr_ty(d, scope));
@@ -7488,10 +7933,30 @@ impl<'a> Emitter<'a> {
                 return format!("({ls} ++ {rs})");
             }
             InfixOp::LeadsTo => {
-                return self.emit_temporal_expr(&Expr::new(
-                    ExprKind::Infix(InfixOp::LeadsTo, Box::new(lhs.clone()), Box::new(rhs.clone())),
-                    lhs.span,
-                ));
+                return self.emit_temporal_expr_in(
+                    &Expr::new(
+                        ExprKind::Infix(
+                            InfixOp::LeadsTo,
+                            Box::new(lhs.clone()),
+                            Box::new(rhs.clone()),
+                        ),
+                        lhs.span,
+                    ),
+                    scope,
+                );
+            }
+            InfixOp::Guarantees => {
+                return self.emit_temporal_expr_in(
+                    &Expr::new(
+                        ExprKind::Infix(
+                            InfixOp::Guarantees,
+                            Box::new(lhs.clone()),
+                            Box::new(rhs.clone()),
+                        ),
+                        lhs.span,
+                    ),
+                    scope,
+                );
             }
             InfixOp::Pow => {
                 self.uses_pow = true;
@@ -8450,11 +8915,6 @@ impl<'a> Emitter<'a> {
         };
         let f = self.emit_expr(filter, &inner, Some(&Ty::Bool));
         format!("{{ {pat_str} for {bs} if {f} }}")
-    }
-
-    fn emit_binders(&mut self, bounds: &[QuantBound], scope: &Scope) -> String {
-        let mut tmp = scope.clone();
-        self.emit_binders_into(bounds, scope, &mut tmp)
     }
 
     fn emit_binders_into(
@@ -9835,9 +10295,13 @@ impl<'a> Emitter<'a> {
         }
 
         // Symmetry (RFD0007: liveness properties cannot be checked soundly under symmetry,
-        // while safety temporal properties like `ConsensusSpecBar` work with symmetry).
+        // and RFD0027 forbids symmetry/view on models with `guarantees` / `exists_var` / `forall_var`).
+        let has_temporal_ext = self.cfg.properties.iter().any(|p| {
+            self.defs.get(p.as_str()).is_some_and(|d| expr_has_temporal_ext(&d.body, &self.defs, 0))
+        });
         let has_liveness = !props.is_empty() && !self.spec.fairness.is_empty();
         if !has_liveness
+            && !has_temporal_ext
             && let Some(sym_name) = &self.cfg.symmetry
             && let Some(def) = self.defs.get(sym_name.as_str())
         {
@@ -9848,7 +10312,8 @@ impl<'a> Emitter<'a> {
         }
 
         // View.
-        if let Some(v) = &self.cfg.view
+        if !has_temporal_ext
+            && let Some(v) = &self.cfg.view
             && let Some(sp) = self.op_names.get(v)
         {
             out.push_str(&format!("    view = State::{sp};\n"));
@@ -10054,7 +10519,8 @@ fn topo_sort_primed_assigns(assigns: &[(String, Expr)]) -> Vec<(String, Expr)> {
 fn expr_has_temporal(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Prefix(PrefixOp::Always | PrefixOp::Eventually, _)
-        | ExprKind::Infix(InfixOp::LeadsTo, _, _)
+        | ExprKind::Infix(InfixOp::LeadsTo | InfixOp::Guarantees, _, _)
+        | ExprKind::TemporalQuant { .. }
         | ExprKind::Stutter { .. }
         | ExprKind::Fairness { .. } => true,
         ExprKind::Prefix(_, e) => expr_has_temporal(e),
@@ -10065,6 +10531,34 @@ fn expr_has_temporal(expr: &Expr) -> bool {
         }
         ExprKind::If { cond, then_br, else_br } => {
             expr_has_temporal(cond) || expr_has_temporal(then_br) || expr_has_temporal(else_br)
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_temporal_ext(expr: &Expr, defs: &HashMap<&str, &OpDef>, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match &expr.kind {
+        ExprKind::Infix(InfixOp::Guarantees, _, _) | ExprKind::TemporalQuant { .. } => true,
+        ExprKind::Ident(n) => defs.get(n.as_str()).is_some_and(|d| {
+            d.params.is_empty() && expr_has_temporal_ext(&d.body, defs, depth + 1)
+        }),
+        ExprKind::Prefix(_, e) => expr_has_temporal_ext(e, defs, depth + 1),
+        ExprKind::Infix(_, a, b) => {
+            expr_has_temporal_ext(a, defs, depth + 1) || expr_has_temporal_ext(b, defs, depth + 1)
+        }
+        ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => {
+            xs.iter().any(|x| expr_has_temporal_ext(x, defs, depth + 1))
+        }
+        ExprKind::Quant { body, .. } | ExprKind::UnboundedQuant { body, .. } => {
+            expr_has_temporal_ext(body, defs, depth + 1)
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            expr_has_temporal_ext(cond, defs, depth + 1)
+                || expr_has_temporal_ext(then_br, defs, depth + 1)
+                || expr_has_temporal_ext(else_br, defs, depth + 1)
         }
         _ => false,
     }
@@ -10234,7 +10728,7 @@ fn needs_unary_parens(expr: &Expr) -> bool {
 
 fn prec(op: &InfixOp) -> u8 {
     match op {
-        InfixOp::LeadsTo => 1,
+        InfixOp::LeadsTo | InfixOp::Guarantees => 1,
         InfixOp::Implies => 2,
         InfixOp::Iff => 3,
         InfixOp::Or => 4,
@@ -10272,6 +10766,7 @@ fn expr_contains_if(expr: &Expr) -> bool {
         }
         ExprKind::Quant { body, .. }
         | ExprKind::UnboundedQuant { body, .. }
+        | ExprKind::TemporalQuant { body, .. }
         | ExprKind::SetFilter { filter: body, .. }
         | ExprKind::SetMap { expr: body, .. }
         | ExprKind::FuncLit { body, .. } => expr_contains_if(body),

@@ -349,11 +349,12 @@ impl<'a> QuintEmitter<'a> {
 
     fn emit_action(&mut self, out: &mut String, aid: ActionId, a: &Action, is_init: bool) {
         let name = self.action_names[&aid].clone();
+        let state_ty = self.find_state_ty();
         let mut bindings = BTreeMap::new();
         let mut params = Vec::new();
         for (p_idx, local) in a.locals.iter().enumerate().take(a.params as usize) {
             let lid = LocalId(p_idx as u32);
-            if p_idx == 0 && !is_init {
+            if p_idx == 0 && !is_init && Some(local.ty) == state_ty {
                 bindings.insert(lid, StateBinding::Current);
             } else {
                 let pname = self.local_name(local, lid);
@@ -483,6 +484,9 @@ impl<'a> QuintEmitter<'a> {
         locals: &[Local],
         bindings: &BTreeMap<LocalId, StateBinding>,
     ) -> String {
+        if Some(expr.ty) != self.find_state_ty() {
+            return "true".to_owned();
+        }
         match &expr.kind {
             ExprKind::Struct(tid, field_exprs) if *tid == self.program.state => {
                 let mut parts = Vec::with_capacity(field_exprs.len());
@@ -1112,12 +1116,21 @@ impl<'a> QuintEmitter<'a> {
                 let d = self.emit_domain(dom, locals, &BTreeMap::new());
                 format!("({d}).exists({lname} => {})", self.emit_temporal(inner, locals))
             }
-            Temporal::Branch(_)
-            | Temporal::Past(_)
-            | Temporal::Probability(_, _)
-            | Temporal::Guarantees(..)
-            | Temporal::ExistsVar { .. }
-            | Temporal::ForallVar { .. } => {
+            Temporal::Guarantees(..) => {
+                self.warn(
+                    "temporal_guarantees",
+                    "temporal `guarantees` (`-+->`) has no native Quint equivalent; emitted `true` placeholder".to_owned(),
+                );
+                "true".to_owned()
+            }
+            Temporal::ExistsVar { .. } | Temporal::ForallVar { .. } => {
+                self.warn(
+                    "temporal_quant",
+                    "behavioral temporal quantifier (`exists_var`/`forall_var`) has no native Quint equivalent; emitted `true` placeholder".to_owned(),
+                );
+                "true".to_owned()
+            }
+            Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(_, _) => {
                 self.warn(
                     "temporal_ext",
                     "extended temporal property has no native Quint equivalent; emitted `true` placeholder".to_owned(),
@@ -1220,7 +1233,11 @@ impl<'a> QuintEmitter<'a> {
     }
 
     fn local_name(&self, local: &Local, lid: LocalId) -> String {
-        let base = clean_ident(&local.name);
+        let base = if let Some(stripped) = local.name.strip_suffix('\'') {
+            format!("{}_next", clean_ident(stripped))
+        } else {
+            clean_ident(&local.name)
+        };
         if QUINT_RESERVED.contains(&base.as_str()) || self.var_names.contains(&base) {
             format!("{base}_{}", lid.0)
         } else {

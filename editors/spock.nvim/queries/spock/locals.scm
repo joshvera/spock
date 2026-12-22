@@ -19,6 +19,7 @@
   (map_comprehension)
   (match_arm)
   (receive_arm)
+  (refinement)
 ] @local.scope
 
 (parameter

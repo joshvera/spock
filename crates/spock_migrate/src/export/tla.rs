@@ -77,13 +77,16 @@ const TLA_RESERVED: &[&str] = &[
     "vars",
 ];
 
-/// How a `LocalId` representing a `State` value is projected when accessed via `.field`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a `LocalId` is rendered in TLA+: either a `State` value projected via `.field`
+/// or an explicit name (used for temporal variable binders `x` / `x'` and disambiguated params).
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum StateBinding {
     /// Current state variables (`x`).
     Current,
     /// Primed state variables (`x'`).
     Primed,
+    /// Explicit TLA+ expression/name (e.g. `guess`, `guess'`, or disambiguated param).
+    Exact(String),
 }
 
 struct TlaEmitter<'a> {
@@ -358,7 +361,12 @@ impl<'a> TlaEmitter<'a> {
                 } else if p_idx == 1 && is_step_pred {
                     bindings.insert(lid, StateBinding::Primed);
                 } else {
-                    param_names.push(self.local_name(local, lid));
+                    let mut pname = self.local_name(local, lid);
+                    if param_names.contains(&pname) {
+                        pname = format!("{pname}_{}", lid.0);
+                        bindings.insert(lid, StateBinding::Exact(pname.clone()));
+                    }
+                    param_names.push(pname);
                 }
             }
 
@@ -414,7 +422,7 @@ impl<'a> TlaEmitter<'a> {
         // 7. Temporal properties
         for (idx, prop) in self.program.model.properties.iter().enumerate() {
             let pname = format!("Prop_{}_{}", idx, clean_ident(&prop.name));
-            let formula = self.emit_temporal(&prop.formula, &prop.locals);
+            let formula = self.emit_temporal(&prop.formula, &prop.locals, &BTreeMap::new());
             let _ = writeln!(s, "{pname} == {formula}");
             let _ = writeln!(s);
         }
@@ -562,11 +570,12 @@ impl<'a> TlaEmitter<'a> {
 
     fn emit_action_def(&mut self, out: &mut String, aid: ActionId, a: &Action, is_init: bool) {
         let name = self.action_names[&aid].clone();
+        let state_ty = self.find_state_ty();
         let mut bindings = BTreeMap::new();
         let mut param_names = Vec::new();
         for (p_idx, local) in a.locals.iter().enumerate().take(a.params as usize) {
             let lid = LocalId(p_idx as u32);
-            if p_idx == 0 && !is_init {
+            if p_idx == 0 && !is_init && Some(local.ty) == state_ty {
                 bindings.insert(lid, StateBinding::Current);
             } else {
                 param_names.push(self.local_name(local, lid));
@@ -710,6 +719,10 @@ impl<'a> TlaEmitter<'a> {
         bindings: &BTreeMap<LocalId, StateBinding>,
         is_init: bool,
     ) -> String {
+        if Some(expr.ty) != self.find_state_ty() {
+            // Non-State yield (e.g. abstract refinement `init_to`/`next_to` actions checked via `enabled`).
+            return "TRUE".to_owned();
+        }
         let suffix = if is_init { "" } else { "'" };
         match &expr.kind {
             ExprKind::Struct(tid, field_exprs) if *tid == self.program.state => {
@@ -875,17 +888,20 @@ impl<'a> TlaEmitter<'a> {
             ExprKind::Local(lid) => match bindings.get(lid) {
                 Some(StateBinding::Current) => self.state_record_expr(false),
                 Some(StateBinding::Primed) => self.state_record_expr(true),
+                Some(StateBinding::Exact(name)) => name.clone(),
                 None => self.local_name(&locals[lid.index()], *lid),
             },
             ExprKind::Field(base, fidx) => {
                 if let ExprKind::Local(lid) = &base.kind
                     && let Some(sb) = bindings.get(lid)
                 {
-                    let vname = &self.var_names[*fidx as usize];
-                    return match sb {
-                        StateBinding::Current => vname.clone(),
-                        StateBinding::Primed => format!("{vname}'"),
-                    };
+                    match sb {
+                        StateBinding::Current => return self.var_names[*fidx as usize].clone(),
+                        StateBinding::Primed => {
+                            return format!("{}'", self.var_names[*fidx as usize]);
+                        }
+                        StateBinding::Exact(_) => {}
+                    }
                 }
                 let b = self.emit_expr(base, locals, bindings);
                 let fname = match self.program.ty(base.ty) {
@@ -1128,13 +1144,18 @@ impl<'a> TlaEmitter<'a> {
             }
             ExprKind::Enabled(aid, args) => {
                 let aname = self.action_names[aid].clone();
+                let act = &self.program.actions[aid.index()];
+                let state_ty = self.find_state_ty();
+                let first_is_state = act.params >= 1 && Some(act.locals[0].ty) == state_ty;
+                let skip_n = usize::from(first_is_state);
                 let rendered: Vec<String> =
-                    args.iter().skip(1).map(|a| self.emit_expr(a, locals, bindings)).collect();
-                if rendered.is_empty() {
-                    format!("ENABLED {aname}")
+                    args.iter().skip(skip_n).map(|a| self.emit_expr(a, locals, bindings)).collect();
+                let call = if rendered.is_empty() {
+                    aname
                 } else {
-                    format!("ENABLED {aname}({})", rendered.join(", "))
-                }
+                    format!("{aname}({})", rendered.join(", "))
+                };
+                if first_is_state { format!("ENABLED {call}") } else { call }
             }
             ExprKind::BitVec(bv) => {
                 self.warn(
@@ -1434,7 +1455,12 @@ impl<'a> TlaEmitter<'a> {
         }
     }
 
-    fn emit_temporal(&mut self, t: &Temporal, locals: &[Local]) -> String {
+    fn emit_temporal(
+        &mut self,
+        t: &Temporal,
+        locals: &[Local],
+        bindings: &BTreeMap<LocalId, StateBinding>,
+    ) -> String {
         match t {
             Temporal::State(fid, args) | Temporal::Step(fid, args) => {
                 let fname = self.fn_names[fid].clone();
@@ -1442,50 +1468,83 @@ impl<'a> TlaEmitter<'a> {
                     fname
                 } else {
                     let xs: Vec<String> =
-                        args.iter().map(|a| self.emit_expr(a, locals, &BTreeMap::new())).collect();
+                        args.iter().map(|a| self.emit_expr(a, locals, bindings)).collect();
                     format!("{fname}({})", xs.join(", "))
                 }
             }
-            Temporal::Not(inner) => format!("(~({}))", self.emit_temporal(inner, locals)),
+            Temporal::Not(inner) => format!("(~({}))", self.emit_temporal(inner, locals, bindings)),
             Temporal::And(xs) => {
-                let ps: Vec<String> = xs.iter().map(|x| self.emit_temporal(x, locals)).collect();
+                let ps: Vec<String> =
+                    xs.iter().map(|x| self.emit_temporal(x, locals, bindings)).collect();
                 format!("({})", ps.join(" /\\ "))
             }
             Temporal::Or(xs) => {
-                let ps: Vec<String> = xs.iter().map(|x| self.emit_temporal(x, locals)).collect();
+                let ps: Vec<String> =
+                    xs.iter().map(|x| self.emit_temporal(x, locals, bindings)).collect();
                 format!("({})", ps.join(" \\/ "))
             }
             Temporal::Implies(a, b) => {
-                format!("({} => {})", self.emit_temporal(a, locals), self.emit_temporal(b, locals))
+                format!(
+                    "({} => {})",
+                    self.emit_temporal(a, locals, bindings),
+                    self.emit_temporal(b, locals, bindings)
+                )
             }
-            Temporal::Always(inner) => format!("[]({})", self.emit_temporal(inner, locals)),
-            Temporal::Eventually(inner) => format!("<>({})", self.emit_temporal(inner, locals)),
+            Temporal::Always(inner) => {
+                format!("[]({})", self.emit_temporal(inner, locals, bindings))
+            }
+            Temporal::Eventually(inner) => {
+                format!("<>({})", self.emit_temporal(inner, locals, bindings))
+            }
             Temporal::LeadsTo(a, b) => {
-                format!("({} ~> {})", self.emit_temporal(a, locals), self.emit_temporal(b, locals))
+                format!(
+                    "({} ~> {})",
+                    self.emit_temporal(a, locals, bindings),
+                    self.emit_temporal(b, locals, bindings)
+                )
             }
             Temporal::Guarantees(a, b) => {
                 format!(
                     "(({}) -+-> ({}))",
-                    self.emit_temporal(a, locals),
-                    self.emit_temporal(b, locals)
+                    self.emit_temporal(a, locals, bindings),
+                    self.emit_temporal(b, locals, bindings)
                 )
             }
             Temporal::All(lid, dom, inner) => {
                 let lname = self.local_name(&locals[lid.index()], *lid);
-                let d = self.emit_domain(dom, locals, &BTreeMap::new());
-                format!("(\\A {lname} \\in {d} : {})", self.emit_temporal(inner, locals))
+                let d = self.emit_domain(dom, locals, bindings);
+                format!("(\\A {lname} \\in {d} : {})", self.emit_temporal(inner, locals, bindings))
             }
             Temporal::Any(lid, dom, inner) => {
                 let lname = self.local_name(&locals[lid.index()], *lid);
-                let d = self.emit_domain(dom, locals, &BTreeMap::new());
-                format!("(\\E {lname} \\in {d} : {})", self.emit_temporal(inner, locals))
+                let d = self.emit_domain(dom, locals, bindings);
+                format!("(\\E {lname} \\in {d} : {})", self.emit_temporal(inner, locals, bindings))
             }
-            Temporal::ExistsVar { .. } | Temporal::ForallVar { .. } => {
-                self.warn(
-                    "temporal_quant",
-                    "behavioral temporal quantification (`exists_var`/`forall_var`) export is not yet implemented; emitted `TRUE` placeholder".to_owned(),
-                );
-                "TRUE \\* unsupported temporal variable quantifier".to_owned()
+            Temporal::ExistsVar { pre, post, domain, body } => {
+                let mut vname = self.local_name(&locals[pre.index()], *pre);
+                if bindings.values().any(|b| matches!(b, StateBinding::Exact(n) if n == &vname)) {
+                    vname = format!("{vname}_{}", pre.0);
+                }
+                let d = self.emit_domain(domain, locals, bindings);
+                let mut inner_bindings = bindings.clone();
+                inner_bindings.insert(*pre, StateBinding::Exact(vname.clone()));
+                inner_bindings.insert(*post, StateBinding::Exact(format!("{vname}'")));
+                let inner = self.emit_temporal(body, locals, &inner_bindings);
+                format!("(\\EE {vname} : ({vname} \\in {d} /\\ []({vname}' \\in {d}) /\\ {inner}))")
+            }
+            Temporal::ForallVar { pre, post, domain, body } => {
+                let mut vname = self.local_name(&locals[pre.index()], *pre);
+                if bindings.values().any(|b| matches!(b, StateBinding::Exact(n) if n == &vname)) {
+                    vname = format!("{vname}_{}", pre.0);
+                }
+                let d = self.emit_domain(domain, locals, bindings);
+                let mut inner_bindings = bindings.clone();
+                inner_bindings.insert(*pre, StateBinding::Exact(vname.clone()));
+                inner_bindings.insert(*post, StateBinding::Exact(format!("{vname}'")));
+                let inner = self.emit_temporal(body, locals, &inner_bindings);
+                format!(
+                    "(\\AA {vname} : (({vname} \\in {d} /\\ []({vname}' \\in {d})) => {inner}))"
+                )
             }
             Temporal::Branch(_) => {
                 self.warn(
@@ -1533,7 +1592,11 @@ impl<'a> TlaEmitter<'a> {
     }
 
     fn local_name(&self, local: &Local, lid: LocalId) -> String {
-        let base = clean_ident(&local.name);
+        let base = if let Some(stripped) = local.name.strip_suffix('\'') {
+            format!("{}_next", clean_ident(stripped))
+        } else {
+            clean_ident(&local.name)
+        };
         if TLA_RESERVED.contains(&base.as_str()) || self.var_names.contains(&base) {
             format!("{base}_{}", lid.0)
         } else {

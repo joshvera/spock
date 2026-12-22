@@ -144,6 +144,8 @@ fn contains_temporal_or_stutter(expr: &Expr, defs: &HashMap<&str, &OpDef>, depth
     match &expr.kind {
         ExprKind::Stutter { .. }
         | ExprKind::Fairness { .. }
+        | ExprKind::TemporalQuant { .. }
+        | ExprKind::Infix(InfixOp::LeadsTo | InfixOp::Guarantees, _, _)
         | ExprKind::Prefix(PrefixOp::Always | PrefixOp::Eventually, _) => true,
         ExprKind::Ident(name) => defs.get(name.as_str()).is_some_and(|d| {
             d.params.is_empty() && contains_temporal_or_stutter(&d.body, defs, depth + 1)
@@ -302,7 +304,9 @@ pub fn expr_has_prime(expr: &Expr) -> bool {
         ExprKind::Quant { bounds, body, .. } => {
             bounds.iter().any(|b| expr_has_prime(&b.domain)) || expr_has_prime(body)
         }
-        ExprKind::UnboundedQuant { body, .. } => expr_has_prime(body),
+        ExprKind::UnboundedQuant { body, .. } | ExprKind::TemporalQuant { body, .. } => {
+            expr_has_prime(body)
+        }
         ExprKind::Choose { domain, body, .. } => {
             domain.as_deref().is_some_and(expr_has_prime) || expr_has_prime(body)
         }
@@ -628,6 +632,17 @@ fn subst_expr_inner(
                 body: Box::new(subst_expr_inner(body, &inner, rhs_frees)),
             }
         }
+        ExprKind::TemporalQuant { kind, vars, body } => {
+            let mut inner = bindings.clone();
+            for v in vars {
+                inner.remove(v);
+            }
+            ExprKind::TemporalQuant {
+                kind: *kind,
+                vars: vars.clone(),
+                body: Box::new(subst_expr_inner(body, &inner, rhs_frees)),
+            }
+        }
         ExprKind::Stutter { no_stutter, action, vars } => ExprKind::Stutter {
             no_stutter: *no_stutter,
             action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
@@ -931,7 +946,8 @@ pub fn free_idents(expr: &Expr, out: &mut HashSet<String>) {
             }
             out.extend(inner);
         }
-        ExprKind::UnboundedQuant { vars, body, .. } => {
+        ExprKind::UnboundedQuant { vars, body, .. }
+        | ExprKind::TemporalQuant { vars, body, .. } => {
             let mut inner = HashSet::new();
             free_idents(body, &mut inner);
             for v in vars {
@@ -1054,6 +1070,14 @@ pub fn primed_refs(expr: &Expr, out: &mut HashSet<String>) {
             primed_refs(body, out);
         }
         ExprKind::UnboundedQuant { body, .. } => primed_refs(body, out),
+        ExprKind::TemporalQuant { vars, body, .. } => {
+            let mut inner = HashSet::new();
+            primed_refs(body, &mut inner);
+            for v in vars {
+                inner.remove(v);
+            }
+            out.extend(inner);
+        }
         ExprKind::Choose { domain, body, .. } => {
             if let Some(d) = domain {
                 primed_refs(d, out);

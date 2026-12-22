@@ -12,9 +12,10 @@ syntax keyword spockBoolean true false
 syntax keyword spockType Bool Int Nat Set Map Seq Option Temporal Fairness Self i8 i16 i32 i64 u8 u16 u32 u64
 syntax keyword spockConstructor Some None
 syntax match spockFunction "\<[A-Za-z_][A-Za-z0-9_]*\>\ze\s*("
-syntax match spockBuiltin "\<\%(always\|eventually\|leads_to\|weakly_fair\|strongly_fair\|enabled\|steps_to\|maps\|one_of\|possibly\|possibly_fair\|inevitably\|within\|once\|historically\|previously\|weak_previously\|prev_distinct\|since\|almost_surely\)\>\ze\s*("
+syntax match spockBuiltin "\<\%(always\|eventually\|leads_to\|guarantees\|after\|weakly_fair\|strongly_fair\|enabled\|steps_to\|maps\|one_of\|possibly\|possibly_fair\|inevitably\|within\|once\|historically\|previously\|weak_previously\|prev_distinct\|since\|almost_surely\)\>\ze\s*("
 syntax match spockControl "\<receive\>\ze\s*{"
 syntax match spockControl "\<\%(send\|send_all\)\>\ze\s*("
+syntax match spockControl "\<\%(exists_var\|forall_var\)\>\ze\s\+[A-Za-z_][A-Za-z0-9_]*\s*\%(:\|\<in\>\)"
 syntax match spockSetting "\<\%(init\|next\|assumptions\|invariants\|inductive\|step_properties\|constraints\|step_constraints\|properties\|fairness\|symmetry\|view\|deadlock\|terminal\|hidden\|expect\|mailbox\|faults\)\>\ze\s*=\%([=>]\)\@!"
 syntax match spockNumber "\<[0-9][0-9_]*\%([iu]\%(8\|16\|32\|64\)\)\?\>"
 syntax match spockDelimiter "[{}()\[\],;:.]"
