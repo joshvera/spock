@@ -1428,10 +1428,12 @@ fn parse_bitvec(
 ) -> Result<spock_ir::bitvec::BitVec, String> {
     let expected_w = bv_ty.width.bits();
     let bits = match sexp {
-        Sexp::Atom(s) if let Some(hex) = s.strip_prefix("#x") => u64::from_str_radix(hex, 16)
-            .map_err(|_| format!("invalid hex bit-vector `{s}`"))?,
-        Sexp::Atom(s) if let Some(bin) = s.strip_prefix("#b") => u64::from_str_radix(bin, 2)
-            .map_err(|_| format!("invalid binary bit-vector `{s}`"))?,
+        Sexp::Atom(s) if let Some(hex) = s.strip_prefix("#x") => {
+            u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex bit-vector `{s}`"))?
+        }
+        Sexp::Atom(s) if let Some(bin) = s.strip_prefix("#b") => {
+            u64::from_str_radix(bin, 2).map_err(|_| format!("invalid binary bit-vector `{s}`"))?
+        }
         Sexp::List(items)
             if items.len() == 3
                 && items[0].as_atom() == Some("_")

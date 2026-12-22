@@ -141,8 +141,7 @@ model Broken {
     else {
         panic!("native BMC expected InvariantViolated, got: {nat_bmc:#?}");
     };
-    let SymbolicOutcome::InvariantViolated { name: z_name, trace: z_trace } = z3_bmc.outcome
-    else {
+    let SymbolicOutcome::InvariantViolated { name: z_name, trace: z_trace } = z3_bmc.outcome else {
         panic!("z3 BMC expected InvariantViolated, got: {z3_bmc:#?}");
     };
     assert_eq!(n_name, z_name);
@@ -561,10 +560,7 @@ model Bounded {
 #[test]
 fn native_vs_z3_and_cvc5_seq_finite_enum_maps_and_multistep_bmc() {
     let has_bin = |b: &str| {
-        std::process::Command::new(b)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
+        std::process::Command::new(b).arg("--version").output().is_ok_and(|o| o.status.success())
     };
     let mut oracles = Vec::new();
     if has_bin("z3") {

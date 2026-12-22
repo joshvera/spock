@@ -68,13 +68,7 @@ pub enum ArrayLemma {
     /// `premises (all False) \/ (lhs = rhs)`
     ImplyEq { premises: Vec<Lit>, lhs: TermId, rhs: TermId, kind: TheoryLemmaKind },
     /// `premises (all False) \/ (idx_a = idx_b) \/ (val_a = val_b)` (ROW2)
-    Row2 {
-        premises: Vec<Lit>,
-        idx_a: TermId,
-        idx_b: TermId,
-        val_a: TermId,
-        val_b: TermId,
-    },
+    Row2 { premises: Vec<Lit>, idx_a: TermId, idx_b: TermId, val_a: TermId, val_b: TermId },
     /// `eq_lit \/ (select(a, sk) != select(b, sk))` (Extensionality)
     Ext { eq_lit: Lit, sel_a: TermId, sel_b: TermId },
     /// `premises (all False) \/ (sel_map = op_expr)` (`(_ map op)`)
@@ -289,7 +283,8 @@ impl ArrayTheory {
                     if euf.are_equal(st.idx_node, sel.idx_node) {
                         if !euf.are_equal(sel.node, st.val_node) {
                             let mut premises = euf.explain_as_conflict_lits(sel.arr_node, st.node);
-                            premises.extend(euf.explain_as_conflict_lits(sel.idx_node, st.idx_node));
+                            premises
+                                .extend(euf.explain_as_conflict_lits(sel.idx_node, st.idx_node));
                             out.push(ArrayLemma::ImplyEq {
                                 premises,
                                 lhs: sel.term,
@@ -298,7 +293,8 @@ impl ArrayTheory {
                             });
                         }
                     } else if seen_idx_roots.insert(idx_root) {
-                        let rep_idx = canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
+                        let rep_idx =
+                            canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
                         if self.row2_done.insert((st.term, rep_idx)) {
                             let st_sel = arena.mk_select(st.term, rep_idx);
                             let base_sel = arena.mk_select(st.base_term, rep_idx);
@@ -326,8 +322,10 @@ impl ArrayTheory {
                 for &si in s_indices {
                     let sel = &self.selects[si];
                     let idx_root = euf.find(sel.idx_node);
-                    if !euf.are_equal(st.idx_node, sel.idx_node) && seen_idx_roots.insert(idx_root) {
-                        let rep_idx = canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
+                    if !euf.are_equal(st.idx_node, sel.idx_node) && seen_idx_roots.insert(idx_root)
+                    {
+                        let rep_idx =
+                            canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
                         if self.row2_done.insert((st.term, rep_idx)) {
                             let st_sel = arena.mk_select(st.term, rep_idx);
                             let base_sel = arena.mk_select(st.base_term, rep_idx);
@@ -353,7 +351,8 @@ impl ArrayTheory {
                     let sel = &self.selects[si];
                     let idx_root = euf.find(sel.idx_node);
                     if !euf.are_equal(sel.node, ca.val_node) && seen_idx_roots.insert(idx_root) {
-                        let rep_idx = canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
+                        let rep_idx =
+                            canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
                         if self.const_done.insert((ca.term, rep_idx)) {
                             let ca_sel = arena.mk_select(ca.term, rep_idx);
                             out.push(ArrayLemma::ImplyEq {
@@ -401,9 +400,9 @@ impl ArrayTheory {
                         return false;
                     }
                     match base_const_val {
-                        Some(bv) => euf
-                            .node_of(bv)
-                            .is_none_or(|bvn| !euf.are_equal(bvn, ca.val_node)),
+                        Some(bv) => {
+                            euf.node_of(bv).is_none_or(|bvn| !euf.are_equal(bvn, ca.val_node))
+                        }
                         None => true,
                     }
                 });
@@ -475,8 +474,7 @@ impl ArrayTheory {
                 FxHashMap::default();
             for ma in &self.maps {
                 let ma_root = euf.find(ma.node);
-                let has_const_in_class =
-                    self.consts.iter().any(|ca| euf.find(ca.node) == ma_root);
+                let has_const_in_class = self.consts.iter().any(|ca| euf.find(ca.node) == ma_root);
                 if !has_const_in_class {
                     continue;
                 }
@@ -552,11 +550,8 @@ impl ArrayTheory {
                                 canon_idx_by_root.get(&idx_root).copied().unwrap_or(sel.idx_term);
                             if self.map_done.insert((ma.term, rep_idx)) {
                                 let ma_sel = arena.mk_select(ma.term, rep_idx);
-                                let arg_sels: Vec<TermId> = ma
-                                    .args
-                                    .iter()
-                                    .map(|&a| arena.mk_select(a, rep_idx))
-                                    .collect();
+                                let arg_sels: Vec<TermId> =
+                                    ma.args.iter().map(|&a| arena.mk_select(a, rep_idx)).collect();
                                 if let Some(rhs) = build_map_op(arena, &ma.op, arg_sels) {
                                     out.push(ArrayLemma::MapEval {
                                         premises: Vec::new(),
@@ -625,7 +620,9 @@ impl ArrayTheory {
 fn is_canonical_key_const(arena: &TermArena, t: TermId) -> bool {
     match arena.term(t) {
         Term::IntConst(_) | Term::BoolConst(_) | Term::RealConst(_) | Term::StrConst(_) => true,
-        Term::App { func, args, .. } => args.is_empty() && arena.ctor_lookup.contains_key(func.as_str()),
+        Term::App { func, args, .. } => {
+            args.is_empty() && arena.ctor_lookup.contains_key(func.as_str())
+        }
         _ => false,
     }
 }
@@ -690,7 +687,9 @@ fn build_map_op(arena: &mut TermArena, op: &str, args: Vec<TermId>) -> Option<Te
         "or" => Some(arena.mk_or(args)),
         "not" if args.len() == 1 => Some(arena.mk_not(args[0])),
         "=>" if args.len() == 2 => Some(arena.mk_implies(args[0], args[1])),
-        "xor" if args.len() == 2 => Some(arena.intern_term(Term::Xor(args[0], args[1]), arena.bool_sort)),
+        "xor" if args.len() == 2 => {
+            Some(arena.intern_term(Term::Xor(args[0], args[1]), arena.bool_sort))
+        }
         "=" if args.len() == 2 => Some(arena.mk_eq(args[0], args[1])),
         _ => None,
     }

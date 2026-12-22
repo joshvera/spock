@@ -265,10 +265,18 @@ impl BvBlaster {
             return (0..w)
                 .map(|i| match kind {
                     0 => {
-                        if i < k { false_lit } else { a[i - k] }
+                        if i < k {
+                            false_lit
+                        } else {
+                            a[i - k]
+                        }
                     }
                     _ => {
-                        if i + k < w { a[i + k] } else { fill }
+                        if i + k < w {
+                            a[i + k]
+                        } else {
+                            fill
+                        }
                     }
                 })
                 .collect();
@@ -285,10 +293,18 @@ impl BvBlaster {
                 for i in 0..w {
                     let shifted = match kind {
                         0 => {
-                            if i < step { false_lit } else { cur[i - step] }
+                            if i < step {
+                                false_lit
+                            } else {
+                                cur[i - step]
+                            }
                         }
                         _ => {
-                            if i + step < w { cur[i + step] } else { fill }
+                            if i + step < w {
+                                cur[i + step]
+                            } else {
+                                fill
+                            }
                         }
                     };
                     next.push(Self::mk_ite(sbit, shifted, cur[i], true_lit, sink));
@@ -365,20 +381,18 @@ impl BvBlaster {
         res
     }
 
-    fn blast_vec_ite(c: Lit, t: &[Lit], f: &[Lit], true_lit: Lit, sink: &mut dyn BvSink) -> Vec<Lit> {
-        t.iter()
-            .zip(f.iter())
-            .map(|(&ti, &fi)| Self::mk_ite(c, ti, fi, true_lit, sink))
-            .collect()
-    }
-
-    /// Blasts a `BvUnary` operation given its already-blasted operand bits.
-    pub fn blast_unary(
-        op: BvUnaryOp,
-        a: &[Lit],
+    fn blast_vec_ite(
+        c: Lit,
+        t: &[Lit],
+        f: &[Lit],
         true_lit: Lit,
         sink: &mut dyn BvSink,
     ) -> Vec<Lit> {
+        t.iter().zip(f.iter()).map(|(&ti, &fi)| Self::mk_ite(c, ti, fi, true_lit, sink)).collect()
+    }
+
+    /// Blasts a `BvUnary` operation given its already-blasted operand bits.
+    pub fn blast_unary(op: BvUnaryOp, a: &[Lit], true_lit: Lit, sink: &mut dyn BvSink) -> Vec<Lit> {
         let w = a.len();
         let false_lit = true_lit.not();
         match op {
@@ -441,19 +455,15 @@ impl BvBlaster {
             BvBinOp::Xor => {
                 a.iter().zip(b).map(|(&x, &y)| Self::mk_xor(x, y, true_lit, sink)).collect()
             }
-            BvBinOp::Nand => a
-                .iter()
-                .zip(b)
-                .map(|(&x, &y)| Self::mk_and(x, y, true_lit, sink).not())
-                .collect(),
+            BvBinOp::Nand => {
+                a.iter().zip(b).map(|(&x, &y)| Self::mk_and(x, y, true_lit, sink).not()).collect()
+            }
             BvBinOp::Nor => {
                 a.iter().zip(b).map(|(&x, &y)| Self::mk_or(x, y, true_lit, sink).not()).collect()
             }
-            BvBinOp::Xnor => a
-                .iter()
-                .zip(b)
-                .map(|(&x, &y)| Self::mk_xor(x, y, true_lit, sink).not())
-                .collect(),
+            BvBinOp::Xnor => {
+                a.iter().zip(b).map(|(&x, &y)| Self::mk_xor(x, y, true_lit, sink).not()).collect()
+            }
             BvBinOp::Add => Self::blast_add_carry(a, b, false_lit, true_lit, sink).0,
             BvBinOp::Sub => {
                 let nb: Vec<Lit> = b.iter().map(|l| l.not()).collect();
@@ -508,7 +518,8 @@ impl BvBlaster {
                         // (sa && !sb)  -> if ur==0 then 0 else b - ur
                         // (!sa && sb)  -> if ur==0 then 0 else ur + b
                         // (sa && sb)   -> -ur
-                        let b_minus_ur = Self::blast_add_carry(b, &neg_ur, false_lit, true_lit, sink).0;
+                        let b_minus_ur =
+                            Self::blast_add_carry(b, &neg_ur, false_lit, true_lit, sink).0;
                         let ur_plus_b = Self::blast_add_carry(&ur, b, false_lit, true_lit, sink).0;
                         let c10 = Self::blast_vec_ite(r_zero, &zeros, &b_minus_ur, true_lit, sink);
                         let c01 = Self::blast_vec_ite(r_zero, &zeros, &ur_plus_b, true_lit, sink);
@@ -574,11 +585,7 @@ pub(crate) fn mask_bv(val: &BigInt, width: u32) -> BigInt {
 
 fn to_signed(val: &BigInt, width: u32) -> BigInt {
     let u = mask_bits(val, width);
-    if width > 0 && u.bit(width - 1) {
-        u.sub_ref(&pow2(width))
-    } else {
-        u
-    }
+    if width > 0 && u.bit(width - 1) { u.sub_ref(&pow2(width)) } else { u }
 }
 
 fn from_signed(val: &BigInt, width: u32) -> BigInt {
@@ -736,11 +743,7 @@ pub fn eval_bv_binary(
         BvBinOp::Srem => {
             let sa = to_signed(&a, lw);
             let sb = to_signed(&b, rw);
-            if sb.is_zero() {
-                a
-            } else {
-                from_signed(&sa.div_rem(&sb).1, out_w)
-            }
+            if sb.is_zero() { a } else { from_signed(&sa.div_rem(&sb).1, out_w) }
         }
         BvBinOp::Smod => {
             let sa = to_signed(&a, lw);

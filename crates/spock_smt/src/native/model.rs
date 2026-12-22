@@ -18,14 +18,28 @@ pub enum ModelVal {
     Bool(bool),
     Int(BigInt),
     Real(BigRat),
-    Bv { value: BigInt, width: u32 },
-    Fp { eb: u32, sb: u32, bits: BigInt },
+    Bv {
+        value: BigInt,
+        width: u32,
+    },
+    Fp {
+        eb: u32,
+        sb: u32,
+        bits: BigInt,
+    },
     Rm(crate::native::ast::RoundingMode),
     Str(String),
     Seq(SortId, Vec<ModelVal>),
     Uninterpreted(String),
-    Datatype { ctor: String, args: Vec<ModelVal> },
-    Array { sort: SortId, default: Box<ModelVal>, entries: Vec<(ModelVal, ModelVal)> },
+    Datatype {
+        ctor: String,
+        args: Vec<ModelVal>,
+    },
+    Array {
+        sort: SortId,
+        default: Box<ModelVal>,
+        entries: Vec<(ModelVal, ModelVal)>,
+    },
     /// Pointwise-defined array `(lambda ((var var_sort)) body_term)` with optional `store` overrides.
     Lambda {
         sort: SortId,
@@ -59,11 +73,7 @@ impl ModelVal {
                         Sexp::Atom(format!("{}.0", r.den())),
                     ])
                 };
-                if r.is_neg() {
-                    Sexp::List(vec![Sexp::Atom("-".to_owned()), mag])
-                } else {
-                    mag
-                }
+                if r.is_neg() { Sexp::List(vec![Sexp::Atom("-".to_owned()), mag]) } else { mag }
             }
             ModelVal::Bv { value, width } => Sexp::Atom(value.to_bv_smt2(*width)),
             ModelVal::Fp { eb, sb, bits } => {
@@ -92,10 +102,7 @@ impl ModelVal {
                         ]),
                     ])
                 } else if elems.len() == 1 {
-                    Sexp::List(vec![
-                        Sexp::Atom("seq.unit".to_owned()),
-                        elems[0].to_sexp(arena),
-                    ])
+                    Sexp::List(vec![Sexp::Atom("seq.unit".to_owned()), elems[0].to_sexp(arena)])
                 } else {
                     let mut items = Vec::with_capacity(elems.len() + 1);
                     items.push(Sexp::Atom("seq.++".to_owned()));
@@ -328,10 +335,7 @@ impl Model {
         for (&tid, (v, w)) in bv_vals {
             if let Some(node) = euf.node_of(tid) {
                 let root = euf.find(node);
-                builder
-                    .class_vals
-                    .entry(root)
-                    .or_insert_with(|| bv_or_fp_val(arena, tid, v, *w));
+                builder.class_vals.entry(root).or_insert_with(|| bv_or_fp_val(arena, tid, v, *w));
             }
         }
 
@@ -425,35 +429,32 @@ impl Model {
         // Populate `model.term_vals`, `model.var_vals`, and `model.func_tables`.
         for tid_raw in 0..arena.num_terms() {
             let tid = TermId(tid_raw as u32);
-            let val = if let Some(node) = euf.node_of(tid) {
-                let root = euf.find(node);
-                builder
-                    .class_vals
-                    .get(&root)
-                    .cloned()
-                    .unwrap_or_else(|| builder.resolve_node(node, &class_ctor, &class_const_arr))
-            } else if let Some(&lit) = term_to_lit.get(&tid) {
-                ModelVal::Bool(eval_lit(sat_model, lit))
-            } else if let Some(av) = lia.var_of(tid) {
-                let r = &builder.lia_vals[av as usize];
-                if arena.term_sort(tid) == arena.int_sort {
-                    ModelVal::Int(r.num().clone())
+            let val =
+                if let Some(node) = euf.node_of(tid) {
+                    let root = euf.find(node);
+                    builder.class_vals.get(&root).cloned().unwrap_or_else(|| {
+                        builder.resolve_node(node, &class_ctor, &class_const_arr)
+                    })
+                } else if let Some(&lit) = term_to_lit.get(&tid) {
+                    ModelVal::Bool(eval_lit(sat_model, lit))
+                } else if let Some(av) = lia.var_of(tid) {
+                    let r = &builder.lia_vals[av as usize];
+                    if arena.term_sort(tid) == arena.int_sort {
+                        ModelVal::Int(r.num().clone())
+                    } else {
+                        ModelVal::Real(r.clone())
+                    }
+                } else if let Some((v, w)) = bv_vals.get(&tid) {
+                    bv_or_fp_val(arena, tid, v, *w)
                 } else {
-                    ModelVal::Real(r.clone())
-                }
-            } else if let Some((v, w)) = bv_vals.get(&tid) {
-                bv_or_fp_val(arena, tid, v, *w)
-            } else {
-                continue;
-            };
+                    continue;
+                };
             model.term_vals.insert(tid, val.clone());
             match arena.term(tid) {
                 Term::Var { name, .. } => {
                     model.var_vals.insert(name.clone(), val);
                 }
-                Term::App { func, args, .. }
-                    if !arena.ctor_lookup.contains_key(func.as_str()) =>
-                {
+                Term::App { func, args, .. } if !arena.ctor_lookup.contains_key(func.as_str()) => {
                     let arg_vals: Vec<ModelVal> = args
                         .iter()
                         .map(|&a| {
@@ -570,9 +571,8 @@ impl Model {
                 let touches_lambda = args.iter().any(|&a| {
                     euf.node_of(a).is_some_and(|an| root_lambdas.contains_key(&euf.find(an)))
                 });
-                let self_cycle = args.iter().any(|&a| {
-                    euf.node_of(a).is_some_and(|an| euf.find(an) == map_root)
-                });
+                let self_cycle =
+                    args.iter().any(|&a| euf.node_of(a).is_some_and(|an| euf.find(an) == map_root));
                 if !touches_lambda || self_cycle {
                     continue;
                 }
@@ -789,10 +789,7 @@ impl Model {
                                     if func == sel_name
                                         && args.len() == 1
                                         && euf.node_of(args[0]).is_some()
-                                        && euf.are_equal(
-                                            euf.node_of(args[0]).unwrap(),
-                                            node,
-                                        ) =>
+                                        && euf.are_equal(euf.node_of(args[0]).unwrap(), node) =>
                                 {
                                     Some(t)
                                 }
@@ -850,16 +847,18 @@ impl Model {
             Term::And(args) => {
                 let mut v = vec![Sexp::Atom("and".to_owned())];
                 v.extend(
-                    args.into_iter()
-                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)),
+                    args.into_iter().map(|a| {
+                        self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)
+                    }),
                 );
                 Sexp::List(v)
             }
             Term::Or(args) => {
                 let mut v = vec![Sexp::Atom("or".to_owned())];
                 v.extend(
-                    args.into_iter()
-                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)),
+                    args.into_iter().map(|a| {
+                        self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)
+                    }),
                 );
                 Sexp::List(v)
             }
@@ -886,24 +885,27 @@ impl Model {
             Term::Add(args) => {
                 let mut v = vec![Sexp::Atom("+".to_owned())];
                 v.extend(
-                    args.into_iter()
-                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)),
+                    args.into_iter().map(|a| {
+                        self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)
+                    }),
                 );
                 Sexp::List(v)
             }
             Term::Sub(args) => {
                 let mut v = vec![Sexp::Atom("-".to_owned())];
                 v.extend(
-                    args.into_iter()
-                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)),
+                    args.into_iter().map(|a| {
+                        self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)
+                    }),
                 );
                 Sexp::List(v)
             }
             Term::Mul(args) => {
                 let mut v = vec![Sexp::Atom("*".to_owned())];
                 v.extend(
-                    args.into_iter()
-                        .map(|a| self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)),
+                    args.into_iter().map(|a| {
+                        self.term_to_lambda_sexp(arena, a, bound_var, bound_sexp, depth + 1)
+                    }),
                 );
                 Sexp::List(v)
             }
@@ -1069,8 +1071,14 @@ impl Model {
                 }
                 false
             }
-            (ModelVal::Lambda { sort, var, var_sort, body_term, overrides, .. }, ModelVal::Array { default, entries, .. })
-            | (ModelVal::Array { sort, default, entries, .. }, ModelVal::Lambda { var, var_sort, body_term, overrides, .. }) => {
+            (
+                ModelVal::Lambda { sort, var, var_sort, body_term, overrides, .. },
+                ModelVal::Array { default, entries, .. },
+            )
+            | (
+                ModelVal::Array { sort, default, entries, .. },
+                ModelVal::Lambda { var, var_sort, body_term, overrides, .. },
+            ) => {
                 if let Sort::Array(key_sort, val_sort) = *arena.sort(*sort) {
                     if let Some(dom) = self.finite_domain_vals(arena, key_sort, 64) {
                         return dom.iter().all(|k| {
@@ -1086,8 +1094,9 @@ impl Model {
                     // reduces to `default == false` plus pointwise checks on `[lo, hi]` and all entries!
                     if *var_sort == arena.int_sort
                         && val_sort == arena.bool_sort
-                        && let Some((lo, hi)) =
-                            crate::native::quant::extract_int_range_bounds(arena, var, *body_term, false)
+                        && let Some((lo, hi)) = crate::native::quant::extract_int_range_bounds(
+                            arena, var, *body_term, false,
+                        )
                         && lo <= hi
                         && let Some(span) = hi.sub_ref(&lo).to_i64()
                         && (0..=64).contains(&span)
@@ -1353,41 +1362,36 @@ impl Model {
                 }
                 _ => ModelVal::Int(BigInt::from_i64(-1)),
             },
-            Term::StrPrefixOf(p, s) => match (
-                self.eval_with_env(arena, *p, env),
-                self.eval_with_env(arena, *s, env),
-            ) {
-                (ModelVal::Str(ps), ModelVal::Str(ss)) => ModelVal::Bool(ss.starts_with(&ps)),
-                _ => ModelVal::Bool(false),
-            },
-            Term::StrSuffixOf(p, s) => match (
-                self.eval_with_env(arena, *p, env),
-                self.eval_with_env(arena, *s, env),
-            ) {
-                (ModelVal::Str(ps), ModelVal::Str(ss)) => ModelVal::Bool(ss.ends_with(&ps)),
-                _ => ModelVal::Bool(false),
-            },
-            Term::StrContains(s, t) => match (
-                self.eval_with_env(arena, *s, env),
-                self.eval_with_env(arena, *t, env),
-            ) {
-                (ModelVal::Str(ss), ModelVal::Str(ts)) => ModelVal::Bool(ss.contains(&ts)),
-                _ => ModelVal::Bool(false),
-            },
-            Term::StrLt(a, b) => match (
-                self.eval_with_env(arena, *a, env),
-                self.eval_with_env(arena, *b, env),
-            ) {
-                (ModelVal::Str(sa), ModelVal::Str(sb)) => ModelVal::Bool(sa < sb),
-                _ => ModelVal::Bool(false),
-            },
-            Term::StrLe(a, b) => match (
-                self.eval_with_env(arena, *a, env),
-                self.eval_with_env(arena, *b, env),
-            ) {
-                (ModelVal::Str(sa), ModelVal::Str(sb)) => ModelVal::Bool(sa <= sb),
-                _ => ModelVal::Bool(false),
-            },
+            Term::StrPrefixOf(p, s) => {
+                match (self.eval_with_env(arena, *p, env), self.eval_with_env(arena, *s, env)) {
+                    (ModelVal::Str(ps), ModelVal::Str(ss)) => ModelVal::Bool(ss.starts_with(&ps)),
+                    _ => ModelVal::Bool(false),
+                }
+            }
+            Term::StrSuffixOf(p, s) => {
+                match (self.eval_with_env(arena, *p, env), self.eval_with_env(arena, *s, env)) {
+                    (ModelVal::Str(ps), ModelVal::Str(ss)) => ModelVal::Bool(ss.ends_with(&ps)),
+                    _ => ModelVal::Bool(false),
+                }
+            }
+            Term::StrContains(s, t) => {
+                match (self.eval_with_env(arena, *s, env), self.eval_with_env(arena, *t, env)) {
+                    (ModelVal::Str(ss), ModelVal::Str(ts)) => ModelVal::Bool(ss.contains(&ts)),
+                    _ => ModelVal::Bool(false),
+                }
+            }
+            Term::StrLt(a, b) => {
+                match (self.eval_with_env(arena, *a, env), self.eval_with_env(arena, *b, env)) {
+                    (ModelVal::Str(sa), ModelVal::Str(sb)) => ModelVal::Bool(sa < sb),
+                    _ => ModelVal::Bool(false),
+                }
+            }
+            Term::StrLe(a, b) => {
+                match (self.eval_with_env(arena, *a, env), self.eval_with_env(arena, *b, env)) {
+                    (ModelVal::Str(sa), ModelVal::Str(sb)) => ModelVal::Bool(sa <= sb),
+                    _ => ModelVal::Bool(false),
+                }
+            }
             Term::StrInCharRanges { str_term, ranges } => {
                 match self.eval_with_env(arena, *str_term, env) {
                     ModelVal::Str(st) => ModelVal::Bool(st.chars().all(|ch| {
@@ -1433,10 +1437,7 @@ impl Model {
                 };
                 let b = crate::native::bv::eval_bv_cmp(*op, &lv, &rv, lw);
                 if *op == crate::native::ast::BvCmpOp::Comp {
-                    ModelVal::Bv {
-                        value: if b { BigInt::ONE } else { BigInt::ZERO },
-                        width: 1,
-                    }
+                    ModelVal::Bv { value: if b { BigInt::ONE } else { BigInt::ZERO }, width: 1 }
                 } else {
                     ModelVal::Bool(b)
                 }
@@ -1703,7 +1704,9 @@ impl Model {
                                 if tid != term
                                     && let Term::RealDiv(ta, tb) = *arena.term(tid)
                                     && self.lookup_cached_rat(arena, ta).is_some_and(|r| r == va)
-                                    && self.lookup_cached_rat(arena, tb).is_some_and(|r| r.is_zero())
+                                    && self
+                                        .lookup_cached_rat(arena, tb)
+                                        .is_some_and(|r| r.is_zero())
                                 {
                                     Some(val.clone())
                                 } else {
@@ -1728,7 +1731,9 @@ impl Model {
                                 if tid != term
                                     && let Term::IntDiv(ta, tb) = *arena.term(tid)
                                     && self.lookup_cached_int(arena, ta).is_some_and(|n| n == va)
-                                    && self.lookup_cached_int(arena, tb).is_some_and(|n| n.is_zero())
+                                    && self
+                                        .lookup_cached_int(arena, tb)
+                                        .is_some_and(|n| n.is_zero())
                                 {
                                     Some(val.clone())
                                 } else {
@@ -1753,7 +1758,9 @@ impl Model {
                                 if tid != term
                                     && let Term::IntMod(ta, tb) = *arena.term(tid)
                                     && self.lookup_cached_int(arena, ta).is_some_and(|n| n == va)
-                                    && self.lookup_cached_int(arena, tb).is_some_and(|n| n.is_zero())
+                                    && self
+                                        .lookup_cached_int(arena, tb)
+                                        .is_some_and(|n| n.is_zero())
                                 {
                                     Some(val.clone())
                                 } else {
@@ -1771,18 +1778,18 @@ impl Model {
                 ModelVal::Real(r) => ModelVal::Real(r.abs()),
                 other => other,
             },
-            Term::Lt(a, b) => {
-                ModelVal::Bool(self.eval_rat_env(arena, *a, env) < self.eval_rat_env(arena, *b, env))
-            }
-            Term::Le(a, b) => {
-                ModelVal::Bool(self.eval_rat_env(arena, *a, env) <= self.eval_rat_env(arena, *b, env))
-            }
-            Term::Gt(a, b) => {
-                ModelVal::Bool(self.eval_rat_env(arena, *a, env) > self.eval_rat_env(arena, *b, env))
-            }
-            Term::Ge(a, b) => {
-                ModelVal::Bool(self.eval_rat_env(arena, *a, env) >= self.eval_rat_env(arena, *b, env))
-            }
+            Term::Lt(a, b) => ModelVal::Bool(
+                self.eval_rat_env(arena, *a, env) < self.eval_rat_env(arena, *b, env),
+            ),
+            Term::Le(a, b) => ModelVal::Bool(
+                self.eval_rat_env(arena, *a, env) <= self.eval_rat_env(arena, *b, env),
+            ),
+            Term::Gt(a, b) => ModelVal::Bool(
+                self.eval_rat_env(arena, *a, env) > self.eval_rat_env(arena, *b, env),
+            ),
+            Term::Ge(a, b) => ModelVal::Bool(
+                self.eval_rat_env(arena, *a, env) >= self.eval_rat_env(arena, *b, env),
+            ),
             Term::ToReal(a) => {
                 ModelVal::Real(BigRat::from_bigint(self.eval_int_env(arena, *a, env)))
             }
@@ -1904,13 +1911,8 @@ impl Model {
                     return v.clone();
                 }
                 let (var, var_sort) = vars[0].clone();
-                let body_sexp = self.term_to_lambda_sexp(
-                    arena,
-                    *body,
-                    &var,
-                    &Sexp::Atom(var.clone()),
-                    0,
-                );
+                let body_sexp =
+                    self.term_to_lambda_sexp(arena, *body, &var, &Sexp::Atom(var.clone()), 0);
                 ModelVal::Lambda {
                     sort: *sort,
                     var,
@@ -1928,12 +1930,7 @@ impl Model {
         }
     }
 
-    pub fn eval_array_select(
-        &self,
-        arena: &TermArena,
-        arr: &ModelVal,
-        idx: &ModelVal,
-    ) -> ModelVal {
+    pub fn eval_array_select(&self, arena: &TermArena, arr: &ModelVal, idx: &ModelVal) -> ModelVal {
         match arr {
             ModelVal::Lambda { var, body_term, overrides, .. } => {
                 for (k, v) in overrides.iter().rev() {
@@ -1951,7 +1948,11 @@ impl Model {
 
     /// Verifies that every quantifier-free assertion evaluates to `true` in this model.
     /// Verifies that every quantifier-free assertion evaluates to `true` in this model.
-    pub fn verify_assertions(&self, arena: &TermArena, assertions: &[TermId]) -> Result<(), String> {
+    pub fn verify_assertions(
+        &self,
+        arena: &TermArena,
+        assertions: &[TermId],
+    ) -> Result<(), String> {
         for (i, &a) in assertions.iter().enumerate() {
             if let Err(detail) = self.verify_conjunct(arena, a) {
                 return Err(format!("assertion #{i}: {detail}"));
@@ -2027,7 +2028,9 @@ impl Model {
                 self.describe_term_eval(arena, *t, depth + 1),
                 self.describe_term_eval(arena, *f, depth + 1)
             ),
-            Term::Not(a) => format!("Not({}) => {v:?}", self.describe_term_eval(arena, *a, depth + 1)),
+            Term::Not(a) => {
+                format!("Not({}) => {v:?}", self.describe_term_eval(arena, *a, depth + 1))
+            }
             Term::And(args) => {
                 let parts: Vec<String> = args
                     .iter()
@@ -2363,8 +2366,7 @@ impl<'a> ModelBuilder<'a> {
                         .testers
                         .iter()
                         .find(|t| {
-                            self.euf.find(t.arg_node) == root
-                                && eval_lit(self.sat_model, t.lit)
+                            self.euf.find(t.arg_node) == root && eval_lit(self.sat_model, t.lit)
                         })
                         .map(|t| t.ctor_idx);
                     if let Some(def) = self.arena.datatypes.get(&dt_name) {
@@ -2393,9 +2395,7 @@ impl<'a> ModelBuilder<'a> {
                     }
                 }
             }
-            Sort::Array(_, _) => {
-                self.resolve_array_root(root, sort, class_ctor, class_const_arr)
-            }
+            Sort::Array(_, _) => self.resolve_array_root(root, sort, class_ctor, class_const_arr),
             Sort::String => {
                 if let Some(s) = self.class_str_const.get(&root) {
                     ModelVal::Str(s.clone())
@@ -2404,7 +2404,8 @@ impl<'a> ModelBuilder<'a> {
                     let mut chars = vec!['a'; len];
                     if let Some(nths) = self.class_seq_nth.get(&root).cloned() {
                         for (idx_t, nth_t) in nths {
-                            if let Some(i) = self.resolve_int_term(idx_t, class_ctor, class_const_arr)
+                            if let Some(i) =
+                                self.resolve_int_term(idx_t, class_ctor, class_const_arr)
                                 && i >= 0
                                 && (i as usize) < len
                                 && let Some(cp) =
@@ -2577,11 +2578,8 @@ impl<'a> ModelBuilder<'a> {
                     .filter(|(v, _)| !v.sem_eq(&base_def))
                     .max_by_key(|(_, c)| *c)
                     .and_then(|(v, c)| {
-                        let ok = if key_is_num {
-                            c >= 2 && c > def_cnt
-                        } else {
-                            c >= 1 && c >= def_cnt
-                        };
+                        let ok =
+                            if key_is_num { c >= 2 && c > def_cnt } else { c >= 1 && c >= def_cnt };
                         ok.then_some(v)
                     })
                     .unwrap_or(base_def)
@@ -2714,9 +2712,7 @@ fn default_val_rec(arena: &TermArena, sort: SortId, depth: u32) -> ModelVal {
                     .iter()
                     .find(|c| c.fields.is_empty())
                     .or_else(|| {
-                        def.ctors
-                            .iter()
-                            .find(|c| c.fields.iter().all(|(_, fs)| *fs != sort))
+                        def.ctors.iter().find(|c| c.fields.iter().all(|(_, fs)| *fs != sort))
                     })
                     .unwrap_or(&def.ctors[0]);
                 let args = if depth > 16 {

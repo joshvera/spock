@@ -1002,12 +1002,11 @@ model m { init = State::init; next = State::next; deadlock = false; }
     // Edit ONLY the imported `helper.spock` (leaving `entry.spock` untouched!): limit() -> 2.
     fs::write(&helper, "fn limit() -> Int { 2 }\n").unwrap();
 
-    // Next trace.check MUST detect the changed transitive import, recompile, and PASS!
+    // Next trace.check MUST detect the changed transitive import, recompile, and PASS! It
+    // passes only on a model compiled from the edit. `cache_hit` may be true all the same: the
+    // daemon's watcher recompiles a saved file's models, and may be done before this call.
     let r3: TraceCheckResult = client.call("trace.check", &params).unwrap();
-    assert!(
-        r3.passed && !r3.cache_hit,
-        "expected cache invalidation & pass after imported file edit, got {r3:?}"
-    );
+    assert!(r3.passed, "expected cache invalidation & pass after imported file edit, got {r3:?}");
 
     let _ = Command::new(spock_bin())
         .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])

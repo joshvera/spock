@@ -729,10 +729,8 @@ impl InductiveDischarges {
         {
             return true;
         }
-        let ok = matches!(
-            run_query(enc, solver, session, base, extra, false),
-            Ok((CheckSat::Unsat, _))
-        );
+        let ok =
+            matches!(run_query(enc, solver, session, base, extra, false), Ok((CheckSat::Unsat, _)));
         if ok && let (Some(c), Some(k)) = (vc_cache, cache_key) {
             c.record_proved(k);
         }
@@ -796,9 +794,8 @@ impl InductiveDischarges {
                 }
                 let label = format!("sym_dom_step:{dom_fn}_b{bi}");
                 let cache_key = vc_cache.map(|c| {
-                    let mut full = String::with_capacity(
-                        label.len() + b_script.len() + step_extra.len() + 2,
-                    );
+                    let mut full =
+                        String::with_capacity(label.len() + b_script.len() + step_extra.len() + 2);
                     full.push_str(&label);
                     full.push('\n');
                     full.push_str(b_script);
@@ -854,11 +851,7 @@ impl InductiveDischarges {
         let mut tried_chooses: FxHashSet<String> = FxHashSet::default();
         let mut tried_evals: FxHashSet<String> = FxHashSet::default();
 
-        let preds = enc
-            .constraints
-            .iter()
-            .chain(&enc.invariants)
-            .chain(&enc.inductive_invariants);
+        let preds = enc.constraints.iter().chain(&enc.invariants).chain(&enc.inductive_invariants);
         for pred in preds {
             if pred.eval_checks.is_empty() && pred.choose_defined.is_empty() {
                 continue;
@@ -1195,11 +1188,7 @@ impl InductiveDischarges {
                         ch_terms.push(c);
                     }
                     let ch_cmd = format!("{cmd}(assert (not {}))\n", smt_and(&ch_terms));
-                    if !check_all_branches(
-                        &ch_cmd,
-                        &format!("sym_ind_sp_ch:{}", sp.name),
-                        false,
-                    ) {
+                    if !check_all_branches(&ch_cmd, &format!("sym_ind_sp_ch:{}", sp.name), false) {
                         clean = false;
                     }
                 }
@@ -1637,7 +1626,8 @@ fn check_branches_eval_checks(
             }
         }
         for ev in &b.eval_checks {
-            if is_next && discharges.next_evals.contains(&InductiveDischarges::key(&b.axioms, &ev.smt))
+            if is_next
+                && discharges.next_evals.contains(&InductiveDischarges::key(&b.axioms, &ev.smt))
             {
                 continue;
             }
@@ -1838,8 +1828,14 @@ fn check_depth(
                     c = replace_ident(&c, &sk.name, &format!("{}_sp{d}", sk.name));
                 }
                 let ev_cmd = format!("{cmd}(assert (not {c}))\n");
-                match inc.run_query(enc, solver, session, base_script, &ev_cmd, !ev.uncertain_order)?
-                {
+                match inc.run_query(
+                    enc,
+                    solver,
+                    session,
+                    base_script,
+                    &ev_cmd,
+                    !ev.uncertain_order,
+                )? {
                     (CheckSat::Unsat, _) => {}
                     (CheckSat::Sat, card) => {
                         if ev.uncertain_order {
@@ -2139,11 +2135,12 @@ fn triage_failure_ctis_here(
             .par_iter()
             .map(|failure| {
                 let depths = std::cell::RefCell::new(Vec::new());
-                let res = Session::start(options.solver, per_query, false).ok().and_then(|mut s| {
-                    triage_failure(&enc, &mut s, failure, &bounded_opts, deadline, &|d| {
-                        depths.borrow_mut().push(d);
-                    })
-                });
+                let res =
+                    Session::start(options.solver, per_query, false).ok().and_then(|mut s| {
+                        triage_failure(&enc, &mut s, failure, &bounded_opts, deadline, &|d| {
+                            depths.borrow_mut().push(d);
+                        })
+                    });
                 (res, depths.into_inner())
             })
             .collect();

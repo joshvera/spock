@@ -791,7 +791,9 @@ fn z3_seeded_multitheory_differential_fuzzer() {
         for _ in 0..rng.range(3, 6) {
             let c = rng.range(-3, 5);
             match rng.range(0, 4) {
-                0 => s.push_str(&format!("(assert (= brr (store arr i (+ v {}))))\n", format_int(c))),
+                0 => {
+                    s.push_str(&format!("(assert (= brr (store arr i (+ v {}))))\n", format_int(c)))
+                }
                 1 => s.push_str(&format!("(assert (>= (select brr j) {}))\n", format_int(c))),
                 2 => s.push_str(&format!("(assert (<= (select arr i) {}))\n", format_int(c))),
                 3 => s.push_str(&format!("(assert (= (+ i j) {}))\n", rng.range(0, 8))),
@@ -902,7 +904,10 @@ fn z3_seeded_multitheory_differential_fuzzer() {
         }
     }
 
-    assert!(total_checks >= 240, "expected >= 240 differential check-sat calls, got {total_checks}");
+    assert!(
+        total_checks >= 240,
+        "expected >= 240 differential check-sat calls, got {total_checks}"
+    );
     if has_z3 {
         assert_eq!(exact_matches, total_checks, "every fuzzed query must exactly match Z3");
     }

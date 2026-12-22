@@ -12,11 +12,13 @@
 
 use std::cmp::Ordering;
 
-use crate::native::ast::{FpBinOp, FpCmpOp, FpPredOp, FpUnaryOp, RoundingMode, Sort, Term, TermArena, TermId};
+use crate::cdcl::Lit;
+use crate::native::ast::{
+    FpBinOp, FpCmpOp, FpPredOp, FpUnaryOp, RoundingMode, Sort, Term, TermArena, TermId,
+};
 use crate::native::bv::{BvBlaster, BvSink, mask_bv, pow2};
 use crate::native::proof::TheoryLemmaKind;
 use crate::native::rational::{BigInt, BigRat};
-use crate::cdcl::Lit;
 
 // ============================================================================
 // 1. IEEE-754 Format Geometry & Special Constants
@@ -96,11 +98,7 @@ pub fn fp_from_parts(sign: &BigInt, exp: &BigInt, sig: &BigInt, eb: u32, sb: u32
 /// values untouched.
 pub fn canonicalize_fp(bits: &BigInt, eb: u32, sb: u32) -> BigInt {
     let u = mask_bv(bits, eb + sb);
-    if matches!(classify_fp(&u, eb, sb), FpClass::Nan) {
-        fp_canonical_nan(eb, sb)
-    } else {
-        u
-    }
+    if matches!(classify_fp(&u, eb, sb), FpClass::Nan) { fp_canonical_nan(eb, sb) } else { u }
 }
 
 /// Formats an IEEE-754 bit pattern as an SMT-LIB2 `FloatingPoint` value accepted by `decode.rs`.
@@ -168,11 +166,7 @@ pub fn classify_fp(bits: &BigInt, eb: u32, sb: u32) -> FpClass {
         frac_bits_vec.push(b);
     }
     if exp_all_1 {
-        if frac_zero {
-            FpClass::Inf(neg)
-        } else {
-            FpClass::Nan
-        }
+        if frac_zero { FpClass::Inf(neg) } else { FpClass::Nan }
     } else if exp_all_0 {
         if frac_zero {
             FpClass::Zero(neg)
@@ -439,7 +433,10 @@ fn eval_fp_sqrt_pos_rat(abs_r: &BigRat, eb: u32, sb: u32, rm: RoundingMode) -> B
     let (s_num, s_den) = if shift >= 0 {
         (abs_r.num().abs().mul_ref(&pow2((shift + 2) as u32)), abs_r.den().abs())
     } else {
-        (abs_r.num().abs().mul_ref(&BigInt::from_i128(4)), abs_r.den().abs().mul_ref(&pow2((-shift) as u32)))
+        (
+            abs_r.num().abs().mul_ref(&BigInt::from_i128(4)),
+            abs_r.den().abs().mul_ref(&pow2((-shift) as u32)),
+        )
     };
     let (q4, r4) = s_num.div_rem(&s_den);
     let k = bigint_isqrt(&q4);
@@ -589,7 +586,11 @@ pub fn eval_fp_binary(op: FpBinOp, lhs: &BigInt, rhs: &BigInt, eb: u32, sb: u32)
             match (lc, rc) {
                 (FpClass::Nan, _) | (_, FpClass::Nan) => fp_canonical_nan(eb, sb),
                 (FpClass::Inf(sa), FpClass::Inf(sb_neg)) => {
-                    if sa == sb_neg { fp_inf(sa, eb, sb) } else { fp_canonical_nan(eb, sb) }
+                    if sa == sb_neg {
+                        fp_inf(sa, eb, sb)
+                    } else {
+                        fp_canonical_nan(eb, sb)
+                    }
                 }
                 (FpClass::Inf(sa), _) => fp_inf(sa, eb, sb),
                 (_, FpClass::Inf(sb_neg)) => fp_inf(sb_neg, eb, sb),
@@ -741,10 +742,7 @@ fn mk_and_all(lits: &[Lit], true_lit: Lit, sink: &mut dyn BvSink) -> Lit {
 
 fn mk_ite_vec(c: Lit, t: &[Lit], f: &[Lit], true_lit: Lit, sink: &mut dyn BvSink) -> Vec<Lit> {
     debug_assert_eq!(t.len(), f.len());
-    t.iter()
-        .zip(f.iter())
-        .map(|(&ti, &fi)| BvBlaster::mk_ite(c, ti, fi, true_lit, sink))
-        .collect()
+    t.iter().zip(f.iter()).map(|(&ti, &fi)| BvBlaster::mk_ite(c, ti, fi, true_lit, sink)).collect()
 }
 
 fn zext(bits: &[Lit], out_w: usize, true_lit: Lit) -> Vec<Lit> {
@@ -919,7 +917,11 @@ fn unpack_fp(
     let exp_ext = zext(&bits[frac_bits..(frac_bits + eb_u)], ew, true_lit);
     let bias_bv = BvBlaster::const_bits(&BigInt::from_i128(bias as i128), ew as u32, true_lit);
     let norm_exp = bv_sub(&exp_ext, &bias_bv, true_lit, sink);
-    let emin_bv = BvBlaster::const_bits(&mask_bv(&BigInt::from_i128((1 - bias) as i128), ew as u32), ew as u32, true_lit);
+    let emin_bv = BvBlaster::const_bits(
+        &mask_bv(&BigInt::from_i128((1 - bias) as i128), ew as u32),
+        ew as u32,
+        true_lit,
+    );
     let sub_exp = bv_sub(&emin_bv, &norm_shift, true_lit, sink);
     let exp = mk_ite_vec(is_subnormal, &sub_exp, &norm_exp, true_lit, sink);
 
@@ -953,8 +955,11 @@ fn pack_and_round(
     let emax = bias;
 
     // 1. Subnormal shift if `exp < emin`: right-shift `sig_gr` by `emin - exp`, accumulating sticky.
-    let emin_bv =
-        BvBlaster::const_bits(&mask_bv(&BigInt::from_i128(emin as i128), ew as u32), ew as u32, true_lit);
+    let emin_bv = BvBlaster::const_bits(
+        &mask_bv(&BigInt::from_i128(emin as i128), ew as u32),
+        ew as u32,
+        true_lit,
+    );
     let is_sub = BvBlaster::blast_slt(exp, &emin_bv, true_lit, sink);
     let sub_shift_raw = bv_sub(&emin_bv, exp, true_lit, sink);
     let zero_ew = vec![true_lit.not(); ew];
@@ -986,7 +991,8 @@ fn pack_and_round(
     // 3. Increment `main_sig` (width sb + 1 to capture carry-out).
     let main_ext = zext(main_sig, (sb + 1) as usize, true_lit);
     let inc_zero = vec![true_lit.not(); (sb + 1) as usize];
-    let (rounded_ext, _) = BvBlaster::blast_add_carry(&main_ext, &inc_zero, round_up, true_lit, sink);
+    let (rounded_ext, _) =
+        BvBlaster::blast_add_carry(&main_ext, &inc_zero, round_up, true_lit, sink);
 
     let carry_out = rounded_ext[sb as usize]; // == 2^sb (normal overflow into next binade)
     let sub_to_norm = BvBlaster::mk_and(is_sub, rounded_ext[frac_bits], true_lit, sink);
@@ -1250,7 +1256,8 @@ pub fn blast_fp_unary(
 
             // Re-normalize `rounded_int` (width sb + 1) back to FP!
             let (norm_int, norm_sh) = normalize_left(&rounded_int, ew, true_lit, sink);
-            let sb_bv = BvBlaster::const_bits(&BigInt::from_i128(in_sb as i128), ew as u32, true_lit);
+            let sb_bv =
+                BvBlaster::const_bits(&BigInt::from_i128(in_sb as i128), ew as u32, true_lit);
             let new_exp = bv_sub(&sb_bv, &norm_sh, true_lit, sink);
             // `norm_int` has width sb + 1 with MSB=1 -> pad 1 zero LSB for width sb + 2.
             let mut sig_gr = vec![true_lit.not()];
@@ -1417,13 +1424,8 @@ pub fn blast_fp_binary(
             let sum_same = bv_add(&big_ext, &sml_aligned, true_lit, sink);
             // For opposite signs, subtract `sml_aligned + sticky` (borrow 1 if `align_sticky`!).
             let sml_inv: Vec<Lit> = sml_aligned.iter().map(|l| l.not()).collect();
-            let (sum_diff, _) = BvBlaster::blast_add_carry(
-                &big_ext,
-                &sml_inv,
-                align_sticky.not(),
-                true_lit,
-                sink,
-            );
+            let (sum_diff, _) =
+                BvBlaster::blast_add_carry(&big_ext, &sml_inv, align_sticky.not(), true_lit, sink);
             let mag_sum = mk_ite_vec(same_sign, &sum_same, &sum_diff, true_lit, sink);
             let sum_is_zero_mag = mk_or_all(&mag_sum, true_lit, sink).not();
             let exact_cancel =
@@ -1438,17 +1440,8 @@ pub fn blast_fp_binary(
             let sig_gr = &norm_sum[1..aw];
             let sticky_all = BvBlaster::mk_or(align_sticky, norm_sum[0], true_lit, sink);
 
-            let finite_packed = pack_and_round(
-                big_sign,
-                &res_exp,
-                sig_gr,
-                sticky_all,
-                rm,
-                eb,
-                sb,
-                true_lit,
-                sink,
-            );
+            let finite_packed =
+                pack_and_round(big_sign, &res_exp, sig_gr, sticky_all, rm, eb, sb, true_lit, sink);
 
             let z_p = BvBlaster::const_bits(&fp_zero(false, eb, sb), w as u32, true_lit);
             let z_n = BvBlaster::const_bits(&fp_zero(true, eb, sb), w as u32, true_lit);
@@ -1525,17 +1518,8 @@ pub fn blast_fp_binary(
             let sig_gr = mk_ite_vec(hi_set, &sig_hi, &sig_lo, true_lit, sink);
             let sticky_in = BvBlaster::mk_ite(hi_set, sticky_hi, sticky_lo, true_lit, sink);
 
-            let finite_res = pack_and_round(
-                res_sign,
-                &res_exp,
-                &sig_gr,
-                sticky_in,
-                rm,
-                eb,
-                sb,
-                true_lit,
-                sink,
-            );
+            let finite_res =
+                pack_and_round(res_sign, &res_exp, &sig_gr, sticky_in, rm, eb, sb, true_lit, sink);
 
             let nan_bv = BvBlaster::const_bits(&fp_canonical_nan(eb, sb), w as u32, true_lit);
             let inf_p = BvBlaster::const_bits(&fp_inf(false, eb, sb), w as u32, true_lit);
@@ -1597,17 +1581,8 @@ pub fn blast_fp_binary(
             let sticky_hi = BvBlaster::mk_or(rem_sticky, q_bits[0], true_lit, sink);
             let sticky_in = BvBlaster::mk_ite(hi_set, sticky_hi, rem_sticky, true_lit, sink);
 
-            let finite_res = pack_and_round(
-                res_sign,
-                &res_exp,
-                &sig_gr,
-                sticky_in,
-                rm,
-                eb,
-                sb,
-                true_lit,
-                sink,
-            );
+            let finite_res =
+                pack_and_round(res_sign, &res_exp, &sig_gr, sticky_in, rm, eb, sb, true_lit, sink);
 
             let nan_bv = BvBlaster::const_bits(&fp_canonical_nan(eb, sb), w as u32, true_lit);
             let inf_p = BvBlaster::const_bits(&fp_inf(false, eb, sb), w as u32, true_lit);
@@ -1643,11 +1618,8 @@ pub fn blast_bv_to_fp(
     let w_fp = (eb + sb) as usize;
     if let Some(cbv) = try_const_bits(bv, true_lit) {
         let bv_w = bv.len() as u32;
-        let val = if signed && bv_w > 0 && cbv.bit(bv_w - 1) {
-            cbv.sub_ref(&pow2(bv_w))
-        } else {
-            cbv
-        };
+        let val =
+            if signed && bv_w > 0 && cbv.bit(bv_w - 1) { cbv.sub_ref(&pow2(bv_w)) } else { cbv };
         let res = round_exact_rat_to_fp(&BigRat::from_bigint(val), false, eb, sb, rm);
         return BvBlaster::const_bits(&res, w_fp as u32, true_lit);
     }
@@ -1661,7 +1633,8 @@ pub fn blast_bv_to_fp(
 
     let ew = (eb + 4).max(12) as usize;
     let (norm_mag, norm_sh) = normalize_left(&mag, ew, true_lit, sink);
-    let top_exp = BvBlaster::const_bits(&BigInt::from_i128((mag_w - 1) as i128), ew as u32, true_lit);
+    let top_exp =
+        BvBlaster::const_bits(&BigInt::from_i128((mag_w - 1) as i128), ew as u32, true_lit);
     let exp = bv_sub(&top_exp, &norm_sh, true_lit, sink);
 
     let target_len = (sb + 2) as usize;

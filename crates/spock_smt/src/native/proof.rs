@@ -639,7 +639,8 @@ impl ProofTrace {
             .collect();
         rup_steps.push(Vec::new());
 
-        let trimmed = ProofTrace { num_vars: self.num_vars, original_clauses, theory_lemmas, rup_steps };
+        let trimmed =
+            ProofTrace { num_vars: self.num_vars, original_clauses, theory_lemmas, rup_steps };
         debug_assert!(trimmed.verify_propositional());
         trimmed
     }

@@ -303,7 +303,9 @@ impl CdclT {
         self.clauses
             .iter()
             .zip(&self.clause_meta)
-            .filter(|(c, m)| m.learnt && !m.deleted && m.lbd <= max_lbd && !c.is_empty() && c.len() <= max_len)
+            .filter(|(c, m)| {
+                m.learnt && !m.deleted && m.lbd <= max_lbd && !c.is_empty() && c.len() <= max_len
+            })
             .map(|(c, _)| c.clone())
             .collect()
     }
@@ -378,12 +380,7 @@ impl CdclT {
         self.watches[lit_idx(active[0])].push(Watch { blocker: active[1], cid });
         self.watches[lit_idx(active[1])].push(Watch { blocker: active[0], cid });
         self.clauses.push(active);
-        self.clause_meta.push(ClauseMeta {
-            learnt: false,
-            deleted: false,
-            lbd: 0,
-            activity: 0.0,
-        });
+        self.clause_meta.push(ClauseMeta { learnt: false, deleted: false, lbd: 0, activity: 0.0 });
     }
 
     // --- Tseitin helpers ---
@@ -581,25 +578,23 @@ impl CdclT {
                 self.backtrack(0, theory);
                 StepOutcome::Done(CdclResult::Unknown(reason))
             }
-            TheoryAction::Conflict(lits, kind) => {
-                match self.inject_lemma(lits, kind, theory) {
-                    LemmaEffect::Unsat => {
-                        self.unsat_at_root = true;
-                        StepOutcome::Done(self.finish_unsat(assumptions))
-                    }
-                    LemmaEffect::Conflict(cid) => {
-                        *conflicts += 1;
-                        if self.decision_level() == 0 {
-                            self.unsat_at_root = true;
-                            return StepOutcome::Done(self.finish_unsat(assumptions));
-                        }
-                        self.handle_conflict(cid, theory);
-                        self.bump_after_conflict(conflicts, restart_limit, restart_idx, theory);
-                        StepOutcome::Continue
-                    }
-                    LemmaEffect::Propagated | LemmaEffect::Added => StepOutcome::Continue,
+            TheoryAction::Conflict(lits, kind) => match self.inject_lemma(lits, kind, theory) {
+                LemmaEffect::Unsat => {
+                    self.unsat_at_root = true;
+                    StepOutcome::Done(self.finish_unsat(assumptions))
                 }
-            }
+                LemmaEffect::Conflict(cid) => {
+                    *conflicts += 1;
+                    if self.decision_level() == 0 {
+                        self.unsat_at_root = true;
+                        return StepOutcome::Done(self.finish_unsat(assumptions));
+                    }
+                    self.handle_conflict(cid, theory);
+                    self.bump_after_conflict(conflicts, restart_limit, restart_idx, theory);
+                    StepOutcome::Continue
+                }
+                LemmaEffect::Propagated | LemmaEffect::Added => StepOutcome::Continue,
+            },
             TheoryAction::Propagate(props) => {
                 let mut did_work = false;
                 for (_lit, clause, kind) in props {
@@ -751,9 +746,7 @@ impl CdclT {
         let removable_conflict = c.len() >= 8
             && matches!(
                 kind,
-                TheoryLemmaKind::Euf
-                    | TheoryLemmaKind::LraFarkas
-                    | TheoryLemmaKind::LiaGcd
+                TheoryLemmaKind::Euf | TheoryLemmaKind::LraFarkas | TheoryLemmaKind::LiaGcd
             );
 
         match (v0, v1) {
@@ -894,9 +887,7 @@ impl CdclT {
         candidates.sort_unstable_by(|&a, &b| {
             let ma = &self.clause_meta[a];
             let mb = &self.clause_meta[b];
-            mb.lbd
-                .cmp(&ma.lbd)
-                .then_with(|| ma.activity.total_cmp(&mb.activity))
+            mb.lbd.cmp(&ma.lbd).then_with(|| ma.activity.total_cmp(&mb.activity))
         });
         let to_remove = candidates.len() / 2;
         for &cid in &candidates[..to_remove] {

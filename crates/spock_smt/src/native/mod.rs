@@ -446,14 +446,15 @@ mod tests {
                 zs.send(cmd).expect("z3 send");
             }
         };
-        let check_both = |n: &mut NativeSession, z: &mut Option<Session>, label: &str| -> CheckSat {
-            let nr = n.check_sat().expect("native check_sat");
-            if let Some(zs) = z.as_mut() {
-                let zr = zs.check_sat().expect("z3 check_sat");
-                assert_eq!(nr, zr, "incremental push/pop mismatch vs Z3 at `{label}`");
-            }
-            nr
-        };
+        let check_both =
+            |n: &mut NativeSession, z: &mut Option<Session>, label: &str| -> CheckSat {
+                let nr = n.check_sat().expect("native check_sat");
+                if let Some(zs) = z.as_mut() {
+                    let zr = zs.check_sat().expect("z3 check_sat");
+                    assert_eq!(nr, zr, "incremental push/pop mismatch vs Z3 at `{label}`");
+                }
+                nr
+            };
 
         let preamble = r#"
             (declare-datatypes ((RM 0)) (((r1) (r2) (r3))))
@@ -505,7 +506,12 @@ mod tests {
             );
             send_both(&mut native, &mut z3, &scope2);
             let r2 = check_both(&mut native, &mut z3, &format!("round_{round}_scope2"));
-            let expected_r2 = if req_sum <= 20 && add_commit && b <= 10 && req_sum - b >= 0 && req_sum - b <= 10 {
+            let expected_r2 = if req_sum <= 20
+                && add_commit
+                && b <= 10
+                && req_sum - b >= 0
+                && req_sum - b <= 10
+            {
                 CheckSat::Sat
             } else {
                 CheckSat::Unsat
@@ -514,10 +520,7 @@ mod tests {
 
             send_both(&mut native, &mut z3, "(pop 1)\n");
             // Popping scope 2 must restore scope 1's exact satisfiability!
-            assert_eq!(
-                check_both(&mut native, &mut z3, &format!("round_{round}_after_pop2")),
-                r1
-            );
+            assert_eq!(check_both(&mut native, &mut z3, &format!("round_{round}_after_pop2")), r1);
             send_both(&mut native, &mut z3, "(pop 1)\n");
             // Popping scope 1 must restore base satisfiability (no leaked clauses)!
             assert_eq!(
@@ -554,7 +557,10 @@ mod tests {
         let cert = cert::ProofCert::from_trace(digest, &trace);
         assert!(cert.verify(), "trimmed ProofCert must verify");
         let mut cache = cert::CertCache::default();
-        assert!(cache.insert_verified(cert.clone()), "valid ProofCert must be accepted by CertCache");
+        assert!(
+            cache.insert_verified(cert.clone()),
+            "valid ProofCert must be accepted by CertCache"
+        );
         assert!(cache.get(&digest).is_some(), "CertCache lookup must hit");
         let mut tampered = cert;
         tampered.proof.rup_steps.pop();
