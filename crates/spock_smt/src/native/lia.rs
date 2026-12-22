@@ -31,11 +31,7 @@ pub enum ArithCheck {
     NeedIntBranch { var: ArithVar, floor: BigInt, ceil: BigInt },
     /// LRA-consistent, but an integer tableau row yields a Gomory mixed-integer cut:
     /// `(/\ premises) => (sum_i coeffs[i] * x_i >= rhs)`.
-    GomoryCut {
-        premises: Vec<Lit>,
-        terms: Vec<(ArithVar, BigRat)>,
-        rhs: BigRat,
-    },
+    GomoryCut { premises: Vec<Lit>, terms: Vec<(ArithVar, BigRat)>, rhs: BigRat },
 }
 
 #[derive(Debug, Clone)]
@@ -262,11 +258,7 @@ impl LiaSolver {
 
     fn tighten_lower(&self, var: ArithVar, bound: BigRat, strict: bool) -> DeltaRat {
         if self.is_int[var as usize] {
-            let int_b = if strict {
-                bound.floor().add_ref(&BigInt::ONE)
-            } else {
-                bound.ceil()
-            };
+            let int_b = if strict { bound.floor().add_ref(&BigInt::ONE) } else { bound.ceil() };
             DeltaRat::from_rat(BigRat::from_bigint(int_b))
         } else if strict {
             DeltaRat::new(bound, BigRat::ONE)
@@ -277,11 +269,7 @@ impl LiaSolver {
 
     fn tighten_upper(&self, var: ArithVar, bound: BigRat, strict: bool) -> DeltaRat {
         if self.is_int[var as usize] {
-            let int_b = if strict {
-                bound.ceil().sub_ref(&BigInt::ONE)
-            } else {
-                bound.floor()
-            };
+            let int_b = if strict { bound.ceil().sub_ref(&BigInt::ONE) } else { bound.floor() };
             DeltaRat::from_rat(BigRat::from_bigint(int_b))
         } else if strict {
             DeltaRat::new(bound, BigRat::NEG_ONE)
@@ -290,7 +278,13 @@ impl LiaSolver {
         }
     }
 
-    fn assert_lower_delta(&mut self, var: ArithVar, val: DeltaRat, reason: Option<Lit>, level: u32) {
+    fn assert_lower_delta(
+        &mut self,
+        var: ArithVar,
+        val: DeltaRat,
+        reason: Option<Lit>,
+        level: u32,
+    ) {
         if self.pending_conflict.is_some() {
             return;
         }
@@ -330,7 +324,13 @@ impl LiaSolver {
         }
     }
 
-    fn assert_upper_delta(&mut self, var: ArithVar, val: DeltaRat, reason: Option<Lit>, level: u32) {
+    fn assert_upper_delta(
+        &mut self,
+        var: ArithVar,
+        val: DeltaRat,
+        reason: Option<Lit>,
+        level: u32,
+    ) {
         if self.pending_conflict.is_some() {
             return;
         }
@@ -1066,7 +1066,8 @@ impl LiaSolver {
         }
         let inv = a_ij.recip();
         let neg_inv = inv.negate();
-        let mut new_terms: Vec<(ArithVar, BigRat)> = Vec::with_capacity(self.rows[ridx].terms.len());
+        let mut new_terms: Vec<(ArithVar, BigRat)> =
+            Vec::with_capacity(self.rows[ridx].terms.len());
         for (c, coeff) in self.rows[ridx].terms.drain(..) {
             if c != col {
                 new_terms.push((c, coeff.mul_ref(&neg_inv)));
@@ -1167,9 +1168,7 @@ mod tests {
         let model = lia.compute_concrete_model();
         assert!(model[vx as usize] > BigRat::from_i64(1));
         assert!(model[vy as usize] > BigRat::from_i64(1));
-        assert!(
-            model[vx as usize].add_ref(&model[vy as usize]) < BigRat::from_frac_i64(21, 10)
-        );
+        assert!(model[vx as usize].add_ref(&model[vy as usize]) < BigRat::from_frac_i64(21, 10));
     }
 
     #[test]

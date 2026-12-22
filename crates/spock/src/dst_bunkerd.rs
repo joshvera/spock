@@ -76,7 +76,11 @@ impl BunkerdSlice {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        if bytes.is_empty() { Self::empty() } else { Self { ptr: bytes.as_ptr(), len: bytes.len() } }
+        if bytes.is_empty() {
+            Self::empty()
+        } else {
+            Self { ptr: bytes.as_ptr(), len: bytes.len() }
+        }
     }
 
     pub fn from_utf8(s: &str) -> Self {
@@ -282,32 +286,32 @@ impl BunkerdLib {
         }
         #[cfg(not(spock_bunkerd_static))]
         {
-        let candidates = candidate_library_paths();
-        let mut errors = Vec::new();
-        for cand in &candidates {
-            if cand.is_file() {
-                match Self::load_unix(cand) {
-                    Ok(lib) => return Ok(lib),
-                    Err(e) => errors.push(format!("{}: {e}", cand.display())),
+            let candidates = candidate_library_paths();
+            let mut errors = Vec::new();
+            for cand in &candidates {
+                if cand.is_file() {
+                    match Self::load_unix(cand) {
+                        Ok(lib) => return Ok(lib),
+                        Err(e) => errors.push(format!("{}: {e}", cand.display())),
+                    }
                 }
             }
-        }
-        // Final fallback: let the OS dynamic loader search DYLD_LIBRARY_PATH / LD_LIBRARY_PATH.
-        let bare = PathBuf::from(dylib_filename());
-        match Self::load_unix(&bare) {
-            Ok(lib) => Ok(lib),
-            Err(e) => {
-                errors.push(format!("{}: {e}", bare.display()));
-                Err(format!(
-                    "failed to load `{}` (ABI v{BUNKERD_BUN_ABI_VERSION_MIN}+) for `runtime = bunkerd`.\n\
+            // Final fallback: let the OS dynamic loader search DYLD_LIBRARY_PATH / LD_LIBRARY_PATH.
+            let bare = PathBuf::from(dylib_filename());
+            match Self::load_unix(&bare) {
+                Ok(lib) => Ok(lib),
+                Err(e) => {
+                    errors.push(format!("{}: {e}", bare.display()));
+                    Err(format!(
+                        "failed to load `{}` (ABI v{BUNKERD_BUN_ABI_VERSION_MIN}+) for `runtime = bunkerd`.\n\
                      Set `SPOCK_BUNKERD_LIB=/path/to/{}` or install it into `~/.spock/lib/`.\n\
                      Tried:\n  - {}",
-                    dylib_filename(),
-                    dylib_filename(),
-                    errors.join("\n  - ")
-                ))
+                        dylib_filename(),
+                        dylib_filename(),
+                        errors.join("\n  - ")
+                    ))
+                }
             }
-        }
         }
     }
 
@@ -436,10 +440,15 @@ fn candidate_library_paths() -> Vec<PathBuf> {
         let h = PathBuf::from(home);
         out.push(h.join(".spock/lib").join(lib));
         out.push(h.join(".cache/spock/lib").join(lib));
-        out.push(h.join("Developer/github.com/leostera/bunkerd/main/third_party/bun-engine/lib").join(lib));
         out.push(
-            h.join("Developer/github.com/leostera/bunkerd/feat-bun-engine/third_party/bun-engine/lib")
+            h.join("Developer/github.com/leostera/bunkerd/main/third_party/bun-engine/lib")
                 .join(lib),
+        );
+        out.push(
+            h.join(
+                "Developer/github.com/leostera/bunkerd/feat-bun-engine/third_party/bun-engine/lib",
+            )
+            .join(lib),
         );
     }
 
@@ -564,7 +573,11 @@ impl<'lib> BunkerdWorld<'lib> {
                 BunkerdWorkerConfig {
                     service_name: BunkerdSlice::from_utf8(&w.service_name),
                     compatibility_date: BunkerdSlice::from_utf8(&w.compatibility_date),
-                    compatibility_flags: if flags.is_empty() { ptr::null() } else { flags.as_ptr() },
+                    compatibility_flags: if flags.is_empty() {
+                        ptr::null()
+                    } else {
+                        flags.as_ptr()
+                    },
                     compatibility_flags_len: flags.len(),
                     modules: if mods.is_empty() { ptr::null() } else { mods.as_ptr() },
                     modules_len: mods.len(),
@@ -817,24 +830,20 @@ pub fn load_world_spec(
         let raw = fs::read_to_string(&entry_path).map_err(|e| {
             format!("failed reading bunkerd manifest `{}`: {e}", entry_path.display())
         })?;
-        let manifest: ManifestJson = serde_json::from_str(&raw).map_err(|e| {
-            format!("invalid bunkerd manifest `{}`: {e}", entry_path.display())
-        })?;
+        let manifest: ManifestJson = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid bunkerd manifest `{}`: {e}", entry_path.display()))?;
         let base_dir = entry_path.parent().unwrap_or(project_dir);
         let default_compat =
             manifest.compatibility_date.as_deref().unwrap_or(DEFAULT_COMPAT_DATE).to_owned();
 
-        let mut workers = Vec::with_capacity(manifest.workers.len() + usize::from(driver.is_some()));
+        let mut workers =
+            Vec::with_capacity(manifest.workers.len() + usize::from(driver.is_some()));
         for w in manifest.workers {
             let mut mods = Vec::with_capacity(w.modules.len());
             for m in w.modules {
                 let mp = resolve_rel(base_dir, &m.path);
                 let content = fs::read(&mp).map_err(|e| {
-                    format!(
-                        "failed reading module `{}` for worker `{}`: {e}",
-                        mp.display(),
-                        w.name
-                    )
+                    format!("failed reading module `{}` for worker `{}`: {e}", mp.display(), w.name)
                 })?;
                 let kind = infer_module_kind(&mp, m.kind.as_deref())?;
                 let name = m.name.unwrap_or_else(|| {
@@ -891,7 +900,10 @@ pub fn load_world_spec(
         }
 
         if workers.is_empty() {
-            return Err(format!("bunkerd manifest `{}` defines zero workers", entry_path.display()));
+            return Err(format!(
+                "bunkerd manifest `{}` defines zero workers",
+                entry_path.display()
+            ));
         }
 
         return Ok(WorldSpec {
@@ -982,8 +994,7 @@ impl BunkerdSeedRunner {
         steps: u64,
         faults: &BTreeMap<&'static str, u8>,
     ) -> Result<String, String> {
-        let faults_json =
-            serde_json::to_string(faults).unwrap_or_else(|_| "{}".to_owned());
+        let faults_json = serde_json::to_string(faults).unwrap_or_else(|_| "{}".to_owned());
         let lib = BunkerdLib::global()?;
         match self.world.as_mut() {
             None => {
@@ -1019,8 +1030,16 @@ mod tests {
     fn load_world_spec_single_file_and_app_driver_and_manifest() {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::write(dir.path().join("sim.ts"), "export default { run() {} }").unwrap();
-        fs::write(dir.path().join("worker.ts"), "export default { fetch() { return new Response('ok'); } }").unwrap();
-        fs::write(dir.path().join("driver.ts"), "export default { async run(app) { await app.fetch('http://app/'); } }").unwrap();
+        fs::write(
+            dir.path().join("worker.ts"),
+            "export default { fetch() { return new Response('ok'); } }",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("driver.ts"),
+            "export default { async run(app) { await app.fetch('http://app/'); } }",
+        )
+        .unwrap();
 
         // 1. Single-file driver
         let s1 = load_world_spec(dir.path(), "sim.ts", None).expect("single");

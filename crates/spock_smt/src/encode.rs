@@ -4915,10 +4915,8 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     }
                     _ => ("Int".to_owned(), if b == Builtin::Min { "<=" } else { ">=" }),
                 };
-                let m = self.emit_skolem(
-                    if b == Builtin::Min { "min" } else { "max" },
-                    el_sort.clone(),
-                );
+                let m = self
+                    .emit_skolem(if b == Builtin::Min { "min" } else { "max" }, el_sort.clone());
                 let w = self.enc.fresh("w");
                 let x = self.enc.fresh("x");
                 // Guard by non-emptiness so `.min()` / `.max()` on an unevaluated short-circuit
@@ -5104,7 +5102,9 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     let neg1 = bv_ty.width.mask();
                     self.emit_eval_check(
                         "fixed-width integer overflow",
-                        format!("(not (and (= {a} (_ bv{min_bits} {w})) (= {b} (_ bv{neg1} {w}))))"),
+                        format!(
+                            "(not (and (= {a} (_ bv{min_bits} {w})) (= {b} (_ bv{neg1} {w}))))"
+                        ),
                     );
                 }
                 let sym = match (dr_op, signed) {

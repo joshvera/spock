@@ -167,11 +167,7 @@ impl BigInt {
                 let mag = v.unsigned_abs();
                 let lo = mag as u32;
                 let hi = (mag >> 32) as u32;
-                if hi == 0 {
-                    LimbView::Inline([lo, 0], 1)
-                } else {
-                    LimbView::Inline([lo, hi], 2)
-                }
+                if hi == 0 { LimbView::Inline([lo, 0], 1) } else { LimbView::Inline([lo, hi], 2) }
             }
             Self::Big { limbs, .. } => LimbView::Slice(limbs),
         }
@@ -296,7 +292,10 @@ impl BigInt {
     /// Greatest common divisor (always non-negative; `gcd(0, 0) == 0`).
     pub fn gcd(&self, rhs: &Self) -> Self {
         if let (Self::Small(a), Self::Small(b)) = (self, rhs) {
-            return Self::from_u128(gcd_u128(u128::from(a.unsigned_abs()), u128::from(b.unsigned_abs())));
+            return Self::from_u128(gcd_u128(
+                u128::from(a.unsigned_abs()),
+                u128::from(b.unsigned_abs()),
+            ));
         }
         let mut a = self.abs();
         let mut b = rhs.abs();
@@ -401,11 +400,7 @@ impl BigInt {
 
     /// Formats as SMT-LIB2 integer literal: non-negative `42`, negative `(- 42)`.
     pub fn to_smt2(&self) -> String {
-        if self.is_neg() {
-            format!("(- {})", self.abs())
-        } else {
-            self.to_string()
-        }
+        if self.is_neg() { format!("(- {})", self.abs()) } else { self.to_string() }
     }
 }
 
@@ -413,10 +408,9 @@ impl PartialEq for BigInt {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Small(a), Self::Small(b)) => a == b,
-            (
-                Self::Big { neg: na, limbs: la },
-                Self::Big { neg: nb, limbs: lb },
-            ) => na == nb && la == lb,
+            (Self::Big { neg: na, limbs: la }, Self::Big { neg: nb, limbs: lb }) => {
+                na == nb && la == lb
+            }
             _ => false,
         }
     }
@@ -801,12 +795,8 @@ impl BigRat {
         if rhs.is_zero() {
             return self.clone();
         }
-        if let (
-            BigInt::Small(an),
-            BigInt::Small(ad),
-            BigInt::Small(bn),
-            BigInt::Small(bd),
-        ) = (&self.num, &self.den, &rhs.num, &rhs.den)
+        if let (BigInt::Small(an), BigInt::Small(ad), BigInt::Small(bn), BigInt::Small(bd)) =
+            (&self.num, &self.den, &rhs.num, &rhs.den)
         {
             if *ad == *bd {
                 let num = i128::from(*an) + i128::from(*bn);
@@ -815,10 +805,7 @@ impl BigRat {
                 }
                 let den = i128::from(*ad);
                 let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
-                return Self {
-                    num: BigInt::from_i128(num / g),
-                    den: BigInt::from_i128(den / g),
-                };
+                return Self { num: BigInt::from_i128(num / g), den: BigInt::from_i128(den / g) };
             }
             if let (Some(p1), Some(p2), Some(den)) = (
                 i128::from(*an).checked_mul(i128::from(*bd)),
@@ -830,10 +817,7 @@ impl BigRat {
                     return Self::ZERO;
                 }
                 let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
-                return Self {
-                    num: BigInt::from_i128(num / g),
-                    den: BigInt::from_i128(den / g),
-                };
+                return Self { num: BigInt::from_i128(num / g), den: BigInt::from_i128(den / g) };
             }
         }
         let num = self.num.mul_ref(&rhs.den).add_ref(&rhs.num.mul_ref(&self.den));
@@ -858,12 +842,8 @@ impl BigRat {
         if rhs.is_one() {
             return self.clone();
         }
-        if let (
-            BigInt::Small(an),
-            BigInt::Small(ad),
-            BigInt::Small(bn),
-            BigInt::Small(bd),
-        ) = (&self.num, &self.den, &rhs.num, &rhs.den)
+        if let (BigInt::Small(an), BigInt::Small(ad), BigInt::Small(bn), BigInt::Small(bd)) =
+            (&self.num, &self.den, &rhs.num, &rhs.den)
         {
             let g1 = gcd_u128(u128::from(an.unsigned_abs()), u128::from(bd.unsigned_abs())) as i128;
             let g2 = gcd_u128(u128::from(bn.unsigned_abs()), u128::from(ad.unsigned_abs())) as i128;
@@ -927,12 +907,8 @@ impl Ord for BigRat {
         if self.den == other.den {
             return self.num.cmp(&other.num);
         }
-        if let (
-            BigInt::Small(an),
-            BigInt::Small(ad),
-            BigInt::Small(bn),
-            BigInt::Small(bd),
-        ) = (&self.num, &self.den, &other.num, &other.den)
+        if let (BigInt::Small(an), BigInt::Small(ad), BigInt::Small(bn), BigInt::Small(bd)) =
+            (&self.num, &self.den, &other.num, &other.den)
             && let (Some(lhs), Some(rhs)) = (
                 i128::from(*an).checked_mul(i128::from(*bd)),
                 i128::from(*bn).checked_mul(i128::from(*ad)),
