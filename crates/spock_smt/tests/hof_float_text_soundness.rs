@@ -528,12 +528,12 @@ model m { init = State::init; next = State::next; invariants = [State::ok]; dead
     let p = load(src);
     let pr = prove(&p, &ProveOptions::default());
     assert!(
-        matches!(pr.outcome, ProveOutcome::Unsupported { .. }),
-        "expected clean Unsupported for f8 in prove, got {pr:?}"
+        matches!(pr.outcome, ProveOutcome::Error { .. }),
+        "expected clean Error for f8 in prove, got {pr:?}"
     );
     let sr = check_symbolic(&p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
     assert!(
-        matches!(sr.outcome, SymbolicOutcome::Unsupported { .. }),
-        "expected clean Unsupported for f8 in check_symbolic, got {sr:?}"
+        matches!(sr.outcome, SymbolicOutcome::Error { .. }),
+        "expected clean Error for f8 in check_symbolic, got {sr:?}"
     );
 }
