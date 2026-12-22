@@ -26,6 +26,13 @@ fn check_parity(name: &str, src: &str, expect_gpu_direct: bool) {
                     );
                 }
             }
+            // Without a GPU, as on hosted CI runners, only the packed CPU half can run.
+            GpuCheckResult::Ineligible(why)
+                if backend == Backend::Auto
+                    && why.reason.contains("no NVIDIA CUDA driver installed") =>
+            {
+                eprintln!("{name}: GPU half not run: {why}");
+            }
             GpuCheckResult::Ineligible(why) => {
                 // Only initial-state failures are decided during seeding before GPU dispatch.
                 assert!(
