@@ -401,6 +401,12 @@ impl<'p> Encoder<'p> {
     }
 
     fn run(mut self) -> Result<Encoded<'p>, EncodeError> {
+        if self.p.tys.iter().any(|t| matches!(t, Type::Float(spock_ir::float::FloatType::F8))) {
+            return Err(EncodeError::new(
+                "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
+                None,
+            ));
+        }
         self.preamble.push_str("(set-logic ALL)\n");
         // Helper for Rust-semantics truncating division & remainder (toward zero).
         self.preamble.push_str(
@@ -2086,7 +2092,15 @@ impl<'p> Encoder<'p> {
             Pattern::Int(n) => format!("(= {scr} {})", smt_int(*n)),
             Pattern::Char(c) => format!("(= {scr} {})", *c as u32),
             Pattern::Str(s) => format!("(= {scr} {})", smt_string_checked(s, None)?),
-            Pattern::Float(v) => format!("(= {scr} {})", smt_float(*v)),
+            Pattern::Float(v) => {
+                if v.ty == spock_ir::float::FloatType::F8 {
+                    return Err(EncodeError::new(
+                        "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
+                        None,
+                    ));
+                }
+                format!("(= {scr} {})", smt_float(*v))
+            }
             Pattern::Rational(r) => format!("(= {scr} {})", smt_rational(*r)),
             Pattern::Atom(tid, a) => format!("(= {scr} T_{}_a{a})", tid.0),
             Pattern::Ctor(tid, ci, pats) => {

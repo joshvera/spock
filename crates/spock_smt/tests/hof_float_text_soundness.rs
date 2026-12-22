@@ -508,3 +508,32 @@ model m { init = State::init; next = State::next; invariants = [State::small]; d
         assert_eq!(trace.len(), 3, "{s:?}: expected 3-step trace (1.5 -> 3.0 -> 6.0)");
     }
 }
+
+#[test]
+fn f8_is_cleanly_rejected_before_smt_sort_emission() {
+    let src = r#"
+struct State { x: f8, pair: (f8, Bool) }
+impl State {
+    action init() -> State { State { x: 1.0f8, pair: (1.0f8, true) } }
+    action next(self) -> State {
+        match self.x {
+            1.0f8 => State { x: 2.0f8, pair: (2.0f8, false) },
+            _ => self,
+        }
+    }
+    fn ok(self) -> Bool { self.pair.1 || !self.pair.1 }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#;
+    let p = load(src);
+    let pr = prove(&p, &ProveOptions::default());
+    assert!(
+        matches!(pr.outcome, ProveOutcome::Unsupported { .. }),
+        "expected clean Unsupported for f8 in prove, got {pr:?}"
+    );
+    let sr = check_symbolic(&p, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+    assert!(
+        matches!(sr.outcome, SymbolicOutcome::Unsupported { .. }),
+        "expected clean Unsupported for f8 in check_symbolic, got {sr:?}"
+    );
+}
