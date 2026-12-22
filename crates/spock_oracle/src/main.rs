@@ -30,6 +30,7 @@
 mod answer;
 mod everystate;
 mod parity;
+mod raw;
 mod smt;
 mod tla;
 mod tlc;
@@ -167,8 +168,8 @@ struct Cli {
     /// (skips explicit `spock check`).
     #[arg(long)]
     smt_only: bool,
-    /// SMT solver for `--smt` / `--smt-only` (`z3` or `cvc5`).
-    #[arg(long, value_name = "SOLVER", default_value = "z3")]
+    /// SMT solver for `--smt` / `--smt-only` (`native`, `z3`, or `cvc5`).
+    #[arg(long, value_name = "SOLVER", default_value = "native")]
     smt_solver: String,
     /// Bounded symbolic depth for `--smt` / `--smt-only`.
     #[arg(long, value_name = "N", default_value_t = 6)]
@@ -528,6 +529,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 fn run_spock(spock: &Path, workers: usize, pair: &Pair) -> Answer {
     let output = std::process::Command::new(spock)
         .arg("check")
+        .args(raw::args(spock))
         .arg(&pair.spock)
         .args(["--model", &pair.model, "--json", "--workers"])
         .arg(workers.to_string())

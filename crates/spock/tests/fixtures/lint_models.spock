@@ -1,0 +1,17 @@
+// In `small`, `self.n < MAX` stops `inc` at 2, so `self.n < 3` never alone refuses it; in
+// `big` it is the require that keeps `low`. Deleting it is checked in both models.
+const MAX: Int;
+struct State { n: 0..=9 }
+impl State {
+    action init() -> State { State { n: 0 } }
+    action inc(self) -> State {
+        require self.n < MAX;
+        require self.n < 3;
+        Self { ..self, n: self.n + 1 }
+    }
+    action reset(self) -> State { require self.n > 0; Self { ..self, n: 0 } }
+    action next(self) -> State { any { self.inc(), self.reset() } }
+    fn low(self) -> Bool { self.n <= 3 }
+}
+model small { const MAX = 2; init = State::init; next = State::next; deadlock = false; invariants = [State::low]; }
+model big { const MAX = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::low]; }

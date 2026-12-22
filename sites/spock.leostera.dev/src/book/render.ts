@@ -7,6 +7,7 @@
  */
 import { esc } from '../html.ts';
 import { paint } from '../sessions.ts';
+import { topbar } from '../ui.ts';
 import { CHAPTERS } from './chapters/index.ts';
 import type { Block, Chapter, CodeBlock, QaFrame } from './types.ts';
 
@@ -64,12 +65,15 @@ function shell(opts: {
 <meta name="description" content="${esc(opts.description)}">
 <meta property="og:title" content="${esc(opts.title)}">
 <meta property="og:description" content="${esc(opts.description)}">
-<link rel="icon" type="image/svg+xml" href="/spock.svg">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="preload" href="/fonts/bricolage.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/site.css">
 <link rel="stylesheet" href="/book.css">
 <script src="/book.js" defer></script>
 <title>${esc(opts.title)}</title>
 </head>
 <body ${attrs}>
+${topbar('learn')}
 <div class="draft-ribbon"><span>DRAFT</span></div>
 <main class="book">
 ${opts.body}
@@ -107,9 +111,9 @@ function renderBlock(block: Block): string {
   }
   if (block.kind === 'example') {
     const path = esc(block.filename);
-    const commands = block.checks.map(({ model }) => `spock check ${block.filename} --model ${model}`);
+    const commands = block.checks.map(({ model }) => `spock check ${block.filename} --model ${model} --ignore-expect`);
     return `<section class="interlude">
-  <p>With a Spock binary built from main (not v0.12), run these checks from the repository root against <a href="https://github.com/leostera/spock/blob/main/${path}"><code>${path}</code></a>:</p>
+  <p>With Spock 0.18.0, use raw actual-outcome reports for these teaching checks, rather than grading the model's regression expectation. Run from the repository root against <a href="https://github.com/leostera/spock/blob/v0.18.0/${path}"><code>${path}</code></a>:</p>
   ${codeBlock({ look: 'terminal', text: commands.join('\n') })}
 </section>`;
   }
@@ -188,7 +192,8 @@ export function bookCover(): string {
   </section>
 
   <section class="contents" aria-labelledby="contents-heading">
-    <p>Chapters 9–12 use features on <a href="https://github.com/leostera/spock/tree/main">Spock’s main branch</a>, not in the v0.12 release. Run their examples with a Spock binary built from that checkout, from its repository root.</p>
+    <p>This draft targets <a href="https://github.com/leostera/spock/tree/v0.18.0">Spock 0.18.0</a>: <code>exists</code> for Boolean questions, the <code>Nat</code> type, rooted imports, <code>fn(...)</code> closures, and <code>spock check</code> and <code>spock prove</code> grading each model against its <code>expect</code>. Run the chapters with the 0.18.0 CLI and matching examples; the <a href="https://github.com/leostera/spock/blob/v0.18.0/docs/migration.md">migration guide</a> lists what changed since 0.13.0.</p>
+    <p>Start a project with <code>spock init</code>, then put models in <code>./spec</code> and run <code>spock</code>. The <a href="/install.md">install guide</a> covers formatting, project defaults, editor support, linting and testing; the <a href="https://github.com/leostera/spock/tree/v0.18.0/plugins">ten test-runner demos</a> show how to check independently observed implementation traces.</p>
     <h2 id="contents-heading">Contents</h2>
     <ol class="toc">
       ${rows}

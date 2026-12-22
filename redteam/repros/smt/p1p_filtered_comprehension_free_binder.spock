@@ -26,7 +26,7 @@ impl State {
     fn no_outer_filter(self) -> Bool { { x for x in { y for y in self.t if 10 / y > 0 } } <= self.t }
     fn plain_filter(self) -> Bool { { x for x in self.t if 10 / x > 0 } <= self.t }
     fn q_all_div(self) -> Bool { all x in { y for y in self.t if 10 / y > 0 } { x > 0 } }
-    fn q_any_div(self) -> Bool { any x in { y for y in self.t if 10 / y > 0 } { x > 0 } }
+    fn q_any_div(self) -> Bool { exists x in { y for y in self.t if 10 / y > 0 } { x > 0 } }
     fn q_all_key(self) -> Bool { all x in { y for y in self.t if self.m[y] } { x > 0 } }
     fn q_map_div(self) -> Bool { { x -> 1 for x in { y for y in self.t if 10 / y > 0 } }.keys() <= self.t }
     action act_all(self) -> State { require all x in { y for y in self.t if 10 / y > 0 } { x > 0 }; self }

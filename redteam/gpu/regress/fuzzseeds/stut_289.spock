@@ -25,7 +25,7 @@ impl State {
         Self { ..self, f1: self.f1, f2: (self.f0 != self.f0) }
     }
     action next(self) -> State { any { self.a0(), self.a1(), any n: Node { self.a2(n) } } }
-    fn inv0(self) -> Bool { !(((self.f2 || false) || (true && self.f2)) && true && !(any n: Node { false })) }
+    fn inv0(self) -> Bool { !(((self.f2 || false) || (true && self.f2)) && true && !(exists n: Node { false })) }
     fn sp0(self, next: State) -> Bool { (next == self) || ((self.f0 != (if self.f0.is_empty() { (if next.f2 { (self.f0 | {2}) } else { (if true { {0} } else { self.f0 }) }) } else { (if next.f2 { ({} - self.f0) } else { self.f0 }) }))) }
 }
 

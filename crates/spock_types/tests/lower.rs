@@ -1,7 +1,7 @@
 //! Lowering every spec in `specs/`, and what the checker rejects.
 
 use spock_ir::{Step, Temporal, TypeDefKind};
-use spock_types::{load, models};
+use spock_types::{load, load_abstract, models};
 
 fn specs() -> Vec<(String, String)> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs");
@@ -22,7 +22,16 @@ fn every_model_of_every_spec_lowers() {
         let file = spock_syntax::parse(&source).unwrap();
         for model in models(&file) {
             if let Err(e) = load(&path, &source, Some(&model)) {
-                panic!("{}", e.render(&path, &source));
+                let rendered = e.render(&path, &source);
+                if rendered.contains("leaves constant ") && rendered.contains(" unbound:") {
+                    if let Err(abs_err) = load_abstract(&path, &source, Some(&model)) {
+                        let msgs: Vec<String> =
+                            abs_err.iter().map(|d| d.render(&path, &source)).collect();
+                        panic!("{}", msgs.join("\n"));
+                    }
+                } else {
+                    panic!("{rendered}");
+                }
             }
         }
     }
@@ -131,12 +140,14 @@ fn well_typed_constructs_lower() {
                 any p: Proc { any { self.start(p), { require self.n > 5; self } } }
             }
             fn progress() -> Temporal {
-                all p: Proc { leads_to(|s: State| s.pc[p] != Idle, |s: State| s.pc[p] == Idle) }
+                all p: Proc {
+                    leads_to(fn(s: State) { s.pc[p] != Idle }, fn(s: State) { s.pc[p] == Idle })
+                }
             }
         }",
         "invariants = [State::bounded];
          properties = [State::progress];
-         fairness = [all p: Proc { weakly_fair(|s: State| s.start(p)) }, strongly_fair(State::step)];
+         fairness = [all p: Proc { weakly_fair(fn(s: State) { s.start(p) }) }, strongly_fair(State::step)];
          symmetry = [Proc];",
     );
     ok(
@@ -198,7 +209,7 @@ fn well_typed_constructs_lower() {
     ok(
         "impl State {
             fn somebody_busy() -> Temporal {
-                always(eventually(|s: State| any p: Proc { s.pc[p] != Idle }))
+                always(eventually(fn(s: State) { exists p: Proc { s.pc[p] != Idle } }))
             }
         }",
         "properties = [State::somebody_busy];",
@@ -341,7 +352,7 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(
         error(
-            "impl State { fn f() -> Temporal { all (p, q) in {(1, 2)} { always(|s: State| s.n < p + q) } } }",
+            "impl State { fn f() -> Temporal { all (p, q) in {(1, 2)} { always(fn(s: State) { s.n < p + q }) } } }",
             "properties = [State::f];"
         ),
         "a formula's binder is a name"
@@ -457,10 +468,17 @@ fn errors_say_what_is_wrong() {
     );
     assert_eq!(
         error(
-            "impl State { fn f() -> Temporal { eventually(|s: State| { s.n > 0 }) } }",
+            "impl State { fn f() -> Temporal { eventually(fn(s: State) { { s.n > 0 } }) } }",
             "properties = [State::f];"
         ),
         "expected `Bool`, found `Set<Bool>`: braces around one value make a set; group with parentheses"
+    );
+    assert_eq!(
+        error(
+            "impl State { fn f() -> Temporal { eventually(|s: State| s.n > 0) } }",
+            "properties = [State::f];"
+        ),
+        "`|...|` closure syntax was replaced by `fn(...) { ... }`; run `spock fmt` to migrate automatically"
     );
     assert_eq!(
         error("", "colour = 3;"),
@@ -564,7 +582,7 @@ fn a_step_predicate_needs_always_or_eventually_around_it() {
         "State::moves",
         "!State::moves",
         "State::moves ==> always(State::small)",
-        "all p: Proc { |s: State, t: State| s.pc[p] != t.pc[p] }",
+        "all p: Proc { fn(s: State, t: State) { s.pc[p] != t.pc[p] } }",
         "State::moving() && eventually(State::small)",
     ] {
         assert_eq!(error(&source(formula), "properties = [State::f];"), message, "{formula}");
@@ -576,7 +594,7 @@ fn a_step_predicate_needs_always_or_eventually_around_it() {
         "always(State::moves ==> eventually(State::small))",
         "leads_to(State::moves, State::small)",
         "always(eventually(State::moving()))",
-        "all p: Proc { always(eventually(|s: State, t: State| s.pc[p] != t.pc[p])) }",
+        "all p: Proc { always(eventually(fn(s: State, t: State) { s.pc[p] != t.pc[p] })) }",
     ] {
         ok(&source(formula), "properties = [State::f];");
     }
@@ -712,10 +730,11 @@ model m { type Node = {a}; init = State::init; next = State::next; }";
         "this file uses a file as counter twice; name one `as` another"
     );
     let (message, file) = error(&format!("type Node;\nuse nowhere;\n{tail}"));
-    assert!(message.starts_with("can't read "), "{message}");
+    assert!(message.starts_with("`use nowhere` names "), "{message}");
+    assert!(message.contains("nowhere.spock, which can't be read: "), "{message}");
     assert_eq!(file, None);
     let (message, file) = error(&format!("type Node;\nuse loop_a;\n{tail}"));
-    assert!(message.contains("uses itself"), "{message}");
+    assert_eq!(message, "`use loop_a` closes a cycle: loop_a -> loop_b -> loop_a");
     assert!(file.unwrap().ends_with("loop_b.spock"));
     // An error in a used file says which file.
     let (message, file) = error(&format!("type Node;\nuse broken;\n{tail}"));
@@ -900,7 +919,7 @@ impl State {
     action next(self) -> State { Self { ..self, x: self.x + 1 } }
     fn small(self) -> Bool { self.x < 3 }
     fn grows(self, next: State) -> Bool { next.x >= self.x }
-    fn done() -> Temporal { eventually(|s: State| s.x == 5) }
+    fn done() -> Temporal { eventually(fn(s: State) { s.x == 5 }) }
 }
 model m {
     const OK = true;
@@ -1352,34 +1371,240 @@ fn deep_type_alias_chain_and_limit() {
 }
 
 #[test]
-fn load_all_with_reads_used_files_from_memory() {
+fn load_entry_reads_used_files_from_memory() {
     use std::collections::HashMap;
     struct MemFiles(HashMap<&'static str, &'static str>);
     impl spock_types::Files for MemFiles {
         fn read(&self, path: &str) -> Result<String, String> {
             self.0.get(path).map(|s| (*s).to_owned()).ok_or_else(|| "not given".into())
         }
+        fn identity(
+            &self,
+            path: &str,
+        ) -> Result<spock_types::FileIdentity, spock_types::FileIdentityError> {
+            Ok(spock_types::FileIdentity::lexical(path))
+        }
     }
+    let load = |a: &str, files: &MemFiles| {
+        let root = spock_types::SourceRoot::infer("mem/a.spock");
+        let entry = spock_types::Entry { path: "mem/a.spock", source: a, root: &root, files };
+        spock_types::load_entry(entry, None, spock_types::Constants::Bound)
+            .map(|loaded| loaded.program)
+    };
 
     let c = "const LIMIT: Int = 2;\n";
     let b = "use c;\nstruct State { x: 0..=c::LIMIT }\nimpl State {\n    action init() -> State { State { x: 0 } }\n    action next(self) -> State { if self.x < c::LIMIT { Self { x: self.x + 1 } } else { self } }\n}\n";
     let a = "use b;\nmodel m { init = b::State::init; next = b::State::next; }\n";
     let files = MemFiles(HashMap::from([("mem/b.spock", b), ("mem/c.spock", c)]));
 
-    let program = spock_types::load_all_with("mem/a.spock", a, None, &files)
-        .expect("transitive in-memory use loads cleanly");
+    let program = load(a, &files).expect("transitive in-memory use loads cleanly");
     assert_eq!(program.validate(), Ok(()));
     assert!(program.files.iter().any(|f| f == "mem/b.spock"));
     assert!(program.files.iter().any(|f| f == "mem/c.spock"));
 
     // Missing file produces the expected diagnostic pointing at the using file.
     let empty = MemFiles(HashMap::new());
-    let errs = spock_types::load_all_with("mem/a.spock", a, None, &empty)
-        .expect_err("missing used file fails");
-    assert_eq!(errs[0].message, "can't read mem/b.spock: not given");
+    let errs = load(a, &empty).expect_err("missing used file fails");
+    assert_eq!(errs[0].message, "`use b` names mem/b.spock, which can't be read: not given");
 
     // Cycle detection still catches mutual use.
     let cyc = MemFiles(HashMap::from([("mem/b.spock", "use a;\n")]));
-    let errs = spock_types::load_all_with("mem/a.spock", a, None, &cyc).expect_err("cycle fails");
-    assert!(errs[0].message.contains("uses itself"), "{}", errs[0].message);
+    let errs = load(a, &cyc).expect_err("cycle fails");
+    assert_eq!(errs[0].message, "`use a` closes a cycle: a -> b -> a");
+}
+
+#[test]
+fn actions_can_return_arbitrary_values_and_tuples() {
+    let source = "
+        type Sent = | Delivered | Lost;
+        struct Net { count: 0..=2 }
+        impl Net {
+            action send(self) -> (Net, Sent) {
+                require self.count < 2;
+                any {
+                    (Self { count: self.count + 1 }, Sent::Delivered),
+                    (self, Sent::Lost),
+                }
+            }
+        }
+        action coin_flip() -> Bool { any { true, false } }
+        struct State { heads: Bool, net: Net }
+        impl State {
+            action init() -> State { State { heads: false, net: Net { count: 0 } } }
+            action next(self) -> State {
+                let h: Bool = coin_flip();
+                let (net2, res) = self.net.send();
+                match res {
+                    Delivered => Self { heads: h, net: net2 },
+                    Lost => Self { ..self, heads: h },
+                }
+            }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }
+    ";
+    let program = spock_types::load("coin.spock", source, Some("m")).expect("lowers");
+    assert_eq!(program.validate(), Ok(()));
+
+    // Model `init` must still return a struct.
+    let bad_init = "
+        action init() -> Bool { any { true, false } }
+        action next(b: Bool) -> Bool { !b }
+        model m { init = init; next = next; }
+    ";
+    let err = spock_types::load("bad.spock", bad_init, Some("m")).unwrap_err();
+    assert_eq!(err.message, "init must return a struct to be init");
+
+    // Non-state action cannot be passed directly to fairness.
+    let bad_fair = "
+        struct State { x: 0..=1 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action flip(self) -> Bool { any { true, false } }
+            action next(self) -> State {
+                let b = self.flip();
+                Self { x: if b { 1 } else { 0 } }
+            }
+        }
+        model m { init = State::init; next = State::next; fairness = [weakly_fair(State::flip)]; }
+    ";
+    let err = spock_types::load("bad_fair.spock", bad_fair, Some("m")).unwrap_err();
+    assert!(err.message.contains("isn't an action"), "got: {}", err.message);
+}
+
+#[test]
+fn quantifying_over_seq_suggests_index_binder() {
+    let src = "
+        struct State { answers: Seq<Int> }
+        impl State {
+            action init() -> State { State { answers: [] } }
+            action next(self) -> State { self }
+            fn has_one(self) -> Bool { exists a in self.answers { a == 1 } }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::has_one]; }
+    ";
+    let err = spock_types::load("seq.spock", src, Some("m")).unwrap_err();
+    assert!(err.message.contains("`in` takes a set"), "got: {}", err.message);
+    assert!(err.message.contains("0..seq.len()"), "got: {}", err.message);
+}
+
+#[test]
+fn deep_use_chain_and_diamond_use_issue_8() {
+    use spock_syntax::{FileIdentity, FileIdentityError, Files};
+    use std::collections::HashMap;
+
+    struct MemFiles(HashMap<String, String>);
+    impl Files for MemFiles {
+        fn read(&self, path: &str) -> Result<String, String> {
+            self.0.get(path).cloned().ok_or_else(|| format!("not found: {path}"))
+        }
+        fn identity(&self, path: &str) -> Result<FileIdentity, FileIdentityError> {
+            if path == "root" || self.0.contains_key(path) {
+                Ok(FileIdentity::lexical(path))
+            } else {
+                Err(FileIdentityError::Canonicalize {
+                    path: std::path::PathBuf::from(path),
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
+                })
+            }
+        }
+    }
+
+    // 1) Diamond `use`: `main` uses `types` and `net`; `net` uses `types`.
+    let mut diamond = HashMap::new();
+    diamond.insert(
+        "root/types.spock".to_owned(),
+        "struct Msg { v: 0..=1 }\nfn flip(m: Msg) -> Msg { Msg { v: 1 - m.v } }\n".to_owned(),
+    );
+    diamond.insert(
+        "root/net.spock".to_owned(),
+        "use types;\nfn send(m: types::Msg) -> types::Msg { types::flip(m) }\n".to_owned(),
+    );
+    let main_src = "
+        use types;
+        use net;
+        struct State { m: types::Msg }
+        impl State {
+            action init() -> State { State { m: types::Msg { v: 0 } } }
+            action next(self) -> State { Self { m: net::send(self.m) } }
+        }
+        model m { init = State::init; next = State::next; }
+    ";
+    diamond.insert("root/main.spock".to_owned(), main_src.to_owned());
+    spock_types::load_all_with("root/main.spock", main_src, Some("m"), &MemFiles(diamond))
+        .expect("diamond use shares parameter-free types");
+
+    // 2) Deep 300-module parameterized `use` chain on a tiny 256 KiB stack (iterative `read_graph`
+    // + bounded prefix length).
+    const DEPTH: usize = 300;
+    let mut chain = HashMap::new();
+    chain.insert(
+        format!("root/m{DEPTH}.spock"),
+        "const K: Int;\nfn val() -> Int { K }\n".to_owned(),
+    );
+    for i in (1..DEPTH).rev() {
+        chain.insert(
+            format!("root/m{i}.spock"),
+            format!(
+                "const K: Int;\nuse m{} {{ const K = K; }}\nfn val() -> Int {{ m{}::val() }}\n",
+                i + 1,
+                i + 1
+            ),
+        );
+    }
+    let entry_src = "
+        use m1 { const K = 1; }
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: m1::val() } }
+            action next(self) -> State { self }
+        }
+        model m { init = State::init; next = State::next; }
+    ";
+    chain.insert("root/entry.spock".to_owned(), entry_src.to_owned());
+
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let program = spock_types::load_all_with(
+                "root/entry.spock",
+                entry_src,
+                Some("m"),
+                &MemFiles(chain),
+            )
+            .expect("300-deep parameterized use chain lowers iteratively");
+            // Prefix length stays bounded instead of growing O(depth^2).
+            let max_const_name = program.consts.iter().map(|c| c.name.len()).max().unwrap_or(0);
+            assert!(
+                max_const_name < 200,
+                "expected bounded prefix length, got max const name len {max_const_name}"
+            );
+        })
+        .expect("spawn thread")
+        .join()
+        .expect("deep use chain succeeded without stack overflow");
+}
+
+#[test]
+fn deep_const_dependency_chain_orders_iteratively_issue_9() {
+    let mut src = String::from("const C0: Int = 0;\n");
+    for i in 1..=600 {
+        src.push_str(&format!("const C{i}: Int = C{} + 1;\n", i - 1));
+    }
+    src.push_str(
+        "struct State { x: Int }\n\
+         impl State {\n\
+             action init() -> State { State { x: C600 } }\n\
+             action next(self) -> State { self }\n\
+         }\n\
+         model m { init = State::init; next = State::next; }\n",
+    );
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            spock_types::load("consts.spock", &src, Some("m"))
+                .expect("600-deep const chain orders iteratively");
+        })
+        .expect("spawn thread")
+        .join()
+        .expect("deep const chain ordered without stack overflow");
 }

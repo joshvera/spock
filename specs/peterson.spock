@@ -56,7 +56,7 @@ impl State {
     // L: Lock's label for each process, and the lock taken while a process is in its
     // critical section or leaving it.
     fn as_lock(self) -> lock::State {
-        let taken = any p: Proc { self.lock_cs(p) };
+        let taken = exists p: Proc { self.lock_cs(p) };
         lock::State {
             pc: { p -> as_lock_pc(self.pc[p]) for p: Proc },
             lock: if taken { 0 } else { 1 },

@@ -37,8 +37,8 @@ impl State {
         Self { ..self, f1: self.f1.update(A, A), f2: self.f2.push(0) }
     }
     action next(self) -> State { any { any n: Node { self.a0(n) }, self.a1(), any n: Node { self.a2(n) } } }
-    fn inv0(self) -> Bool { (any n: Node { !(1 < 1) }) }
-    fn inv1(self) -> Bool { !((any ne: Node { enabled(self.a0(ne)) }) && (self.f1 == self.f1.update(A, A)) && !(self.f0 && self.f0)) }
+    fn inv0(self) -> Bool { (exists n: Node { !(1 < 1) }) }
+    fn inv1(self) -> Bool { !((exists ne: Node { enabled(self.a0(ne)) }) && (self.f1 == self.f1.update(A, A)) && !(self.f0 && self.f0)) }
     fn inv2(self) -> Bool { self.f1.contains_key(if !self.f0 { if false { B } else { C } } else { A }) }
     fn sp0(self, next: State) -> Bool { self.f0 }
     fn c0(self) -> Bool { self.f1.contains_key(B) }

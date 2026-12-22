@@ -172,13 +172,13 @@ function exercise(cwd, env, runner) {
 
 function checkGeneratedTraceTypes(cwd, env) {
   const cli = join(cwd, "node_modules/.bin/spock");
-  const { stdout } = run(cwd, env, cli, ["types", "specs/warehouse.spock", "--model", "warehouse"]);
+  const { stdout } = run(cwd, env, cli, ["x", "types", "specs/warehouse.spock", "--model", "warehouse"]);
   writeFileSync(join(cwd, "generated-trace.ts"), stdout);
   for (const file of ["generated-trace.probe.ts", "tsconfig.trace.json"]) {
     copyFileSync(join(fixture, file), join(cwd, file));
   }
   run(cwd, env, join(cwd, "node_modules/.bin/tsc"), ["--project", "tsconfig.trace.json"]);
-  console.log("  installed spock types: valid observations compile and invalid shapes are rejected");
+  console.log("  installed spock x types: valid observations compile and invalid shapes are rejected");
 }
 
 function checkActionPins(plain, typed, env) {

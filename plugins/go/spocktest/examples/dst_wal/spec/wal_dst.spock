@@ -1,0 +1,119 @@
+// Durable CRC32-framed Go WAL verified inside spock-dst-wasm using spocktest/dst.
+//
+// Exercises VFS power-loss, torn writes, ENOSPC quotas, silent bit-rot + mid-run
+// snapshots, NTP wall-clock backward jumps, and programmable dst.Spy interception.
+
+struct WalState {
+    committed: Int,
+    last_ts: Int,
+    crashes: Int,
+    torn_recovered: Int,
+    enospc_rejected: Int,
+    ntp_jumps: Int,
+    bitrot_detected: Int,
+    spy_blocked: Int,
+}
+
+impl WalState {
+    action init() -> WalState {
+        WalState {
+            committed: 0,
+            last_ts: 0,
+            crashes: 0,
+            torn_recovered: 0,
+            enospc_rejected: 0,
+            ntp_jumps: 0,
+            bitrot_detected: 0,
+            spy_blocked: 0,
+        }
+    }
+
+    action append_ok(self, dt: Int) -> WalState {
+        require dt >= 1 && dt <= 5;
+        WalState {
+            ..self,
+            committed: self.committed + 1,
+            last_ts: self.last_ts + dt,
+        }
+    }
+
+    action append_enospc(self) -> WalState {
+        WalState { ..self, enospc_rejected: self.enospc_rejected + 1 }
+    }
+
+    action append_torn_recover(self) -> WalState {
+        WalState { ..self, torn_recovered: self.torn_recovered + 1 }
+    }
+
+    action append_spy_blocked(self) -> WalState {
+        WalState { ..self, spy_blocked: self.spy_blocked + 1 }
+    }
+
+    action power_loss_recover(self) -> WalState {
+        WalState { ..self, crashes: self.crashes + 1 }
+    }
+
+    action clock_ntp_jump(self) -> WalState {
+        WalState { ..self, ntp_jumps: self.ntp_jumps + 1 }
+    }
+
+    action bitrot_and_restore(self) -> WalState {
+        require self.committed >= 1;
+        WalState { ..self, bitrot_detected: self.bitrot_detected + 1 }
+    }
+
+    action next(self) -> WalState {
+        any {
+            any dt in 1..=5 { self.append_ok(dt) },
+            self.append_enospc(),
+            self.append_torn_recover(),
+            self.append_spy_blocked(),
+            self.power_loss_recover(),
+            self.clock_ntp_jump(),
+            self.bitrot_and_restore(),
+        }
+    }
+
+    fn non_negative(self) -> Bool {
+        self.committed >= 0 && self.last_ts >= 0
+    }
+
+    fn durable_monotonic(self, next: WalState) -> Bool {
+        next.committed >= self.committed
+    }
+
+    fn monotonic_clock(self, next: WalState) -> Bool {
+        next.last_ts >= self.last_ts
+    }
+}
+
+model wal_durable {
+    init = WalState::init;
+    next = WalState::next;
+    invariants = [WalState::non_negative];
+    step_properties = [WalState::durable_monotonic, WalState::monotonic_clock];
+    deadlock = false;
+}
+
+test go_dst_wal {
+    model = wal_durable;
+    mode = dst;
+    runtime = wasm;
+    entry = "build/dst_wal.wasm";
+    seeds = 50;
+    steps = 30;
+    faults = { crash: 20, drop: 15 };
+    coverage = strict;
+}
+
+test go_dst_wal_bug_no_fsync {
+    ..go_dst_wal;
+    args = ["--bug-no-fsync"];
+    expect = diverges;
+}
+
+test go_dst_wal_bug_wall_clock {
+    ..go_dst_wal;
+    args = ["--bug-wall-clock"];
+    expect = diverges;
+}

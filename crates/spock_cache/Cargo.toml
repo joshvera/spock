@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+exclude = ["examples/spock_cache_dst.rs"]
 
 [lints.clippy]
 # The vendored tests `#[expect]` this pedantic lint, as oxc's workspace enables it.
@@ -26,3 +27,4 @@ libc = { workspace = true }
 
 [dev-dependencies]
 quickcheck = { workspace = true }
+spock_trace = { path = "../spock_trace", default-features = false }

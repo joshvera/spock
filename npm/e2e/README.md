@@ -2,6 +2,13 @@
 
 Does a developer who installs Spock in a new TypeScript project see a real test go red when the implementation breaks its spec?
 
+The default registry fixture is a **pinned historical control**, not a test of unreleased
+main. To validate a release candidate, use its exact CLI and matcher tarballs as shown
+below; do not substitute new `Nat`/`exists` specs into an older installed binary. Main's
+suite commands grade `expect`, while trace conformance still checks actual observations.
+The input-pinning helper explicitly requests raw checker exits before accepting a named
+counterexample. See [migration](../../docs/migration.md).
+
 Run the gate from the repository root on macOS or Linux with Node 22.18+ (or a current LTS), npm, Bun 1.4.4, and access to the public npm registry:
 
 ```sh
@@ -27,7 +34,7 @@ npm run test:vitest                     # passes again with the credit returned
 
 **Runtime and declarations are separate checks.** `node npm/e2e/run.mjs --typecheck` also compiles the installed consumer with the [config loaded before the test](consumer/tsconfig.json). The pinned registry `vitest-spock@0.12.0` passes the runtime loop but fails that TypeScript check with TS2339 (`toConformTo` missing). The fix is in the matcher declaration on main. Running a test that strips TypeScript without type-checking would miss this.
 
-The release workflow always runs the runtime and config-first checks before publication. It also runs the candidate's installed `spock types` on the warehouse model and compiles a [trace fixture](consumer/generated-trace.probe.ts) against the generated declarations. Valid observations must compile; an unknown action, wrong arity, transition used as an initializer, unknown field, or wrong field type must not. The pinned v0.12.0 control predates `spock types` and is unchanged.
+The release workflow always runs the runtime and config-first checks before publication. It also runs the candidate's installed `spock x types` on the warehouse model and compiles a [trace fixture](consumer/generated-trace.probe.ts) against the generated declarations. Valid observations must compile; an unknown action, wrong arity, transition used as an initializer, unknown field, or wrong field type must not. The pinned v0.12.0 control predates `spock x types` and is unchanged.
 
 To run the same checks on two exact tarballs:
 

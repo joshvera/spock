@@ -1,219 +1,326 @@
 /**
- * The spock.leostera.dev landing page, one centered column in the family of datafox.leostera.dev:
- * the mark, the name and what spock is, the agent button and the playground, then a walkthrough of verbatim output
- * on a real spec, measured numbers, the trace hooks, and the tables behind the numbers.
+ * The spock.leostera.dev landing page — focused split-hero with animated benchmark chart,
+ * official ecosystem strip, and the end-to-end verification loop.
  */
 import { esc } from './html.ts';
-import { INSTALL_GUIDE_PATH, onboardPrompt } from './onboarding.ts';
-import { EXAMPLES_CATALOGUE, EXAMPLES_VERSION, FEATURE_EXAMPLES, exampleSource } from './preview.ts';
-import { compareCard, gpuTable, gpuVsCpuTable, proveTable } from './results.ts';
-import { GPU_RUN, paintCode, paintTerminal, STEPS } from './sessions.ts';
+import { onboardPrompt } from './onboarding.ts';
+import { heroBenchChart } from './results.ts';
+import { paintTerminal, STEPS } from './sessions.ts';
+import { pageShell } from './ui.ts';
 
-const WALKTHROUGH_VERSION = '0.12.0';
 const AGENTS = ['claude', 'codex', 'opencode', 'pi'];
 
-/** Trace hooks, one per language. Add a language by adding an entry. */
-const HOOKS = [
+interface EcosystemLogo {
+  name: string;
+  logo: string;
+  mono?: boolean;
+}
+
+const WORKS_WITH: EcosystemLogo[] = [
+  { name: 'Vitest', logo: 'vitest.svg' },
+  { name: 'TypeScript', logo: 'typescript.svg' },
+  { name: 'Rust', logo: 'rust.svg', mono: true },
+  { name: 'Cloudflare', logo: 'cloudflare.svg' },
+  { name: 'Go', logo: 'go.svg' },
+  { name: 'pytest', logo: 'pytest.svg' },
+  { name: 'Jest', logo: 'jest.svg' },
+  { name: 'Ruby', logo: 'ruby.svg' },
+  { name: 'Elixir', logo: 'elixir.svg' },
+  { name: 'Erlang', logo: 'erlang.svg' },
+  { name: 'Gleam', logo: 'gleam.svg' },
+  { name: 'Kotlin', logo: 'kotlin.svg' },
+  { name: 'Swift', logo: 'swift.svg' },
+  { name: 'C#', logo: 'csharp.svg' },
+];
+
+function worksWithStrip(): string {
+  const group = WORKS_WITH.map(
+    (item) =>
+      `<span class="works-with-item"><img class="works-with-logo${item.mono ? ' is-mono' : ''}" src="/logos/${item.logo}" width="20" height="20" alt="" loading="lazy"><span>${esc(item.name)}</span></span>`,
+  ).join('\n          ');
+  return `<section class="works-with" aria-label="Works with your toolchain">
+  <div class="container works-with-inner">
+    <span class="works-with-label">WORKS WITH</span>
+    <div class="works-with-viewport">
+      <div class="works-with-track">
+        <div class="works-with-group">
+          ${group}
+        </div>
+        <div class="works-with-group" aria-hidden="true">
+          ${group}
+        </div>
+      </div>
+    </div>
+  </div>
+</section>`;
+}
+
+function onboardBlock(): string {
+  const marks = AGENTS.map((a) => `<img src="/logos/${a}.svg" width="20" height="20" alt="">`).join('');
+  return `<div class="install-block">
+      <div class="hero-actions">
+        <button class="onboard-btn" type="button" data-copy="${esc(onboardPrompt)}" data-toast="Prompt copied — paste it into your agent">
+          <span>Onboard your agent</span>
+          <span class="marks" aria-hidden="true">${marks}</span>
+        </button>
+      </div>
+    </div>`;
+}
+
+function verificationLoop(): string {
+  const items = STEPS.map((s, i) => {
+    const num = String(i + 1).padStart(2, '0');
+    const reversed = i % 2 === 1;
+    const copy = `<div class="guide-copy">
+          <div class="guide-kicker"><span class="guide-num">${num}</span><span class="guide-tag">${esc(s.name)}</span></div>
+          <h3>${esc(s.heading)}</h3>
+          <p>${s.bodyHtml}</p>
+          ${s.link ? `<a class="guide-link" href="${esc(s.link.href)}">${esc(s.link.label)}</a>` : ''}
+        </div>`;
+    const visual = `<div class="guide-art">
+          <figure class="panel terminal guide-terminal${reversed ? ' is-tilted-right' : ' is-tilted-left'}" data-term-animate>
+            <div class="chrome"><i></i><i></i><i></i><span>${esc(s.chrome)}</span><button type="button" class="term-replay" data-term-replay aria-label="Replay ${esc(s.name)} terminal animation">↻ Replay</button></div>
+            <pre tabindex="0">${paintTerminal(s.text)}</pre>
+          </figure>
+        </div>`;
+
+    return `<article class="guide-step${reversed ? ' is-reversed' : ''}" id="loop-step-${esc(s.id)}">
+        ${reversed ? `${visual}\n        ${copy}` : `${copy}\n        ${visual}`}
+      </article>`;
+  }).join('\n      ');
+
+  return `<div class="guide-timeline">
+      ${items}
+    </div>`;
+}
+
+interface CompareCell {
+  readonly mark: 'yes' | 'partial' | 'no';
+  readonly note?: string;
+}
+
+interface CompareRow {
+  readonly feature: string;
+  readonly href?: string;
+  readonly spock: CompareCell;
+  readonly tlaplus: CompareCell;
+  readonly quint: CompareCell;
+  readonly warpspec: CompareCell;
+  readonly everystate: CompareCell;
+  readonly manyan: CompareCell;
+  readonly lemmascript: CompareCell;
+}
+
+const COMPARE_ROWS: readonly CompareRow[] = [
   {
-    id: 'rust',
-    name: 'Rust',
-    file: 'tests/coordinator.rs',
-    lib: 'spock_trace',
-    summary: 'reads tracing, log and OpenTelemetry events in cargo test.',
-    code: `// Cargo.toml
-// [dev-dependencies]
-// spock_trace = { version = "0.13", features = ["tracing"] }
-
-// The coordinator logs each step with plain tracing events:
-tracing::info!(target: "spock", action = "prepare", arg = rm.name());
-
-// cargo test checks the run against the spec when the guard drops:
-const TCOMMIT: spock_trace::Spec<'static> =
-    spock_trace::Spec::new("specs/tcommit.spock", Some("three_rms"));
-
-#[test]
-fn coordinator_follows_spec() {
-    let _guard = TCOMMIT.expect_tracing();
-    Coordinator::new(["r1", "r2", "r3"]).run();
-}`,
+    feature: 'Static type system',
+    href: '/features#types',
+    spock: { mark: 'yes', note: 'typed TLA' },
+    tlaplus: { mark: 'no', note: 'untyped' },
+    quint: { mark: 'yes' },
+    warpspec: { mark: 'no', note: 'TLA+' },
+    everystate: { mark: 'no', note: 'TLA+' },
+    manyan: { mark: 'no', note: 'TLA+' },
+    lemmascript: { mark: 'yes', note: 'TS' },
   },
   {
-    id: 'ts',
-    name: 'TypeScript',
-    file: 'coordinator.test.ts',
-    lib: 'vitest-spock',
-    summary: 'records runs in Vitest, on Node and in Cloudflare Workers.',
-    code: `// npm install -D vitest-spock
-import { expect, test } from "vitest";
-import { createTrace } from "vitest-spock";
-
-test("coordinator follows the spec", async () => {
-  const trace = createTrace({
-    rm_state: { r1: "Working", r2: "Working", r3: "Working" },
-  });
-
-  // The coordinator records each step it takes:
-  const tx = new Coordinator(["r1", "r2", "r3"], {
-    onStep: (action, args) => trace.step(action, args),
-  });
-  await tx.run();
-
-  await expect(trace).toConformTo("specs/tcommit.spock", { model: "three_rms" });
-});`,
+    feature: 'CPU & GPU model checking',
+    href: '/benchmarks',
+    spock: { mark: 'yes', note: 'JIT + Metal/CUDA' },
+    tlaplus: { mark: 'partial', note: 'CPU (JVM)' },
+    quint: { mark: 'partial', note: 'CPU / Apalache' },
+    warpspec: { mark: 'yes', note: 'JIT + Metal' },
+    everystate: { mark: 'partial', note: 'CPU / WASM' },
+    manyan: { mark: 'partial', note: 'CPU (Go + JIT)' },
+    lemmascript: { mark: 'no' },
+  },
+  {
+    feature: 'Linear time (LTL + WF/SF)',
+    href: '/features#ltl',
+    spock: { mark: 'yes' },
+    tlaplus: { mark: 'yes' },
+    quint: { mark: 'partial', note: 'Apalache' },
+    warpspec: { mark: 'partial', note: 'safety' },
+    everystate: { mark: 'yes' },
+    manyan: { mark: 'yes' },
+    lemmascript: { mark: 'no' },
+  },
+  {
+    feature: 'Past time (once, since)',
+    href: '/features#past',
+    spock: { mark: 'yes' },
+    tlaplus: { mark: 'no', note: 'ghost vars' },
+    quint: { mark: 'no' },
+    warpspec: { mark: 'no' },
+    everystate: { mark: 'no' },
+    manyan: { mark: 'no' },
+    lemmascript: { mark: 'no' },
+  },
+  {
+    feature: 'Step-bounded (within(k))',
+    href: '/features#bounded',
+    spock: { mark: 'yes' },
+    tlaplus: { mark: 'no', note: 'ghost vars' },
+    quint: { mark: 'no' },
+    warpspec: { mark: 'no' },
+    everystate: { mark: 'no' },
+    manyan: { mark: 'no' },
+    lemmascript: { mark: 'no' },
+  },
+  {
+    feature: 'Branching time (CTL ∖ X)',
+    href: '/features#branching',
+    spock: { mark: 'yes', note: 'AG EF, AF, EG' },
+    tlaplus: { mark: 'no' },
+    quint: { mark: 'no' },
+    warpspec: { mark: 'no' },
+    everystate: { mark: 'no' },
+    manyan: { mark: 'no' },
+    lemmascript: { mark: 'no' },
+  },
+  {
+    feature: 'Qualitative MDP probability',
+    href: '/features#probability',
+    spock: { mark: 'yes', note: 'random' },
+    tlaplus: { mark: 'no' },
+    quint: { mark: 'no' },
+    warpspec: { mark: 'no' },
+    everystate: { mark: 'no' },
+    manyan: { mark: 'no' },
+    lemmascript: { mark: 'no' },
+  },
+  {
+    feature: 'Unbounded proofs (any N)',
+    href: '/features#proofs',
+    spock: { mark: 'yes', note: 'Built-in EPR + native SMT' },
+    tlaplus: { mark: 'yes', note: 'TLAPM' },
+    quint: { mark: 'partial', note: 'bounded SMT' },
+    warpspec: { mark: 'no' },
+    everystate: { mark: 'no' },
+    manyan: { mark: 'partial', note: 'bounded SMT' },
+    lemmascript: { mark: 'yes', note: 'Dafny / Lean' },
+  },
+  {
+    feature: 'Trace / MBT conformance',
+    href: '/features#engines',
+    spock: { mark: 'yes', note: '10+ langs' },
+    tlaplus: { mark: 'no', note: 'external' },
+    quint: { mark: 'yes', note: 'ITF / MBT' },
+    warpspec: { mark: 'no' },
+    everystate: { mark: 'yes', note: 'conform' },
+    manyan: { mark: 'yes', note: 'trace / MBT' },
+    lemmascript: { mark: 'yes', note: 'TS code' },
+  },
+  {
+    feature: 'Mechanized meta-theory',
+    href: '/research#lean',
+    spock: { mark: 'yes', note: 'Lean 4' },
+    tlaplus: { mark: 'no' },
+    quint: { mark: 'no' },
+    warpspec: { mark: 'no' },
+    everystate: { mark: 'no' },
+    manyan: { mark: 'no' },
+    lemmascript: { mark: 'partial', note: 'Lean target' },
   },
 ];
 
-
-interface Tab {
-  id: string;
-  name: string;
-  summary: string;
+function renderCompareCell(cell: CompareCell, ours = false): string {
+  const sym = cell.mark === 'yes' ? '✓' : cell.mark === 'partial' ? '◐' : '—';
+  const cls = `cmp-cell cmp-${cell.mark}${ours ? ' cmp-ours' : ''}`;
+  const note = cell.note ? `<span class="cmp-note">${esc(cell.note)}</span>` : '';
+  return `<td class="${cls}"><span class="cmp-sym" aria-label="${cell.mark}">${sym}</span>${note}</td>`;
 }
 
-/** A vertical tablist of numbered steps; `prefix` keeps the ids of two lists apart. */
-function steps(prefix: string, label: string, items: Tab[], numbered: boolean): string {
-  const buttons = items
-    .map(
-      (t, i) =>
-        `<button type="button" role="tab" id="${prefix}-tab-${t.id}" aria-controls="${prefix}-${t.id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}">${numbered ? `<span class="n">${i + 1}</span>` : ''}<span><b>${esc(t.name)}</b> ${esc(t.summary)}</span></button>`,
-    )
-    .join('\n        ');
-  return `<div class="steps" role="tablist" aria-orientation="vertical" aria-label="${esc(label)}">
-        ${buttons}
-      </div>`;
-}
+function languageMatrix(): string {
+  const rows = COMPARE_ROWS.map((r) => {
+    const label = r.href
+      ? `<a class="cmp-feat-link" href="${r.href}">${esc(r.feature)}</a>`
+      : esc(r.feature);
+    return `<tr>
+      <th scope="row">${label}</th>
+      ${renderCompareCell(r.spock, true)}
+      ${renderCompareCell(r.tlaplus)}
+      ${renderCompareCell(r.quint)}
+      ${renderCompareCell(r.warpspec)}
+      ${renderCompareCell(r.everystate)}
+      ${renderCompareCell(r.manyan)}
+      ${renderCompareCell(r.lemmascript)}
+    </tr>`;
+  }).join('\n');
 
-function panel(prefix: string, id: string, look: 'terminal' | 'editor', title: string, html: string, first: boolean): string {
-  return `<figure class="panel ${look}" role="tabpanel" id="${prefix}-${id}" aria-labelledby="${prefix}-tab-${id}"${first ? '' : ' hidden'}>
-          <div class="chrome" aria-hidden="true"><i></i><i></i><i></i><span>${esc(title)}</span></div>
-          <pre tabindex="0">${html}</pre>
-        </figure>`;
-}
-
-function walkthrough(): string {
-  const panels = STEPS.map((s, i) => panel('loop', s.id, 'terminal', 'specs/tcommit.spock', paintTerminal(s.text), i === 0)).join('\n        ');
-  return `<div class="turn">
-      ${steps('loop', 'Walkthrough steps', STEPS, true)}
-      <div class="screen">
-        ${panels}
+  return `<section class="band band-tinted" id="compare" aria-labelledby="compare-heading">
+    <div class="container">
+      <div class="band-head">
+        <h2 id="compare-heading">How Spock compares</h2>
+        <p>One typed specification language across temporal, branching, and probabilistic logics — with native CPU/GPU checking, inductive proofs, and live trace conformance. <a class="inline-link" href="/features">Explore all features →</a></p>
       </div>
-    </div>`;
-}
-
-function hooks(): string {
-  const tabs = HOOKS.map((h) => ({ id: h.id, name: h.name, summary: `${h.lib} ${h.summary}` }));
-  const panels = HOOKS.map((h, i) => panel('hook', h.id, 'editor', h.file, paintCode(h.code), i === 0)).join('\n        ');
-  return `<div class="turn">
-      ${steps('hook', 'Language', tabs, false)}
-      <div class="screen">
-        ${panels}
+      <div class="table-card cmp-wrap">
+        <table class="cmp-table">
+          <thead>
+            <tr>
+              <th scope="col">Capability</th>
+              <th scope="col" class="cmp-ours">Spock</th>
+              <th scope="col"><a class="cmp-col-link" href="/compare/tla">TLA+</a></th>
+              <th scope="col"><a class="cmp-col-link" href="/compare/quint">Quint</a></th>
+              <th scope="col"><a class="cmp-col-link" href="/compare/tla">warpspec</a></th>
+              <th scope="col"><a class="cmp-col-link" href="/compare/tla">everystate</a></th>
+              <th scope="col"><a class="cmp-col-link" href="/compare/tla">manyan</a></th>
+              <th scope="col"><a class="cmp-col-link" href="/compare/lemmascript">LemmaScript</a></th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows}
+          </tbody>
+        </table>
       </div>
-    </div>`;
-}
-
-function featureExamples(): string {
-  const examples = FEATURE_EXAMPLES.map(({ topic, question, file, chapter, chapterTitle }) => `
-      <li>
-        <p><strong>${esc(topic)}.</strong> ${esc(question)}</p>
-        <p class="example-links"><a href="${exampleSource(file)}"><code>${esc(file)}</code></a>
-          <span aria-hidden="true"> · </span><a href="${chapter}">Read ${esc(chapterTitle)}</a></p>
-      </li>`).join('');
-  return `
-  <section class="results" aria-labelledby="examples">
-    <h2 id="examples">Five questions to ask of a model</h2>
-    <p>Read the examples online or run them with the Spock ${EXAMPLES_VERSION} CLI. The <a href="/try">browser playground</a> has its own build and example list.</p>
-    <ul class="preview-examples">${examples}
-    </ul>
-    <p><a href="${EXAMPLES_CATALOGUE}">Browse the examples catalogue on GitHub</a></p>
+      <p class="cmp-deep-links">
+        Deep dives:
+        <a class="inline-link" href="/compare/tla">Spock vs TLA+ (TLC, warpspec, everystate, manyan)</a> ·
+        <a class="inline-link" href="/compare/quint">Spock vs Quint</a> ·
+        <a class="inline-link" href="/compare/lemmascript">Spock vs LemmaScript</a>
+      </p>
+    </div>
   </section>`;
 }
 
-function onboardButton(): string {
-  const marks = AGENTS.map((a) => `<img src="/logos/${a}.svg" width="22" height="22" alt="">`).join('');
-  return `<div class="onboard-action">
-      <button class="onboard" type="button" data-copy="${esc(onboardPrompt)}" data-toast="Prompt copied: paste it into your agent">
-        <span>Onboard your agent</span><span class="marks" aria-hidden="true">${marks}</span>
-      </button>
-      <p class="copy-toast" role="status" hidden></p>
-    </div>`;
-}
-
 export function landing(): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#f6f9fa" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0a171b" media="(prefers-color-scheme: dark)">
-<meta name="description" content="Spock is a modern formal specification language for humans and agents. Its typed temporal logic improves on TLA+, and one spec is model checked, proved, and used to check your implementation.">
-<meta property="og:title" content="spock: modern formal specification for humans &amp; agents">
-<meta property="og:description" content="A typed temporal logic that improves on TLA+: exact-state model checking on CPU and GPU, proofs for any N, and trace checking for Rust and TypeScript code.">
-<meta property="og:type" content="website">
-<meta property="og:url" content="https://spock.leostera.dev/">
-<link rel="icon" type="image/svg+xml" href="/spock.svg">
-<link rel="preload" href="/fonts/bricolage.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/site.css">
-<script src="/site.js" defer></script>
-<title>spock: modern formal specification for humans &amp; agents</title>
-</head>
-<body>
-<a class="github-link" href="https://github.com/leostera/spock" aria-label="spock on GitHub" title="spock on GitHub"><img src="/github.svg" width="24" height="24" alt=""></a>
-<div class="page">
-<header class="hero">
-  <img class="mark" src="/spock.svg" width="84" height="84" alt="">
-  <h1 id="title">spock</h1>
-  <p class="tagline">modern formal specification for humans &amp; agents</p>
-  <div class="actions">
-    ${onboardButton()}
-    <span class="actions-or">or <a class="try-link" href="/try">try it in browser</a></span>
+  return pageShell({
+    active: 'home',
+    title: 'spock — a fast formal verification toolkit for agents',
+    ogTitle: 'spock — formal verification for agents & your existing toolchain',
+    description:
+      'Spock is the formal specification and verification toolchain for agents and humans — model check on CPU or GPU, prove invariants for any N, and verify real code inside Vitest, Tear, cargo test, and Tokio Turmoil.',
+    ogDescription:
+      'One typed .spock spec checks your design on CPU and GPU, proves invariants for any N, and holds your implementation to the spec inside Vitest, Tear, cargo test, and Tokio Turmoil.',
+    ogUrl: 'https://spock.leostera.dev/',
+    wrapMain: false,
+    body: `<section class="hero">
+  <div class="container hero-grid">
+    <div class="hero-copy">
+      <h1 id="title">Spock is a <em class="hero-accent">fast</em> formal verification toolkit for agents.</h1>
+      <p class="hero-lede">Modeling language, CPU/GPU model checker, prover, trace verifier, and DST adapters. All in one binary.</p>
+      ${onboardBlock()}
+    </div>
+    <div class="hero-chart-col">
+      ${heroBenchChart()}
+    </div>
   </div>
-</header>
+</section>
+
+${worksWithStrip()}
+
 <main>
-  <section class="results" aria-labelledby="walkthrough">
-    <h2 id="walkthrough">From a draft spec to a proof</h2>
-    <p>TLA+’s two-phase commit, ported to spock with one guard missing. Every panel is verbatim output from spock ${WALKTHROUGH_VERSION}. New to formal specs? <a href="/book">The Little Checker</a> teaches spock from zero.</p>
-    ${walkthrough()}
+  <section class="band" id="loop" aria-labelledby="loop-heading">
+    <div class="container">
+      <div class="band-head">
+        <h2 id="loop-heading">The fastest loop from idea to correct programs</h2>
+        <p>Sketch the spec, catch counterexamples in milliseconds, prove invariants for any <em>N</em>, and hold real code to the same model. New to formal specs? <a class="inline-link" href="/book">The Little Checker</a> teaches spock from zero.</p>
+      </div>
+      ${verificationLoop()}
+    </div>
   </section>
 
-  ${featureExamples()}
-
-  <section class="results" aria-labelledby="speed">
-    <h2 id="speed">Every state, exactly, fast</h2>
-    <p>Models compile to native code with Cranelift, and states are stored whole rather than as hashes, so two states never collide. <code>--gpu</code> runs the same search on Apple Silicon through Metal or on NVIDIA GPUs through CUDA, and falls back to the CPU for anything it cannot take.</p>
-    ${compareCard()}
-    <p>Verdicts and distinct-state counts match TLC on 176/176 models, and every release reruns 179/179 models against the previous baseline.</p>
-  </section>
-
-  <section class="results" aria-labelledby="traces">
-    <h2 id="traces">Hold your code to the spec</h2>
-    <p>Your tests record each step the implementation takes, and spock checks the run against the spec, with optional action and field coverage. The recording libraries are dev dependencies.</p>
-    ${hooks()}
-  </section>
-
-  <section class="results" aria-labelledby="gpu">
-    <h2 id="gpu">On the GPU</h2>
-    <p>Starting the GPU costs 30–70 ms, so <code>--gpu</code> pays off once a check takes more than about 70 ms on the CPU. End to end, warm, on one M4 Pro, in alternating runs:</p>
-    ${gpuVsCpuTable()}
-    <p>Breadth-first search time, with the same run’s end-to-end time in parentheses. The RTX 2080 Ti is a separate Linux machine.</p>
-    <pre class="run">${paintTerminal(GPU_RUN)}</pre>
-    ${gpuTable()}
-    <p class="note">warpspec stores 64-bit fingerprints, and spock stores exact states. spock’s M4 Pro times are the best of several runs on an idle machine, and warpspec’s come from separate runs on the same M4 Pro, so the two columns are not a head-to-head result. *TLC’s configuration also checks two temporal properties; the GPU runs check safety only.</p>
-  </section>
-
-  <section class="results" aria-labelledby="proofs">
-    <h2 id="proofs">Proofs</h2>
-    <p>A built-in EPR prover first, then Z3 or cvc5, with every obligation cached by content.</p>
-    ${proveTable()}
-  </section>
-</main>
-
-<footer>
-  <p>made with &lt;3 by <a href="https://github.com/leostera">@leostera</a> at <a href="https://cloudflare.com">@cloudflare</a> · v${EXAMPLES_VERSION}</p>
-  <p class="links"><a href="https://github.com/leostera/spock">GitHub</a> · <a href="https://crates.io/crates/spock-cli">crates.io</a> · <a href="https://www.npmjs.com/package/spock-cli">npm</a> · <a href="/book">The Little Checker</a> · <a href="/paper.pdf">Paper</a> · <a href="/typed-tla.pdf">Typed TLA</a> · <a href="${INSTALL_GUIDE_PATH}">install.md</a></p>
-</footer>
-</div>
-</body>
-</html>
-`;
+  ${languageMatrix()}
+</main>`,
+  });
 }

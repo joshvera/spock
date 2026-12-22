@@ -288,7 +288,7 @@ fn a_behavior_spock_check_printed_reads_back_as_a_trace() {
         ("missionaries_and_cannibals.spock", "three_each"),
     ] {
         let path = format!("{specs}/{spec}");
-        let checked = spock(dir.path(), &["check", &path, "--model", model]);
+        let checked = spock(dir.path(), &["check", &path, "--model", model, "--ignore-expect"]);
         assert!([11, 12, 13].contains(&checked.code), "{spec}: {}", checked.stdout);
         let printed = behavior(&checked.stdout);
         assert!(!printed.is_empty(), "{spec}: {}", checked.stdout);
@@ -620,4 +620,729 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
+}
+
+#[test]
+fn divergent_trace_json_includes_prefix_coverage() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("counter.spock"),
+        r#"
+struct State { n: 0..=1 }
+impl State {
+    action init() -> State { State { n: 0 } }
+    action inc(self) -> State { require self.n == 0; Self { n: 1 } }
+    action next(self) -> State { self.inc() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("div.jsonl"),
+        "{\"state\":{\"n\":0}}\n{\"action\":\"State::inc\",\"state\":{\"n\":1}}\n{\"action\":\"State::inc\",\"state\":{\"n\":1}}\n",
+    )
+    .unwrap();
+    let (code, v) = json(
+        d.path(),
+        &["trace", "--no-daemon", "counter.spock", "div.jsonl", "--require-all-actions"],
+    );
+    assert_eq!(code, 14, "{v}");
+    assert_eq!(v["outcome"]["kind"], "diverges");
+    assert_eq!(v["coverage"]["actions"], serde_json::json!(["State::inc"]));
+    assert_eq!(v["coverage"]["missing_actions"], serde_json::json!([]));
+    assert_eq!(v["coverage"]["observed_fields"], serde_json::json!(["n"]));
+    assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
+}
+
+#[test]
+fn nondeterministic_mismatch_lists_allowed_or_notes_multiple_candidates_issue_44() {
+    let d = tempfile::tempdir().unwrap();
+    // 1) Few legal outcomes (`one_of({1, 2})`): diagnostic lists all allowed values (`1 or 2`).
+    std::fs::write(
+        d.path().join("choices.spock"),
+        r#"
+struct State { result: Int }
+impl State {
+    action init() -> State { State { result: 0 } }
+    action choose_result(self) -> State {
+        require self.result == 0;
+        let x = one_of({1, 2});
+        Self { result: x }
+    }
+    fn done(self) -> Bool { self.result != 0 }
+}
+model choices { init = State::init; next = State::choose_result; terminal = State::done; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("bad.jsonl"),
+        "{\"state\":{\"result\":0}}\n{\"action\":\"choose_result\",\"args\":[],\"state\":{\"result\":3}}\n",
+    )
+    .unwrap();
+    let run = spock(d.path(), &["trace", "--no-daemon", "choices.spock", "bad.jsonl"]);
+    assert_eq!(run.code, 14, "{}", run.stdout);
+    assert!(
+        run.stdout.contains(
+            "the spec's State::choose_result gives result = 1 or 2, and the line says result = 3"
+        ),
+        "{}",
+        run.stdout
+    );
+    let (code, v) = json(d.path(), &["trace", "--no-daemon", "choices.spock", "bad.jsonl"]);
+    assert_eq!(code, 14, "{v}");
+    assert_eq!(v["outcome"]["misses"][0]["why"]["candidates"], serde_json::json!(2));
+    assert_eq!(v["outcome"]["misses"][0]["why"]["allowed"], serde_json::json!([1, 2]));
+
+    // 2) Many legal outcomes (`one_of(1..=12)`): falls back to noting one candidate of N.
+    std::fs::write(
+        d.path().join("many.spock"),
+        r#"
+struct State { result: Int }
+impl State {
+    action init() -> State { State { result: 0 } }
+    action choose_result(self) -> State {
+        require self.result == 0;
+        let x = one_of(1..=12);
+        Self { result: x }
+    }
+    fn done(self) -> Bool { self.result != 0 }
+}
+model many { init = State::init; next = State::choose_result; terminal = State::done; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("bad_many.jsonl"),
+        "{\"state\":{\"result\":0}}\n{\"action\":\"choose_result\",\"args\":[],\"state\":{\"result\":99}}\n",
+    )
+    .unwrap();
+    let run = spock(d.path(), &["trace", "--no-daemon", "many.spock", "bad_many.jsonl"]);
+    assert_eq!(run.code, 14, "{}", run.stdout);
+    assert!(
+        run.stdout.contains("one candidate of the spec's State::choose_result gives result =")
+            && run.stdout.contains("(none of 12 candidates matched)"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn max_hidden_bounds_hidden_steps_per_invocation() {
+    let trace = "State::init\nState::send(0)\nState::send(1)\nState::send(2)\n  inbox = {0, 1, 2}\n\
+                 State::recv(2)\n  inbox = {}\n";
+    let d = dir(&[("two_losses.trace", trace)]);
+
+    for limit in ["0", "1"] {
+        let (code, report) = json(
+            d.path(),
+            &[
+                "trace",
+                "--no-daemon",
+                "channel.spock",
+                "two_losses.trace",
+                "--model",
+                "unlogged_losses",
+                "--max-hidden",
+                limit,
+            ],
+        );
+        assert_eq!(code, 14, "limit {limit}: {report}");
+        assert_eq!(report["outcome"]["kind"], "diverges");
+        assert_eq!(report["outcome"]["line"], 6);
+    }
+
+    let (code, report) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "channel.spock",
+            "two_losses.trace",
+            "--model",
+            "unlogged_losses",
+            "--max-hidden",
+            "2",
+        ],
+    );
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["outcome"]["kind"], "matches");
+    let hidden_count =
+        report["behavior"].as_array().unwrap().iter().filter(|s| s["line"].is_null()).count();
+    assert_eq!(hidden_count, 2);
+}
+
+#[test]
+fn require_terminal_distinguishes_prefix_established_and_ambiguous_completion_issue_50() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("count.spock"),
+        r#"
+struct State { n: Int }
+impl State {
+    action init() -> State { Self { n: 0 } }
+    action advance(self) -> State {
+        require self.n < 2;
+        Self { n: self.n + 1 }
+    }
+    fn done(self) -> Bool { self.n == 2 }
+}
+model count { init = State::init; next = State::advance; terminal = State::done; }
+"#,
+    )
+    .unwrap();
+    // 1) Prefix only: passes by default, fails --require-terminal with exit 16 (`none`).
+    std::fs::write(
+        d.path().join("prefix.jsonl"),
+        "{\"state\":{\"n\":0}}\n{\"action\":\"advance\",\"args\":[],\"state\":{\"n\":1}}\n",
+    )
+    .unwrap();
+    let (code, v) = json(
+        d.path(),
+        &["trace", "--no-daemon", "count.spock", "prefix.jsonl", "--model", "count"],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["coverage"]["terminal"]["kind"], "none");
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "count.spock",
+            "prefix.jsonl",
+            "--model",
+            "count",
+            "--require-terminal",
+        ],
+    );
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["outcome"]["kind"], "coverage");
+    assert_eq!(v["coverage"]["terminal"]["kind"], "none");
+
+    // 2) Reached terminal: passes --require-terminal with exit 0 (`all`).
+    std::fs::write(
+        d.path().join("done.jsonl"),
+        "{\"state\":{\"n\":0}}\n{\"action\":\"advance\",\"args\":[],\"state\":{\"n\":1}}\n\
+         {\"action\":\"advance\",\"args\":[],\"state\":{\"n\":2}}\n",
+    )
+    .unwrap();
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "count.spock",
+            "done.jsonl",
+            "--model",
+            "count",
+            "--require-terminal",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["coverage"]["terminal"]["kind"], "all");
+
+    // 3) Partial observation leaving both terminal (n=2) and nonterminal (n=1, stutter) candidates:
+    //    must report ambiguous (`some`) and fail --require-terminal with exit 16.
+    std::fs::write(
+        d.path().join("ambiguous.jsonl"),
+        "{\"state\":{\"n\":0}}\n{\"action\":\"advance\",\"args\":[],\"state\":{\"n\":1}}\n{\"state\":{}}\n",
+    )
+    .unwrap();
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "count.spock",
+            "ambiguous.jsonl",
+            "--model",
+            "count",
+            "--require-terminal",
+        ],
+    );
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["coverage"]["terminal"]["kind"], "some");
+    assert_eq!(v["coverage"]["terminal"]["terminal"], 1);
+    assert_eq!(v["coverage"]["terminal"]["total"], 2);
+}
+
+#[test]
+fn complete_flag_and_end_marker_catch_truncated_logs_issue_60() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("send.spock"),
+        r#"
+struct State { started: Bool, sent: 0..=2, done: Bool }
+impl State {
+    action init() -> State { State { started: false, sent: 0, done: false } }
+    action start(self) -> State { require !self.started; Self { ..self, started: true } }
+    action send(self, v: 1..=2) -> State {
+        require self.started && !self.done && v == self.sent + 1;
+        Self { ..self, sent: v }
+    }
+    action finish(self) -> State { require self.sent == 2 && !self.done; Self { ..self, done: true } }
+    action next(self) -> State {
+        any { self.start(), any v in 1..=2 { self.send(v) }, self.finish() }
+    }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+    )
+    .unwrap();
+    let body = "{\"state\":{\"started\":false,\"sent\":0,\"done\":false}}\n\
+                {\"action\":\"State::start\"}\n\
+                {\"action\":\"State::send\",\"args\":[1]}\n";
+    std::fs::write(d.path().join("cut.jsonl"), body).unwrap();
+    std::fs::write(d.path().join("full.jsonl"), format!("{body}{{\"end\":true}}\n")).unwrap();
+    std::fs::write(
+        d.path().join("after_end.jsonl"),
+        format!("{body}{{\"end\":true}}\n{{\"action\":\"State::send\",\"args\":[2]}}\n"),
+    )
+    .unwrap();
+    std::fs::write(d.path().join("bad_end.jsonl"), format!("{body}{{\"end\":false}}\n")).unwrap();
+
+    // Default prefix-accepting behavior passes both cut and end-marked logs.
+    let (code, _) = json(d.path(), &["trace", "--no-daemon", "send.spock", "cut.jsonl"]);
+    assert_eq!(code, 0);
+    let (code, v) = json(d.path(), &["trace", "--no-daemon", "send.spock", "full.jsonl"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["coverage"]["ended"], serde_json::json!(true));
+
+    // `--complete` accepts end-marked log and rejects cut log naming the last line read (line 3).
+    let (code, v) =
+        json(d.path(), &["trace", "--no-daemon", "send.spock", "full.jsonl", "--complete"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) =
+        json(d.path(), &["trace", "--no-daemon", "send.spock", "cut.jsonl", "--complete"]);
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["coverage"]["ended"], serde_json::json!(false));
+    let errs = v["outcome"]["errors"].as_array().unwrap();
+    assert!(errs[0].as_str().unwrap().contains("line 3:"), "{v}");
+
+    // Trailing event after end marker and `{"end": false}` are rejected as parse errors.
+    let run = spock(d.path(), &["trace", "--no-daemon", "send.spock", "after_end.jsonl"]);
+    assert_eq!(run.code, 150, "{}", run.stderr);
+    let run = spock(d.path(), &["trace", "--no-daemon", "send.spock", "bad_end.jsonl"]);
+    assert_eq!(run.code, 150, "{}", run.stderr);
+}
+
+#[test]
+fn require_fields_every_state_catches_unobserved_neighbors_issue_46() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("switch.spock"),
+        r#"
+struct State { left: Bool, right: Bool }
+impl State {
+    action init() -> State { Self { left: false, right: false } }
+    action toggle(self) -> State { Self { ..self, left: !self.left } }
+}
+model both { init = State::init; next = State::toggle; deadlock = false; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("partial.jsonl"),
+        "{\"state\":{\"left\":false,\"right\":false}}\n\
+         {\"action\":\"toggle\",\"args\":[],\"state\":{\"left\":true}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("full.jsonl"),
+        "{\"state\":{\"left\":false,\"right\":false}}\n\
+         {\"action\":\"toggle\",\"args\":[],\"state\":{\"left\":true,\"right\":false}}\n",
+    )
+    .unwrap();
+
+    // At-least-once gate still passes on partial.jsonl.
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "switch.spock",
+            "partial.jsonl",
+            "--model",
+            "both",
+            "--require-all-fields",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+
+    // Per-state gate fails on partial.jsonl with exit 16 and "line 2: right unobserved".
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "switch.spock",
+            "partial.jsonl",
+            "--model",
+            "both",
+            "--require-all-fields-every-state",
+        ],
+    );
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["outcome"]["kind"], "coverage");
+    let errs = v["outcome"]["errors"].as_array().unwrap();
+    assert!(errs.iter().any(|e| e.as_str() == Some("line 2: right unobserved")), "{v}");
+    assert_eq!(
+        v["coverage"]["unobserved_by_line"],
+        serde_json::json!([{ "line": 2, "fields": ["right"] }])
+    );
+
+    // Named per-state gate (`--require-fields-every-state right`) also catches it, while `left` passes.
+    let (code, _) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "switch.spock",
+            "partial.jsonl",
+            "--model",
+            "both",
+            "--require-fields-every-state",
+            "left",
+        ],
+    );
+    assert_eq!(code, 0);
+    let (code, _) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "switch.spock",
+            "partial.jsonl",
+            "--model",
+            "both",
+            "--require-fields-every-state",
+            "right",
+        ],
+    );
+    assert_eq!(code, 16);
+
+    // Observing `right` on line 2 passes `--require-all-fields-every-state`.
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "switch.spock",
+            "full.jsonl",
+            "--model",
+            "both",
+            "--require-all-fields-every-state",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+}
+
+#[test]
+fn observe_fields_projects_unchanged_trace_and_marks_projection_issue_53() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("broker.spock"),
+        r#"
+struct State { offset: Int, consumers: Int }
+impl State {
+    action init() -> State { State { offset: 0, consumers: 1 } }
+    action deliver(self) -> State { Self { ..self, offset: self.offset + 1 } }
+}
+model broker { init = State::init; next = State::deliver; deadlock = false; }
+"#,
+    )
+    .unwrap();
+    // Captured trace has a real discrepancy on `consumers` (2 instead of 1) on line 2, while
+    // `offset` matches.
+    std::fs::write(
+        d.path().join("capture.jsonl"),
+        "{\"state\":{\"offset\":0,\"consumers\":1}}\n\
+         {\"action\":\"deliver\",\"args\":[],\"state\":{\"offset\":1,\"consumers\":2}}\n",
+    )
+    .unwrap();
+
+    // Full check still diverges on line 2.
+    let (code, v) = json(
+        d.path(),
+        &["trace", "--no-daemon", "broker.spock", "capture.jsonl", "--model", "broker"],
+    );
+    assert_eq!(code, 14, "{v}");
+
+    // Projected check (`--observe-fields offset`) matches the unchanged capture and explicitly
+    // identifies the projection in both text and JSON.
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "broker.spock",
+            "capture.jsonl",
+            "--model",
+            "broker",
+            "--observe-fields",
+            "offset",
+            "--require-fields",
+            "offset",
+            "--max-stutters",
+            "0",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["coverage"]["observed_fields_projection"], serde_json::json!(["offset"]));
+    assert_eq!(v["coverage"]["observed_fields"], serde_json::json!(["offset"]));
+    assert_eq!(v["coverage"]["missing_fields"], serde_json::json!(["consumers"]));
+
+    let run = spock(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "broker.spock",
+            "capture.jsonl",
+            "--model",
+            "broker",
+            "--observe-fields",
+            "offset",
+        ],
+    );
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    assert!(run.stdout.contains("projected to observed fields: offset"), "{}", run.stdout);
+
+    // Unknown projected field is rejected clearly.
+    let run = spock(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "broker.spock",
+            "capture.jsonl",
+            "--model",
+            "broker",
+            "--observe-fields",
+            "nonexistent",
+        ],
+    );
+    assert_eq!(run.code, 150, "{}", run.stderr);
+    assert!(run.stderr.contains("unknown State field `nonexistent`"), "{}", run.stderr);
+}
+
+#[test]
+fn multi_file_trace_aggregates_action_coverage_across_independent_runs_issue_52() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("builder.spock"),
+        r#"
+struct State { result: Int }
+impl State {
+    action init() -> State { Self { result: 0 } }
+    action finish(self) -> State { require self.result == 0; Self { result: 1 } }
+    action abandon(self) -> State { require self.result == 0; Self { result: 2 } }
+    action next(self) -> State { any { self.finish(), self.abandon() } }
+    fn done(self) -> Bool { self.result != 0 }
+}
+model builder { init = State::init; next = State::next; terminal = State::done; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("finish.jsonl"),
+        "{\"state\":{\"result\":0}}\n{\"action\":\"finish\",\"args\":[],\"state\":{\"result\":1}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("abandon.jsonl"),
+        "{\"state\":{\"result\":0}}\n{\"action\":\"abandon\",\"args\":[],\"state\":{\"result\":2}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("bad.jsonl"),
+        "{\"state\":{\"result\":0}}\n{\"action\":\"finish\",\"args\":[],\"state\":{\"result\":9}}\n",
+    )
+    .unwrap();
+
+    // `finish + abandon` passes `--require-all-actions --require-terminal` via union coverage!
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "builder.spock",
+            "finish.jsonl",
+            "abandon.jsonl",
+            "--model",
+            "builder",
+            "--require-all-actions",
+            "--require-terminal",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["ok"], serde_json::json!(true));
+    assert_eq!(v["traces"].as_array().unwrap().len(), 2);
+    assert_eq!(v["coverage"]["missing_actions"], serde_json::json!([]));
+
+    // `finish + finish` fails with exit 16 reporting missing `State::abandon`.
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "builder.spock",
+            "finish.jsonl",
+            "finish.jsonl",
+            "--model",
+            "builder",
+            "--require-all-actions",
+        ],
+    );
+    assert_eq!(code, 16, "{v}");
+    assert_eq!(v["ok"], serde_json::json!(false));
+    assert_eq!(v["coverage"]["missing_actions"], serde_json::json!(["State::abandon"]));
+
+    // `finish + bad` reports divergence (exit 14) naming `bad.jsonl` and line 2.
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "builder.spock",
+            "finish.jsonl",
+            "bad.jsonl",
+            "--model",
+            "builder",
+            "--require-all-actions",
+        ],
+    );
+    assert_eq!(code, 14, "{v}");
+    assert_eq!(v["ok"], serde_json::json!(false));
+    assert_eq!(v["traces"][1]["trace"], "bad.jsonl");
+    assert_eq!(v["traces"][1]["outcome"]["kind"], "diverges");
+    assert_eq!(v["traces"][1]["outcome"]["line"], 2);
+}
+
+#[test]
+fn trace_gen_goal_witnesses_and_projection_corpus_issues_37_39() {
+    let d = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        d.path().join("deliver.spock"),
+        r#"
+struct State {
+    delivered: Set<Int>,
+    last: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { delivered: {}, last: 0 }
+    }
+
+    action deliver(self, item: Int) -> State {
+        require !(item in self.delivered);
+        State { delivered: self.delivered | {item}, last: item }
+    }
+
+    action next(self) -> State {
+        any item in 0..3 {
+            self.deliver(item)
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.delivered.len() == 3
+    }
+
+    fn final_item(self) -> Int {
+        self.last
+    }
+}
+
+model deliver {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#,
+    )
+    .expect("write spec");
+
+    // Issue #37: enumerate all 3! = 6 distinct delivery orders reaching `done`, inputs-only.
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "gen",
+            "deliver.spock",
+            "--goal",
+            "done",
+            "--max-depth",
+            "3",
+            "--limit",
+            "10",
+            "--inputs-only",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["mode"], "goal");
+    assert_eq!(v["status"], "exhausted");
+    assert_eq!(v["truncated_by"], serde_json::Value::Null);
+    assert_eq!(v["inputs_only"], serde_json::json!(true));
+    assert_eq!(v["count"], serde_json::json!(6));
+    let witnesses = v["witnesses"].as_array().unwrap();
+    assert_eq!(witnesses.len(), 6);
+    for w in witnesses {
+        assert!(w.get("events").is_none(), "inputs_only must omit predicted state events: {w}");
+        let ndjson = w["ndjson"].as_str().unwrap();
+        assert!(
+            !ndjson.contains("\"state\""),
+            "ndjson must omit state in inputs_only mode: {ndjson}"
+        );
+        assert_eq!(w["inputs"].as_array().unwrap().len(), 3);
+    }
+
+    // Issue #39: collect one shortest replayable behavior per reachable value of `final_item`
+    // at `done` (values 0, 1, 2 -> 3 witnesses), and verify one replays cleanly in `spock trace`.
+    let out_dir = d.path().join("corpus");
+    let (code, v) = json(
+        d.path(),
+        &[
+            "trace",
+            "gen",
+            "deliver.spock",
+            "--goal",
+            "done",
+            "--project",
+            "final_item",
+            "--max-depth",
+            "3",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["mode"], "goal_project");
+    assert_eq!(v["status"], "exhausted");
+    assert_eq!(v["count"], serde_json::json!(3));
+    let mut projs: Vec<i64> = v["witnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["projection"].as_i64().unwrap())
+        .collect();
+    projs.sort();
+    assert_eq!(projs, vec![0, 1, 2]);
+
+    // Every written witness trace file must validate cleanly against the model.
+    let (code, check) = json(
+        d.path(),
+        &[
+            "trace",
+            "--no-daemon",
+            "deliver.spock",
+            out_dir.join("witness-001.ndjson").to_str().unwrap(),
+            out_dir.join("witness-002.ndjson").to_str().unwrap(),
+            out_dir.join("witness-003.ndjson").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{check}");
+    assert_eq!(check["ok"], serde_json::json!(true));
 }

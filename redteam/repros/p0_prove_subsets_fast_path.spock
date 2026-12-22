@@ -5,7 +5,7 @@ impl State {
     action init() -> State { State { s: {0, 1} } }
     action next(self) -> State { self }
     // False on every state: a subset of s holds only nodes, never 7.
-    fn has_seven(self) -> Bool { any c in self.s.subsets() { 7 in c } }
+    fn has_seven(self) -> Bool { exists c in self.s.subsets() { 7 in c } }
 }
 model m { init = State::init; next = State::next; invariants = [State::has_seven]; }
 // The same fast path over-approximates `one_of` domains: a spurious initial type violation.

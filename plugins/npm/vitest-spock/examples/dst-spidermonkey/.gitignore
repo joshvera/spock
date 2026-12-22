@@ -1,0 +1,4 @@
+node_modules/
+dist/
+starling.wasm
+package-lock.json

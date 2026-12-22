@@ -1,0 +1,317 @@
+================================================================================
+A range bound may be any sum-level expression
+================================================================================
+
+type Lo = 0..if c { 1 } else { 2 };
+type Hi = f..if c { 1 } else { 2 };
+struct Bounds {
+    a: 0..=match x { Idle => 1, _ => 2 },
+    b: f(1)..if c { 1 } else { 2 },
+    c: s.len()..N,
+    d: a[0]..N,
+    e: (N - 1)..if c { 1 } else { 2 },
+    f: -{ let n = 1; n }..3,
+    g: -if c { 1 } else { 2 }..3,
+    h: 0..!ready,
+    i: 0..{1, 2}.len(),
+    j: 0..[1, 2],
+    k: 0..(1, 2).0,
+    l: 0..{ k -> v },
+    m: 0..|s: State| 1,
+    n: 0..all p: Proc { 1 },
+    o: 0..exists p in s { p },
+    p: 0..choose v in 0..3 { v },
+    q: 0..any { 1, 2 },
+    r: 0..any p: Proc { 1 },
+    s: 0..random n in s { n },
+    t: 0..{ let n = 1; n },
+    u: 0.._,
+    v: 0..self.n + { x * 2 for x in s if x > 0 }.len(),
+    w: Set<0..if c { 1 } else { 2 }>,
+    x: (Int, 0..all x in 0..if c { 1 } else { 2 } { x }),
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (type_declaration
+    (type_identifier)
+    (range_type
+      (integer_literal)
+      (if_expression
+        (identifier)
+        (block
+          (integer_literal))
+        (else_clause
+          (block
+            (integer_literal))))))
+  (type_declaration
+    (type_identifier)
+    (range_type
+      (identifier)
+      (if_expression
+        (identifier)
+        (block
+          (integer_literal))
+        (else_clause
+          (block
+            (integer_literal))))))
+  (struct_declaration
+    (type_identifier)
+    (field_declaration_list
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (match_expression
+            (identifier)
+            (match_block
+              (match_arm
+                (identifier)
+                (integer_literal))
+              (match_arm
+                (wildcard_pattern)
+                (integer_literal))))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (call_expression
+            (identifier)
+            (arguments
+              (integer_literal)))
+          (if_expression
+            (identifier)
+            (block
+              (integer_literal))
+            (else_clause
+              (block
+                (integer_literal))))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (method_call_expression
+            (identifier)
+            (field_identifier)
+            (arguments))
+          (identifier)))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (index_expression
+            (identifier)
+            (integer_literal))
+          (identifier)))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (parenthesized_expression
+            (binary_expression
+              (identifier)
+              (integer_literal)))
+          (if_expression
+            (identifier)
+            (block
+              (integer_literal))
+            (else_clause
+              (block
+                (integer_literal))))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (unary_expression
+            (block
+              (let_statement
+                (identifier)
+                (integer_literal))
+              (identifier)))
+          (integer_literal)))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (unary_expression
+            (if_expression
+              (identifier)
+              (block
+                (integer_literal))
+              (else_clause
+                (block
+                  (integer_literal)))))
+          (integer_literal)))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (unary_expression
+            (identifier))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (method_call_expression
+            (set_expression
+              (integer_literal)
+              (integer_literal))
+            (field_identifier)
+            (arguments))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (sequence_expression
+            (integer_literal)
+            (integer_literal))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (field_expression
+            (tuple_expression
+              (integer_literal)
+              (integer_literal))
+            (integer_literal))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (map_expression
+            (map_entry
+              (identifier)
+              (identifier)))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (closure_expression
+            (closure_parameters
+              (parameter
+                (identifier)
+                (type_identifier)))
+            (integer_literal))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (quantifier_expression
+            (binder
+              (identifier)
+              (type_identifier))
+            (block
+              (integer_literal)))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (quantifier_expression
+            (binder
+              (identifier)
+              (identifier))
+            (block
+              (identifier)))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (quantifier_expression
+            (binder
+              (identifier)
+              (range_expression
+                (integer_literal)
+                (integer_literal)))
+            (block
+              (identifier)))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (any_expression
+            (any_arms
+              (integer_literal)
+              (integer_literal)))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (any_expression
+            (binder
+              (identifier)
+              (type_identifier))
+            (block
+              (integer_literal)))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (random_expression
+            (identifier)
+            (identifier)
+            (block
+              (identifier)))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (block
+            (let_statement
+              (identifier)
+              (integer_literal))
+            (identifier))))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (hole)))
+      (field_declaration
+        (field_identifier)
+        (range_type
+          (integer_literal)
+          (binary_expression
+            (field_expression
+              (self)
+              (field_identifier))
+            (method_call_expression
+              (set_comprehension
+                (binary_expression
+                  (identifier)
+                  (integer_literal))
+                (binder
+                  (identifier)
+                  (identifier))
+                (binary_expression
+                  (identifier)
+                  (integer_literal)))
+              (field_identifier)
+              (arguments)))))
+      (field_declaration
+        (field_identifier)
+        (generic_type
+          (type_identifier)
+          (type_arguments
+            (range_type
+              (integer_literal)
+              (if_expression
+                (identifier)
+                (block
+                  (integer_literal))
+                (else_clause
+                  (block
+                    (integer_literal))))))))
+      (field_declaration
+        (field_identifier)
+        (tuple_type
+          (type_identifier)
+          (range_type
+            (integer_literal)
+            (quantifier_expression
+              (binder
+                (identifier)
+                (range_expression
+                  (integer_literal)
+                  (if_expression
+                    (identifier)
+                    (block
+                      (integer_literal))
+                    (else_clause
+                      (block
+                        (integer_literal))))))
+              (block
+                (identifier)))))))))

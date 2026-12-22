@@ -6,6 +6,7 @@ use spock_syntax::Span;
 pub(super) fn operator(name: &str, changes: Option<u32>, span: Span) -> R<Option<BranchOp>> {
     Ok(Some(match name {
         "possibly" => BranchOp::Possibly(changes),
+        "possibly_fair" => BranchOp::PossiblyFair(changes),
         "always_branch" => BranchOp::Always(changes),
         "always" if changes.is_some() => BranchOp::Always(changes),
         "inevitably" => BranchOp::Inevitably(changes),

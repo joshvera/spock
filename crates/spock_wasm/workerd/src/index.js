@@ -2,7 +2,7 @@
 // checks each of its own steps against a spec before it keeps it. A Worker can't make code at
 // run time, so the module is imported, and compiled as the Worker is deployed.
 import { DurableObject } from "cloudflare:workers";
-import { check, initSync, trace } from "../../pkg/spock.js";
+import { TraceSession, check, initSync, trace } from "../../pkg/spock.js";
 import wasm from "../../pkg/spock_wasm_bg.wasm";
 import ACCOUNT from "./account.spock";
 
@@ -72,6 +72,23 @@ const ACTIONS = {
  * of the spec. A step the spec doesn't take is refused, and the account stays as it was.
  */
 export class Account extends DurableObject {
+  #session = null;
+
+  /** Opens or reopens the incremental TraceSession from persisted frontier storage (issue #28). */
+  async #ensureSession(balance) {
+    if (this.#session) return this.#session;
+    const saved = await this.ctx.storage.get("frontier");
+    if (saved) {
+      this.#session = TraceSession.reopen(ACCOUNT, saved, { model: "account" });
+    } else {
+      const session = TraceSession.open(ACCOUNT, { model: "account" });
+      const init = session.push({ state: { balance } });
+      if (!init.ok) throw new Error(`account init failed: ${JSON.stringify(init.report)}`);
+      this.#session = session;
+    }
+    return this.#session;
+  }
+
   /** The account's balance, and its trace: the JSON lines of its states. */
   async read() {
     const balance = (await this.ctx.storage.get("balance")) ?? 0;
@@ -82,11 +99,13 @@ export class Account extends DurableObject {
   /** Takes the step `action(amount)`, if the spec does: `{ok, balance}`, or the report why not. */
   async take(action, amount) {
     const { balance, lines } = await this.read();
+    const session = await this.#ensureSession(balance);
     const next = ACTIONS[action](balance, amount);
     const line = JSON.stringify({ action, args: [amount], state: { balance: next } });
-    const report = trace(ACCOUNT, [...lines, line].join("\n"), { model: "account" });
-    if (report.outcome.kind !== "matches") return { ok: false, balance, report };
-    await this.ctx.storage.put({ balance: next, lines: [...lines, line] });
+    const pushed = session.push(line);
+    if (!pushed.ok) return { ok: false, balance, report: pushed.report };
+    const frontier = session.frontier();
+    await this.ctx.storage.put({ balance: next, lines: [...lines, line], frontier });
     return { ok: true, balance: next };
   }
 }

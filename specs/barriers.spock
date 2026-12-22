@@ -75,11 +75,11 @@ impl State {
 
     fn lock_inv(self) -> Bool {
         all i: Proc, j: Proc { i != j ==> !(self.lockcs(i) && self.lockcs(j)) }
-            && (any p: Proc { self.lockcs(p) } ==> self.lock == 0)
+            && (exists p: Proc { self.lockcs(p) } ==> self.lock == 0)
     }
 
     fn some_in(self, pcs: Set<Pc>) -> Bool {
-        any p: Proc { self.pc[p] in pcs }
+        exists p: Proc { self.pc[p] in pcs }
     }
 
     fn count_in(self, pcs: Set<Pc>) -> Int {

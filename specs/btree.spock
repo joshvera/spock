@@ -124,7 +124,7 @@ impl State {
 
     fn parent_of(self, node: Node) -> Node {
         choose p: Node {
-            any k: Key { self.child_of[(p, k)] == Some(node) } || self.last_of[p] == Some(node)
+            exists k: Key { self.child_of[(p, k)] == Some(node) } || self.last_of[p] == Some(node)
         }
     }
 
@@ -401,7 +401,7 @@ impl State {
 
     // A statement about the model: MAX_NODE was large enough.
     fn free_nodes_remain(self) -> Bool {
-        any n: Node { self.is_free(n) }
+        exists n: Node { self.is_free(n) }
     }
 }
 

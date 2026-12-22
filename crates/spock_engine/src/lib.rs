@@ -2,7 +2,9 @@
 //! register bytecode over machine words, and checks it breadth first on every core, with one
 //! lock-free set of the states seen so far.
 
+pub mod cov;
 pub mod hash;
+pub mod memory;
 pub mod probability;
 pub mod report;
 pub mod seen;
@@ -14,25 +16,38 @@ pub(crate) mod branch;
 pub(crate) mod clock;
 pub(crate) mod code;
 pub(crate) mod compile;
+pub mod cover;
+mod float;
 pub(crate) mod hoist;
 pub(crate) mod layout;
 pub(crate) mod live;
 pub(crate) mod order;
-pub(crate) mod pack;
+mod pack;
 pub(crate) mod past;
+pub(crate) mod por;
 pub(crate) mod properties;
+mod rational;
+pub mod requires;
 pub(crate) mod rt;
 pub(crate) mod search;
 pub(crate) mod split;
 pub(crate) mod symmetry;
+mod text;
 pub(crate) mod threads;
 pub mod trace;
 pub(crate) mod types;
 pub(crate) mod vm;
+pub mod writes;
 
-pub use report::{Ending, Options, Outcome, Report, State, Value};
+pub use live::{LiveAutomaton, LiveFair, LiveLiteral, LivePart, LivePlan, LivePred};
+pub use report::{
+    Arm, ArmKind, Coverage, Ending, Options, Outcome, Report, State, Status, Value, Witness,
+    WitnessKind,
+};
 pub use rt::MAX_ELEMENTS;
-pub use search::Seed;
+pub use symmetry::infer_symmetric_atom_types;
+
+pub use search::{RawScalar, RawSeed, RawSeedResult, Seed};
 
 /// What runs a model's compiled code (RFD0004, RFD0011). Both give the same answers; the
 /// machine code is faster.
@@ -68,12 +83,38 @@ impl Backend {
 /// Checks `program` on `options.workers` cores. Everything the engine can't do, from a
 /// construct it doesn't compile yet to an error while checking, is an [`Outcome::Error`].
 pub fn check(program: &spock_ir::Program, options: &Options) -> Report {
-    check_on(program, options, Backend::default())
+    search::check_tiered(program, options, Backend::default())
 }
 
 /// [`check`], with the code run by `backend`.
 pub fn check_on(program: &spock_ir::Program, options: &Options, backend: Backend) -> Report {
     search::check(program, options, backend)
+}
+
+/// Checks `program` on the bytecode VM (`Backend::Vm`) while recording AFL-style PC/opcode
+/// edge coverage into `bitmap`. Used by `spock x fuzz` for coverage-guided greybox fuzzing.
+pub fn check_vm_with_coverage(
+    program: &spock_ir::Program,
+    options: &Options,
+    bitmap: &mut [u8; cov::MAP_SIZE],
+) -> Report {
+    let single_thread = Options { workers: 1, ..*options };
+    cov::with_coverage_map(bitmap, || search::check(program, &single_thread, Backend::Vm))
+}
+
+/// [`check`], and then, if nothing was violated, the actions of `next` with a shortest
+/// behavior ending in a step of each, and those no reachable state takes (RFD0016).
+/// A failed check has no coverage. A state-limit stop retains partial coverage: consult
+/// [`Coverage::complete`] before interpreting a missing witness. Constraints qualify
+/// unreachability; under symmetry witnesses retain the concrete atoms actually explored.
+pub fn cover_actions(program: &spock_ir::Program, options: &Options) -> (Report, Option<Coverage>) {
+    search::cover_actions(program, options, Backend::default())
+}
+
+/// [`check`], and each arm of the model's decisions (an `if` that isn't a `require`, a
+/// `match`) with whether some reachable state's step took it.
+pub fn check_arms(program: &spock_ir::Program, options: &Options) -> (Report, Vec<(Arm, bool)>) {
+    search::check_arms(program, options, Backend::default())
 }
 
 /// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,
@@ -82,6 +123,17 @@ pub fn check_on(program: &spock_ir::Program, options: &Options, backend: Backend
 /// alternate backend (such as `spock_gpu`).
 pub fn seed(program: &spock_ir::Program, options: &Options) -> Seed {
     search::seed(program, options, Backend::default())
+}
+
+/// Like [`seed`], passing a read-only [`RawSeed`] view of the engine's initial frontier to `f`
+/// so callers (such as `spock_gpu`) can inspect and bit-pack states directly without
+/// materializing `Vec<Vec<spock_ir::Value>>`.
+pub fn seed_with<R: Send>(
+    program: &spock_ir::Program,
+    options: &Options,
+    f: impl FnOnce(RawSeedResult<'_>) -> R + Send,
+) -> R {
+    search::seed_with(program, options, Backend::default(), f)
 }
 
 /// Checks a trace of a system's run against `program`'s model (RFD0008): whether some

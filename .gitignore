@@ -1,3 +1,4 @@
 /target
 /bench/results/raw/
 /crates/spock_wasm/pkg/
+/editors/tree-sitter-spock/parser.so

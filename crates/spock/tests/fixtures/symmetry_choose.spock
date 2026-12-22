@@ -1,0 +1,48 @@
+type P;
+
+struct State {
+    first: Option<P>,
+    seen: Set<P>,
+    picked: Option<P>,
+}
+
+impl State {
+    action init() -> State {
+        State { first: None, seen: {}, picked: None }
+    }
+
+    action add(self, p: P) -> State {
+        require !(p in self.seen);
+        let first = if self.first == None { Some(p) } else { self.first };
+        Self { ..self, first: first, seen: self.seen | {p} }
+    }
+
+    action pick(self) -> State {
+        require self.seen.len() == 2 && self.picked == None;
+        Self { ..self, picked: Some(choose p in self.seen { true }) }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: P { self.add(p) },
+            self.pick(),
+        }
+    }
+
+    fn picks_first(self) -> Bool {
+        self.picked == None || self.picked == self.first
+    }
+}
+
+model plain {
+    type P = {a, b};
+    init = State::init;
+    next = State::next;
+    invariants = [State::picks_first];
+    deadlock = false;
+}
+
+model sym {
+    ..plain;
+    symmetry = [P];
+}

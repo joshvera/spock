@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use spock_ir::{FnId, ProbabilityOp};
 
-use super::{Ending, Error, Outcome, Search, StateId, as_u32, as_words, hash, temporal_error};
+use super::{Ending, Error, Outcome, Search, StateId, Word, as_u32, hash, temporal_error};
 use crate::probability::{Choice, Mdp};
 
 // Replay stores the support and builds a reverse index. Bound their size before
@@ -52,11 +52,11 @@ impl Search<'_, '_> {
     fn probability_target(&mut self, ids: &[StateId], predicate: FnId) -> Result<Vec<bool>, Error> {
         let shared = self.shared;
         let entry = shared.compiled.params[&predicate].entry;
+        let mut cur_buf = Vec::new();
         ids.iter()
             .map(|&source| {
                 // SAFETY: the completed search's frontiers name published entries.
-                let got = unsafe { shared.seen.state(source) };
-                let cur = &as_words(&got)[..shared.compiled.vars];
+                let cur = unsafe { shared.read_state(source, &mut cur_buf) };
                 self.walk.holds(&mut self.heap, &entry, cur, None)
             })
             .collect()
@@ -68,10 +68,11 @@ impl Search<'_, '_> {
         let numbers: HashMap<_, _> = ids.iter().enumerate().map(|(n, &id)| (id, n)).collect();
         let mut rows = Vec::with_capacity(ids.len());
         let mut budget = MAX_OUTCOMES;
+        let mut cur_buf = Vec::new();
+        let mut pack_buf = vec![Word::FALSE; shared.packer.as_ref().map_or(0, |p| p.packed_words)];
         for &source in ids {
             // SAFETY: the completed search's frontiers name published entries.
-            let got = unsafe { shared.seen.state(source) };
-            let cur = &as_words(&got)[..compiled.vars];
+            let cur = unsafe { shared.read_state(source, &mut cur_buf) };
             let mut row = Row::default();
             self.walk
                 .run(&mut self.heap, &compiled.next, cur, &mut |_, successor, emitted| {
@@ -84,6 +85,10 @@ impl Search<'_, '_> {
                     // With no stored slots there is exactly one possible packed state.
                     let found = if compiled.vars == 0 {
                         Some(source)
+                    } else if let Some(p) = &shared.packer {
+                        p.pack(successor, &mut pack_buf);
+                        let words = as_u32(&pack_buf);
+                        shared.seen.find(words, hash::words(words))
                     } else {
                         let words = as_u32(successor);
                         shared.seen.find(words, hash::words(words))

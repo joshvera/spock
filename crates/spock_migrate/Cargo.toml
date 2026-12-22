@@ -1,0 +1,20 @@
+[package]
+name = "spock_migrate"
+description = "Migrate TLA+ (.tla and .cfg) specifications into idiomatic, statically typed Spock (.spock) files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+logos = { workspace = true }
+spock_ir = { workspace = true }
+spock_syntax = { workspace = true }
+spock_types = { workspace = true }
+tree-sitter = "0.25"
+tree-sitter-tlaplus = "1.5"
+
+[dev-dependencies]
+spock_engine = { workspace = true }
+serde_json = { workspace = true }

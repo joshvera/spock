@@ -1,0 +1,12 @@
+{
+  "name": "spock-trace-example-stock-ledger",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test ledger.test.mjs",
+    "test:failing": "SPOCK_FAILING_EXAMPLES=1 node --test failing_examples.test.mjs"
+  },
+  "dependencies": {
+    "spock-trace": "file:../.."
+  }
+}

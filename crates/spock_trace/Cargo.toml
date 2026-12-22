@@ -20,8 +20,11 @@ tracing = ["dep:tracing", "dep:tracing-subscriber"]
 # Collect traces from `log` records (both `kv` structured fields and formatted messages) via a
 # `log::Log` implementation or thread-scoped test guard.
 log = ["dep:log"]
-# Enable all collectors and trace checking.
-full = ["check", "tracing", "log"]
+# Run deterministic multi-seed distributed simulations with `turmoil` and verify every run's
+# trace against a `.spock` specification.
+turmoil = ["check", "dep:turmoil"]
+# Enable all collectors, simulation runners, and trace checking.
+full = ["check", "tracing", "log", "turmoil"]
 
 [dependencies]
 log = { version = "0.4", features = ["kv"], optional = true }
@@ -33,6 +36,8 @@ spock_report = { workspace = true, optional = true }
 spock_types = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"], optional = true }
+turmoil = { version = "0.7", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { version = "1", features = ["io-util", "macros", "sync", "time"] }

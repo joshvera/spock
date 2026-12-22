@@ -39,7 +39,7 @@ impl State {
     // At most one process holds the lock, and then it is taken.
     fn lock_inv(self) -> Bool {
         all i: Proc, j: Proc { i != j ==> !(self.lock_cs(i) && self.lock_cs(j)) }
-            && (any p: Proc { self.lock_cs(p) } ==> self.lock == 0)
+            && (exists p: Proc { self.lock_cs(p) } ==> self.lock == 0)
     }
 }
 

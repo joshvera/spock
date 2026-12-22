@@ -7,9 +7,9 @@ mod common;
 
 use common::*;
 use spock_engine::{
-    State, Value,
+    Backend, State, Value,
     trace::{Difference, Matched, Miss, Options, Outcome, Report, Select, Session, Why},
-    validate,
+    validate, validate_on,
 };
 use spock_ir::{ActionId, Event, Program, Seen, Trace};
 
@@ -173,6 +173,8 @@ fn a_lost_update_diverges_at_the_line_no_behavior_explains() {
     let why = Why::Differs {
         step: Some(step(incr, vec![b.clone()], vec![int(2), set(vec![a, b])])),
         differences: vec![x],
+        candidates: 1,
+        allowed: vec![],
     };
     assert_eq!(misses, &[Miss { from: Some(after_a), why }]);
     assert_eq!(report.matched, 2);
@@ -212,7 +214,8 @@ fn a_first_line_no_initial_state_matches_diverges_there() {
     let report = check(&program, "{\"state\": {\"x\": 1}}\n");
     let x = Difference { path: vec![Select::Field(0)], seen: Some(int(1)), spec: Some(int(0)) };
     let initial = step(None, vec![], vec![int(0), set(vec![])]);
-    let why = Why::Differs { step: Some(initial), differences: vec![x] };
+    let why =
+        Why::Differs { step: Some(initial), differences: vec![x], candidates: 1, allowed: vec![] };
     assert_eq!(
         report.outcome,
         Outcome::Diverges { at: 0, behavior: vec![], misses: vec![Miss { from: None, why }] }
@@ -244,14 +247,17 @@ fn a_line_without_an_action_is_any_step_or_a_stutter() {
     let Outcome::Diverges { at: 1, misses, .. } = &report.outcome else { panic!("{report:?}") };
     let x = Difference { path: vec![Select::Field(0)], seen: Some(int(5)), spec: Some(int(1)) };
     let first = step(incr, vec![a.clone()], vec![int(1), set(vec![a])]);
-    assert_eq!(misses[0].why, Why::Differs { step: Some(first), differences: vec![x] });
+    assert_eq!(
+        misses[0].why,
+        Why::Differs { step: Some(first), differences: vec![x], candidates: 3, allowed: vec![] }
+    );
     // A stutter that differs is the closest when no step comes closer.
     let report = check(
         &program,
         "{\"state\": {\"x\": 0}}\n{\"state\": {\"x\": 0, \"done\": [\"b\", \"a\"]}}\n",
     );
     let Outcome::Diverges { at: 1, misses, .. } = &report.outcome else { panic!("{report:?}") };
-    let Why::Differs { step: None, differences } = &misses[0].why else { panic!("{misses:?}") };
+    let Why::Differs { step: None, differences, .. } = &misses[0].why else { panic!("{misses:?}") };
     assert_eq!(differences.len(), 1);
 }
 
@@ -535,7 +541,7 @@ fn a_map_with_a_slot_per_key_matches_by_key_or_whole() {
 #[test]
 fn a_trace_that_says_too_little_stops_with_an_error() {
     let program = load(CHANNEL, "lossy");
-    let options = Options { max_states: 3 };
+    let options = Options { max_states: 3, ..Options::default() };
     let trace = read(&program, "{\"state\": {}}\n{\"state\": {}}\n");
     let report = validate(&program, &trace, &options);
     let Outcome::Error { message, at: Some(1), .. } = &report.outcome else { panic!("{report:?}") };
@@ -814,7 +820,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
     // the state with both done.
     assert_eq!(report.most, 3);
     let program = load(CHANNEL, "lossy_log");
-    let options = Options { max_states: 6 };
+    let options = Options { max_states: 6, ..Options::default() };
     // Losing 1 then 2, or 2 then 1, reaches the same state: the states before the last
     // event hold it once.
     let text = "{\"state\": {}}\n{\"action\": \"send\", \"args\": [1]}\n{\"action\": \"send\", \"args\": [2]}\n{\"state\": {\"inbox\": []}}\n";
@@ -822,7 +828,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
     assert_eq!(report.most, 4, "none lost, 1 lost, 2 lost, both lost");
     // Hidden steps alone can pass the limit.
-    let options = Options { max_states: 3 };
+    let options = Options { max_states: 3, ..Options::default() };
     let report = validate(&program, &read(&program, text), &options);
     let Outcome::Error { message, at: Some(3), .. } = &report.outcome else { panic!("{report:?}") };
     assert!(message.contains("more than 3 states"), "{message}");
@@ -931,7 +937,7 @@ mod brute {
     }
 
     /// What checking `events` against `common::lost_update` must find.
-    pub fn expected(events: &[Event], hidden: Option<u32>) -> Expected {
+    pub fn expected(events: &[Event], hidden: Option<u32>, max_hidden: Option<usize>) -> Expected {
         if !state_sees(&events[0], INIT) {
             return Expected::Diverges(0);
         }
@@ -940,17 +946,19 @@ mod brute {
         }
         let mut states = vec![INIT];
         for (i, event) in events.iter().enumerate().skip(1) {
-            let mut closure = states.clone();
+            let mut closure: Vec<(S, usize)> = states.iter().map(|&s| (s, 0)).collect();
+            let mut seen: Vec<S> = states.clone();
             let mut after = Vec::new();
             let mut idx = 0;
             while idx < closure.len() {
-                let s = closure[idx];
+                let (s, depth) = closure[idx];
                 idx += 1;
+                let can_hide = hidden.is_some() && max_hidden.is_none_or(|limit| depth < limit);
                 if event.action.is_none() && state_sees(event, s) && !after.contains(&s) {
                     after.push(s);
                 }
                 for (action, p, t) in steps(s) {
-                    let is_hidden = Some(action) == hidden;
+                    let is_hidden = can_hide && Some(action) == hidden;
                     let matches = step_sees(event, Some((action, p)), t);
                     if !is_hidden && !matches {
                         continue;
@@ -958,8 +966,9 @@ mod brute {
                     if !invariant(t) {
                         return Expected::Invariant(i);
                     }
-                    if is_hidden && !closure.contains(&t) {
-                        closure.push(t);
+                    if is_hidden && !seen.contains(&t) {
+                        seen.push(t);
+                        closure.push((t, depth + 1));
                     }
                     if matches && !after.contains(&t) {
                         after.push(t);
@@ -1118,7 +1127,7 @@ fn the_answer_is_the_brute_force_one_on_random_traces() {
         let program = if hidden.is_some() { &reads_hidden } else { &program };
         let trace = Trace { events: events.clone() };
         let report = validate(program, &trace, &Options::default());
-        let expected = brute::expected(&events, hidden);
+        let expected = brute::expected(&events, hidden, None);
         match (&report.outcome, expected) {
             (Outcome::Matches { behavior }, brute::Expected::Matches) => {
                 assert_eq!(report.matched, events.len(), "case {case}");
@@ -1491,38 +1500,65 @@ fn a_step_property_runs_on_every_parent_even_to_a_seen_successor() {
 fn safety_parts_of_properties_and_check_order_match_model_checking() {
     let program = load(
         r#"
-        struct State { x: 0..=2 }
-        impl State {
-            action init() -> State { State { x: 0 } }
-            action step(self) -> State { State { x: self.x + 1 } }
-            action next(self) -> State { self.step() }
-            fn le_one(self) -> Bool { self.x <= 1 }
-            fn no_jump(self, next: State) -> Bool { next.x <= 1 }
-            fn starts_positive() -> Temporal { |s: State| s.x > 0 }
-            fn always_small() -> Temporal { always(|s: State| s.x <= 1) }
-        }
-        model init_prop {
-            init = State::init;
-            next = State::next;
-            properties = [State::starts_positive];
-        }
-        model always_prop {
-            init = State::init;
-            next = State::next;
-            properties = [State::always_small];
-        }
-        model inv_before_step {
-            init = State::init;
-            next = State::next;
-            invariants = [State::le_one];
-            step_properties = [State::no_jump];
-        }
-        model type_before_inv {
-            init = State::init;
-            next = State::next;
-            invariants = [State::le_one];
-        }
-        "#,
+struct State {
+    x: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action step(self) -> State {
+        State { x: self.x + 1 }
+    }
+
+    action next(self) -> State {
+        self.step()
+    }
+
+    fn le_one(self) -> Bool {
+        self.x <= 1
+    }
+
+    fn no_jump(self, next: State) -> Bool {
+        next.x <= 1
+    }
+
+    fn starts_positive() -> Temporal {
+        fn(s: State) { s.x > 0 }
+    }
+
+    fn always_small() -> Temporal {
+        always(fn(s: State) { s.x <= 1 })
+    }
+}
+
+model init_prop {
+    init = State::init;
+    next = State::next;
+    properties = [State::starts_positive];
+}
+
+model always_prop {
+    init = State::init;
+    next = State::next;
+    properties = [State::always_small];
+}
+
+model inv_before_step {
+    init = State::init;
+    next = State::next;
+    invariants = [State::le_one];
+    step_properties = [State::no_jump];
+}
+
+model type_before_inv {
+    init = State::init;
+    next = State::next;
+    invariants = [State::le_one];
+}
+"#,
         "init_prop",
     );
     let r = check(&program, r#"{"state":{"x":0}}"#);
@@ -1533,19 +1569,34 @@ fn safety_parts_of_properties_and_check_order_match_model_checking() {
 
     let always_prog = load(
         r#"
-        struct State { x: 0..=2 }
-        impl State {
-            action init() -> State { State { x: 0 } }
-            action step(self) -> State { State { x: self.x + 1 } }
-            action next(self) -> State { self.step() }
-            fn always_small() -> Temporal { always(|s: State| s.x <= 1) }
-        }
-        model m {
-            init = State::init;
-            next = State::next;
-            properties = [State::always_small];
-        }
-        "#,
+struct State {
+    x: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action step(self) -> State {
+        State { x: self.x + 1 }
+    }
+
+    action next(self) -> State {
+        self.step()
+    }
+
+    fn always_small() -> Temporal {
+        always(fn(s: State) { s.x <= 1 })
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    properties = [State::always_small];
+}
+"#,
         "m",
     );
     let r = check(
@@ -1644,4 +1695,438 @@ fn a_runtime_error_in_an_invariant_is_an_error_with_its_state() {
     assert_eq!(at, Some(0));
     assert_eq!(behavior.len(), 1);
     assert!(message.contains("State::bad"), "{message}");
+}
+
+#[test]
+fn max_hidden_bounds_hidden_steps_between_events() {
+    let program = load(CHANNEL, "lossy_log");
+    let two_losses = read(
+        &program,
+        r#"{"state": {"inbox": [], "got": []}}
+{"action": "send", "args": [0]}
+{"action": "send", "args": [1]}
+{"action": "send", "args": [2], "state": {"inbox": [0, 1, 2]}}
+{"action": "recv", "args": [2], "state": {"inbox": [], "got": [2]}}
+"#,
+    );
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let zero = validate_on(
+            &program,
+            &two_losses,
+            &Options { max_hidden: Some(0), ..Options::default() },
+            backend,
+        );
+        assert!(matches!(zero.outcome, Outcome::Diverges { at: 4, .. }), "{backend:?}: {zero:?}");
+
+        let one = validate_on(
+            &program,
+            &two_losses,
+            &Options { max_hidden: Some(1), ..Options::default() },
+            backend,
+        );
+        assert!(matches!(one.outcome, Outcome::Diverges { at: 4, .. }), "{backend:?}: {one:?}");
+
+        let two = validate_on(
+            &program,
+            &two_losses,
+            &Options { max_hidden: Some(2), ..Options::default() },
+            backend,
+        );
+        let Outcome::Matches { behavior } = &two.outcome else {
+            panic!("{backend:?}: {two:?}");
+        };
+        let hidden_steps = behavior.iter().filter(|m| m.event.is_none()).count();
+        assert_eq!(hidden_steps, 2, "{backend:?}");
+
+        let explicit_loss = read(
+            &program,
+            r#"{"state": {"inbox": [], "got": []}}
+{"action": "send", "args": [1]}
+{"action": "lose", "args": [1], "state": {"inbox": []}}
+"#,
+        );
+        let logged = validate_on(
+            &program,
+            &explicit_loss,
+            &Options { max_hidden: Some(0), ..Options::default() },
+            backend,
+        );
+        assert!(matches!(logged.outcome, Outcome::Matches { .. }), "{backend:?}: {logged:?}");
+    }
+}
+
+#[test]
+fn max_hidden_prevents_unbounded_hidden_explosion_and_scopes_invariants() {
+    let spec = r#"
+struct State { x: Int, committed: Bool }
+impl State {
+    action init() -> State { State { x: 0, committed: false } }
+    action tick(self) -> State { Self { ..self, x: self.x + 1 } }
+    action commit(self) -> State { Self { ..self, committed: true } }
+    action next(self) -> State { any { self.tick(), self.commit() } }
+    fn small(self) -> Bool { self.x <= 3 }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    hidden = [State::tick];
+    invariants = [State::small];
+    deadlock = false;
+}
+"#;
+    let program = load(spec, "m");
+    let trace = read(
+        &program,
+        r#"{"state": {"x": 0, "committed": false}}
+{"action": "commit", "state": {"x": 2, "committed": true}}
+"#,
+    );
+    let unbounded = validate(&program, &trace, &Options { max_states: 20, max_hidden: None });
+    assert!(
+        matches!(unbounded.outcome, Outcome::InvariantViolated { ref name, at: 1, .. } if name == "State::small"),
+        "{unbounded:?}"
+    );
+    let too_tight = validate(&program, &trace, &Options { max_states: 20, max_hidden: Some(1) });
+    assert!(matches!(too_tight.outcome, Outcome::Diverges { at: 1, .. }), "{too_tight:?}");
+    for limit in [2, 3] {
+        let ok = validate(&program, &trace, &Options { max_states: 20, max_hidden: Some(limit) });
+        assert!(matches!(ok.outcome, Outcome::Matches { .. }), "limit {limit}: {ok:?}");
+    }
+    let violates = validate(&program, &trace, &Options { max_states: 20, max_hidden: Some(4) });
+    assert!(
+        matches!(violates.outcome, Outcome::InvariantViolated { ref name, at: 1, .. } if name == "State::small"),
+        "{violates:?}"
+    );
+}
+
+#[test]
+fn max_hidden_matches_brute_force_oracle_and_session_rollback() {
+    let mut reads_hidden = lost_update();
+    reads_hidden.model.hidden = vec![ActionId(1)];
+    let mut rng = Rng(0xbadc_0ffe);
+    for max_hidden in [Some(0), Some(1), Some(2), None] {
+        let options = Options { max_hidden, ..Options::default() };
+        for case in 0..200 {
+            let events = random_trace(&mut rng);
+            let trace = Trace { events: events.clone() };
+            let report = validate(&reads_hidden, &trace, &options);
+            let expected = brute::expected(&events, Some(1), max_hidden);
+            match (&report.outcome, expected) {
+                (Outcome::Matches { behavior }, brute::Expected::Matches) => {
+                    assert_witness(&events, behavior, Some(1));
+                    if let Some(limit) = max_hidden {
+                        let mut run = 0usize;
+                        for step in behavior {
+                            if step.event.is_none() {
+                                run += 1;
+                                assert!(run <= limit, "case {case} exceeded max_hidden {limit}");
+                            } else {
+                                run = 0;
+                            }
+                        }
+                    }
+                }
+                (Outcome::Diverges { at, .. }, brute::Expected::Diverges(exp)) => {
+                    assert_eq!(*at, exp, "max_hidden={max_hidden:?} case {case}");
+                }
+                (Outcome::InvariantViolated { at, .. }, brute::Expected::Invariant(exp)) => {
+                    assert_eq!(*at, exp, "max_hidden={max_hidden:?} case {case}");
+                }
+                (got, want) => {
+                    panic!("max_hidden={max_hidden:?} case {case}: got {got:?}, want {want:?}")
+                }
+            }
+        }
+    }
+
+    let program = load(CHANNEL, "lossy_log");
+    let mut session =
+        Session::open(&program, &Options { max_hidden: Some(1), ..Options::default() })
+            .expect("session opens");
+    let trace = read(
+        &program,
+        r#"{"state": {"inbox": [], "got": []}}
+{"action": "send", "args": [0], "state": {"inbox": [0]}}
+{"action": "send", "args": [1], "state": {"inbox": [0, 1]}}
+{"action": "recv", "args": [1], "state": {"inbox": [], "got": [1]}}
+"#,
+    );
+    assert_eq!(session.push(&trace.events[0]), Ok(1));
+    assert_eq!(session.push(&trace.events[1]), Ok(1));
+    assert_eq!(session.push(&trace.events[2]), Ok(1));
+    let bad = read(
+        &program,
+        "{\"state\": {}}\n{\"action\": \"send\", \"args\": [2], \"state\": {\"inbox\": [2]}}\n",
+    );
+    assert!(session.push(&bad.events[1]).is_err());
+    assert_eq!(session.matched(), 3);
+    assert_eq!(session.push(&trace.events[3]), Ok(1));
+    assert_eq!(session.matched(), 4);
+}
+
+#[test]
+fn witnesses_enumerate_all_24_delivery_orders_and_budgets_issue_37() {
+    use spock_engine::trace::{TruncatedBy, WitnessOptions, WitnessStatus, collect_witnesses_on};
+
+    const DELIVERIES: &str = r#"
+struct State {
+    delivered: Set<Int>,
+}
+
+impl State {
+    action init() -> State {
+        State { delivered: {} }
+    }
+
+    action deliver(self, item: Int) -> State {
+        require !(item in self.delivered);
+        Self { delivered: self.delivered | {item} }
+    }
+
+    action next(self) -> State {
+        any item in 0..4 {
+            self.deliver(item)
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.delivered.len() == 4
+    }
+
+    fn impossible(self) -> Bool {
+        self.delivered.len() > 4
+    }
+}
+
+model deliveries {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+    let program = load(DELIVERIES, "deliveries");
+
+    for backend in [spock_engine::Backend::MachineCode, spock_engine::Backend::Vm] {
+        // All 4! = 24 delivery orders share the exact same terminal state `{0,1,2,3}` yet must
+        // all be returned as distinct `(action, args)` witnesses and marked `Exhausted`.
+        let rep = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("done".into()),
+                project: None,
+                max_depth: 4,
+                limit: 24,
+                max_states: 1000,
+            },
+            backend,
+        )
+        .expect("witnesses collect");
+        assert_eq!(rep.status, WitnessStatus::Exhausted, "backend={backend:?}");
+        assert_eq!(rep.truncated_by, None);
+        assert_eq!(rep.witnesses.len(), 24);
+        let mut orders = std::collections::BTreeSet::new();
+        for w in &rep.witnesses {
+            assert_eq!(w.depth, 4);
+            assert_eq!(w.inputs.len(), 4);
+            let order: Vec<i64> = w
+                .inputs
+                .iter()
+                .map(|inp| match inp.args.as_slice() {
+                    [spock_engine::Value::Int(n)] => *n,
+                    other => panic!("unexpected args: {other:?}"),
+                })
+                .collect();
+            assert!(orders.insert(order), "duplicate input order returned");
+        }
+        assert_eq!(orders.len(), 24);
+
+        // Capped by `limit`: returns 10 witnesses and explicitly reports `Truncated(Limit)`.
+        let capped = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("done".into()),
+                project: None,
+                max_depth: 4,
+                limit: 10,
+                max_states: 1000,
+            },
+            backend,
+        )
+        .expect("capped witnesses collect");
+        assert_eq!(capped.status, WitnessStatus::Truncated);
+        assert_eq!(capped.truncated_by, Some(TruncatedBy::Limit));
+        assert_eq!(capped.witnesses.len(), 10);
+
+        // Capped by `max_depth = 3`: depth-3 non-goal nodes still have successors -> Truncated(MaxDepth).
+        let shallow = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("done".into()),
+                project: None,
+                max_depth: 3,
+                limit: 100,
+                max_states: 1000,
+            },
+            backend,
+        )
+        .expect("shallow witnesses collect");
+        assert_eq!(shallow.status, WitnessStatus::Truncated);
+        assert_eq!(shallow.truncated_by, Some(TruncatedBy::MaxDepth));
+        assert!(shallow.witnesses.is_empty());
+
+        // Impossible goal with full depth 4: all depth-4 paths terminate -> Unreachable.
+        let unreach = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("impossible".into()),
+                project: None,
+                max_depth: 4,
+                limit: 100,
+                max_states: 1000,
+            },
+            backend,
+        )
+        .expect("unreachable goal collects");
+        assert_eq!(unreach.status, WitnessStatus::Unreachable);
+        assert_eq!(unreach.truncated_by, None);
+        assert!(unreach.witnesses.is_empty());
+    }
+}
+
+#[test]
+fn witnesses_collect_one_shortest_behavior_per_projection_value_issue_39() {
+    use spock_engine::trace::{TruncatedBy, WitnessOptions, WitnessStatus, collect_witnesses_on};
+
+    const WINDOW: &str = r#"
+struct State {
+    step: Int,
+    val: Int,
+    saw_drop: Bool,
+    saw_repeat: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { step: 0, val: 0, saw_drop: false, saw_repeat: false }
+    }
+
+    action set(self, next_val: Int) -> State {
+        require self.step < 3;
+        State {
+            step: self.step + 1,
+            val: next_val,
+            saw_drop: self.saw_drop || next_val < self.val,
+            saw_repeat: self.saw_repeat || next_val == self.val,
+        }
+    }
+
+    action next(self) -> State {
+        any v in 0..3 {
+            self.set(v)
+        }
+    }
+
+    fn finished(self) -> Bool {
+        self.step == 3
+    }
+
+    fn bucket(self) -> Int {
+        self.val * 4 + (if self.saw_drop { 2 } else { 0 }) + (if self.saw_repeat { 1 } else { 0 })
+    }
+
+    fn never(self) -> Bool {
+        self.step > 3
+    }
+}
+
+model window {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+    let program = load(WINDOW, "window");
+
+    for backend in [spock_engine::Backend::MachineCode, spock_engine::Backend::Vm] {
+        // Exhaustive projection over finished states: every reachable bucket gets exactly one
+        // shortest replayable behavior and status is `Exhausted`.
+        let rep = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("finished".into()),
+                project: Some("bucket".into()),
+                max_depth: 3,
+                limit: 32,
+                max_states: 5000,
+            },
+            backend,
+        )
+        .expect("projection witnesses collect");
+        assert_eq!(rep.status, WitnessStatus::Exhausted, "backend={backend:?}");
+        assert_eq!(rep.truncated_by, None);
+        assert!(
+            rep.witnesses.len() >= 8,
+            "expected multiple reachable buckets, got {}",
+            rep.witnesses.len()
+        );
+
+        let mut buckets = std::collections::BTreeSet::new();
+        for w in &rep.witnesses {
+            let Some(spock_engine::Value::Int(b)) = w.projection else {
+                panic!("expected int projection, got {:?}", w.projection);
+            };
+            assert!(buckets.insert(b), "duplicate projection value {b}");
+            assert_eq!(w.depth, 3);
+            assert_eq!(w.inputs.len(), 3);
+        }
+
+        // Budget truncation by `limit`:
+        let lim = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("finished".into()),
+                project: Some("bucket".into()),
+                max_depth: 3,
+                limit: 2,
+                max_states: 5000,
+            },
+            backend,
+        )
+        .expect("limit projection");
+        assert_eq!(lim.status, WitnessStatus::Truncated);
+        assert_eq!(lim.truncated_by, Some(TruncatedBy::Limit));
+        assert_eq!(lim.witnesses.len(), 2);
+
+        // Budget truncation by `max_states`:
+        let ms = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: None,
+                project: Some("bucket".into()),
+                max_depth: 3,
+                limit: 32,
+                max_states: 2,
+            },
+            backend,
+        )
+        .expect("max_states projection");
+        assert_eq!(ms.status, WitnessStatus::Truncated);
+        assert_eq!(ms.truncated_by, Some(TruncatedBy::MaxStates));
+
+        // Unreachable goal with projection:
+        let unreach = collect_witnesses_on(
+            &program,
+            &WitnessOptions {
+                goal: Some("never".into()),
+                project: Some("bucket".into()),
+                max_depth: 3,
+                limit: 32,
+                max_states: 5000,
+            },
+            backend,
+        )
+        .expect("unreachable projection");
+        assert_eq!(unreach.status, WitnessStatus::Unreachable);
+        assert!(unreach.witnesses.is_empty());
+    }
 }

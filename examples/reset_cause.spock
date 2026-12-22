@@ -1,0 +1,70 @@
+// A closed subscription doesn't tell us who ended it. With one reader, only
+// the reader leaving should start the last-unsubscribe notifier. No timer fires.
+type Cause = | SourceCompleted | LastReaderLeft
+type Handle = | NotJoined | Open | Closed
+type Notice = | Item | Completed | Failed
+
+struct State {
+    handle: Handle,
+    notices: Seq<Notice>,
+    source_connected: Bool,
+    leave_calls: Int,
+    gate_observed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { handle: NotJoined, notices: [], source_connected: false,
+                leave_calls: 0, gate_observed: false }
+    }
+
+    action join(self) -> State {
+        require self.handle == NotJoined;
+        Self { ..self, handle: Open, source_connected: true }
+    }
+
+    action close(self, cause: Cause) -> State {
+        require self.handle == Open;
+        match cause {
+            SourceCompleted => Self { ..self, handle: Closed, notices: self.notices.push(Completed),
+                                      source_connected: false },
+            // The notifier hasn't emitted, so the source stays connected in this case.
+            LastReaderLeft => Self { ..self, handle: Closed, leave_calls: self.leave_calls + 1,
+                                     gate_observed: true },
+        }
+    }
+
+    action next(self) -> State {
+        any { self.join(), any cause: Cause { self.close(cause) } }
+    }
+
+    fn closed(self) -> Bool { self.handle == Closed }
+    fn listening(self) -> Bool { self.handle == Open }
+    fn completed(self) -> Bool { self.closed() && self.notices == [Completed] }
+    fn withdrew(self) -> Bool { self.closed() && self.notices == [] }
+    fn two_ways_to_close() -> Temporal {
+        possibly(State::listening && possibly_next(State::completed) && possibly_next(State::withdrew))
+    }
+    fn no_completion(self) -> Bool { !self.completed() }
+    fn no_withdrawal(self) -> Bool { !self.withdrew() }
+}
+
+model one_reader {
+    init = State::init;
+    next = State::next;
+    terminal = State::closed;
+}
+model same_open_reader { ..one_reader; properties = [State::two_ways_to_close]; }
+
+// These expected failures select inputs. Only observations from running the
+// library against one_reader can tell us which callback it actually invoked.
+model seek_completion {
+    ..one_reader;
+    invariants = [State::no_completion];
+    expect = invariant(State::no_completion);
+}
+model seek_withdrawal {
+    ..one_reader;
+    invariants = [State::no_withdrawal];
+    expect = invariant(State::no_withdrawal);
+}

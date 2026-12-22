@@ -120,7 +120,10 @@ impl<A> MonitorPlan<A> {
                 })
             })
             .collect();
-        let roots = roots.iter().map(|root| slots[root.0].unwrap()).collect();
+        let roots = roots
+            .iter()
+            .map(|&root| slots[root.0].ok_or(PlanError::InvalidRoot(root)))
+            .collect::<Result<_, _>>()?;
         Ok(Self { nodes, slots, roots, bit_count })
     }
 
@@ -160,7 +163,10 @@ impl<A> MonitorPlan<A> {
     ) -> Result<MonitorBits, E> {
         let mut now: Vec<bool> = Vec::with_capacity(self.nodes.len());
         let mut bits = MonitorBits(vec![0; self.bit_count.div_ceil(64)].into_boxed_slice());
-        let prior = |bits: &MonitorBits, node: NodeId| bits.get(self.slots[node.0].unwrap());
+        let prior = |bits: &MonitorBits, node: NodeId| {
+            let slot = self.slots[node.0].expect("`new` retains every node a past operator reads");
+            bits.get(slot)
+        };
         for (index, node) in self.nodes.iter().enumerate() {
             let me = NodeId(index);
             let value = match *node {

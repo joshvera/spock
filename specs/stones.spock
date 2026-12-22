@@ -33,11 +33,11 @@ fn weighed(seq: Seq<Int>, coef: Map<Int, Int>, i: Int) -> Int {
 
 // Whether pieces seq weigh wt, each on one side of the balance or off it.
 fn weighs(seq: Seq<Int>, wt: Int) -> Bool {
-    any coef in maps({ i for i in 1..=N }, {-1, 0, 1}) { weighed(seq, coef, 1) == wt }
+    exists coef in maps({ i for i in 1..=N }, {-1, 0, 1}) { weighed(seq, coef, 1) == wt }
 }
 
 fn a_solution_exists() -> Bool {
-    any p in partitions([], W) { all wt in 1..=W { weighs(p, wt) } }
+    exists p in partitions([], W) { all wt in 1..=W { weighs(p, wt) } }
 }
 
 model forty_pounds {

@@ -48,7 +48,7 @@ pub(crate) enum EprStatus {
 pub(crate) fn try_prove(program: &Program, check_vacuity: bool) -> EprStatus {
     // Temporal properties (liveness/refinement lowering) fall back to SMT for now.
     if !program.model.properties.is_empty()
-        || crate::encode::bitvec_eligibility(program).is_err()
+        || program.uses_bitvec()
         || crate::encode::probability_eligibility(program).is_err()
     {
         return EprStatus::Fallback;
@@ -187,6 +187,10 @@ fn expr_has_index(e: &Expr) -> bool {
         ExprKind::Bool(_)
         | ExprKind::Int(_)
         | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_)
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
         | ExprKind::Local(_) => false,
@@ -261,9 +265,14 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             | spock_ir::Pattern::Bool(_)
             | spock_ir::Pattern::Int(_)
             | spock_ir::Pattern::BitVec(_)
+            | spock_ir::Pattern::Float(_)
+            | Pattern::Rational(_)
+            | spock_ir::Pattern::Char(_)
+            | spock_ir::Pattern::Str(_)
             | spock_ir::Pattern::Atom(..) => {}
             spock_ir::Pattern::Bind(lid) => out.push(*lid),
-            spock_ir::Pattern::Tuple(ps)
+            spock_ir::Pattern::Struct(_, ps)
+            | spock_ir::Pattern::Tuple(ps)
             | spock_ir::Pattern::Ctor(_, _, ps)
             | spock_ir::Pattern::Or(ps) => {
                 for p in ps {
@@ -283,7 +292,11 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             return false;
         }
         match &e.kind {
-            ExprKind::BitVec(_) => false,
+            ExprKind::BitVec(_)
+            | ExprKind::Float(_)
+            | ExprKind::Rational(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_) => false,
             ExprKind::Bool(_)
             | ExprKind::Int(_)
             | ExprKind::Atom(..)
@@ -324,10 +337,13 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             | ExprKind::Seq(xs) => {
                 xs.iter().all(|x| expr_ok(program, x, proved, state_params, depth))
             }
-            ExprKind::Map(pairs) => pairs.iter().all(|(k, v)| {
-                expr_ok(program, k, proved, state_params, depth)
-                    && expr_ok(program, v, proved, state_params, depth)
-            }),
+            ExprKind::Map(pairs) => {
+                map_keys_statically_distinct(pairs)
+                    && pairs.iter().all(|(k, v)| {
+                        expr_ok(program, k, proved, state_params, depth)
+                            && expr_ok(program, v, proved, state_params, depth)
+                    })
+            }
             ExprKind::If { cond, then, otherwise } => {
                 expr_ok(program, cond, proved, state_params, depth)
                     && expr_ok(program, then, proved, state_params, depth)
@@ -543,7 +559,7 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
             return false;
         }
     }
-    for &fid in &program.model.step_constraints {
+    for &fid in program.model.step_constraints.iter().chain(program.model.step_properties.iter()) {
         let f = &program.fns[fid.index()];
         let mut params = FxHashSet::default();
         if f.locals.first().is_some_and(|l| is_state_ty(l.ty)) {
@@ -572,10 +588,51 @@ fn all_map_indices_proved_total(program: &Program, proved_total_indices: &[usize
     true
 }
 
+/// True for a pure `Int`-literal constant (e.g., range bounds from an unused sibling trait impl
+/// in the same file). It can never fail evaluation or violate a range type, and if the active
+/// model ever references it, `expr_in_epr` rejects the reference's `Type::Int`.
+fn is_pure_int_literal_const(program: &Program, c: &spock_ir::Const) -> bool {
+    matches!(program.tys[c.ty.index()], Type::Int)
+        && matches!(&c.value, Some(Expr { kind: ExprKind::Int(_), .. }))
+}
+
+/// True when a map literal's keys are guaranteed distinct at compile time (0/1 entries, or
+/// distinct `Bool`/`Atom` literals). Dynamic or duplicate keys fall back to Z3 SMT so duplicate
+/// map key evaluation errors are checked soundly.
+fn map_keys_statically_distinct(pairs: &[(Expr, Expr)]) -> bool {
+    if pairs.len() < 2 {
+        return true;
+    }
+    let mut seen_bools = [false; 2];
+    let mut seen_atoms = FxHashSet::default();
+    for (k, _) in pairs {
+        match &k.kind {
+            ExprKind::Bool(b) => {
+                let idx = usize::from(*b);
+                if seen_bools[idx] {
+                    return false;
+                }
+                seen_bools[idx] = true;
+            }
+            ExprKind::Atom(tid, idx) => {
+                if !seen_atoms.insert((*tid, *idx)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Checks whether the program's types and functions stay inside the EPR fragment.
 fn program_in_epr(program: &Program, inductive: &[(&str, FnId, &Expr)]) -> bool {
     // Reject recursive functions.
     if program.fns.iter().any(|f| f.recursive) {
+        return false;
+    }
+    // EPR does not encode or WD-check state/step constraints; fall back to Z3 SMT.
+    if !program.model.constraints.is_empty() || !program.model.step_constraints.is_empty() {
         return false;
     }
     // Check `State` type and all `Const` types.
@@ -587,6 +644,9 @@ fn program_in_epr(program: &Program, inductive: &[(&str, FnId, &Expr)]) -> bool 
         return false;
     }
     for c in &program.consts {
+        if is_pure_int_literal_const(program, c) {
+            continue;
+        }
         if !ty_in_epr(program, c.ty, false, &mut FxHashSet::default()) {
             return false;
         }
@@ -632,7 +692,15 @@ fn ty_in_epr(
 ) -> bool {
     match &program.tys[ty.index()] {
         Type::Bool => true,
-        Type::Int | Type::BitVec(_) | Type::Range { .. } | Type::Seq(_) => false,
+        Type::Int
+        | Type::Nat
+        | Type::BitVec(_)
+        | Type::Float(_)
+        | Type::Rational
+        | Type::Char
+        | Type::String
+        | Type::Range { .. }
+        | Type::Seq(_) => false,
         Type::Tuple(tys) => tys.iter().all(|&t| ty_in_epr(program, t, forbid_abstract, visiting)),
         Type::Set(et) => key_ty_in_epr(program, *et, visiting),
         Type::Map(kt, vt) => {
@@ -668,7 +736,12 @@ fn key_ty_in_epr(program: &Program, ty: Ty, visiting: &mut FxHashSet<TypeId>) ->
     match &program.tys[ty.index()] {
         Type::Bool => true,
         Type::Int
+        | Type::Nat
         | Type::BitVec(_)
+        | Type::Float(_)
+        | Type::Rational
+        | Type::Char
+        | Type::String
         | Type::Range { .. }
         | Type::Seq(_)
         | Type::Set(_)
@@ -734,10 +807,16 @@ fn domain_in_epr(program: &Program, dom: &Domain) -> bool {
 fn pattern_in_epr(p: &Pattern) -> bool {
     match p {
         Pattern::Wild | Pattern::Bind(_) | Pattern::Bool(_) | Pattern::Atom(_, _) => true,
-        Pattern::Int(_) | Pattern::BitVec(_) => false,
-        Pattern::Ctor(_, _, pats) | Pattern::Tuple(pats) | Pattern::Or(pats) => {
-            pats.iter().all(pattern_in_epr)
-        }
+        Pattern::Int(_)
+        | Pattern::BitVec(_)
+        | Pattern::Float(_)
+        | Pattern::Rational(_)
+        | Pattern::Char(_)
+        | Pattern::Str(_) => false,
+        Pattern::Ctor(_, _, pats)
+        | Pattern::Struct(_, pats)
+        | Pattern::Tuple(pats)
+        | Pattern::Or(pats) => pats.iter().all(pattern_in_epr),
     }
 }
 
@@ -749,6 +828,10 @@ fn expr_in_epr(program: &Program, e: &Expr) -> bool {
         ExprKind::Bool(_) | ExprKind::Atom(_, _) | ExprKind::Const(_) | ExprKind::Local(_) => true,
         ExprKind::Int(_)
         | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_)
         | ExprKind::Seq(_)
         | ExprKind::Choose { .. }
         | ExprKind::Enabled(_, _) => false,
@@ -969,6 +1052,9 @@ fn add_ty_bounds(program: &Program, ty: Ty, bounds: &mut FxHashMap<TypeId, usize
 
 fn count_consts_bounds(program: &Program, bounds: &mut FxHashMap<TypeId, usize>) -> bool {
     for c in &program.consts {
+        if is_pure_int_literal_const(program, c) {
+            continue;
+        }
         match &c.value {
             None => {
                 if !add_ty_bounds(program, c.ty, bounds) {
@@ -1023,9 +1109,11 @@ fn count_stored_value_bounds(
 }
 
 fn count_state_bounds(program: &Program, bounds: &mut FxHashMap<TypeId, usize>) -> bool {
-    let state_ty =
-        Ty(program.tys.iter().position(|t| *t == Type::Def(program.state)).unwrap() as u32);
-    add_ty_bounds(program, state_ty, bounds)
+    // A program whose state type isn't interned has no states to bound.
+    let Some(state_ty) = program.tys.iter().position(|t| *t == Type::Def(program.state)) else {
+        return false;
+    };
+    add_ty_bounds(program, Ty(state_ty as u32), bounds)
 }
 
 fn count_branch_bounds(
@@ -1184,6 +1272,7 @@ fn count_expr_bounds(
             // Effective quantifier under polarity: `pos == *exists` is existential, else universal.
             let is_existential = pos == *exists;
             let mut next_under_univ = under_univ;
+            let mut concrete_univ_mult: Option<usize> = Some(1);
             for (_, dom) in binders {
                 let binder_ty = match dom {
                     Domain::Type(ty) => *ty,
@@ -1192,8 +1281,18 @@ fn count_expr_bounds(
                         _ => return false,
                     },
                 };
-                if !is_existential && ty_contains_abstract(program, binder_ty) {
-                    next_under_univ = true;
+                if !is_existential {
+                    if ty_contains_abstract(program, binder_ty) {
+                        next_under_univ = true;
+                    } else {
+                        // A finite concrete universal quantifier `∀x: C. body(x)` expands into
+                        // `|C|` concrete instantiations, so any inner existential witnesses over
+                        // `Abstract` sorts must be counted once per instantiation of `C`.
+                        concrete_univ_mult = concrete_univ_mult.and_then(|acc| {
+                            concrete_ty_cardinality(program, binder_ty)
+                                .and_then(|c| acc.checked_mul(c))
+                        });
+                    }
                 }
                 if let Domain::Set(se) = dom
                     && !count_expr_bounds_both(program, se, next_under_univ, bounds)
@@ -1209,7 +1308,15 @@ fn count_expr_bounds(
                     }
                 }
             }
-            count_expr_bounds(program, body, pos, next_under_univ, bounds)
+            if !is_existential && !next_under_univ {
+                let mut body_bounds = FxHashMap::default();
+                if !count_expr_bounds(program, body, pos, next_under_univ, &mut body_bounds) {
+                    return false;
+                }
+                merge_scaled_bounds(bounds, &body_bounds, concrete_univ_mult)
+            } else {
+                count_expr_bounds(program, body, pos, next_under_univ, bounds)
+            }
         }
         ExprKind::If { cond, then, otherwise } => {
             count_expr_bounds_both(program, cond, under_univ, bounds)
@@ -1273,6 +1380,7 @@ fn count_expr_bounds(
                 ([(lid, Domain::Type(_))], ExprKind::Local(v)) if lid == v
             );
             let mut next_univ = under_univ;
+            let mut concrete_univ_mult: Option<usize> = Some(1);
             if !is_identity {
                 for (_, d) in binders {
                     let binder_ty = match d {
@@ -1282,8 +1390,15 @@ fn count_expr_bounds(
                             _ => return false,
                         },
                     };
-                    if !pos && ty_contains_abstract(program, binder_ty) {
-                        next_univ = true;
+                    if !pos {
+                        if ty_contains_abstract(program, binder_ty) {
+                            next_univ = true;
+                        } else {
+                            concrete_univ_mult = concrete_univ_mult.and_then(|acc| {
+                                concrete_ty_cardinality(program, binder_ty)
+                                    .and_then(|c| acc.checked_mul(c))
+                            });
+                        }
                     }
                     if let Domain::Set(se) = d
                         && !count_expr_bounds_both(program, se, next_univ, bounds)
@@ -1300,8 +1415,19 @@ fn count_expr_bounds(
                     }
                 }
             }
-            filter.as_ref().is_none_or(|f| count_expr_bounds(program, f, pos, next_univ, bounds))
-                && count_stored_value_bounds(program, value, next_univ, bounds)
+            if !is_identity && !pos && !next_univ {
+                let mut body_bounds = FxHashMap::default();
+                let ok =
+                    filter.as_ref().is_none_or(|f| {
+                        count_expr_bounds(program, f, pos, next_univ, &mut body_bounds)
+                    }) && count_stored_value_bounds(program, value, next_univ, &mut body_bounds);
+                ok && merge_scaled_bounds(bounds, &body_bounds, concrete_univ_mult)
+            } else {
+                filter
+                    .as_ref()
+                    .is_none_or(|f| count_expr_bounds(program, f, pos, next_univ, bounds))
+                    && count_stored_value_bounds(program, value, next_univ, bounds)
+            }
         }
         ExprKind::MapOf { domain, value, .. } => {
             let next_univ = under_univ || domain_has_abstract(program, domain);
@@ -1326,6 +1452,96 @@ fn count_expr_bounds_both(
         && count_expr_bounds(program, e, false, under_univ, bounds)
 }
 
+/// Upper-bound finite cardinality of a concrete (non-Abstract) type for scaling inner
+/// existential witness counts under a universal quantifier. Returns `None` if unbounded or
+/// overflowed.
+fn concrete_ty_cardinality(program: &Program, ty: Ty) -> Option<usize> {
+    match &program.tys[ty.index()] {
+        Type::Bool => Some(2),
+        Type::Range { lo, hi } => {
+            let a = match program.consts[lo.index()].value.as_ref()?.kind {
+                ExprKind::Int(v) => v,
+                _ => return None,
+            };
+            let b = match program.consts[hi.index()].value.as_ref()?.kind {
+                ExprKind::Int(v) => v,
+                _ => return None,
+            };
+            if b < a { Some(0) } else { usize::try_from(b.checked_sub(a)?.checked_add(1)?).ok() }
+        }
+        Type::Tuple(tys) => {
+            let mut acc = 1usize;
+            for &t in tys {
+                acc = acc.checked_mul(concrete_ty_cardinality(program, t)?)?;
+            }
+            Some(acc)
+        }
+        Type::Set(et) => {
+            let n = concrete_ty_cardinality(program, *et)?;
+            if n >= usize::BITS as usize { None } else { 1usize.checked_shl(n as u32) }
+        }
+        Type::Map(kt, vt) => {
+            let k = concrete_ty_cardinality(program, *kt)?;
+            let v = concrete_ty_cardinality(program, *vt)?.checked_add(1)?;
+            let mut acc = 1usize;
+            for _ in 0..k {
+                acc = acc.checked_mul(v)?;
+            }
+            Some(acc)
+        }
+        Type::Def(tid) => match &program.types[tid.index()].kind {
+            TypeDefKind::Atoms(names) => Some(names.len()),
+            TypeDefKind::Struct(fields) => {
+                let mut acc = 1usize;
+                for f in fields {
+                    acc = acc.checked_mul(concrete_ty_cardinality(program, f.ty)?)?;
+                }
+                Some(acc)
+            }
+            TypeDefKind::Variant(ctors) => {
+                let mut total = 0usize;
+                for c in ctors {
+                    let mut prod = 1usize;
+                    for f in &c.fields {
+                        prod = prod.checked_mul(concrete_ty_cardinality(program, f.ty)?)?;
+                    }
+                    total = total.checked_add(prod)?;
+                }
+                Some(total)
+            }
+            TypeDefKind::Abstract => None,
+        },
+        _ => None,
+    }
+}
+
+fn merge_scaled_bounds(
+    bounds: &mut FxHashMap<TypeId, usize>,
+    body_bounds: &FxHashMap<TypeId, usize>,
+    mult: Option<usize>,
+) -> bool {
+    if body_bounds.is_empty() {
+        return true;
+    }
+    let Some(m) = mult else {
+        return false;
+    };
+    for (&tid, &cnt) in body_bounds {
+        let Some(scaled) = cnt.checked_mul(m) else {
+            return false;
+        };
+        let entry = bounds.entry(tid).or_insert(0);
+        let Some(next) = entry.checked_add(scaled) else {
+            return false;
+        };
+        if next > MAX_ABSTRACT_BOUND {
+            return false;
+        }
+        *entry = next;
+    }
+    true
+}
+
 fn domain_has_abstract(program: &Program, dom: &Domain) -> bool {
     match dom {
         Domain::Type(ty) => ty_contains_abstract(program, *ty),
@@ -1338,7 +1554,16 @@ fn domain_has_abstract(program: &Program, dom: &Domain) -> bool {
 
 fn ty_contains_abstract(program: &Program, ty: Ty) -> bool {
     match &program.tys[ty.index()] {
-        Type::Bool | Type::Int | Type::BitVec(_) | Type::Range { .. } | Type::Seq(_) => false,
+        Type::Bool
+        | Type::Int
+        | Type::Nat
+        | Type::BitVec(_)
+        | Type::Float(_)
+        | Type::Rational
+        | Type::Char
+        | Type::String
+        | Type::Range { .. }
+        | Type::Seq(_) => false,
         Type::Tuple(tys) => tys.iter().any(|&t| ty_contains_abstract(program, t)),
         Type::Set(et) => ty_contains_abstract(program, *et),
         Type::Map(kt, vt) => {
@@ -1449,6 +1674,9 @@ impl<'a> EprCtx<'a> {
 
         // Initialize constants in declaration order.
         for (i, c) in p.consts.iter().enumerate() {
+            if is_pure_int_literal_const(p, c) {
+                continue;
+            }
             let cid = ConstId(i as u32);
             let val = match &c.value {
                 Some(expr) => ctx.eval(expr, &FxHashMap::default())?,
@@ -2291,6 +2519,14 @@ impl<'a> EprCtx<'a> {
                 let Val::Atom(_, bits) = val else { return None };
                 Some(bits[*idx as usize])
             }
+            Pattern::Struct(_, pats) => {
+                let Val::Struct(_, vs) = val else { return None };
+                let mut parts = Vec::with_capacity(pats.len());
+                for (p, v) in pats.iter().zip(vs.iter()) {
+                    parts.push(self.match_pattern(p, v, env)?);
+                }
+                Some(self.and_all(&parts))
+            }
             Pattern::Tuple(pats) => {
                 let Val::Tuple(vs) = val else { return None };
                 let mut parts = Vec::with_capacity(pats.len());
@@ -2317,7 +2553,12 @@ impl<'a> EprCtx<'a> {
                 }
                 Some(self.or_all(&hits))
             }
-            Pattern::Int(_) | Pattern::BitVec(_) => None,
+            Pattern::Int(_)
+            | Pattern::BitVec(_)
+            | Pattern::Float(_)
+            | Pattern::Rational(_)
+            | Pattern::Char(_)
+            | Pattern::Str(_) => None,
         }
     }
 

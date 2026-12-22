@@ -1,0 +1,41 @@
+// One repair path parks at 1; another reaches 2 and then retires at 3.
+// A parked job still owes an acknowledgement, but Next cannot emit it.
+struct State { phase: Int }
+
+impl State {
+    action init() -> State { State { phase: 0 } }
+    action move_to(self, dest: Int) -> State { State { phase: dest } }
+    action next(self) -> State {
+        match self.phase {
+            0 => any { self.move_to(1), self.move_to(2) },
+            2 => self.move_to(3),
+            _ => self,
+        }
+    }
+    action acknowledge(self) -> State {
+        require self.phase == 1;
+        self.move_to(3)
+    }
+    fn parked(self) -> Bool { self.phase == 1 }
+    fn repaired(self) -> Bool { self.phase == 1 || self.phase == 2 }
+    fn can_park() -> Temporal { possibly(State::parked) }
+    fn fair_repair() -> Temporal { within(1) { possibly_fair(State::repaired) } }
+    fn fair_park() -> Temporal { possibly_fair(State::parked) }
+}
+
+model plant {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+model ordinary { ..plant; properties = [State::can_park]; }
+model fair {
+    ..plant;
+    fairness = [weakly_fair(State::acknowledge), weakly_fair(State::next)];
+    properties = [State::fair_repair];
+}
+model unfair_parking {
+    ..fair;
+    properties = [State::fair_park];
+    expect = property(State::fair_park);
+}

@@ -1,4 +1,5 @@
-//! External SMT-LIB2 solver driver (`z3` or `cvc5`) over stdin/stdout pipes.
+//! SMT-LIB2 solver driver: built-in pure-Rust CDCL(T) solver (`native`, default) plus optional
+//! external solver subprocesses (`z3` or `cvc5`) for differential checking.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -12,21 +13,36 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::native::NativeSession;
 use crate::sexp::{self, Sexp};
 
-/// Which external SMT-LIB2 solver binary to invoke.
+/// Which SMT-LIB2 solver backend to invoke.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Solver {
+    /// Built-in pure-Rust proof-producing CDCL(T) solver (zero external binaries).
     #[default]
+    Native,
     Z3,
     Cvc5,
 }
 
 impl Solver {
+    /// Default solver for `ProveOptions` / `SymbolicOptions`.
+    /// Uses `Solver::Native` by default; honors `SPOCK_SMT_SOLVER=native|z3|cvc5` when set.
+    #[must_use]
+    pub fn default_from_env() -> Self {
+        match std::env::var("SPOCK_SMT_SOLVER").ok().as_deref() {
+            Some("z3") => Solver::Z3,
+            Some("cvc5") => Solver::Cvc5,
+            _ => Solver::Native,
+        }
+    }
+
     pub fn binary(self) -> &'static str {
         match self {
             Solver::Z3 => "z3",
             Solver::Cvc5 => "cvc5",
+            Solver::Native => "native",
         }
     }
 
@@ -34,6 +50,7 @@ impl Solver {
         match self {
             Solver::Z3 => "install Z3 (e.g. `brew install z3` or `apt install z3`)",
             Solver::Cvc5 => "install cvc5 (e.g. `brew install cvc5`)",
+            Solver::Native => "built-in pure-Rust solver (no external install required)",
         }
     }
 }
@@ -243,12 +260,22 @@ const Z3_PROCESS_TIMEOUT_MULTIPLIER: u64 = 4;
 /// `Instant::checked_add` never overflow on huge `--timeout` values.
 const MAX_SOLVER_TIMEOUT: Duration = Duration::from_millis(u32::MAX as u64);
 
-/// A live SMT-LIB2 solver session.
+/// A live SMT-LIB2 solver session (either built-in pure-Rust `Native` or external `Z3`/`Cvc5`).
 ///
 /// Queries are isolated via `(reset)` rather than `(push 1)`/`(pop 1)` so Z3 stays in
 /// non-incremental mode (full preprocessing tactics and immune to Z3 5.4.1's incremental
 /// `(push 1)` soundness bug on datatype + array + quantifier formulas).
 pub struct Session {
+    solver: Solver,
+    backend: SessionBackend,
+}
+
+enum SessionBackend {
+    Native(Box<NativeSession>),
+    External(Box<ExternalSession>),
+}
+
+struct ExternalSession {
     solver: Solver,
     timeout: Duration,
     timeout_ms: u128,
@@ -263,19 +290,75 @@ pub struct Session {
 }
 
 impl Session {
-    /// Returns the underlying solver backend (`Z3` or `Cvc5`).
+    /// Returns the underlying solver backend (`Z3`, `Cvc5`, or `Native`).
     pub(crate) fn solver(&self) -> Solver {
         self.solver
     }
 
-    /// Spawns `solver` in SMT-LIB2 mode with a per-query timeout (`Duration::ZERO` = no limit).
+    /// Starts `solver` in SMT-LIB2 mode with a per-query timeout (`Duration::ZERO` = no limit).
     pub fn start(solver: Solver, timeout: Duration, record: bool) -> Result<Self, String> {
+        match solver {
+            Solver::Native => Ok(Session {
+                solver,
+                backend: SessionBackend::Native(Box::new(NativeSession::start(timeout, record))),
+            }),
+            Solver::Z3 | Solver::Cvc5 => Ok(Session {
+                solver,
+                backend: SessionBackend::External(Box::new(ExternalSession::start(
+                    solver, timeout, record,
+                )?)),
+            }),
+        }
+    }
+
+    pub fn reset(&mut self) -> Result<(), String> {
+        match &mut self.backend {
+            SessionBackend::Native(n) => {
+                n.reset();
+                Ok(())
+            }
+            SessionBackend::External(e) => e.reset(),
+        }
+    }
+
+    pub fn send(&mut self, commands: &str) -> Result<(), String> {
+        match &mut self.backend {
+            SessionBackend::Native(n) => n.send(commands),
+            SessionBackend::External(e) => e.send(commands),
+        }
+    }
+
+    pub fn check_sat(&mut self) -> Result<CheckSat, String> {
+        match &mut self.backend {
+            SessionBackend::Native(n) => n.check_sat(),
+            SessionBackend::External(e) => e.check_sat(),
+        }
+    }
+
+    pub fn get_values(&mut self, exprs: &[String]) -> Result<Vec<Sexp>, String> {
+        match &mut self.backend {
+            SessionBackend::Native(n) => n.get_values(exprs),
+            SessionBackend::External(e) => e.get_values(exprs),
+        }
+    }
+
+    pub fn transcript(&self) -> Option<&str> {
+        match &self.backend {
+            SessionBackend::Native(n) => n.transcript(),
+            SessionBackend::External(e) => e.transcript(),
+        }
+    }
+}
+
+impl ExternalSession {
+    /// Spawns `solver` in SMT-LIB2 mode with a per-query timeout (`Duration::ZERO` = no limit).
+    fn start(solver: Solver, timeout: Duration, record: bool) -> Result<Self, String> {
         #[cfg(unix)]
         unix_proc::install_signal_handlers();
         let timeout = timeout.min(MAX_SOLVER_TIMEOUT);
         let ms = if timeout.is_zero() { 0 } else { timeout.as_millis().max(1) };
         let (child, pid_slot, stdin, stdout, stderr) = Self::spawn_child(solver, timeout, ms)?;
-        let mut session = Session {
+        let mut session = ExternalSession {
             solver,
             timeout,
             timeout_ms: ms,
@@ -319,11 +402,12 @@ impl Session {
                 cmd.args(["-in", "-smt2"]);
             }
             Solver::Cvc5 => {
-                cmd.args(["--lang", "smt2", "--arrays-exp", "--pre-skolem-quant=on"]);
+                cmd.args(["--lang", "smt2", "--arrays-exp", "--fp-exp", "--pre-skolem-quant=on"]);
                 if !timeout.is_zero() {
                     cmd.arg(format!("--tlimit-per={ms}"));
                 }
             }
+            Solver::Native => unreachable!("Native solver runs in-process"),
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|err| {
@@ -621,17 +705,7 @@ impl Session {
                 exprs.len()
             ));
         }
-        let mut out = Vec::with_capacity(pairs.len());
-        for pair in pairs {
-            let Sexp::List(mut items) = pair else {
-                return Err(format!("expected (expr val) pair in get-value, got {pair:?}"));
-            };
-            if items.len() != 2 {
-                return Err(format!("expected 2-element pair in get-value, got {items:?}"));
-            }
-            out.push(items.pop().unwrap());
-        }
-        Ok(out)
+        pairs.into_iter().map(pair_value).collect()
     }
 
     pub fn transcript(&self) -> Option<&str> {
@@ -714,7 +788,16 @@ impl Session {
     }
 }
 
-impl Drop for Session {
+fn pair_value(pair: Sexp) -> Result<Sexp, String> {
+    let Sexp::List(items) = pair else {
+        return Err(format!("expected (expr val) pair in get-value, got {pair:?}"));
+    };
+    let [_, value] = <[Sexp; 2]>::try_from(items)
+        .map_err(|items| format!("expected 2-element pair in get-value, got {items:?}"))?;
+    Ok(value)
+}
+
+impl Drop for ExternalSession {
     fn drop(&mut self) {
         let _ = self.stdin.write_all(b"(exit)\n");
         let _ = self.stdin.flush();
@@ -725,6 +808,16 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_value_pairs_require_exactly_an_expression_and_a_value() {
+        let parse = |text| sexp::parse_one(text).unwrap().0;
+        assert_eq!(pair_value(parse("(x 42)")), Ok(parse("42")));
+        assert_eq!(pair_value(parse("(x (mk_State 1 true))")), Ok(parse("(mk_State 1 true)")));
+        for malformed in ["x", "()", "(x)", "(x 42 extra)"] {
+            assert!(pair_value(parse(malformed)).is_err(), "{malformed}");
+        }
+    }
 
     #[test]
     fn watchdog_recovers_session_after_hard_timeout() {

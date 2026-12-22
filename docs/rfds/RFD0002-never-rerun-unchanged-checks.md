@@ -19,6 +19,12 @@ changed, spock prints the earlier answer without exploring. In a second stage,
 if only the invariants changed, it checks the stored states instead of
 exploring again.
 
+Implementation status: stage 1, results, is implemented in `spock_check` and
+answers explicit-state checks run by the suite commands of
+[RFD0021](RFD0021-unified-suites-and-proof-progress.md), with `--no-cache` and
+`--cache-dir`. Stage 2, stored state spaces, `--link` and a `spock cache`
+command remain proposals.
+
 ## Motivation
 
 Model checking is the slowest step in working with a spec, and most runs

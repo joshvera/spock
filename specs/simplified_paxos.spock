@@ -95,7 +95,7 @@ impl State {
         any b in BALLOTS, q in QUORUMS, v: Value {
             require all m in self.p2a { m.ballot != b };
             let ms = { m for m in self.p1b if m.ballot == b && m.acceptor in q };
-            require all a in q { any m in ms { m.acceptor == a } };
+            require all a in q { exists m in ms { m.acceptor == a } };
             require all m in ms { m.max_value == None } || Some(v) == forced_value(ms);
             Self { ..self, p2a: self.p2a | {P2a { ballot: b, value: v }} }
         }
@@ -117,7 +117,7 @@ impl State {
     action decide(self) -> State {
         any b in BALLOTS, q in QUORUMS {
             let ms = { m for m in self.p2b if m.ballot == b && m.acceptor in q };
-            require all a in q { any m in ms { m.acceptor == a } };
+            require all a in q { exists m in ms { m.acceptor == a } };
             any m in ms { Self { ..self, decision: Some(m.value) } }
         }
     }
@@ -137,7 +137,7 @@ impl State {
     }
 
     fn nontriviality(self) -> Bool {
-        (self.decision == None || any m in self.p2a { Some(m.value) == self.decision })
+        (self.decision == None || exists m in self.p2a { Some(m.value) == self.decision })
             && all m in self.p1b {
                 (m.max_value != None || m.max_v_ballot == 0)
                     && (m.max_value == None || 0 < m.max_v_ballot)

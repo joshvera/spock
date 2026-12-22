@@ -1,0 +1,152 @@
+================================================================================
+Generic types close with adjacent angles
+================================================================================
+
+struct S { a: Set<Set<u8>>, b: Map<Int, Option<Seq<Int>>>, c: q::Item, d: (Int, Bool), e: (Int), }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (struct_declaration
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        name: (field_identifier)
+        type: (generic_type
+          type: (type_identifier)
+          type_arguments: (type_arguments
+            (generic_type
+              type: (type_identifier)
+              type_arguments: (type_arguments
+                (type_identifier))))))
+      (field_declaration
+        name: (field_identifier)
+        type: (generic_type
+          type: (type_identifier)
+          type_arguments: (type_arguments
+            (type_identifier)
+            (generic_type
+              type: (type_identifier)
+              type_arguments: (type_arguments
+                (generic_type
+                  type: (type_identifier)
+                  type_arguments: (type_arguments
+                    (type_identifier))))))))
+      (field_declaration
+        name: (field_identifier)
+        type: (scoped_type_identifier
+          path: (identifier)
+          name: (identifier)))
+      (field_declaration
+        name: (field_identifier)
+        type: (tuple_type
+          (type_identifier)
+          (type_identifier)))
+      (field_declaration
+        name: (field_identifier)
+        type: (tuple_type
+          (type_identifier))))))
+
+================================================================================
+Range types
+================================================================================
+
+struct S { a: 0..N, b: -1..=1, c: (N - 1)..=N, d: 0..N + 1, e: 1..=CAP * 2, f: Set<0..3>, g: t[0]..s.len(), }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (struct_declaration
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        name: (field_identifier)
+        type: (range_type
+          start: (integer_literal)
+          end: (identifier)))
+      (field_declaration
+        name: (field_identifier)
+        type: (range_type
+          start: (unary_expression
+            operand: (integer_literal))
+          end: (integer_literal)))
+      (field_declaration
+        name: (field_identifier)
+        type: (range_type
+          start: (parenthesized_expression
+            (binary_expression
+              left: (identifier)
+              right: (integer_literal)))
+          end: (identifier)))
+      (field_declaration
+        name: (field_identifier)
+        type: (range_type
+          start: (integer_literal)
+          end: (binary_expression
+            left: (identifier)
+            right: (integer_literal))))
+      (field_declaration
+        name: (field_identifier)
+        type: (range_type
+          start: (integer_literal)
+          end: (binary_expression
+            left: (identifier)
+            right: (integer_literal))))
+      (field_declaration
+        name: (field_identifier)
+        type: (generic_type
+          type: (type_identifier)
+          type_arguments: (type_arguments
+            (range_type
+              start: (integer_literal)
+              end: (integer_literal)))))
+      (field_declaration
+        name: (field_identifier)
+        type: (range_type
+          start: (index_expression
+            value: (identifier)
+            index: (integer_literal))
+          end: (method_call_expression
+            receiver: (identifier)
+            method: (field_identifier)
+            arguments: (arguments)))))))
+
+================================================================================
+Binder types and parameter types
+================================================================================
+
+fn f(x: 0..3, g: Set<(Int, 0..2)>) -> Bool { all v: 0..=1 { v >= x } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (range_type
+          start: (integer_literal)
+          end: (integer_literal)))
+      (parameter
+        name: (identifier)
+        type: (generic_type
+          type: (type_identifier)
+          type_arguments: (type_arguments
+            (tuple_type
+              (type_identifier)
+              (range_type
+                start: (integer_literal)
+                end: (integer_literal)))))))
+    return_type: (type_identifier)
+    body: (block
+      value: (quantifier_expression
+        binder: (binder
+          pattern: (identifier)
+          type: (range_type
+            start: (integer_literal)
+            end: (integer_literal)))
+        body: (block
+          value: (binary_expression
+            left: (identifier)
+            right: (identifier)))))))

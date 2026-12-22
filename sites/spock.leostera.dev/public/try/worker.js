@@ -4,12 +4,14 @@
 //
 //   page → worker  { type: 'init', module: WebAssembly.Module | null }
 //   worker → page  { type: 'ready' } or { type: 'failed', message }
+//   page → worker  { type: 'format', id, source }
+//   worker → page  { type: 'formatted', id, source } or { type: 'error', id, name, message }
 //   page → worker  { type: 'check', id, source, options }
 //   worker → page  { type: 'report', id, report, ms } or { type: 'error', id, name, message, ms }
 //
 // The report posted is report.js's `brief`: the verdict, the counts and the clipped text. The
 // trace as JSON stays here.
-import init, { check, initSync } from './pkg/spock.js';
+import init, { check, format, initSync } from './pkg/spock.js';
 import { brief } from './report.js';
 
 self.onmessage = async ({ data }) => {
@@ -23,9 +25,13 @@ self.onmessage = async ({ data }) => {
     }
     return;
   }
-  if (data.type !== 'check') return;
+  if (data.type !== 'check' && data.type !== 'format') return;
   const started = performance.now();
   try {
+    if (data.type === 'format') {
+      self.postMessage({ type: 'formatted', id: data.id, source: format(data.source) });
+      return;
+    }
     const report = brief(check(data.source, { ...data.options, text: true }));
     self.postMessage({ type: 'report', id: data.id, report, ms: performance.now() - started });
   } catch (error) {

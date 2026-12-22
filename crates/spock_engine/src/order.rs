@@ -15,6 +15,7 @@ use crate::{
 };
 
 /// The integer `w` is: in its payload, or in the store.
+#[inline(always)]
 pub(crate) fn int_of(store: &Store, w: Word) -> i64 {
     match w.as_small() {
         Some(n) => n,
@@ -22,34 +23,153 @@ pub(crate) fn int_of(store: &Store, w: Word) -> i64 {
     }
 }
 
-/// A constructor value's `Ctor` word and its fields.
-pub(crate) fn data_of(store: &Store, w: Word) -> (Word, &[Word]) {
-    if w.tag() == Tag::Ctor {
-        (w, &[])
-    } else {
-        let words = store.words(w);
-        (words[0], &words[1..])
+/// Stack-allocated or store-borrowed payload fields of a constructor value (zero heap allocation).
+pub(crate) enum CtorFields<'a> {
+    Slice(&'a [Word]),
+    One([Word; 1]),
+}
+
+impl CtorFields<'_> {
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[Word] {
+        match self {
+            CtorFields::Slice(s) => s,
+            CtorFields::One(a) => a,
+        }
     }
 }
 
+/// A constructor value's `Ctor` word and its payload fields.
+#[inline(always)]
+pub(crate) fn data_of(store: &Store, w: Word) -> (Word, CtorFields<'_>) {
+    match w.tag() {
+        Tag::Ctor => (w, CtorFields::Slice(&[])),
+        Tag::SmallCtor1 => (w.small_ctor1_ctor(), CtorFields::One([w.small_ctor1_payload()])),
+        _ => {
+            let words = store.words(w);
+            (words[0], CtorFields::Slice(&words[1..]))
+        }
+    }
+}
+
+/// A constructor value's `Ctor` word.
+#[inline(always)]
+pub(crate) fn ctor_of(store: &Store, w: Word) -> Word {
+    match w.tag() {
+        Tag::Ctor => w,
+        Tag::SmallCtor1 => w.small_ctor1_ctor(),
+        _ => store.words(w)[0],
+    }
+}
+
+/// Field `i` of a constructor value's payload.
+#[inline(always)]
+pub(crate) fn payload_of(store: &Store, w: Word, i: u32) -> Word {
+    if w.tag() == Tag::SmallCtor1 {
+        debug_assert_eq!(i, 0);
+        w.small_ctor1_payload()
+    } else {
+        store.words(w)[i as usize + 1]
+    }
+}
+
+#[inline(always)]
 pub(crate) fn cmp(store: &Store, a: Word, b: Word) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
-    match (a.tag(), b.tag()) {
-        (Tag::Bool, Tag::Bool) | (Tag::Atom, Tag::Atom) | (Tag::Ctor, Tag::Ctor) => {
-            a.raw().cmp(&b.raw())
+    let (ta, tb) = (a.tag(), b.tag());
+    if ta == tb {
+        match ta {
+            Tag::Bool | Tag::Atom | Tag::Ctor => return a.raw().cmp(&b.raw()),
+            Tag::Int => {
+                // Both are immediate small ints (signed 56-bit in low 56 bits; tag in high 8 bits).
+                return ((a.raw() << 8) as i64).cmp(&((b.raw() << 8) as i64));
+            }
+            _ => {}
         }
+    }
+    cmp_slow(store, a, b, ta, tb)
+}
+
+#[inline(never)]
+fn cmp_slow(store: &Store, a: Word, b: Word, ta: Tag, tb: Tag) -> Ordering {
+    match (ta, tb) {
         (Tag::Int | Tag::Big, Tag::Int | Tag::Big) => int_of(store, a).cmp(&int_of(store, b)),
-        (Tag::Ctor | Tag::Data, Tag::Ctor | Tag::Data) => {
-            let ((ca, fa), (cb, fb)) = (data_of(store, a), data_of(store, b));
-            ca.raw().cmp(&cb.raw()).then_with(|| cmp_all(store, fa, fb))
+        (Tag::Ctor | Tag::SmallCtor1 | Tag::Data, Tag::Ctor | Tag::SmallCtor1 | Tag::Data) => {
+            let ((ca, fa_buf), (cb, fb_buf)) = (data_of(store, a), data_of(store, b));
+            let (fa, fb) = (fa_buf.as_slice(), fb_buf.as_slice());
+            let o = ca.raw().cmp(&cb.raw());
+            if o.is_ne() {
+                return o;
+            }
+            if fa.len() == fb.len() {
+                match fa.len() {
+                    0 => return Ordering::Equal,
+                    1 => return cmp(store, fa[0], fb[0]),
+                    2 => {
+                        let o = cmp(store, fa[0], fb[0]);
+                        return if o.is_ne() { o } else { cmp(store, fa[1], fb[1]) };
+                    }
+                    3 => {
+                        let o = cmp(store, fa[0], fb[0]);
+                        if o.is_ne() {
+                            return o;
+                        }
+                        let o = cmp(store, fa[1], fb[1]);
+                        return if o.is_ne() { o } else { cmp(store, fa[2], fb[2]) };
+                    }
+                    _ => {}
+                }
+            }
+            cmp_all(store, fa, fb)
         }
         (Tag::BitVec, Tag::BitVec) => {
             crate::bitvec::read(store, a).cmp(&crate::bitvec::read(store, b))
         }
-        (Tag::Tuple, Tag::Tuple) => cmp_all(store, store.words(a), store.words(b)),
-        (Tag::Set, Tag::Set) | (Tag::Seq, Tag::Seq) | (Tag::Map, Tag::Map) => {
+        (Tag::Float, Tag::Float) => {
+            crate::float::read(store, a).total_cmp(crate::float::read(store, b))
+        }
+        (Tag::Rational | Tag::SmallRat, Tag::Rational | Tag::SmallRat) => {
+            crate::rational::read(store, a).cmp(&crate::rational::read(store, b))
+        }
+        (Tag::Char, Tag::Char) => a.as_char().cmp(&b.as_char()),
+        (Tag::String, Tag::String) => crate::text::cmp_str(store, a, b),
+        (Tag::Tuple, Tag::Tuple) => {
+            let (xa, xb) = (store.words(a), store.words(b));
+            if xa.len() == 2 && xb.len() == 2 {
+                let o = cmp(store, xa[0], xb[0]);
+                return if o.is_ne() { o } else { cmp(store, xa[1], xb[1]) };
+            }
+            cmp_all(store, xa, xb)
+        }
+        (
+            Tag::Set | Tag::SmallIntSet | Tag::SmallAtomSet | Tag::SmallCtorSet,
+            Tag::Set | Tag::SmallIntSet | Tag::SmallAtomSet | Tag::SmallCtorSet,
+        ) => {
+            // Fast O(1) comparison for same-domain unboxed bitsets (proved in
+            // `TypedTLA.bitset_lex_order_iff`): shorter first, then lowest differing bit.
+            if let (Some((ma, ba, _)), Some((mb, bb, _))) =
+                (a.small_set_parts(), b.small_set_parts())
+                && ba == bb
+            {
+                let ord = ma.count_ones().cmp(&mb.count_ones());
+                if ord.is_ne() {
+                    return ord;
+                }
+                let diff = ma ^ mb;
+                if diff == 0 {
+                    return Ordering::Equal;
+                }
+                let lsb = diff & diff.wrapping_neg();
+                return if (ma & lsb) != 0 { Ordering::Less } else { Ordering::Greater };
+            }
+            let (mut ba, mut bb) = ([Word::FALSE; 56], [Word::FALSE; 56]);
+            let x = a.unpack_small_set(&mut ba).unwrap_or_else(|| store.words(a));
+            let y = b.unpack_small_set(&mut bb).unwrap_or_else(|| store.words(b));
+            x.len().cmp(&y.len()).then_with(|| cmp_all(store, x, y))
+        }
+        (Tag::Seq, Tag::Seq) | (Tag::Map, Tag::Map) => {
             let (x, y) = (store.words(a), store.words(b));
             x.len().cmp(&y.len()).then_with(|| cmp_all(store, x, y))
         }
@@ -58,6 +178,7 @@ pub(crate) fn cmp(store: &Store, a: Word, b: Word) -> Ordering {
     }
 }
 
+#[inline]
 fn cmp_all(store: &Store, x: &[Word], y: &[Word]) -> Ordering {
     for (a, b) in x.iter().zip(y) {
         let o = cmp(store, *a, *b);

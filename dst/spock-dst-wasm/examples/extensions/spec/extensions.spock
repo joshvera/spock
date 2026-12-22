@@ -1,0 +1,183 @@
+// End-to-end Spock specs verifying ALL 4 deterministic WASI host extensions in `spock-dst-wasm`:
+//   1. Virtual Fault-Injecting POSIX VFS (`std::fs` + `sync_all` + `vfs_power_loss` + `EIO`)
+//   2. Virtual Deterministic Fault-Injecting Network (`net_send` / `net_recv` / `net_partition`)
+//   3. Post-Boot WASM Memory Snapshots (`spock_run` skipping heavy boot work per seed)
+//   4. Native Host Crypto & Compression (`crypto_hmac_sha256` + `compress_deflate` / `decompress_inflate`)
+
+// --- 1. Durable Authenticated WAL over Virtual POSIX VFS + Host Crypto/Deflate ---
+struct WalState {
+    committed: Int,
+    crashes: Int,
+    verified_macs: Int,
+}
+
+impl WalState {
+    action init() -> WalState {
+        WalState { committed: 0, crashes: 0, verified_macs: 0 }
+    }
+
+    action append_ok(self) -> WalState {
+        WalState {
+            ..self,
+            committed: self.committed + 1,
+            verified_macs: self.verified_macs + 1,
+        }
+    }
+
+    action append_ioerr(self) -> WalState {
+        self
+    }
+
+    action power_loss_recover(self) -> WalState {
+        WalState { ..self, crashes: self.crashes + 1 }
+    }
+
+    action next(self) -> WalState {
+        any {
+            self.append_ok(),
+            self.append_ioerr(),
+            self.power_loss_recover(),
+        }
+    }
+
+    fn durable_monotonic(self, next: WalState) -> Bool {
+        next.committed >= self.committed && next.verified_macs >= self.verified_macs
+    }
+}
+
+model wal_vfs {
+    init = WalState::init;
+    next = WalState::next;
+    step_properties = [WalState::durable_monotonic];
+    deadlock = false;
+}
+
+// --- 2. Multi-Node Tally Sync over Virtual Deterministic Fault-Injecting Network ---
+struct NetState {
+    local: Int,
+    server: Int,
+    partitioned: Bool,
+}
+
+impl NetState {
+    action init() -> NetState {
+        NetState { local: 0, server: 0, partitioned: false }
+    }
+
+    action inc_and_send(self) -> NetState {
+        NetState { ..self, local: self.local + 1 }
+    }
+
+    action deliver(self, next_server: Int) -> NetState {
+        require next_server >= self.server && next_server <= self.local;
+        NetState { ..self, server: next_server }
+    }
+
+    action toggle_partition(self, p: Bool) -> NetState {
+        require p != self.partitioned;
+        NetState { ..self, partitioned: p }
+    }
+
+    action next(self) -> NetState {
+        any {
+            self.inc_and_send(),
+            any s in self.server..=self.local { self.deliver(s) },
+            self.toggle_partition(true),
+            self.toggle_partition(false),
+        }
+    }
+
+    fn server_never_exceeds_local(self) -> Bool {
+        self.server <= self.local
+    }
+
+    fn server_monotonic(self, next: NetState) -> Bool {
+        next.server >= self.server
+    }
+}
+
+model net_sync {
+    init = NetState::init;
+    next = NetState::next;
+    invariants = [NetState::server_never_exceeds_local];
+    step_properties = [NetState::server_monotonic];
+    deadlock = false;
+}
+
+// --- 3. Post-Boot Snapshot Mode (boots heavy state ONCE, restores in ~0.1ms per seed) ---
+struct SnapState {
+    boot_magic: Int,
+    counter: Int,
+}
+
+impl SnapState {
+    action init() -> SnapState {
+        SnapState { boot_magic: 42, counter: 0 }
+    }
+
+    action step_inc(self, d: Int) -> SnapState {
+        require d >= 1 && d <= 3;
+        SnapState { ..self, counter: self.counter + d }
+    }
+
+    action next(self) -> SnapState {
+        any d in 1..=3 { self.step_inc(d) }
+    }
+
+    fn magic_preserved(self) -> Bool {
+        self.boot_magic == 42
+    }
+}
+
+model snap_boot {
+    init = SnapState::init;
+    next = SnapState::next;
+    invariants = [SnapState::magic_preserved];
+    deadlock = false;
+}
+
+// ---- Tests ----
+
+test ext_vfs_crypto_durable {
+    model = wal_vfs;
+    mode = dst;
+    runtime = wasm;
+    entry = "build/wal_vfs.wasm";
+    seeds = 50;
+    steps = 25;
+    faults = { drop: 20, crash: 20 };
+    coverage = strict;
+}
+
+test ext_vfs_bug_missing_fsync {
+    ..ext_vfs_crypto_durable;
+    args = ["--bug-no-fsync"];
+    expect = diverges;
+}
+
+test ext_net_crdt_sync {
+    model = net_sync;
+    mode = dst;
+    runtime = wasm;
+    entry = "build/net_sync.wasm";
+    seeds = 50;
+    steps = 30;
+    faults = { drop: 20, reorder: 35, duplicate: 25 };
+    coverage = strict;
+}
+
+test ext_net_bug_stale_overwrite {
+    ..ext_net_crdt_sync;
+    args = ["--bug-overwrite"];
+    expect = diverges;
+}
+
+test ext_snapshot_fast_boot {
+    model = snap_boot;
+    mode = dst;
+    runtime = wasm;
+    entry = "build/snap_heavy.wasm";
+    seeds = 200;
+    steps = 20;
+    coverage = strict;
+}

@@ -1,0 +1,5 @@
+{application, stock_ledger_example, [
+    {description, "Runnable Erlang stock ledger example checked with spock"},
+    {vsn, "0.1.0"},
+    {applications, [kernel, stdlib]}
+]}.

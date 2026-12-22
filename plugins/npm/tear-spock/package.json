@@ -1,0 +1,59 @@
+{
+  "name": "tear-spock",
+  "version": "0.18.0",
+  "description": "Tear deterministic simulation, model-based, and property-based testing bridge for spock trace conformance",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/spock.git",
+    "directory": "plugins/npm/tear-spock"
+  },
+  "homepage": "https://github.com/leostera/spock#readme",
+  "bugs": {
+    "url": "https://github.com/leostera/spock/issues"
+  },
+  "keywords": [
+    "spock",
+    "tear",
+    "deterministic-simulation",
+    "model-based-testing",
+    "property-based-testing",
+    "trace-validation",
+    "tla",
+    "formal-methods"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/tear-spock.test.mjs"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.3.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "peerDependencies": {
+    "@anomaly/tear": ">=0.3.0"
+  },
+  "peerDependenciesMeta": {
+    "@anomaly/tear": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

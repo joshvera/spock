@@ -1,0 +1,336 @@
+name: Plugins
+on:
+  push:
+    branches: [main]
+    paths:
+      - "plugins/**"
+      - "crates/**"
+      - "examples/stock_ledger.spock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/plugins.yml"
+  pull_request:
+    paths:
+      - "plugins/**"
+      - "crates/**"
+      - "examples/stock_ledger.spock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/plugins.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spock-plugins-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+
+jobs:
+  build-spock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+      - name: Build release spock binary for plugin test suites
+        run: cargo build --release -p spock-cli --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: target/release/spock
+          retention-days: 1
+
+  beam:
+    needs: [build-spock]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27"
+          elixir-version: "1.18"
+          rebar3-version: "3.24"
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - name: Run Erlang spock core + example tests
+        working-directory: plugins/hexpm/spock
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          rebar3 eunit
+          (cd examples/stock_ledger && rebar3 eunit)
+          (cd examples/stock_ledger && ! rebar3 as failing eunit --module=failing_examples)
+      - name: Run Elixir ex_unit_spock + example tests
+        working-directory: plugins/hexpm/ex_unit_spock
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+        run: |
+          set -euo pipefail
+          mix deps.get
+          mix compile --warnings-as-errors
+          mix test
+          (cd examples/stock_ledger && mix deps.get && mix test)
+          (cd examples/stock_ledger && ! mix test --only failing_example)
+      - name: Install Gleam 1.19.2 and run Gleam gleeunit_spock + example tests
+        working-directory: plugins/hexpm/gleeunit_spock
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gleam"
+          curl -fsSL --retry 5 --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" \
+            https://github.com/gleam-lang/gleam/releases/download/v1.19.2/gleam-v1.19.2-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP/gleam"
+          export PATH="$RUNNER_TEMP/gleam:$PATH"
+          gleam --version
+          gleam test --target javascript
+          gleam test --target erlang
+          (cd examples/stock_ledger && gleam test --target javascript && gleam test --target erlang)
+          (cd examples/stock_ledger && ! gleam run -m failing_demo --target erlang)
+          (cd examples/stock_ledger && ! gleam run -m failing_demo --target javascript)
+
+  go:
+    needs: [build-spock]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: plugins/go/spocktest/go.mod
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - name: Run Go spocktest plugin + example tests
+        working-directory: plugins/go/spocktest
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+          GOPROXY: "off"
+          GOSUMDB: "off"
+          GOFLAGS: "-mod=readonly"
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          go vet ./...
+          go test -count=1 -race -timeout 60s ./...
+          (cd examples/stock_ledger && go vet ./... && go test -count=1 -race -timeout 60s ./...)
+          (cd examples/stock_ledger && ! SPOCK_FAILING_EXAMPLES=1 go test -count=1 -run TestFailing ./...)
+
+  python:
+    needs: [build-spock]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - name: Run Python spock-trace, pytest-spock, and example tests
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          (cd plugins/pypi/spock-trace && uv run pytest -v && uv build)
+          (cd plugins/pypi/pytest-spock && uv run pytest -v && uv build)
+          (cd plugins/pypi/pytest-spock/examples/stock_ledger && uv run pytest -v)
+          (cd plugins/pypi/pytest-spock/examples/stock_ledger && ! SPOCK_FAILING_EXAMPLES=1 uv run pytest -v tests/test_failing_examples.py)
+
+  js:
+    needs: [build-spock]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - name: Run JS/TS spock-trace, jest-spock, and example tests
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+          SPOCK_CACHE_DIR: ${{ runner.temp }}/spock-cache
+          JEST_CACHE_DIR: ${{ runner.temp }}/jest-cache
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          (cd plugins/npm/spock-trace && npm install --package-lock=false --no-audit --no-fund && npm run typecheck && npm test && npm pack --dry-run)
+          (cd plugins/npm/spock-trace/examples/stock_ledger && npm install --package-lock=false --no-audit --no-fund && npm test && ! npm run test:failing)
+          (cd plugins/npm/jest-spock && npm install --package-lock=false --no-audit --no-fund && npm run typecheck && npm test && npm pack --dry-run)
+          (cd plugins/npm/jest-spock/examples/stock_ledger && npm install --package-lock=false --no-audit --no-fund && npm test && ! npm run test:failing)
+
+  ruby:
+    needs: [build-spock]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - name: Run Ruby spock-trace, minitest-spock, and example tests
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          (cd plugins/rubygems/spock-trace && rake test && gem build spock-trace.gemspec)
+          (cd plugins/rubygems/minitest-spock && rake test && gem build minitest-spock.gemspec)
+          (cd plugins/rubygems/minitest-spock/examples/stock_ledger && ruby -I../../../spock-trace/lib -I../../lib test/stock_ledger_test.rb)
+          (cd plugins/rubygems/minitest-spock/examples/stock_ledger && ! SPOCK_FAILING_EXAMPLES=1 ruby -I../../../spock-trace/lib -I../../lib test/failing_examples_test.rb)
+
+  kotlin:
+    needs: [build-spock]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - name: Build and test Kotlin spock-trace, spock-junit5, and examples
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          (cd plugins/maven/spock-trace && gradle test build publishToMavenLocal --no-daemon)
+          (cd plugins/maven/spock-junit5 && gradle test build publishToMavenLocal --no-daemon)
+          (cd plugins/maven/examples/stock_ledger && gradle test --no-daemon)
+          (cd plugins/maven/examples/stock_ledger && ! SPOCK_FAILING_EXAMPLES=1 gradle test --no-daemon)
+
+  csharp:
+    needs: [build-spock]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - name: Install .NET 8 SDK and run Spock.Trace, Spock.Xunit, and example tests
+        working-directory: plugins/nuget
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+          DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+          DOTNET_NOLOGO: "1"
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
+          bash "$RUNNER_TEMP/dotnet-install.sh" --channel 8.0 --install-dir "$RUNNER_TEMP/dotnet" --architecture x64 --no-path
+          export DOTNET_ROOT="$RUNNER_TEMP/dotnet"
+          export PATH="$DOTNET_ROOT:$PATH"
+          dotnet --version
+          dotnet test Spock.Trace/tests/Spock.Trace.Tests/Spock.Trace.Tests.csproj --disable-build-servers
+          dotnet pack Spock.Trace/src/Spock.Trace/Spock.Trace.csproj -c Release --disable-build-servers
+          dotnet test Spock.Xunit/tests/Spock.Xunit.Tests/Spock.Xunit.Tests.csproj --disable-build-servers
+          dotnet pack Spock.Xunit/src/Spock.Xunit/Spock.Xunit.csproj -c Release --disable-build-servers
+          dotnet test Spock.Xunit/examples/stock_ledger/StockLedger.Example.csproj --disable-build-servers
+          ! SPOCK_FAILING_EXAMPLES=1 dotnet test Spock.Xunit/examples/stock_ledger/StockLedger.Example.csproj --filter "FullyQualifiedName~FailingExamplesTests" --disable-build-servers
+
+  swift:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+      - name: Build spock for macOS and run Swift xctest-spock + example tests
+        run: |
+          set -euo pipefail
+          cargo build --release -p spock-cli --locked
+          export SPOCK_BIN="$PWD/target/release/spock"
+          swift test --package-path plugins/swiftpm/xctest-spock --enable-xctest --disable-swift-testing
+          swift test --package-path plugins/swiftpm/xctest-spock/examples/stock_ledger --enable-xctest --disable-swift-testing
+          ! SPOCK_FAILING_EXAMPLES=1 swift test --package-path plugins/swiftpm/xctest-spock/examples/stock_ledger --enable-xctest --disable-swift-testing --filter FailingExamplesTests
+
+  c-cpp-zig:
+    name: C / C++ / Zig
+    needs: build-spock
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: target/release
+      - run: chmod +x target/release/spock
+      - name: Run C11 SDK unit tests
+        run: make -C plugins/c test
+      - name: Run C++20 SDK unit tests
+        run: make -C plugins/cpp test
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Run Zig SDK unit tests and WASI DST examples (C, C++, Zig)
+        run: |
+          export PATH="$PWD/target/release:$PATH"
+          (cd plugins/zig/spock_trace && zig build test && zig build wasi-example)
+          (cd plugins/zig/spock_trace/examples && spock test counter.spock --local)
+          make -C plugins/c wasi-example
+          make -C plugins/cpp wasi-example
+
+  plugins:
+    needs: [beam, go, python, js, ruby, kotlin, csharp, swift, c-cpp-zig]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "All plugin ecosystems passed."

@@ -1,0 +1,14 @@
+{application, spock, [
+    {description, "BEAM core and EUnit/Common Test bridge for spock trace conformance (OTP 27+)"},
+    {vsn, "0.17.0"},
+    {registered, []},
+    {applications, [kernel, stdlib]},
+    {env, []},
+    {modules, [spock, spock_collector, spock_drive, spock_dst, spock_gen_event, spock_runner]},
+    {licenses, ["MIT"]},
+    {files, ["src", "include", "examples", "rebar.config", "README.md", "LICENSE"]},
+    {links, [
+        {"GitHub", "https://github.com/leostera/spock"},
+        {"Package Directory", "https://github.com/leostera/spock/tree/main/plugins/hexpm/spock"}
+    ]}
+]}.

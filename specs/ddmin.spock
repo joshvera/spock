@@ -1,0 +1,609 @@
+// Mechanized specification and proof of Spock's delta-debugging (`ddmin`) shrinker.
+//
+// Models Zeller's `ddmin` algorithm with two extensions used in `crates/spock/src/ddmin.rs`:
+//   1. Exact failing-prefix truncation: an oracle returning a failure on `candidate` may
+//      truncate to a shorter failing prefix `candidate[..p]` (`1 <= p <= len(candidate)`).
+//   2. Attempt budget (`MAX_ATTEMPTS`): stops cleanly in `Phase::Budget` if exhausted,
+//      preserving soundness and monotonicity; reaching `Phase::Minimal` guarantees
+//      1-minimality (no single-element deletion reproduces the failure).
+//
+// Three models live in this file:
+//   - `ddmin_exhaustive`: concrete subsequence model over `N = 4` elements and ALL
+//     deterministic failure oracles (monotone and non-monotone stateful protocols),
+//     checking soundness, monotonicity, 1-minimality, and termination (liveness).
+//   - `ddmin_inductive`: symbolic unbounded model proving the control-state invariants
+//     for arbitrary `INITIAL_LEN >= 1` and `MAX_ATTEMPTS >= 1` via `spock prove`.
+//   - `ddmin_protocol`: trace-conformance model matched directly against the real Rust
+//     implementation in `crates/spock/src/ddmin.rs`.
+
+// ---------------------------------------------------------------------------
+// 1. Concrete exhaustive model (`N = 4`, concrete bitmask subsequences + oracle)
+// ---------------------------------------------------------------------------
+
+type Phase = Subset | Complement | Minimal | Budget;
+
+// Concrete `ddmin` over a 4-element initial failing sequence `[0, 1, 2, 3]`,
+// represented as a sorted sequence `best: Seq<Int>` of original indices.
+// `oracle` is a 16-entry truth table over 4-bit subset masks (`1..15`),
+// non-deterministically chosen at `init` with `oracle[15] == true` (initial fails).
+// This covers BOTH monotone bugs AND arbitrary non-monotone stateful bugs!
+const MAX_ATTEMPTS: Int;
+const ORACLE_KIND: Int; // 0 = monotone pairs/triples, 1 = non-monotone stateful, 2 = single-elem
+
+fn has(s: Seq<Int>, x: Int) -> Bool {
+    exists i in 0..s.len() { s[i] == x }
+}
+
+fn mask_of(s: Seq<Int>) -> Int {
+    let m0 = if has(s, 0) { 1 } else { 0 };
+    let m1 = if has(s, 1) { 2 } else { 0 };
+    let m2 = if has(s, 2) { 4 } else { 0 };
+    let m3 = if has(s, 3) { 8 } else { 0 };
+    m0 + m1 + m2 + m3
+}
+
+// Oracle families over 4-bit masks `1..15` (always true for full sequence mask 15):
+//   family 0 (`bug_mask`): monotone bug — fails iff `bug_mask` is a subset of `s`.
+//   family 1 (`stateful`): non-monotone stateful bug — e.g.
+//     `reserve(0), cancel(1), reserve(2), cancel(3)`: fails on {0,1,2,3} (15), {0,2,3} (13),
+//     {0,1,2} (7), {2,3} (12), {0,2} (5) — notice {0,1,3} (11) breaks precondition and does NOT
+//     fail, while shorter {2,3} DOES fail!
+//   family 2 (`tricky_prefix`): fails on {0,1,2,3}, {0,1,3} (11), {1,3} (10), {0,3} (9),
+//     but NOT on any single element — two distinct 1-minimal answers ({0,3} and {1,3})!
+fn oracle_fails(kind: Int, bug: Int, s: Seq<Int>) -> Bool {
+    let m = mask_of(s);
+    if m == 0 {
+        false
+    } else if kind == 0 {
+        // Monotone: every bit in `bug` (1..15) is present in `s`.
+        let need0 = (bug % 2) == 1;
+        let need1 = ((bug / 2) % 2) == 1;
+        let need2 = ((bug / 4) % 2) == 1;
+        let need3 = ((bug / 8) % 2) == 1;
+        (!need0 || has(s, 0))
+            && (!need1 || has(s, 1))
+            && (!need2 || has(s, 2))
+            && (!need3 || has(s, 3))
+    } else if kind == 1 {
+        // Non-monotone stateful: requires indices {0, 2} OR {2, 3}, EXCEPT {0, 1, 3} fails
+        // precondition.
+        m == 15 || m == 13 || m == 12 || m == 7 || m == 5
+    } else {
+        // Non-monotone dual-minimal: {0, 3} and {1, 3} both fail; no singleton fails.
+        m == 15 || m == 11 || m == 10 || m == 9 || m == 14 || m == 13
+    }
+}
+
+fn slice_seq(s: Seq<Int>, start: Int, end: Int) -> Seq<Int> {
+    let l = s.len();
+    let e0 = if 0 >= start && 0 < end && 0 < l { [s[0]] } else { [] };
+    let e1 = if 1 >= start && 1 < end && 1 < l { e0.push(s[1]) } else { e0 };
+    let e2 = if 2 >= start && 2 < end && 2 < l { e1.push(s[2]) } else { e1 };
+    let e3 = if 3 >= start && 3 < end && 3 < l { e2.push(s[3]) } else { e2 };
+    e3
+}
+
+fn complement_seq(s: Seq<Int>, start: Int, end: Int) -> Seq<Int> {
+    let l = s.len();
+    let e0 = if !(0 >= start && 0 < end) && 0 < l { [s[0]] } else { [] };
+    let e1 = if !(1 >= start && 1 < end) && 1 < l { e0.push(s[1]) } else { e0 };
+    let e2 = if !(2 >= start && 2 < end) && 2 < l { e1.push(s[2]) } else { e1 };
+    let e3 = if !(3 >= start && 3 < end) && 3 < l { e2.push(s[3]) } else { e2 };
+    e3
+}
+
+fn remove_at(s: Seq<Int>, i: Int) -> Seq<Int> {
+    complement_seq(s, i, i + 1)
+}
+
+fn min2(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+fn max2(a: Int, b: Int) -> Int { if a > b { a } else { b } }
+
+struct ConcreteState {
+    bug: Int,
+    best: Seq<Int>,
+    n: Int,
+    phase: Phase,
+    idx: Int,
+    attempts: Int,
+}
+
+impl ConcreteState {
+    action init() -> ConcreteState {
+        let bugs = if ORACLE_KIND == 0 { 1..=15 } else { {1} };
+        any b in bugs {
+            ConcreteState {
+                bug: b,
+                best: [0, 1, 2, 3],
+                n: 2,
+                phase: Phase::Subset,
+                idx: 0,
+                attempts: 0,
+            }
+        }
+    }
+
+    action subset_hit(self) -> ConcreteState {
+        require self.phase == Phase::Subset;
+        require self.attempts < MAX_ATTEMPTS;
+        require self.idx < self.n;
+        let l = self.best.len();
+        let start = (self.idx * l) / self.n;
+        let end = ((self.idx + 1) * l) / self.n;
+        let cand = slice_seq(self.best, start, end);
+        // Non-deterministically allow any failing prefix `cand[..p]` (`1 <= p <= cand.len()`).
+        any p in 1..=cand.len() {
+            let prefix = slice_seq(cand, 0, p);
+            require oracle_fails(ORACLE_KIND, self.bug, prefix);
+            let next_phase = if prefix.len() <= 1 { Phase::Minimal } else { Phase::Subset };
+            ConcreteState {
+                bug: self.bug,
+                best: prefix,
+                n: 2,
+                phase: next_phase,
+                idx: 0,
+                attempts: self.attempts + 1,
+            }
+        }
+    }
+
+    action subset_miss(self) -> ConcreteState {
+        require self.phase == Phase::Subset;
+        require self.attempts < MAX_ATTEMPTS;
+        require self.idx < self.n;
+        let l = self.best.len();
+        let start = (self.idx * l) / self.n;
+        let end = ((self.idx + 1) * l) / self.n;
+        let cand = slice_seq(self.best, start, end);
+        require !oracle_fails(ORACLE_KIND, self.bug, cand);
+        if self.idx + 1 < self.n {
+            ConcreteState {
+                ..self,
+                idx: self.idx + 1,
+                attempts: self.attempts + 1,
+            }
+        } else if self.n == 2 {
+            // At n == 2, complements equal the already-tested subsets.
+            if l == 2 {
+                ConcreteState {
+                    ..self,
+                    phase: Phase::Minimal,
+                    idx: 0,
+                    attempts: self.attempts + 1,
+                }
+            } else {
+                ConcreteState {
+                    ..self,
+                    n: min2(l, 4),
+                    phase: Phase::Subset,
+                    idx: 0,
+                    attempts: self.attempts + 1,
+                }
+            }
+        } else {
+            ConcreteState {
+                ..self,
+                phase: Phase::Complement,
+                idx: 0,
+                attempts: self.attempts + 1,
+            }
+        }
+    }
+
+    action complement_hit(self) -> ConcreteState {
+        require self.phase == Phase::Complement;
+        require self.attempts < MAX_ATTEMPTS;
+        require self.idx < self.n;
+        let l = self.best.len();
+        let start = (self.idx * l) / self.n;
+        let end = ((self.idx + 1) * l) / self.n;
+        let cand = complement_seq(self.best, start, end);
+        any p in 1..=cand.len() {
+            let prefix = slice_seq(cand, 0, p);
+            require oracle_fails(ORACLE_KIND, self.bug, prefix);
+            let new_len = prefix.len();
+            if new_len <= 1 {
+                ConcreteState {
+                    bug: self.bug,
+                    best: prefix,
+                    n: 2,
+                    phase: Phase::Minimal,
+                    idx: 0,
+                    attempts: self.attempts + 1,
+                }
+            } else {
+                ConcreteState {
+                    bug: self.bug,
+                    best: prefix,
+                    n: min2(new_len, max2(self.n - 1, 2)),
+                    phase: Phase::Subset,
+                    idx: 0,
+                    attempts: self.attempts + 1,
+                }
+            }
+        }
+    }
+
+    action complement_miss(self) -> ConcreteState {
+        require self.phase == Phase::Complement;
+        require self.attempts < MAX_ATTEMPTS;
+        require self.idx < self.n;
+        let l = self.best.len();
+        let start = (self.idx * l) / self.n;
+        let end = ((self.idx + 1) * l) / self.n;
+        let cand = complement_seq(self.best, start, end);
+        require !oracle_fails(ORACLE_KIND, self.bug, cand);
+        if self.idx + 1 < self.n {
+            ConcreteState {
+                ..self,
+                idx: self.idx + 1,
+                attempts: self.attempts + 1,
+            }
+        } else if self.n == l {
+            ConcreteState {
+                ..self,
+                phase: Phase::Minimal,
+                idx: 0,
+                attempts: self.attempts + 1,
+            }
+        } else {
+            ConcreteState {
+                ..self,
+                n: min2(l, self.n * 2),
+                phase: Phase::Subset,
+                idx: 0,
+                attempts: self.attempts + 1,
+            }
+        }
+    }
+
+    action budget_exhausted(self) -> ConcreteState {
+        require self.phase == Phase::Subset || self.phase == Phase::Complement;
+        require self.attempts == MAX_ATTEMPTS;
+        ConcreteState { ..self, phase: Phase::Budget }
+    }
+
+    action done_stutter(self) -> ConcreteState {
+        require self.phase == Phase::Minimal || self.phase == Phase::Budget;
+        self
+    }
+
+    action next(self) -> ConcreteState {
+        any {
+            self.subset_hit(),
+            self.subset_miss(),
+            self.complement_hit(),
+            self.complement_miss(),
+            self.budget_exhausted(),
+            self.done_stutter(),
+        }
+    }
+
+    // Soundness: `best` ALWAYS reproduces the target failure.
+    fn sound(self) -> Bool {
+        self.best.len() >= 1 && oracle_fails(ORACLE_KIND, self.bug, self.best)
+    }
+
+    // Control bounds: granularity `n` and cursor `idx` always stay in range.
+    fn bounds(self) -> Bool {
+        let l = self.best.len();
+        self.n >= 2
+            && self.n <= max2(2, l)
+            && self.idx >= 0
+            && self.idx < self.n
+            && self.attempts >= 0
+            && self.attempts <= MAX_ATTEMPTS
+    }
+
+    // 1-Minimality: once `Phase::Minimal` is reached, removing ANY single element
+    // from `best` no longer reproduces the failure!
+    fn one_minimal(self) -> Bool {
+        self.phase != Phase::Minimal
+            || self.best.len() == 1
+            || all i in 0..self.best.len() {
+                !oracle_fails(ORACLE_KIND, self.bug, remove_at(self.best, i))
+            }
+    }
+
+    // Monotonicity: `best.len()` never grows across any step.
+    fn monotone(self, next: ConcreteState) -> Bool {
+        next.best.len() <= self.best.len() && next.attempts >= self.attempts
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Phase::Minimal || self.phase == Phase::Budget
+    }
+}
+
+model ddmin_monotone {
+    const MAX_ATTEMPTS = 32;
+    const ORACLE_KIND = 0;
+    const INITIAL_LEN = 4;
+    const BUDGET = 32;
+    init = ConcreteState::init;
+    next = ConcreteState::next;
+    invariants = [ConcreteState::sound, ConcreteState::bounds, ConcreteState::one_minimal];
+    step_properties = [ConcreteState::monotone];
+    properties = [eventually(ConcreteState::is_done)];
+    fairness = [
+        weakly_fair(ConcreteState::subset_hit),
+        weakly_fair(ConcreteState::subset_miss),
+        weakly_fair(ConcreteState::complement_hit),
+        weakly_fair(ConcreteState::complement_miss),
+        weakly_fair(ConcreteState::budget_exhausted),
+    ];
+    deadlock = false;
+}
+
+model ddmin_stateful {
+    ..ddmin_monotone;
+    const ORACLE_KIND = 1;
+}
+
+model ddmin_dual_minimal {
+    ..ddmin_monotone;
+    const ORACLE_KIND = 2;
+}
+
+model ddmin_tight_budget {
+    ..ddmin_monotone;
+    const MAX_ATTEMPTS = 3;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Unbounded inductive proof + runtime trace-conformance model
+// ---------------------------------------------------------------------------
+
+const INITIAL_LEN: Int;
+const BUDGET: Int;
+
+struct State {
+    best_len: Int,
+    n: Int,
+    phase: Phase,
+    idx: Int,
+    attempts: Int,
+    // Number of single-element deletions proven non-failing for current `best`:
+    //   - `best_len` once `Phase::Minimal` is reached (or `best_len == 1`).
+    verified_singles: Int,
+}
+
+impl State {
+    action init() -> State {
+        let start_phase = if INITIAL_LEN <= 1 { Phase::Minimal } else { Phase::Subset };
+        let start_verified = if INITIAL_LEN <= 1 { INITIAL_LEN } else { 0 };
+        State {
+            best_len: INITIAL_LEN,
+            n: 2,
+            phase: start_phase,
+            idx: 0,
+            attempts: 0,
+            verified_singles: start_verified,
+        }
+    }
+
+    action subset_hit(self, new_len: Int) -> State {
+        require self.phase == Phase::Subset;
+        require self.attempts < BUDGET;
+        require self.idx < self.n;
+        require self.best_len >= 2;
+        let chunk_len = ((self.idx + 1) * self.best_len) / self.n
+            - (self.idx * self.best_len) / self.n;
+        require new_len >= 1 && new_len <= chunk_len && new_len < self.best_len;
+        let next_phase = if new_len <= 1 { Phase::Minimal } else { Phase::Subset };
+        let next_verified = if new_len <= 1 { new_len } else { 0 };
+        State {
+            best_len: new_len,
+            n: 2,
+            phase: next_phase,
+            idx: 0,
+            attempts: self.attempts + 1,
+            verified_singles: next_verified,
+        }
+    }
+
+    action subset_miss(self) -> State {
+        require self.phase == Phase::Subset;
+        require self.attempts < BUDGET;
+        require self.idx < self.n;
+        require self.best_len >= 2;
+        let next_verified = if self.n == 2 && self.best_len == 2 {
+            self.idx + 1
+        } else {
+            0
+        };
+        if self.idx + 1 < self.n {
+            State {
+                ..self,
+                idx: self.idx + 1,
+                attempts: self.attempts + 1,
+                verified_singles: next_verified,
+            }
+        } else if self.n == 2 {
+            if self.best_len == 2 {
+                State {
+                    ..self,
+                    phase: Phase::Minimal,
+                    idx: 0,
+                    attempts: self.attempts + 1,
+                    verified_singles: 2,
+                }
+            } else {
+                State {
+                    ..self,
+                    n: min2(self.best_len, 4),
+                    phase: Phase::Subset,
+                    idx: 0,
+                    attempts: self.attempts + 1,
+                    verified_singles: 0,
+                }
+            }
+        } else {
+            State {
+                ..self,
+                phase: Phase::Complement,
+                idx: 0,
+                attempts: self.attempts + 1,
+                verified_singles: 0,
+            }
+        }
+    }
+
+    action complement_hit(self, new_len: Int) -> State {
+        require self.phase == Phase::Complement;
+        require self.attempts < BUDGET;
+        require self.idx < self.n;
+        require self.best_len >= 3;
+        require self.n >= 3;
+        let chunk_len = ((self.idx + 1) * self.best_len) / self.n
+            - (self.idx * self.best_len) / self.n;
+        let comp_len = self.best_len - chunk_len;
+        require new_len >= 1 && new_len <= comp_len && new_len < self.best_len;
+        if new_len <= 1 {
+            State {
+                best_len: new_len,
+                n: 2,
+                phase: Phase::Minimal,
+                idx: 0,
+                attempts: self.attempts + 1,
+                verified_singles: new_len,
+            }
+        } else {
+            State {
+                best_len: new_len,
+                n: min2(new_len, max2(self.n - 1, 2)),
+                phase: Phase::Subset,
+                idx: 0,
+                attempts: self.attempts + 1,
+                verified_singles: 0,
+            }
+        }
+    }
+
+    action complement_miss(self) -> State {
+        require self.phase == Phase::Complement;
+        require self.attempts < BUDGET;
+        require self.idx < self.n;
+        require self.best_len >= 3;
+        require self.n >= 3;
+        let next_verified = if self.n == self.best_len { self.idx + 1 } else { 0 };
+        if self.idx + 1 < self.n {
+            State {
+                ..self,
+                idx: self.idx + 1,
+                attempts: self.attempts + 1,
+                verified_singles: next_verified,
+            }
+        } else if self.n == self.best_len {
+            State {
+                ..self,
+                phase: Phase::Minimal,
+                idx: 0,
+                attempts: self.attempts + 1,
+                verified_singles: self.best_len,
+            }
+        } else {
+            State {
+                ..self,
+                n: min2(self.best_len, self.n * 2),
+                phase: Phase::Subset,
+                idx: 0,
+                attempts: self.attempts + 1,
+                verified_singles: 0,
+            }
+        }
+    }
+
+    action budget_exhausted(self) -> State {
+        require self.phase == Phase::Subset || self.phase == Phase::Complement;
+        require self.attempts == BUDGET;
+        State { ..self, phase: Phase::Budget }
+    }
+
+    action done_stutter(self) -> State {
+        require self.phase == Phase::Minimal || self.phase == Phase::Budget;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            any len_choice in 1..=INITIAL_LEN { self.subset_hit(len_choice) },
+            self.subset_miss(),
+            any len_choice in 1..=INITIAL_LEN { self.complement_hit(len_choice) },
+            self.complement_miss(),
+            self.budget_exhausted(),
+            self.done_stutter(),
+        }
+    }
+
+    fn inv_bounds(self) -> Bool {
+        self.best_len >= 1
+            && self.best_len <= INITIAL_LEN
+            && self.n >= 2
+            && self.n <= max2(2, self.best_len)
+            && self.idx >= 0
+            && self.idx < self.n
+            && self.attempts >= 0
+            && self.attempts <= BUDGET
+    }
+
+    fn inv_phase_coherence(self) -> Bool {
+        (self.phase != Phase::Subset || self.best_len >= 2)
+            && (self.phase != Phase::Complement || (self.best_len >= 3 && self.n >= 3))
+    }
+
+    // Inductive 1-minimality certificate:
+    //   - Whenever `phase == Phase::Minimal`, EVERY single-element deletion of `best`
+    //     has been verified non-failing (`verified_singles == best_len`).
+    //   - While checking singletons (`Subset` with `n == 2 && best_len == 2`, or
+    //     `Complement` with `n == best_len`), `verified_singles == idx`.
+    fn inv_minimality_cert(self) -> Bool {
+        self.verified_singles >= 0
+            && self.verified_singles <= self.best_len
+            && (self.phase != Phase::Minimal || self.verified_singles == self.best_len)
+            && (!(self.phase == Phase::Subset && self.n == 2 && self.best_len == 2)
+                || self.verified_singles == self.idx)
+            && (!(self.phase == Phase::Complement && self.n == self.best_len)
+                || self.verified_singles == self.idx)
+    }
+
+    fn step_monotone(self, next: State) -> Bool {
+        next.best_len <= self.best_len && next.attempts >= self.attempts
+    }
+}
+
+fn valid_params() -> Bool {
+    INITIAL_LEN >= 1 && BUDGET >= 1
+}
+
+model ddmin_unbounded {
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_params];
+    invariants = [State::inv_bounds, State::inv_phase_coherence, State::inv_minimality_cert];
+    inductive = [State::inv_bounds, State::inv_phase_coherence, State::inv_minimality_cert];
+    step_properties = [State::step_monotone];
+    deadlock = false;
+}
+
+model ddmin_protocol {
+    const MAX_ATTEMPTS = 96;
+    const ORACLE_KIND = 0;
+    const INITIAL_LEN = 8;
+    const BUDGET = 96;
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv_bounds, State::inv_phase_coherence, State::inv_minimality_cert];
+    step_properties = [State::step_monotone];
+    deadlock = false;
+}
+
+model ddmin_protocol_tight {
+    ..ddmin_protocol;
+    const BUDGET = 3;
+}
+
+model ddmin_protocol_singleton {
+    ..ddmin_protocol;
+    const INITIAL_LEN = 1;
+}

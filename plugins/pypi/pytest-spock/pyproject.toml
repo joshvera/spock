@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pytest-spock"
+version = "0.15.0"
+description = "Pytest plugin (@pytest.mark.spock + spock fixture) for spock trace conformance"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+keywords = ["spock", "pytest", "tla", "trace-validation", "formal-methods", "testing"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Pytest",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = [
+    "pytest>=7.0",
+    "spock-trace>=0.15.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/leostera/spock"
+Repository = "https://github.com/leostera/spock"
+Issues = "https://github.com/leostera/spock/issues"
+
+[project.entry-points.pytest11]
+spock = "pytest_spock.plugin"
+
+[tool.uv.sources]
+spock-trace = { path = "../spock-trace", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pytest_spock"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

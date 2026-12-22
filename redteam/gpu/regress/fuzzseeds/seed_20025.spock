@@ -33,10 +33,10 @@ impl State {
     action a2(self) -> State {
         require (self.f2 == self.f2);
         require self.f0;
-        if (self.f2 != (1, self.f1)) { Self { ..self, f1: self.f3, f2: self.f2, f3: (((all n: Node { self.f3 }) && (true ==> false)) || ((any n: Node { self.f3 }) ==> !enabled(self.a0()))), f4: (self.f2 == ((2 + 1), (true || self.f3))) } } else { Self { ..self, f1: (all n: Node { (!self.f4 ==> (self.f1 ==> self.f0)) }), f4: ((!enabled(self.a0()) || (self.f2 != self.f2)) ==> (all n: Node { (self.f3 && self.f1) })) } }
+        if (self.f2 != (1, self.f1)) { Self { ..self, f1: self.f3, f2: self.f2, f3: (((all n: Node { self.f3 }) && (true ==> false)) || ((exists n: Node { self.f3 }) ==> !enabled(self.a0()))), f4: (self.f2 == ((2 + 1), (true || self.f3))) } } else { Self { ..self, f1: (all n: Node { (!self.f4 ==> (self.f1 ==> self.f0)) }), f4: ((!enabled(self.a0()) || (self.f2 != self.f2)) ==> (all n: Node { (self.f3 && self.f1) })) } }
     }
     action next(self) -> State { any { self.a0(), self.a1(), self.a2() } }
-    fn inv0(self) -> Bool { !((any n: Node { (all n: Node { true }) }) && ((self.f3 ==> self.f0) && (any n: Node { self.f4 })) && ((1 - -1) in (2 - 0)..=(0 * 3))) }
+    fn inv0(self) -> Bool { !((exists n: Node { (all n: Node { true }) }) && ((self.f3 ==> self.f0) && (exists n: Node { self.f4 })) && ((1 - -1) in (2 - 0)..=(0 * 3))) }
     fn c0(self) -> Bool { ((1 - 0) < 999999) }
 }
 

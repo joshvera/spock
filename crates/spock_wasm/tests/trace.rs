@@ -106,3 +106,70 @@ fn a_trace_that_isnt_json_is_located_in_the_trace() {
                 --> trace.jsonl:2:1\n  |\n2 | not json\n  | ^^^^^^^^\n";
     assert_eq!(report["text"], text);
 }
+
+#[test]
+fn trace_session_pushes_rolls_back_snapshots_frontier_and_reopens_issue_28() {
+    use spock_wasm::TraceSession;
+
+    let opts: TraceOptions = options_of("{}").expect("options");
+    let mut session = TraceSession::open_native(COUNTER, &opts).expect("open session");
+    let r0: Value =
+        serde_json::from_str(&session.push_line(r#"{"state":{"x":0,"done":[]}}"#)).unwrap();
+    assert_eq!(r0["ok"], true);
+    assert_eq!(r0["states"], 1);
+    assert_eq!(r0["matched"], 1);
+
+    let r1: Value = serde_json::from_str(
+        &session.push_line(r#"{"action":"incr","args":["a"],"state":{"x":1}}"#),
+    )
+    .unwrap();
+    assert_eq!(r1["ok"], true);
+    assert_eq!(r1["matched"], 2);
+
+    // Refused bad step rolls back cleanly without changing matched count or frontier.
+    let bad: Value = serde_json::from_str(
+        &session.push_line(r#"{"action":"incr","args":["b"],"state":{"x":99}}"#),
+    )
+    .unwrap();
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["report"]["outcome"]["kind"], "diverges");
+    assert_eq!(session.matched_count(), 2);
+
+    // Persist frontier snapshot (simulating DO eviction) and reopen a fresh TraceSession.
+    let snap_json = session.frontier_json();
+    let snap: Value = serde_json::from_str(&snap_json).unwrap();
+    assert_eq!(snap["version"], 1);
+    assert_eq!(snap["matched"], 2);
+    assert_eq!(snap["frontier"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["frontier"][0]["x"], 1);
+
+    let mut reopened =
+        TraceSession::reopen_native(COUNTER, &snap_json, &opts).expect("reopen from frontier");
+    assert_eq!(reopened.matched_count(), 2);
+
+    // Bad step after reopen is still rejected and leaves frontier intact.
+    let bad2: Value = serde_json::from_str(
+        &reopened.push_line(r#"{"action":"incr","args":["a"],"state":{"x":2}}"#),
+    )
+    .unwrap();
+    assert_eq!(bad2["ok"], false);
+    assert_eq!(reopened.matched_count(), 2);
+
+    // Valid next step after reopen succeeds seamlessly!
+    let r2: Value = serde_json::from_str(
+        &reopened.push_line(r#"{"action":"incr","args":["b"],"state":{"x":2}}"#),
+    )
+    .unwrap();
+    assert_eq!(r2["ok"], true);
+    assert_eq!(r2["states"], 1);
+    assert_eq!(r2["matched"], 3);
+
+    let beh: Value = serde_json::from_str(&reopened.behavior_json()).unwrap();
+    assert_eq!(beh["ok"], true);
+    assert_eq!(beh["matched"], 3);
+    assert_eq!(beh["behavior"].as_array().unwrap().len(), 2);
+
+    // Reset clears session back to initial state.
+    reopened.reset_native();
+    assert_eq!(reopened.matched_count(), 0);
+}

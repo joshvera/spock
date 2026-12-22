@@ -29,7 +29,7 @@ impl State {
         if (self.f2 == 2) { Self { ..self, f0: 0 } } else { Self { ..self, f0: (self.f0 + ((self.f0 + self.f0) * 3)), f3: A } }
     }
     action next(self) -> State { any { self.a0(), self.a1() } }
-    fn inv0(self) -> Bool { !((all n: Node { (0 in self.f0..self.f1) }) && (1000001 == 40000) && (any n: Node { (self.f2 < 1) })) }
+    fn inv0(self) -> Bool { !((all n: Node { (0 in self.f0..self.f1) }) && (1000001 == 40000) && (exists n: Node { (self.f2 < 1) })) }
     fn sp1(self, next: State) -> Bool { (next == self) || steps_to(self.a1(), next) }
     fn c0(self) -> Bool { !(false && true) }
     fn sc0(self, next: State) -> Bool { (-1 <= 1000001) }

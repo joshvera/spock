@@ -20,9 +20,9 @@ impl State {
     }
     action next(self) -> State { any { any n: Node { self.a0(n) }, any n: Node { self.a1(n) } } }
     fn inv0(self) -> Bool { !((all n: Node { true }) && (all n: Node { true }) && false) }
-    fn inv1(self) -> Bool { !(!(any n: Node { true }) && ((self.f1 <= self.f1) || (all n: Node { true })) && true) }
-    fn inv2(self) -> Bool { (((self.f1 + -1) != (if false { self.f1 } else { self.f1 })) ==> (any n: Node { (self.f1 <= 1) })) }
-    fn sp0(self, next: State) -> Bool { (next == self) || (((next.f0 != if false { next.f0 } else { self.f0 }) && (any n: Node { (next.f0 != A) }))) }
+    fn inv1(self) -> Bool { !(!(exists n: Node { true }) && ((self.f1 <= self.f1) || (all n: Node { true })) && true) }
+    fn inv2(self) -> Bool { (((self.f1 + -1) != (if false { self.f1 } else { self.f1 })) ==> (exists n: Node { (self.f1 <= 1) })) }
+    fn sp0(self, next: State) -> Bool { (next == self) || (((next.f0 != if false { next.f0 } else { self.f0 }) && (exists n: Node { (next.f0 != A) }))) }
     fn term(self) -> Bool { (!false || (true && false)) }
 }
 

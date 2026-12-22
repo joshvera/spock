@@ -1,0 +1,111 @@
+// Formal Spock spec for an Elixir multi-process BEAM Lease Coordinator
+// (ETS + process monitors + Barrier race + virtual clock time-warp)
+// running on AtomVM WASI inside `spock-dst-wasm` using `Spock.Dst`.
+
+struct BeamLease {
+    holder: Int,
+    epoch: Int,
+    held: Bool,
+}
+
+impl BeamLease {
+    action init() -> BeamLease {
+        BeamLease { holder: -1, epoch: 0, held: false }
+    }
+
+    action acquire(self, wid: Int) -> BeamLease {
+        require wid >= 0 && wid <= 2;
+        if !self.held {
+            BeamLease { holder: wid, epoch: self.epoch + 1, held: true }
+        } else {
+            self
+        }
+    }
+
+    action release(self, wid: Int) -> BeamLease {
+        require wid >= 0 && wid <= 2;
+        if self.held && self.holder == wid {
+            BeamLease { holder: -1, epoch: self.epoch, held: false }
+        } else {
+            self
+        }
+    }
+
+    action renew(self, wid: Int) -> BeamLease {
+        require wid >= 0 && wid <= 2;
+        self
+    }
+
+    action crash_worker(self, wid: Int) -> BeamLease {
+        require wid >= 0 && wid <= 2;
+        if self.held && self.holder == wid {
+            BeamLease { holder: -1, epoch: self.epoch, held: false }
+        } else {
+            self
+        }
+    }
+
+    action advance_time(self) -> BeamLease {
+        // Advancing 12s expires any active 10s lease.
+        BeamLease { holder: -1, epoch: self.epoch, held: false }
+    }
+
+    action next(self) -> BeamLease {
+        any {
+            any wid in 0..=2 { self.acquire(wid) },
+            any wid in 0..=2 { self.release(wid) },
+            any wid in 0..=2 { self.renew(wid) },
+            any wid in 0..=2 { self.crash_worker(wid) },
+            self.advance_time(),
+        }
+    }
+
+    fn holder_consistent(self) -> Bool {
+        if self.held {
+            self.holder >= 0 && self.holder <= 2
+        } else {
+            self.holder == -1
+        }
+    }
+
+    fn epoch_monotonic(self, next: BeamLease) -> Bool {
+        next.epoch >= self.epoch
+    }
+
+    fn no_steal_without_epoch_bump(self, next: BeamLease) -> Bool {
+        !(self.held && next.held && self.holder != next.holder && next.epoch == self.epoch)
+    }
+}
+
+model beam_lease {
+    init = BeamLease::init;
+    next = BeamLease::next;
+    invariants = [BeamLease::holder_consistent];
+    step_properties = [BeamLease::epoch_monotonic, BeamLease::no_steal_without_epoch_bump];
+    deadlock = false;
+}
+
+test beam_lease {
+    model = beam_lease;
+    mode = dst;
+    runtime = wasm;
+    entry = "build/atomvm-wasi.wasm";
+    args = [
+        "--vfs-dir=build/ebin",
+        "/Elixir.DstLease.Sim.beam",
+        "/atomvmlib.avm"
+    ];
+    seeds = 100;
+    steps = 30;
+    coverage = strict;
+}
+
+test beam_lease_bug_steal {
+    ..beam_lease;
+    args = [
+        "--vfs-dir=build/ebin",
+        "/Elixir.DstLease.SimBuggy.beam",
+        "/atomvmlib.avm"
+    ];
+    expect = diverges;
+}

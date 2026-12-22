@@ -6,7 +6,7 @@
 // any_short and all_short with "evaluating the constant: division by zero" (exit 150).
 const AS: Int;
 const AL: Int;
-const K1: Bool = any x in {0, 1} { x == 0 || 10 / (x - AS) > 0 };
+const K1: Bool = exists x in {0, 1} { x == 0 || 10 / (x - AS) > 0 };
 const K2: Bool = all x in {0, 1} { x != 0 && 10 / (x - AL) > 0 };
 struct State { x: Int }
 impl State {

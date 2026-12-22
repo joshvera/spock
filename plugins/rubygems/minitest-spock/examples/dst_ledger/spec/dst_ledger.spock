@@ -1,0 +1,217 @@
+// Durable Transactional Ledger verified end-to-end with Ruby 3.4 WASI DST.
+//
+// Exercises the full Ruby Spock::Dst SDK inside `spock-dst-wasm --warm`:
+//   - Spock::Dst::Ctl     (VFS power loss, EIO write faults, NTP wall-clock jumps, snapshots)
+//   - Spock::Dst::Sqlite  (real deterministic host SQLite 3 with transactions & snapshots)
+//   - Spock::Dst::Spy     (block-scoped programmable method spy with auto-restore)
+//   - Spock::Dst::Barrier (deterministic Ruby Fiber race barrier)
+//   - Spock::Dst.warm_loop, Rng, Emitter
+
+const INITIAL_BALANCE: Int;
+const HOLD_TTL_MS: Int;
+
+struct State {
+    alice: Int,
+    bob: Int,
+    held: Int,
+    hold_expires_ms: Int,
+    now_ms: Int,
+    wal_entries: Int,
+    crashes: Int,
+    rollbacks: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            alice: INITIAL_BALANCE,
+            bob: INITIAL_BALANCE,
+            held: 0,
+            hold_expires_ms: 0,
+            now_ms: 0,
+            wal_entries: 0,
+            crashes: 0,
+            rollbacks: 0,
+        }
+    }
+
+    action transfer(self, from: Int, amount: Int) -> State {
+        require from == 0 || from == 1;
+        require amount == 1 || amount == 2;
+        if from == 0 {
+            require self.alice >= amount;
+            State {
+                ..self,
+                alice: self.alice - amount,
+                bob: self.bob + amount,
+                wal_entries: self.wal_entries + 1,
+            }
+        } else {
+            require self.bob >= amount;
+            State {
+                ..self,
+                alice: self.alice + amount,
+                bob: self.bob - amount,
+                wal_entries: self.wal_entries + 1,
+            }
+        }
+    }
+
+    // Two concurrent Ruby Fibers racing to debit Alice -> Bob via Spock::Dst::Barrier.
+    // `order == 0` means fiber A runs first; `order == 1` means fiber B runs first.
+    action concurrent_debit(self, a: Int, b: Int, order: Int) -> State {
+        require (a == 1 || a == 2) && (b == 1 || b == 2);
+        require order == 0 || order == 1;
+        let moved = if order == 0 {
+            let a1 = if self.alice >= a { a } else { 0 };
+            let rem = self.alice - a1;
+            let b1 = if rem >= b { b } else { 0 };
+            a1 + b1
+        } else {
+            let b1 = if self.alice >= b { b } else { 0 };
+            let rem = self.alice - b1;
+            let a1 = if rem >= a { a } else { 0 };
+            a1 + b1
+        };
+        let ok = if order == 0 {
+            let a1 = if self.alice >= a { a } else { 0 };
+            let rem = self.alice - a1;
+            let b1 = if rem >= b { b } else { 0 };
+            (if a1 > 0 { 1 } else { 0 }) + (if b1 > 0 { 1 } else { 0 })
+        } else {
+            let b1 = if self.alice >= b { b } else { 0 };
+            let rem = self.alice - b1;
+            let a1 = if rem >= a { a } else { 0 };
+            (if a1 > 0 { 1 } else { 0 }) + (if b1 > 0 { 1 } else { 0 })
+        };
+        require ok > 0;
+        State {
+            ..self,
+            alice: self.alice - moved,
+            bob: self.bob + moved,
+            wal_entries: self.wal_entries + ok,
+        }
+    }
+
+    action place_hold(self, amount: Int) -> State {
+        require amount == 1 || amount == 2;
+        require self.held == 0 && self.alice >= amount;
+        State {
+            ..self,
+            alice: self.alice - amount,
+            held: amount,
+            hold_expires_ms: self.now_ms + HOLD_TTL_MS,
+            wal_entries: self.wal_entries + 1,
+        }
+    }
+
+    action expire_hold(self) -> State {
+        require self.held > 0 && self.now_ms >= self.hold_expires_ms;
+        State {
+            ..self,
+            alice: self.alice + self.held,
+            held: 0,
+            hold_expires_ms: 0,
+            wal_entries: self.wal_entries + 1,
+        }
+    }
+
+    action tick(self, dt_ms: Int) -> State {
+        require dt_ms == 500 || dt_ms == 1000;
+        State { ..self, now_ms: self.now_ms + dt_ms }
+    }
+
+    action power_loss_recover(self) -> State {
+        State { ..self, crashes: self.crashes + 1 }
+    }
+
+    action faulted_transfer(self) -> State {
+        State { ..self, rollbacks: self.rollbacks + 1 }
+    }
+
+    action next(self) -> State {
+        any {
+            any from in 0..=1 {
+                any amount in 1..=2 {
+                    self.transfer(from, amount),
+                }
+            },
+            any a in 1..=2 {
+                any b in 1..=2 {
+                    any order in 0..=1 {
+                        self.concurrent_debit(a, b, order),
+                    }
+                }
+            },
+            any amount in 1..=2 {
+                self.place_hold(amount),
+            },
+            self.expire_hold(),
+            self.tick(500),
+            self.tick(1000),
+            self.power_loss_recover(),
+            self.faulted_transfer(),
+        }
+    }
+
+    fn conservation(self) -> Bool {
+        self.alice + self.bob + self.held == INITIAL_BALANCE * 2
+    }
+
+    fn nonnegative(self) -> Bool {
+        self.alice >= 0 && self.bob >= 0 && self.held >= 0
+    }
+
+    fn valid_hold(self) -> Bool {
+        (self.held == 0 && self.hold_expires_ms == 0)
+            || (self.held > 0 && self.hold_expires_ms > 0)
+    }
+
+    fn monotonic_time(self, next: State) -> Bool {
+        next.now_ms >= self.now_ms
+    }
+}
+
+model dst_ledger {
+    const INITIAL_BALANCE = 10;
+    const HOLD_TTL_MS = 1000;
+    init = State::init;
+    next = State::next;
+    invariants = [State::conservation, State::nonnegative, State::valid_hold];
+    step_properties = [State::monotonic_time];
+    deadlock = false;
+}
+
+test ruby_wasi_dst_ledger {
+    model = dst_ledger;
+    mode = dst;
+    runtime = wasm;
+    entry = "build/ruby-wasi/usr/local/bin/ruby";
+    args = [
+        "--warm",
+        "--vfs-dir=build/ruby-wasi",
+        "--vfs-mount=.:/app",
+        "--vfs-mount=../../../spock-trace/lib:/spock-trace",
+        "-I/spock-trace",
+        "-I/app/lib",
+        "/app/sim/dst_ledger_sim.rb",
+    ];
+    seeds = 30;
+    steps = 25;
+    coverage = strict;
+}
+
+test ruby_wasi_dst_ledger_toctou_bug {
+    ..ruby_wasi_dst_ledger;
+    args = [
+        "--warm",
+        "--vfs-dir=build/ruby-wasi",
+        "--vfs-mount=.:/app",
+        "--vfs-mount=../../../spock-trace/lib:/spock-trace",
+        "-I/spock-trace",
+        "-I/app/lib",
+        "/app/sim/dst_ledger_sim.rb",
+        "--buggy",
+    ];
+    expect = diverges;
+}

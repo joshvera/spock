@@ -1,0 +1,212 @@
+================================================================================
+All, exists and choose
+================================================================================
+
+fn f() -> Bool { all p: Proc, q in procs { exists (a, _) in pairs { choose v in 0..N { v > a } == q } } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (quantifier_expression
+        binder: (binder
+          pattern: (identifier)
+          type: (type_identifier))
+        binder: (binder
+          pattern: (identifier)
+          domain: (identifier))
+        body: (block
+          value: (quantifier_expression
+            binder: (binder
+              pattern: (tuple_pattern
+                (identifier)
+                (wildcard_pattern))
+              domain: (identifier))
+            body: (block
+              value: (binary_expression
+                left: (quantifier_expression
+                  binder: (binder
+                    pattern: (identifier)
+                    domain: (range_expression
+                      start: (integer_literal)
+                      end: (identifier)))
+                  body: (block
+                    value: (binary_expression
+                      left: (identifier)
+                      right: (identifier))))
+                right: (identifier)))))))))
+
+================================================================================
+Any with arms
+================================================================================
+
+action next(self) -> State { any { self.a(), { require ok; self.b() }, self, } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (action_declaration
+    name: (identifier)
+    parameters: (parameters
+      (self_parameter))
+    return_type: (type_identifier)
+    body: (block
+      value: (any_expression
+        body: (any_arms
+          (method_call_expression
+            receiver: (self)
+            method: (field_identifier)
+            arguments: (arguments))
+          (block
+            (require_statement
+              condition: (identifier))
+            value: (method_call_expression
+              receiver: (self)
+              method: (field_identifier)
+              arguments: (arguments)))
+          (self))))))
+
+================================================================================
+Any with binders and arms
+================================================================================
+
+action next(self) -> State { any p: Proc { self.read(p), { let q = owner(p); self.write(q) } } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (action_declaration
+    name: (identifier)
+    parameters: (parameters
+      (self_parameter))
+    return_type: (type_identifier)
+    body: (block
+      value: (any_expression
+        binder: (binder
+          pattern: (identifier)
+          type: (type_identifier))
+        body: (any_arms
+          (method_call_expression
+            receiver: (self)
+            method: (field_identifier)
+            arguments: (arguments
+              (identifier)))
+          (block
+            (let_statement
+              pattern: (identifier)
+              value: (call_expression
+                function: (identifier)
+                arguments: (arguments
+                  (identifier))))
+            value: (method_call_expression
+              receiver: (self)
+              method: (field_identifier)
+              arguments: (arguments
+                (identifier)))))))))
+
+================================================================================
+Any with binders and a block
+================================================================================
+
+action next(self) -> State { any p: Proc, m in self.msgs { require m.to == p; let q = m.from; any { self.ack(q), self.drop(m) } } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (action_declaration
+    name: (identifier)
+    parameters: (parameters
+      (self_parameter))
+    return_type: (type_identifier)
+    body: (block
+      value: (any_expression
+        binder: (binder
+          pattern: (identifier)
+          type: (type_identifier))
+        binder: (binder
+          pattern: (identifier)
+          domain: (field_expression
+            value: (self)
+            field: (field_identifier)))
+        body: (block
+          (require_statement
+            condition: (binary_expression
+              left: (field_expression
+                value: (identifier)
+                field: (field_identifier))
+              right: (identifier)))
+          (let_statement
+            pattern: (identifier)
+            value: (field_expression
+              value: (identifier)
+              field: (field_identifier)))
+          value: (any_expression
+            body: (any_arms
+              (method_call_expression
+                receiver: (self)
+                method: (field_identifier)
+                arguments: (arguments
+                  (identifier)))
+              (method_call_expression
+                receiver: (self)
+                method: (field_identifier)
+                arguments: (arguments
+                  (identifier))))))))))
+
+================================================================================
+Any with binders and a single step
+================================================================================
+
+action next(self) -> State { any p in procs { self.step(p) } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (action_declaration
+    name: (identifier)
+    parameters: (parameters
+      (self_parameter))
+    return_type: (type_identifier)
+    body: (block
+      value: (any_expression
+        binder: (binder
+          pattern: (identifier)
+          domain: (identifier))
+        body: (block
+          value: (method_call_expression
+            receiver: (self)
+            method: (field_identifier)
+            arguments: (arguments
+              (identifier))))))))
+
+================================================================================
+Random draws
+================================================================================
+
+action next(self) -> State { random ack in {false, true} { State { delivered: ack } } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (action_declaration
+    name: (identifier)
+    parameters: (parameters
+      (self_parameter))
+    return_type: (type_identifier)
+    body: (block
+      value: (random_expression
+        name: (identifier)
+        domain: (set_expression
+          (boolean_literal)
+          (boolean_literal))
+        body: (block
+          value: (struct_expression
+            name: (type_identifier)
+            body: (field_initializer_list
+              (field_initializer
+                field: (field_identifier)
+                value: (identifier)))))))))

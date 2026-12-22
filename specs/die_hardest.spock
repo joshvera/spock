@@ -19,7 +19,7 @@ fn configurations_differ() -> Bool {
 }
 
 fn divides(d: Int, n: Int) -> Bool {
-    any k in 0..=n { n == d * k }
+    exists k in 0..=n { n == d * k }
 }
 
 // HasSolution: the goal fits in the largest jug, and the GCD of the capacities divides it.
@@ -64,7 +64,7 @@ fn steps(contents: Map<Jug, Int>, capacity: Map<Jug, Int>) -> Set<Map<Jug, Int>>
 }
 
 fn solved(contents: Map<Jug, Int>) -> Bool {
-    any j in contents.keys() { contents[j] == GOAL }
+    exists j in contents.keys() { contents[j] == GOAL }
 }
 
 impl State {

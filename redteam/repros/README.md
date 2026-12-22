@@ -1,6 +1,6 @@
 # Repros
 
-There is one spec per bug. Status is as of 7cdb564 (v0.10.0 is 5ea4269; v0.9.0, on crates.io and GitHub only, is 2f3cee6; v0.8.0 is 59c6177). Codes are check / prove / `check --symbolic` exit codes.
+There is one spec per bug. Status is as of 7cdb564 (v0.10.0 is 5ea4269; v0.9.0, on crates.io and GitHub only, is 2f3cee6; v0.8.0 is 59c6177). Codes are check / prove / `check --symbolic` exit codes. `spock test`, named below where a bug was found or verified with it, is removed; rerun those repros with `spock check FILE`, which grades `expect` (its exits are 0/1/15/150, not 0/1).
 
 | File (models) | Bug | Status |
 |---|---|---|

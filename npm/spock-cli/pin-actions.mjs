@@ -50,7 +50,7 @@ export function pinActions(output, { spec, model, invariant, stepProperty, maxDi
   }
 
   const check = spawnSync(bundledBinary(),
-    ["check", spec, "--model", model, "--json", "--no-cache", "--workers", "1", "--max-distinct", String(maxDistinct)],
+    ["check", spec, "--model", model, "--ignore-expect", "--json", "--no-cache", "--workers", "1", "--max-distinct", String(maxDistinct)],
     { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 },
   );
   if (check.error) throw check.error;

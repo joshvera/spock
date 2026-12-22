@@ -20,7 +20,7 @@ Add `spock_trace` with the `tracing` feature in `[dev-dependencies]`:
 
 ```toml
 [dev-dependencies]
-spock_trace = { version = "0.13", features = ["tracing"] }
+spock_trace = { version = "0.18", features = ["tracing"] }
 ```
 
 Production code only uses `tracing` (target `"spock"` or `"spock::*"`):
@@ -62,7 +62,13 @@ fn counter_spec_itself_holds() {
 ```
 
 Relative spec paths like `"specs/counter.spock"` resolve from the current directory or walk
-up from `CARGO_MANIFEST_DIR` to the Cargo workspace root automatically.
+up from `CARGO_MANIFEST_DIR` to the Cargo workspace root automatically. In 0.14.0, a spec's
+`use`s are read from the source root inferred from that path, as `spock check` infers it
+without `--root`: its nearest `spec` ancestor, else its directory (RFD0020).
+
+`assert_model_ok` asserts that the explicit-state check's actual outcome is ok. It doesn't
+read the model's `expect` or prove abstract models; check bug models and suites with
+`spock check`, which grades `expect` (RFD0021).
 
 To compose with an existing `tracing_subscriber` pipeline or translate existing domain
 events and span fields without adding `target: "spock"` calls, use `spock_trace::tracing::Layer`:
@@ -87,7 +93,7 @@ let subscriber = tracing_subscriber::registry().with(layer);
 
 ```toml
 [dev-dependencies]
-spock_trace = { version = "0.13", features = ["log"] }
+spock_trace = { version = "0.18", features = ["log"] }
 ```
 
 Production code emits `log::info!` (with `kv` fields, JSON lines, or `key=value` text):
@@ -111,6 +117,41 @@ fn counter_via_log() {
 
 For multi-threaded tests use `Logger::new(trace).install_global()`, or compose `Logger`
 (which implements `log::Log`) into your own logger dispatcher.
+
+## Deterministic distributed simulation with `turmoil`
+
+Enable the `turmoil` feature in `[dev-dependencies]` to run multi-seed deterministic distributed
+simulations (with simulated TCP/UDP, network partitions, latency, and random host scheduling)
+and verify every run's trace against your `.spock` spec:
+
+```toml
+[dev-dependencies]
+spock_trace = { version = "0.18", features = ["turmoil"] }
+```
+
+```rust
+use spock_trace::{Coverage, Spec};
+
+const LEDGER: Spec<'static> = Spec::new("examples/stock_ledger.spock", Some("conserved"));
+
+#[test]
+fn distributed_ledger_conforms_across_seeds() {
+    LEDGER
+        .turmoil()
+        .seeds(0..20)
+        .configure(|b| {
+            b.fail_rate(0.05);
+        })
+        .coverage(Coverage::new().require_all_actions().require_all_fields())
+        .assert_conforms(|sim, trace| {
+            // register turmoil hosts & clients that record into `trace`
+            Ok(())
+        });
+}
+```
+
+When any seed diverges from the spec, `spock_trace` prints the exact failing seed and
+`SPOCK_TURMOIL_SEED=<seed>` replay command alongside Spock's divergence trace.
 
 ## Emitting `.jsonl` traces for `spock trace` CLI
 

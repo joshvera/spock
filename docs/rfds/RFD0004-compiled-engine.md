@@ -315,7 +315,10 @@ pub enum Value {
 `Value` mirrors the IR's literals, so the command prints a trace the way the source writes
 values. `Outcome::exit_code` gives TLC's exit codes: 0, 10 for a false assumption, 11 for a
 deadlock, 12 for an invariant, 13 for a step or temporal property and 150 for an error.
-The command owns printing and `--json` (RFD0003). A range violation is an invariant
+These are the actual outcome's codes: on main the suite commands grade the outcome against
+the model's `expect` by default and give these codes with `--ignore-expect`
+([RFD0021](RFD0021-unified-suites-and-proof-progress.md)). The command owns printing and
+`--json` (RFD0003). A range violation is an invariant
 violation named after the field and its type, `State.pc: 0..=2`.
 
 Modules: `word`, `store` and `order` (values); `rt` (operations on them); `types` (range
@@ -384,6 +387,13 @@ holds no range is never looked at. In a field with a slot per key, only the valu
 checked, since the keys are the key type's values. The checks run before the invariants, in
 field order, and a violation is reported as an invariant named `State.f: T`. A constant
 outside its range type is an error at its declaration, before anything runs.
+
+`Nat` ([RFD0018](RFD0018-natural-numbers.md)) is not a range and plans no state check: a
+`Nat` is never negative by construction. The front end puts a checked conversion,
+`Builtin::ToNat`, wherever an `Int` becomes a `Nat`; it compiles to `Op1::ToNat`, one shared
+runtime check in machine code and in the VM's loop. A negative value stops evaluation with
+an error at the expression, which no constraint hides. A `Nat` is an `i64` word like an `Int`,
+so a sum above the signed 64-bit maximum is an overflow error, not a bound of the type.
 
 Still to come in slice 4:
 
@@ -773,29 +783,6 @@ Among n states, the chance that any two share a fingerprint is about n²/2^65:
 Decided by Leo, 2026-11-30: no fingerprints, since they affect correctness. The seen set
 compares states word for word. The cost is at most the seen set's share of a check, about
 a tenth in the profiles, and the memory to keep every state found.
-
-### Packed entries (2026-12-06)
-
-A state's slots are 64-bit words, but a slot's type usually allows far fewer values: a
-range, `Bool`, an atom type or a variant without payloads has a small finite domain, and a
-set, a map, a sequence or a struct is a store id, whose bits above the store's writers are
-always zero. The seen set stores each state packed into as few bits as its slots' types
-allow (`crate::pack`): a slot's code is its index in its domain, or its store id, or its
-whole word for an `Int`. Codes sit back to back after one escape bit, and may straddle two
-words. Boulanger's 21 slots fit in 4 words, Slush's 19 in 7, GameOfLife's 16 in 1.
-
-Packing is exact, so it keeps the decision above: two states pack alike exactly when they
-are equal, and the table compares packed entries word for word. A slot may still hold a word
-its type doesn't predict, a range's integer outside the range in a state the search then
-reports as outside its types. Such a state can't be packed: its entry is the escape bit
-alone, its words are kept aside by id, and an escape entry matches only a state with the
-same words. Its hash is its state's, so escapes don't share a probe chain. A check whose
-states pack into no fewer words, and the keyed set under a symmetry, store states whole as
-before. `SPOCK_PACK=0` turns packing off.
-
-Measured against b8f68b3 on the fasttlc comparison's models (4 vCPU, medians of 3), packing
-cut peak RSS by a geometric mean of 27%, by 3.4x on Boulanger (1.55 GB to 456 MB) and 2x on
-Slush medium (1.87 GB to 1.0 GB), for 3 to 4% more time; every count and depth was the same.
 
 ### Other alternatives considered
 

@@ -134,7 +134,7 @@ impl State {
     }
 
     fn some_corr_ac(self) -> Bool {
-        any p in self.corr { self.pc[p] == AC }
+        exists p in self.corr { self.pc[p] == AC }
     }
 
     fn corr_ltl() -> Temporal {

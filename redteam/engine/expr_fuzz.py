@@ -10,7 +10,7 @@ import random, sys, subprocess, os, json
 import argparse, concurrent.futures as cf
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import add_common_args, isolate_cache, out_dir
+from common import add_common_args, isolate_cache, out_dir, raw_command
 sys.setrecursionlimit(10000)
 from gen import *
 S = None
@@ -40,7 +40,7 @@ struct State { a: Int, b: Int, c: Int, s: Set<Int>, t: Set<Int>, q: Seq<Int>, r:
 '''
 def run(spec, path):
     open(path,"w").write(spec)
-    try: p=subprocess.run([S,"check",path,"--no-cache","--workers","1","--json"],capture_output=True,text=True,timeout=30)
+    try: p=subprocess.run(raw_command([S,"check",path,"--no-cache","--workers","1","--json"]),capture_output=True,text=True,timeout=30)
     except subprocess.TimeoutExpired:
         class P: stdout="";stderr="TIMEOUT"
         return {"outcome":{"kind":"timeout"}}, P

@@ -1,0 +1,96 @@
+// Two keys share three units of capacity. All writes fit individually.
+// Is a write a no-op if its VALUE is unchanged? Who is disposed if a
+// write suppresses overwrite notifications but evicts a DIFFERENT key?
+type Key = | Resident | Peer
+type Value = 1..=2;
+type Weight = 1..=2;
+type Reason = | Overwrite | Evict
+type Reply = | Initial | ReturnedCache
+struct Entry { key: Key, value: Value, weight: Weight }
+struct Notice { key: Key, value: Value, reason: Reason }
+
+struct State {
+    entries: Seq<Entry>, // most recently used first
+    count: Int, total: Int, reply: Reply,
+    dispose: Seq<Notice>, after: Seq<Notice>,
+}
+
+const PEER_OPTIONS: Set<Bool>;
+
+fn stored(entries: Seq<Entry>, total: Int, notices: Seq<Notice>) -> State {
+    // At most one old value is displaced in this example. No callback order
+    // across different victims is assumed.
+    State { entries: entries, count: entries.len(), total: total, reply: ReturnedCache,
+            dispose: notices, after: notices }
+}
+
+impl State {
+    action init() -> State {
+        State { entries: [], count: 0, total: 0, reply: Initial, dispose: [], after: [] }
+    }
+
+    action put(self, k: Key, v: Value, w: Weight, quiet: Bool) -> State {
+        let item = Entry { key: k, value: v, weight: w };
+        require self.count <= 1;
+        if self.count == 0 { stored([item], w, []) }
+        else {
+            let old = self.entries[0];
+            if k == old.key {
+                let replaced = Notice { key: k, value: old.value, reason: Overwrite };
+                let notices = if !quiet && old.value != v { [replaced] } else { [] };
+                stored([item], w, notices)
+            } else if old.weight + w <= 3 {
+                stored([item, old], old.weight + w, [])
+            } else {
+                stored([item], w, [Notice { key: old.key, value: old.value, reason: Evict }])
+            }
+        }
+    }
+
+    action next(self) -> State {
+        if self.count == 0 { self.put(Resident, 1, 2, false) }
+        else {
+            require self.entries[0].key == Resident;
+            any {
+                { require self.total == 2; any v: Value { self.put(Resident, v, 1, false) } },
+                any q in PEER_OPTIONS { self.put(Peer, 1, 2, q) },
+            }
+        }
+    }
+    fn done(self) -> Bool { self.count > 0 && self.entries[0].key == Peer }
+
+    // Select a transition, not just the state "a peer exists": did the
+    // previously reweighted resident survive the new admission?
+    fn pair_after(self, next: State, prior_value: Value) -> Bool {
+        self.count == 1 && self.total == 1 && self.entries[0].value == prior_value && next.count == 2
+    }
+    fn no_pair_after_equal(self, next: State) -> Bool { !self.pair_after(next, 1) }
+    fn no_pair_after_changed(self, next: State) -> Bool { !self.pair_after(next, 2) }
+    fn no_eviction(self) -> Bool { !self.done() || self.count != 1 }
+}
+
+model two_keys {
+    const PEER_OPTIONS = {false, true};
+    init = State::init;
+    next = State::next;
+    terminal = State::done;
+}
+
+// Pin ordinary peer inserts for the size pair. For the callback pair, the
+// correct final state is identical; vary the INPUT, not the expected output.
+model seek_equal {
+    ..two_keys; const PEER_OPTIONS = {false};
+    step_properties = [State::no_pair_after_equal]; expect = step_property(State::no_pair_after_equal);
+}
+model seek_changed {
+    ..two_keys; const PEER_OPTIONS = {false};
+    step_properties = [State::no_pair_after_changed]; expect = step_property(State::no_pair_after_changed);
+}
+model seek_quiet {
+    ..two_keys; const PEER_OPTIONS = {true};
+    invariants = [State::no_eviction]; expect = invariant(State::no_eviction);
+}
+model seek_normal {
+    ..two_keys; const PEER_OPTIONS = {false};
+    invariants = [State::no_eviction]; expect = invariant(State::no_eviction);
+}

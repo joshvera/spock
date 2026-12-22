@@ -6,11 +6,13 @@
 //! verified by [`verify_rup`] so a bug in propagation or learning can never produce a false
 //! proof.
 
+use serde::{Deserialize, Serialize};
+
 /// A propositional variable (0-indexed).
 pub type Var = u32;
 
 /// A signed literal encoded as `2 * var + sign` (`0` = positive, `1` = negative).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Lit(u32);
 
 impl Lit {
@@ -416,8 +418,9 @@ impl Cdcl {
             return;
         }
         let lim = self.trail_lim[target];
-        while self.trail.len() > lim {
-            let lit = self.trail.pop().unwrap();
+        while self.trail.len() > lim
+            && let Some(lit) = self.trail.pop()
+        {
             let v = lit.var() as usize;
             self.vals[v] = Val::Unassigned;
             self.reason[v] = None;
@@ -499,15 +502,14 @@ impl Cdcl {
                 }
             }
             // Walk back on the trail to the most recent seen literal at `cur_lvl`.
-            loop {
+            let plit = loop {
                 trail_idx -= 1;
                 let lit = self.trail[trail_idx];
                 if seen[lit.var() as usize] {
-                    p = Some(lit);
-                    break;
+                    break lit;
                 }
-            }
-            let plit = p.unwrap();
+            };
+            p = Some(plit);
             let pv = plit.var() as usize;
             cid = self.reason[pv];
             seen[pv] = false;

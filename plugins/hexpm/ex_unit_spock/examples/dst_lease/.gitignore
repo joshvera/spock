@@ -1,0 +1,6 @@
+/_build/
+/deps/
+/build/
+mix.lock
+*.beam
+erl_crash.dump

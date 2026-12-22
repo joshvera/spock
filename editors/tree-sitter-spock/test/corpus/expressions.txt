@@ -1,0 +1,478 @@
+================================================================================
+Precedence of logical operators
+================================================================================
+
+fn f() -> Bool { a ==> b ==> c || d && !e }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (binary_expression
+        left: (identifier)
+        right: (binary_expression
+          left: (identifier)
+          right: (binary_expression
+            left: (identifier)
+            right: (binary_expression
+              left: (identifier)
+              right: (unary_expression
+                operand: (identifier)))))))))
+
+================================================================================
+Comparisons, membership and set operators
+================================================================================
+
+fn f() -> Bool { x in s | t ^ u & v && a != b && c <= d }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (binary_expression
+        left: (binary_expression
+          left: (binary_expression
+            left: (identifier)
+            right: (binary_expression
+              left: (identifier)
+              right: (binary_expression
+                left: (identifier)
+                right: (binary_expression
+                  left: (identifier)
+                  right: (identifier)))))
+          right: (binary_expression
+            left: (identifier)
+            right: (identifier)))
+        right: (binary_expression
+          left: (identifier)
+          right: (identifier))))))
+
+================================================================================
+Ranges, shifts and arithmetic
+================================================================================
+
+fn f() -> Set<Int> { 0..=n - 1 * 2 % 3 / 4 ++ x << 2 >> 1 }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (generic_type
+      type: (type_identifier)
+      type_arguments: (type_arguments
+        (type_identifier)))
+    body: (block
+      value: (range_expression
+        start: (integer_literal)
+        end: (binary_expression
+          left: (binary_expression
+            left: (binary_expression
+              left: (binary_expression
+                left: (identifier)
+                right: (binary_expression
+                  left: (binary_expression
+                    left: (binary_expression
+                      left: (integer_literal)
+                      right: (integer_literal))
+                    right: (integer_literal))
+                  right: (integer_literal)))
+              right: (identifier))
+            right: (integer_literal))
+          right: (integer_literal))))))
+
+================================================================================
+Unary operators bind tighter than binary ones
+================================================================================
+
+fn f() -> Int { -a.b + !c[0] - -1 }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (binary_expression
+        left: (binary_expression
+          left: (unary_expression
+            operand: (field_expression
+              value: (identifier)
+              field: (field_identifier)))
+          right: (unary_expression
+            operand: (index_expression
+              value: (identifier)
+              index: (integer_literal))))
+        right: (unary_expression
+          operand: (integer_literal))))))
+
+================================================================================
+Literals
+================================================================================
+
+fn f() -> Int { (1_000, 0u8, 255u64, -128i8, - 5i32, true, false, self, _) }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (tuple_expression
+        (integer_literal)
+        (fixed_width_literal)
+        (fixed_width_literal)
+        (unary_expression
+          operand: (fixed_width_literal))
+        (unary_expression
+          operand: (fixed_width_literal))
+        (boolean_literal)
+        (boolean_literal)
+        (self)
+        (hole)))))
+
+================================================================================
+Postfix expressions
+================================================================================
+
+fn f() -> Int { self.pc[p].0.1.len() + f(a, b: 2,)(3) + State::step(x) }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (binary_expression
+        left: (binary_expression
+          left: (method_call_expression
+            receiver: (field_expression
+              value: (field_expression
+                value: (index_expression
+                  value: (field_expression
+                    value: (self)
+                    field: (field_identifier))
+                  index: (identifier))
+                field: (integer_literal))
+              field: (integer_literal))
+            method: (field_identifier)
+            arguments: (arguments))
+          right: (call_expression
+            function: (call_expression
+              function: (identifier)
+              arguments: (arguments
+                (identifier)
+                (named_argument
+                  name: (identifier)
+                  value: (integer_literal))))
+            arguments: (arguments
+              (integer_literal))))
+        right: (call_expression
+          function: (scoped_identifier
+            path: (identifier)
+            name: (identifier))
+          arguments: (arguments
+            (identifier)))))))
+
+================================================================================
+Parentheses, tuples and sequences
+================================================================================
+
+fn f() -> Int { ((a), (a,), (a, b), [], [a, b,]) }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (tuple_expression
+        (parenthesized_expression
+          (identifier))
+        (tuple_expression
+          (identifier))
+        (tuple_expression
+          (identifier)
+          (identifier))
+        (sequence_expression)
+        (sequence_expression
+          (identifier)
+          (identifier))))))
+
+================================================================================
+Sets, maps and comprehensions
+================================================================================
+
+fn f() -> Int { ({}, {a}, {a, b,}, {k -> v}, {1 -> a, 2 -> b,}, { x * 2 for x in s, (a, b) in t if x > a }, { k -> v + 1 for k: Proc }) }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (tuple_expression
+        (set_expression)
+        (set_expression
+          (identifier))
+        (set_expression
+          (identifier)
+          (identifier))
+        (map_expression
+          (map_entry
+            key: (identifier)
+            value: (identifier)))
+        (map_expression
+          (map_entry
+            key: (integer_literal)
+            value: (identifier))
+          (map_entry
+            key: (integer_literal)
+            value: (identifier)))
+        (set_comprehension
+          value: (binary_expression
+            left: (identifier)
+            right: (integer_literal))
+          binder: (binder
+            pattern: (identifier)
+            domain: (identifier))
+          binder: (binder
+            pattern: (tuple_pattern
+              (identifier)
+              (identifier))
+            domain: (identifier))
+          filter: (binary_expression
+            left: (identifier)
+            right: (identifier)))
+        (map_comprehension
+          key: (identifier)
+          value: (binary_expression
+            left: (identifier)
+            right: (integer_literal))
+          binder: (binder
+            pattern: (identifier)
+            type: (type_identifier)))))))
+
+================================================================================
+Struct literals and updates
+================================================================================
+
+fn f() -> State { (S {}, S { a, b: 1, }, Self { ..self }, Self { ..self, pc: Done }, msg::Prepare { b }) }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (tuple_expression
+        (struct_expression
+          name: (type_identifier)
+          body: (field_initializer_list))
+        (struct_expression
+          name: (type_identifier)
+          body: (field_initializer_list
+            (field_initializer
+              field: (field_identifier))
+            (field_initializer
+              field: (field_identifier)
+              value: (integer_literal))))
+        (struct_expression
+          name: (type_identifier)
+          body: (field_initializer_list
+            (base_field_initializer
+              (self))))
+        (struct_expression
+          name: (type_identifier)
+          body: (field_initializer_list
+            (base_field_initializer
+              (self))
+            (field_initializer
+              field: (field_identifier)
+              value: (identifier))))
+        (struct_expression
+          name: (scoped_type_identifier
+            path: (identifier)
+            name: (identifier))
+          body: (field_initializer_list
+            (field_initializer
+              field: (field_identifier))))))))
+
+================================================================================
+Closures
+================================================================================
+
+fn f() -> Temporal { weakly_fair(|s: State, p: Proc| s.step(p) || s.idle()) }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (closure_expression
+            parameters: (closure_parameters
+              (parameter
+                name: (identifier)
+                type: (type_identifier))
+              (parameter
+                name: (identifier)
+                type: (type_identifier)))
+            body: (binary_expression
+              left: (method_call_expression
+                receiver: (identifier)
+                method: (field_identifier)
+                arguments: (arguments
+                  (identifier)))
+              right: (method_call_expression
+                receiver: (identifier)
+                method: (field_identifier)
+                arguments: (arguments)))))))))
+
+================================================================================
+If expressions
+================================================================================
+
+fn f() -> Int { if a { 1 } else if b { 2 } else { if c { 3 } else { 4 } } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (if_expression
+        condition: (identifier)
+        consequence: (block
+          value: (integer_literal))
+        alternative: (else_clause
+          (if_expression
+            condition: (identifier)
+            consequence: (block
+              value: (integer_literal))
+            alternative: (else_clause
+              (block
+                value: (if_expression
+                  condition: (identifier)
+                  consequence: (block
+                    value: (integer_literal))
+                  alternative: (else_clause
+                    (block
+                      value: (integer_literal))))))))))))
+
+================================================================================
+Expression blocks
+================================================================================
+
+fn f() -> Int { { let x = 1; require x > 0; x } + { require let Some(y) = o; y } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (binary_expression
+        left: (block
+          (let_statement
+            pattern: (identifier)
+            value: (integer_literal))
+          (require_statement
+            condition: (binary_expression
+              left: (identifier)
+              right: (integer_literal)))
+          value: (identifier))
+        right: (block
+          (require_let_statement
+            pattern: (tuple_struct_pattern
+              type: (identifier)
+              (identifier))
+            value: (identifier))
+          value: (identifier))))))
+
+================================================================================
+Bounded temporal formulas
+================================================================================
+
+fn f() -> Temporal { within(2) { possibly(State::done) && eventually(p) } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (within_expression
+        call: (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (integer_literal)))
+        body: (block
+          value: (binary_expression
+            left: (call_expression
+              function: (identifier)
+              arguments: (arguments
+                (scoped_identifier
+                  path: (identifier)
+                  name: (identifier))))
+            right: (call_expression
+              function: (identifier)
+              arguments: (arguments
+                (identifier)))))))))
+
+================================================================================
+A call named within in a condition
+================================================================================
+
+fn f() -> Int { if within(3) { 1 } else { 0 } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (if_expression
+        condition: (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (integer_literal)))
+        consequence: (block
+          value: (integer_literal))
+        alternative: (else_clause
+          (block
+            value: (integer_literal)))))))

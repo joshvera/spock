@@ -42,12 +42,15 @@ use spock_ir::FnId;
 
 use crate::{
     code::Param,
-    properties::{Formula, Live},
+    properties::{Fair, Formula, Live},
     rt::{Error, Heap},
     store::Store,
     vm::Vm,
     word::Word,
 };
+
+mod continuations;
+pub(crate) use continuations::Continuations;
 
 /// The states the search found and the steps between them, by the states' numbers.
 pub(crate) struct Graph {
@@ -347,11 +350,15 @@ impl Planner {
     }
 }
 
-/// The plan for checking `live`: its parts, in order, and the predicates they need.
-pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
-    let mut planner = Planner { what: "the fairness".to_owned(), ..Planner::default() };
+/// Instantiate the model clauses (including quantified actions) for either path logic.
+fn model_fairness(
+    clauses: &[Fair],
+    planner: &mut Planner,
+    env: &mut Env,
+) -> Result<Vec<FairInstance>, Error> {
+    planner.what = "the fairness".to_owned();
     let mut fair = Vec::new();
-    for f in &live.fairness {
+    for f in clauses {
         let mut args = vec![Word::FALSE; f.locals];
         let mut all = Vec::new();
         combinations(&f.binders, &mut args, env, &mut all)?;
@@ -367,6 +374,13 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
             });
         }
     }
+    Ok(fair)
+}
+
+/// The plan for checking `live`: its parts, in order, and the predicates they need.
+pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
+    let mut planner = Planner::default();
+    let fair = model_fairness(&live.fairness, &mut planner, env)?;
     let mut parts = Vec::new();
     planner.formula = true;
     for property in &live.properties {
@@ -386,10 +400,20 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
             parts.push(Part { name: property.name.clone(), automaton, fair: part_fair });
         }
     }
-    let Planner { states, steps, formula_states, formula_steps, .. } = planner;
-    let (formula_states, formula_steps) =
-        (formula_states.into_iter().collect(), formula_steps.into_iter().collect());
-    Ok(Plan { parts, states, steps, formula_states, formula_steps })
+    Ok(planner.finish(parts))
+}
+
+impl Planner {
+    fn finish(self, parts: Vec<Part>) -> Plan {
+        let Self { states, steps, formula_states, formula_steps, .. } = self;
+        Plan {
+            parts,
+            states,
+            steps,
+            formula_states: formula_states.into_iter().collect(),
+            formula_steps: formula_steps.into_iter().collect(),
+        }
+    }
 }
 
 /// A predicate-only plan for CTL and past safety. The workers use the same
@@ -407,7 +431,8 @@ pub(crate) fn state_plan(predicates: &[(FnId, String)]) -> Plan {
 fn domain(env: &mut Env, f: FnId, args: &[Word]) -> Result<Vec<Word>, Error> {
     let param = env.params.get(&f).expect("every liveness function is compiled");
     let set = env.vm.value_with(env.heap, param, args, env.any, None)?;
-    Ok(env.store.words(set).to_vec())
+    let mut buf = [Word::FALSE; 56];
+    Ok(crate::rt::set_words(env.store, set, &mut buf).to_vec())
 }
 
 /// Every combination of the values of `binders`, each in `args`.
@@ -1000,8 +1025,8 @@ impl Job {
         self.cut.store(0, Ordering::Relaxed);
     }
 
-    /// Evaluates unit `i`: `words` writes a state's words into a buffer of `scratch`. The bits
-    /// it sets are in `bits` until it is flushed.
+    /// Evaluates unit `i`: `words` gives a state's words. The bits it sets are in `bits`
+    /// until it is flushed.
     #[allow(clippy::too_many_arguments)]
     pub fn run<'s>(
         &self,
@@ -1010,14 +1035,13 @@ impl Job {
         params: &HashMap<FnId, Param>,
         vm: &mut Vm<'_, 's>,
         heap: &mut Heap<'s>,
-        words: &dyn Fn(u32, &mut Vec<Word>),
-        scratch: &mut [Vec<Word>; 2],
+        words: &dyn Fn(u32) -> &'s [Word],
         bits: &mut LocalBits,
     ) {
         if i > self.cut.load(Ordering::Relaxed) {
             return;
         }
-        let mut run = Run { eval, params, vm, heap, words, scratch, bits };
+        let mut run = Run { eval, params, vm, heap, words, bits };
         let done = match &self.work {
             Work::Formulas { states, steps } => run.formulas(i as u32, states, steps),
             Work::Fairness { states: at, steps, enabled, taken } => match at.get(i) {
@@ -1050,22 +1074,15 @@ struct Run<'r, 'c, 's> {
     params: &'r HashMap<FnId, Param>,
     vm: &'r mut Vm<'c, 's>,
     heap: &'r mut Heap<'s>,
-    words: &'r dyn Fn(u32, &mut Vec<Word>),
-    /// The current state's words and the next's.
-    scratch: &'r mut [Vec<Word>; 2],
+    words: &'r dyn Fn(u32) -> &'s [Word],
     bits: &'r mut LocalBits,
 }
 
 impl Run<'_, '_, '_> {
     fn value(&mut self, p: &Pred, cur: u32, next: Option<u32>) -> Result<bool, Error> {
         let param = self.params.get(&p.f).expect("every liveness function is compiled");
-        let [cur_words, next_words] = &mut *self.scratch;
-        (self.words)(cur, cur_words);
-        if let Some(t) = next {
-            (self.words)(t, next_words);
-        }
-        let next = next.map(|_| &next_words[..]);
-        let value = self.vm.value_with(self.heap, param, &p.args, cur_words, next)?;
+        let (cur, next) = ((self.words)(cur), next.map(|t| (self.words)(t)));
+        let value = self.vm.value_with(self.heap, param, &p.args, cur, next)?;
         Ok(self.heap.as_bool(value))
     }
 
@@ -1555,8 +1572,8 @@ impl<'v> Product<'v> {
             return None;
         }
         let nearest = *self.path(roots, |n| of.contains_key(&n), None).last().expect("a node");
-        let FairCycle { component, witnesses } = &fair[of[&nearest]];
-        Some(self.lasso(roots, component, witnesses))
+        let FairCycle { component } = &fair[of[&nearest]];
+        Some(self.lasso(roots, component))
     }
 
     /// Tarjan's algorithm from `root`, within the sorted `within` if given, calling `emit` on
@@ -1625,7 +1642,8 @@ impl<'v> Product<'v> {
     }
 
     /// `component`, sorted, if it has a cycle that meets every acceptance set and satisfies
-    /// the fairness, with what the cycle must go through; or such a component inside it.
+    /// the fairness; or such a component inside it. Witness selection is deferred to
+    /// [`Product::lasso`] so the constructed cycle avoids unnecessary detours.
     fn fair_component(&mut self, component: Vec<u32>) -> Option<FairCycle> {
         // The component's steps, which each fairness may look through: gathered once while
         // the product keeps its successors, and walked again each time once it doesn't, when
@@ -1640,10 +1658,8 @@ impl<'v> Product<'v> {
         });
         let gathered = gathered.as_deref();
         self.step_inside(gathered, &component, |_, _| true)?;
-        let mut witnesses = Vec::new();
         for set in &self.automaton.accepting {
-            let n = component.iter().find(|&&n| set[self.nodes[n as usize].1 as usize])?;
-            witnesses.push(Witness::Node(*n));
+            component.iter().find(|&&n| set[self.nodes[n as usize].1 as usize])?;
         }
         let values = self.values;
         for instance in self.fair {
@@ -1652,8 +1668,7 @@ impl<'v> Product<'v> {
                     && values.holds(Atom { step: true, pred: instance.taken }, self.state(n), e)
                         == instance.taken_positive
             });
-            if let Some((n, m, _)) = taken {
-                witnesses.push(Witness::Edge(n, m));
+            if taken.is_some() {
                 continue;
             }
             let enabled = |n: &u32| {
@@ -1664,8 +1679,7 @@ impl<'v> Product<'v> {
                 continue;
             }
             if !instance.strong {
-                let disabled = component.iter().find(|n| !enabled(n))?;
-                witnesses.push(Witness::Node(*disabled));
+                component.iter().find(|n| !enabled(n))?;
                 continue;
             }
             // Strong fairness: a fair cycle must avoid every state where the action is enabled.
@@ -1684,7 +1698,7 @@ impl<'v> Product<'v> {
             }
             return found;
         }
-        Some(FairCycle { component, witnesses })
+        Some(FairCycle { component })
     }
 
     fn state(&self, n: u32) -> u32 {
@@ -1714,32 +1728,93 @@ impl<'v> Product<'v> {
             .filter(move |(_, m, _)| component.binary_search(m).is_ok())
     }
 
-    /// A shortest path from a root to `component`, then a cycle in it through every witness,
-    /// as graph states without stutters, and the index the last steps back to.
-    fn lasso(&self, roots: &[u32], component: &[u32], witnesses: &[Witness]) -> (Vec<u32>, usize) {
-        let within = Some(component);
+    /// A shortest path from a root to `component`, then a cycle in it that meets every
+    /// acceptance set and satisfies every fairness clause without forcing witnesses that the
+    /// cycle already satisfies, as graph states without stutters, and the index the last steps
+    /// back to.
+    fn lasso(&self, roots: &[u32], component: &[u32]) -> (Vec<u32>, usize) {
         let prefix = self.path(roots, |n| component.binary_search(&n).is_ok(), None);
         let entry = *prefix.last().expect("a path to the component");
-        let mut cycle = vec![entry];
-        for witness in witnesses {
-            let at = *cycle.last().expect("a node");
-            match *witness {
-                Witness::Node(n) => cycle.extend(&self.path(&[at], |m| m == n, within)[1..]),
-                Witness::Edge(n, m) => {
-                    cycle.extend(&self.path(&[at], |k| k == n, within)[1..]);
-                    cycle.push(m);
-                }
+        let mut cycle_nodes = vec![entry];
+        let mut cycle_edges: Vec<(u32, u32, u32)> = Vec::new();
+        let values = self.values;
+
+        let is_enabled = |instance: &FairInstance, n: u32| {
+            values.holds(Atom { step: false, pred: instance.enabled }, self.state(n), STUTTER)
+                == instance.enabled_positive
+        };
+        let is_taken = |instance: &FairInstance, n: u32, e: u32| {
+            e != STUTTER
+                && values.holds(Atom { step: true, pred: instance.taken }, self.state(n), e)
+                    == instance.taken_positive
+        };
+
+        // 1. Acceptance sets (monotone): only extend if not already visited by the cycle so far.
+        for set in &self.automaton.accepting {
+            if !cycle_nodes.iter().any(|&n| set[self.nodes[n as usize].1 as usize]) {
+                let at = *cycle_nodes.last().expect("a node");
+                let (nodes, edges) = self
+                    .walk_to_edge(at, component, |_, m, _| set[self.nodes[m as usize].1 as usize]);
+                cycle_nodes.extend(nodes);
+                cycle_edges.extend(edges);
             }
         }
-        // Back to the entry, by at least one step.
-        let at = *cycle.last().expect("a node");
-        let starts: Vec<u32> = self
-            .successors(at)
-            .map(|(m, _)| m)
-            .filter(|m| component.binary_search(m).is_ok())
-            .collect();
-        let back = self.path(&starts, |m| m == entry, within);
-        cycle.extend(&back[..back.len() - 1]);
+
+        // 2. Weak fairness (monotone): satisfied by either a disabled state or a taken step.
+        //    Skip if already satisfied; otherwise BFS to whichever witness is closer.
+        for instance in self.fair.iter().filter(|f| !f.strong) {
+            let satisfied = cycle_nodes.iter().any(|&n| !is_enabled(instance, n))
+                || cycle_edges.iter().any(|&(n, _, e)| is_taken(instance, n, e));
+            if !satisfied {
+                let at = *cycle_nodes.last().expect("a node");
+                let (nodes, edges) = self.walk_to_edge(at, component, |n, m, e| {
+                    !is_enabled(instance, m) || is_taken(instance, n, e)
+                });
+                cycle_nodes.extend(nodes);
+                cycle_edges.extend(edges);
+            }
+        }
+
+        // 3. Close back to `entry` by at least one edge.
+        let at = *cycle_nodes.last().expect("a node");
+        if cycle_edges.is_empty() || at != entry {
+            let (nodes, edges) = self.walk_to_edge(at, component, |_, m, _| m == entry);
+            cycle_nodes.extend(nodes);
+            cycle_edges.extend(edges);
+        }
+
+        // 4. Strong fairness (non-monotone: extending the cycle can touch an enabled state of
+        //    another clause). Re-check until every strong clause holds; each extension permanently
+        //    satisfies one clause by taking it, so this terminates within `|strong|` passes.
+        loop {
+            let mut extended = false;
+            for instance in self.fair.iter().filter(|f| f.strong) {
+                let enabled_in_cycle = cycle_nodes.iter().any(|&n| is_enabled(instance, n));
+                if !enabled_in_cycle {
+                    continue;
+                }
+                if cycle_edges.iter().any(|&(n, _, e)| is_taken(instance, n, e)) {
+                    continue;
+                }
+                let at = *cycle_nodes.last().expect("a node");
+                let (nodes, edges) =
+                    self.walk_to_edge(at, component, |n, _, e| is_taken(instance, n, e));
+                cycle_nodes.extend(nodes);
+                cycle_edges.extend(edges);
+                let now = *cycle_nodes.last().expect("a node");
+                if now != entry {
+                    let (back_nodes, back_edges) =
+                        self.walk_to_edge(now, component, |_, m, _| m == entry);
+                    cycle_nodes.extend(back_nodes);
+                    cycle_edges.extend(back_edges);
+                }
+                extended = true;
+            }
+            if !extended {
+                break;
+            }
+        }
+
         let mut states: Vec<u32> = Vec::new();
         for &n in &prefix {
             if states.last() != Some(&self.state(n)) {
@@ -1747,7 +1822,7 @@ impl<'v> Product<'v> {
             }
         }
         let back_to = states.len() - 1;
-        for &n in &cycle[1..] {
+        for &n in &cycle_nodes[1..] {
             if states.last() != Some(&self.state(n)) {
                 states.push(self.state(n));
             }
@@ -1757,6 +1832,42 @@ impl<'v> Product<'v> {
             states.pop();
         }
         shortest(&mut states, back_to)
+    }
+
+    /// Shortest non-empty walk inside sorted `component` starting at `from` and ending with
+    /// the first edge `(n, m, e)` that `accepts(n, m, e)` accepts.
+    /// Returns `(nodes_after_from, edges)`.
+    fn walk_to_edge(
+        &self,
+        from: u32,
+        component: &[u32],
+        accepts: impl Fn(u32, u32, u32) -> bool,
+    ) -> (Vec<u32>, Vec<(u32, u32, u32)>) {
+        let mut parent: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut queue = VecDeque::new();
+        parent.insert(from, (from, STUTTER));
+        queue.push_back(from);
+        while let Some(n) = queue.pop_front() {
+            if !self.expanded[n as usize] {
+                continue;
+            }
+            for (m, e) in self.successors(n) {
+                if component.binary_search(&m).is_err() {
+                    continue;
+                }
+                if accepts(n, m, e) {
+                    let (mut nodes, mut edges) = reconstruct_walk(from, n, &parent);
+                    nodes.push(m);
+                    edges.push((n, m, e));
+                    return (nodes, edges);
+                }
+                if let std::collections::hash_map::Entry::Vacant(slot) = parent.entry(m) {
+                    slot.insert((n, e));
+                    queue.push_back(m);
+                }
+            }
+        }
+        unreachable!("the target edge is in the strongly connected component")
     }
 
     /// A shortest path of expanded nodes from one of `from` to a node `to` accepts, within the
@@ -1878,17 +1989,143 @@ fn shortest(states: &mut Vec<u32>, mut back_to: usize) -> (Vec<u32>, usize) {
     (std::mem::take(states), back_to)
 }
 
+/// Reconstructs `(nodes_after_from, edges)` from `from` to `end` via a BFS parent map.
+fn reconstruct_walk(
+    from: u32,
+    end: u32,
+    parent: &HashMap<u32, (u32, u32)>,
+) -> (Vec<u32>, Vec<(u32, u32, u32)>) {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    let mut at = end;
+    while at != from {
+        let (prev, e) = parent[&at];
+        nodes.push(at);
+        edges.push((prev, at, e));
+        at = prev;
+    }
+    nodes.reverse();
+    edges.reverse();
+    (nodes, edges)
+}
+
 /// What Tarjan's algorithm calls with each component: true stops it.
 type Emit<'a, P> = dyn FnMut(&mut P, Vec<u32>) -> bool + 'a;
 
-/// A component with a fair cycle that meets every acceptance set, and what it goes through.
+/// A component with a fair cycle that meets every acceptance set.
 struct FairCycle {
     component: Vec<u32>,
-    witnesses: Vec<Witness>,
 }
 
-/// What a fair cycle must go through.
-enum Witness {
-    Node(u32),
-    Edge(u32, u32),
+/// Exported liveness predicate for external backends (e.g. `spock_gpu`): a function `f`
+/// together with its decoded constant binder arguments (after the state/next parameters).
+#[derive(Clone, Debug)]
+pub struct LivePred {
+    pub f: FnId,
+    pub args: Vec<crate::report::Value>,
+    pub label: String,
+}
+
+/// Exported automaton literal referencing a predicate in `LivePlan::states` or `LivePlan::steps`.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveLiteral {
+    pub step: bool,
+    pub pred: u32,
+    pub positive: bool,
+    pub stutter: Option<bool>,
+}
+
+/// Exported generalized Büchi automaton for the negation of one liveness part.
+#[derive(Clone, Debug)]
+pub struct LiveAutomaton {
+    pub initial: Vec<u32>,
+    pub labels: Vec<Vec<LiveLiteral>>,
+    pub next: Vec<Vec<u32>>,
+    pub accepting: Vec<Vec<bool>>,
+}
+
+/// Exported fairness instance (weak or strong) referencing state/step predicates in `LivePlan`.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveFair {
+    pub strong: bool,
+    pub enabled: u32,
+    pub enabled_positive: bool,
+    pub taken: u32,
+    pub taken_positive: bool,
+}
+
+/// Exported liveness property part (negated GBA + fairness constraints).
+#[derive(Clone, Debug)]
+pub struct LivePart {
+    pub name: String,
+    pub automaton: LiveAutomaton,
+    pub fair: Vec<LiveFair>,
+}
+
+/// Complete exported liveness plan (with decoded binder arguments) for GPU liveness checking.
+#[derive(Clone, Debug)]
+pub struct LivePlan {
+    pub states: Vec<LivePred>,
+    pub steps: Vec<LivePred>,
+    pub parts: Vec<LivePart>,
+}
+
+impl Plan {
+    /// Exports this liveness plan with decoded constant arguments for external backends.
+    pub(crate) fn export(&self, program: &spock_ir::Program, store: &Store) -> LivePlan {
+        let decode_pred = |(pred, label): &(Pred, String), state_params: usize| -> LivePred {
+            let f = &program.fns[pred.f.index()];
+            let args = pred
+                .args
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| {
+                    let ty = f.locals[state_params + i].ty;
+                    crate::report::decode(program, store, w, ty)
+                })
+                .collect();
+            LivePred { f: pred.f, args, label: label.clone() }
+        };
+        let states = self.states.iter().map(|p| decode_pred(p, 1)).collect();
+        let steps = self.steps.iter().map(|p| decode_pred(p, 2)).collect();
+        let parts = self
+            .parts
+            .iter()
+            .map(|part| LivePart {
+                name: part.name.clone(),
+                automaton: LiveAutomaton {
+                    initial: part.automaton.initial.clone(),
+                    labels: part
+                        .automaton
+                        .labels
+                        .iter()
+                        .map(|lits| {
+                            lits.iter()
+                                .map(|l| LiveLiteral {
+                                    step: l.atom.step,
+                                    pred: l.atom.pred,
+                                    positive: l.positive,
+                                    stutter: l.stutter,
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                    next: part.automaton.next.clone(),
+                    accepting: part.automaton.accepting.clone(),
+                },
+                fair: part
+                    .fair
+                    .iter()
+                    .map(|f| LiveFair {
+                        strong: f.strong,
+                        enabled: f.enabled,
+                        enabled_positive: f.enabled_positive,
+                        taken: f.taken,
+                        taken_positive: f.taken_positive,
+                    })
+                    .collect(),
+            })
+            .collect();
+        LivePlan { states, steps, parts }
+    }
 }

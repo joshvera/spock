@@ -7,12 +7,14 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use spock_ir::{ConstId, Program, Ty, Type, TypeDefKind, TypeId, Value};
+use spock_ir::{
+    ConstId, Program, Rational, Ty, Type, TypeDefKind, TypeId, Value,
+    bitvec::{BitVec, BitVecType, IntWidth},
+    float::{FloatType, FloatVal},
+};
 
 /// Maximum universe size for a finite `Set<T>` bitset or finite `Map<K, V>` key domain.
 pub const MAX_BITSET_ELEMS: usize = 512;
-
-pub(crate) const BITVEC_REQUIRES_CPU: &str = "fixed-width integers require the CPU check";
 
 /// Spock's canonical total order on `Value` (matches `spock_engine::order::cmp`, RFD0001):
 /// `false < true`; integers by value; atoms/ctors by index then fields; structs/tuples field by
@@ -30,6 +32,10 @@ pub fn cmp_value(a: &Value, b: &Value) -> Ordering {
             Value::Seq(_) => 7,
             Value::Map(_) => 8,
             Value::BitVec(_) => 9,
+            Value::Char(_) => 10,
+            Value::String(_) => 11,
+            Value::Float(_) => 12,
+            Value::Rational(_) => 13,
         }
     };
     let cmp_slice = |xs: &[Value], ys: &[Value]| -> Ordering {
@@ -47,6 +53,10 @@ pub fn cmp_value(a: &Value, b: &Value) -> Ordering {
         (Value::BitVec(x), Value::BitVec(y)) => {
             x.ty().cmp(&y.ty()).then_with(|| x.to_int().cmp(&y.to_int()))
         }
+        (Value::Char(x), Value::Char(y)) => x.cmp(y),
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => x.total_cmp(*y),
+        (Value::Rational(x), Value::Rational(y)) => x.cmp(y),
         (Value::Atom(_, x), Value::Atom(_, y)) => x.cmp(y),
         (Value::Ctor(_, cx, fx), Value::Ctor(_, cy, fy)) => {
             cx.cmp(cy).then_with(|| cmp_slice(fx, fy))
@@ -117,12 +127,48 @@ pub fn bits_for_count(count: u64) -> u32 {
     if count <= 1 { 1 } else { 64 - (count - 1).leading_zeros() }
 }
 
+/// Packs a canonical [`Rational`] into 64 bits: high 32 = `num as i32`, low 32 = `den as u32`.
+/// Returns `None` if `num` doesn't fit in `i32` or `den` doesn't fit in `1..=u32::MAX`.
+pub fn pack_rational_u64(r: Rational) -> Option<u64> {
+    let n = i32::try_from(r.num()).ok()?;
+    let d = u32::try_from(r.den()).ok()?;
+    if d == 0 {
+        return None;
+    }
+    Some((u64::from(n as u32) << 32) | u64::from(d))
+}
+
+/// Unpacks a 64-bit GPU rational word `(num: i32, den: u32)` back into a [`Rational`].
+pub fn unpack_rational_u64(bits: u64) -> Rational {
+    let n = ((bits >> 32) as u32 as i32) as i64;
+    let d = (bits as u32) as i64;
+    Rational::from_parts_unchecked(n, d)
+}
+
 /// Bit-packed representation of one `spock_ir::Ty`.
 #[derive(Clone, Debug)]
 pub enum PackedTy {
     Bool,
+    /// Unicode scalar value (`0..=0x10FFFF`) stored unsigned in 21 bits.
+    Char,
+    /// Fixed-width machine integer (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`) stored
+    /// in exact two's-complement `width` bits (soundness mechanized in `TypedTLA.bvGpu_*`).
+    BitVec(BitVecType),
+    /// Sized IEEE-754 floating-point scalar (`f16` = 16 bits, `f32` = 32 bits) stored as
+    /// canonical raw IEEE-754 bits.
+    Float(FloatType),
+    /// Exact canonical rational packed in 64 bits: high 32 = `num: i32`, low 32 = `den: u32`.
+    Rational,
     /// `lo..=hi` stored unsigned as `(v - lo)` in `bits` bits.
     Range {
+        lo: i64,
+        hi: i64,
+        bits: u32,
+    },
+    /// Unbounded `Type::Int` with a statically inferred per-field interval `lo..=hi` stored
+    /// biased unsigned as `(v - lo)` in `bits` bits (mechanized in `TypedTLA.fieldInterval_*`).
+    /// Any write outside `[lo, hi]` traps `IntOverflow` and triggers clean width widening.
+    IntervalInt {
         lo: i64,
         hi: i64,
         bits: u32,
@@ -135,6 +181,13 @@ pub enum PackedTy {
     /// Non-negative unbounded `Type::Int` hint stored unsigned `[0, (1 << bits) - 1]`.
     /// Any write `< 0` or `>= (1 << bits)` triggers `overflow_flag` (widening to `SignedInt`).
     UnsignedInt {
+        bits: u32,
+    },
+    /// Natural number `Type::Nat` (RFD0018) stored unsigned `[0, (1 << bits) - 1]`.
+    /// Any write `< 0` traps `EvalError` (replaying on CPU for exact RFD0018 boundary span),
+    /// while `>= (1 << bits)` traps `IntOverflow` (widening the bit-width ladder).
+    /// Soundness mechanized in `TypedTLA.natGpu_{add_sound,sub_sound,sub_underflow_traps}`.
+    Nat {
         bits: u32,
     },
     /// Atom type `Atoms(k)` or unit-only `Variant(k)` stored as `0..k` in `bits` bits.
@@ -155,11 +208,14 @@ pub enum PackedTy {
         elems: Vec<PackedField>,
         bits: u32,
     },
-    /// Algebraic variant with payloads: `tag_bits` followed by union of constructor fields.
+    /// Algebraic variant with payloads: either `tag_bits` followed by union of constructor
+    /// fields, or (when `dense_spans` is `Some`) a tighter contiguous sum-of-cardinalities
+    /// encoding where ctor `i` occupies codes `[base, base + card)`.
     Variant {
         type_id: TypeId,
         tag_bits: u32,
         ctors: Vec<Vec<PackedField>>,
+        dense_spans: Option<Vec<(u32, u32)>>,
         bits: u32,
     },
     /// Finite `Set<T>` packed as a `domain.len()`-bit bitset.
@@ -211,9 +267,15 @@ impl PackedTy {
     pub fn bits(&self) -> u32 {
         match self {
             PackedTy::Bool => 1,
+            PackedTy::Char => 21,
+            PackedTy::BitVec(bv) => bv.width.bits(),
+            PackedTy::Float(ft) => ft.bits(),
+            PackedTy::Rational => 64,
             PackedTy::Range { bits, .. }
+            | PackedTy::IntervalInt { bits, .. }
             | PackedTy::SignedInt { bits }
             | PackedTy::UnsignedInt { bits }
+            | PackedTy::Nat { bits }
             | PackedTy::Enum { bits, .. }
             | PackedTy::Struct { bits, .. }
             | PackedTy::Tuple { bits, .. }
@@ -244,6 +306,12 @@ pub struct StateLayout {
 pub enum IntHint {
     Signed(u32),
     Unsigned(u32),
+    /// Per-field inferred interval `[lo, hi]` stored in `bits` bits (OOB traps `IntOverflow`).
+    Interval {
+        lo: i64,
+        hi: i64,
+        bits: u32,
+    },
 }
 
 impl StateLayout {
@@ -313,6 +381,61 @@ impl StateLayout {
         Ok(buf)
     }
 
+    /// Precomputes which state fields can be bit-packed straight from `spock_engine::RawSeed`
+    /// slotted map words without decoding into `Value::Map`.
+    pub fn direct_total_map_fields(&self, raw: &spock_engine::RawSeed<'_>) -> Vec<bool> {
+        self.fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let PackedTy::TotalMap { keys, val, .. } = &f.ty else {
+                    return false;
+                };
+                if !is_direct_scalar_ty(val) {
+                    return false;
+                }
+                raw.slotted_map_keys(i).as_ref() == Some(keys)
+            })
+            .collect()
+    }
+
+    /// Packs initial state `state_idx` directly from `raw` into `self.words` `u32` words,
+    /// avoiding `spock_ir::Value` / `BTreeMap` allocations for scalars and slotted total maps.
+    pub fn pack_state_raw(
+        &self,
+        raw: &spock_engine::RawSeed<'_>,
+        state_idx: usize,
+        direct_total_maps: &[bool],
+    ) -> Result<Vec<u32>, PackError> {
+        let mut buf = vec![0u32; self.words];
+        for (i, field) in self.fields.iter().enumerate() {
+            if direct_total_maps.get(i).copied().unwrap_or(false)
+                && let PackedTy::TotalMap { keys, val, stride_bits, .. } = &field.ty
+            {
+                for k_idx in 0..keys.len() {
+                    let s = raw.slotted_map_entry(state_idx, i, k_idx);
+                    pack_scalar(
+                        &mut buf,
+                        field.bit_offset + (k_idx as u32) * *stride_bits,
+                        val,
+                        s,
+                    )?;
+                }
+                continue;
+            }
+            if is_direct_scalar_ty(&field.ty) {
+                let s = raw.scalar_field(state_idx, i);
+                if !matches!(s, spock_engine::RawScalar::Compound) {
+                    pack_scalar(&mut buf, field.bit_offset, &field.ty, s)?;
+                    continue;
+                }
+            }
+            let val = raw.decode_state_field(state_idx, i);
+            pack_value(&mut buf, field.bit_offset, &field.ty, &val)?;
+        }
+        Ok(buf)
+    }
+
     /// Unpacks `self.words` `u32` words back into `spock_ir::Value` fields.
     pub fn unpack_state(&self, words: &[u32]) -> Vec<Value> {
         self.fields.iter().map(|f| unpack_value(words, f.bit_offset, &f.ty)).collect()
@@ -327,6 +450,81 @@ pub enum PackError {
     Unsupported(String),
 }
 
+/// Chooses the sequence-capacity widening ladder for `program`.
+///
+/// By default starts at `[3, 7, 15, 31]` so specs with many map-indexed queues (e.g.
+/// `Map<Proc, Map<Proc, Seq<Msg>>>`) stay compact. When a state has only direct (non-map)
+/// `Seq<T>` fields whose finite element domain size `D` is in `4..=15` and `seq_cap = D` still
+/// fits inside the 62-bit inline GPU tier (or 52-bit QUOT32), starts directly at `D` to avoid
+/// blind `3 -> 7 -> 15` retries and keep the layout as tight as `D` allows. `CheckSeqCap` still
+/// widens cleanly to `15` and `31` if duplicates exceed `D`.
+pub fn initial_seq_caps(
+    program: &Program,
+    consts: &[Value],
+    total_maps: &[bool],
+    int_bits: u32,
+) -> Vec<u32> {
+    let default = vec![3, 7, 15, 31];
+    let TypeDefKind::Struct(state_fields) = &program.def(program.state).kind else {
+        return default;
+    };
+    let mut max_direct_dom: Option<u32> = None;
+    for f in state_fields {
+        match program.ty(f.ty) {
+            Type::Seq(elem_ty) => {
+                if let Ok(dom) = finite_domain(program, consts, *elem_ty, 15) {
+                    let len = dom.len() as u32;
+                    if len >= 4 {
+                        max_direct_dom = Some(max_direct_dom.map_or(len, |m| m.max(len)));
+                    }
+                }
+            }
+            ty if ty_contains_seq(program, ty) => {
+                // Map/nested sequences multiply slot width; keep conservative starting cap 3.
+                return default;
+            }
+            _ => {}
+        }
+    }
+    let Some(cap) = max_direct_dom else {
+        return default;
+    };
+    let hint = IntHint::Signed(int_bits);
+    if let Ok(layout) = StateLayout::build(program, consts, int_bits, hint, cap, total_maps, &[])
+        && layout.total_bits <= 62
+    {
+        let mut caps = vec![cap];
+        for &c in &[15u32, 31] {
+            if c > cap {
+                caps.push(c);
+            }
+        }
+        return caps;
+    }
+    default
+}
+
+fn ty_contains_seq(program: &Program, ty: &Type) -> bool {
+    match ty {
+        Type::Seq(_) => true,
+        Type::Set(inner) => ty_contains_seq(program, program.ty(*inner)),
+        Type::Map(k, v) => {
+            ty_contains_seq(program, program.ty(*k)) || ty_contains_seq(program, program.ty(*v))
+        }
+        Type::Tuple(ts) => ts.iter().any(|t| ty_contains_seq(program, program.ty(*t))),
+        Type::Def(id) => match &program.def(*id).kind {
+            TypeDefKind::Struct(fs) => {
+                fs.iter().any(|f| ty_contains_seq(program, program.ty(f.ty)))
+            }
+            TypeDefKind::Variant(cs) => cs
+                .iter()
+                .any(|c| c.fields.iter().any(|f| ty_contains_seq(program, program.ty(f.ty)))),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Evaluates the finite domain of `ty` in canonical value order, if `ty` is small and finite.
 pub fn finite_domain(
     program: &Program,
@@ -336,6 +534,17 @@ pub fn finite_domain(
 ) -> Result<Vec<Value>, Ineligible> {
     match program.ty(ty) {
         Type::Bool => Ok(vec![Value::Bool(false), Value::Bool(true)]),
+        Type::BitVec(bv) if bv.width == IntWidth::W8 => {
+            if 256 > limit {
+                return Err(Ineligible::new(format!(
+                    "finite {bv} domain (256 elems) exceeds GPU domain limit {limit}"
+                )));
+            }
+            let (lo, hi) = bv.bounds();
+            Ok((lo..=hi)
+                .map(|n| Value::BitVec(BitVec::from_int(*bv, n).expect("in-bounds W8")))
+                .collect())
+        }
         Type::Range { lo, hi } => {
             let lo_v = const_int(consts, *lo)?;
             let hi_v = const_int(consts, *hi)?;
@@ -467,6 +676,49 @@ pub fn finite_domain(
     }
 }
 
+/// Exact packed code cardinality for a small scalar payload type, used by dense sum-type packing.
+fn scalar_code_cardinality(ty: &PackedTy) -> Option<u32> {
+    match ty {
+        PackedTy::Bool => Some(2),
+        PackedTy::BitVec(bv) if bv.width == IntWidth::W8 => Some(256),
+        PackedTy::Range { lo, hi, .. } | PackedTy::IntervalInt { lo, hi, .. } => {
+            let span = hi.checked_sub(*lo)?.checked_add(1)?;
+            u32::try_from(span).ok().filter(|&c| c <= (1 << 16))
+        }
+        PackedTy::Enum { count, .. } => (*count <= (1 << 16)).then_some(*count),
+        PackedTy::UnsignedInt { bits } | PackedTy::Nat { bits } | PackedTy::SignedInt { bits }
+            if *bits <= 16 =>
+        {
+            Some(1u32 << bits)
+        }
+        PackedTy::Variant { bits, dense_spans: Some(sp), .. } if *bits <= 16 => {
+            sp.last().and_then(|&(b, c)| b.checked_add(c)).filter(|&c| c <= (1 << 16))
+        }
+        _ => None,
+    }
+}
+
+/// Computes a contiguous sum-of-cardinalities encoding for a variant when every constructor has
+/// 0 or 1 small scalar payload and the dense encoding uses strictly fewer bits than `naive_bits`.
+fn plan_dense_variant(
+    ctors: &[Vec<PackedField>],
+    naive_bits: u32,
+) -> Option<(Vec<(u32, u32)>, u32)> {
+    let mut spans = Vec::with_capacity(ctors.len());
+    let mut next_base = 0u32;
+    for fields in ctors {
+        let card = match fields.as_slice() {
+            [] => 1u32,
+            [f] => scalar_code_cardinality(&f.ty)?,
+            _ => return None,
+        };
+        spans.push((next_base, card));
+        next_base = next_base.checked_add(card)?;
+    }
+    let dense_bits = bits_for_count(u64::from(next_base));
+    if dense_bits < naive_bits && dense_bits <= 30 { Some((spans, dense_bits)) } else { None }
+}
+
 pub fn const_int(consts: &[Value], id: ConstId) -> Result<i64, Ineligible> {
     match consts.get(id.index()) {
         Some(Value::Int(n)) => Ok(*n),
@@ -487,12 +739,29 @@ pub fn plan_ty(
 ) -> Result<PackedTy, Ineligible> {
     match program.ty(ty) {
         Type::Bool => Ok(PackedTy::Bool),
-        Type::BitVec(_) => Err(Ineligible::new(BITVEC_REQUIRES_CPU)),
+        Type::BitVec(bv) => Ok(PackedTy::BitVec(*bv)),
+        Type::Float(ft @ (FloatType::F16 | FloatType::F32)) => Ok(PackedTy::Float(*ft)),
+        Type::Float(_) => Err(Ineligible::new("f8 and f64 require CPU checking")),
+        Type::Rational => Ok(PackedTy::Rational),
+        Type::Char => Ok(PackedTy::Char),
+        Type::String => Err(Ineligible::new("String requires CPU checking")),
+        Type::Nat => {
+            *has_unbounded_int = true;
+            let bits = match hint {
+                IntHint::Signed(b) | IntHint::Unsigned(b) => b.min(31),
+                IntHint::Interval { hi, .. } if hi >= 0 => {
+                    bits_for_count((hi as u64).saturating_add(1)).min(31)
+                }
+                IntHint::Interval { bits, .. } => bits.min(31),
+            };
+            Ok(PackedTy::Nat { bits })
+        }
         Type::Int => {
             *has_unbounded_int = true;
             Ok(match hint {
                 IntHint::Signed(bits) => PackedTy::SignedInt { bits },
                 IntHint::Unsigned(bits) => PackedTy::UnsignedInt { bits },
+                IntHint::Interval { lo, hi, bits } => PackedTy::IntervalInt { lo, hi, bits },
             })
         }
         Type::Range { lo, hi } => {
@@ -559,11 +828,20 @@ pub fn plan_ty(
                     max_payload = max_payload.max(off - tag_bits);
                     packed_ctors.push(pfields);
                 }
+                let naive_bits = tag_bits + max_payload;
+                let (dense_spans, bits) = if let Some((spans, dense_bits)) =
+                    plan_dense_variant(&packed_ctors, naive_bits)
+                {
+                    (Some(spans), dense_bits)
+                } else {
+                    (None, naive_bits)
+                };
                 Ok(PackedTy::Variant {
                     type_id: *id,
                     tag_bits,
                     ctors: packed_ctors,
-                    bits: tag_bits + max_payload,
+                    dense_spans,
+                    bits,
                 })
             }
             TypeDefKind::Struct(fields) => {
@@ -732,6 +1010,87 @@ pub fn read_bits(buf: &[u32], bit_offset: u32, width: u32) -> u32 {
     }
 }
 
+#[inline]
+fn is_direct_scalar_ty(ty: &PackedTy) -> bool {
+    matches!(
+        ty,
+        PackedTy::Bool
+            | PackedTy::Range { .. }
+            | PackedTy::IntervalInt { .. }
+            | PackedTy::SignedInt { .. }
+            | PackedTy::UnsignedInt { .. }
+            | PackedTy::Nat { .. }
+            | PackedTy::Enum { .. }
+    )
+}
+
+#[inline]
+fn pack_scalar(
+    buf: &mut [u32],
+    offset: u32,
+    ty: &PackedTy,
+    scalar: spock_engine::RawScalar,
+) -> Result<(), PackError> {
+    use spock_engine::RawScalar;
+    match (ty, scalar) {
+        (PackedTy::Bool, RawScalar::Bool(b)) => {
+            write_bits(buf, offset, 1, u32::from(b));
+            Ok(())
+        }
+        (PackedTy::Range { lo, hi, bits }, RawScalar::Int(n)) => {
+            if n < *lo || n > *hi {
+                return Err(PackError::RangeViolation { value: n, lo: *lo, hi: *hi });
+            }
+            write_bits(buf, offset, *bits, (n - *lo) as u32);
+            Ok(())
+        }
+        (PackedTy::IntervalInt { lo, hi, bits }, RawScalar::Int(n)) => {
+            if n < *lo || n > *hi {
+                return Err(PackError::IntOverflow { value: n, bits: *bits });
+            }
+            write_bits(buf, offset, *bits, (n - *lo) as u32);
+            Ok(())
+        }
+        (PackedTy::SignedInt { bits }, RawScalar::Int(n)) => {
+            let bias = 1i64 << (*bits - 1);
+            if n < -bias || n >= bias {
+                return Err(PackError::IntOverflow { value: n, bits: *bits });
+            }
+            write_bits(buf, offset, *bits, (n + bias) as u32);
+            Ok(())
+        }
+        (PackedTy::UnsignedInt { bits }, RawScalar::Int(n)) => {
+            let limit = 1i64 << *bits;
+            if n < 0 || n >= limit {
+                return Err(PackError::IntOverflow { value: n, bits: *bits });
+            }
+            write_bits(buf, offset, *bits, n as u32);
+            Ok(())
+        }
+        (PackedTy::Nat { bits }, RawScalar::Int(n)) => {
+            if n < 0 {
+                return Err(PackError::Unsupported("negative value at Nat boundary".into()));
+            }
+            let limit = 1i64 << *bits;
+            if n >= limit {
+                return Err(PackError::IntOverflow { value: n, bits: *bits });
+            }
+            write_bits(buf, offset, *bits, n as u32);
+            Ok(())
+        }
+        (PackedTy::Enum { is_variant: false, bits, .. }, RawScalar::Atom(idx)) => {
+            write_bits(buf, offset, *bits, idx);
+            Ok(())
+        }
+        (PackedTy::Enum { is_variant: true, bits, .. }, RawScalar::Ctor(idx)) => {
+            write_bits(buf, offset, *bits, idx);
+            Ok(())
+        }
+        (_, RawScalar::Absent) => Err(PackError::Unsupported("missing key in total map".into())),
+        _ => Err(PackError::Unsupported("scalar type mismatch while packing raw seed".into())),
+    }
+}
+
 pub fn pack_value(
     buf: &mut [u32],
     offset: u32,
@@ -743,9 +1102,47 @@ pub fn pack_value(
             write_bits(buf, offset, 1, u32::from(*b));
             Ok(())
         }
+        (PackedTy::Char, Value::Char(c)) => {
+            write_bits(buf, offset, 21, *c as u32);
+            Ok(())
+        }
+        (PackedTy::BitVec(bv_ty), Value::BitVec(bv)) if bv.ty() == *bv_ty => {
+            let raw = bv.bits();
+            match bv_ty.width {
+                IntWidth::W8 | IntWidth::W16 | IntWidth::W32 => {
+                    write_bits(buf, offset, bv_ty.width.bits(), raw as u32);
+                }
+                IntWidth::W64 => {
+                    write_bits(buf, offset, 32, raw as u32);
+                    write_bits(buf, offset + 32, 32, (raw >> 32) as u32);
+                }
+            }
+            Ok(())
+        }
+        (PackedTy::Float(ft), Value::Float(fv)) if fv.ty == *ft => {
+            write_bits(buf, offset, ft.bits(), fv.bits as u32);
+            Ok(())
+        }
+        (PackedTy::Rational, Value::Rational(r)) => {
+            let bits = pack_rational_u64(*r).ok_or_else(|| {
+                PackError::Unsupported(format!(
+                    "rational {r} exceeds 32-bit GPU numerator/denominator range"
+                ))
+            })?;
+            write_bits(buf, offset, 32, bits as u32);
+            write_bits(buf, offset + 32, 32, (bits >> 32) as u32);
+            Ok(())
+        }
         (PackedTy::Range { lo, hi, bits }, Value::Int(n)) => {
             if *n < *lo || *n > *hi {
                 return Err(PackError::RangeViolation { value: *n, lo: *lo, hi: *hi });
+            }
+            write_bits(buf, offset, *bits, (*n - *lo) as u32);
+            Ok(())
+        }
+        (PackedTy::IntervalInt { lo, hi, bits }, Value::Int(n)) => {
+            if *n < *lo || *n > *hi {
+                return Err(PackError::IntOverflow { value: *n, bits: *bits });
             }
             write_bits(buf, offset, *bits, (*n - *lo) as u32);
             Ok(())
@@ -761,6 +1158,17 @@ pub fn pack_value(
         (PackedTy::UnsignedInt { bits }, Value::Int(n)) => {
             let limit = 1i64 << *bits;
             if *n < 0 || *n >= limit {
+                return Err(PackError::IntOverflow { value: *n, bits: *bits });
+            }
+            write_bits(buf, offset, *bits, *n as u32);
+            Ok(())
+        }
+        (PackedTy::Nat { bits }, Value::Int(n)) => {
+            if *n < 0 {
+                return Err(PackError::Unsupported("negative value at Nat boundary".into()));
+            }
+            let limit = 1i64 << *bits;
+            if *n >= limit {
                 return Err(PackError::IntOverflow { value: *n, bits: *bits });
             }
             write_bits(buf, offset, *bits, *n as u32);
@@ -786,7 +1194,21 @@ pub fn pack_value(
             }
             Ok(())
         }
-        (PackedTy::Variant { tag_bits, ctors, .. }, Value::Ctor(_, ci, vals)) => {
+        (
+            PackedTy::Variant { tag_bits, ctors, dense_spans, bits, .. },
+            Value::Ctor(_, ci, vals),
+        ) => {
+            if let Some(spans) = dense_spans {
+                let (base, _card) = spans[*ci as usize];
+                if vals.is_empty() {
+                    write_bits(buf, offset, *bits, base);
+                } else {
+                    let mut tmp = [0u32; 1];
+                    pack_value(&mut tmp, 0, &ctors[*ci as usize][0].ty, &vals[0])?;
+                    write_bits(buf, offset, *bits, base + tmp[0]);
+                }
+                return Ok(());
+            }
             write_bits(buf, offset, *tag_bits, *ci);
             for (f, v) in ctors[*ci as usize].iter().zip(vals) {
                 pack_value(buf, offset + f.bit_offset, &f.ty, v)?;
@@ -856,14 +1278,38 @@ pub fn pack_value(
 pub fn unpack_value(words: &[u32], offset: u32, ty: &PackedTy) -> Value {
     match ty {
         PackedTy::Bool => Value::Bool(read_bits(words, offset, 1) != 0),
-        PackedTy::Range { lo, bits, .. } => {
+        PackedTy::Char => Value::Char(char::from_u32(read_bits(words, offset, 21)).unwrap_or('\0')),
+        PackedTy::BitVec(bv_ty) => {
+            let raw = match bv_ty.width {
+                IntWidth::W8 | IntWidth::W16 | IntWidth::W32 => {
+                    u64::from(read_bits(words, offset, bv_ty.width.bits()))
+                }
+                IntWidth::W64 => {
+                    let lo = u64::from(read_bits(words, offset, 32));
+                    let hi = u64::from(read_bits(words, offset + 32, 32));
+                    lo | (hi << 32)
+                }
+            };
+            Value::BitVec(BitVec::from_bits(*bv_ty, raw).expect("packed bitvec"))
+        }
+        PackedTy::Float(ft) => {
+            Value::Float(FloatVal::from_bits(*ft, u64::from(read_bits(words, offset, ft.bits()))))
+        }
+        PackedTy::Rational => {
+            let lo = u64::from(read_bits(words, offset, 32));
+            let hi = u64::from(read_bits(words, offset + 32, 32));
+            Value::Rational(unpack_rational_u64((hi << 32) | lo))
+        }
+        PackedTy::Range { lo, bits, .. } | PackedTy::IntervalInt { lo, bits, .. } => {
             Value::Int(*lo + i64::from(read_bits(words, offset, *bits)))
         }
         PackedTy::SignedInt { bits } => {
             let bias = 1i64 << (*bits - 1);
             Value::Int(i64::from(read_bits(words, offset, *bits)) - bias)
         }
-        PackedTy::UnsignedInt { bits } => Value::Int(i64::from(read_bits(words, offset, *bits))),
+        PackedTy::UnsignedInt { bits } | PackedTy::Nat { bits } => {
+            Value::Int(i64::from(read_bits(words, offset, *bits)))
+        }
         PackedTy::Enum { type_id, is_variant: false, bits, .. } => {
             Value::Atom(*type_id, read_bits(words, offset, *bits))
         }
@@ -877,7 +1323,22 @@ pub fn unpack_value(words: &[u32], offset: u32, ty: &PackedTy) -> Value {
         PackedTy::Tuple { elems, .. } => Value::Tuple(
             elems.iter().map(|f| unpack_value(words, offset + f.bit_offset, &f.ty)).collect(),
         ),
-        PackedTy::Variant { type_id, tag_bits, ctors, .. } => {
+        PackedTy::Variant { type_id, tag_bits, ctors, dense_spans, bits } => {
+            if let Some(spans) = dense_spans {
+                let raw = read_bits(words, offset, *bits);
+                let (ci, &(base, _)) = spans
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (b, c))| raw >= *b && raw < *b + *c)
+                    .expect("dense variant raw code in range");
+                let fields = if ctors[ci].is_empty() {
+                    Vec::new()
+                } else {
+                    let tmp = [raw - base];
+                    vec![unpack_value(&tmp, 0, &ctors[ci][0].ty)]
+                };
+                return Value::Ctor(*type_id, ci as u32, fields);
+            }
             let ci = read_bits(words, offset, *tag_bits);
             let fields = ctors[ci as usize]
                 .iter()

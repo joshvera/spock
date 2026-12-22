@@ -14,7 +14,7 @@ impl State {
         }
     }
     // The engine finds a reachable state whose set holds the largest element.
-    fn never_max(self) -> Bool { !(any x in self.s { (match x { Val(v) => v == 19, Nil => false }) }) }
+    fn never_max(self) -> Bool { !(exists x in self.s { (match x { Val(v) => v == 19, Nil => false }) }) }
 }
 
 model never {

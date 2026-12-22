@@ -4,12 +4,21 @@
  * `self.not_committed()` missing, then fixed, then against two recorded runs.
  */
 import { esc } from './html.ts';
+import { highlight } from './highlight.ts';
 
 export interface Step {
   id: string;
   name: string;
-  /** What the step does, after its name on the step button. */
+  /** Punchy editorial heading for the vertical timeline step. */
+  heading: string;
+  /** What the step does, in concise prose (HTML allowed for inline `<code>`). */
+  bodyHtml: string;
+  /** Short one-line summary. */
   summary: string;
+  /** Terminal window chrome label. */
+  chrome: string;
+  /** Optional contextual link below the copy. */
+  link?: { readonly href: string; readonly label: string };
   text: string;
 }
 
@@ -17,7 +26,12 @@ export const STEPS: Step[] = [
   {
     id: 'check',
     name: 'Check',
+    heading: 'Explore every reachable state in milliseconds',
     summary: 'explores every reachable state and returns a shortest counterexample.',
+    bodyHtml:
+      '<code>spock check</code> compiles your typed spec to native machine code or Metal GPU kernels, exhaustively exploring the state graph and returning a shortest counterexample the moment an invariant breaks.',
+    chrome: 'specs/tcommit.spock — check',
+    link: { href: '/try', label: 'Try it in the playground →' },
     text: `$ spock check specs/tcommit.spock
 error: invariant State::consistent is violated
   --> specs/tcommit.spock:47:8
@@ -43,7 +57,12 @@ three_rms: 32 distinct states, depth 6 (87 generated in 0.00 s)
   {
     id: 'prove',
     name: 'Prove',
+    heading: 'Prove invariants for any N and triage failures',
     summary: 'checks the invariant for any number of resource managers, and triages the failure as a real bug.',
+    bodyHtml:
+      '<code>spock prove</code> discharges inductive proof obligations across unbounded participants with a built-in pure-Rust EPR + native SMT solver (optional <code>--solver z3|cvc5</code>) — and automatically triages counterexamples to induction so you know whether a bug is real or needs a stronger invariant.',
+    chrome: 'specs/tcommit.spock — prove',
+    link: { href: '/features#proofs', label: 'Explore unbounded proofs →' },
     text: `$ spock prove specs/tcommit.spock --triage-depth 6
 error: State::decide doesn't preserve State::consistent
   --> specs/tcommit.spock:47:8
@@ -73,7 +92,11 @@ three_rms: failed (17/18 proved, 1 failed in 0.04 s)`,
   {
     id: 'fix',
     name: 'Fix',
+    heading: 'Restore the guard and re-verify instantly',
     summary: 'restores the missing guard: the proof goes through and the model has no violations.',
+    bodyHtml:
+      'Put <code>self.not_committed()</code> back on the abort arm. Content-addressed proof caching and the compiled BFS engine confirm all 5/5 obligations and every reachable state cleanly in milliseconds.',
+    chrome: 'specs/tcommit.spock — fix',
     text: `@@ -36,3 +36,3 @@ impl State {
              {
 -                require self.rm_state[rm] in {Working, Prepared};
@@ -89,7 +112,12 @@ three_rms: ok, 34 distinct states, depth 7 (94 generated in 0.00 s) 🖖`,
   {
     id: 'trace',
     name: 'Trace',
+    heading: 'Hold real implementations to the same spec',
     summary: 'checks recorded runs of the implementation against the same spec, with coverage.',
+    bodyHtml:
+      '<code>spock trace</code> validates recorded execution logs against the exact same model with action and field coverage gates — and <code>spock test</code> drives deterministic simulation directly inside Vitest, cargo test, Go, pytest, and WASI.',
+    chrome: 'specs/tcommit.spock — trace',
+    link: { href: '/benchmarks', label: 'See all benchmarks →' },
     text: `$ spock trace specs/tcommit.spock short.ndjson --require-all-actions
 three_rms: ok, a behavior matches all 4 states of short.ndjson (at most 1 candidate state, 16 generated in 0.00 s) 🖖
 error: trace coverage failed:
@@ -103,9 +131,6 @@ three_rms: ok, a behavior matches all 7 states of run.ndjson (at most 1 candidat
 export const GPU_RUN = `$ spock check --gpu --model two_rms specs/paxos_commit.spock
 spock: checked on Metal GPU (6 words, 6b ints, jit 6.1 ms, bfs 48.7 ms)
 two_rms: ok, 1,321,761 distinct states, depth 28 (15,242,979 generated in 0.13 s) 🖖`;
-
-/** Rust and TypeScript keywords, for the trace hooks. */
-const KEYWORDS = /\b(fn|let|const|use|struct|impl|async|await|import|from|new|true|false)\b/g;
 
 /** Highlights a terminal transcript line by line. */
 export function paintTerminal(text: string): string {
@@ -130,30 +155,20 @@ export function paintTerminal(text: string): string {
     .join('\n');
 }
 
-/** Highlights source code: comments dim, keywords tinted. */
+/** Highlights Rust/TypeScript source code. */
 export function paintCode(text: string): string {
-  return text
-    .split('\n')
-    .map((line) => {
-      if (line.trimStart().startsWith('//')) return `<span class="c">${esc(line)}</span>`;
-      return esc(line).replace(KEYWORDS, '<span class="k">$1</span>');
-    })
-    .join('\n');
+  return highlight(text, 'rust');
 }
-
-const BOOK_KEYWORDS =
-  /\b(type|struct|impl|action|fn|model|let|require|any|all|in|if|else|match|for|self|Self|true|false)\b/g;
 
 /** The book's highlighter (`src/book/render.ts`); its classes are styled by `public/book.css`. */
 export function paint(text: string, look: 'terminal' | 'editor'): string {
+  if (look === 'editor') {
+    return highlight(text, 'spock');
+  }
   return text
     .split('\n')
     .map((line) => {
       const escaped = esc(line);
-      if (look === 'editor') {
-        if (line.trimStart().startsWith('//')) return `<span class="c">${escaped}</span>`;
-        return escaped.replace(BOOK_KEYWORDS, '<span class="k">$1</span>');
-      }
       if (line.startsWith('$ ')) return `<span class="p">$</span> ${esc(line.slice(2))}`;
       if (line.startsWith('error:')) return `<span class="e">error:</span><b>${esc(line.slice(6))}</b>`;
       if (line.startsWith('warning:')) return `<span class="w">warning:</span>${esc(line.slice(8))}`;

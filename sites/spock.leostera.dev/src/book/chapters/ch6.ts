@@ -48,6 +48,27 @@ model forever_even {
     inductive = [State::even];
 }`;
 
+const RUNGS_SPEC = `// The ladder with a type that rules out negative rungs, and a step that climbs down.
+
+struct State {
+    x: Nat,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action down(self) -> State {
+        Self { ..self, x: self.x - 1 }
+    }
+}
+
+model step_down {
+    init = State::init;
+    next = State::down;
+}`;
+
 export const ch6: Chapter = {
   number: 6,
   slug: '6-climbing-past-infinity',
@@ -150,6 +171,29 @@ export const ch6: Chapter = {
       id: 'f13',
       q: ['Is `Int` unbounded in ordinary `spock check`?'],
       a: ['No. Explicit checking uses signed 64-bit integers and reports overflow. `spock prove` reasons about `Int` in state expressions and actions as mathematical integers.'],
+    },
+    {
+      kind: 'qa',
+      id: 'f13a',
+      q: ['The ladder never goes below rung `0`. Can the type of `x` say so?'],
+      a: [
+        'With Spock main, write `x: Nat`. A `Nat` is `0, 1, 2, …`, so zero is included.',
+        '`spock check` still keeps it in a signed 64-bit integer and reports overflow; `spock prove` and `--symbolic` reason about it with no upper bound. Published 0.13.0 has no `Nat`.',
+      ],
+    },
+    {
+      kind: 'qa',
+      id: 'f13b',
+      q: ['What if a step at rung `0` stores `self.x - 1` in that field?'],
+      a: [
+        'Subtracting gives an `Int`, and `-1` cannot go back into a `Nat`. That is an error, never a clamp to `0` or a wrap. `spock check` stops with “-1 is not a Nat”, and `spock prove` reports a well-definedness failure.',
+      ],
+      aCode: {
+        look: 'editor',
+        text: `action down(self) -> State {
+    Self { ..self, x: self.x - 1 }
+}`,
+      },
     },
 
     // --- Find the counterexample to the argument ---
@@ -306,6 +350,15 @@ export const ch6: Chapter = {
     },
     {
       kind: 'qa',
+      id: 'f35a',
+      q: ['What does Spock main show while that proof runs?'],
+      a: [
+        'A progress line on standard error names the model and its phase, such as `preparing`, with the time elapsed. Once the obligations are planned, it counts how many have finished.',
+        'It counts proof obligations, never states. `--quiet` and `--json` leave it out.',
+      ],
+    },
+    {
+      kind: 'qa',
       id: 'f36',
       q: ['Which candidate will the prover use if we omit `inductive` in this model?'],
       a: ['The listed invariant itself, `State::never_seven`.'],
@@ -322,6 +375,15 @@ export const ch6: Chapter = {
   step: State::next
   post-state: x = 7`,
       },
+    },
+    {
+      kind: 'qa',
+      id: 'f37a',
+      q: ['Which exit status does that `spock prove` command give a CI job?'],
+      a: [
+        '`1` with Spock main. `forever` declares no `expect`, so it expects `ok`. The CTI is an unexpected answer, and the last lines say `FAIL  evens.spock forever: expected ok, got State::never_seven is not inductive`.',
+        'Add `--ignore-expect` to get the raw outcome code, `12`. Published 0.13.0 returns `12` without the flag.',
+      ],
     },
     {
       kind: 'qa',
@@ -415,7 +477,10 @@ export const ch6: Chapter = {
       reserve: 'This space reserved for Plomeek soup stains.',
     },
   ],
-  files: [{ filename: 'evens.spock', content: EVENS_SPEC }],
+  files: [
+    { filename: 'evens.spock', content: EVENS_SPEC },
+    { filename: 'rungs.spock', content: RUNGS_SPEC },
+  ],
   checks: [
     {
       command: 'check',
@@ -435,6 +500,30 @@ export const ch6: Chapter = {
         'x = 7',
         'triage: pre-state is unreachable within 6 steps',
       ],
+    },
+    {
+      command: 'prove',
+      specFile: 'evens.spock',
+      model: 'forever',
+      graded: true,
+      expectExit: 1,
+      expectContains: [
+        'FAIL  evens.spock forever: expected ok, got State::never_seven is not inductive',
+      ],
+    },
+    {
+      command: 'check',
+      specFile: 'rungs.spock',
+      model: 'step_down',
+      expectExit: 150,
+      expectContains: ['-1 is not a Nat: a Nat is never negative'],
+    },
+    {
+      command: 'prove',
+      specFile: 'rungs.spock',
+      model: 'step_down',
+      expectExit: 12,
+      expectContains: ['State::down evaluation well-defined: negative Nat'],
     },
     {
       command: 'prove',

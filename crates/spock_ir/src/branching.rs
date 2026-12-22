@@ -13,6 +13,9 @@ pub enum BranchOp {
     PotentiallyAlways,
     /// One *non-stuttering* successor.
     PossiblyNext,
+    /// Reach a target that has an infinite continuation satisfying the declared fairness.
+    /// A bound applies only to changes before reaching that target.
+    PossiblyFair(Option<u32>),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -40,6 +43,14 @@ impl BranchFormula {
                 }
             }
             Some((node, depth))
+        })
+    }
+
+    /// The path quantifiers used anywhere in this state formula.
+    pub fn path_ops(&self) -> impl Iterator<Item = BranchOp> + '_ {
+        self.nodes().filter_map(|(node, _)| match node {
+            Self::Paths(op, _) => Some(*op),
+            _ => None,
         })
     }
 

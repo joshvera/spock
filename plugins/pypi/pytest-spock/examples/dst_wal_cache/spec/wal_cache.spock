@@ -1,0 +1,169 @@
+// Durable SQLite + CRC32 WAL TTL Cache verified with Python DST (`spock_trace.dst`)
+// inside the universal deterministic WASI sandbox (`spock-dst-wasm`).
+//
+// Exercises:
+//   - Real Python `sqlite3` + POSIX VFS write-ahead log (`os.fsync` + CRC32)
+//   - Virtual time-warp via `time.sleep(dt)` (0ms real wall time)
+//   - `Ctl` fault injection: `vfs_power_loss`, `vfs_corrupt_file`,
+//     `vfs_set_max_bytes` (ENOSPC), `time_jump_wall_ms` (NTP wall-clock skew)
+//   - `Spy` monkeypatch fault injection on WAL writes
+//   - `WarmLoop` (`/dev/spock_seed`) booting CPython 3.12 once across all seeds
+
+const TTL: Int;
+const MAX_SLEEP: Int;
+
+struct CacheState {
+    committed: Int,
+    live: Bool,
+    now: Int,
+    expires_at: Int,
+    crashes: Int,
+    corrupts_caught: Int,
+    write_errs: Int,
+    clock_jumps: Int,
+}
+
+impl CacheState {
+    action init() -> CacheState {
+        CacheState {
+            committed: 0,
+            live: false,
+            now: 0,
+            expires_at: 0,
+            crashes: 0,
+            corrupts_caught: 0,
+            write_errs: 0,
+            clock_jumps: 0,
+        }
+    }
+
+    action put_ok(self) -> CacheState {
+        CacheState {
+            ..self,
+            committed: self.committed + 1,
+            live: true,
+            expires_at: self.now + TTL,
+        }
+    }
+
+    action put_rejected(self) -> CacheState {
+        CacheState {
+            ..self,
+            write_errs: self.write_errs + 1,
+        }
+    }
+
+    action sleep_warp(self, dt: Int) -> CacheState {
+        require dt >= 1 && dt <= MAX_SLEEP;
+        let next_now = self.now + dt;
+        CacheState {
+            ..self,
+            now: next_now,
+            live: self.live && next_now < self.expires_at,
+        }
+    }
+
+    action wall_clock_jump(self) -> CacheState {
+        // Wall-clock NTP skew must never alter monotonic TTL liveness or committed state.
+        CacheState {
+            ..self,
+            clock_jumps: self.clock_jumps + 1,
+        }
+    }
+
+    action power_loss_recover(self) -> CacheState {
+        // Power loss must never roll back a previously acknowledged durable write.
+        CacheState {
+            ..self,
+            crashes: self.crashes + 1,
+        }
+    }
+
+    action bitrot_recover(self) -> CacheState {
+        require self.committed > 0;
+        // Silent on-disk bit-rot must be detected by CRC32 and healed from SQLite.
+        CacheState {
+            ..self,
+            corrupts_caught: self.corrupts_caught + 1,
+        }
+    }
+
+    action next(self) -> CacheState {
+        any {
+            self.put_ok(),
+            self.put_rejected(),
+            any dt in 1..=MAX_SLEEP {
+                self.sleep_warp(dt),
+            },
+            self.wall_clock_jump(),
+            self.power_loss_recover(),
+            self.bitrot_recover(),
+        }
+    }
+
+    fn live_implies_committed(self) -> Bool {
+        !self.live || self.committed > 0
+    }
+
+    fn committed_monotonic(self, next: CacheState) -> Bool {
+        next.committed >= self.committed
+    }
+
+    fn time_monotonic(self, next: CacheState) -> Bool {
+        next.now >= self.now
+    }
+}
+
+model wal_cache {
+    const TTL = 10;
+    const MAX_SLEEP = 15;
+    init = CacheState::init;
+    next = CacheState::next;
+    invariants = [CacheState::live_implies_committed];
+    step_properties = [CacheState::committed_monotonic, CacheState::time_monotonic];
+    deadlock = false;
+}
+
+test python_wal_cache_dst {
+    model = wal_cache;
+    mode = dst;
+    runtime = wasm;
+    entry = "build/python-rootfs/bin/python-3.12.0.wasm";
+    args = [
+        "--warm",
+        "--vfs-dir=build/python-rootfs",
+        "--vfs-mount=app:/app",
+        "--vfs-mount=../../../spock-trace/src:/app/vendor",
+        "/app/sim_wal_cache.py",
+    ];
+    seeds = 25;
+    steps = 30;
+    faults = { crash: 20, drop: 15 };
+    coverage = strict;
+}
+
+test python_wal_cache_bug_no_fsync {
+    ..python_wal_cache_dst;
+    args = [
+        "--warm",
+        "--vfs-dir=build/python-rootfs",
+        "--vfs-mount=app:/app",
+        "--vfs-mount=../../../spock-trace/src:/app/vendor",
+        "/app/sim_wal_cache.py",
+        "--bug-no-fsync",
+    ];
+    expect = diverges;
+}
+
+test python_wal_cache_bug_wall_clock {
+    ..python_wal_cache_dst;
+    args = [
+        "--warm",
+        "--vfs-dir=build/python-rootfs",
+        "--vfs-mount=app:/app",
+        "--vfs-mount=../../../spock-trace/src:/app/vendor",
+        "/app/sim_wal_cache.py",
+        "--bug-wall-clock",
+    ];
+    expect = diverges;
+}

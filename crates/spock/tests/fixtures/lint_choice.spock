@@ -1,0 +1,21 @@
+// `step`'s second require filters the choice of `v` inside `any`: once `x` holds a value,
+// only that one passes. Some choice always passes it, so it never alone disables `step`,
+// yet deleting it lets `step` take the other value: it isn't redundant.
+type V;
+struct State { x: Option<V>, n: Int, last: Option<V> }
+impl State {
+    action init() -> State { State { x: None, n: 0, last: None } }
+    action set(self) -> State {
+        any v: V { require self.x == None; Self { ..self, x: Some(v) } }
+    }
+    action step(self) -> State {
+        any v: V {
+            require self.n < 1;
+            require self.x == None || self.x == Some(v);
+            Self { ..self, n: self.n + 1, last: Some(v) }
+        }
+    }
+    action idle(self) -> State { Self { ..self } }
+    action next(self) -> State { any { self.set(), self.step(), self.idle() } }
+}
+model m { type V = {a, b}; init = State::init; next = State::next; }

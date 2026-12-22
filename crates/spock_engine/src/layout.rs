@@ -102,6 +102,7 @@ impl Layout {
     }
 
     /// The fields whose slots differ between the states `a` and `b`.
+    #[inline]
     pub(crate) fn changed(&self, a: &[Word], b: &[Word]) -> Fields {
         let slots = a.iter().zip(b).zip(&self.owners);
         Fields(slots.fold(0, |bits, ((x, y), owner)| bits | (u64::from(x != y) << owner)))
@@ -152,16 +153,20 @@ impl Domain {
         (i < self.keys.len()).then_some(i)
     }
 
-    /// The map that slots `slots` hold.
+    /// The map that slots `slots` hold (stack-buffered: `slots.len() <= MAX_KEYS`, zero heap alloc).
     pub(crate) fn map(&self, heap: &mut Heap, slots: &[Word]) -> Word {
-        let mut words = Vec::with_capacity(2 * slots.len());
-        for (k, v) in self.keys.iter().zip(slots) {
-            if *v != Word::ABSENT {
-                words.extend([*k, *v]);
+        debug_assert!(slots.len() <= MAX_KEYS);
+        let mut buf = [Word::FALSE; 2 * MAX_KEYS];
+        let mut len = 0usize;
+        for (&k, &v) in self.keys.iter().zip(slots) {
+            if v != Word::ABSENT {
+                buf[len] = k;
+                buf[len + 1] = v;
+                len += 2;
             }
         }
         // The keys are in the key type's order, which is spock's order on its values.
-        heap.map_sorted(&words)
+        heap.map_sorted(&buf[..len])
     }
 
     /// Lays `map` out in `slots`, or returns false if one of its keys isn't one of the key

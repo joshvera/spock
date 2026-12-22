@@ -1,0 +1,184 @@
+// Two-Phase Commit refactored over an opaque `any Net` trait.
+// Exercises SROA + SMT/EPR inductive proofs + multi-impl checking.
+
+type RM;
+type RMState = | Working | Prepared | Committed | Aborted;
+type TMState = | Init | Done { committed: Bool };
+type Message = | PreparedMsg { rm: RM } | Commit | Abort;
+
+trait Net {
+    action init() -> Self;
+    action send(self, m: Message) -> Self;
+    fn has(&self, m: Message) -> Bool;
+    spec fn sent(&self) -> Set<Message>;
+}
+
+struct SetNet {
+    msgs: Set<Message>,
+}
+
+impl Net for SetNet {
+    action init() -> Self {
+        SetNet { msgs: {} }
+    }
+    action send(self, m: Message) -> Self {
+        Self { msgs: self.msgs | {m} }
+    }
+    fn has(&self, m: Message) -> Bool {
+        m in self.msgs
+    }
+    spec fn sent(&self) -> Set<Message> {
+        self.msgs
+    }
+}
+
+struct AuditedNet {
+    msgs: Set<Message>,
+    sent_count: 0..=7,
+}
+
+impl Net for AuditedNet {
+    action init() -> Self {
+        AuditedNet { msgs: {}, sent_count: 0 }
+    }
+    action send(self, m: Message) -> Self {
+        let nc = if self.sent_count < 7 { self.sent_count + 1 } else { 7 };
+        Self { msgs: self.msgs | {m}, sent_count: nc }
+    }
+    fn has(&self, m: Message) -> Bool {
+        m in self.msgs
+    }
+    spec fn sent(&self) -> Set<Message> {
+        self.msgs
+    }
+}
+
+struct State {
+    rm_state: Map<RM, RMState>,
+    tm_state: TMState,
+    tm_prepared: Set<RM>,
+    net: any Net,
+}
+
+impl State {
+    action init() -> State {
+        let net = Net::init();
+        State {
+            rm_state: { rm -> RMState::Working for rm: RM },
+            tm_state: TMState::Init,
+            tm_prepared: {},
+            net,
+        }
+    }
+
+    action tm_rcv_prepared(self, rm: RM) -> State {
+        require self.tm_state == TMState::Init && self.net.has(Message::PreparedMsg { rm });
+        Self { ..self, tm_prepared: self.tm_prepared | {rm} }
+    }
+
+    action tm_commit(self) -> State {
+        require self.tm_state == TMState::Init && all rm: RM { rm in self.tm_prepared };
+        let net2 = self.net.send(Message::Commit);
+        Self { ..self, tm_state: TMState::Done { committed: true }, net: net2 }
+    }
+
+    action tm_abort(self) -> State {
+        require self.tm_state == TMState::Init;
+        let net2 = self.net.send(Message::Abort);
+        Self { ..self, tm_state: TMState::Done { committed: false }, net: net2 }
+    }
+
+    action rm_prepare(self, rm: RM) -> State {
+        require self.rm_state[rm] == RMState::Working;
+        let net2 = self.net.send(Message::PreparedMsg { rm });
+        Self { ..self, rm_state: self.rm_state.update(rm, RMState::Prepared), net: net2 }
+    }
+
+    action rm_choose_to_abort(self, rm: RM) -> State {
+        require self.rm_state[rm] == RMState::Working;
+        Self { ..self, rm_state: self.rm_state.update(rm, RMState::Aborted) }
+    }
+
+    action rm_rcv_commit(self, rm: RM) -> State {
+        require self.net.has(Message::Commit);
+        Self { ..self, rm_state: self.rm_state.update(rm, RMState::Committed) }
+    }
+
+    action rm_rcv_abort(self, rm: RM) -> State {
+        require self.net.has(Message::Abort);
+        Self { ..self, rm_state: self.rm_state.update(rm, RMState::Aborted) }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tm_commit(),
+            self.tm_abort(),
+            any rm: RM {
+                self.tm_rcv_prepared(rm),
+                self.rm_prepare(rm),
+                self.rm_choose_to_abort(rm),
+                self.rm_rcv_commit(rm),
+                self.rm_rcv_abort(rm),
+            },
+        }
+    }
+
+    fn consistent(self) -> Bool {
+        all r1: RM, r2: RM {
+            !(self.rm_state[r1] == RMState::Aborted && self.rm_state[r2] == RMState::Committed)
+        }
+    }
+
+    fn ind(self) -> Bool {
+        self.consistent()
+            && (all rm: RM {
+                (rm in self.tm_prepared ==> Message::PreparedMsg { rm } in self.net.sent())
+                    && (Message::PreparedMsg { rm } in self.net.sent()
+                        ==> self.rm_state[rm] != RMState::Working)
+                    && (self.rm_state[rm] == RMState::Committed
+                        ==> Message::Commit in self.net.sent())
+                    && (self.rm_state[rm] == RMState::Aborted
+                        ==> self.tm_state != TMState::Done { committed: true })
+                    && (self.rm_state[rm] == RMState::Aborted
+                        && Message::PreparedMsg { rm } in self.net.sent()
+                        ==> Message::Abort in self.net.sent())
+            })
+            && (Message::Commit in self.net.sent()
+                ==> self.tm_state == TMState::Done { committed: true })
+            && (Message::Abort in self.net.sent()
+                ==> self.tm_state == TMState::Done { committed: false })
+            && (self.tm_state == TMState::Done { committed: true }
+                ==> all rm: RM {
+                    rm in self.tm_prepared
+                        && self.rm_state[rm] != RMState::Working
+                        && self.rm_state[rm] != RMState::Aborted
+                })
+    }
+}
+
+model four_rms_audited {
+    type RM = {r1, r2, r3, r4};
+    type Net = AuditedNet;
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    deadlock = false;
+}
+
+model prove_setnet {
+    type Net = SetNet;
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    inductive = [State::ind];
+    deadlock = false;
+}
+
+model prove_audited {
+    type Net = AuditedNet;
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    inductive = [State::ind];
+    deadlock = false;
+}

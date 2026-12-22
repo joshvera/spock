@@ -1,498 +1,474 @@
-//! Seen-set entries packed into bits (RFD0004).
+//! Type-directed hybrid bit-packing for CPU [`SeenSet`](crate::seen::SeenSet) states.
 //!
-//! A state's slots are 64-bit words, but most hold one of few values: a slot of a range,
-//! `Bool`, an atom type or a variant without payloads has a small finite domain, and a slot of
-//! a set, a map, a sequence or a struct holds a store id, whose bits above the store's writers
-//! are always zero. A [`Codec`] gives each slot a code of as few bits as its type allows and
-//! packs a state's codes into whole `u64`s, which the seen set stores, hashes against and
-//! compares in place of the state. A code is the value's word itself, or its index in the
-//! slot's domain, so packing is exact: two states pack alike exactly when they are equal.
-//!
-//! A slot may hold a word its type doesn't predict: a range's integer outside the range, in a
-//! state the search reports as outside its types (RFD0001). Such a state can't be packed. Its
-//! entry is the escape bit and nothing else, and the seen set keeps its words aside
-//! ([`crate::seen`]). Every other state has the escape bit clear.
+//! Because Spock's types are static, any state slot whose declared type is a small exact finite
+//! type (`Bool`, `Atom(ty)`, all-unit `Variant(ty)`, or `Set<Atom/UnitVariant>` with `<= 32`
+//! elements — and optional variants of those inside key-indexed map fields) has a canonical
+//! lossless bit encoding of `1..=32` bits. Packing all such slots tightly into `u64` words and
+//! keeping remaining slots verbatim as trailing `Word`s gives a 100% exact bijection on states
+//! (mechanized in `formal/TypedTLA/TypedTLA/TypeDirectedOpts.lean`, Part 11:
+//! `packBitFields_roundtrip` and `hybridSeenPack_injective`), reducing `SeenSet` arena memory,
+//! hash bandwidth, and comparison cost by 2×–16× with identical distinct/generated/depth counts.
 
-use spock_ir::{Program, Type, TypeDefKind};
+use spock_ir::{Program, Ty, Type, TypeDefKind};
 
 use crate::{
     layout::Layout,
-    order::int_of,
-    store::{Store, WRITER_SHIFT},
-    word::{Tag, Word},
+    word::{TAG_SHIFT, Tag, Word},
 };
 
-/// The most values a slot's domain enumerates; a larger range is stored as a whole word.
-const MAX_DOMAIN: i64 = 1 << 32;
-
-/// How a slot's word becomes its code.
+/// A non-optional scalar slot (`Bool`, `Atom`, or unit-only `Variant`).
+///
+/// Pack:   `acc |= (state[slot].raw() & val_mask) << shift`
+/// Unpack: `Word::from_bits(header | ((word >> shift) & val_mask))`
 #[derive(Clone, Copy, Debug)]
-enum Code {
-    /// The word itself, in 64 bits.
-    Raw,
-    /// One of `absent` (then `Word::ABSENT` is code 0), the small values `small`, and the
-    /// store ids of words with the tags `compound` (at most two; `NO_TAG` pads): code
-    /// `base + j * 2^id_bits + id` for the `j`th tag, where `base` follows the small values.
-    Coded { absent: bool, small: Small, compound: [u64; 2], id_bits: u32 },
+struct DirectScalar {
+    slot: u16,
+    shift: u8,
+    val_mask: u64,
+    header: u64,
 }
 
-/// No tag: a word's tag is at most 255.
-const NO_TAG: u64 = u64::MAX;
-
-/// The small values of a slot, those a word holds without the store.
+/// A non-optional small bitset slot (`Set<Atom>` or `Set<UnitVariant>` with `<= 32` elements).
+///
+/// Pack:   `acc |= (state[slot].raw() & val_mask) << shift`
+/// Unpack: `let m = (word >> shift) & val_mask; if m == 0 { EMPTY_SET } else { header | m }`
 #[derive(Clone, Copy, Debug)]
-enum Small {
-    None,
-    Bool,
-    /// The integers `lo..lo + n`.
-    Range {
-        lo: i64,
-        n: u64,
-    },
-    /// The atoms or payload-less constructors of one type: `high` is a word's high 32 bits.
-    Named {
-        high: u64,
-        n: u64,
-    },
+struct DirectSet {
+    slot: u16,
+    shift: u8,
+    val_mask: u64,
+    header: u64,
 }
 
-impl Small {
-    fn len(self) -> u64 {
-        match self {
-            Small::None => 0,
-            Small::Bool => 2,
-            Small::Range { n, .. } | Small::Named { n, .. } => n,
-        }
-    }
-
-    #[inline]
-    fn index(self, w: Word) -> Option<u64> {
-        let i = match self {
-            Small::None => return None,
-            Small::Bool => return w.as_bool().map(u64::from),
-            Small::Range { lo, n } => {
-                let i = w.as_small()?.wrapping_sub(lo) as u64;
-                return (i < n).then_some(i);
-            }
-            Small::Named { high, n } => {
-                if w.raw() >> 32 != high {
-                    return None;
-                }
-                let i = w.raw() & 0xffff_ffff;
-                (i < n).then_some(i)?
-            }
-        };
-        Some(i)
-    }
-
-    fn word(self, i: u64) -> Word {
-        match self {
-            Small::None => unreachable!("no small values"),
-            Small::Bool => Word::bool(i == 1),
-            Small::Range { lo, .. } => Word::small(lo + i as i64).expect("a range's integer"),
-            Small::Named { high, .. } => Word::from_bits(high << 32 | i),
-        }
-    }
-}
-
-/// A slot's code. Most words a slot holds are of one run of words, its primary run: words
-/// `base..base + n` that differ only in the payload, coded `off..off + n` in order. Packing
-/// and unpacking those is a subtraction and a comparison; `code` says the rest.
+/// An optional map-slot scalar (`Bool`, `Atom`, or unit-only `Variant`, plus `Word::ABSENT`).
+///
+/// Encoding uses `val_bits + 1` bits: `0` = `ABSENT`, `present_bit | (raw & val_mask)` = present.
 #[derive(Clone, Copy, Debug)]
-struct Slot {
-    base: u64,
-    n: u64,
-    off: u64,
-    code: Code,
-    /// Where the code starts, in bits from the start of the entry.
-    at: u32,
-    bits: u32,
+struct OptScalar {
+    slot: u16,
+    shift: u8,
+    val_mask: u64,
+    present_bit: u64,
+    header: u64,
 }
 
-/// How a check's states pack.
-#[derive(Clone, Debug)]
-pub(crate) struct Codec {
-    slots: Vec<Slot>,
-    /// `u64`s in a packed entry.
-    words: usize,
+/// An optional map-slot small bitset (`Set<Atom>` or `Set<UnitVariant>` with `<= 31` elements).
+///
+/// Encoding uses `count + 1` bits: `0` = `ABSENT`, `present_bit | mask` = present.
+#[derive(Clone, Copy, Debug)]
+struct OptSet {
+    slot: u16,
+    shift: u8,
+    val_mask: u64,
+    present_bit: u64,
+    header: u64,
 }
 
-const TAG_SHIFT: u32 = 56;
-const PAYLOAD: u64 = (1 << TAG_SHIFT) - 1;
-
-impl Codec {
-    /// The codec of `program`'s states laid out as `layout`, with `consts` the constants'
-    /// values, for a store of `writers` writers. None if packing saves no word.
-    pub(crate) fn new(
-        program: &Program,
-        layout: &Layout,
-        store: &Store,
-        consts: &[Word],
-        writers: usize,
-    ) -> Option<Codec> {
-        let id_bits = WRITER_SHIFT + usize::BITS - (writers.max(2) - 1).leading_zeros();
-        let mut codes = Vec::with_capacity(layout.slots);
-        let fields = program.state_fields();
-        for (i, (field, place)) in fields.iter().zip(&layout.fields).enumerate() {
-            let (ty, absent) = match (place.keys, program.ty(field.ty)) {
-                (Some(_), Type::Map(_, v)) => (*v, true),
-                _ => (field.ty, false),
-            };
-            let code = code_of(program, store, consts, ty, absent, id_bits);
-            codes.extend(std::iter::repeat_n(code, layout.width(i)));
-        }
-        let codec = Codec::of(codes)?;
-        (codec.slots.len() == layout.slots && codec.words < layout.slots).then_some(codec)
-    }
-
-    /// The codec of states whose slots are coded `codes`, if every code fits in a word.
-    fn of(codes: Vec<Code>) -> Option<Codec> {
-        let mut slots = Vec::with_capacity(codes.len());
-        // Bit 0 is the escape bit.
-        let mut at = 1u32;
-        for code in codes {
-            let bits = match code {
-                Code::Raw => 64,
-                Code::Coded { absent, small, compound, id_bits } => {
-                    let tags = compound.iter().filter(|t| **t != NO_TAG).count();
-                    let n =
-                        u128::from(absent) + u128::from(small.len()) + ((tags as u128) << id_bits);
-                    if n <= 1 { 0 } else { 128 - (n - 1).leading_zeros() }
-                }
-            };
-            if bits > 64 {
-                return None;
-            }
-            let (base, n, off) = primary(&code);
-            slots.push(Slot { base, n, off, code, at, bits });
-            at += bits;
-        }
-        let words = (at as usize).div_ceil(64).max(1);
-        Some(Codec { slots, words })
-    }
-
-    /// `u64`s in a packed entry.
-    pub(crate) fn words(&self) -> usize {
-        self.words
-    }
-
-    /// Packs `state` into `out`, which has [`Codec::words`] words, or writes the escape entry
-    /// and returns false if a slot holds a word its type doesn't predict.
-    #[inline]
-    pub(crate) fn pack(&self, state: &[u64], out: &mut [u64]) -> bool {
-        debug_assert_eq!(state.len(), self.slots.len());
-        debug_assert_eq!(out.len(), self.words);
-        // Each word is built in a register and written once.
-        let (mut acc, mut at) = (0u64, 0usize);
-        for (slot, &raw) in self.slots.iter().zip(state) {
-            let Some(code) = slot.encode(Word::from_bits(raw)) else {
-                out.fill(0);
-                out[0] = 1;
-                return false;
-            };
-            let (w, b) = ((slot.at / 64) as usize, slot.at % 64);
-            while at < w {
-                out[at] = acc;
-                (acc, at) = (0, at + 1);
-            }
-            acc |= code << b;
-            // A code may straddle two words.
-            if b + slot.bits > 64 {
-                out[at] = acc;
-                (acc, at) = (code >> (64 - b), at + 1);
-            }
-        }
-        while at < out.len() {
-            out[at] = acc;
-            (acc, at) = (0, at + 1);
-        }
-        true
-    }
-
-    /// Whether `packed` is the escape entry, of a state kept aside.
-    #[inline]
-    pub(crate) fn escaped(packed: &[u64]) -> bool {
-        packed[0] & 1 == 1
-    }
-
-    /// Slots in a state.
-    pub(crate) fn slots(&self) -> usize {
-        self.slots.len()
-    }
-
-    /// Unpacks `packed`, which isn't the escape entry, into `state`, each slot's word as two
-    /// `u32`s, the low first, as the search lays them out.
-    #[inline]
-    pub(crate) fn unpack(&self, packed: &[u64], state: &mut [u32]) {
-        debug_assert!(!Codec::escaped(packed));
-        for (slot, out) in self.slots.iter().zip(state.chunks_exact_mut(2)) {
-            let (w, b) = ((slot.at / 64) as usize, slot.at % 64);
-            let mut word = packed[w] >> b;
-            if b + slot.bits > 64 {
-                word |= packed[w + 1] << (64 - b);
-            }
-            let code = if slot.bits == 64 { word } else { word & ((1 << slot.bits) - 1) };
-            let raw = slot.decode(code).raw();
-            out[0] = raw as u32;
-            out[1] = (raw >> 32) as u32;
-        }
-    }
+/// All bit-fields packed into one `u64` prefix word, grouped so `pack` accumulates in a single
+/// register with zero per-slot `match` dispatch and writes memory once per word.
+#[derive(Clone, Debug, Default)]
+struct WordPlan {
+    direct_scalars: Vec<DirectScalar>,
+    direct_sets: Vec<DirectSet>,
+    opt_scalars: Vec<OptScalar>,
+    opt_sets: Vec<OptSet>,
 }
 
-/// A code's primary run: its first word, its length and its first code. A run of none for
-/// `Code::Raw`.
-fn primary(code: &Code) -> (u64, u64, u64) {
-    let Code::Coded { absent, small, compound, id_bits } = *code else { return (0, 0, 0) };
-    let absent = u64::from(absent);
-    if compound[0] != NO_TAG {
-        return (compound[0] << TAG_SHIFT, 1 << id_bits, absent + small.len());
-    }
-    match small {
-        Small::None => (0, 0, 0),
-        Small::Bool => (Word::FALSE.raw(), 2, absent),
-        Small::Range { lo, n } => (Word::small(lo).expect("a small integer").raw(), n, absent),
-        Small::Named { high, n } => (high << 32, n, absent),
-    }
+#[derive(Clone, Copy, Debug)]
+enum Classified {
+    DirectScalar { bits: u8, val_mask: u64, header: u64 },
+    DirectSet { bits: u8, val_mask: u64, header: u64 },
+    OptScalar { bits: u8, val_mask: u64, present_bit: u64, header: u64 },
+    OptSet { bits: u8, val_mask: u64, present_bit: u64, header: u64 },
 }
 
-impl Slot {
-    #[inline(always)]
-    fn encode(&self, w: Word) -> Option<u64> {
-        let raw = w.raw();
-        let c = raw.wrapping_sub(self.base) & PAYLOAD;
-        if c < self.n && (raw ^ self.base) >> TAG_SHIFT == 0 {
-            return Some(self.off + c);
-        }
-        self.encode_rest(w)
-    }
-
-    #[inline(always)]
-    fn decode(&self, code: u64) -> Word {
-        let c = code.wrapping_sub(self.off);
-        if c < self.n {
-            let raw = (self.base & !PAYLOAD) | (self.base.wrapping_add(c) & PAYLOAD);
-            return Word::from_bits(raw);
-        }
-        self.decode_rest(code)
-    }
-
-    #[inline(never)]
-    fn encode_rest(&self, w: Word) -> Option<u64> {
-        let Code::Coded { absent, small, compound, id_bits } = self.code else {
-            return Some(w.raw());
-        };
-        let mut base = 0;
-        if absent {
-            if w == Word::ABSENT {
-                return Some(0);
-            }
-            base = 1;
-        }
-        if let Some(i) = small.index(w) {
-            return Some(base + i);
-        }
-        base += small.len();
-        let (tag, id) = (w.raw() >> TAG_SHIFT, w.raw() & PAYLOAD);
-        if id >> id_bits != 0 {
-            return None;
-        }
-        if tag == compound[0] {
-            Some(base + id)
-        } else if tag == compound[1] {
-            Some(base + (1 << id_bits) + id)
-        } else {
-            None
-        }
-    }
-
-    #[inline(never)]
-    fn decode_rest(&self, code: u64) -> Word {
-        let Code::Coded { absent, small, compound, id_bits } = self.code else {
-            return Word::from_bits(code);
-        };
-        let mut code = code;
-        if absent {
-            if code == 0 {
-                return Word::ABSENT;
-            }
-            code -= 1;
-        }
-        if code < small.len() {
-            return small.word(code);
-        }
-        code -= small.len();
-        let tag = compound[(code >> id_bits) as usize];
-        Word::from_bits(tag << TAG_SHIFT | (code & ((1 << id_bits) - 1)))
-    }
+#[inline]
+fn bits_for_count(count: usize) -> u8 {
+    if count <= 1 { 1 } else { (usize::BITS - (count - 1).leading_zeros()) as u8 }
 }
 
-/// How a slot of type `ty` is coded.
-fn code_of(
-    program: &Program,
-    store: &Store,
-    consts: &[Word],
-    ty: spock_ir::Ty,
-    absent: bool,
-    id_bits: u32,
-) -> Code {
-    let coded = |small, compound: &[Tag]| {
-        let tag = |j: usize| compound.get(j).map_or(NO_TAG, |t| *t as u64);
-        Code::Coded { absent, small, compound: [tag(0), tag(1)], id_bits }
-    };
-    let named = |tag: Tag, ty: u32, n: usize| Small::Named {
-        high: (tag as u64) << 24 | u64::from(ty),
-        n: n as u64,
-    };
+fn classify_slot(program: &Program, ty: Ty, optional: bool) -> Option<Classified> {
     match program.ty(ty) {
-        Type::Bool => coded(Small::Bool, &[]),
-        Type::Range { lo, hi } => {
-            let (lo, hi) = (int_of(store, consts[lo.index()]), int_of(store, consts[hi.index()]));
-            match hi.checked_sub(lo).and_then(|d| d.checked_add(1)) {
-                Some(n)
-                    if (1..=MAX_DOMAIN).contains(&n)
-                        && Word::small(lo).is_some()
-                        && Word::small(hi).is_some() =>
-                {
-                    coded(Small::Range { lo, n: n as u64 }, &[])
-                }
-                _ => Code::Raw,
+        Type::Bool => {
+            if optional {
+                Some(Classified::OptScalar { bits: 2, val_mask: 1, present_bit: 2, header: 0 })
+            } else {
+                Some(Classified::DirectScalar { bits: 1, val_mask: 1, header: 0 })
             }
         }
         Type::Def(id) => match &program.def(*id).kind {
-            TypeDefKind::Atoms(atoms) => coded(named(Tag::Atom, id.0, atoms.len()), &[]),
-            TypeDefKind::Variant(ctors) => {
-                let data = ctors.iter().any(|c| !c.fields.is_empty());
-                coded(named(Tag::Ctor, id.0, ctors.len()), if data { &[Tag::Data] } else { &[] })
+            TypeDefKind::Atoms(atoms) if !atoms.is_empty() && id.0 < (1 << 24) => {
+                let val_bits = bits_for_count(atoms.len());
+                if val_bits > 30 {
+                    return None;
+                }
+                let val_mask = (1u64 << val_bits) - 1;
+                let header = ((Tag::Atom as u64) << TAG_SHIFT) | (u64::from(id.0) << 32);
+                if optional {
+                    Some(Classified::OptScalar {
+                        bits: val_bits + 1,
+                        val_mask,
+                        present_bit: 1u64 << val_bits,
+                        header,
+                    })
+                } else {
+                    Some(Classified::DirectScalar { bits: val_bits, val_mask, header })
+                }
             }
-            TypeDefKind::Struct(_) => coded(Small::None, &[Tag::Tuple]),
-            TypeDefKind::Abstract => Code::Raw,
+            TypeDefKind::Variant(ctors)
+                if !ctors.is_empty()
+                    && id.0 < (1 << 24)
+                    && ctors.iter().all(|c| c.fields.is_empty()) =>
+            {
+                let val_bits = bits_for_count(ctors.len());
+                if val_bits > 30 {
+                    return None;
+                }
+                let val_mask = (1u64 << val_bits) - 1;
+                let header = ((Tag::Ctor as u64) << TAG_SHIFT) | (u64::from(id.0) << 32);
+                if optional {
+                    Some(Classified::OptScalar {
+                        bits: val_bits + 1,
+                        val_mask,
+                        present_bit: 1u64 << val_bits,
+                        header,
+                    })
+                } else {
+                    Some(Classified::DirectScalar { bits: val_bits, val_mask, header })
+                }
+            }
+            _ => None,
         },
-        Type::Set(_) => coded(Small::None, &[Tag::Set]),
-        Type::Map(..) => coded(Small::None, &[Tag::Map]),
-        Type::Seq(_) => coded(Small::None, &[Tag::Seq]),
-        Type::Tuple(_) => coded(Small::None, &[Tag::Tuple]),
-        Type::BitVec(_) => coded(Small::None, &[Tag::BitVec]),
-        Type::Int => Code::Raw,
+        Type::Set(elem_ty) => match program.ty(*elem_ty) {
+            Type::Def(id) if id.0 < (1 << 24) => match &program.def(*id).kind {
+                TypeDefKind::Atoms(atoms) if !atoms.is_empty() => {
+                    let n = atoms.len();
+                    let header =
+                        ((Tag::SmallAtomSet as u64) << TAG_SHIFT) | (u64::from(id.0) << 32);
+                    if optional && n <= 31 {
+                        let val_mask = (1u64 << n) - 1;
+                        Some(Classified::OptSet {
+                            bits: (n + 1) as u8,
+                            val_mask,
+                            present_bit: 1u64 << n,
+                            header,
+                        })
+                    } else if !optional && n <= 32 {
+                        let val_mask = if n == 32 { u32::MAX as u64 } else { (1u64 << n) - 1 };
+                        Some(Classified::DirectSet { bits: n as u8, val_mask, header })
+                    } else {
+                        None
+                    }
+                }
+                TypeDefKind::Variant(ctors)
+                    if !ctors.is_empty() && ctors.iter().all(|c| c.fields.is_empty()) =>
+                {
+                    let n = ctors.len();
+                    let header =
+                        ((Tag::SmallCtorSet as u64) << TAG_SHIFT) | (u64::from(id.0) << 32);
+                    if optional && n <= 31 {
+                        let val_mask = (1u64 << n) - 1;
+                        Some(Classified::OptSet {
+                            bits: (n + 1) as u8,
+                            val_mask,
+                            present_bit: 1u64 << n,
+                            header,
+                        })
+                    } else if !optional && n <= 32 {
+                        let val_mask = if n == 32 { u32::MAX as u64 } else { (1u64 << n) - 1 };
+                        Some(Classified::DirectSet { bits: n as u8, val_mask, header })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Lossless type-directed packer between unpacked `state[0..vars]` and compact `SeenSet` `Word`s.
+#[derive(Clone, Debug)]
+pub(crate) struct StatePacker {
+    pub(crate) vars: usize,
+    pub(crate) bit_words: usize,
+    pub(crate) packed_words: usize,
+    words: Vec<WordPlan>,
+    raw_slots: Vec<u16>,
+}
+
+impl StatePacker {
+    /// Builds a `StatePacker` if bit-packing strictly saves at least 2 `Word`s AND at least 25%
+    /// of state width (`packed_words + 2 <= vars && packed_words * 4 <= vars * 3`).
+    /// Returns `None` otherwise so tiny or mostly-raw states pay zero packing overhead.
+    pub(crate) fn new(program: &Program, layout: &Layout) -> Option<Self> {
+        let vars = layout.slots;
+        if vars < 3 || vars > u16::MAX as usize {
+            return None;
+        }
+        let mut words: Vec<WordPlan> = Vec::new();
+        let mut raw_slots = Vec::new();
+        let mut cur_shift: u8 = 0;
+
+        let push_plan = |words: &mut Vec<WordPlan>, cur_shift: &mut u8, bits: u8| -> (usize, u8) {
+            if words.is_empty() || *cur_shift + bits > 64 {
+                words.push(WordPlan::default());
+                *cur_shift = 0;
+            }
+            let w = words.len() - 1;
+            let sh = *cur_shift;
+            *cur_shift += bits;
+            (w, sh)
+        };
+
+        for (fi, field) in program.state_fields().iter().enumerate() {
+            let fl = layout.fields[fi];
+            let base = fl.slot as usize;
+            let (slot_ty, optional, count) = match (fl.keys, program.ty(field.ty)) {
+                (Some(dom), Type::Map(_, val_ty)) => {
+                    (*val_ty, true, layout.domains[dom as usize].keys.len())
+                }
+                _ => (field.ty, false, 1),
+            };
+            if let Some(cls) = classify_slot(program, slot_ty, optional) {
+                for k in 0..count {
+                    let slot = (base + k) as u16;
+                    match cls {
+                        Classified::DirectScalar { bits, val_mask, header } => {
+                            let (w, shift) = push_plan(&mut words, &mut cur_shift, bits);
+                            words[w].direct_scalars.push(DirectScalar {
+                                slot,
+                                shift,
+                                val_mask,
+                                header,
+                            });
+                        }
+                        Classified::DirectSet { bits, val_mask, header } => {
+                            let (w, shift) = push_plan(&mut words, &mut cur_shift, bits);
+                            words[w].direct_sets.push(DirectSet { slot, shift, val_mask, header });
+                        }
+                        Classified::OptScalar { bits, val_mask, present_bit, header } => {
+                            let (w, shift) = push_plan(&mut words, &mut cur_shift, bits);
+                            words[w].opt_scalars.push(OptScalar {
+                                slot,
+                                shift,
+                                val_mask,
+                                present_bit,
+                                header,
+                            });
+                        }
+                        Classified::OptSet { bits, val_mask, present_bit, header } => {
+                            let (w, shift) = push_plan(&mut words, &mut cur_shift, bits);
+                            words[w].opt_sets.push(OptSet {
+                                slot,
+                                shift,
+                                val_mask,
+                                present_bit,
+                                header,
+                            });
+                        }
+                    }
+                }
+            } else {
+                for k in 0..count {
+                    raw_slots.push((base + k) as u16);
+                }
+            }
+        }
+
+        if words.is_empty() {
+            return None;
+        }
+        let bit_words = words.len();
+        let packed_words = bit_words + raw_slots.len();
+        if packed_words + 2 > vars || packed_words * 4 > vars * 3 {
+            return None;
+        }
+        Some(StatePacker { vars, bit_words, packed_words, words, raw_slots })
+    }
+
+    /// Packs `state[..self.vars]` into `out[..self.packed_words]` with zero per-slot branches.
+    #[inline]
+    pub(crate) fn pack(&self, state: &[Word], out: &mut [Word]) {
+        assert!(state.len() >= self.vars && out.len() >= self.packed_words);
+        let absent = Word::ABSENT.raw();
+        for (wi, plan) in self.words.iter().enumerate() {
+            let mut acc = 0u64;
+            for f in &plan.direct_scalars {
+                // SAFETY: `f.slot < self.vars <= state.len()`.
+                let w = unsafe { state.get_unchecked(f.slot as usize) }.raw();
+                acc |= (w & f.val_mask) << f.shift;
+            }
+            for f in &plan.direct_sets {
+                // SAFETY: `f.slot < self.vars <= state.len()`.
+                let w = unsafe { state.get_unchecked(f.slot as usize) }.raw();
+                acc |= (w & f.val_mask) << f.shift;
+            }
+            for f in &plan.opt_scalars {
+                // SAFETY: `f.slot < self.vars <= state.len()`.
+                let w = unsafe { state.get_unchecked(f.slot as usize) }.raw();
+                let code = if w == absent { 0 } else { (w & f.val_mask) | f.present_bit };
+                acc |= code << f.shift;
+            }
+            for f in &plan.opt_sets {
+                // SAFETY: `f.slot < self.vars <= state.len()`.
+                let w = unsafe { state.get_unchecked(f.slot as usize) }.raw();
+                let code = if w == absent { 0 } else { (w & f.val_mask) | f.present_bit };
+                acc |= code << f.shift;
+            }
+            // SAFETY: `wi < self.bit_words <= self.packed_words <= out.len()`.
+            unsafe { *out.get_unchecked_mut(wi) = Word::from_bits(acc) };
+        }
+        let base = self.bit_words;
+        for (i, &slot) in self.raw_slots.iter().enumerate() {
+            // SAFETY: `slot < self.vars <= state.len()` and `base + i < self.packed_words <= out.len()`.
+            unsafe {
+                *out.get_unchecked_mut(base + i) = *state.get_unchecked(slot as usize);
+            }
+        }
+    }
+
+    /// Unpacks `packed[..self.packed_words]` into `out[..self.vars]`.
+    #[inline]
+    pub(crate) fn unpack(&self, packed: &[Word], out: &mut [Word]) {
+        assert!(packed.len() >= self.packed_words && out.len() >= self.vars);
+        let empty = Word::EMPTY_SET;
+        let absent = Word::ABSENT;
+        for (wi, plan) in self.words.iter().enumerate() {
+            // SAFETY: `wi < self.bit_words <= self.packed_words <= packed.len()`.
+            let word = unsafe { packed.get_unchecked(wi) }.raw();
+            for f in &plan.direct_scalars {
+                let code = (word >> f.shift) & f.val_mask;
+                // SAFETY: `f.slot < self.vars <= out.len()`.
+                unsafe {
+                    *out.get_unchecked_mut(f.slot as usize) = Word::from_bits(f.header | code)
+                };
+            }
+            for f in &plan.direct_sets {
+                let mask = (word >> f.shift) & f.val_mask;
+                let w = if mask == 0 { empty } else { Word::from_bits(f.header | mask) };
+                // SAFETY: `f.slot < self.vars <= out.len()`.
+                unsafe { *out.get_unchecked_mut(f.slot as usize) = w };
+            }
+            for f in &plan.opt_scalars {
+                let bits = word >> f.shift;
+                let w = if (bits & f.present_bit) == 0 {
+                    absent
+                } else {
+                    Word::from_bits(f.header | (bits & f.val_mask))
+                };
+                // SAFETY: `f.slot < self.vars <= out.len()`.
+                unsafe { *out.get_unchecked_mut(f.slot as usize) = w };
+            }
+            for f in &plan.opt_sets {
+                let bits = word >> f.shift;
+                let w = if (bits & f.present_bit) == 0 {
+                    absent
+                } else {
+                    let mask = bits & f.val_mask;
+                    if mask == 0 { empty } else { Word::from_bits(f.header | mask) }
+                };
+                // SAFETY: `f.slot < self.vars <= out.len()`.
+                unsafe { *out.get_unchecked_mut(f.slot as usize) = w };
+            }
+        }
+        let base = self.bit_words;
+        for (i, &slot) in self.raw_slots.iter().enumerate() {
+            // SAFETY: `slot < self.vars <= out.len()` and `base + i < self.packed_words <= packed.len()`.
+            unsafe {
+                *out.get_unchecked_mut(slot as usize) = *packed.get_unchecked(base + i);
+            }
+        }
     }
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-
-    /// A codec of a slot of each kind, for a store of 5 writers: a range crossing zero, a
-    /// `Bool` map value (with `ABSENT`), an atom, a variant with payloads, a set, an `Int`, and
-    /// a payload-less variant with one constructor (0 bits).
-    pub(crate) fn codec() -> Codec {
-        let id_bits = WRITER_SHIFT + 3;
-        let coded = |absent, small, a: u64, b: u64| Code::Coded {
-            absent,
-            small,
-            compound: [a, b],
-            id_bits,
-        };
-        let named = |tag: Tag, ty: u64, n| Small::Named { high: (tag as u64) << 24 | ty, n };
-        Codec::of(vec![
-            coded(false, Small::Range { lo: -3, n: 7 }, NO_TAG, NO_TAG),
-            coded(true, Small::Bool, NO_TAG, NO_TAG),
-            coded(false, named(Tag::Atom, 4, 3), NO_TAG, NO_TAG),
-            coded(true, named(Tag::Ctor, 5, 2), Tag::Data as u64, NO_TAG),
-            coded(false, Small::None, Tag::Set as u64, NO_TAG),
-            Code::Raw,
-            coded(false, named(Tag::Ctor, 6, 1), NO_TAG, NO_TAG),
-        ])
-        .expect("every code fits")
-    }
-
-    fn id(tag: Tag, writer: u64, offset: u64) -> Word {
-        Word::compound(tag, writer << WRITER_SHIFT | offset)
-    }
-
-    fn roundtrip(codec: &Codec, state: &[Word]) -> Option<Vec<Word>> {
-        let raw: Vec<u64> = state.iter().map(|w| w.raw()).collect();
-        let mut packed = vec![0; codec.words()];
-        if !codec.pack(&raw, &mut packed) {
-            assert_eq!(packed[0], 1, "the escape entry");
-            assert!(packed[1..].iter().all(|w| *w == 0), "the escape entry");
-            return None;
-        }
-        assert!(!Codec::escaped(&packed));
-        let mut out = vec![0u32; 2 * state.len()];
-        codec.unpack(&packed, &mut out);
-        Some(
-            out.chunks(2)
-                .map(|p| Word::from_bits(u64::from(p[0]) | u64::from(p[1]) << 32))
-                .collect(),
-        )
-    }
+    use crate::{layout::Layout, word::Word};
 
     #[test]
-    fn every_kind_of_slot_unpacks_to_its_word() {
-        let codec = codec();
-        // 3 + 2 + 2 + 40 + 39 + 64 + 0 bits, after the escape bit: three words.
-        assert_eq!(codec.words(), 3);
-        let states = [
-            [
-                Word::small(-3).unwrap(),
-                Word::ABSENT,
-                Word::atom(4, 0),
-                Word::ABSENT,
-                id(Tag::Set, 0, 0),
-                Word::small(i64::from(i32::MIN)).unwrap(),
-                Word::ctor(6, 0),
-            ],
-            [
-                Word::small(0).unwrap(),
-                Word::TRUE,
-                Word::atom(4, 2),
-                Word::ctor(5, 1),
-                id(Tag::Set, 4, (1 << WRITER_SHIFT) - 1),
-                Word::small(crate::word::SMALL_MAX).unwrap(),
-                Word::ctor(6, 0),
-            ],
-            [
-                Word::small(3).unwrap(),
-                Word::FALSE,
-                Word::atom(4, 1),
-                id(Tag::Data, 2, 77),
-                id(Tag::Set, 3, 1),
-                id(Tag::Big, 1, 5),
-                Word::ctor(6, 0),
-            ],
-        ];
-        for state in &states {
-            assert_eq!(roundtrip(&codec, state).as_deref(), Some(&state[..]));
-        }
-    }
+    fn hybrid_packer_roundtrips_bool_atom_variant_smallset_opt_and_raw() {
+        let src = r#"
+            type Node;
+            type Phase = | Idle | Busy | Done;
+            struct State {
+                flag: Bool,
+                leader: Node,
+                phase: Phase,
+                voted: Set<Node>,
+                phases: Set<Phase>,
+                by_node: Map<Node, Phase>,
+                counter: Int,
+            }
+            impl State {
+                action init() -> State {
+                    State {
+                        flag: false,
+                        leader: choose n: Node { true },
+                        phase: Idle,
+                        voted: {},
+                        phases: {},
+                        by_node: { n -> Idle for n: Node },
+                        counter: 0,
+                    }
+                }
+                action next(self) -> State { self }
+            }
+            model m {
+                type Node = {n1, n2, n3};
+                init = State::init;
+                next = State::next;
+            }
+        "#;
+        let program = spock_types::load("pack_test.spock", src, None).unwrap();
+        let store = crate::store::Store::new(10, 1);
+        let mut heap = crate::rt::Heap::new(store.writer(0));
+        let layout = Layout::new(&program, &mut heap, &[]);
+        let packer = StatePacker::new(&program, &layout).expect("packer should activate");
+        assert!(
+            packer.packed_words < layout.slots,
+            "expected packed_words ({}) < vars ({})",
+            packer.packed_words,
+            layout.slots
+        );
+        assert_eq!(packer.bit_words, 1, "all 8 small slots fit in 1 u64 word");
+        assert_eq!(packer.packed_words, 2, "1 packed bit word + 1 raw counter word");
 
-    #[test]
-    fn a_word_the_type_does_not_predict_escapes() {
-        let codec = codec();
-        let ok = [
-            Word::small(0).unwrap(),
-            Word::TRUE,
-            Word::atom(4, 0),
-            Word::ctor(5, 0),
-            id(Tag::Set, 0, 0),
-            Word::small(0).unwrap(),
-            Word::ctor(6, 0),
-        ];
-        assert!(roundtrip(&codec, &ok).is_some());
-        let off = |i: usize, w: Word| {
-            let mut s = ok;
-            s[i] = w;
-            roundtrip(&codec, &s)
-        };
-        // A range's integer outside it, either side, and a large one.
-        assert_eq!(off(0, Word::small(4).unwrap()), None);
-        assert_eq!(off(0, Word::small(-4).unwrap()), None);
-        assert_eq!(off(0, Word::small(1 << 40).unwrap()), None);
-        // An atom past its type's, or of another type; a set where only a map may be.
-        assert_eq!(off(2, Word::atom(4, 3)), None);
-        assert_eq!(off(2, Word::atom(7, 0)), None);
-        assert_eq!(off(4, id(Tag::Map, 0, 0)), None);
-        // An id of a writer the store doesn't have, and ABSENT where a slot can't lack it.
-        assert_eq!(off(4, id(Tag::Set, 8, 0)), None);
-        assert_eq!(off(0, Word::ABSENT), None);
+        let node_ty = program.types.iter().position(|d| d.name == "Node").unwrap() as u32;
+        let phase_ty = program.types.iter().position(|d| d.name == "Phase").unwrap() as u32;
+
+        let mut state = vec![Word::FALSE; layout.slots];
+        state[layout.fields[0].slot as usize] = Word::TRUE;
+        state[layout.fields[1].slot as usize] = Word::atom(node_ty, 2);
+        state[layout.fields[2].slot as usize] = Word::ctor(phase_ty, 1);
+        state[layout.fields[3].slot as usize] = Word::small_atom_set(node_ty, 0b101);
+        state[layout.fields[4].slot as usize] = Word::EMPTY_SET;
+        let map_base = layout.fields[5].slot as usize;
+        state[map_base] = Word::ABSENT;
+        state[map_base + 1] = Word::ctor(phase_ty, 0);
+        state[map_base + 2] = Word::ctor(phase_ty, 2);
+        state[layout.fields[6].slot as usize] = Word::int(42);
+
+        let mut packed = vec![Word::FALSE; packer.packed_words];
+        packer.pack(&state, &mut packed);
+
+        let mut unpacked = vec![Word::FALSE; layout.slots];
+        packer.unpack(&packed, &mut unpacked);
+        assert_eq!(unpacked, state, "pack -> unpack must be an exact bijection");
+
+        // Flip every slot and verify empty->nonempty and absent->present transitions round-trip.
+        state[layout.fields[0].slot as usize] = Word::FALSE;
+        state[layout.fields[3].slot as usize] = Word::EMPTY_SET;
+        state[layout.fields[4].slot as usize] = Word::small_ctor_set(phase_ty, 0b111);
+        state[map_base] = Word::ctor(phase_ty, 1);
+        state[map_base + 2] = Word::ABSENT;
+        state[layout.fields[6].slot as usize] = Word::int(-99);
+
+        packer.pack(&state, &mut packed);
+        packer.unpack(&packed, &mut unpacked);
+        assert_eq!(unpacked, state);
     }
 }

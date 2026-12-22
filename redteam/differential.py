@@ -42,15 +42,16 @@ or size1..size9 in the same file that check the same invariants and properties):
                            (on the model itself, or for an abstract model on a sibling of
                            the same size under some renaming of the decoded atoms; an
                            abstract counterexample with no sibling that big isn't judged).
-For a spec with an abstract model, `spock test` (which hands abstract models to prove) is
-run once and its verdict on each abstract model judged against prove and the siblings:
-  P0 TEST-OK-BUT-UNCHECKED  spock test passes `expect = ok` though prove lists some
+For a spec with an abstract model, the graded suite `spock check SPEC --json` (which hands
+abstract models to prove, and grades `expect`) is run once and its verdict on each abstract
+model judged against prove and the siblings:
+  P0 TEST-OK-BUT-UNCHECKED  the suite passes `expect = ok` though prove lists some
                            properties as unchecked, and a sibling violates a property (P2
                            when no sibling shows a violation: the pass still hides them).
-  P2 TEST-CTI-AS-VIOLATION  spock test passes `expect = invariant(..)`, but check finds
+  P2 TEST-CTI-AS-VIOLATION  the suite passes `expect = invariant(..)`, but check finds
                            every sibling ok: prove's failure was a counterexample to
                            induction, not a reachable violation.
-  P2 TEST-PASSES-EVAL-ERROR  spock test passes an abstract model's expectation, but check
+  P2 TEST-PASSES-EVAL-ERROR  the suite passes an abstract model's expectation, but check
                            stops every sibling with an evaluation error, which no
                            expectation matches.
 Prove failing on a true invariant is incompleteness and is only tallied.
@@ -59,7 +60,8 @@ usage: differential.py [--spock BIN] [--jobs 2] [--out DIR] [--only SUBSTR] SPEC
 exit 1 if any rule fires."""
 import argparse, concurrent.futures as cf, itertools, json, os, re, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import add_common_args, check_only_error, isolate_cache, out_dir, panicked, run, run_json
+from common import (add_common_args, check_only_error, isolate_cache, out_dir, panicked, run,
+                    run_graded_rows, run_json)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "smt"))
 import cti_replay  # noqa: E402
 
@@ -344,10 +346,10 @@ def main():
     bad = 0
     tally = {}
     with open(os.path.join(out, "results.jsonl"), "w") as log, cf.ThreadPoolExecutor(a.jobs) as pool:
-        def judge_test(spec, truth, res):
-            d, _, _ = run_json([S, "test", spec, "--json", "--max-distinct", a.max_distinct],
-                               a.timeout)
-            verdicts = {c["model"]: c for c in (d or {}).get("results", [])}
+        def judge_suite(spec, truth, res):
+            rows, _, _ = run_graded_rows(
+                [S, "check", spec, "--json", "--max-distinct", a.max_distinct], a.timeout)
+            verdicts = {c.get("model"): c for c in rows}
             for r in res:
                 c = verdicts.get(r.get("model"))
                 if not (c and c.get("passed") and r.get("check", {}).get("abstract")):
@@ -356,15 +358,15 @@ def main():
                 unchecked = sorted(r["prove"].get("unchecked") or [])
                 if c.get("expected") == "ok" and unchecked:
                     sev = "P0" if any(t["kind"] == "property" for t in sibs) else "P2"
-                    r["flags"].append(f"{sev} TEST-OK-BUT-UNCHECKED {unchecked}: spock test "
-                                      "passes, but prove checked none of them")
+                    r["flags"].append(f"{sev} TEST-OK-BUT-UNCHECKED {unchecked}: the graded "
+                                      "suite passes, but prove checked none of them")
                 if (c.get("expected") or "").startswith("invariant") and sibs and \
                         all(t["kind"] == "ok" and t["complete"] for t in sibs):
-                    r["flags"].append(f"P2 TEST-CTI-AS-VIOLATION: spock test passes "
+                    r["flags"].append(f"P2 TEST-CTI-AS-VIOLATION: the graded suite passes "
                                       f"{c['expected']}, but check finds every sibling ok")
                 errs = [t for t in sibs if t["kind"] == "error"]
                 if errs and all(t["kind"] == "error" for t in sibs):
-                    r["flags"].append(f"P2 TEST-PASSES-EVAL-ERROR: spock test passes "
+                    r["flags"].append(f"P2 TEST-PASSES-EVAL-ERROR: the graded suite passes "
                                       f"{c['expected']}, but check stops every sibling with an "
                                       f"error ({errs[0].get('message', '')[:60]})")
 
@@ -372,7 +374,7 @@ def main():
             truth = {m: check(spec, m) for m in models_of(spec)}
             res = [one(spec, m, truth) for m in ms]
             if any(r.get("check", {}).get("abstract") for r in res):
-                judge_test(spec, truth, res)
+                judge_suite(spec, truth, res)
             beh = spec[:-len(".spock")] + ".behavior.txt"
             if os.path.exists(beh):
                 code, _, err = run([S, "trace", spec, beh], a.timeout)

@@ -102,13 +102,66 @@ impl<'p> Validator<'p> {
                 ),
             ));
         }
+        let state_field_count = p.state_fields().len();
+        for tr in &p.traits {
+            self.type_id(tr.impl_type, Span::default())?;
+            for &(aid, _) in &tr.actions {
+                self.action_id(aid, Span::default())?;
+            }
+            for &fid in &tr.fns {
+                self.fn_id(fid, Span::default())?;
+            }
+            for &fid in &tr.spec_fns {
+                self.fn_id(fid, Span::default())?;
+            }
+        }
+        for &(field_idx, trait_idx) in &p.opaque_fields {
+            if (field_idx as usize) >= state_field_count {
+                return Err(invalid(
+                    Span::default(),
+                    format!("opaque_fields index {field_idx} is out of range for State"),
+                ));
+            }
+            if (trait_idx as usize) >= p.traits.len() {
+                return Err(invalid(
+                    Span::default(),
+                    format!("opaque_fields trait index {trait_idx} is out of range"),
+                ));
+            }
+        }
+        for &aid in &p.total_actions {
+            self.action_id(aid, Span::default())?;
+        }
         Ok(())
+    }
+
+    /// `ToNat` takes one integer and gives a `Nat`: it is how a value becomes a `Nat`, so a
+    /// program that gave it another shape would break what [`Type::Nat`] promises.
+    fn to_nat(&self, args: &[Expr], result: Ty, span: Span) -> Result {
+        let integer = |ty: Ty| {
+            matches!(self.program.tys.get(ty.index()), Some(Type::Int | Type::Range { .. }))
+        };
+        match args {
+            [arg]
+                if integer(arg.ty) && self.program.tys.get(result.index()) == Some(&Type::Nat) =>
+            {
+                Ok(())
+            }
+            _ => Err(invalid(span, "ToNat takes one Int and gives a Nat")),
+        }
     }
 
     fn type_ids(&self, ty: &Type) -> Result {
         let span = Span::default();
         match ty {
-            Type::Bool | Type::Int | Type::BitVec(_) => Ok(()),
+            Type::Bool
+            | Type::Int
+            | Type::Nat
+            | Type::BitVec(_)
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Char
+            | Type::String => Ok(()),
             Type::Range { lo, hi } => {
                 self.const_id(*lo, span)?;
                 self.const_id(*hi, span).map(drop)
@@ -365,13 +418,37 @@ impl<'p> Validator<'p> {
                 Pattern::Int(_) if matches!(expected, Some(Type::BitVec(_))) => {
                     return Err(invalid(span, "a fixed-width pattern requires a suffixed literal"));
                 }
-                Pattern::Wild | Pattern::Bool(_) | Pattern::Int(_) | Pattern::BitVec(_) => {}
+                Pattern::Wild
+                | Pattern::Bool(_)
+                | Pattern::Int(_)
+                | Pattern::BitVec(_)
+                | Pattern::Float(_)
+                | Pattern::Rational(_)
+                | Pattern::Char(_)
+                | Pattern::Str(_) => {}
                 Pattern::Bind(id) => self.local(*id, span, scope)?,
                 Pattern::Atom(ty, atom) => self.atom(*ty, *atom, span)?,
                 Pattern::Ctor(ty, ctor, ps) => {
                     self.ctor(*ty, *ctor, ps.len(), span)?;
                     let TypeDefKind::Variant(cs) = &p.def(*ty).kind else { unreachable!() };
                     let fields = &cs[*ctor as usize].fields;
+                    todo.extend(
+                        ps.iter()
+                            .zip(fields)
+                            .rev()
+                            .map(|(pat, field)| (pat, p.tys.get(field.ty.index()))),
+                    );
+                }
+                Pattern::Struct(id, ps) => {
+                    let fields = match &p.def(*id).kind {
+                        TypeDefKind::Struct(fields) => fields,
+                        _ => {
+                            return Err(invalid(span, "struct pattern on non-struct type"));
+                        }
+                    };
+                    if ps.len() != fields.len() {
+                        return Err(invalid(span, "struct pattern field count mismatch"));
+                    }
                     todo.extend(
                         ps.iter()
                             .zip(fields)
@@ -465,7 +542,12 @@ impl<'p> Validator<'p> {
         let span = expr.span;
         self.ty(expr.ty, span)?;
         match &expr.kind {
-            ExprKind::Bool(_) | ExprKind::Int(_) => Ok(()),
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Rational(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_) => Ok(()),
             ExprKind::BitVec(n) => {
                 if self.program.ty(expr.ty) != &Type::BitVec(n.ty()) {
                     return Err(invalid(
@@ -477,6 +559,11 @@ impl<'p> Validator<'p> {
             }
             ExprKind::Builtin(crate::Builtin::BitVec(op), args) => {
                 op.check_types(self.program, args, expr.ty).map_err(|why| invalid(span, why))?;
+                todo.extend(args.iter().rev());
+                Ok(())
+            }
+            ExprKind::Builtin(crate::Builtin::ToNat, args) => {
+                self.to_nat(args, expr.ty, span)?;
                 todo.extend(args.iter().rev());
                 Ok(())
             }
@@ -835,7 +922,14 @@ fn collect_ty_consts(p: &Program, ty: Ty, seen: &mut [bool], mut f: impl FnMut(C
         }
         seen[t.index()] = true;
         match p.ty(t) {
-            Type::Bool | Type::Int | Type::BitVec(_) => {}
+            Type::Bool
+            | Type::Int
+            | Type::Nat
+            | Type::BitVec(_)
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Char
+            | Type::String => {}
             Type::Range { lo, hi } => {
                 f(*lo);
                 f(*hi);

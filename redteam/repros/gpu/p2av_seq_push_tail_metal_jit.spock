@@ -29,7 +29,7 @@ impl State {
     fn short8(self) -> Bool { self.q.len() <= 8 }
     fn short5(self) -> Bool { self.q.len() <= 5 }
     fn short2(self) -> Bool { self.q.len() <= 2 }
-    fn inv(self) -> Bool { self.q.len() == 0 || (any n: Node { enabled(self.get(n)) }) }
+    fn inv(self) -> Bool { self.q.len() == 0 || (exists n: Node { enabled(self.get(n)) }) }
 }
 model k1 { type Node = {n1}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short8]; deadlock = false; }
 model k2 { type Node = {n1, n2}; init = State::init; next = State::next; invariants = [State::inv]; constraints = [State::short8]; deadlock = false; }

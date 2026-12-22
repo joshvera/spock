@@ -1,0 +1,35 @@
+spec main { init = State::init; }
+// <- keyword
+//   ^ module
+//          ^ property
+model small {
+// <- keyword
+//    ^ module
+    ..base;
+//  ^ operator
+//    ^ module
+    type Proc = {p1, p2};
+//  ^ keyword.type
+//       ^ type
+//               ^ constant
+    const N = 3;
+//  ^ keyword
+//        ^ constant
+    spec = consensus::main;
+//  ^ keyword
+//         ^ module
+//                    ^ function
+    refines = [consensus::main via State::as_consensus];
+//  ^ keyword
+//                             ^ keyword
+//                                        ^ function
+    fairness = [weakly_fair(|s: State| s.next())];
+//  ^ property
+//              ^ function.builtin
+    deadlock = false;
+//  ^ property
+//             ^ boolean
+    expect = invariant(State::safe);
+//  ^ property
+//           ^ function.call
+}
