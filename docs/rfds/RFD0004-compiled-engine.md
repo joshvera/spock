@@ -395,6 +395,16 @@ runtime check in machine code and in the VM's loop. A negative value stops evalu
 an error at the expression, which no constraint hides. A `Nat` is an `i64` word like an `Int`,
 so a sum above the signed 64-bit maximum is an overflow error, not a bound of the type.
 
+The code reads and writes whole words, but the seen set stores a state packed when that saves
+at least two words and a quarter of the state (`pack.rs`). A slot's type predicts its words:
+a boolean, an atom, a constructor, a mask for a small set, an integer of a range, or an id the
+store can give, for an interned value. The packed state holds each word's place among those
+its type predicts, in as few bits as that takes. An `Int`, a `Nat` or a `Rational` keeps its
+whole word. A type can predict wrong, since a range's field can hold an integer outside it. The
+state is then interned as one tuple, and its entry is the tuple's id, marked by the entry's
+first bit. So packing never changes which states are equal. A check of temporal or branching
+properties, a symmetry or a view stores whole words.
+
 Still to come in slice 4:
 
 - **Bit fields.** `Bool`, ranges, atom types and variants without payloads, packed into

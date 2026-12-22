@@ -8,11 +8,24 @@
 //! (mechanized in `formal/TypedTLA/TypedTLA/TypeDirectedOpts.lean`, Part 11:
 //! `packBitFields_roundtrip` and `hybridSeenPack_injective`), reducing `SeenSet` arena memory,
 //! hash bandwidth, and comparison cost by 2×–16× with identical distinct/generated/depth counts.
+//!
+//! Integer ranges and interned values pack too, as [`Run`]s: a type predicts that a slot's word
+//! is one of a few runs of consecutive words, such as the integers `lo..=hi`, or the ids the
+//! store can give a tuple. The slot's code is the word's place in those runs, and codes may
+//! straddle two `u64`s. A prediction can be wrong, since a range's slot can hold an integer
+//! outside the range, which the search reports (RFD0001). So when a packer has runs, bit 0 of
+//! its first word says how the entry is stored: 0 for codes, 1 for a state with a word its type
+//! didn't predict, whose words are interned as one tuple, with the tuple's id in the bits above.
+//! A wrong prediction costs time and memory, but never merges two states. This part is tested,
+//! not mechanized.
 
 use spock_ir::{Program, Ty, Type, TypeDefKind};
 
 use crate::{
     layout::Layout,
+    order::int_of,
+    rt::Heap,
+    store::{Kind, Store, WRITER_SHIFT},
     word::{TAG_SHIFT, Tag, Word},
 };
 
@@ -189,6 +202,329 @@ fn classify_slot(program: &Program, ty: Ty, optional: bool) -> Option<Classified
     }
 }
 
+/// The sign bit of a small integer's payload. With it flipped, small integers' words are in the
+/// integers' order, and words of the other tags stay in theirs.
+const SIGN: u64 = 1 << (TAG_SHIFT - 1);
+
+/// `len` consecutive words, in the order of their bits with [`SIGN`] flipped, all with one tag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Run {
+    /// The first word's bits, with `SIGN` flipped.
+    base: u64,
+    len: u64,
+}
+
+impl Run {
+    /// No word is in it.
+    const NONE: Run = Run { base: 0, len: 0 };
+
+    fn new(first: Word, len: u64) -> Run {
+        Run { base: first.raw() ^ SIGN, len }
+    }
+
+    fn is_absent(self) -> bool {
+        self.word(0) == Word::ABSENT
+    }
+
+    fn tag(self) -> usize {
+        (self.base >> TAG_SHIFT) as usize
+    }
+
+    /// How far `w` is from the run's first word, and whether it is in the run.
+    #[inline(always)]
+    fn place(self, w: Word) -> (u64, bool) {
+        let place = (w.raw() ^ SIGN).wrapping_sub(self.base);
+        (place, place < self.len)
+    }
+
+    #[inline(always)]
+    fn word(self, place: u64) -> Word {
+        Word::from_bits(self.base.wrapping_add(place) ^ SIGN)
+    }
+}
+
+/// The most runs a slot's words may be in, each with a tag of its own.
+const MAX_RUNS: usize = 4;
+/// A code wider than this isn't worth its time: its slot stays a whole word.
+const MAX_CODE_BITS: u32 = 48;
+
+/// Where a slot's code is: from bit `shift` of word `word`, going on in word `next` if it
+/// straddles two. If it doesn't, `next` is `word`, so that reading it takes no branch.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    slot: u16,
+    shift: u8,
+    /// Whether the code reaches the end of `word`.
+    last: bool,
+    word: u32,
+    next: u32,
+    mask: u64,
+}
+
+impl Place {
+    /// The slot's word.
+    ///
+    /// # Safety
+    /// `state` must have all of the packer's `vars` slots.
+    #[inline(always)]
+    unsafe fn read(&self, state: &[Word]) -> Word {
+        // SAFETY: `slot < vars <= state.len()`.
+        unsafe { *state.get_unchecked(self.slot as usize) }
+    }
+
+    /// Sets the slot to the word that `word` gives for its code.
+    ///
+    /// # Safety
+    /// `packed` must have all of the packer's `packed_words`, and `state` all of its `vars`.
+    #[inline(always)]
+    unsafe fn write(&self, packed: &[Word], state: &mut [Word], word: impl Fn(u64) -> Word) {
+        // SAFETY: `word <= next < bit_words <= packed.len()`.
+        let (low, high) = unsafe {
+            (packed.get_unchecked(self.word as usize), packed.get_unchecked(self.next as usize))
+        };
+        // What `high` adds is outside the mask if the code doesn't straddle.
+        let code = (low.raw() >> self.shift) | ((high.raw() << 1) << (63 - self.shift));
+        // SAFETY: `slot < vars <= state.len()`.
+        unsafe { *state.get_unchecked_mut(self.slot as usize) = word(code & self.mask) };
+    }
+}
+
+/// Writes codes in the order of their places, each word once.
+struct Codes<'a> {
+    out: &'a mut [Word],
+    word: usize,
+    bits: u64,
+}
+
+impl Codes<'_> {
+    #[inline(always)]
+    fn put(&mut self, at: &Place, code: u64) {
+        self.bits |= code << at.shift;
+        if at.last {
+            self.out[self.word] = Word::from_bits(self.bits);
+            self.word += 1;
+            // Zero if the code doesn't straddle.
+            self.bits = (code >> 1) >> (63 - at.shift);
+        }
+    }
+}
+
+/// The codes of a slot whose words are in several runs. Run `k`'s codes start at `starts[k]`.
+#[derive(Clone, Debug)]
+struct Union {
+    /// The run with each tag, or `MAX_RUNS`, which has no words.
+    by_tag: [u8; 32],
+    runs: [Run; MAX_RUNS + 1],
+    /// Past the last run, more than any code.
+    starts: [u64; MAX_RUNS],
+}
+
+impl Union {
+    fn new(given: &[Run]) -> Union {
+        let mut by_tag = [MAX_RUNS as u8; 32];
+        let mut runs = [Run::NONE; MAX_RUNS + 1];
+        let mut starts = [u64::MAX; MAX_RUNS];
+        let mut start = 0;
+        for (k, run) in given.iter().enumerate() {
+            let tag = &mut by_tag[run.tag()];
+            assert_eq!(*tag, MAX_RUNS as u8, "two runs with one tag");
+            *tag = k as u8;
+            runs[k] = *run;
+            starts[k] = start;
+            start += run.len;
+        }
+        Union { by_tag, runs, starts }
+    }
+
+    #[inline(always)]
+    fn code(&self, w: Word) -> (u64, bool) {
+        let k = self.by_tag[(w.raw() >> TAG_SHIFT) as usize & 31] as usize;
+        let (place, fits) = self.runs[k].place(w);
+        (self.starts[k & (MAX_RUNS - 1)].wrapping_add(place), fits)
+    }
+
+    #[inline(always)]
+    fn word(&self, code: u64) -> Word {
+        let k = self.starts[1..].iter().map(|&start| usize::from(code >= start)).sum::<usize>();
+        self.runs[k].word(code - self.starts[k])
+    }
+}
+
+/// Finds the runs that a type's words are in.
+struct Runs<'a> {
+    program: &'a Program,
+    store: &'a Store,
+    consts: &'a [Word],
+    /// How many ids the store can give.
+    ids: u64,
+}
+
+impl Runs<'_> {
+    /// The runs of the words of a slot of type `ty`, or none if it is better left whole.
+    fn slot(&self, ty: Ty, optional: bool) -> Option<Vec<Run>> {
+        let mut runs = if optional { vec![Run::new(Word::ABSENT, 1)] } else { Vec::new() };
+        self.add(ty, &mut runs)?;
+        debug_assert!(runs.len() <= MAX_RUNS);
+        if runs.is_empty() {
+            // A variant without constructors has no words.
+            return None;
+        }
+        (code_bits(&runs) <= MAX_CODE_BITS).then_some(runs)
+    }
+
+    fn id(&self, tag: Tag) -> Run {
+        Run::new(Word::compound(tag, 0), self.ids)
+    }
+
+    fn range(&self, ty: Ty) -> Option<(i64, i64)> {
+        let Type::Range { lo, hi } = self.program.ty(ty) else { return None };
+        let bound = |c: usize| self.consts.get(c).map(|w| int_of(self.store, *w));
+        let (lo, hi) = (bound(lo.index())?, bound(hi.index())?);
+        Word::small(lo)?;
+        Word::small(hi)?;
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    fn add(&self, ty: Ty, runs: &mut Vec<Run>) -> Option<()> {
+        match self.program.ty(ty) {
+            Type::Range { .. } => {
+                let (lo, hi) = self.range(ty)?;
+                let len = u64::try_from(hi - lo).expect("a range's width") + 1;
+                runs.push(Run::new(Word::small(lo)?, len));
+            }
+            Type::Char => runs.push(Run::new(Word::char('\0'), char::MAX as u64 + 1)),
+            Type::Tuple(_) => runs.push(self.id(Tag::Tuple)),
+            Type::Map(..) => runs.push(self.id(Tag::Map)),
+            Type::Seq(_) => runs.push(self.id(Tag::Seq)),
+            Type::BitVec(_) => runs.push(self.id(Tag::BitVec)),
+            Type::Float(_) => runs.push(self.id(Tag::Float)),
+            Type::String => runs.push(self.id(Tag::String)),
+            Type::Set(element) => self.set(*element, runs)?,
+            Type::Def(id) => match &self.program.def(*id).kind {
+                TypeDefKind::Struct(_) => runs.push(self.id(Tag::Tuple)),
+                TypeDefKind::Variant(ctors) => self.variant(id.0, ctors, runs),
+                TypeDefKind::Atoms(_) | TypeDefKind::Abstract => return None,
+            },
+            // Any integer or rational: most of a word, or a large one's id.
+            Type::Bool | Type::Int | Type::Nat | Type::Rational => return None,
+        }
+        Some(())
+    }
+
+    /// The runs of a set's words. Small sets of small elements are masks
+    /// ([`Word::try_small_set`]), and the empty set is always `EMPTY_SET`.
+    fn set(&self, element: Ty, runs: &mut Vec<Run>) -> Option<()> {
+        let empty = Run::new(Word::EMPTY_SET, 1);
+        match self.program.ty(element) {
+            Type::Int | Type::Nat => return None,
+            Type::Range { .. } => {
+                let (lo, hi) = self.range(element)?;
+                if lo < 0 || hi >= 56 {
+                    return None;
+                }
+                // The empty set is the mask 0.
+                runs.push(Run::new(Word::EMPTY_SET, 2 << hi));
+            }
+            Type::Def(id) if id.0 < (1 << 24) => {
+                runs.push(empty);
+                let (tag, n) = match &self.program.def(*id).kind {
+                    TypeDefKind::Atoms(atoms) => (Tag::SmallAtomSet, atoms.len()),
+                    TypeDefKind::Variant(ctors) => (Tag::SmallCtorSet, ctors.len()),
+                    TypeDefKind::Struct(_) => (Tag::Set, 0),
+                    TypeDefKind::Abstract => return None,
+                };
+                if tag != Tag::Set {
+                    let first = Word::compound(tag, u64::from(id.0) << 32);
+                    runs.push(Run::new(first, 1 << n.min(32)));
+                }
+                let all_small = match &self.program.def(*id).kind {
+                    TypeDefKind::Variant(ctors) => ctors.iter().all(|c| c.fields.is_empty()),
+                    TypeDefKind::Atoms(_) => true,
+                    _ => false,
+                };
+                if n > 32 || !all_small {
+                    runs.push(self.id(Tag::Set));
+                }
+            }
+            _ => runs.extend([empty, self.id(Tag::Set)]),
+        }
+        Some(())
+    }
+
+    /// The runs of a variant's words: a constructor alone, one with a small payload in the word
+    /// ([`Word::try_small_ctor1`]), and one whose payload is interned.
+    fn variant(&self, ty: u32, ctors: &[spock_ir::Ctor], runs: &mut Vec<Run>) {
+        if ctors.iter().any(|c| c.fields.is_empty()) {
+            runs.push(Run::new(Word::ctor(ty, 0), ctors.len() as u64));
+        }
+        // The first and last words with a payload in them.
+        let mut small: Option<(u64, u64)> = None;
+        let mut interned = false;
+        for (i, ctor) in ctors.iter().enumerate() {
+            let [field] = ctor.fields.as_slice() else {
+                interned |= !ctor.fields.is_empty();
+                continue;
+            };
+            let (words, all) = self.payload(field.ty);
+            interned |= !all;
+            for payload in words.into_iter().flatten() {
+                match Word::try_small_ctor1(Word::ctor(ty, i as u32), payload) {
+                    Some(w) => {
+                        let (lo, hi) = small.unwrap_or((w.raw(), w.raw()));
+                        small = Some((lo.min(w.raw()), hi.max(w.raw())));
+                    }
+                    None => interned = true,
+                }
+            }
+        }
+        if let Some((lo, hi)) = small {
+            runs.push(Run::new(Word::from_bits(lo), hi - lo + 1));
+        }
+        if interned {
+            runs.push(self.id(Tag::Data));
+        }
+    }
+
+    /// Payloads of type `ty` that a constructor's word can hold, those with the least and the
+    /// greatest words among them, and whether a constructor's word can hold every payload.
+    fn payload(&self, ty: Ty) -> (Option<[Word; 2]>, bool) {
+        const LIMIT: i64 = 1 << 33;
+        match self.program.ty(ty) {
+            Type::Bool => (Some([Word::FALSE, Word::TRUE]), true),
+            // Negative integers are above the others in a word.
+            Type::Int | Type::Nat => (Some([Word::int(0), Word::int(-1)]), false),
+            Type::Range { .. } => match self.range(ty) {
+                Some((lo, hi)) if lo >= 0 && hi < LIMIT => {
+                    (Some([Word::small(lo), Word::small(hi)].map(|w| w.expect("under 2^33"))), true)
+                }
+                range => (
+                    Some([Word::int(0), Word::int(-1)]),
+                    range.is_some_and(|(lo, hi)| lo >= -LIMIT && hi < LIMIT),
+                ),
+            },
+            Type::Def(id) => match &self.program.def(*id).kind {
+                TypeDefKind::Atoms(atoms) if !atoms.is_empty() => {
+                    let last = atoms.len() as u32 - 1;
+                    (Some([Word::atom(id.0, 0), Word::atom(id.0, last)]), true)
+                }
+                TypeDefKind::Variant(ctors) if !ctors.is_empty() => {
+                    let last = ctors.len() as u32 - 1;
+                    let all = ctors.iter().all(|c| c.fields.is_empty());
+                    (Some([Word::ctor(id.0, 0), Word::ctor(id.0, last)]), all)
+                }
+                _ => (None, false),
+            },
+            _ => (None, false),
+        }
+    }
+}
+
+/// How many bits a code of `runs` takes.
+fn code_bits(runs: &[Run]) -> u32 {
+    let codes: u64 = runs.iter().map(|run| run.len).sum();
+    (u64::BITS - (codes - 1).leading_zeros()).max(1)
+}
+
 /// Lossless type-directed packer between unpacked `state[0..vars]` and compact `SeenSet` `Word`s.
 #[derive(Clone, Debug)]
 pub(crate) struct StatePacker {
@@ -196,19 +532,38 @@ pub(crate) struct StatePacker {
     pub(crate) bit_words: usize,
     pub(crate) packed_words: usize,
     words: Vec<WordPlan>,
+    /// The slots with one run of words, those with one or `Word::ABSENT`, whose code is 0, and
+    /// the others with several.
+    singles: Vec<(Place, Run)>,
+    optionals: Vec<(Place, Run)>,
+    unions: Vec<(Union, Vec<Place>)>,
     raw_slots: Vec<u16>,
 }
+
+/// Bit 0 of the first word, when a packer has runs: the entry is a tuple's id, not codes.
+const INTERNED: u64 = 1;
 
 impl StatePacker {
     /// Builds a `StatePacker` if bit-packing strictly saves at least 2 `Word`s AND at least 25%
     /// of state width (`packed_words + 2 <= vars && packed_words * 4 <= vars * 3`).
     /// Returns `None` otherwise so tiny or mostly-raw states pay zero packing overhead.
-    pub(crate) fn new(program: &Program, layout: &Layout) -> Option<Self> {
+    ///
+    /// `consts` are the constants' values, in `store`, which has `writers` writers.
+    pub(crate) fn new(
+        program: &Program,
+        layout: &Layout,
+        store: &Store,
+        consts: &[Word],
+        writers: usize,
+    ) -> Option<Self> {
         let vars = layout.slots;
         if vars < 3 || vars > u16::MAX as usize {
             return None;
         }
+        let find = Runs { program, store, consts, ids: (writers as u64) << WRITER_SHIFT };
         let mut words: Vec<WordPlan> = Vec::new();
+        // The slots with runs, those with the same runs together.
+        let mut run_slots: Vec<(Vec<Run>, Vec<u16>)> = Vec::new();
         let mut raw_slots = Vec::new();
         let mut cur_shift: u8 = 0;
 
@@ -223,15 +578,34 @@ impl StatePacker {
             (w, sh)
         };
 
-        for (fi, field) in program.state_fields().iter().enumerate() {
-            let fl = layout.fields[fi];
-            let base = fl.slot as usize;
+        // Each field's first slot, how many it has, and their type.
+        let fields = program.state_fields().iter().zip(&layout.fields).map(|(field, fl)| {
             let (slot_ty, optional, count) = match (fl.keys, program.ty(field.ty)) {
                 (Some(dom), Type::Map(_, val_ty)) => {
                     (*val_ty, true, layout.domains[dom as usize].keys.len())
                 }
                 _ => (field.ty, false, 1),
             };
+            (fl.slot as usize, count, slot_ty, optional)
+        });
+        for (base, count, slot_ty, optional) in fields.clone() {
+            if classify_slot(program, slot_ty, optional).is_none()
+                && let Some(runs) = find.slot(slot_ty, optional)
+            {
+                let slots = (base..base + count).map(|slot| slot as u16);
+                match run_slots.iter_mut().find(|(same, _)| *same == runs) {
+                    Some((_, with)) => with.extend(slots),
+                    None => run_slots.push((runs, slots.collect())),
+                }
+            }
+        }
+        if !run_slots.is_empty() {
+            // Its first bit is `INTERNED`.
+            words.push(WordPlan::default());
+            cur_shift = 1;
+        }
+
+        for (base, count, slot_ty, optional) in fields {
             if let Some(cls) = classify_slot(program, slot_ty, optional) {
                 for k in 0..count {
                     let slot = (base + k) as u16;
@@ -271,7 +645,7 @@ impl StatePacker {
                         }
                     }
                 }
-            } else {
+            } else if find.slot(slot_ty, optional).is_none() {
                 for k in 0..count {
                     raw_slots.push((base + k) as u16);
                 }
@@ -281,17 +655,63 @@ impl StatePacker {
         if words.is_empty() {
             return None;
         }
-        let bit_words = words.len();
+        // The codes of runs follow the other fields' bits.
+        let mut bit = 64 * (words.len() - 1) + usize::from(cur_shift);
+        let mut singles = Vec::new();
+        let mut optionals = Vec::new();
+        let mut unions = Vec::new();
+        // In the order `pack_runs` writes them.
+        run_slots.sort_by_key(|(runs, _)| match runs[..] {
+            [_] => 0,
+            [absent, _] if absent.is_absent() => 1,
+            _ => 2,
+        });
+        for (runs, slots) in run_slots {
+            let bits = code_bits(&runs) as usize;
+            let places = slots.into_iter().map(|slot| {
+                let at = Place {
+                    slot,
+                    shift: (bit % 64) as u8,
+                    last: bit % 64 + bits >= 64,
+                    word: (bit / 64) as u32,
+                    next: ((bit + bits - 1) / 64) as u32,
+                    mask: (1 << bits) - 1,
+                };
+                bit += bits;
+                at
+            });
+            match runs[..] {
+                [run] => singles.extend(places.map(|at| (at, run))),
+                [absent, run] if absent.is_absent() => {
+                    optionals.extend(places.map(|at| (at, run)));
+                }
+                _ => unions.push((Union::new(&runs), places.collect())),
+            }
+        }
+        let bit_words = bit.div_ceil(64);
         let packed_words = bit_words + raw_slots.len();
         if packed_words + 2 > vars || packed_words * 4 > vars * 3 {
             return None;
         }
-        Some(StatePacker { vars, bit_words, packed_words, words, raw_slots })
+        Some(StatePacker {
+            vars,
+            bit_words,
+            packed_words,
+            words,
+            singles,
+            optionals,
+            unions,
+            raw_slots,
+        })
+    }
+
+    fn has_runs(&self) -> bool {
+        !(self.singles.is_empty() && self.optionals.is_empty() && self.unions.is_empty())
     }
 
     /// Packs `state[..self.vars]` into `out[..self.packed_words]` with zero per-slot branches.
     #[inline]
-    pub(crate) fn pack(&self, state: &[Word], out: &mut [Word]) {
+    pub(crate) fn pack(&self, heap: &mut Heap, state: &[Word], out: &mut [Word]) {
         assert!(state.len() >= self.vars && out.len() >= self.packed_words);
         let absent = Word::ABSENT.raw();
         for (wi, plan) in self.words.iter().enumerate() {
@@ -321,6 +741,10 @@ impl StatePacker {
             // SAFETY: `wi < self.bit_words <= self.packed_words <= out.len()`.
             unsafe { *out.get_unchecked_mut(wi) = Word::from_bits(acc) };
         }
+        // SAFETY: `state.len() >= self.vars`.
+        if self.has_runs() && !unsafe { self.pack_runs(state, out) } {
+            return self.pack_interned(heap, state, out);
+        }
         let base = self.bit_words;
         for (i, &slot) in self.raw_slots.iter().enumerate() {
             // SAFETY: `slot < self.vars <= state.len()` and `base + i < self.packed_words <= out.len()`.
@@ -330,10 +754,87 @@ impl StatePacker {
         }
     }
 
+    /// Adds the codes of the slots with runs, or returns false if a word isn't in its runs.
+    ///
+    /// # Safety
+    /// `state` must have all `vars` slots.
+    #[inline]
+    unsafe fn pack_runs(&self, state: &[Word], out: &mut [Word]) -> bool {
+        // The first codes may share a word with the other fields' bits.
+        let word = self.words.len() - 1;
+        let mut codes = Codes { bits: out[word].raw(), out, word };
+        let mut fits = true;
+        for (at, run) in &self.singles {
+            // SAFETY: the caller's.
+            let (code, fit) = run.place(unsafe { at.read(state) });
+            fits &= fit;
+            codes.put(at, code);
+        }
+        for (at, run) in &self.optionals {
+            // SAFETY: the caller's.
+            let w = unsafe { at.read(state) };
+            let (place, fit) = run.place(w);
+            let absent = w == Word::ABSENT;
+            fits &= fit | absent;
+            codes.put(at, if absent { 0 } else { place.wrapping_add(1) });
+        }
+        for (union, places) in &self.unions {
+            for at in places {
+                // SAFETY: the caller's.
+                let (code, fit) = union.code(unsafe { at.read(state) });
+                fits &= fit;
+                codes.put(at, code);
+            }
+        }
+        if codes.word < self.bit_words {
+            codes.out[codes.word] = Word::from_bits(codes.bits);
+        }
+        fits
+    }
+
+    /// Packs a state with a word that isn't in its type's runs.
+    #[cold]
+    #[inline(never)]
+    fn pack_interned(&self, heap: &mut Heap, state: &[Word], out: &mut [Word]) {
+        let id = heap.intern_raw(Kind::Tuple, &state[..self.vars]).id();
+        out[..self.packed_words].fill(Word::from_bits(0));
+        out[0] = Word::from_bits(id << 1 | INTERNED);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unpack_interned(&self, store: &Store, packed: &[Word], out: &mut [Word]) {
+        let state = store.words(Word::compound(Tag::Tuple, packed[0].raw() >> 1));
+        out[..self.vars].copy_from_slice(state);
+    }
+
     /// Unpacks `packed[..self.packed_words]` into `out[..self.vars]`.
     #[inline]
-    pub(crate) fn unpack(&self, packed: &[Word], out: &mut [Word]) {
+    pub(crate) fn unpack(&self, store: &Store, packed: &[Word], out: &mut [Word]) {
         assert!(packed.len() >= self.packed_words && out.len() >= self.vars);
+        if self.has_runs() {
+            if packed[0].raw() & INTERNED != 0 {
+                return self.unpack_interned(store, packed, out);
+            }
+            for (at, run) in &self.singles {
+                // SAFETY: `packed` and `out` have the lengths asserted above.
+                unsafe { at.write(packed, out, |code| run.word(code)) };
+            }
+            for (at, run) in &self.optionals {
+                let word = |code: u64| {
+                    let present = run.word(code.wrapping_sub(1));
+                    if code == 0 { Word::ABSENT } else { present }
+                };
+                // SAFETY: as above.
+                unsafe { at.write(packed, out, word) };
+            }
+            for (union, places) in &self.unions {
+                for at in places {
+                    // SAFETY: as above.
+                    unsafe { at.write(packed, out, |code| union.word(code)) };
+                }
+            }
+        }
         let empty = Word::EMPTY_SET;
         let absent = Word::ABSENT;
         for (wi, plan) in self.words.iter().enumerate() {
@@ -386,6 +887,8 @@ impl StatePacker {
 
 #[cfg(test)]
 mod tests {
+    use spock_ir::bitvec::{BitVec, BitVecType, IntWidth, Signedness};
+
     use super::*;
     use crate::{layout::Layout, word::Word};
 
@@ -427,7 +930,8 @@ mod tests {
         let store = crate::store::Store::new(10, 1);
         let mut heap = crate::rt::Heap::new(store.writer(0));
         let layout = Layout::new(&program, &mut heap, &[]);
-        let packer = StatePacker::new(&program, &layout).expect("packer should activate");
+        let packer =
+            StatePacker::new(&program, &layout, &store, &[], 1).expect("packer should activate");
         assert!(
             packer.packed_words < layout.slots,
             "expected packed_words ({}) < vars ({})",
@@ -453,10 +957,10 @@ mod tests {
         state[layout.fields[6].slot as usize] = Word::int(42);
 
         let mut packed = vec![Word::FALSE; packer.packed_words];
-        packer.pack(&state, &mut packed);
+        packer.pack(&mut heap, &state, &mut packed);
 
         let mut unpacked = vec![Word::FALSE; layout.slots];
-        packer.unpack(&packed, &mut unpacked);
+        packer.unpack(&store, &packed, &mut unpacked);
         assert_eq!(unpacked, state, "pack -> unpack must be an exact bijection");
 
         // Flip every slot and verify empty->nonempty and absent->present transitions round-trip.
@@ -467,8 +971,175 @@ mod tests {
         state[map_base + 2] = Word::ABSENT;
         state[layout.fields[6].slot as usize] = Word::int(-99);
 
-        packer.pack(&state, &mut packed);
-        packer.unpack(&packed, &mut unpacked);
+        packer.pack(&mut heap, &state, &mut packed);
+        packer.unpack(&store, &packed, &mut unpacked);
         assert_eq!(unpacked, state);
+    }
+
+    /// Packs and unpacks states of `fields`, whose slots `states` gives in turn, and says for
+    /// each whether it was stored as codes. Distinct states must have distinct entries.
+    fn roundtrip(
+        types: &str,
+        fields: &str,
+        writers: usize,
+        states: impl Fn(&mut Heap, &dyn Fn(&str) -> u32) -> Vec<Vec<Word>>,
+    ) -> (StatePacker, Vec<bool>) {
+        let src = format!(
+            "{types}
+             const N: Int;
+             struct State {{ {fields} }}
+             impl State {{
+                 action init() -> State {{ let none: Set<State> = {{}}; choose s in none {{ true }} }}
+                 action next(self) -> State {{ self }}
+             }}
+             model m {{ const N = 5; init = State::init; next = State::next; }}"
+        );
+        let program = spock_types::load("pack_test.spock", &src, None)
+            .unwrap_or_else(|d| panic!("{}", d.render("pack_test.spock", &src)));
+        let store = Store::new(10, writers);
+        let mut heap = Heap::new(store.writer(writers - 1));
+        let compiled =
+            crate::compile::compile(&program, &[], &[], &mut heap, crate::Backend::Vm).unwrap();
+        let layout = &compiled.code.layout;
+        let packer = StatePacker::new(&program, layout, &store, &compiled.consts, writers)
+            .expect("the packer should activate");
+        let ty = |name: &str| program.types.iter().position(|d| d.name == name).unwrap() as u32;
+        let mut seen: Vec<(Vec<Word>, Vec<Word>)> = Vec::new();
+        let mut coded = Vec::new();
+        for state in states(&mut heap, &ty) {
+            assert_eq!(state.len(), layout.slots, "a word for each slot");
+            // What was in the buffers before must not matter.
+            let mut packed = vec![Word::from_bits(u64::MAX); packer.packed_words];
+            packer.pack(&mut heap, &state, &mut packed);
+            let mut unpacked = vec![Word::from_bits(u64::MAX); layout.slots];
+            packer.unpack(&store, &packed, &mut unpacked);
+            assert_eq!(unpacked, state);
+            coded.push(packed[0].raw() & INTERNED == 0);
+            for (other, entry) in &seen {
+                assert_eq!(*other == state, *entry == packed, "{other:?} and {state:?}");
+            }
+            seen.push((state, packed));
+        }
+        (packer, coded)
+    }
+
+    #[test]
+    fn ranges_pack_by_their_place_in_the_range() {
+        let small = |n| Word::small(n).unwrap();
+        let (packer, coded) =
+            roundtrip("", "a: -3..=4, b: 0..=N, c: 7..=7, d: -1000000..=1000000", 1, |_, _| {
+                let mut states = Vec::new();
+                for a in -3..=4 {
+                    for b in 0..=5 {
+                        for d in [-1_000_000, -1, 0, 1, 1_000_000] {
+                            states.push([a, b, 7, d].map(small).to_vec());
+                        }
+                    }
+                }
+                states
+            });
+        assert_eq!((packer.packed_words, packer.singles.len()), (1, 4));
+        assert!(coded.iter().all(|c| *c));
+    }
+
+    #[test]
+    fn integers_outside_their_range_stay_exact() {
+        let small = |n| Word::small(n).unwrap();
+        let (_, coded) = roundtrip("", "a: -3..=4, b: 0..=N, c: 0..=1", 1, |heap, _| {
+            let mut states = vec![[0, 0, 0].map(small).to_vec()];
+            for out in [-4, 5, 1 << 40, -(1 << 40), crate::word::SMALL_MAX] {
+                states.push([out, 0, 0].map(small).to_vec());
+                states.push([out, 0, 1].map(small).to_vec());
+                states.push([0, if out == 5 { 6 } else { out }, 0].map(small).to_vec());
+            }
+            let big = heap.int(i64::MAX);
+            states.push(vec![big, small(0), small(0)]);
+            states
+        });
+        assert!(coded[0] && coded[1..].iter().all(|c| !c), "{coded:?}");
+    }
+
+    #[test]
+    fn interned_values_pack_by_id_across_words() {
+        let i32_ty = BitVecType { signedness: Signedness::Signed, width: IntWidth::W32 };
+        // The last writer of 9 has ids of 40 bits.
+        let (packer, coded) = roundtrip(
+            "struct P { x: Int, y: Int }",
+            "a: P, b: (Int, Int), c: Seq<Int>, d: Set<P>, e: Map<Int, Int>, f: String,
+             g: Bool, h: 0..=100, i: i32, j: Int",
+            9,
+            |heap, _| {
+                (0..=200)
+                    .map(|n| {
+                        let [x, y] = [Word::int(n), Word::int(n / 2)];
+                        let p = heap.tuple(&[x, y]);
+                        vec![
+                            p,
+                            heap.tuple(&[y, x]),
+                            heap.seq(&[x][..(n % 2) as usize]),
+                            if n % 3 == 0 { Word::EMPTY_SET } else { heap.set(&mut vec![p]) },
+                            heap.map(&mut [(x, y)][..(n % 2) as usize]).unwrap(),
+                            heap.string(&n.to_string()),
+                            Word::bool(n % 5 == 0),
+                            Word::int(n % 101),
+                            heap.bitvec(BitVec::from_int(i32_ty, i128::from(n)).unwrap()),
+                            Word::int(-n),
+                        ]
+                    })
+                    .collect()
+            },
+        );
+        assert!(coded.iter().all(|c| *c), "{coded:?}");
+        assert_eq!(packer.raw_slots.len(), 1, "only the Int stays whole");
+        assert!(packer.singles.iter().any(|(at, _)| at.word != at.next), "a code straddles");
+        assert_eq!(packer.packed_words, 6);
+    }
+
+    #[test]
+    fn variants_and_sets_pack_in_each_of_their_forms() {
+        let (packer, coded) = roundtrip(
+            "type Node = | N1 | N2 | N3;
+             type Msg = | Nil | Ask(Node) | Num(0..=9) | Any(Int) | Two(Int, Int);",
+            "a: Msg, b: Set<0..=N>, c: Set<Msg>, d: Map<Node, Msg>, e: Map<Node, 0..=N>",
+            2,
+            |heap, ty| {
+                let (node, msg) = (ty("Node"), ty("Msg"));
+                let n = Word::ctor(node, 2);
+                let mut msgs = vec![Word::ctor(msg, 0)];
+                for (ctor, payload) in [
+                    (1, n),
+                    (2, Word::int(0)),
+                    (2, Word::int(9)),
+                    (3, Word::int(-1)),
+                    (3, Word::int(7)),
+                    (3, Word::small(1 << 40).unwrap()),
+                ] {
+                    msgs.push(heap.data(Word::ctor(msg, ctor), &[payload]));
+                }
+                msgs.push(heap.data(Word::ctor(msg, 4), &[Word::int(1), Word::int(2)]));
+                let mut states = Vec::new();
+                for (i, &m) in msgs.iter().enumerate() {
+                    for mask in [0, 1, 0b100001, 0b111111] {
+                        let k = Word::int(i as i32 % 6);
+                        states.push(vec![
+                            m,
+                            Word::small_int_set(mask),
+                            heap.set(&mut msgs[..i].to_vec()),
+                            Word::ABSENT,
+                            m,
+                            msgs[0],
+                            Word::ABSENT,
+                            k,
+                            Word::int(5),
+                        ]);
+                    }
+                }
+                states
+            },
+        );
+        assert!(coded.iter().all(|c| *c), "{coded:?}");
+        assert!(packer.raw_slots.is_empty());
+        let unions: usize = packer.unions.iter().map(|(_, places)| places.len()).sum();
+        assert_eq!(unions + packer.optionals.len(), 8, "all but the set of a range");
     }
 }
