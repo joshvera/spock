@@ -636,6 +636,17 @@ impl<'p> Encoder<'p> {
         Ok(())
     }
 
+    /// Whether a value of `ty` holds an f8 without going through another datatype.
+    fn holds_f8(&self, ty: Ty) -> bool {
+        match &self.p.tys[ty.index()] {
+            Type::Float(ft) => *ft == spock_ir::float::FloatType::F8,
+            Type::Set(t) | Type::Seq(t) => self.holds_f8(*t),
+            Type::Map(k, v) => self.holds_f8(*k) || self.holds_f8(*v),
+            Type::Tuple(items) => items.iter().any(|t| self.holds_f8(*t)),
+            _ => false,
+        }
+    }
+
     fn emit_datatypes(&mut self) -> Result<(), EncodeError> {
         let mut nodes = Vec::new();
         for (i, def) in self.p.types.iter().enumerate() {
@@ -747,6 +758,25 @@ impl<'p> Encoder<'p> {
                     &mut stack,
                     &mut sccs,
                 );
+            }
+        }
+
+        // A datatype's fields are written before any value is encoded, so an f8 one is refused
+        // here, as `encode_float_op` and `emit_typeok_ty` refuse the rest.
+        for n in &nodes {
+            let holds_f8 = match n {
+                DtNode::Def(id) => match &self.p.types[id.index()].kind {
+                    TypeDefKind::Struct(fields) => fields.iter().any(|f| self.holds_f8(f.ty)),
+                    TypeDefKind::Variant(ctors) => {
+                        ctors.iter().flat_map(|c| &c.fields).any(|f| self.holds_f8(f.ty))
+                    }
+                    TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
+                },
+                DtNode::Tuple(ty) => self.holds_f8(*ty),
+                DtNode::Opt(v) => self.holds_f8(*v),
+            };
+            if holds_f8 {
+                return Err(EncodeError::new(NO_F8, None));
             }
         }
 
@@ -1062,10 +1092,7 @@ impl<'p> Encoder<'p> {
             },
             Type::BitVec(_) => {}
             Type::Float(spock_ir::float::FloatType::F8) => {
-                return Err(EncodeError::new(
-                    "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
-                    None,
-                ));
+                return Err(EncodeError::new(NO_F8, None));
             }
             Type::Float(_) | Type::Rational => {}
             Type::Bool | Type::Int | Type::Nat | Type::Range { .. } | Type::Char | Type::String => {
@@ -3274,10 +3301,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
             ExprKind::Str(s) => smt_string_checked(s, Some(e.span)),
             ExprKind::Float(v) => {
                 if v.ty == spock_ir::float::FloatType::F8 {
-                    return Err(EncodeError::new(
-                        "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
-                        Some(e.span),
-                    ));
+                    return Err(EncodeError::new(NO_F8, Some(e.span)));
                 }
                 Ok(smt_float(*v))
             }
@@ -5537,10 +5561,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         use spock_ir::float::{FloatOp as F, FloatType as FT};
         let fp_dims = |ft: FT| -> Result<(u32, u32), EncodeError> {
             match ft {
-                FT::F8 => Err(EncodeError::new(
-                    "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
-                    Some(span),
-                )),
+                FT::F8 => Err(EncodeError::new(NO_F8, Some(span))),
                 FT::F16 => Ok((5, 11)),
                 FT::F32 => Ok((8, 24)),
                 FT::F64 => Ok((11, 53)),
@@ -6529,6 +6550,8 @@ fn is_uninhabited_apply_fn(p: &Program, f: &spock_ir::Function) -> bool {
         TypeDefKind::Variant(ctors) if ctors.len() == 1 && ctors[0].name == "__Empty"
     )
 }
+
+const NO_F8: &str = "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64";
 
 fn smt_float_sort(ft: spock_ir::float::FloatType) -> &'static str {
     match ft {

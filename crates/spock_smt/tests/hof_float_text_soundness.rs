@@ -47,6 +47,35 @@ model m { init = State::init; next = State::next; invariants = [State::wrong]; }
 }
 
 #[test]
+fn an_f8_in_a_datatype_is_refused_in_smt_not_a_panic() {
+    for (ty, value) in
+        [("f8", "LOW"), ("Set<f8>", "{LOW}"), ("(f8, Bool)", "(LOW, true)"), ("Seq<f8>", "[LOW]")]
+    {
+        let value = value.replace("LOW", "f16::from_int(1).to_f8()");
+        let p = load(&format!(
+            "struct State {{ x: {ty} }}
+            impl State {{
+                action init() -> State {{ State {{ x: {value} }} }}
+                action next(self) -> State {{ self }}
+                fn same(self) -> Bool {{ self.x == self.x }}
+            }}
+            model m {{ init = State::init; next = State::next; invariants = [State::same]; }}"
+        ));
+        for s in solvers() {
+            let (proof, symbolic) = (prove_with(&p, s), symbolic_with(&p, s));
+            assert!(
+                matches!(&proof, ProveOutcome::Error { message, .. } if message.contains("f8")),
+                "{ty} {s:?}: {proof:?}"
+            );
+            assert!(
+                matches!(&symbolic, SymbolicOutcome::Error { message, .. } if message.contains("f8")),
+                "{ty} {s:?}: {symbolic:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn string_backslash_escape_matches_engine_in_smt() {
     let false_inv = r#"
 struct State { s: String }
