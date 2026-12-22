@@ -370,3 +370,21 @@ fn diverse_whitespace_and_comments_preserve_the_valid_stream() {
         assert!(variants.insert(source), "duplicate whitespace variant");
     }
 }
+
+#[test]
+fn temporal_ext_guarantees_quantifiers_and_hiding_format_roundtrip() {
+    let src = r#"fn ag()->Temporal{guarantees(env_contract(),sys_contract())}
+fn single()->Temporal{exists_var guess:Bool{always(fn(s:State,next:State){after(guess)==guess})}}
+fn multi()->Temporal{exists_var guess:Bool,x in {0,1}{fn(s:State){s.out==None}&&always(fn(s:State,next:State){after(guess)==guess&&after(x)==x})}}
+fn univ()->Temporal{forall_var fault:FaultMode{always(fn(s:State){s.safe})}}
+model m{init=State::init;next=State::next;refines=[abs::main via State::as_abs hiding guess:Val,abs2::main via State::as_abs2 hiding (h1:Bool,h2:0..=2)];}"#;
+    let out = stable(src);
+    assert!(out.contains("guarantees(env_contract(), sys_contract())"), "{out}");
+    assert!(out.contains("exists_var guess: Bool {"), "{out}");
+    assert!(out.contains("exists_var guess: Bool,"), "{out}");
+    assert!(out.contains("x in {0, 1} {"), "{out}");
+    assert!(out.contains("forall_var fault: FaultMode {"), "{out}");
+    assert!(out.contains("after(guess) == guess"), "{out}");
+    assert!(out.contains("abs::main via State::as_abs hiding guess: Val"), "{out}");
+    assert!(out.contains("abs2::main via State::as_abs2 hiding (h1: Bool, h2: 0..=2)"), "{out}");
+}

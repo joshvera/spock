@@ -187,6 +187,22 @@ impl TraceBits {
             Temporal::Branch(_) => 12,
             Temporal::Past(_) => 13,
             Temporal::Probability(_, _) => 14,
+            Temporal::Guarantees(a, b) => {
+                self.record_feature(7, 15);
+                self.walk_temporal(a);
+                self.walk_temporal(b);
+                return;
+            }
+            Temporal::ExistsVar { body, .. } => {
+                self.record_feature(7, 16);
+                self.walk_temporal(body);
+                return;
+            }
+            Temporal::ForallVar { body, .. } => {
+                self.record_feature(7, 17);
+                self.walk_temporal(body);
+                return;
+            }
         };
         self.record_feature(7, tag);
     }

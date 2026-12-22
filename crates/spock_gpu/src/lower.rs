@@ -657,6 +657,11 @@ pub(crate) fn branching_eligibility(program: &Program) -> Result<(), Ineligible>
     if program.model.properties.iter().any(|p| p.formula.past_safety().is_some()) {
         return Err(Ineligible::new("past-time properties require the CPU history check"));
     }
+    if program.model.properties.iter().any(|p| p.formula.contains_temporal_ext()) {
+        return Err(Ineligible::new(
+            "`guarantees`, `exists_var`, and `forall_var` properties require the CPU engine",
+        ));
+    }
     Ok(())
 }
 

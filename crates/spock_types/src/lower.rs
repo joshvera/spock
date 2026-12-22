@@ -898,6 +898,16 @@ struct ConstDef<'a> {
     from_model: bool,
 }
 
+/// State tracked while lowering a lifted temporal predicate closure (`fn(s: State)` or
+/// `fn(s: State, next: State)`), for resolving `after(x)` on `exists_var`/`forall_var` binders.
+struct TemporalPred {
+    is_step: bool,
+    /// Unshadowed enclosing temporal variables in scope at the closure site.
+    /// `Some(local)` is the lifted parameter holding `after(x)` (present when `is_step` and
+    /// `after(x)` appears in the body); `None` when `!is_step` or not captured as `after(x)`.
+    vars: HashMap<String, Option<LocalId>>,
+}
+
 struct Body {
     locals: Vec<ir::Local>,
     scopes: Vec<Vec<(String, LocalId)>>,
@@ -915,6 +925,11 @@ struct Body {
     local_opaque: HashMap<LocalId, Opaque>,
     /// Span of the first trait constructor (`Net::init()`) called in this body, if any.
     trait_ctor_span: Option<ir::Span>,
+    /// Temporal variables (`exists_var` / `forall_var`) in scope in a `Formula` body:
+    /// maps each `pre` local to its paired `post` local.
+    temporal_vars: HashMap<LocalId, LocalId>,
+    /// Present while lowering a lifted temporal predicate closure.
+    temporal_pred: Option<TemporalPred>,
 }
 
 impl Body {
@@ -1057,6 +1072,8 @@ impl<'a> Lowerer<'a> {
             file: self.unit().index,
             local_opaque: HashMap::new(),
             trait_ctor_span: None,
+            temporal_vars: HashMap::new(),
+            temporal_pred: None,
         }
     }
 
@@ -3176,6 +3193,10 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Block(block) => self.block(b, block, want),
             ExprKind::Quant { quant, binders, body } => {
+                if matches!(quant, Quant::ExistsVar | Quant::ForallVar) {
+                    let kw = if *quant == Quant::ExistsVar { "exists_var" } else { "forall_var" };
+                    return err(span, format!("`{kw}` can only be used in a temporal formula"));
+                }
                 b.enter();
                 let result = (|| {
                     let Bound { binders: lowered, parts } = self.binders(b, binders)?;
@@ -3200,6 +3221,7 @@ impl<'a> Lowerer<'a> {
                             bool_ty,
                             span,
                         )),
+                        Quant::ExistsVar | Quant::ForallVar => unreachable!(),
                     }
                 })();
                 b.leave();
@@ -3952,6 +3974,38 @@ impl<'a> Lowerer<'a> {
                 return Ok(self.mk(K::Enabled(to, args), make.bool_ty, span));
             }
             "one_of" => return err(span, "one_of chooses in an action: `let x = one_of(s);`"),
+            "after" => {
+                let qualified = self.qualify(path);
+                let has_user_fn = self.callables.contains_key(&qualified)
+                    || self.generic_fns.contains_key(&qualified);
+                let is_temporal_var_arg = b.temporal_pred.as_ref().is_some_and(|tp| {
+                    matches!(
+                        args,
+                        [ast::Arg { name: None, value: Expr { kind: ExprKind::Path(p), .. } }]
+                            if p.segments.len() == 1
+                                && tp.vars.contains_key(&p.segments[0].text)
+                                && !b
+                                    .scopes
+                                    .iter()
+                                    .skip(1)
+                                    .any(|s| s.iter().any(|(n, _)| n == &p.segments[0].text))
+                    )
+                });
+                if is_temporal_var_arg || !has_user_fn {
+                    return self.after_expr(b, args, span);
+                }
+            }
+            "guarantees" => {
+                let qualified = self.qualify(path);
+                if !self.callables.contains_key(&qualified)
+                    && !self.generic_fns.contains_key(&qualified)
+                {
+                    return err(
+                        span,
+                        "guarantees makes a formula, in a function to `Temporal` or a model's properties",
+                    );
+                }
+            }
             "always" | "eventually" | "leads_to" | "weakly_fair" | "strongly_fair" => {
                 return err(
                     span,
@@ -5979,6 +6033,13 @@ impl<'a> Lowerer<'a> {
                     if *quant == Quant::All { "all" } else { "exists" }
                 ),
             ),
+            ExprKind::Quant { quant: quant @ (Quant::ExistsVar | Quant::ForallVar), .. } => err(
+                e.span,
+                format!(
+                    "`{}` is a temporal variable quantifier, not a step",
+                    if *quant == Quant::ExistsVar { "exists_var" } else { "forall_var" }
+                ),
+            ),
             ExprKind::If { .. } => self.if_step(b, e, state),
             ExprKind::Match { scrutinee, arms } => {
                 let scrutinee = self.expr(b, scrutinee, None)?;
@@ -7112,6 +7173,45 @@ impl<'a> Lowerer<'a> {
                             Ok(T::LeadsTo(Box::new(p), Box::new(q)))
                         }
                     }
+                    ("guarantees", 2) => {
+                        if changes.is_some() {
+                            return err(e.span, "within(k) does not bound guarantees");
+                        }
+                        let lhs = self.temporal_in(
+                            b,
+                            &args[0].value,
+                            state,
+                            depth,
+                            Around::Nothing,
+                            None,
+                        )?;
+                        let rhs = self.temporal_in(
+                            b,
+                            &args[1].value,
+                            state,
+                            depth,
+                            Around::Nothing,
+                            None,
+                        )?;
+                        if matches!(lhs, T::Branch(_) | T::Past(_) | T::Probability(..))
+                            || matches!(rhs, T::Branch(_) | T::Past(_) | T::Probability(..))
+                        {
+                            return err(
+                                e.span,
+                                "guarantees takes linear-time formulas (not branching, past, or probability)",
+                            );
+                        }
+                        Ok(T::Guarantees(Box::new(lhs), Box::new(rhs)))
+                    }
+                    ("guarantees", _)
+                        if !(args.is_empty()
+                            && matches!(
+                                self.callables.get(&self.qualify(path)),
+                                Some(Callable::Formula { .. })
+                            )) =>
+                    {
+                        err(e.span, "guarantees takes two formulas")
+                    }
                     ("always" | "eventually", _) => {
                         err(e.span, format!("{name} takes one formula"))
                     }
@@ -7196,6 +7296,18 @@ impl<'a> Lowerer<'a> {
                 b.enter();
                 let result = (|| {
                     let lowered = self.names(b, binders, "a formula's")?;
+                    for (binder, (_, dom)) in binders.iter().zip(&lowered) {
+                        if let ir::Domain::Set(set) = dom
+                            && b.temporal_vars
+                                .iter()
+                                .any(|(&pre, &post)| mentions(set, pre) || mentions(set, post))
+                        {
+                            return err(
+                                binder.span,
+                                "a quantifier's domain cannot depend on a temporal variable",
+                            );
+                        }
+                    }
                     let inner = self.temporal_in(b, &body.tail, state, depth, around, changes)?;
                     if matches!(inner, T::Branch(_)) {
                         return err(
@@ -7211,6 +7323,82 @@ impl<'a> Lowerer<'a> {
                         },
                     ))
                 })();
+                b.leave();
+                result
+            }
+            ExprKind::Quant {
+                quant: quant @ (Quant::ExistsVar | Quant::ForallVar),
+                binders,
+                body,
+            } => {
+                if !body.stmts.is_empty() {
+                    return err(body.span, "a formula's quantifier has no `let`s");
+                }
+                if changes.is_some() {
+                    return err(e.span, "within(k) does not bound temporal variable quantifiers");
+                }
+                // Evaluate all domains before binding any temporal variable from this list so
+                // later binders in the same list cannot depend on earlier temporal variables.
+                let mut lowered_domains = Vec::with_capacity(binders.len());
+                for binder in binders {
+                    let PatternKind::Path(p) = &binder.pattern.kind else {
+                        return err(
+                            binder.pattern.span,
+                            "a temporal variable quantifier's binder must be a name",
+                        );
+                    };
+                    if p.segments.len() != 1 {
+                        return err(
+                            binder.pattern.span,
+                            "a temporal variable quantifier's binder must be a name",
+                        );
+                    }
+                    let (domain, ty) = self.domain(b, &binder.domain)?;
+                    if let ir::Domain::Set(set) = &domain
+                        && b.temporal_vars
+                            .iter()
+                            .any(|(&pre, &post)| mentions(set, pre) || mentions(set, post))
+                    {
+                        return err(
+                            binder.span,
+                            "a temporal variable quantifier's domain must be constant and cannot depend on a temporal variable",
+                        );
+                    }
+                    lowered_domains.push((p.segments[0].text.clone(), p.span, domain, ty));
+                }
+                b.enter();
+                let mut bound_vars = Vec::with_capacity(lowered_domains.len());
+                let mut bound_pres = Vec::with_capacity(lowered_domains.len());
+                for (name, span, domain, ty) in lowered_domains {
+                    let pre = b.bind(&name, ty, span);
+                    let post = b.fresh(&format!("{name}'"), ty, span);
+                    b.temporal_vars.insert(pre, post);
+                    bound_pres.push(pre);
+                    bound_vars.push((pre, post, domain));
+                }
+                let result = (|| {
+                    let inner = self.temporal_in(b, &body.tail, state, depth, around, changes)?;
+                    if matches!(inner, T::Branch(_) | T::Past(_) | T::Probability(..)) {
+                        return err(
+                            e.span,
+                            "temporal variable quantifiers take linear-time formulas (not branching, past, or probability)",
+                        );
+                    }
+                    Ok(bound_vars.into_iter().rev().fold(inner, |inner, (pre, post, domain)| {
+                        match quant {
+                            Quant::ExistsVar => {
+                                T::ExistsVar { pre, post, domain, body: Box::new(inner) }
+                            }
+                            Quant::ForallVar => {
+                                T::ForallVar { pre, post, domain, body: Box::new(inner) }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }))
+                })();
+                for pre in bound_pres {
+                    b.temporal_vars.remove(&pre);
+                }
                 b.leave();
                 result
             }
@@ -7281,10 +7469,64 @@ impl<'a> Lowerer<'a> {
         Ok(self.fairness_property(&fairness, state, self.sp(e.span)))
     }
 
+    /// Resolves `after(x)` inside a temporal predicate closure.
+    fn after_expr(&mut self, b: &Body, args: &[ast::Arg], span: Span) -> R<ir::Expr> {
+        self.positional(args)?;
+        let [arg] = args else {
+            return err(span, "`after` takes one variable bound by `exists_var` or `forall_var`");
+        };
+        let ExprKind::Path(p) = &arg.value.kind else {
+            return err(
+                arg.value.span,
+                "`after(...)` takes a variable name bound by `exists_var` or `forall_var`",
+            );
+        };
+        if p.segments.len() != 1 {
+            return err(
+                arg.value.span,
+                "`after(...)` takes a variable name bound by `exists_var` or `forall_var`",
+            );
+        }
+        let var = &p.segments[0].text;
+        let Some(tpred) = &b.temporal_pred else {
+            return err(
+                span,
+                format!(
+                    "`after({var})` can only be used inside a step predicate for a variable bound by `exists_var` or `forall_var`"
+                ),
+            );
+        };
+        let shadowed = b.scopes.iter().skip(1).any(|s| s.iter().any(|(n, _)| n == var));
+        if shadowed || !tpred.vars.contains_key(var) {
+            return err(
+                arg.value.span,
+                format!(
+                    "`after({var})` requires `{var}` to be bound by `exists_var` or `forall_var`"
+                ),
+            );
+        }
+        if !tpred.is_step {
+            return err(
+                span,
+                format!(
+                    "`after({var})` can only be used inside a step predicate `fn(s: State, next: State)`"
+                ),
+            );
+        }
+        let Some(Some(post_local)) = tpred.vars.get(var) else {
+            unreachable!("after({var}) was scanned before lowering");
+        };
+        Ok(self.mk(ir::ExprKind::Local(*post_local), b.ty(*post_local), span))
+    }
+
     /// The enclosing locals that `body` may use, which a lifted closure takes as parameters.
     fn captures(&self, b: &Body, body: &Expr) -> Vec<(String, LocalId)> {
         let mut names = HashSet::new();
         names_in(body, &mut names);
+        self.captures_for_names(b, &names)
+    }
+
+    fn captures_for_names(&self, b: &Body, names: &HashSet<&str>) -> Vec<(String, LocalId)> {
         let mut out: Vec<(String, LocalId)> = Vec::new();
         for scope in &b.scopes {
             for (name, id) in scope {
@@ -7328,7 +7570,17 @@ impl<'a> Lowerer<'a> {
         if params.is_empty() || params.len() > 2 {
             return err(body.span, format!("a {what} takes one state, or two for a step"));
         }
-        let captures = self.captures_for(b, params, body);
+        let is_step = params.len() == 2;
+        let has_user_after = self.callables.contains_key(&format!("{}after", self.unit().prefix))
+            || self.generic_fns.contains_key(&format!("{}after", self.unit().prefix));
+        let mut bare_names = HashSet::new();
+        let mut after_names = HashSet::new();
+        names_and_after_in(body, !has_user_after, &mut bare_names, &mut after_names);
+        let captures = self.captures_for_names(b, &bare_names);
+        let mut param_names: HashSet<String> = HashSet::new();
+        for p in params {
+            defunc::pattern_bound_names(&p.pattern, &mut param_names);
+        }
         let mut inner = self.body(Ctx::Fn);
         let mut raw_params = Vec::with_capacity(params.len());
         for (i, p) in params.iter().enumerate() {
@@ -7347,8 +7599,39 @@ impl<'a> Lowerer<'a> {
             };
             raw_params.push((raw, ty, p));
         }
+        let mut args: Vec<ir::Expr> = Vec::new();
         for (name, id) in &captures {
-            inner.bind(name, b.ty(*id), body.span);
+            if !param_names.contains(name) {
+                inner.bind(name, b.ty(*id), body.span);
+                args.push(self.mk(ir::ExprKind::Local(*id), b.ty(*id), body.span));
+            }
+        }
+        // Build temporal-variable `after(x)` bindings for every unshadowed temporal variable in
+        // `b`'s scopes.
+        let mut pred_vars: HashMap<String, Option<LocalId>> = HashMap::new();
+        let mut visible: Vec<(String, LocalId)> = Vec::new();
+        for scope in &b.scopes {
+            for (name, id) in scope {
+                visible.retain(|(n, _)| n != name);
+                visible.push((name.clone(), *id));
+            }
+        }
+        for (name, pre_id) in visible {
+            if param_names.contains(&name) {
+                continue;
+            }
+            if let Some(&post_id) = b.temporal_vars.get(&pre_id) {
+                if is_step && after_names.contains(name.as_str()) {
+                    let post_param = inner.fresh(&format!("{name}'"), b.ty(post_id), body.span);
+                    args.push(self.mk(ir::ExprKind::Local(post_id), b.ty(post_id), body.span));
+                    pred_vars.insert(name, Some(post_param));
+                } else {
+                    pred_vars.insert(name, None);
+                }
+            }
+        }
+        if b.ctx == Ctx::Formula {
+            inner.temporal_pred = Some(TemporalPred { is_step, vars: pred_vars });
         }
         // The parameters are the states and the captures; pattern bindings and the body may bind
         // more locals.
@@ -7376,10 +7659,6 @@ impl<'a> Lowerer<'a> {
             recursive: false,
             span: self.sp(body.span),
         });
-        let args = captures
-            .iter()
-            .map(|(_, id)| self.mk(ir::ExprKind::Local(*id), b.ty(*id), body.span))
-            .collect();
         Ok((id, args))
     }
 
@@ -7774,11 +8053,26 @@ impl Head {
 
 /// Every one-segment name in `e`.
 fn names_in<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
-    crate::grow_stack(|| names_in_inner(e, out));
+    crate::grow_stack(|| names_in_inner(e, false, out, None));
 }
 
-fn names_in_inner<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
-    let mut walk = |e: &'e Expr| names_in(e, out);
+/// Every one-segment name in `e`, also collecting names inside `after(x)` calls.
+/// When `skip_after_arg` is true, `x` inside `after(x)` is recorded only in `after_out`, not `out`.
+fn names_and_after_in<'e>(
+    e: &'e Expr,
+    skip_after_arg: bool,
+    out: &mut HashSet<&'e str>,
+    after_out: &mut HashSet<&'e str>,
+) {
+    crate::grow_stack(|| names_in_inner(e, skip_after_arg, out, Some(after_out)));
+}
+
+fn names_in_inner<'e>(
+    e: &'e Expr,
+    skip_after_arg: bool,
+    out: &mut HashSet<&'e str>,
+    mut after_out: Option<&mut HashSet<&'e str>>,
+) {
     match &e.kind {
         ExprKind::Path(p) => {
             if p.segments.len() == 1 {
@@ -7800,120 +8094,224 @@ fn names_in_inner<'e>(e: &'e Expr, out: &mut HashSet<&'e str>) {
         ExprKind::Receive { arms } => {
             for a in arms {
                 if let Some(g) = &a.guard {
-                    names_in(g, out);
+                    crate::grow_stack(|| {
+                        names_in_inner(g, skip_after_arg, out, after_out.as_deref_mut())
+                    });
                 }
-                names_in(&a.body, out);
+                crate::grow_stack(|| {
+                    names_in_inner(&a.body, skip_after_arg, out, after_out.as_deref_mut())
+                });
             }
         }
         ExprKind::Tuple(items) | ExprKind::Set(items) | ExprKind::Seq(items) => {
-            items.iter().for_each(walk)
-        }
-        ExprKind::SetOf { value, binders, filter } => {
-            walk(value);
-            binders.iter().for_each(|bi| binder_names(bi, out));
-            if let Some(f) = filter {
-                names_in(f, out);
+            for item in items {
+                crate::grow_stack(|| {
+                    names_in_inner(item, skip_after_arg, out, after_out.as_deref_mut())
+                });
             }
         }
-        ExprKind::Map(pairs) => pairs.iter().for_each(|(k, v)| {
-            names_in(k, out);
-            names_in(v, out);
-        }),
+        ExprKind::SetOf { value, binders, filter } => {
+            crate::grow_stack(|| {
+                names_in_inner(value, skip_after_arg, out, after_out.as_deref_mut())
+            });
+            for bi in binders {
+                binder_names(bi, skip_after_arg, out, after_out.as_deref_mut());
+            }
+            if let Some(f) = filter {
+                crate::grow_stack(|| {
+                    names_in_inner(f, skip_after_arg, out, after_out.as_deref_mut())
+                });
+            }
+        }
+        ExprKind::Map(pairs) => {
+            for (k, v) in pairs {
+                crate::grow_stack(|| {
+                    names_in_inner(k, skip_after_arg, out, after_out.as_deref_mut())
+                });
+                crate::grow_stack(|| {
+                    names_in_inner(v, skip_after_arg, out, after_out.as_deref_mut())
+                });
+            }
+        }
         ExprKind::MapOf { key, value, binders } => {
-            walk(key);
-            names_in(value, out);
-            binders.iter().for_each(|bi| binder_names(bi, out));
+            crate::grow_stack(|| {
+                names_in_inner(key, skip_after_arg, out, after_out.as_deref_mut())
+            });
+            crate::grow_stack(|| {
+                names_in_inner(value, skip_after_arg, out, after_out.as_deref_mut())
+            });
+            for bi in binders {
+                binder_names(bi, skip_after_arg, out, after_out.as_deref_mut());
+            }
         }
         ExprKind::Struct { fields, base, .. } => {
             for (name, value) in fields {
                 match value {
-                    Some(v) => names_in(v, out),
+                    Some(v) => crate::grow_stack(|| {
+                        names_in_inner(v, skip_after_arg, out, after_out.as_deref_mut())
+                    }),
                     None => {
                         out.insert(name.text.strip_prefix('#').unwrap_or(&name.text));
                     }
                 }
             }
             if let Some(base) = base {
-                names_in(base, out);
+                crate::grow_stack(|| {
+                    names_in_inner(base, skip_after_arg, out, after_out.as_deref_mut())
+                });
             }
         }
         ExprKind::Call { callee, args } => {
-            walk(callee);
-            args.iter().for_each(|a| names_in(&a.value, out));
+            if let Some(after) = after_out.as_deref_mut()
+                && let ExprKind::Path(p) = &callee.kind
+                && p.segments.len() == 1
+                && p.segments[0].text == "after"
+                && let [ast::Arg { name: None, value: Expr { kind: ExprKind::Path(arg_p), .. } }] =
+                    args.as_slice()
+                && arg_p.segments.len() == 1
+            {
+                after.insert(&arg_p.segments[0].text);
+                if skip_after_arg {
+                    return;
+                }
+            }
+            crate::grow_stack(|| {
+                names_in_inner(callee, skip_after_arg, out, after_out.as_deref_mut())
+            });
+            for a in args {
+                crate::grow_stack(|| {
+                    names_in_inner(&a.value, skip_after_arg, out, after_out.as_deref_mut())
+                });
+            }
         }
         ExprKind::Method { receiver, args, .. } => {
-            walk(receiver);
-            args.iter().for_each(|a| names_in(&a.value, out));
+            crate::grow_stack(|| {
+                names_in_inner(receiver, skip_after_arg, out, after_out.as_deref_mut())
+            });
+            for a in args {
+                crate::grow_stack(|| {
+                    names_in_inner(&a.value, skip_after_arg, out, after_out.as_deref_mut())
+                });
+            }
         }
-        ExprKind::Field { base, .. } | ExprKind::Component { base, .. } => walk(base),
+        ExprKind::Field { base, .. } | ExprKind::Component { base, .. } => {
+            crate::grow_stack(|| names_in_inner(base, skip_after_arg, out, after_out));
+        }
         ExprKind::Index { base, index } => {
-            walk(base);
-            names_in(index, out);
+            crate::grow_stack(|| {
+                names_in_inner(base, skip_after_arg, out, after_out.as_deref_mut())
+            });
+            crate::grow_stack(|| names_in_inner(index, skip_after_arg, out, after_out));
         }
-        ExprKind::Unary { operand, .. } => walk(operand),
+        ExprKind::Unary { operand, .. } => {
+            crate::grow_stack(|| names_in_inner(operand, skip_after_arg, out, after_out))
+        }
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Range { lo: lhs, hi: rhs, .. } => {
-            walk(lhs);
-            names_in(rhs, out);
+            crate::grow_stack(|| {
+                names_in_inner(lhs, skip_after_arg, out, after_out.as_deref_mut())
+            });
+            crate::grow_stack(|| names_in_inner(rhs, skip_after_arg, out, after_out));
         }
         ExprKind::If { cond, then, otherwise } => {
-            walk(cond);
-            block_names(then, out);
+            crate::grow_stack(|| {
+                names_in_inner(cond, skip_after_arg, out, after_out.as_deref_mut())
+            });
+            block_names(then, skip_after_arg, out, after_out.as_deref_mut());
             if let Some(o) = otherwise {
-                names_in(o, out);
+                crate::grow_stack(|| {
+                    names_in_inner(o, skip_after_arg, out, after_out.as_deref_mut())
+                });
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            walk(scrutinee);
+            crate::grow_stack(|| {
+                names_in_inner(scrutinee, skip_after_arg, out, after_out.as_deref_mut())
+            });
             for a in arms {
                 if let Some(g) = &a.guard {
-                    names_in(g, out);
+                    crate::grow_stack(|| {
+                        names_in_inner(g, skip_after_arg, out, after_out.as_deref_mut())
+                    });
                 }
-                names_in(&a.body, out);
+                crate::grow_stack(|| {
+                    names_in_inner(&a.body, skip_after_arg, out, after_out.as_deref_mut())
+                });
             }
         }
-        ExprKind::Block(block) | ExprKind::Within { body: block, .. } => block_names(block, out),
+        ExprKind::Block(block) | ExprKind::Within { body: block, .. } => {
+            block_names(block, skip_after_arg, out, after_out);
+        }
         ExprKind::Random { set, outcome, .. } => {
-            walk(set);
-            block_names(outcome, out);
+            crate::grow_stack(|| {
+                names_in_inner(set, skip_after_arg, out, after_out.as_deref_mut())
+            });
+            block_names(outcome, skip_after_arg, out, after_out);
         }
         ExprKind::Quant { binders, body, .. } => {
-            binders.iter().for_each(|bi| binder_names(bi, out));
-            block_names(body, out);
+            for bi in binders {
+                binder_names(bi, skip_after_arg, out, after_out.as_deref_mut());
+            }
+            block_names(body, skip_after_arg, out, after_out);
         }
         ExprKind::Any { binders, body } => {
-            binders.iter().for_each(|bi| binder_names(bi, out));
+            for bi in binders {
+                binder_names(bi, skip_after_arg, out, after_out.as_deref_mut());
+            }
             match body {
-                ast::AnyBody::Arms(arms) => arms.iter().for_each(|arm| names_in(arm, out)),
-                ast::AnyBody::Block(block) => block_names(block, out),
+                ast::AnyBody::Arms(arms) => {
+                    for arm in arms {
+                        crate::grow_stack(|| {
+                            names_in_inner(arm, skip_after_arg, out, after_out.as_deref_mut())
+                        });
+                    }
+                }
+                ast::AnyBody::Block(block) => {
+                    block_names(block, skip_after_arg, out, after_out);
+                }
             }
         }
-        ExprKind::Closure { body, .. } | ExprKind::Try(body) => walk(body),
+        ExprKind::Closure { body, .. } | ExprKind::Try(body) => {
+            crate::grow_stack(|| names_in_inner(body, skip_after_arg, out, after_out));
+        }
     }
 }
 
-fn binder_names<'e>(b: &'e ast::Binder, out: &mut HashSet<&'e str>) {
+fn binder_names<'e>(
+    b: &'e ast::Binder,
+    skip_after_arg: bool,
+    out: &mut HashSet<&'e str>,
+    after_out: Option<&mut HashSet<&'e str>>,
+) {
     if let ast::Domain::In(e) = &b.domain {
-        names_in(e, out);
+        crate::grow_stack(|| names_in_inner(e, skip_after_arg, out, after_out));
     }
 }
 
-fn block_names<'e>(b: &'e ast::Block, out: &mut HashSet<&'e str>) {
+fn block_names<'e>(
+    b: &'e ast::Block,
+    skip_after_arg: bool,
+    out: &mut HashSet<&'e str>,
+    mut after_out: Option<&mut HashSet<&'e str>>,
+) {
+    let mut walk = |e: &'e Expr, after: Option<&mut HashSet<&'e str>>| {
+        crate::grow_stack(|| names_in_inner(e, skip_after_arg, out, after));
+    };
     for stmt in &b.stmts {
         match stmt {
-            Stmt::Let { value, .. } => names_in(value, out),
-            Stmt::Require { cond, .. } => names_in(cond, out),
-            Stmt::RequireLet { value, .. } => names_in(value, out),
+            Stmt::Let { value, .. } => walk(value, after_out.as_deref_mut()),
+            Stmt::Require { cond, .. } => walk(cond, after_out.as_deref_mut()),
+            Stmt::RequireLet { value, .. } => walk(value, after_out.as_deref_mut()),
             Stmt::Send { target, msg, .. } => {
-                names_in(target, out);
-                names_in(msg, out);
+                walk(target, after_out.as_deref_mut());
+                walk(msg, after_out.as_deref_mut());
             }
             Stmt::SendAll { targets, msg, .. } => {
-                names_in(targets, out);
-                names_in(msg, out);
+                walk(targets, after_out.as_deref_mut());
+                walk(msg, after_out.as_deref_mut());
             }
         }
     }
-    names_in(&b.tail, out);
+    walk(&b.tail, after_out);
 }
 
 /// A range's bound as spock writes it, for its constant's name: `N - 1` for the end of `0..N`.

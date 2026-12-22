@@ -50,6 +50,7 @@ pub(super) struct TokenLayout {
     pub unary: bool,
     pub closure: Option<ClosurePipe>,
     pub glue_left: bool,
+    pub space_right: bool,
     pub before: Break,
     /// Inclusive token index. The printer wraps this token through that one in one group.
     pub group_end: Option<usize>,
@@ -326,7 +327,22 @@ impl<'a> Annotator<'a> {
                     }
                     self.work.push(Visit::Expr(value));
                 }
-                ModelEntry::Spec { .. } | ModelEntry::Refines { .. } => {}
+                ModelEntry::Spec { .. } => {}
+                ModelEntry::Refines { refinements, .. } => {
+                    for r in refinements {
+                        if !r.hiding.is_empty() {
+                            self.binders(&r.hiding);
+                            let tail = Span { lo: r.map.span.hi, hi: r.span.hi };
+                            let hiding_idx = self.in_span(tail).find_map(|t| {
+                                matches!(&t.token.tok, Tok::Ident(w) if w == "hiding")
+                                    .then_some(t.index)
+                            });
+                            if let Some(hiding_idx) = hiding_idx {
+                                self.layout.tokens[hiding_idx].space_right = true;
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())

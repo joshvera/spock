@@ -1572,6 +1572,17 @@ impl<'p> Encoder<'p> {
                             invariants.push(pred);
                         }
                     }
+                    Temporal::Guarantees(..)
+                    | Temporal::ExistsVar { .. }
+                    | Temporal::ForallVar { .. } => {
+                        return Err(EncodeError::new(
+                            format!(
+                                "property {}: `guarantees`, `exists_var`, and `forall_var` are not yet supported by SMT encoding",
+                                prop.name
+                            ),
+                            Some(prop.span),
+                        ));
+                    }
                     _ => {}
                 }
             }

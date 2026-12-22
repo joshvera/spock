@@ -107,7 +107,10 @@ impl Program {
         self.model.properties.iter().any(|p| {
             p.formula.subformulas().any(|t| match t {
                 Temporal::State(_, a) | Temporal::Step(_, a) => a.iter().any(expr_uses_bv),
-                Temporal::Any(_, d, _) | Temporal::All(_, d, _) => domain(d),
+                Temporal::Any(_, d, _)
+                | Temporal::All(_, d, _)
+                | Temporal::ExistsVar { domain: d, .. }
+                | Temporal::ForallVar { domain: d, .. } => domain(d),
                 _ => false,
             })
         }) || self

@@ -354,12 +354,14 @@ pub enum ModelEntry {
     Refines { refinements: Vec<Refinement>, span: Span },
 }
 
-/// `consensus::main via State::as_consensus`: the model's behaviors, mapped by the function,
-/// are behaviors of the spec.
+/// `consensus::main via State::as_consensus` or
+/// `consensus::main via State::as_consensus hiding x: T`: the model's behaviors, mapped by the
+/// function (with optional hidden temporal variables), are behaviors of the spec.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refinement {
     pub spec: Path,
     pub map: Path,
+    pub hiding: Vec<Binder>,
     pub span: Span,
 }
 
@@ -647,12 +649,15 @@ pub enum AnyBody {
     Block(Block),
 }
 
-/// A Boolean quantifier, or `choose`. Nondeterministic choice is [`ExprKind::Any`].
+/// A Boolean quantifier, `choose`, or a temporal variable quantifier (`exists_var`/`forall_var`).
+/// Nondeterministic choice is [`ExprKind::Any`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quant {
     All,
     Exists,
     Choose,
+    ExistsVar,
+    ForallVar,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

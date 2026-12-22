@@ -510,11 +510,14 @@ impl<'a> StateRewriteCtx<'a> {
             }
             T::Not(a) | T::Always(a) | T::Eventually(a) => self.temporal(a, locals),
             T::And(xs) | T::Or(xs) => xs.iter_mut().for_each(|x| self.temporal(x, locals)),
-            T::Implies(a, b) | T::LeadsTo(a, b) => {
+            T::Implies(a, b) | T::LeadsTo(a, b) | T::Guarantees(a, b) => {
                 self.temporal(a, locals);
                 self.temporal(b, locals);
             }
-            T::All(_, d, a) | T::Any(_, d, a) => {
+            T::All(_, d, a)
+            | T::Any(_, d, a)
+            | T::ExistsVar { domain: d, body: a, .. }
+            | T::ForallVar { domain: d, body: a, .. } => {
                 self.domain(d, locals);
                 self.temporal(a, locals);
             }

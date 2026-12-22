@@ -1112,10 +1112,15 @@ impl<'a> QuintEmitter<'a> {
                 let d = self.emit_domain(dom, locals, &BTreeMap::new());
                 format!("({d}).exists({lname} => {})", self.emit_temporal(inner, locals))
             }
-            Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(_, _) => {
+            Temporal::Branch(_)
+            | Temporal::Past(_)
+            | Temporal::Probability(_, _)
+            | Temporal::Guarantees(..)
+            | Temporal::ExistsVar { .. }
+            | Temporal::ForallVar { .. } => {
                 self.warn(
                     "temporal_ext",
-                    "branching/past/probabilistic temporal property has no native Quint equivalent; emitted `true` placeholder".to_owned(),
+                    "extended temporal property has no native Quint equivalent; emitted `true` placeholder".to_owned(),
                 );
                 "true".to_owned()
             }

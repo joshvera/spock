@@ -1325,7 +1325,13 @@ impl<'p> CoiAnalyzer<'p> {
                 self.mark_temporal_reads(a);
                 self.mark_temporal_reads(b);
             }
-            T::Step(..) | T::Branch(..) | T::Past(..) | T::Probability(..) => {
+            T::Step(..)
+            | T::Guarantees(..)
+            | T::ExistsVar { .. }
+            | T::ForallVar { .. }
+            | T::Branch(..)
+            | T::Past(..)
+            | T::Probability(..) => {
                 self.mark_all_live();
             }
         }
@@ -3742,7 +3748,13 @@ fn temporal_is_state_only(t: &crate::Temporal) -> bool {
         T::Implies(a, b) | T::LeadsTo(a, b) => {
             temporal_is_state_only(a) && temporal_is_state_only(b)
         }
-        T::Step(..) | T::Branch(..) | T::Past(..) | T::Probability(..) => false,
+        T::Step(..)
+        | T::Guarantees(..)
+        | T::ExistsVar { .. }
+        | T::ForallVar { .. }
+        | T::Branch(..)
+        | T::Past(..)
+        | T::Probability(..) => false,
     }
 }
 
@@ -3766,7 +3778,10 @@ fn collect_temporal_calls(
         T::Not(a) | T::Always(a) | T::Eventually(a) => {
             collect_temporal_calls(a, fns, fn_q, acts, act_q);
         }
-        T::All(_, dom, a) | T::Any(_, dom, a) => {
+        T::All(_, dom, a)
+        | T::Any(_, dom, a)
+        | T::ExistsVar { domain: dom, body: a, .. }
+        | T::ForallVar { domain: dom, body: a, .. } => {
             if let Domain::Set(e) = dom {
                 collect_expr_calls(e, fns, fn_q, acts, act_q);
             }
@@ -3777,7 +3792,7 @@ fn collect_temporal_calls(
                 collect_temporal_calls(x, fns, fn_q, acts, act_q);
             }
         }
-        T::Implies(a, b) | T::LeadsTo(a, b) => {
+        T::Implies(a, b) | T::LeadsTo(a, b) | T::Guarantees(a, b) => {
             collect_temporal_calls(a, fns, fn_q, acts, act_q);
             collect_temporal_calls(b, fns, fn_q, acts, act_q);
         }

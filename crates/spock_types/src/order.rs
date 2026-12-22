@@ -391,11 +391,14 @@ fn temporal_inner(t: &mut Temporal, new: &[ConstId]) {
         Temporal::And(items) | Temporal::Or(items) => {
             items.iter_mut().for_each(|item| temporal(item, new))
         }
-        Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) => {
+        Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) | Temporal::Guarantees(a, b) => {
             temporal(a, new);
             temporal(b, new);
         }
-        Temporal::All(_, d, body) | Temporal::Any(_, d, body) => {
+        Temporal::All(_, d, body)
+        | Temporal::Any(_, d, body)
+        | Temporal::ExistsVar { domain: d, body, .. }
+        | Temporal::ForallVar { domain: d, body, .. } => {
             domain(d, new);
             temporal(body, new);
         }

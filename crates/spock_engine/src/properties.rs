@@ -158,6 +158,13 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             unchecked.push(property.name.clone());
             continue;
         }
+        if property.formula.contains_temporal_ext() {
+            return Err(Error::new(format!(
+                "property {}: `guarantees`, `exists_var`, and `forall_var` are not yet supported by the engine",
+                property.name
+            ))
+            .at(property.span));
+        }
         let mut parts = Vec::new();
         conjuncts(&property.formula, &mut Vec::new(), &mut parts);
         let mut liveness = Vec::new();
@@ -253,8 +260,13 @@ impl<'a> Template<'a> {
                 Formula::Quant { exists, local: *local, domain, body }
             }
             Temporal::State(..) | Temporal::Step(..) => unreachable!("a predicate has no level"),
-            Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(..) => {
-                unreachable!("graph properties are checked separately")
+            Temporal::Branch(_)
+            | Temporal::Past(_)
+            | Temporal::Probability(..)
+            | Temporal::Guarantees(..)
+            | Temporal::ExistsVar { .. }
+            | Temporal::ForallVar { .. } => {
+                unreachable!("graph and extended temporal properties are checked separately")
             }
         }
     }
@@ -465,8 +477,13 @@ fn level(formula: &Temporal) -> Level {
     match formula {
         Temporal::State(..) => Level::State,
         Temporal::Step(..) => Level::Step,
-        Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(..) => {
-            unreachable!("graph properties are checked separately")
+        Temporal::Branch(_)
+        | Temporal::Past(_)
+        | Temporal::Probability(..)
+        | Temporal::Guarantees(..)
+        | Temporal::ExistsVar { .. }
+        | Temporal::ForallVar { .. } => {
+            unreachable!("graph and extended temporal properties are checked separately")
         }
         Temporal::Always(_) | Temporal::Eventually(_) | Temporal::LeadsTo(..) => Level::Temporal,
         Temporal::Not(p) | Temporal::All(_, _, p) | Temporal::Any(_, _, p) => level(p),
@@ -550,6 +567,9 @@ impl Build {
             Temporal::Always(_)
             | Temporal::Eventually(_)
             | Temporal::LeadsTo(..)
+            | Temporal::Guarantees(..)
+            | Temporal::ExistsVar { .. }
+            | Temporal::ForallVar { .. }
             | Temporal::Branch(_)
             | Temporal::Past(_)
             | Temporal::Probability(..) => {

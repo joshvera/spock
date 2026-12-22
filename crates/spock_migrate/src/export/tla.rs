@@ -1463,6 +1463,13 @@ impl<'a> TlaEmitter<'a> {
             Temporal::LeadsTo(a, b) => {
                 format!("({} ~> {})", self.emit_temporal(a, locals), self.emit_temporal(b, locals))
             }
+            Temporal::Guarantees(a, b) => {
+                format!(
+                    "(({}) -+-> ({}))",
+                    self.emit_temporal(a, locals),
+                    self.emit_temporal(b, locals)
+                )
+            }
             Temporal::All(lid, dom, inner) => {
                 let lname = self.local_name(&locals[lid.index()], *lid);
                 let d = self.emit_domain(dom, locals, &BTreeMap::new());
@@ -1472,6 +1479,13 @@ impl<'a> TlaEmitter<'a> {
                 let lname = self.local_name(&locals[lid.index()], *lid);
                 let d = self.emit_domain(dom, locals, &BTreeMap::new());
                 format!("(\\E {lname} \\in {d} : {})", self.emit_temporal(inner, locals))
+            }
+            Temporal::ExistsVar { .. } | Temporal::ForallVar { .. } => {
+                self.warn(
+                    "temporal_quant",
+                    "behavioral temporal quantification (`exists_var`/`forall_var`) export is not yet implemented; emitted `TRUE` placeholder".to_owned(),
+                );
+                "TRUE \\* unsupported temporal variable quantifier".to_owned()
             }
             Temporal::Branch(_) => {
                 self.warn(
@@ -1536,10 +1550,13 @@ fn temporal_uses_state(t: &Temporal, fid: FnId) -> bool {
             temporal_uses_state(x, fid)
         }
         Temporal::And(xs) | Temporal::Or(xs) => xs.iter().any(|x| temporal_uses_state(x, fid)),
-        Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) => {
+        Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) | Temporal::Guarantees(a, b) => {
             temporal_uses_state(a, fid) || temporal_uses_state(b, fid)
         }
-        Temporal::All(_, _, x) | Temporal::Any(_, _, x) => temporal_uses_state(x, fid),
+        Temporal::All(_, _, x)
+        | Temporal::Any(_, _, x)
+        | Temporal::ExistsVar { body: x, .. }
+        | Temporal::ForallVar { body: x, .. } => temporal_uses_state(x, fid),
         Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(_, _) => false,
     }
 }
@@ -1552,10 +1569,13 @@ fn temporal_uses_step(t: &Temporal, fid: FnId) -> bool {
             temporal_uses_step(x, fid)
         }
         Temporal::And(xs) | Temporal::Or(xs) => xs.iter().any(|x| temporal_uses_step(x, fid)),
-        Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) => {
+        Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) | Temporal::Guarantees(a, b) => {
             temporal_uses_step(a, fid) || temporal_uses_step(b, fid)
         }
-        Temporal::All(_, _, x) | Temporal::Any(_, _, x) => temporal_uses_step(x, fid),
+        Temporal::All(_, _, x)
+        | Temporal::Any(_, _, x)
+        | Temporal::ExistsVar { body: x, .. }
+        | Temporal::ForallVar { body: x, .. } => temporal_uses_step(x, fid),
         Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(_, _) => false,
     }
 }

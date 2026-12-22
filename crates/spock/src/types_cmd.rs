@@ -64,6 +64,14 @@ fn generate(program: &Program) -> Result<String, String> {
                 Temporal::Past(_) => {
                     return Err("trace checking does not check past properties".into());
                 }
+                Temporal::Guarantees(..)
+                | Temporal::ExistsVar { .. }
+                | Temporal::ForallVar { .. } => {
+                    return Err(
+                        "trace checking does not check guarantees, exists_var, or forall_var properties"
+                            .into(),
+                    );
+                }
                 _ => {}
             }
         }
