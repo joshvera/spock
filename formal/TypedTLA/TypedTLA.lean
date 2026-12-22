@@ -29,6 +29,7 @@ import TypedTLA.ClosuresTry
 import TypedTLA.CoverageTransforms
 import TypedTLA.GpuLowering
 import TypedTLA.TypeDirectedOpts
+import TypedTLA.TemporalOps
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -329,3 +330,29 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.symmetry_reach_equivariant
 #print axioms TypedTLA.symmetry_quotient_safety_iff
 #print axioms TypedTLA.symmetry_breaking_counterexample
+-- v0.20: Temporal Quantification (`\EE`, `\AA`) & While-Plus (`-+->` / `guarantees`, RFD0027)
+#print axioms TypedTLA.stutterEquiv_iff_canon_eq
+#print axioms TypedTLA.safetyClosure_extensive
+#print axioms TypedTLA.safetyClosure_idempotent
+#print axioms TypedTLA.guarantees_isSafety
+#print axioms TypedTLA.guarantees_eq_closures
+#print axioms TypedTLA.guarantees_implies_closure_imp
+#print axioms TypedTLA.guarantees_composition
+#print axioms TypedTLA.guarantees_stutter_invariant
+#print axioms TypedTLA.safetySpec_with_inv_iff
+#print axioms TypedTLA.safetySpec_isSafety
+#print axioms TypedTLA.envOk_stutter_step
+#print axioms TypedTLA.safety_guarantees_iff_monitor
+#print axioms TypedTLA.safety_guarantees_iff_monitor_nonempty
+#print axioms TypedTLA.guarantees_strict_vs_imp_witness
+#print axioms TypedTLA.existsVar_stutter_invariant
+#print axioms TypedTLA.forallVar_stutter_invariant
+#print axioms TypedTLA.forallVar_iff_neg_existsVar_neg
+#print axioms TypedTLA.konig_lemma
+#print axioms TypedTLA.safety_existsVarSync_iff_beliefSync_nonempty
+#print axioms TypedTLA.beliefStep_stutter_idempotent
+#print axioms TypedTLA.beliefAt_stutterRefines
+#print axioms TypedTLA.safety_existsVar_iff_belief_nonempty
+#print axioms TypedTLA.prophecy_existsVar_witness
+#print axioms TypedTLA.forallVar_iff_product
+#print axioms TypedTLA.forallVarSync_iff_product
