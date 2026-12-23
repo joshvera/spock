@@ -219,7 +219,10 @@ describe('spock.leostera.dev worker', () => {
     }
 
     const v20Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.20'))!.text();
-    expect(v20Html).toContain('<h1 id="post-title">Check the TLA+ operators TLC refuses</h1>');
+    expect(v20Html).toContain('<h1 id="post-title">Check the promises between parts</h1>');
+    expect(idxHtml).toContain('but what if both break their promises at once?');
+    expect(v20Html).not.toContain('\u0000SLOT');
+    expect(v20Html).not.toContain('TLC refuses');
     for (const needle of [
       'RFD0027',
       'guarantees',
@@ -229,8 +232,13 @@ describe('spock.leostera.dev worker', () => {
       'hiding',
       '74 Lean 4 theorems',
       'TypedTLA/TemporalOps.lean',
-      'Miyano–Hayashi',
-      'Kupferman–Vardi',
+      'promises.spock --model implication',
+      'promises.spock --model contract',
+      'choice.spock --model refinement',
+      'choice.spock --model hidden_changes',
+      'finite, enumerable domains',
+      'but not <code>exists_var</code> or <code>refines ... hiding</code>',
+      'not an unbounded proof',
       'Josh Vera',
       'https://github.com/joshvera',
       '#81–#89',
@@ -516,7 +524,7 @@ describe('spock.leostera.dev worker', () => {
       ['/compare/tla', ['<span class="k">VARIABLES</span>', '<span class="b">\\in</span>', '<span class="k">action</span>', '<span class="t">RMState</span>']],
       ['/compare/quint', ['<span class="k">action</span>', '<span class="t">Set</span>', '<span class="f">tmCommit</span>']],
       ['/compare/lemmascript', ['<span class="b">//@</span>', '<span class="k">requires</span>', '<span class="k">function</span>', '<span class="k">invariant</span>']],
-      ['/changelog/v0.20', ['<span class="f">guarantees</span>', '<span class="f">after</span>', '<span class="b">always</span>', '<span class="b">weakly_fair</span>', '<span class="k">via</span>']],
+      ['/changelog/v0.20', ['<span class="f">guarantees</span>', '<span class="f">after</span>', '<span class="b">always</span>', '<span class="k">via</span>']],
       ['/changelog/v0.19', ['<span class="k">actor</span>', '<span class="k">receive</span>', '<span class="k">send_all</span>']],
       ['/changelog/v0.17', ['<span class="k">struct</span>', '<span class="g">#', '<span class="t">Rational</span>']],
       ['/book/2-forks-in-the-road', ['<span class="k">action</span>', '<span class="k">require</span>', '<span class="t">DeskLamp</span>', '<span class="n">0</span>']],

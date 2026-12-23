@@ -7,297 +7,271 @@ export const V0_20: ReleasePost = {
   prevTag: 'v0.19.0',
   date: '2026-12-23',
   dateLabel: 'Dec. 23, 2026',
-  title: 'Check the TLA+ operators TLC refuses',
+  title: 'Check the promises between parts',
   summary:
-    'Spock 0.20.0 checks the three TLA+ behavioral operators TLC has refused for 30 years — guarantees (-+->), exists_var (\\EE) with refines ... hiding, and forall_var (\\AA) — across explicit-state BFS/liveness (Phase 1 & Phase 2), native SMT prove/--symbolic, and TLA+ migration, backed by 74 Lean 4 theorems (0 sorry) and a 9-issue soundness hardening wave (#81–#89).',
+    'Your client and server depend on each other — but what if both break their promises at once? Spock 0.20.0 helps you catch it, match implementations to simpler designs with hidden proof variables, and check more confidently with nine soundness fixes.',
   ogImage: 'https://spock.leostera.dev/og/v0.20.png',
   intro: [
-    'For thirty years, TLA+ has included three behavioral operators that sit at the heart of compositional verification and refinement: Abadi–Lamport while-plus (`-+->`) for circular assume–guarantee reasoning, existential temporal hiding (`\\EE`) for history, stuttering, and prophecy variables, and universal temporal quantification (`\\AA`). And for thirty years, TLC has rejected all three on sight.',
-    'Spock 0.20.0 (RFD0027) checks all three **exactly** — with zero new reserved keywords. **`guarantees(F, G)`**, **`exists_var x: T { F }`** (plus first-class **`refines ... hiding`** sugar), and **`forall_var x: T { F }`** run across both explicit-state backends (Cranelift JIT and VM, covering Phase 1 safety and Phase 2 general LTL / liveness), our built-in pure-Rust native SMT prover (`spock prove` and `spock check --symbolic`), two-way TLA+ migration (`spock migrate`), and Tree-sitter/Neovim/VS Code highlighting — all formally proved sound and complete in **74 Lean 4 theorems (`0 sorry`)** in `TypedTLA/TemporalOps.lean`. Rounding out the release is a 9-issue soundness hardening wave (**#81–#89**, reported by **Josh Vera**, [@joshvera](https://github.com/joshvera)) across COI, POR, fairness scoping, and TLA+ migration.',
-    'If you already have Spock installed, you can upgrade to 0.20.0 with:',
+    'A client promises to send valid requests, as long as the server replies correctly. The server promises to reply correctly, as long as the client sends valid requests. That sounds reasonable — until both break their promises at once, and each gets to blame the other.',
+    'Spock 0.20.0 helps you check these relationships directly. You can catch contracts that fail together, check that a detailed implementation follows a simpler design, and keep the extra variables needed for that proof out of your implementation’s state. Let’s start with the smallest example of the blame game.',
+    'Already on 0.19.0? Run `spock upgrade`. For a fresh install:',
   ],
   installCmd: 'curl -fsSL https://spock.leostera.dev/install.sh | sh',
   sections: [
     {
       id: 'guarantees',
-      heading: 'Compose contracts without circularity using guarantees(F, G)',
+      heading: 'Catch the moment both sides break their promises',
       blocks: [
         {
           kind: 'p',
-          text: 'Ordinary temporal implication `E ==> M` breaks down the moment two components depend on each other: `(E ==> M) && (M ==> E)` holds *vacuously* when both sides violate their contracts on the very same step. Abadi and Lamport introduced while-plus (`E -+-> M`) to fix that: `M` must hold **at least one step longer** than `E` along every finite prefix. That one-step asymmetry makes circular assume–guarantee composition sound: `(E -+-> M) && (M -+-> E)` implies both safety closures `C(E) && C(M)`.',
+          text: 'Imagine two lights: one says the environment is keeping its promise, the other says your system is keeping its own. Both start green. A bug turns both red in the same step. Is “if the environment behaves, the system behaves” enough to catch it?',
         },
         {
           kind: 'p',
-          text: 'In Spock 0.20.0, write **`guarantees(F, G)`** directly in any `Temporal` property. If the environment breaks first at step 1 and the system breaks at step 2, `guarantees(F, G)` passes; if both break simultaneously on step 1, `F ==> G` passes vacuously while `guarantees(F, G)` catches the violation immediately and prints the exact shortest failing prefix.',
+          text: 'Not with ordinary implication (`==>`). Once the environment’s promise is false, the implication no longer asks anything of the system. **`guarantees(environment, system)`** closes that escape hatch: the system must keep its promise through the step on which the environment first breaks its own.',
         },
         {
           kind: 'code',
           lang: 'spock',
-          caption: 'Simultaneous contract failure vs. sound circular assume–guarantee composition',
-          code: `struct State { req: Bool, ack: Bool }
+          caption: 'Save as promises.spock: both lights can turn red together',
+          code: `struct State { env_ok: Bool, sys_ok: Bool }
 
 impl State {
-    action init() -> State { State { req: false, ack: false } }
-
+    action init() -> State { State { env_ok: true, sys_ok: true } }
     action next(self) -> State {
-        any {
-            self,
-            { require !self.req && !self.ack; State { req: true, ack: false } },
-            { require self.req && !self.ack;  State { req: true, ack: true } },
-            { require self.req && self.ack;   State { req: false, ack: true } },
-            { require !self.req && self.ack;  State { req: false, ack: false } },
-        }
+        any { self, State { env_ok: false, sys_ok: false } }
     }
 }
 
-fn env_c() -> Temporal {
-    (fn(s: State) { !s.req })
-        && always(fn(s: State, next: State) {
-            (next.req && !s.req ==> !s.ack) && (!next.req && s.req ==> s.ack)
-        })
-}
+fn environment() -> Temporal { always(fn(s: State) { s.env_ok }) }
+fn system() -> Temporal { always(fn(s: State) { s.sys_ok }) }
 
-fn sys_c() -> Temporal {
-    (fn(s: State) { !s.ack })
-        && always(fn(s: State, next: State) {
-            (next.ack && !s.ack ==> s.req) && (!next.ack && s.ack ==> !s.req)
-        })
-}
+fn ordinary_promise() -> Temporal { environment() ==> system() }
+fn stronger_promise() -> Temporal { guarantees(environment(), system()) }
 
-// Sound circular assume-guarantee composition (Abadi-Lamport Theorem 1):
-fn mutual() -> Temporal {
-    guarantees(env_c(), sys_c()) && guarantees(sys_c(), env_c())
-}
-
-// Add liveness on top of the safety contract with guarantees(F, G) && (F ==> G):
-fn full_ag() -> Temporal {
-    guarantees(env_c(), sys_c()) && (env_c() ==> sys_c())
-}
-
-model handshake {
+model implication {
     init = State::init;
     next = State::next;
-    properties = [mutual];
+    properties = [ordinary_promise];
+}
+
+model contract {
+    ..implication;
+    properties = [stronger_promise];
 }`,
         },
         {
+          kind: 'code',
+          lang: 'terminal',
+          caption: 'Check the same behavior with each kind of promise',
+          code: `$ spock check promises.spock --model implication
+$ spock check promises.spock --model contract`,
+        },
+        {
           kind: 'p',
-          text: 'Under the hood, Phase 1 safety `guarantees(F, G)` compiles to a **1-bit deterministic `env_ok` monitor** folded straight into safety BFS (at most 2× product states, zero synthetic stutter edges). For Phase 2 arbitrary LTL formulas (such as `guarantees` over `leads_to`, `eventually`, or disjunctions of `always`), Spock computes safety-closure pruned GPVW Büchi automata and determinizes them on the fly via NFA→DFA powerset tracking.',
+          text: 'The first check passes. The second finds the transition from `(true, true)` to `(false, false)` and reports a counterexample. If the environment failed first and the system failed on a later step, this safety contract would allow it. The important difference is who broke the promise first.',
+        },
+        {
+          kind: 'p',
+          text: 'This is the Abadi–Lamport “while-plus” operator (`-+->` in TLA+). It lets you reason about components that depend on each other without letting simultaneous failures excuse one another. It is a **safety** contract: it catches a bad prefix of a run, but does not by itself promise that a reply eventually arrives. Keep progress requirements such as `eventually(...)` alongside it.',
         },
       ],
     },
     {
       id: 'exists-var-hiding',
-      heading: 'Verify prophecy, history, and stuttering refinements with exists_var and refines ... hiding',
+      heading: 'Keep proof-only details out of your state',
       blocks: [
         {
           kind: 'p',
-          text: 'Many real protocol refinements cannot be witnessed by a plain state function `State -> AbsState`. You need a **history** variable to remember a past decision, a **stuttering** variable to take multiple abstract steps during a single concrete step, or an Abadi–Lamport **prophecy** variable to guess a future nondeterministic choice. Previously that meant polluting your concrete `State` struct with auxiliary fields — and TLC still could not check prophecy variables directly.',
+          text: 'Now suppose your design chooses an answer up front, but your implementation chooses it later. They can produce exactly the same answers, yet matching their states is awkward: before the implementation decides, which answer should you map it to?',
         },
         {
           kind: 'p',
-          text: 'Spock 0.20.0 adds **`exists_var x: T { F }`** (Lamport’s `\\EE x : F`), **`after(x)`** to refer to the hidden variable’s next-state value inside step predicates (statically rejected in state predicates or on rigid quantifiers), and first-class refinement sugar **`refines = [abs_spec via State::as_abs hiding guess: Val]`** (including multi-variable `hiding (f: Bool, n: 0..=1)`). Your concrete `State` stays completely clean:',
+          text: 'A **prophecy variable** supplies the missing piece. It is a proof-only guess about a future choice, not a prediction your program has to make. Spock checks that every visible behavior has a consistent guess. Here is a small design that chooses an answer at initialization:',
         },
         {
           kind: 'code',
           lang: 'spock',
-          caption: 'Check an Abadi–Lamport prophecy refinement directly — with zero auxiliary fields on State',
+          caption: 'Start choice.spock with the design: pick now, reveal later',
           code: `type Val;
 
 struct AbsState { out: Option<Val>, prophecy: Val }
 impl AbsState {
     action init() -> AbsState {
-        any g: Val { AbsState { out: None, prophecy: g } }
+        any v: Val { AbsState { out: None, prophecy: v } }
     }
     action next(self) -> AbsState {
-        require self.out == None;
-        AbsState { out: Some(self.prophecy), prophecy: self.prophecy }
+        AbsState { ..self, out: Some(self.prophecy) }
     }
 }
-spec abs_choice {
+spec early_choice {
     init = AbsState::init;
     next = AbsState::next;
-}
-
-struct State { out: Option<Val> }
+}`,
+        },
+        {
+          kind: 'p',
+          text: 'The implementation below stores only the answer. Its mapping to the design takes an extra `guess`, and **`hiding`** asks Spock to find that guess without adding it to `State`:',
+        },
+        {
+          kind: 'code',
+          lang: 'spock',
+          caption: 'Append the implementation and its refinement check to choice.spock',
+          code: `struct State { out: Option<Val> }
 impl State {
     action init() -> State { State { out: None } }
     action next(self) -> State {
         if self.out == None {
             any v: Val { State { out: Some(v) } }
-        } else {
-            self
-        }
+        } else { self }
     }
     fn as_abs(self, guess: Val) -> AbsState {
         AbsState { out: self.out, prophecy: guess }
     }
 }
 
-model refine_ok {
-    type Val = {v1, v2, v3};
+model refinement {
+    type Val = {red, blue};
     init = State::init;
     next = State::next;
-    refines = [abs_choice via State::as_abs hiding guess: Val];
+    refines = [early_choice via State::as_abs hiding guess: Val];
+}`,
+        },
+        {
+          kind: 'code',
+          lang: 'terminal',
+          code: `$ spock check choice.spock --model refinement`,
+        },
+        {
+          kind: 'p',
+          text: 'This check passes. A run that reveals `red` can be matched with the design’s initial choice of `red`; a run that reveals `blue` can be matched with `blue`. The guess must stay consistent with the design for the whole run — it cannot change its mind to cover up a later mismatch.',
+        },
+        {
+          kind: 'p',
+          text: 'Underneath `hiding` is **`exists_var`**: “there is some evolution of this hidden variable that makes the property hold.” You can also write it directly. Append this property and model to the same file:',
+        },
+        {
+          kind: 'code',
+          lang: 'spock',
+          caption: 'Express the same consistent-guess idea as a temporal property',
+          code: `fn consistent_guess() -> Temporal {
+    exists_var guess: Val {
+        always(fn(s: State, next: State) {
+            after(guess) == guess
+                && (next.out == None || next.out == Some(guess))
+        })
+    }
 }
 
-// Or write behavioral quantification directly with after(x):
-fn prophecy_prop() -> Temporal {
-    exists_var guess: Val {
-        (fn(s: State) { s.out == None })
-            && always(fn(s: State, next: State) {
-                (s.out == None && next.out == Some(guess) && after(guess) == guess)
-                    || (next.out == s.out && after(guess) == guess)
-            })
-    }
+model hidden_guess {
+    ..refinement;
+    properties = [consistent_guess];
 }`,
         },
         {
           kind: 'p',
-          text: 'Spock handles both safety and full liveness inside `exists_var` (including `refines ... hiding` when the abstract spec declares `weakly_fair` or `strongly_fair` fairness):',
-        },
-        {
-          kind: 'bullets',
-          items: [
-            '*Phase 1 safety (`BitSet<T>` belief-set tracking):* during BFS, Spock maintains the exact subset of finite hidden values `T` still consistent with the visible prefix, closed under hidden-only stuttering transitions (`StutterReach`). By König’s Lemma, a finite concrete run can be extended to an infinite hidden witness if and only if the belief set stays nonempty.',
-            '*Phase 2 liveness & abstract fairness:* for `eventually`, `always(eventually(...))`, or abstract `weakly_fair` / `strongly_fair` clauses inside `exists_var`, Spock projects the generalized Büchi automaton over `T`, applies per-SCC multi-acceptance counter degeneralization, and complements it via **Miyano–Hayashi** breakpoint complementation (for weak automata) or **Kupferman–Vardi** rank-based complementation (for general non-weak Büchi automata).',
-          ],
+          text: '`guess` is its current value; **`after(guess)`** is its value after a step. Requiring them to be equal keeps this guess fixed. Run `spock check choice.spock --model hidden_guess` to check it. The same machinery can track history or allow hidden steps while the visible state stays unchanged — often called **stuttering**. Explicit checking also supports liveness inside `exists_var`, including refinements whose abstract design has `weakly_fair` or `strongly_fair` progress assumptions.',
         },
       ],
     },
     {
       id: 'forall-var',
-      heading: 'Quantify over adversarial hidden histories with forall_var',
+      heading: 'Ask what happens for every hidden choice',
       blocks: [
         {
           kind: 'p',
-          text: 'Where `exists_var` asks whether *some* hidden evolution witnesses a property, **`forall_var x: T { F }`** (Lamport’s `\\AA x : F`) asserts that `F` holds for **every** possible evolution of `x: T` — including adversarial hidden changes during visible stuttering steps. It satisfies exact De Morgan duality with `exists_var` (`forall_var x { F }` is equivalent to `!exists_var x { !F }`) and works for both safety and arbitrary LTL properties under model fairness.',
+          text: '`exists_var` asks for one consistent hidden history per visible behavior. **`forall_var`** asks the harder question: does the property hold for every hidden history? Unlike an ordinary `all` that chooses a value once, a temporal variable can change over time.',
         },
         {
           kind: 'code',
           lang: 'spock',
-          caption: 'Universal behavioral quantification catches adversarial hidden schedules and stutter changes',
-          code: `struct State { x: Int }
-
-impl State {
-    action init() -> State { State { x: 0 } }
-    action step(self) -> State {
-        require self.x < 2;
-        State { x: self.x + 1 }
-    }
-    action next(self) -> State { self.step() }
-}
-
-// Holds across every possible evolution of hidden h, under weak fairness:
-fn reaches_two_conditionally() -> Temporal {
-    forall_var h: Bool {
-        always(fn(s: State) { h }) ==> eventually(fn(s: State) { s.x == 2 && h })
-    }
-}
-
-// Caught even on a visible stutter: an adversary can flip h while s.x stays fixed!
-fn stutter_adversary() -> Temporal {
+          caption: 'Append to choice.spock: can every hidden Boolean stay unchanged?',
+          code: `fn every_history_is_constant() -> Temporal {
     forall_var h: Bool {
         always(fn(s: State, next: State) { after(h) == h })
     }
 }
 
-model fair_forall {
-    init = State::init;
-    next = State::next;
-    deadlock = false;
-    fairness = [weakly_fair(State::step)];
-    properties = [reaches_two_conditionally];
+model hidden_changes {
+    ..refinement;
+    properties = [every_history_is_constant];
 }`,
         },
         {
           kind: 'p',
-          text: 'Spock lowers `forall_var x: T { F }` to an exact **`S × T` product graph** (explicitly including hidden transitions during visible stutters) and verifies it with the existing safety BFS and Büchi liveness engine across both Cranelift JIT and VM backends.',
+          text: 'Run `spock check choice.spock --model hidden_changes`. This one fails, as it should: a hidden Boolean is allowed to flip, even while the visible state stays still. Writing `exists_var` instead would pass, because a constant hidden history does exist. That “some history” versus “every history” distinction is useful when modeling an unseen scheduler or checking that a claim does not rely on a convenient hidden choice.',
         },
       ],
     },
     {
       id: 'smt-migrate-editors',
-      heading: 'Native SMT proofs, TLA+ roundtrip migration, and editor support',
+      heading: 'Choose the right check for the question',
       blocks: [
         {
           kind: 'p',
-          text: 'RFD0027 ships end-to-end across the entire Spock toolchain on day one — not just the explicit-state engine:',
+          text: 'These operators work in the CPU explicit-state checker, on both the native compiled backend and the VM. That includes safety checks and general linear-time temporal properties: claims about what can happen along a run, including eventual progress. Hidden variables need **finite, enumerable domains**, such as `Bool`, a bounded integer range, or `Val = {red, blue}`.',
         },
         {
-          kind: 'bullets',
-          items: [
-            '*Native SMT (`spock prove` & `spock check --symbolic`):* `spock_smt` encodes `guarantees` (1 Boolean per step), `forall_var`, and belief-set `exists_var` / `refines ... hiding` for both bounded symbolic checking (returning exact shortest counterexample depths) and unbounded inductive `spock prove` — tested identically on Spock’s built-in pure-Rust `Native` solver and external `Z3`.',
-            '*Two-way TLA+ migration (`spock migrate`):* imports TLA+ `-+->`, `\\EE`, and `\\AA` (including primed hidden variables and `UNCHANGED` clauses) straight into `guarantees(...)`, `exists_var`, `forall_var`, and `after(x)`, and exports `.spock` specs using those operators cleanly back to TLA+ (`.tla`) with full roundtrip validation.',
-            '*Tree-sitter, Neovim, and VS Code highlighting:* `editors/tree-sitter-spock`, `editors/spock.nvim`, and `editors/vscode-spock` highlight `guarantees`, `exists_var`, `forall_var`, `after`, and `refines ... hiding` cleanly, with matching folds, indents, and locals queries.',
-          ],
+          kind: 'p',
+          text: 'Symbolic checking has a narrower scope. **`spock check --symbolic`** supports the safety forms of these operators. **`spock prove`** supports safety `guarantees` and `forall_var`, but not `exists_var` or `refines ... hiding`: use bounded symbolic checking or explicit checking for those. The built-in solver works without an external install; Z3 remains available for an independent check.',
         },
         {
           kind: 'code',
           lang: 'terminal',
-          caption: 'Check, prove, symbolically test, and roundtrip-migrate RFD0027 properties',
-          code: `$ spock check spec/handshake.spock
-$ spock prove spec/handshake.spock --model unbounded
-$ spock check spec/prophecy.spock --symbolic --depth 6
-
-# Import existing TLA+ specs using -+->, \\EE, or \\AA and export cleanly back
-$ spock migrate HandshakeAG.tla HandshakeAG.cfg -o handshake_ag.spock
-$ spock migrate handshake_ag.spock --to tla -o HandshakeAG_out.tla`,
+          caption: 'Search for a bounded refinement bug, or prove the safety contract',
+          code: `$ spock check choice.spock --model refinement --symbolic --depth 6
+$ spock prove promises.spock --model contract`,
+        },
+        {
+          kind: 'p',
+          text: 'The first command looks for a mismatch within six steps; it is not an unbounded proof. The second finds the deliberate simultaneous-failure bug from our first example. SMT support requires these operators at the top level, under conjunction, or under `all`; it does not cover arbitrary nesting or liveness bodies. For explicit checks, symmetry reductions and state views are not supported with these operators, nor are branching-time, probability, or past-time formulas inside them.',
+        },
+        {
+          kind: 'p',
+          text: 'Bringing an existing spec along? **`spock migrate`** imports and exports TLA+ `-+->`, `\\EE`, and `\\AA`, including next-state references to hidden variables. Tree-sitter, Neovim, and VS Code understand the new syntax too.',
+        },
+        {
+          kind: 'code',
+          lang: 'terminal',
+          caption: 'Move a TLA+ model into Spock and export it back',
+          code: `$ spock migrate Handshake.tla Handshake.cfg -o handshake.spock
+$ spock migrate handshake.spock --to tla -o Handshake_out.tla`,
         },
       ],
     },
     {
       id: 'lean-proofs',
-      heading: '74 Lean 4 theorems proving Phase 1 & Phase 2 sound and complete',
+      heading: 'A stronger foundation for the new checks',
       blocks: [
         {
           kind: 'p',
-          text: 'Every semantic law and engine construction behind RFD0027 is formally mechanized in [`formal/TypedTLA/TypedTLA/TemporalOps.lean`](https://github.com/leostera/spock/blob/main/formal/TypedTLA/TypedTLA/TemporalOps.lean) — **4,171 lines**, **74 theorems**, **`0 sorry`**, zero Mathlib, and zero custom axioms (bringing Typed TLA’s full Lean 4 formalization past **25,300 lines** across 33 files):',
+          text: 'A checker should earn your trust, especially when a hidden choice might accidentally hide a bug. The semantics and core checking constructions behind this release are backed by **74 Lean 4 theorems**, with no unfinished proofs (`0 sorry`) or custom axioms, in [TypedTLA/TemporalOps.lean](https://github.com/leostera/spock/blob/v0.20.0/formal/TypedTLA/TypedTLA/TemporalOps.lean).',
         },
         {
-          kind: 'table',
-          caption: 'Key mechanized theorems in TypedTLA/TemporalOps.lean (74 theorems, 0 sorry)',
-          headers: ['Area', 'Representative theorems', 'What it guarantees'],
-          rows: [
-            [
-              'Abadi–Lamport semantics',
-              'guarantees_isSafety, guarantees_eq_closures, guarantees_composition, guarantees_strict_vs_imp_witness',
-              'guarantees(F, G) is always safety, depends only on C(F)/C(G), supports sound circular composition, and strictly separates from F ==> G',
-            ],
-            [
-              'Phase 1 safety engines',
-              'safety_guarantees_iff_monitor, konig_lemma, safety_existsVar_iff_belief_nonempty, prophecy_existsVar_witness, forallVar_iff_product',
-              '1-bit env_ok monitor, stuttering-closed BitSet<T> belief-set tracking (history/prophecy/stuttering), and S × T product graph are sound and complete',
-            ],
-            [
-              'Phase 2 general LTL guarantees',
-              'live_prune_preserves_language, safetyClosureAut_accepts_iff, guarantees_general_ltl_bfs_iff',
-              'Live-state pruning and NFA→DFA safety-closure powerset tracking decide arbitrary LTL guarantees(F, G) exactly',
-            ],
-            [
-              'Phase 2 liveness exists_var',
-              'projNba_accepts_iff_exists_witness, gba_scc_degen_preserves_language, miyano_hayashi_weak_complement_iff, kv_ranking_sound, kv_ranking_complete_tight',
-              'NBA projection, per-SCC multi-acceptance degeneralization, Miyano–Hayashi weak complementation, and tight 2m Kupferman–Vardi rank complementation are exact',
-            ],
-          ],
+          kind: 'p',
+          text: 'They establish why the contract catches simultaneous failures, why tracking the remaining possible hidden values is exact for safety, and why the liveness constructions preserve the meaning of the property. These are proofs of the mathematical constructions, not a claim that every line of the Rust implementation is verified. The design and implementation details live in [RFD0027](https://github.com/leostera/spock/blob/v0.20.0/docs/rfds/RFD0027-temporal-exists-and-guarantees.md).',
         },
       ],
     },
     {
       id: 'soundness-wave',
-      heading: 'Soundness hardening across COI, POR, fairness, and migration (#81–#89)',
+      heading: 'Make a passing check more dependable',
       blocks: [
         {
           kind: 'p',
-          text: 'Huge thanks to **Josh Vera** ([@joshvera](https://github.com/joshvera)) for filing nine razor-sharp soundness issues (**#81–#89**) that caught subtle edge cases across our static reductions, fairness lowering, and TLA+ migrator. Every issue is fixed in 0.20.0 with dedicated regression suites verifying `exact == coi == por == (coi + por)` across both Cranelift JIT and VM backends:',
+          text: 'A big thank-you to **Josh Vera** ([@joshvera](https://github.com/joshvera)) for reporting nine careful soundness issues, **#81–#89**. All nine are fixed in 0.20.0. They address cases where an optimization, a variable’s scope, or an imported assumption could change what Spock checks:',
         },
         {
           kind: 'bullets',
           items: [
-            '*COI & POR soundness (#81, #82, #83, #84):* eliminated `i64::MIN` `.abs()` panics in COI/POR range analysis (#81); stopped assuming unchecked `Range`-typed function parameters and temporary struct fields are bounded small integers so integer overflows are never missed (#82); kept dead fields of unyielded `State` literals live whenever evaluating them can error (#83); and pinned all state fields whenever whole `State` values are observed via equality, `Map` keys, or `Set` membership (#84).',
-            '*Fairness & temporal quantifier scoping (#85, #86):* closure parameters inside `weakly_fair`, `strongly_fair`, and temporal predicates now properly shadow outer quantifier binders of the same name (#85), and quantifier scopes are cleanly restored so binders never leak to sibling fairness clauses or clobber nested outer bindings (#86).',
-            '*TLA+ migration soundness (#87, #88, #89):* `spock migrate` preserves extra singleton values in `Range \\cup {n}` unions such as `Seats \\cup {Count}` instead of narrowing them away (#87), keeps predicates that serve as both `Init` and `INVARIANT` in the checked invariants list (#88), and retains `TypeOK` whenever inferred Spock field types are wider than the TLA+ domain (#89).',
+            '**Optimizations must not erase bugs (#81–#84).** Cone-of-influence and partial-order reductions skip irrelevant state and redundant work. These fixes keep arithmetic errors and whole-state observations visible, stop treating unchecked range annotations as guarantees, and avoid an `i64::MIN` analysis panic.',
+            '**A local name must mean the right thing (#85–#86).** Parameters inside fairness and temporal predicates now correctly shadow outer variables, and quantifier bindings no longer leak into neighboring clauses.',
+            '**Imports must preserve the original checks (#87–#89).** TLA+ migration keeps extra values in range unions, retains predicates used as both initialization and invariants, and preserves `TypeOK` when Spock’s inferred field types alone would admit more values than the original spec.',
           ],
+        },
+        {
+          kind: 'p',
+          text: 'Regression tests compare unreduced checking with each reduction enabled, on both compiled and VM backends. If you use these reductions or import TLA+ models, upgrade and rerun your checks; re-import affected models so the migration fixes reach your `.spock` files too.',
         },
       ],
     },
@@ -307,7 +281,7 @@ $ spock migrate handshake_ag.spock --to tla -o HandshakeAG_out.tla`,
       blocks: [
         {
           kind: 'p',
-          text: 'Upgrade directly from 0.19.0 with `spock upgrade`, or install via the shell installer, Cargo, or npm:',
+          text: 'From 0.19.0 or newer, upgrade in place with `spock upgrade`. You can also use the installer, Cargo, or npm:',
         },
         {
           kind: 'code',
@@ -327,10 +301,10 @@ $ npm install -D spock-cli@0.20.0`,
         {
           kind: 'links',
           items: [
-            { label: 'Compare Spock vs TLA+ & TLC', href: '/compare/tla' },
-            { label: 'Explore all Spock logics on /features', href: '/features' },
-            { label: 'Read the Lean 4 papers & proofs on /research', href: '/research' },
-            { label: 'Browse v0.20.0 on GitHub', href: 'https://github.com/leostera/spock/releases/tag/v0.20.0' },
+            { label: 'Install & workflow guide', href: '/install.md' },
+            { label: 'More language features', href: '/features' },
+            { label: 'Papers & proofs', href: '/research' },
+            { label: 'Full v0.20.0 release', href: 'https://github.com/leostera/spock/releases/tag/v0.20.0' },
           ],
         },
       ],
