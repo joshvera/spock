@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{Emitter, Scope, collect_referenced_ops, flatten_cart_prod};
-use crate::action::{free_idents, primed_refs, subst_expr};
+use crate::action::{free_idents, image_as_record_set, primed_refs, subst_expr};
 use crate::ast::*;
 use crate::cfg::{AssignKind, CfgVal};
 use crate::infer::{Ty, is_type_invariant_name, split_conjuncts, to_snake};
@@ -553,54 +553,11 @@ impl<'a> Emitter<'a> {
                 Some(all)
             }
             ExprKind::SetMap { .. } => {
-                let records = self.image_as_record_set(&set)?;
+                let records = image_as_record_set(&set, |e| self.resolve_set(e))?;
                 self.record_member(fields, tag, &records, scope)
             }
             _ => None,
         }
-    }
-
-    /// `{[f |-> x, g |-> e] : x \in S}` as `[f : S, g : {e}]`, when each bound name is the whole value
-    /// of one field and appears nowhere else.
-    fn image_as_record_set(&self, set: &Expr) -> Option<Expr> {
-        let ExprKind::SetMap { expr, bounds } = &set.kind else {
-            return None;
-        };
-        let record = self.resolve_set(expr);
-        let ExprKind::RecordLit(fields) = &record.kind else {
-            return None;
-        };
-        let mut domains = HashMap::new();
-        for b in bounds {
-            for p in &b.pats {
-                let BoundPat::Ident(x) = p else { return None };
-                domains.insert(x.as_str(), &b.domain);
-            }
-        }
-        let mut sets = Vec::new();
-        for (field, value) in fields {
-            let field_set = match &value.kind {
-                ExprKind::Ident(x) if domains.contains_key(x.as_str()) => {
-                    domains.remove(x.as_str())?.clone()
-                }
-                _ => {
-                    let mut names = HashSet::new();
-                    free_idents(value, &mut names);
-                    if bounds
-                        .iter()
-                        .flat_map(|b| &b.pats)
-                        .flat_map(BoundPat::names)
-                        .any(|x| names.contains(x))
-                    {
-                        return None;
-                    }
-                    Expr::new(ExprKind::SetLit(vec![value.clone()]), value.span)
-                }
-            };
-            sets.push((field.clone(), field_set));
-        }
-        // An unused bound name could range over an empty set.
-        domains.is_empty().then(|| Expr::new(ExprKind::RecordSet(sets), set.span))
     }
 
     /// Split a set into whether it holds a `None` constant, and the rest of it.
