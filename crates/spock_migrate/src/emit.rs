@@ -1711,12 +1711,8 @@ impl<'a> Emitter<'a> {
             if choice_refs.contains(&v)
                 && let Some(rhs) = assigns.get(&v)
             {
-                let mut rhs_refs = HashSet::new();
-                free_idents(rhs, &mut rhs_refs);
-                if rhs_refs
-                    .iter()
-                    .all(|r| !self.var_set.contains(r.as_str()) || hoisted_assigns.contains(r))
-                {
+                let rhs_vars = self.transitive_var_deps(rhs);
+                if rhs_vars.iter().all(|r| hoisted_assigns.contains(r)) {
                     let sname = self.var_names[&v].clone();
                     let vty = self.env.vars.get(&v).cloned();
                     let val_s = self.emit_expr(rhs, &scope, vty.as_ref());
@@ -1778,11 +1774,6 @@ impl<'a> Emitter<'a> {
         for rhs in assigns.values() {
             free_idents(rhs, &mut assign_rhs_refs);
         }
-        if self.opts.optimize {
-            for g in &guards {
-                free_idents(g, &mut assign_rhs_refs);
-            }
-        }
         // Transitively expand helper defs (e.g. `ChooseFreeNode` -> `IsFree` -> `isLeaf`, `keysOf` in btree)
         // so state vars read by init helpers are hoisted into local bindings first!
         let mut ar_q: Vec<String> = assign_rhs_refs.iter().cloned().collect();
@@ -1804,13 +1795,11 @@ impl<'a> Emitter<'a> {
                     continue;
                 }
                 if let Some(rhs) = assigns.get(v) {
-                    let mut rhs_refs = HashSet::new();
-                    free_idents(rhs, &mut rhs_refs);
-                    if rhs_refs.iter().all(|r| {
-                        !self.var_set.contains(r.as_str())
-                            || hoisted_assigns.contains(r)
-                            || scope.locals.contains_key(r)
-                    }) {
+                    let rhs_vars = self.transitive_var_deps(rhs);
+                    if rhs_vars
+                        .iter()
+                        .all(|r| hoisted_assigns.contains(r) || scope.locals.contains_key(r))
+                    {
                         let sname = self.var_names[v].clone();
                         let vty = self.env.vars.get(v).cloned();
                         let val_s = self.emit_expr(rhs, &scope, vty.as_ref());
@@ -1852,6 +1841,119 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        // When `post_state_guards` is non-empty and optimization is enabled, plan binding all
+        // remaining unhoisted `assigns` right here (after non-post-state guards, at the exact
+        // evaluation point where `let init_state = State { ... }` would otherwise run) so we
+        // preserve observable evaluation order/errors while avoiding interning `State` before
+        // filtering. Only commit to the bindings if helper synthesis succeeds.
+        let mut post_bind_order: Vec<String> = Vec::new();
+        let post_guard_scope = if !post_state_guards.is_empty() && self.opts.optimize {
+            let mut planned_scope = scope.clone();
+            let mut planned_bound: HashSet<String> = hoisted_assigns.clone();
+            let remaining_count = self
+                .module
+                .variables
+                .iter()
+                .filter(|v| {
+                    !self.split_vars.contains_key(*v)
+                        && !hoisted_assigns.contains(*v)
+                        && assigns.contains_key(*v)
+                })
+                .count();
+            for _ in 0..remaining_count {
+                let mut progressed = false;
+                for v in &self.module.variables {
+                    if self.split_vars.contains_key(v)
+                        || planned_bound.contains(v)
+                        || !assigns.contains_key(v)
+                    {
+                        continue;
+                    }
+                    let rhs = &assigns[v];
+                    let rhs_vars = self.transitive_var_deps(rhs);
+                    if rhs_vars
+                        .iter()
+                        .all(|r| planned_bound.contains(r) || planned_scope.locals.contains_key(r))
+                    {
+                        let sname = self.var_names[v].clone();
+                        planned_scope.locals.insert(v.clone(), sname);
+                        if let Some(t) = self.env.vars.get(v).cloned() {
+                            planned_scope.local_tys.insert(v.clone(), t);
+                        }
+                        planned_bound.insert(v.clone());
+                        post_bind_order.push(v.clone());
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            if post_bind_order.len() == remaining_count {
+                self.try_prepare_init_state_helpers(&post_state_guards, &planned_scope)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(guard_scope) = post_guard_scope {
+            for v in &post_bind_order {
+                let rhs = &assigns[v];
+                let sname = self.var_names[v].clone();
+                let vty = self.env.vars.get(v).cloned();
+                let val_s = self.emit_expr(rhs, &scope, vty.as_ref());
+                let ty_ann = vty
+                    .as_ref()
+                    .filter(|t| !matches!(t, Ty::Unknown(_)))
+                    .map(|t| format!(": {}", t.render()))
+                    .unwrap_or_default();
+                body_lines.push(format!("let {sname}{ty_ann} = {val_s};"));
+                scope.locals.insert(v.clone(), sname);
+                if let Some(t) = vty {
+                    scope.local_tys.insert(v.clone(), t);
+                }
+                hoisted_assigns.insert(v.clone());
+            }
+            for g in post_state_guards {
+                let gs = self.emit_expr(g, &guard_scope, Some(&Ty::Bool));
+                body_lines.push(format!("require {gs};"));
+            }
+            let fields = self.emit_init_state_fields(&assigns, &choices, &hoisted_assigns, &scope);
+            body_lines.push(format!("State {{ {} }}", fields.join(", ")));
+        } else {
+            let fields = self.emit_init_state_fields(&assigns, &choices, &hoisted_assigns, &scope);
+            if post_state_guards.is_empty() {
+                body_lines.push(format!("State {{ {} }}", fields.join(", ")));
+            } else {
+                body_lines.push(format!("let init_state = State {{ {} }};", fields.join(", ")));
+                let post_scope = Scope::new(true);
+                for g in post_state_guards {
+                    let gs = self
+                        .emit_expr(g, &post_scope, Some(&Ty::Bool))
+                        .replace("self.", "init_state.");
+                    body_lines.push(format!("require {gs};"));
+                }
+                body_lines.push("init_state".to_string());
+            }
+        }
+
+        let joined = body_lines.join("\n");
+        if any_wrappers.is_empty() {
+            joined
+        } else {
+            format!("any {} {{\n{joined}\n}}", any_wrappers.join(", "))
+        }
+    }
+
+    fn emit_init_state_fields(
+        &mut self,
+        assigns: &BTreeMap<String, Expr>,
+        choices: &[(String, Expr)],
+        hoisted_assigns: &HashSet<String>,
+        scope: &Scope,
+    ) -> Vec<String> {
         let mut fields = Vec::new();
         for v in &self.module.variables {
             if let Some(sv) = self.split_vars.get(v) {
@@ -1868,7 +1970,7 @@ impl<'a> Emitter<'a> {
                     fields.push(sname);
                 } else if let Some(rhs) = assigns.get(v) {
                     let expected = self.env.vars.get(v);
-                    let val = self.emit_expr(rhs, &scope, expected);
+                    let val = self.emit_expr(rhs, scope, expected);
                     if val == sname {
                         fields.push(sname);
                     } else {
@@ -1882,33 +1984,29 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        if post_state_guards.is_empty() {
-            body_lines.push(format!("State {{ {} }}", fields.join(", ")));
-        } else if let Some(guard_scope) =
-            self.try_prepare_init_state_helpers(&post_state_guards, &scope)
-        {
-            for g in post_state_guards {
-                let gs = self.emit_expr(g, &guard_scope, Some(&Ty::Bool));
-                body_lines.push(format!("require {gs};"));
-            }
-            body_lines.push(format!("State {{ {} }}", fields.join(", ")));
-        } else {
-            body_lines.push(format!("let init_state = State {{ {} }};", fields.join(", ")));
-            let post_scope = Scope::new(true);
-            for g in post_state_guards {
-                let gs =
-                    self.emit_expr(g, &post_scope, Some(&Ty::Bool)).replace("self.", "init_state.");
-                body_lines.push(format!("require {gs};"));
-            }
-            body_lines.push("init_state".to_string());
-        }
+        fields
+    }
 
-        let joined = body_lines.join("\n");
-        if any_wrappers.is_empty() {
-            joined
-        } else {
-            format!("any {} {{\n{joined}\n}}", any_wrappers.join(", "))
+    fn transitive_var_deps(&self, expr: &Expr) -> HashSet<String> {
+        let mut seen = HashSet::new();
+        free_idents(expr, &mut seen);
+        let mut q: Vec<String> = seen.iter().cloned().collect();
+        let mut vars = HashSet::new();
+        while let Some(name) = q.pop() {
+            if self.var_set.contains(name.as_str()) {
+                vars.insert(name);
+            } else if let Some(&d) = self.defs.get(name.as_str()) {
+                let param_names: HashSet<&str> = d.params.iter().map(|p| p.name.as_str()).collect();
+                let mut sub = HashSet::new();
+                free_idents(&d.body, &mut sub);
+                for s in sub {
+                    if !param_names.contains(s.as_str()) && seen.insert(s.clone()) {
+                        q.push(s);
+                    }
+                }
+            }
         }
+        vars
     }
 
     /// Synthesize top-level field-passing helpers for state predicates called from `init` so
@@ -1935,7 +2033,7 @@ impl<'a> Emitter<'a> {
         let mut root_vars: HashSet<String> = HashSet::new();
 
         for g in post_state_guards {
-            if expr_has_enabled(g) || expr_has_prime(g) || expr_has_module_ref(g) {
+            if expr_has_enabled(g) || expr_has_prime_deep(g) || expr_has_module_ref(g) {
                 return None;
             }
             let mut ids = HashSet::new();
@@ -1972,7 +2070,7 @@ impl<'a> Emitter<'a> {
                 || ty_has_unknown(&sig.ret)
                 || sig.params.iter().any(|(_, t)| ty_has_unknown(t))
                 || expr_has_enabled(&def.body)
-                || expr_has_prime(&def.body)
+                || expr_has_prime_deep(&def.body)
                 || expr_has_module_ref(&def.body)
             {
                 return None;
@@ -7123,7 +7221,7 @@ impl<'a> Emitter<'a> {
                     let pred = match &args[1].kind {
                         ExprKind::Lambda { params, body } if params.len() == 1 => {
                             let mut lscope = scope.clone();
-                            let pname = to_snake(&params[0]);
+                            let pname = fresh_local_name(&params[0], &lscope);
                             lscope.locals.insert(params[0].clone(), pname.clone());
                             lscope.local_tys.insert(params[0].clone(), elem_ty.clone());
                             let b = self.emit_expr(body, &lscope, Some(&Ty::Bool));
@@ -9126,7 +9224,10 @@ fn replace_standalone_self(src: &str) -> String {
 
 fn fresh_local_name(raw: &str, scope: &Scope) -> String {
     let base = to_snake(raw);
-    let collides = |cand: &str| scope.locals.iter().any(|(k, v)| k != raw && v == cand);
+    let collides = |cand: &str| {
+        scope.locals.iter().any(|(k, v)| k != raw && v == cand)
+            || scope.state_var_locals.values().any(|v| v == cand)
+    };
     if !collides(&base) {
         return base;
     }
@@ -9652,6 +9753,22 @@ fn visit_expr_children(expr: &Expr, f: &mut impl FnMut(&Expr)) {
     }
 }
 
+fn expr_has_prime_deep(expr: &Expr) -> bool {
+    if matches!(
+        expr.kind,
+        ExprKind::Postfix(PostfixOp::Prime, _) | ExprKind::Prefix(PrefixOp::Unchanged, _)
+    ) {
+        return true;
+    }
+    let mut found = false;
+    visit_expr_children(expr, &mut |child| {
+        if !found && expr_has_prime_deep(child) {
+            found = true;
+        }
+    });
+    found
+}
+
 fn expr_has_enabled(expr: &Expr) -> bool {
     if matches!(expr.kind, ExprKind::Prefix(PrefixOp::Enabled, _)) {
         return true;
@@ -9741,4 +9858,51 @@ fn collect_bound_ident_names(expr: &Expr, out: &mut HashSet<String>) {
         _ => {}
     }
     visit_expr_children(expr, &mut |child| collect_bound_ident_names(child, out));
+}
+
+#[cfg(test)]
+mod init_helper_unit_tests {
+    use super::*;
+
+    #[test]
+    fn expr_has_prime_deep_detects_prime_in_except_index_and_module_ref_detected() {
+        let sp = Span::default();
+        let primed_idx = Expr::new(
+            ExprKind::Postfix(PostfixOp::Prime, Box::new(Expr::new(ExprKind::Ident("i".into()), sp))),
+            sp,
+        );
+        let except_with_primed_idx = Expr::new(
+            ExprKind::Except {
+                base: Box::new(Expr::new(ExprKind::Ident("f".into()), sp)),
+                updates: vec![ExceptUpdate {
+                    path: vec![ExceptStep::Index(vec![primed_idx])],
+                    value: Expr::new(ExprKind::Int(1), sp),
+                }],
+            },
+            sp,
+        );
+        assert!(expr_has_prime_deep(&except_with_primed_idx));
+
+        let unprimed_except = Expr::new(
+            ExprKind::Except {
+                base: Box::new(Expr::new(ExprKind::Ident("f".into()), sp)),
+                updates: vec![ExceptUpdate {
+                    path: vec![ExceptStep::Index(vec![Expr::new(ExprKind::Ident("i".into()), sp)])],
+                    value: Expr::new(ExprKind::Int(1), sp),
+                }],
+            },
+            sp,
+        );
+        assert!(!expr_has_prime_deep(&unprimed_except));
+
+        let mod_ref = Expr::new(
+            ExprKind::ModuleRef {
+                prefix: vec!["M".into()],
+                op: Box::new(Expr::new(ExprKind::Ident("Inv".into()), sp)),
+            },
+            sp,
+        );
+        assert!(expr_has_module_ref(&mod_ref));
+        assert!(!expr_has_module_ref(&unprimed_except));
+    }
 }
