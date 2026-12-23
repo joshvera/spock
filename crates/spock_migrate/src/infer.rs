@@ -1514,6 +1514,7 @@ fn infer_layout(
     // A widened field can reach an enclosing record and its consumers
     // several passes after the pass-1 reset. Keep the ordinary bound when
     // there are no widened sums to propagate.
+    let mut inferred_tags = HashSet::new();
     for pass in 0..8 {
         if pass >= 5 && solver.field_supersets.is_empty() {
             break;
@@ -1584,7 +1585,13 @@ fn infer_layout(
         let mut struct_sum_upgrades = BTreeMap::new();
         if (pass == 0 || pass == 1) && !solver.struct_clashes.is_empty() {
             let clashes = std::mem::take(&mut solver.struct_clashes);
-            if synthesize_tagged_enums_from_clashes(module, &clashes, &mut env, &solver) {
+            if synthesize_tagged_enums_from_clashes(
+                module,
+                &clashes,
+                &mut env,
+                &solver,
+                &mut inferred_tags,
+            ) {
                 reset_needed = true;
             } else {
                 // A message queue can receive more than two record shapes. Gather
@@ -1733,6 +1740,28 @@ fn infer_layout(
             widen_inferred_numbers(&mut final_ty, &env.aliases);
         }
         env.vars.insert(v, final_ty);
+    }
+
+    // A checked membership on x cannot constrain y just because their
+    // constructors share a synthesized tag. Keep the original membership
+    // expression and its finite generators, widening only inferred storage.
+    inferred_tags.retain(|tag| {
+        env.vars.iter().any(|(name, ty)| {
+            !env.typeok_covered_vars.contains(name) && matches!(ty, Ty::TaggedEnum(t) if t == tag)
+        })
+    });
+    for tag in &inferred_tags {
+        if let Some(te) = env.tagged_enums.get(tag) {
+            for variant in &te.variants {
+                for (_, field) in &variant.fields {
+                    mark_inferred_payload(
+                        &solver.resolve(field),
+                        &env,
+                        &mut solver.literal_structs,
+                    );
+                }
+            }
+        }
     }
 
     let const_names: Vec<_> = env.consts.keys().cloned().collect();
@@ -1964,6 +1993,8 @@ fn infer_layout(
             }
             ty
         };
+        let widen_constructor = matches!(&ret, Ty::TaggedEnum(n) if inferred_tags.contains(n))
+            && matches!(def.body.kind, ExprKind::RecordLit(_));
         let mut signature_diags = Vec::new();
         let params = params
             .into_iter()
@@ -1974,6 +2005,9 @@ fn infer_layout(
                     &format!("param {n} of {}", def.name),
                     &mut signature_diags,
                 );
+                if widen_constructor {
+                    widen_inferred_numbers(&mut ft, &env.aliases);
+                }
                 // Unification prefers Nat for state-domain inference. A helper
                 // must also accept every signed value supplied by its callers.
                 if ft == Ty::Nat
@@ -2122,6 +2156,25 @@ fn widen_inferred_numbers(ty: &mut Ty, aliases: &BTreeMap<String, Ty>) {
                 widen_inferred_numbers(field, aliases);
             }
         }
+        _ => {}
+    }
+}
+
+fn mark_inferred_payload(ty: &Ty, env: &TypeEnv, seen: &mut HashSet<String>) {
+    match ty {
+        Ty::Struct(name)
+            if !env.set_def_types.values().any(|t| t == ty) && seen.insert(name.clone()) =>
+        {
+            if let Some(record) = env.structs.get(name) {
+                for (_, field) in &record.fields {
+                    mark_inferred_payload(field, env, seen);
+                }
+            }
+        }
+        Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) | Ty::Map(_, t) => {
+            mark_inferred_payload(t, env, seen)
+        }
+        Ty::Tuple(parts) => parts.iter().for_each(|t| mark_inferred_payload(t, env, seen)),
         _ => {}
     }
 }
@@ -9175,6 +9228,7 @@ fn synthesize_tagged_enums_from_clashes(
     clashes: &[(String, String)],
     env: &mut TypeEnv,
     solver: &Solver,
+    inferred_tags: &mut HashSet<String>,
 ) -> bool {
     let mut rec_tags: HashMap<(Vec<String>, String), BTreeSet<String>> = HashMap::new();
     fn walk_rec_lits(e: &Expr, out: &mut HashMap<(Vec<String>, String), BTreeSet<String>>) {
@@ -9434,6 +9488,7 @@ fn synthesize_tagged_enums_from_clashes(
                 promote(field, &comp, &tname);
             }
         }
+        inferred_tags.insert(tname.clone());
         env.tagged_enums.insert(tname.clone(), TaggedEnumDef { name: tname, tag_field, variants });
         for sn in &comp {
             env.structs.remove(sn);

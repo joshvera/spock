@@ -192,3 +192,48 @@ fn a_record_used_only_as_an_unchecked_hint_needs_no_wider_declaration() {
     assert_eq!(report.outcome, Outcome::Ok, "{code}");
     assert_eq!(report.distinct, 2, "{code}");
 }
+
+#[test]
+fn migrate_widens_nested_struct_payload_when_tagged_enum_leaks() {
+    let tla = r#"
+---- MODULE NestedRecordPayloadLeak ----
+EXTENDS Naturals
+Ack == [type |-> "ack"]
+Req(c) == [type |-> "req", data |-> [clock |-> c]]
+Message == {Ack} \cup [type : {"req"}, data : [clock : 1..3]]
+VARIABLES x, y
+vars == <<x, y>>
+TypeOK == x \in Message
+Init == x = Req(1) /\ y = Req(5)
+Next == UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(
+        report.outcome,
+        Outcome::Ok,
+        "unconstrained y = Req(5) with nested record payload must pass:\n{code}"
+    );
+    assert_eq!(report.distinct, 1, "{code}");
+    assert!(
+        code.contains("State::type_ok"),
+        "TypeOK must still be checked for x when nested struct payload is widened:\n{code}"
+    );
+
+    // Negative control: constrained x = Req(5) must still fail TypeOK.
+    let (bad_code, bad_report) = migrate_and_check(&tla.replace("x = Req(1)", "x = Req(5)"), cfg);
+    assert!(
+        matches!(&bad_report.outcome, Outcome::InvariantViolated { name, .. } if name == "State::type_ok"),
+        "constrained x = Req(5) must still fail TypeOK: {:?}\n{bad_code}",
+        bad_report.outcome
+    );
+    assert!(code.contains("fn req(c: Int)"), "{code}");
+
+    // The generator still offers exactly Ack and the three allowed requests.
+    let init = tla.replace("x = Req(1)", r"x \in Message");
+    let (code, report) = migrate_and_check(&init, cfg);
+    assert_eq!(report.outcome, Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 4, "{code}");
+}
