@@ -7,7 +7,7 @@
 
 mod common;
 
-use spock_engine::{Backend, Options, Outcome, Report, Value, check_on};
+use spock_engine::{Backend, Options, Outcome, Report, Value, check_arms, check_on};
 
 use common::load;
 
@@ -719,4 +719,58 @@ fn unordered_sequence_elements_parity_and_negative_control() {
         panic!("expected invariant violation, got {:?}", r.outcome);
     };
     assert_eq!((name.as_str(), trace.len()), ("State::holds", 2));
+}
+
+#[test]
+fn unordered_sequence_elements_check_arms_preserves_set_order() {
+    // Canonical set order for `[2, 0].elements()` visits 0 then 2, so the `exists` body
+    // executes both the `else` arm (x == 0) and the `then` arm (x == 2). Direct sequence
+    // order would visit 2 first and short-circuit before hitting the `else` arm.
+    let source = r#"
+        struct State { q: Seq<Int>, seen: Bool }
+        impl State {
+            action init() -> State { State { q: [2, 0], seen: false } }
+            action next(self) -> State {
+                Self { ..self, seen: exists x in self.q.elements() {
+                    if x == 2 { true } else { x == 1 }
+                } }
+            }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let program = load(source, "m");
+    let base = Options { workers: 1, progress: false, ..Options::exact() };
+    let (report_on, arms_on) = check_arms(&program, &Options { rewrites: true, ..base });
+    let (report_off, arms_off) = check_arms(&program, &Options { rewrites: false, ..base });
+
+    assert_eq!(report_on.outcome, Outcome::Ok);
+    assert_eq!(report_off.outcome, Outcome::Ok);
+    assert_eq!(arms_on, arms_off, "check_arms hit flags disagreed between rewrites=true and false");
+    assert_eq!(arms_on.len(), 2, "expected both arms of the `if` expression");
+    assert!(
+        arms_on.iter().all(|&(_, hit)| hit),
+        "expected both arms to be hit in canonical set order, got {arms_on:?}"
+    );
+}
+
+#[test]
+fn unordered_sequence_elements_membership_evaluates_probe_before_sequence() {
+    // Both the membership probe (`10 / 0`, division by zero) and the sequence (`self.q.tail()`
+    // on `[]`, empty sequence) fail with distinct errors. Probe evaluation must take precedence
+    // across all `{rewrites=true, false} x {JIT, VM}` modes.
+    let source = r#"
+        struct State { q: Seq<Int>, done: Bool }
+        impl State {
+            action init() -> State { State { q: [], done: false } }
+            action next(self) -> State { require !self.done; Self { ..self, done: true } }
+            fn holds(self) -> Bool { !self.done || ((10 / 0) in self.q.tail().elements()) }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::holds]; deadlock = false; }
+    "#;
+    let r = assert_rewrites_agree(source, "m", 10);
+    assert!(
+        matches!(r.outcome, Outcome::Error { ref message, .. } if message.contains("division by zero")),
+        "expected probe's division-by-zero error to take precedence, got {:?}",
+        r.outcome
+    );
 }

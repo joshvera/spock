@@ -4767,9 +4767,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             return inner(self, scope);
         };
         // Walk a sequence directly instead of building `seq.elements()` when neither the body
-        // nor any remaining binder domain can fail (sequence order differs from canonical set
-        // order, and duplicates are harmless for order- and duplicate-invariant consumers).
+        // nor any remaining binder domain can fail, and arm recording is off (sequence order
+        // differs from canonical set order, which can change short-circuit arm hits under
+        // `check_arms`, while duplicates are harmless for order- and duplicate-invariant
+        // consumers).
         if self.rewrites
+            && self.arms.is_none()
             && !body_can_fail
             && rest.iter().all(|(_, d)| !self.hoist.domain_can_fail(d))
             && let Domain::Set(set) = domain
