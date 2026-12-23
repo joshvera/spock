@@ -1489,3 +1489,85 @@ Spec == Init /\ [][Next]_x
     assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
     assert_eq!(report.distinct, 2, "{code}");
 }
+
+#[test]
+fn migrate_range_preserves_parentheses_and_structured_bound_equality() {
+    let tla = r#"
+---- MODULE RangeParens ----
+EXTENDS Naturals
+S == (0..((1 + 2) * 3)) \ {0}
+NotFirst == (((1 + 2) * 3)..12) \ {1 + (2 * 3)}
+VARIABLES a, b
+vars == <<a, b>>
+TypeOK == a \in S /\ b \in NotFirst
+Init == a = 9 /\ b = 9
+Next == UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(
+        report.outcome,
+        spock_engine::Outcome::Ok,
+        "a = 9 in (0..((1+2)*3)) \\ {{0}} and b = 9 in (((1+2)*3)..12) \\ {{1+(2*3)}} must pass:\n{code}"
+    );
+    assert_eq!(report.distinct, 1, "{code}");
+    assert!(code.contains("type S = 1..=(1 + 2) * 3;"), "{code}");
+    assert!(
+        !code.contains("type NotFirst ="),
+        "removing 1 + (2 * 3) = 7 from 9..12 must not match lo = 9:\n{code}"
+    );
+
+    // Negative control: a = 10 is outside 1..=9 and must fail, and a = 0 must fail.
+    let (bad_code, bad_report) = migrate_and_check(&tla.replace("a = 9", "a = 10"), cfg);
+    assert!(
+        matches!(bad_report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "a = 10 must fail outside 1..=9: {:?}\n{bad_code}",
+        bad_report.outcome
+    );
+    let (bad_code2, bad_report2) = migrate_and_check(&tla.replace("b = 9", "b = 7"), cfg);
+    assert!(
+        matches!(bad_report2.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "b = 7 must fail NotFirst (9..12): {:?}\n{bad_code2}",
+        bad_report2.outcome
+    );
+}
+
+#[test]
+fn migrate_widens_nested_struct_payload_when_tagged_enum_leaks() {
+    let tla = r#"
+---- MODULE NestedRecordPayloadLeak ----
+EXTENDS Naturals
+Ack == [type |-> "ack"]
+Req(c) == [type |-> "req", data |-> [clock |-> c]]
+Message == {Ack} \cup [type : {"req"}, data : [clock : 1..3]]
+VARIABLES x, y
+vars == <<x, y>>
+TypeOK == x \in Message
+Init == x = Req(1) /\ y = Req(5)
+Next == UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(
+        report.outcome,
+        spock_engine::Outcome::Ok,
+        "unconstrained y = Req(5) with nested record payload must pass:\n{code}"
+    );
+    assert_eq!(report.distinct, 1, "{code}");
+    assert!(
+        code.contains("State::type_ok"),
+        "TypeOK must still be checked for x when nested struct payload is widened:\n{code}"
+    );
+
+    // Negative control: constrained x = Req(5) must still fail TypeOK.
+    let (bad_code, bad_report) = migrate_and_check(&tla.replace("x = Req(1)", "x = Req(5)"), cfg);
+    assert!(
+        matches!(bad_report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "constrained x = Req(5) must still fail TypeOK: {:?}\n{bad_code}",
+        bad_report.outcome
+    );
+}
