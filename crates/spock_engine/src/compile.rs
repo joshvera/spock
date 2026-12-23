@@ -503,7 +503,15 @@ pub(crate) fn compile(
     heap: &mut Heap,
     backend: Backend,
 ) -> R<Compiled> {
-    compile_with_options_extra(program, initial, live, &[], heap, backend, CompileOptions::default())
+    compile_with_options_extra(
+        program,
+        initial,
+        live,
+        &[],
+        heap,
+        backend,
+        CompileOptions::default(),
+    )
 }
 
 /// Like [`compile`], also compiling `extra` zero-arg state functions (`fn(self) -> T`) into
@@ -2536,8 +2544,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     return Ok(self.konst(w));
                 }
                 if self.rewrites
-                    && let Some((r1, r2)) =
-                        match_rel_join_setof(binders, filter.as_deref(), value)
+                    && let Some((r1, r2)) = match_rel_join_setof(binders, filter.as_deref(), value)
                 {
                     let r1_reg = self.expr(r1, scope)?;
                     let dst = self.reg();
@@ -4864,8 +4871,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     && inner_binders.len() == 1
                 {
                     let (inner_local, inner_dom) = &inner_binders[0];
-                    let is_identity =
-                        matches!(value.kind, ExprKind::Local(l) if l == *inner_local);
+                    let is_identity = matches!(value.kind, ExprKind::Local(l) if l == *inner_local);
                     let can_fuse = !self.hoist.domain_can_fail(inner_dom)
                         && filter.as_ref().is_none_or(|fl| !self.hoist.can_fail(fl))
                         && !self.hoist.can_fail(value)
@@ -5481,10 +5487,7 @@ mod tests {
         assert!(!emits_elements("b: all x in self.q.elements() { x > 0 }", true));
         assert!(!emits_elements("b: exists x in self.q.elements() { x == self.z }", true));
         assert!(!emits_elements("b: self.z in self.q.elements()", true));
-        assert!(!emits_elements(
-            "b: all x in self.q.elements(), y in self.s { x != y }",
-            true
-        ));
+        assert!(!emits_elements("b: all x in self.q.elements(), y in self.s { x != y }", true));
         assert!(!emits_elements("b: self.z in { x for x in self.q.elements() }", true));
 
         // Disabled under `rewrites = false`.
@@ -5494,10 +5497,7 @@ mod tests {
 
         // Fallible body or fallible later domain keeps canonical set order via `Op1::Elements`.
         assert!(emits_elements("b: all x in self.q.elements() { 10 / x > 0 }", true));
-        assert!(emits_elements(
-            "b: all x in self.q.elements(), y in {10 / x} { y > 0 }",
-            true
-        ));
+        assert!(emits_elements("b: all x in self.q.elements(), y in {10 / x} { y > 0 }", true));
 
         // Non-unordered consumers (`choose`, `SetOf`, `.len()`) always materialize the set.
         assert!(emits_elements("z: choose x in self.q.elements() { x > 0 }", true));

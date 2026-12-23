@@ -330,12 +330,10 @@ fn an_error_in_a_later_element_isnt_skipped() {
     assert_eq!(error(&report), "evaluating State::holds: division by zero");
 
     // Membership in a SetOf must not skip a filter or value error on a later element.
-    let report =
-        run("1 in {x for x in 1..=3 if self.done && (x == 1 || 10 / (x - 2) != 0)}");
+    let report = run("1 in {x for x in 1..=3 if self.done && (x == 1 || 10 / (x - 2) != 0)}");
     assert_eq!(error(&report), "evaluating State::holds: division by zero");
 
-    let report =
-        run("1 in {if x == 1 { 1 } else { 10 / (x - 2) } for x in 1..=3 if self.done}");
+    let report = run("1 in {if x == 1 { 1 } else { 10 / (x - 2) } for x in 1..=3 if self.done}");
     assert_eq!(error(&report), "evaluating State::holds: division by zero");
 }
 
@@ -385,10 +383,7 @@ fn all_over_a_sequences_elements_sees_every_element() {
         counts(&run("[3, 1, 3, 2, 1]", "all x in self.s.elements() { x >= 1 && x <= 3 }")),
         (2, 2)
     );
-    assert_eq!(
-        counts(&run("[3, 1, 3, 2, 4]", "exists x in self.s.elements() { x == 4 }")),
-        (2, 2)
-    );
+    assert_eq!(counts(&run("[3, 1, 3, 2, 4]", "exists x in self.s.elements() { x == 4 }")), (2, 2));
     assert_eq!(counts(&run("[3, 1, 3, 2, 4]", "4 in self.s.elements()")), (2, 2));
     assert_eq!(counts(&run("[3, 1, 3, 2, 4]", "!(5 in self.s.elements())")), (2, 2));
 

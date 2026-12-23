@@ -114,7 +114,14 @@ impl<'p> Pass<'p> {
         id
     }
 
-    fn helper_fn(&mut self, elem_ty: Ty, seq_ty: Ty, set_elem_ty: Ty, set_seq_ty: Ty, op: BinOp) -> FnId {
+    fn helper_fn(
+        &mut self,
+        elem_ty: Ty,
+        seq_ty: Ty,
+        set_elem_ty: Ty,
+        set_seq_ty: Ty,
+        op: BinOp,
+    ) -> FnId {
         if let Some(&id) = self.helpers.get(&(elem_ty, op)) {
             return id;
         }
@@ -219,11 +226,7 @@ impl<'p> Pass<'p> {
             set_seq_ty,
         );
         let otherwise_branch = mk(
-            ExprKind::Let {
-                local: l_prev,
-                value: Box::new(rec_call),
-                body: Box::new(union),
-            },
+            ExprKind::Let { local: l_prev, value: Box::new(rec_call), body: Box::new(union) },
             set_seq_ty,
         );
         let body = mk(
@@ -279,7 +282,8 @@ impl<'p> Pass<'p> {
             return false;
         };
         let mut subst_budget = MAX_SUBST_NODES;
-        let Some(matched_gen) = match_seq_generator(self.orig, gen_expr, 0, &mut subst_budget) else {
+        let Some(matched_gen) = match_seq_generator(self.orig, gen_expr, 0, &mut subst_budget)
+        else {
             return false;
         };
 
@@ -541,7 +545,12 @@ fn flip_cmp(op: BinOp) -> BinOp {
 /// Matches `all i in 1..=ss.len(), j in 1..=ss.len() { i < j ==> P(ss[i - 1], ss[j - 1]) }`
 /// (or 0-based `0..ss.len()` with `ss[i], ss[j]`, or a non-recursive call forwarding `ss`).
 /// Returns the binary comparison operator `P(earlier, later)` for `$prefix_upto`.
-fn match_pairwise_filter(program: &Program, expr: &Expr, ss: LocalId, depth: usize) -> Option<BinOp> {
+fn match_pairwise_filter(
+    program: &Program,
+    expr: &Expr,
+    ss: LocalId,
+    depth: usize,
+) -> Option<BinOp> {
     if depth > 8 {
         return None;
     }
@@ -549,7 +558,9 @@ fn match_pairwise_filter(program: &Program, expr: &Expr, ss: LocalId, depth: usi
     // Unfold non-recursive single-argument helper calls like `is_sorted(ss)`.
     if let ExprKind::Call(fn_id, args) = &expr.kind {
         let func = &program.fns[fn_id.index()];
-        if !func.recursive && args.len() == 1 && matches!(args[0].kind, ExprKind::Local(l) if l == ss)
+        if !func.recursive
+            && args.len() == 1
+            && matches!(args[0].kind, ExprKind::Local(l) if l == ss)
         {
             return match_pairwise_filter(program, &func.body, LocalId(0), depth + 1);
         }
@@ -671,9 +682,7 @@ fn match_seq_index(e: &Expr, ss: LocalId, base: IndexBase) -> Option<LocalId> {
     }
     match base {
         IndexBase::OneBased => match &idx.kind {
-            ExprKind::Binary(BinOp::Sub, a, b)
-                if matches!(b.kind, ExprKind::Int(1)) =>
-            {
+            ExprKind::Binary(BinOp::Sub, a, b) if matches!(b.kind, ExprKind::Int(1)) => {
                 match a.kind {
                     ExprKind::Local(l) => Some(l),
                     _ => None,
@@ -941,7 +950,9 @@ fn subst_clone(
     let n = args.len() as u32;
     let is_param = |l: LocalId| l.0 < n;
 
-    if let ExprKind::Local(l) = expr.kind && is_param(l) {
+    if let ExprKind::Local(l) = expr.kind
+        && is_param(l)
+    {
         let idx = l.index();
         let size = arg_sizes[idx]?;
         if size > *budget {
@@ -989,9 +1000,7 @@ fn subst_clone(
             ExprKind::Builtin(*b, subst_slice(xs, args, arg_sizes, budget)?)
         }
         ExprKind::Call(f, xs) => ExprKind::Call(*f, subst_slice(xs, args, arg_sizes, budget)?),
-        ExprKind::Struct(s, xs) => {
-            ExprKind::Struct(*s, subst_slice(xs, args, arg_sizes, budget)?)
-        }
+        ExprKind::Struct(s, xs) => ExprKind::Struct(*s, subst_slice(xs, args, arg_sizes, budget)?),
         ExprKind::Ctor(e, v, xs) => {
             ExprKind::Ctor(*e, *v, subst_slice(xs, args, arg_sizes, budget)?)
         }
@@ -1242,7 +1251,11 @@ fn eval_bool(program: &Program, e: &Expr, depth: usize) -> Option<bool> {
                 eval_bool(program, b, depth + 1)
             }
         }
-        ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, b) => {
+        ExprKind::Binary(
+            op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+            a,
+            b,
+        ) => {
             let av = eval_int(program, a, depth + 1)?;
             let bv = eval_int(program, b, depth + 1)?;
             Some(match op {

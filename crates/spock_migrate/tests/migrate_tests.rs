@@ -960,8 +960,7 @@ Inv == ReadsP
     assert_eq!(report.distinct, 3, "{code}");
 
     // Negative control: if `Check(2)` is changed to `Check(1)`, `p = 2` fails and 0 states pass init.
-    let (empty_code, empty_report) =
-        migrate_and_check(&tla.replace("Check(2)", "Check(1)"), cfg);
+    let (empty_code, empty_report) = migrate_and_check(&tla.replace("Check(2)", "Check(1)"), cfg);
     assert_eq!(empty_report.outcome, spock_engine::Outcome::Ok, "{empty_code}");
     assert_eq!(empty_report.distinct, 0, "{empty_code}");
 }
@@ -985,7 +984,12 @@ Spec == Init /\ [][Next]_y_
     let (opt_code, opt_report) = migrate_and_check(tla, cfg);
     let raw_opts = MigrateOptions { optimize: false, ..MigrateOptions::default() };
     let raw_out = migrate_str(tla, Some(cfg), &raw_opts).expect("raw migrate");
-    assert!(raw_out.typecheck_errors.is_empty(), "{:?}\n{}", raw_out.typecheck_errors, raw_out.code);
+    assert!(
+        raw_out.typecheck_errors.is_empty(),
+        "{:?}\n{}",
+        raw_out.typecheck_errors,
+        raw_out.code
+    );
     let raw_report = check_migrated(&raw_out.code);
 
     assert_eq!(opt_report.outcome, spock_engine::Outcome::Ok, "{opt_code}");
@@ -1016,7 +1020,12 @@ Spec == Init /\ [][Next]_vars
     let (opt_code, opt_report) = migrate_and_check(tla, cfg);
     let raw_opts = MigrateOptions { optimize: false, ..MigrateOptions::default() };
     let raw_out = migrate_str(tla, Some(cfg), &raw_opts).expect("raw migrate");
-    assert!(raw_out.typecheck_errors.is_empty(), "{:?}\n{}", raw_out.typecheck_errors, raw_out.code);
+    assert!(
+        raw_out.typecheck_errors.is_empty(),
+        "{:?}\n{}",
+        raw_out.typecheck_errors,
+        raw_out.code
+    );
     let raw_report = check_migrated(&raw_out.code);
 
     assert_eq!(opt_report.outcome, spock_engine::Outcome::Ok, "{opt_code}");
@@ -1163,7 +1172,12 @@ Spec == Init /\ [][Next]_vars
     let (opt_code, opt_report) = migrate_and_check(tla, cfg);
     let raw_opts = MigrateOptions { optimize: false, ..MigrateOptions::default() };
     let raw_out = migrate_str(tla, Some(cfg), &raw_opts).expect("raw migrate");
-    assert!(raw_out.typecheck_errors.is_empty(), "{:?}\n{}", raw_out.typecheck_errors, raw_out.code);
+    assert!(
+        raw_out.typecheck_errors.is_empty(),
+        "{:?}\n{}",
+        raw_out.typecheck_errors,
+        raw_out.code
+    );
     let raw_report = check_migrated(&raw_out.code);
 
     assert_eq!(opt_report.outcome, spock_engine::Outcome::Ok, "{opt_code}");
@@ -1226,8 +1240,7 @@ Spec == Init /\ [][Next]_vars
     assert_eq!(report.generated, 22, "{code}");
 
     // Negative control (a): pushing `Req(8)` must fail (outside `1..=7`).
-    let (bad_code, bad_report) =
-        migrate_and_check(&tla.replace("Req(clock)", "Req(8)"), cfg);
+    let (bad_code, bad_report) = migrate_and_check(&tla.replace("Req(clock)", "Req(8)"), cfg);
     assert!(
         matches!(bad_report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
         "pushing Req(8) must fail: {:?}\n{bad_code}",
@@ -1465,10 +1478,7 @@ Spec == Init /\ [][Next]_vars
         "unchecked guard must not narrow nested map codomain to 1..=1:\n{code}"
     );
     assert_eq!(report.distinct, 1, "{code}");
-    assert!(
-        !code.contains("1..=1"),
-        "unchecked guard must not emit 1..=1 for x:\n{code}"
-    );
+    assert!(!code.contains("1..=1"), "unchecked guard must not emit 1..=1 for x:\n{code}");
 }
 
 #[test]

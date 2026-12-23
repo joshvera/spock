@@ -623,10 +623,7 @@ fn coi_projected_failure_replay_respects_explicit_rewrites_false() {
         assert_eq!(name, "State::ok");
         assert_eq!(trace.len(), 4);
         // Dead field `dead` must be genuinely replayed: false -> true -> false -> true.
-        assert_eq!(
-            trace.last().expect("trace").fields,
-            vec![Value::Int(3), Value::Bool(true)]
-        );
+        assert_eq!(trace.last().expect("trace").fields, vec![Value::Int(3), Value::Bool(true)]);
     }
 }
 
@@ -678,7 +675,9 @@ fn unordered_sequence_elements_parity_and_negative_control() {
         model m { init = State::init; next = State::next; invariants = [State::holds]; deadlock = false; }
     "#;
     let r = assert_rewrites_agree(err_body, "m", 10);
-    assert!(matches!(r.outcome, Outcome::Error { ref message, .. } if message.contains("division by zero")));
+    assert!(
+        matches!(r.outcome, Outcome::Error { ref message, .. } if message.contains("division by zero"))
+    );
 
     // Fallible sequence expression (`self.q.tail()` on empty seq) fails identically across all 4 modes.
     let err_seq = r#"

@@ -364,9 +364,8 @@ impl Drop for SlotTable {
         if self.mmap_bytes > 0 {
             // SAFETY: `self.ptr` and `self.mmap_bytes` came from `libc::mmap` in
             // `Self::mmap_zeroed`, and `self` uniquely owns the mapping.
-            let rc = unsafe {
-                libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.mmap_bytes)
-            };
+            let rc =
+                unsafe { libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.mmap_bytes) };
             debug_assert_eq!(rc, 0, "munmap failed: {}", std::io::Error::last_os_error());
             #[cfg(test)]
             if rc == 0 {

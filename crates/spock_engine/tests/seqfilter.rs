@@ -12,7 +12,9 @@ fn seq_filter_spec(
     extra_inv: &str,
 ) -> String {
     let filter_guard = if decline {
-        format!("(all i in 1..=ss.len(), j in 1..=ss.len() {{ i < j ==> ss[i - 1] {op} ss[j - 1] }}) && true")
+        format!(
+            "(all i in 1..=ss.len(), j in 1..=ss.len() {{ i < j ==> ss[i - 1] {op} ss[j - 1] }}) && true"
+        )
     } else {
         format!("all i in 1..=ss.len(), j in 1..=ss.len() {{ i < j ==> ss[i - 1] {op} ss[j - 1] }}")
     };
@@ -185,10 +187,7 @@ model m {{
 
     for filter in cases {
         let prog = load(&base(filter), "m");
-        assert!(
-            seqfilter::rewrite(&prog).is_none(),
-            "expected filter to be declined: {filter}"
-        );
+        assert!(seqfilter::rewrite(&prog).is_none(), "expected filter to be declined: {filter}");
     }
 
     // Outer local in S or K must be declined.
@@ -292,10 +291,14 @@ fn the_first_initial_violation_is_the_same_with_1_and_4_workers() {
     assert!(seqfilter::rewrite(&matched_prog).is_some());
     assert!(seqfilter::rewrite(&declined_prog).is_none());
 
-    let r_fast_1 = check(&matched_prog, &Options { workers: 1, progress: false, ..Options::default() });
-    let r_fast_4 = check(&matched_prog, &Options { workers: 4, progress: false, ..Options::default() });
-    let r_ref_1 = check(&declined_prog, &Options { workers: 1, progress: false, ..Options::default() });
-    let r_ref_4 = check(&declined_prog, &Options { workers: 4, progress: false, ..Options::default() });
+    let r_fast_1 =
+        check(&matched_prog, &Options { workers: 1, progress: false, ..Options::default() });
+    let r_fast_4 =
+        check(&matched_prog, &Options { workers: 4, progress: false, ..Options::default() });
+    let r_ref_1 =
+        check(&declined_prog, &Options { workers: 1, progress: false, ..Options::default() });
+    let r_ref_4 =
+        check(&declined_prog, &Options { workers: 4, progress: false, ..Options::default() });
 
     assert!(matches!(r_fast_1.outcome, Outcome::InvariantViolated { .. }));
     assert_eq!(r_fast_1.outcome, r_ref_1.outcome);
@@ -491,10 +494,8 @@ fn off_by_one_binary_search_violation_and_trace_match_unrewritten() {
         .replace("const MAX_SEQ_LEN = 8;", "const MAX_SEQ_LEN = 4;")
         .replace("const VALUES = {1, 2, 3, 4, 5};", "const VALUES = {1, 2, 3};")
         .replace("high: mid - 1,", "high: mid - 2,");
-    let buggy_declined = buggy.replace(
-        "i < j ==> ss[i - 1] <= ss[j - 1]",
-        "i < j ==> ss[i - 1] <= ss[j - 1] && true",
-    );
+    let buggy_declined = buggy
+        .replace("i < j ==> ss[i - 1] <= ss[j - 1]", "i < j ==> ss[i - 1] <= ss[j - 1] && true");
 
     let p_fast = load(&buggy, "binary_search");
     let p_ref = load(&buggy_declined, "binary_search");
@@ -623,10 +624,7 @@ fn chained_repeated_parameter_wrappers_decline_within_budget() {
     let sum16 = vec!["x"; 16].join(" + ");
     let mut fns = String::new();
     for i in 0..8 {
-        fns.push_str(&format!(
-            "fn g{i}(x: Int) -> Set<Seq<Int>> {{ g{}({sum16}) }}\n",
-            i + 1
-        ));
+        fns.push_str(&format!("fn g{i}(x: Int) -> Set<Seq<Int>> {{ g{}({sum16}) }}\n", i + 1));
     }
     let src = format!(
         r#"
