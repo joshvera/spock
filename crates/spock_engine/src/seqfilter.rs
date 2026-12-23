@@ -278,7 +278,8 @@ impl<'p> Pass<'p> {
         let Some(prefix_op) = match_pairwise_filter(self.orig, filter, *ss, 0) else {
             return false;
         };
-        let Some(matched_gen) = match_seq_generator(self.orig, gen_expr, 0) else {
+        let mut subst_budget = MAX_SUBST_NODES;
+        let Some(matched_gen) = match_seq_generator(self.orig, gen_expr, 0, &mut subst_budget) else {
             return false;
         };
 
@@ -687,9 +688,17 @@ fn match_seq_index(e: &Expr, ss: LocalId, base: IndexBase) -> Option<LocalId> {
     }
 }
 
+/// Maximum AST nodes allocated while unfolding wrapper calls in `match_seq_generator`.
+const MAX_SUBST_NODES: usize = 1024;
+
 /// Matches `_seqs_upto(S, K)` or `{ s for s in _seqs_upto(S, K) if s.len() >= L }`,
 /// resolving non-recursive helper calls.
-fn match_seq_generator(program: &Program, expr: &Expr, depth: usize) -> Option<MatchedGen> {
+fn match_seq_generator(
+    program: &Program,
+    expr: &Expr,
+    depth: usize,
+    subst_budget: &mut usize,
+) -> Option<MatchedGen> {
     if depth > 8 {
         return None;
     }
@@ -707,8 +716,8 @@ fn match_seq_generator(program: &Program, expr: &Expr, depth: usize) -> Option<M
             if func.recursive || args.len() != func.params as usize {
                 return None;
             }
-            let unfolded = subst_params(&func.body, args)?;
-            match_seq_generator(program, &unfolded, depth + 1)
+            let unfolded = subst_params(&func.body, args, subst_budget)?;
+            match_seq_generator(program, &unfolded, depth + 1, subst_budget)
         }
         ExprKind::SetOf { binders, filter, value } => {
             if binders.len() != 1 {
@@ -720,7 +729,7 @@ fn match_seq_generator(program: &Program, expr: &Expr, depth: usize) -> Option<M
             if !matches!(value.kind, ExprKind::Local(v) if v == *s_bind) {
                 return None;
             }
-            let mut inner_gen = match_seq_generator(program, inner, depth + 1)?;
+            let mut inner_gen = match_seq_generator(program, inner, depth + 1, subst_budget)?;
             if inner_gen.min_len.is_some() {
                 // Nested length filters are unusual; decline rather than combine.
                 return None;
@@ -860,106 +869,257 @@ fn is_seqs_upto_fn(program: &Program, fn_id: FnId) -> bool {
 }
 
 /// Substitutes parameter locals `LocalId(0..args.len())` with `args` in `expr`.
-/// Declines if `expr` shadows any parameter local (keeps substitution simple and sound).
-fn subst_params(expr: &Expr, args: &[Expr]) -> Option<Expr> {
-    let n = args.len() as u32;
-    let is_param = |l: LocalId| l.0 < n;
-    let mut out = expr.clone();
-    subst_expr(&mut out, args, &is_param)?;
+///
+/// Enforces two safety invariants:
+/// 1. Bounds total cloned AST nodes by `budget` before cloning repeated parameter occurrences,
+///    preventing exponential AST blowup in chained wrappers.
+/// 2. Requires every unused (eliminated) argument to be provably infallible so eager call-site
+///    errors (e.g., `gen(1 / 0)`) are never erased.
+/// 3. Declines if `expr` shadows any parameter local.
+fn subst_params(expr: &Expr, args: &[Expr], budget: &mut usize) -> Option<Expr> {
+    let n = args.len();
+    let arg_sizes: Vec<Option<usize>> = args.iter().map(|a| count_nodes(a, *budget)).collect();
+    let mut used = vec![false; n];
+    let out = subst_clone(expr, args, &arg_sizes, &mut used, budget)?;
+    for (i, &was_used) in used.iter().enumerate() {
+        if !was_used {
+            let mut check_budget = MAX_SUBST_NODES;
+            if !is_infallible_unused_arg(&args[i], &mut check_budget) {
+                return None;
+            }
+        }
+    }
     Some(out)
 }
 
-fn subst_expr(expr: &mut Expr, args: &[Expr], is_param: &impl Fn(LocalId) -> bool) -> Option<()> {
-    match &mut expr.kind {
-        ExprKind::Local(l) => {
-            if is_param(*l) {
-                *expr = args[l.index()].clone();
+/// Counts AST nodes in `expr`, returning `None` immediately if the count exceeds `limit`.
+fn count_nodes(expr: &Expr, limit: usize) -> Option<usize> {
+    let mut count = 0usize;
+    let mut exceeded = false;
+    expr.visit(&mut |_| {
+        if !exceeded {
+            count += 1;
+            if count > limit {
+                exceeded = true;
             }
         }
+    });
+    if exceeded { None } else { Some(count) }
+}
+
+/// Returns `true` only if evaluating `e` is guaranteed not to raise a runtime error.
+fn is_infallible_unused_arg(e: &Expr, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match &e.kind {
         ExprKind::Bool(_)
         | ExprKind::Int(_)
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
+        | ExprKind::Local(_)
         | ExprKind::BitVec(_)
         | ExprKind::Float(_)
         | ExprKind::Rational(_)
         | ExprKind::Char(_)
-        | ExprKind::Str(_) => {}
-        ExprKind::Field(e, _) | ExprKind::Component(e, _) | ExprKind::Unary(_, e) => {
-            subst_expr(e, args, is_param)?;
-        }
-        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
-            subst_expr(a, args, is_param)?;
-            subst_expr(b, args, is_param)?;
-        }
-        ExprKind::Builtin(_, xs)
-        | ExprKind::Call(_, xs)
-        | ExprKind::Struct(_, xs)
+        | ExprKind::Str(_) => true,
+        ExprKind::Field(inner, _)
+        | ExprKind::Component(inner, _)
+        | ExprKind::Unary(UnOp::Not, inner) => is_infallible_unused_arg(inner, budget),
+        ExprKind::Struct(_, xs)
         | ExprKind::Ctor(_, _, xs)
         | ExprKind::Tuple(xs)
         | ExprKind::Set(xs)
-        | ExprKind::Seq(xs)
-        | ExprKind::Enabled(_, xs) => {
-            for x in xs {
-                subst_expr(x, args, is_param)?;
-            }
+        | ExprKind::Seq(xs) => xs.iter().all(|x| is_infallible_unused_arg(x, budget)),
+        _ => false,
+    }
+}
+
+fn subst_clone(
+    expr: &Expr,
+    args: &[Expr],
+    arg_sizes: &[Option<usize>],
+    used: &mut [bool],
+    budget: &mut usize,
+) -> Option<Expr> {
+    let n = args.len() as u32;
+    let is_param = |l: LocalId| l.0 < n;
+
+    if let ExprKind::Local(l) = expr.kind && is_param(l) {
+        let idx = l.index();
+        used[idx] = true;
+        let size = arg_sizes[idx]?;
+        if size > *budget {
+            return None;
+        }
+        *budget -= size;
+        return Some(args[idx].clone());
+    }
+
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+
+    let kind = match &expr.kind {
+        ExprKind::Local(l) => ExprKind::Local(*l),
+        ExprKind::Bool(b) => ExprKind::Bool(*b),
+        ExprKind::Int(i) => ExprKind::Int(*i),
+        ExprKind::Atom(t, a) => ExprKind::Atom(*t, *a),
+        ExprKind::Const(c) => ExprKind::Const(*c),
+        ExprKind::BitVec(v) => ExprKind::BitVec(*v),
+        ExprKind::Float(f) => ExprKind::Float(*f),
+        ExprKind::Rational(r) => ExprKind::Rational(*r),
+        ExprKind::Char(c) => ExprKind::Char(*c),
+        ExprKind::Str(s) => ExprKind::Str(s.clone()),
+        ExprKind::Field(e, f) => {
+            ExprKind::Field(Box::new(subst_clone(e, args, arg_sizes, used, budget)?), *f)
+        }
+        ExprKind::Component(e, c) => {
+            ExprKind::Component(Box::new(subst_clone(e, args, arg_sizes, used, budget)?), *c)
+        }
+        ExprKind::Unary(op, e) => {
+            ExprKind::Unary(*op, Box::new(subst_clone(e, args, arg_sizes, used, budget)?))
+        }
+        ExprKind::Index(a, b) => ExprKind::Index(
+            Box::new(subst_clone(a, args, arg_sizes, used, budget)?),
+            Box::new(subst_clone(b, args, arg_sizes, used, budget)?),
+        ),
+        ExprKind::Binary(op, a, b) => ExprKind::Binary(
+            *op,
+            Box::new(subst_clone(a, args, arg_sizes, used, budget)?),
+            Box::new(subst_clone(b, args, arg_sizes, used, budget)?),
+        ),
+        ExprKind::Builtin(b, xs) => {
+            ExprKind::Builtin(*b, subst_slice(xs, args, arg_sizes, used, budget)?)
+        }
+        ExprKind::Call(f, xs) => {
+            ExprKind::Call(*f, subst_slice(xs, args, arg_sizes, used, budget)?)
+        }
+        ExprKind::Struct(s, xs) => {
+            ExprKind::Struct(*s, subst_slice(xs, args, arg_sizes, used, budget)?)
+        }
+        ExprKind::Ctor(e, v, xs) => {
+            ExprKind::Ctor(*e, *v, subst_slice(xs, args, arg_sizes, used, budget)?)
+        }
+        ExprKind::Tuple(xs) => ExprKind::Tuple(subst_slice(xs, args, arg_sizes, used, budget)?),
+        ExprKind::Set(xs) => ExprKind::Set(subst_slice(xs, args, arg_sizes, used, budget)?),
+        ExprKind::Seq(xs) => ExprKind::Seq(subst_slice(xs, args, arg_sizes, used, budget)?),
+        ExprKind::Enabled(a, xs) => {
+            ExprKind::Enabled(*a, subst_slice(xs, args, arg_sizes, used, budget)?)
         }
         ExprKind::Map(pairs) => {
+            let mut out = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
-                subst_expr(k, args, is_param)?;
-                subst_expr(v, args, is_param)?;
+                out.push((
+                    subst_clone(k, args, arg_sizes, used, budget)?,
+                    subst_clone(v, args, arg_sizes, used, budget)?,
+                ));
             }
+            ExprKind::Map(out)
         }
-        ExprKind::If { cond, then, otherwise } => {
-            subst_expr(cond, args, is_param)?;
-            subst_expr(then, args, is_param)?;
-            subst_expr(otherwise, args, is_param)?;
-        }
+        ExprKind::If { cond, then, otherwise } => ExprKind::If {
+            cond: Box::new(subst_clone(cond, args, arg_sizes, used, budget)?),
+            then: Box::new(subst_clone(then, args, arg_sizes, used, budget)?),
+            otherwise: Box::new(subst_clone(otherwise, args, arg_sizes, used, budget)?),
+        },
         ExprKind::Match { .. } | ExprKind::Update { .. } => return None,
         ExprKind::Let { local, value, body } => {
             if is_param(*local) {
                 return None;
             }
-            subst_expr(value, args, is_param)?;
-            subst_expr(body, args, is_param)?;
+            ExprKind::Let {
+                local: *local,
+                value: Box::new(subst_clone(value, args, arg_sizes, used, budget)?),
+                body: Box::new(subst_clone(body, args, arg_sizes, used, budget)?),
+            }
         }
-        ExprKind::Quant { binders, body, .. } => {
+        ExprKind::Quant { exists, binders, body } => {
+            let mut out_binders = Vec::with_capacity(binders.len());
             for (l, dom) in binders {
                 if is_param(*l) {
                     return None;
                 }
-                if let Domain::Set(s) = dom {
-                    subst_expr(s, args, is_param)?;
-                }
+                let new_dom = match dom {
+                    Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, used, budget)?),
+                    Domain::Type(t) => Domain::Type(*t),
+                };
+                out_binders.push((*l, new_dom));
             }
-            subst_expr(body, args, is_param)?;
+            ExprKind::Quant {
+                exists: *exists,
+                binders: out_binders,
+                body: Box::new(subst_clone(body, args, arg_sizes, used, budget)?),
+            }
         }
-        ExprKind::Choose { local, domain, body }
-        | ExprKind::MapOf { local, domain, value: body } => {
+        ExprKind::Choose { local, domain, body } => {
             if is_param(*local) {
                 return None;
             }
-            if let Domain::Set(s) = domain.as_mut() {
-                subst_expr(s, args, is_param)?;
+            let new_dom = match domain.as_ref() {
+                Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, used, budget)?),
+                Domain::Type(t) => Domain::Type(*t),
+            };
+            ExprKind::Choose {
+                local: *local,
+                domain: Box::new(new_dom),
+                body: Box::new(subst_clone(body, args, arg_sizes, used, budget)?),
             }
-            subst_expr(body, args, is_param)?;
+        }
+        ExprKind::MapOf { local, domain, value } => {
+            if is_param(*local) {
+                return None;
+            }
+            let new_dom = match domain.as_ref() {
+                Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, used, budget)?),
+                Domain::Type(t) => Domain::Type(*t),
+            };
+            ExprKind::MapOf {
+                local: *local,
+                domain: Box::new(new_dom),
+                value: Box::new(subst_clone(value, args, arg_sizes, used, budget)?),
+            }
         }
         ExprKind::SetOf { binders, filter, value } => {
+            let mut out_binders = Vec::with_capacity(binders.len());
             for (l, dom) in binders {
                 if is_param(*l) {
                     return None;
                 }
-                if let Domain::Set(s) = dom {
-                    subst_expr(s, args, is_param)?;
-                }
+                let new_dom = match dom {
+                    Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, used, budget)?),
+                    Domain::Type(t) => Domain::Type(*t),
+                };
+                out_binders.push((*l, new_dom));
             }
-            if let Some(f) = filter {
-                subst_expr(f, args, is_param)?;
+            let new_filter = match filter {
+                Some(f) => Some(Box::new(subst_clone(f, args, arg_sizes, used, budget)?)),
+                None => None,
+            };
+            ExprKind::SetOf {
+                binders: out_binders,
+                filter: new_filter,
+                value: Box::new(subst_clone(value, args, arg_sizes, used, budget)?),
             }
-            subst_expr(value, args, is_param)?;
         }
+    };
+
+    Some(Expr { kind, ty: expr.ty, span: expr.span })
+}
+
+fn subst_slice(
+    xs: &[Expr],
+    args: &[Expr],
+    arg_sizes: &[Option<usize>],
+    used: &mut [bool],
+    budget: &mut usize,
+) -> Option<Vec<Expr>> {
+    let mut out = Vec::with_capacity(xs.len());
+    for x in xs {
+        out.push(subst_clone(x, args, arg_sizes, used, budget)?);
     }
-    Some(())
+    Some(out)
 }
 
 fn contains_any_local(e: &Expr) -> bool {

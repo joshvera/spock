@@ -509,3 +509,121 @@ fn off_by_one_binary_search_violation_and_trace_match_unrewritten() {
     assert_eq!(r_fast.generated, r_ref.generated);
     assert_eq!(r_fast.depth, r_ref.depth);
 }
+
+#[test]
+fn unused_wrapper_argument_error_is_preserved() {
+    let make_src = |arg: &str| {
+        format!(
+            r#"
+fn _seqs_upto_0(elems: Set<Int>, k: Int) -> Set<Seq<Int>> {{
+    if k <= 0 {{
+        {{[]}}
+    }} else {{
+        let prev = _seqs_upto_0(elems, k - 1);
+        prev | {{s.push(x) for s in prev, x in elems}}
+    }}
+}}
+
+fn gen(_unused: Int) -> Set<Seq<Int>> {{
+    _seqs_upto_0({{1, 2}}, 2)
+}}
+
+struct State {{ seq: Seq<Int> }}
+
+impl State {{
+    action init() -> State {{
+        let seq = one_of({{
+            ss for ss in gen({arg})
+            if all i in 1..=ss.len(), j in 1..=ss.len() {{ i < j ==> ss[i - 1] <= ss[j - 1] }}
+        }});
+        State {{ seq }}
+    }}
+    action next(self) -> State {{ self }}
+}}
+
+model m {{
+    init = State::init;
+    next = State::next;
+}}
+"#
+        )
+    };
+
+    // Fallible unused argument `1 / 0` must not be dropped; division-by-zero must occur on both
+    // JIT and VM backends.
+    let div0_prog = load(&make_src("1 / 0"), "m");
+    assert!(
+        seqfilter::rewrite(&div0_prog).is_none(),
+        "wrapper with potentially failing unused argument must be declined"
+    );
+    let report = check_both(&div0_prog);
+    assert!(
+        matches!(report.outcome, Outcome::Error { ref message, .. } if message.contains("division by zero")),
+        "expected division by zero error, got {:?}",
+        report.outcome
+    );
+
+    // Provably infallible unused argument still rewrites and preserves exact counts.
+    let ok_prog = load(&make_src("42"), "m");
+    assert!(seqfilter::rewrite(&ok_prog).is_some());
+    let ok_report = check_both(&ok_prog);
+    assert_eq!(ok_report.outcome, Outcome::Ok);
+    assert_eq!(ok_report.distinct, 6);
+}
+
+#[test]
+fn chained_repeated_parameter_wrappers_decline_within_budget() {
+    // 8 levels of 16x parameter duplication would expand to 16^8 = 4.3B AST nodes if unbounded.
+    let sum16 = vec!["x"; 16].join(" + ");
+    let mut fns = String::new();
+    for i in 0..8 {
+        fns.push_str(&format!(
+            "fn g{i}(x: Int) -> Set<Seq<Int>> {{ g{}({sum16}) }}\n",
+            i + 1
+        ));
+    }
+    let src = format!(
+        r#"
+fn _seqs_upto_0(elems: Set<Int>, k: Int) -> Set<Seq<Int>> {{
+    if k <= 0 {{
+        {{[]}}
+    }} else {{
+        let prev = _seqs_upto_0(elems, k - 1);
+        prev | {{s.push(x) for s in prev, x in elems}}
+    }}
+}}
+
+{fns}
+fn g8(x: Int) -> Set<Seq<Int>> {{
+    _seqs_upto_0({{1, 2}}, x)
+}}
+
+struct State {{ seq: Seq<Int> }}
+
+impl State {{
+    action init() -> State {{
+        let seq = one_of({{
+            ss for ss in g0(0)
+            if all i in 1..=ss.len(), j in 1..=ss.len() {{ i < j ==> ss[i - 1] <= ss[j - 1] }}
+        }});
+        State {{ seq }}
+    }}
+    action next(self) -> State {{ self }}
+}}
+
+model m {{
+    init = State::init;
+    next = State::next;
+}}
+"#
+    );
+
+    let prog = load(&src, "m");
+    assert!(
+        seqfilter::rewrite(&prog).is_none(),
+        "exponentially expanding wrapper chain must cleanly decline on node budget"
+    );
+    let report = check_both(&prog);
+    assert_eq!(report.outcome, Outcome::Ok);
+    assert_eq!(report.distinct, 1);
+}
