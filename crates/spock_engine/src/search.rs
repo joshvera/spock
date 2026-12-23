@@ -581,6 +581,9 @@ fn checked(
         None
     };
     let search_prog = coi.as_ref().map_or(active, |c| &c.program);
+    let seq_opt =
+        if !cover && arms.is_none() { crate::seqfilter::rewrite(search_prog) } else { None };
+    let search_prog = seq_opt.as_ref().unwrap_or(search_prog);
     let (mut report, mut coverage) =
         checked_inner(search_prog, options, backend, cover, arms, tiered);
     if let Some(c) = &coi {
