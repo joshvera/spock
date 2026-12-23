@@ -1218,3 +1218,41 @@ fn diff_a_loop_too_big_to_unroll_leaves_nothing_bound() {
         assert_eq!(assert_rewrites_agree(&source, "m", 10).outcome, Outcome::Ok, "{pad} {more}");
     }
 }
+
+#[test]
+fn diff_nested_constant_loops_over_nothing_answer_as_loops_do() {
+    // Five loops of 16 around an empty one are too many copies to unroll, though none of them
+    // would make an instruction.
+    let run = |holds: &str| {
+        let source = format!(
+            "struct State {{ z: Int, done: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ z: 0, done: false }} }}
+                action next(self) -> State {{ Self {{ ..self, done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || ({holds}) }}
+            }}
+            model m {{ init = State::init; next = State::next; invariants = [State::holds]; }}"
+        );
+        assert_rewrites_agree(&source, "m", 10).outcome
+    };
+    let nest = "v0 in 0..16, v1 in 0..16, v2 in 0..16, v3 in 0..16, v4 in 0..16";
+    assert_eq!(
+        run(&format!("self.z == 0 || all {nest}, k in 0..0 {{ self.z != k }}")),
+        Outcome::Ok
+    );
+    // A domain that fails before the empty one still does, whether or not the loops around it
+    // are unrolled, and one after it is never reached.
+    for holds in [
+        format!("all w in 0..(1 / self.z), {nest}, k in 0..0 {{ self.z != k }}"),
+        format!("all {nest}, w in 0..(1 / self.z), k in 0..0 {{ self.z != k }}"),
+        "all v in 0..16, w in 0..(1 / self.z), k in 0..0 { self.z != k }".to_string(),
+    ] {
+        let outcome = run(&holds);
+        assert!(
+            matches!(&outcome, Outcome::Error { message, .. } if message.contains("division by zero")),
+            "{holds}: {outcome:?}"
+        );
+    }
+    let after = "all v in 0..16, k in 0..0, w in 0..(1 / self.z) { self.z != k }";
+    assert_eq!(run(after), Outcome::Ok);
+}

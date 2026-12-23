@@ -4848,6 +4848,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.each_kind(domain, scope, split, defer_map, false, body)
     }
 
+    /// The number of a new iterator.
+    fn iterator(&mut self) -> u32 {
+        let it = self.code.iters;
+        self.code.iters += 1;
+        it
+    }
+
     fn each_kind(
         &mut self,
         domain: &Domain,
@@ -4862,6 +4869,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Map { keys: Reg, vals: Reg },
             Subset { src: Reg },
         }
+        // A choice step reads the number its loop will get, so that loop takes it first. One that
+        // may be unrolled takes it only once it has to be a loop: a VM holds an iterator for each.
+        let reserved = (!unroll).then(|| self.iterator());
         // Fast path: iterating `S - {x}` (or `S - {x} - {y}`) without `split` peels singleton
         // exclusions and iterates `S` directly, skipping excluded elements (zero set-diff alloc,
         // zero `Store::intern`, exact canonical order preserved).
@@ -4880,8 +4890,6 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 set_ref = lhs.as_ref();
             }
             if !peeled.is_empty() {
-                let it = self.code.iters;
-                self.code.iters += 1;
                 let src = self.expr(set_ref, scope)?;
                 // Evaluate excluded elements in left-to-right order (outermost last).
                 let mut skip_vals = Vec::with_capacity(peeled.len());
@@ -4891,6 +4899,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 if unroll && self.unroll(src, &skip_vals, scope, &mut body)? {
                     return Ok(());
                 }
+                let it = reserved.unwrap_or_else(|| self.iterator());
                 let s_dom = self.set_dom_of(set_ref.ty);
                 self.emit(Inst::IterStart { it, src });
                 self.hint_last(s_dom);
@@ -4908,9 +4917,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 return Ok(());
             }
         }
-        let it = self.code.iters;
-        self.code.iters += 1;
-        let lazy = match domain {
+        let (it, lazy) = match domain {
             Domain::Set(set) => match &set.kind {
                 ExprKind::Builtin(Builtin::RangeSet, args) => {
                     let (lo, hi) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
@@ -4920,8 +4927,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     {
                         return Ok(());
                     }
+                    let it = reserved.unwrap_or_else(|| self.iterator());
                     self.emit(Inst::IterRange { it, lo, hi, inclusive: true });
-                    Lazy::Direct
+                    (it, Lazy::Direct)
                 }
                 ExprKind::Builtin(Builtin::RangeSetExcl, args) => {
                     let (lo, hi) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
@@ -4931,32 +4939,36 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     {
                         return Ok(());
                     }
+                    let it = reserved.unwrap_or_else(|| self.iterator());
                     self.emit(Inst::IterRange { it, lo, hi, inclusive: false });
-                    Lazy::Direct
+                    (it, Lazy::Direct)
                 }
                 ExprKind::Builtin(Builtin::Maps, args) => {
                     let (keys, vals) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
+                    let it = reserved.unwrap_or_else(|| self.iterator());
                     let outer = std::mem::replace(&mut self.span, set.span);
                     self.emit(Inst::IterMaps { it, keys, vals });
                     self.span = outer;
-                    Lazy::Map { keys, vals }
+                    (it, Lazy::Map { keys, vals })
                 }
                 ExprKind::Builtin(Builtin::Subsets, args) => {
                     let src = self.expr(&args[0], scope)?;
+                    let it = reserved.unwrap_or_else(|| self.iterator());
                     let outer = std::mem::replace(&mut self.span, set.span);
                     self.emit(Inst::IterSubsets { it, src });
                     self.span = outer;
-                    Lazy::Subset { src }
+                    (it, Lazy::Subset { src })
                 }
                 _ => {
                     let src = self.expr(set, scope)?;
                     if unroll && self.unroll(src, &[], scope, &mut body)? {
                         return Ok(());
                     }
+                    let it = reserved.unwrap_or_else(|| self.iterator());
                     let s_dom = self.set_dom_of(set.ty);
                     self.emit(Inst::IterStart { it, src });
                     self.hint_last(s_dom);
-                    Lazy::Direct
+                    (it, Lazy::Direct)
                 }
             },
             Domain::Type(ty) => {
@@ -4965,10 +4977,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 if unroll && self.unroll(src, &[], scope, &mut body)? {
                     return Ok(());
                 }
+                let it = reserved.unwrap_or_else(|| self.iterator());
                 let s_dom = self.elem_set_dom(*ty);
                 self.emit(Inst::IterStart { it, src });
                 self.hint_last(s_dom);
-                Lazy::Direct
+                (it, Lazy::Direct)
             }
         };
         let (top, done) = (self.label(), self.label());

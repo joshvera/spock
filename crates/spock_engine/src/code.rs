@@ -644,6 +644,9 @@ pub(crate) struct Code {
     /// Whether `init` iterates over large function/subset spaces (e.g. `IterMaps`) and
     /// should promote to native machine code before running `Search::initial`.
     pub init_heavy: bool,
+    /// How many elements loops were unrolled for while compiling, kept or not.
+    #[cfg(test)]
+    pub unrolled_elements: usize,
 }
 
 impl Code {

@@ -32,6 +32,10 @@ const UNROLL_BUDGET: usize = 1_500;
 const MODEL_UNROLL_BUDGET: usize = 3_000;
 /// The most instructions made and thrown away trying to unroll loops in one entry.
 const UNROLL_WASTE: usize = 4 * UNROLL_BUDGET;
+/// The most elements loops are unrolled for in one entry, those of loops then thrown away too.
+/// An element costs one whatever it compiles to: nested loops over a set that turns out to be
+/// empty make no instructions, but as many copies as their sets' sizes multiplied.
+const UNROLL_WORK: usize = 2_048;
 /// The most steps a value that depends on an unrolled loop's element is folded in. There is one
 /// for each element, so it is far less than a closed expression gets.
 const ELEMENT_FOLD_STEPS: usize = 20_000;
@@ -110,6 +114,8 @@ pub(super) struct Specialize {
     model_unrolled: usize,
     /// Those thrown away in this entry.
     wasted: usize,
+    /// The elements unrolled in this entry, never given back.
+    work: usize,
     /// Where the outermost loop being unrolled starts.
     unrolling: Option<usize>,
     fold_misses: usize,
@@ -218,6 +224,7 @@ impl<'p> Compiler<'p, '_, '_> {
     pub(super) fn start_unrolling(&mut self) {
         self.special.entry_unrolled = 0;
         self.special.wasted = 0;
+        self.special.work = 0;
     }
 
     // Values known when compiling.
@@ -398,6 +405,20 @@ impl<'p> Compiler<'p, '_, '_> {
         self.special.shared = mark.shared;
     }
 
+    /// Pays for one more element of a loop being unrolled, before it is compiled. Returns
+    /// whether there was enough left: if not, the loop has to be one.
+    fn start_element(&mut self) -> bool {
+        if self.special.work >= UNROLL_WORK {
+            return false;
+        }
+        self.special.work += 1;
+        #[cfg(test)]
+        {
+            self.code.unrolled_elements += 1;
+        }
+        true
+    }
+
     /// Whether the loops being unrolled are over their budget.
     fn over_budget(&self) -> bool {
         let special = &self.special;
@@ -408,13 +429,13 @@ impl<'p> Compiler<'p, '_, '_> {
     }
 
     /// Compiles what `unrolled` does, which stops with `None` once over budget
-    /// ([`Compiler::over_budget`]): then nothing is compiled, and the loop has to be one.
+    /// ([`Compiler::start_element`], [`Compiler::over_budget`]): then nothing is compiled, and the loop has to be one.
     fn try_unroll<T>(
         &mut self,
         scope: &mut Scope,
         unrolled: impl FnOnce(&mut Self, &mut Scope) -> R<Option<T>>,
     ) -> R<Option<T>> {
-        if self.special.wasted > UNROLL_WASTE {
+        if self.special.wasted > UNROLL_WASTE || self.special.work >= UNROLL_WORK {
             return Ok(None);
         }
         let mark = self.mark();
@@ -460,6 +481,9 @@ impl<'p> Compiler<'p, '_, '_> {
         elements.retain(|w| !skip.contains(w));
         let done = self.try_unroll(scope, |c, scope| {
             for w in elements {
+                if !c.start_element() {
+                    return Ok(None);
+                }
                 let elem = c.konst(w);
                 body(c, scope, Bind::Reg(elem))?;
                 if c.over_budget() {
@@ -515,6 +539,9 @@ impl<'p> Compiler<'p, '_, '_> {
             };
             let mut acc = base;
             for w in elements {
+                if !c.start_element() {
+                    return Ok(None);
+                }
                 let elem = c.konst(*w);
                 scope.set(local, Bind::Reg(elem));
                 let t = c.expr(term, scope)?;
@@ -1145,5 +1172,46 @@ mod tests {
         let map = |i: &Inst| matches!(i, Inst::BuildFinish { kind: Build::SortedMap, .. });
         assert!(!insts("b: { k -> self.v == k for k in 0..3 }[1]", true).iter().any(map));
         assert!(insts("b: { k -> self.v == k for k in 0..3 }[1]", false).iter().any(map));
+    }
+
+    /// The iterators of the model, and the elements loops were unrolled for, where the
+    /// invariant is `holds`.
+    fn iterators_and_elements(holds: &str) -> (u32, usize) {
+        let source = format!(
+            "struct State {{ z: Int }}
+            impl State {{
+                action init() -> State {{ State {{ z: 0 }} }}
+                action next(self) -> State {{ self }}
+                fn holds(self) -> Bool {{ {holds} }}
+            }}
+            model m {{ init = State::init; next = State::next; invariants = [State::holds]; }}"
+        );
+        let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let options = CompileOptions { rewrites: true, ..CompileOptions::default() };
+        let compiled = compile_with_options(&program, &[], &[], &mut heap, Backend::Vm, options)
+            .expect("the spec compiles");
+        (compiled.code.iters, compiled.code.unrolled_elements)
+    }
+
+    #[test]
+    fn loops_that_compile_to_nothing_still_spend_the_budget() {
+        // 16^5 copies of a loop over nothing make no instructions, over ranges and over
+        // ranges less an element.
+        for domain in ["0..16", "(0..16) - {3}"] {
+            let binders: Vec<String> = (0..5).map(|i| format!("v{i} in {domain}")).collect();
+            let holds =
+                format!("self.z == 0 || all {}, k in 0..0 {{ self.z != k }}", binders.join(", "));
+            let (iters, elements) = iterators_and_elements(&holds);
+            assert!(iters <= 6, "{domain}: {iters} iterators");
+            assert!((1..=super::UNROLL_WORK).contains(&elements), "{domain}: {elements} elements");
+        }
+        // Within budget they are gone, and take no iterators.
+        for (domain, copies) in [("0..16", 16), ("(0..16) - {3}", 15)] {
+            let holds =
+                format!("self.z == 0 || all i in {domain}, k in 0..0 {{ self.z != k + i }}");
+            assert_eq!(iterators_and_elements(&holds), (0, copies), "{domain}");
+        }
     }
 }
