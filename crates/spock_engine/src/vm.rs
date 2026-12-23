@@ -1149,6 +1149,8 @@ fn op3(heap: &mut Heap, op: Op3, a: Word, b: Word, c: Word) -> Result<Word> {
         Op3::Slice => heap.slice(a, b, c),
         Op3::MapAt => Ok(heap.map_at(a, b, c)),
         Op3::InMaps => Ok(Word::bool(heap.in_maps(a, b, c))),
+        Op3::RelImage => Ok(heap.rel_image(a, b, c)),
+        Op3::RelImageSet => Ok(heap.rel_image_set(a, b, c)),
     }
 }
 

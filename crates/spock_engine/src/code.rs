@@ -176,6 +176,10 @@ pub(crate) enum Op3 {
     MapAt,
     /// Whether map `a` is in `maps(b, c)`, without building `maps(b, c)`.
     InMaps,
+    /// Single-source relational image `{e.1 for e in a if e.0 == c && e.1 in b}`.
+    RelImage,
+    /// Multi-source relational image `{e.1 for e in a if e.0 in c && e.1 in b}`.
+    RelImageSet,
 }
 
 /// What a builder makes of the words pushed into it.

@@ -1557,6 +1557,79 @@ impl<'s> Heap<'s> {
         }
         self.set(&mut out)
     }
+
+    /// Single-source relational image `{e.1 for e in edges if e.0 == src && e.1 in verts}`.
+    /// Pairs in `edges` are ordered by `(e.0, e.1)`, so all edges out of `src` form a
+    /// contiguous run whose second components are already sorted and distinct.
+    pub(crate) fn rel_image(&mut self, edges: Word, verts: Word, src: Word) -> Word {
+        if edges == Word::EMPTY_SET || verts == Word::EMPTY_SET {
+            return Word::EMPTY_SET;
+        }
+        let store = self.store;
+        let edge_slice = store.words(edges);
+        if edge_slice.is_empty() {
+            return Word::EMPTY_SET;
+        }
+        let lo = edge_slice.partition_point(|&e| cmp(store, store.words(e)[0], src).is_lt());
+        let mut out = self.take_scratch();
+        let mut i = lo;
+        while i < edge_slice.len() {
+            let pair = store.words(edge_slice[i]);
+            if pair[0] != src {
+                break;
+            }
+            let dst = pair[1];
+            if self.contains(verts, dst) {
+                out.push(dst);
+            }
+            i += 1;
+        }
+        let w = self.set_sorted(&out);
+        self.scratch = out;
+        w
+    }
+
+    /// Multi-source relational image `{e.1 for e in edges if e.0 in from && e.1 in verts}`.
+    pub(crate) fn rel_image_set(&mut self, edges: Word, verts: Word, from: Word) -> Word {
+        if edges == Word::EMPTY_SET || verts == Word::EMPTY_SET || from == Word::EMPTY_SET {
+            return Word::EMPTY_SET;
+        }
+        let mut from_buf = [Word::FALSE; 56];
+        let srcs = set_words(self.store, from, &mut from_buf);
+        if srcs.len() == 1 {
+            return self.rel_image(edges, verts, srcs[0]);
+        }
+        let store = self.store;
+        let edge_slice = store.words(edges);
+        if edge_slice.is_empty() {
+            return Word::EMPTY_SET;
+        }
+        let mut out = self.take_scratch();
+        // Both `srcs` and `edge_slice` (by `e.0`) are sorted in `cmp` order, so `pos`
+        // advances monotonically across sources.
+        let mut pos = 0usize;
+        for &src in srcs {
+            let rem = &edge_slice[pos..];
+            if rem.is_empty() {
+                break;
+            }
+            pos += rem.partition_point(|&e| cmp(store, store.words(e)[0], src).is_lt());
+            while pos < edge_slice.len() {
+                let pair = store.words(edge_slice[pos]);
+                if pair[0] != src {
+                    break;
+                }
+                let dst = pair[1];
+                if self.contains(verts, dst) {
+                    out.push(dst);
+                }
+                pos += 1;
+            }
+        }
+        let w = self.set(&mut out);
+        self.scratch = out;
+        w
+    }
 }
 
 /// Binomial coefficient `C(n, k)`, exact without `u64` overflow for all `n <= 54`.

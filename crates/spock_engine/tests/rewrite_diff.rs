@@ -773,3 +773,53 @@ fn unordered_sequence_elements_membership_evaluates_probe_before_sequence() {
         r.outcome
     );
 }
+
+#[test]
+fn rel_image_single_and_multi_source_agree_across_rewrites_and_backends() {
+    // Sailfish-like DAG with single-source `children`, multi-source `descendants`,
+    // `all c in children(...)` (`nest_unordered`), and a negative-control broken invariant.
+    let ok_source = r#"
+        fn children(vs: Set<Int>, es: Set<(Int, Int)>, v: Int) -> Set<Int> {
+            { c for c in vs if (v, c) in es }
+        }
+        fn step_down(vs: Set<Int>, es: Set<(Int, Int)>, from: Set<Int>) -> Set<Int> {
+            { c for c in vs if exists v in from { (v, c) in es } }
+        }
+        struct State { vs: Set<Int>, es: Set<(Int, Int)> }
+        impl State {
+            action init() -> State { State { vs: {0}, es: {} } }
+            action next(self) -> State {
+                any v in {1, 2, 3} {
+                    require !(v in self.vs);
+                    any ps in { u for u in self.vs if u < v }.subsets() {
+                        require !ps.is_empty();
+                        Self {
+                            vs: self.vs | {v},
+                            es: self.es | { (v, p) for p in ps } | { (v, 99) },
+                        }
+                    }
+                }
+            }
+            fn inv(self) -> Bool {
+                all v in self.vs {
+                    all c in children(self.vs, self.es, v) { c < v }
+                }
+                    && step_down(self.vs, self.es, self.vs) <= self.vs
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::inv];
+            deadlock = false;
+        }
+    "#;
+    let r = assert_rewrites_agree(ok_source, "m", 500);
+    assert_eq!(r.outcome, Outcome::Ok);
+
+    // Negative control: adding an edge to a larger vertex violates `inv` at the exact same
+    // depth/trace across JIT/VM and rewrites=true/false.
+    let bad_source = ok_source.replace("c < v", "c + 1 < v");
+    let r_bad = assert_rewrites_agree(&bad_source, "m", 500);
+    assert!(matches!(r_bad.outcome, Outcome::InvariantViolated { .. }));
+}

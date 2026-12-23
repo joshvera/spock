@@ -2067,6 +2067,16 @@ impl Gen<'_, '_> {
                 let w = self.call_vals(H::Op3InMaps, &[va, vb, vc]);
                 self.set(dst, w);
             }
+            Inst::Op3 { op: Op3::RelImage, dst, a, b, c } => {
+                let (va, vb, vc) = (self.reg(a), self.reg(b), self.reg(c));
+                let w = self.call_vals(H::Op3RelImage, &[va, vb, vc]);
+                self.set(dst, w);
+            }
+            Inst::Op3 { op: Op3::RelImageSet, dst, a, b, c } => {
+                let (va, vb, vc) = (self.reg(a), self.reg(b), self.reg(c));
+                let w = self.call_vals(H::Op3RelImageSet, &[va, vb, vc]);
+                self.set(dst, w);
+            }
             Inst::Op3 { op, dst, a, b, c } => {
                 self.fallible(H::Op3, &[op as i64, r(dst), r(a), r(b), r(c), at]);
             }
@@ -2761,6 +2771,8 @@ enum H {
     Op3Put,
     Op3InMaps,
     MapEq,
+    Op3RelImage,
+    Op3RelImageSet,
 }
 
 type Helper = (&'static str, *const u8, usize);
@@ -2818,6 +2830,8 @@ const HELPERS: &[Helper] = &[
     ("spock_op3_put", h_op3_put as *const u8, 3),
     ("spock_op3_in_maps", h_op3_in_maps as *const u8, 3),
     ("spock_map_eq", h_map_eq as *const u8, 1),
+    ("spock_op3_rel_image", h_op3_rel_image as *const u8, 3),
+    ("spock_op3_rel_image_set", h_op3_rel_image_set as *const u8, 3),
 ];
 
 /// A run's state, as a helper sees it.
@@ -3268,7 +3282,8 @@ extern "C" fn h_rational(ctx: *mut Ctx, at: i64) -> i64 {
     })
 }
 
-const OP3S: [Op3; 5] = [Op3::Put, Op3::SetIndex, Op3::Slice, Op3::MapAt, Op3::InMaps];
+const OP3S: [Op3; 7] =
+    [Op3::Put, Op3::SetIndex, Op3::Slice, Op3::MapAt, Op3::InMaps, Op3::RelImage, Op3::RelImageSet];
 
 extern "C" fn h_op3(ctx: *mut Ctx, op: i64, dst: i64, a: i64, b: i64, c: i64, at: i64) -> i64 {
     helper_fast(ctx, |r| {
@@ -3291,6 +3306,26 @@ extern "C" fn h_op3_in_maps(ctx: *mut Ctx, m: i64, k: i64, v: i64) -> i64 {
         Word::from_bits(v as u64),
     ))
     .raw() as i64
+}
+
+extern "C" fn h_op3_rel_image(ctx: *mut Ctx, edges: i64, verts: i64, src: i64) -> i64 {
+    heap_of(ctx)
+        .rel_image(
+            Word::from_bits(edges as u64),
+            Word::from_bits(verts as u64),
+            Word::from_bits(src as u64),
+        )
+        .raw() as i64
+}
+
+extern "C" fn h_op3_rel_image_set(ctx: *mut Ctx, edges: i64, verts: i64, from: i64) -> i64 {
+    heap_of(ctx)
+        .rel_image_set(
+            Word::from_bits(edges as u64),
+            Word::from_bits(verts as u64),
+            Word::from_bits(from as u64),
+        )
+        .raw() as i64
 }
 
 extern "C" fn h_map_eq(ctx: *mut Ctx, at: i64) -> i64 {
@@ -3366,6 +3401,14 @@ mod tests {
             ("spock_op3_in_maps", h_op3_in_maps as *const u8, 3)
         );
         assert_eq!(HELPERS[H::MapEq as usize], ("spock_map_eq", h_map_eq as *const u8, 1));
-        assert_eq!(HELPERS.len(), H::MapEq as usize + 1);
+        assert_eq!(
+            HELPERS[H::Op3RelImage as usize],
+            ("spock_op3_rel_image", h_op3_rel_image as *const u8, 3)
+        );
+        assert_eq!(
+            HELPERS[H::Op3RelImageSet as usize],
+            ("spock_op3_rel_image_set", h_op3_rel_image_set as *const u8, 3)
+        );
+        assert_eq!(HELPERS.len(), H::Op3RelImageSet as usize + 1);
     }
 }

@@ -332,6 +332,80 @@ fn match_rel_join_setof<'a>(
     eq_ok.then_some((r1, r2))
 }
 
+enum RelImageMatch<'a> {
+    Single { verts: &'a Expr, edges: &'a Expr, src: &'a Expr },
+    Multi { verts: &'a Expr, edges: &'a Expr, from: &'a Expr },
+}
+
+/// Matches relational image comprehensions:
+/// - `{ c for c in V if (v, c) in E }`
+/// - `{ c for c in V if exists v in vs { (v, c) in E } }`
+///
+/// Requires that `V`, `E`, and `v`/`vs` do not mention `c` (nor `v` in `E`) and cannot fail.
+/// Only pairs with `c` as the whole second component match; mirrored `(c, v)` is declined.
+fn match_rel_image_setof<'a>(
+    hoist: &mut Hoist<'_>,
+    binders: &'a [(LocalId, Domain)],
+    filter: Option<&'a Expr>,
+    value: &'a Expr,
+) -> Option<RelImageMatch<'a>> {
+    let [(c, Domain::Set(verts))] = binders else {
+        return None;
+    };
+    if !matches!(value.kind, ExprKind::Local(l) if l == *c) {
+        return None;
+    }
+    let fl = filter?;
+    let matched = match &fl.kind {
+        ExprKind::Binary(BinOp::In, lhs, edges) => {
+            let ExprKind::Tuple(elems) = &lhs.kind else {
+                return None;
+            };
+            if elems.len() != 2 || !matches!(elems[1].kind, ExprKind::Local(l) if l == *c) {
+                return None;
+            }
+            let src = &elems[0];
+            if expr_mentions_local(edges, *c) || expr_mentions_local(src, *c) {
+                return None;
+            }
+            RelImageMatch::Single { verts, edges, src }
+        }
+        ExprKind::Quant { exists: true, binders: qbinders, body } => {
+            let [(v, Domain::Set(from))] = qbinders.as_slice() else {
+                return None;
+            };
+            if expr_mentions_local(from, *c) {
+                return None;
+            }
+            let ExprKind::Binary(BinOp::In, lhs, edges) = &body.kind else {
+                return None;
+            };
+            let ExprKind::Tuple(elems) = &lhs.kind else {
+                return None;
+            };
+            if elems.len() != 2
+                || !matches!(elems[0].kind, ExprKind::Local(lv) if lv == *v)
+                || !matches!(elems[1].kind, ExprKind::Local(lc) if lc == *c)
+            {
+                return None;
+            }
+            if expr_mentions_local(edges, *c) || expr_mentions_local(edges, *v) {
+                return None;
+            }
+            RelImageMatch::Multi { verts, edges, from }
+        }
+        _ => return None,
+    };
+    let (v_expr, e_expr, t_expr) = match matched {
+        RelImageMatch::Single { verts, edges, src } => (verts, edges, src),
+        RelImageMatch::Multi { verts, edges, from } => (verts, edges, from),
+    };
+    if hoist.can_fail(v_expr) || hoist.can_fail(e_expr) || hoist.can_fail(t_expr) {
+        return None;
+    }
+    Some(matched)
+}
+
 fn collect_pattern_locals(pat: &Pattern, out: &mut Vec<LocalId>) {
     match pat {
         Pattern::Bind(l) => out.push(*l),
@@ -2564,6 +2638,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.place(done_lbl);
                     return Ok(dst);
                 }
+                if self.rewrites
+                    && let Some(m) =
+                        match_rel_image_setof(&mut self.hoist, binders, filter.as_deref(), value)
+                {
+                    return self.emit_rel_image(m, scope);
+                }
                 let b = self.collector(Build::Set, binders.iter().map(|(_, domain)| domain));
                 self.emit(Inst::BuildStart { b });
                 self.nest(binders, scope, &mut |c, scope| {
@@ -3154,6 +3234,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
                 if self.is_closed_const_root(s) || self.hoist.can_fail(s) {
                     let sv = self.expr(s, scope)?;
+                    return Ok(self.op2(Op2::In, x_reg, sv));
+                }
+                if self.rewrites
+                    && let Some(m) =
+                        match_rel_image_setof(&mut self.hoist, binders, filter.as_deref(), value)
+                {
+                    let sv = self.emit_rel_image(m, scope)?;
                     return Ok(self.op2(Op2::In, x_reg, sv));
                 }
                 let dst = self.fresh(Word::bool(false));
@@ -4830,7 +4917,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             {
                 let (inner_local, inner_dom) = &inner_binders[0];
                 let is_identity = matches!(value.kind, ExprKind::Local(l) if l == *inner_local);
-                let can_fuse = !self.hoist.domain_can_fail(inner_dom)
+                let is_rel_image =
+                    match_rel_image_setof(&mut self.hoist, inner_binders, filter.as_deref(), value)
+                        .is_some();
+                let can_fuse = !is_rel_image
+                    && !self.hoist.domain_can_fail(inner_dom)
                     && filter.as_ref().is_none_or(|fl| !self.hoist.can_fail(fl))
                     && !self.hoist.can_fail(value)
                     && (!body_can_fail || is_identity);
@@ -4872,7 +4963,15 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 {
                     let (inner_local, inner_dom) = &inner_binders[0];
                     let is_identity = matches!(value.kind, ExprKind::Local(l) if l == *inner_local);
-                    let can_fuse = !self.hoist.domain_can_fail(inner_dom)
+                    let is_rel_image = match_rel_image_setof(
+                        &mut self.hoist,
+                        inner_binders,
+                        filter.as_deref(),
+                        value,
+                    )
+                    .is_some();
+                    let can_fuse = !is_rel_image
+                        && !self.hoist.domain_can_fail(inner_dom)
                         && filter.as_ref().is_none_or(|fl| !self.hoist.can_fail(fl))
                         && !self.hoist.can_fail(value)
                         && (!body_can_fail || is_identity);
@@ -4920,6 +5019,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             c.active_quant_locals.pop();
             r
         })
+    }
+
+    fn emit_rel_image(&mut self, m: RelImageMatch<'_>, scope: &mut Scope) -> R<Reg> {
+        let (op, verts, edges, third) = match m {
+            RelImageMatch::Single { verts, edges, src } => (Op3::RelImage, verts, edges, src),
+            RelImageMatch::Multi { verts, edges, from } => (Op3::RelImageSet, verts, edges, from),
+        };
+        let v_reg = self.expr(verts, scope)?;
+        let e_reg = self.expr(edges, scope)?;
+        let t_reg = self.expr(third, scope)?;
+        let dst = self.reg();
+        self.emit(Inst::Op3 { op, dst, a: e_reg, b: v_reg, c: t_reg });
+        Ok(dst)
     }
 
     /// Loops over every combination of the binders' domains, a later domain seeing the
