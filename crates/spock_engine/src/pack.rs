@@ -247,6 +247,29 @@ impl Run {
 const MAX_RUNS: usize = 4;
 /// A code wider than this isn't worth its time: its slot stays a whole word.
 const MAX_CODE_BITS: u32 = 48;
+/// Maximum weighted run-packing work per generated state (`singles + optionals + 2 * unions`).
+///
+/// Run-packing executes on every generated state before seen-set lookup, including duplicates.
+/// Compact models (`Philosophers7`, `MCBoulanger`, `MCBakery`) have <= ~15 simple run slots and
+/// keep full run-packing for 60–66% RSS savings, while wide run/union-heavy models (such as
+/// `MCbtree` with ~87 run slots, ~78 of them multi-run unions) spend more time packing
+/// duplicates than they save hashing raw words, so they fall back to bit-field-only or unpacked
+/// storage.
+const MAX_RUN_WORK: usize = 48;
+
+fn run_work(run_slots: &[(Vec<Run>, Vec<u16>)]) -> usize {
+    run_slots
+        .iter()
+        .map(|(runs, slots)| {
+            let weight = match runs[..] {
+                [_] => 1,
+                [absent, _] if absent.is_absent() => 1,
+                _ => 2,
+            };
+            weight * slots.len()
+        })
+        .sum()
+}
 
 /// Where a slot's code is: from bit `shift` of word `word`, going on in word `next` if it
 /// straddles two. If it doesn't, `next` is `word`, so that reading it takes no branch.
@@ -599,10 +622,13 @@ impl StatePacker {
                 }
             }
         }
-        if !run_slots.is_empty() {
+        let use_runs = !run_slots.is_empty() && run_work(&run_slots) <= MAX_RUN_WORK;
+        if use_runs {
             // Its first bit is `INTERNED`.
             words.push(WordPlan::default());
             cur_shift = 1;
+        } else {
+            run_slots.clear();
         }
 
         for (base, count, slot_ty, optional) in fields {
@@ -645,7 +671,7 @@ impl StatePacker {
                         }
                     }
                 }
-            } else if find.slot(slot_ty, optional).is_none() {
+            } else if !use_runs || find.slot(slot_ty, optional).is_none() {
                 for k in 0..count {
                     raw_slots.push((base + k) as u16);
                 }
@@ -1141,5 +1167,151 @@ mod tests {
         assert!(packer.raw_slots.is_empty());
         let unions: usize = packer.unions.iter().map(|(_, places)| places.len()).sum();
         assert_eq!(unions + packer.optionals.len(), 8, "all but the set of a range");
+    }
+
+    fn with_packer(
+        types: &str,
+        fields: &str,
+        writers: usize,
+        check: impl FnOnce(&Program, &Store, &mut Heap<'_>, &Layout, Option<StatePacker>),
+    ) {
+        let src = format!(
+            "{types}
+             struct State {{ {fields} }}
+             impl State {{
+                 action init() -> State {{ let none: Set<State> = {{}}; choose s in none {{ true }} }}
+                 action next(self) -> State {{ self }}
+             }}
+             model m {{ init = State::init; next = State::next; }}"
+        );
+        let program = spock_types::load("pack_cost_test.spock", &src, None)
+            .unwrap_or_else(|d| panic!("{}", d.render("pack_cost_test.spock", &src)));
+        let store = Store::new(10, writers);
+        let mut heap = Heap::new(store.writer(writers - 1));
+        let compiled =
+            crate::compile::compile(&program, &[], &[], &mut heap, crate::Backend::Vm).unwrap();
+        let layout = &compiled.code.layout;
+        let packer = StatePacker::new(&program, layout, &store, &compiled.consts, writers);
+        check(&program, &store, &mut heap, layout, packer);
+    }
+
+    #[test]
+    fn wide_run_heavy_state_skips_run_packing() {
+        // 30 union slots (`Map<1..=30, Opt>` -> 60 weighted run work > MAX_RUN_WORK)
+        // plus 2 Bool slots: run-packing is rejected and bit-fields alone save < 25%,
+        // so the packer stays off (unpacked, matching `main`).
+        with_packer(
+            "type Opt = | None | Some(1..=30);",
+            "a: Map<1..=30, Opt>, flag1: Bool, flag2: Bool",
+            1,
+            |_, _, _, layout, packer| {
+                assert_eq!(layout.slots, 32);
+                assert!(packer.is_none(), "wide union-heavy state must skip run packing");
+            },
+        );
+    }
+
+    #[test]
+    fn run_work_boundary_48_packs_and_49_skips() {
+        // 24 union slots => weighted run_work == 48 (inclusive MAX_RUN_WORK) -> packs with runs.
+        with_packer(
+            "type Opt = | None | Some(1..=24);",
+            "a: Map<1..=24, Opt>",
+            1,
+            |_, _, _, layout, packer| {
+                assert_eq!(layout.slots, 24);
+                let packer = packer.expect("run_work == 48 must keep run packing");
+                assert!(packer.has_runs());
+            },
+        );
+        // 24 union slots + 1 single range => weighted run_work == 49 (> MAX_RUN_WORK) -> skips.
+        with_packer(
+            "type Opt = | None | Some(1..=24);",
+            "a: Map<1..=24, Opt>, extra: 0..=10",
+            1,
+            |_, _, _, layout, packer| {
+                assert_eq!(layout.slots, 25);
+                assert!(packer.is_none(), "run_work == 49 must skip run packing");
+            },
+        );
+    }
+
+    #[test]
+    fn wide_run_heavy_state_falls_back_to_bit_fields() {
+        // 30 union slots (60 weighted run work > MAX_RUN_WORK) plus 20 Bool slots:
+        // run-packing is rejected, but Tier-1 bit-field packing still compresses 50 -> 31 words
+        // (>= 25% savings) with zero run overhead and lossless roundtrip.
+        with_packer(
+            "type Opt = | None | Some(1..=30);",
+            "a: Map<1..=30, Opt>, flags: Map<1..=20, Bool>",
+            1,
+            |program, store, heap, layout, packer| {
+                let packer = packer.expect("Tier-1 bit-field fallback should activate");
+                assert!(!packer.has_runs(), "run packing must be disabled above MAX_RUN_WORK");
+                assert_eq!(packer.raw_slots.len(), 30);
+                assert_eq!(packer.packed_words, 31);
+
+                let opt_ty = program.types.iter().position(|d| d.name == "Opt").unwrap() as u32;
+                let mut state = vec![Word::ABSENT; layout.slots];
+                for (i, slot) in state.iter_mut().enumerate().take(30) {
+                    *slot = if i % 2 == 0 {
+                        Word::ctor(opt_ty, 0)
+                    } else {
+                        heap.data(Word::ctor(opt_ty, 1), &[Word::int(i as i32 + 1)])
+                    };
+                }
+                for (i, slot) in state[30..50].iter_mut().enumerate() {
+                    *slot = Word::bool(i % 3 == 0);
+                }
+                let mut packed = vec![Word::FALSE; packer.packed_words];
+                packer.pack(heap, &state, &mut packed);
+                let mut unpacked = vec![Word::FALSE; layout.slots];
+                packer.unpack(store, &packed, &mut unpacked);
+                assert_eq!(unpacked, state);
+            },
+        );
+    }
+
+    #[test]
+    fn compact_run_state_keeps_run_packing_and_fallback() {
+        // Philosophers7-shaped state: 21 slots (7 Tier-1 + 14 optional ranges, run_work = 14)
+        // packs into 1 word, and an out-of-range integer takes the interned fallback cleanly.
+        with_packer(
+            "type Phase = | Think | Wait | Eat;",
+            "phase: Map<0..7, Phase>, owner: Map<0..7, 0..=7>, meals: Map<0..7, 0..=2>",
+            1,
+            |program, store, heap, layout, packer| {
+                let packer = packer.expect("compact run state should pack");
+                assert!(packer.has_runs());
+                assert_eq!(layout.slots, 21);
+                assert_eq!(packer.packed_words, 1);
+
+                let phase_ty =
+                    program.types.iter().position(|d| d.name == "Phase").unwrap() as u32;
+                let mut state = vec![Word::FALSE; layout.slots];
+                for i in 0..7 {
+                    state[i] = Word::ctor(phase_ty, (i % 3) as u32);
+                    state[7 + i] = Word::int(i as i32);
+                    state[14 + i] = Word::int((i % 3) as i32);
+                }
+                let mut packed = vec![Word::FALSE; packer.packed_words];
+                packer.pack(heap, &state, &mut packed);
+                assert_eq!(packed[0].raw() & INTERNED, 0, "in-range state packs as codes");
+                let mut unpacked = vec![Word::FALSE; layout.slots];
+                packer.unpack(store, &packed, &mut unpacked);
+                assert_eq!(unpacked, state);
+
+                // Push one meal count outside 0..=2 -> must take interned fallback and unpack identically.
+                state[14] = Word::int(3);
+                packer.pack(heap, &state, &mut packed);
+                assert_ne!(
+                    packed[0].raw() & INTERNED,
+                    0,
+                    "out-of-range state takes interned fallback"
+                );
+                packer.unpack(store, &packed, &mut unpacked);
+                assert_eq!(unpacked, state);
+            },
+        );
     }
 }

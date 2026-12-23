@@ -62,6 +62,28 @@ fn a_state_outside_its_types_is_reported_whole() {
     }
 }
 
+/// Negative control: a compact map-of-ranges state (Philosophers7 shape, 21 slots packed into 1
+/// word) that steps outside its packed range must take the interned fallback cleanly and report
+/// the range violation with the exact offending value.
+#[test]
+fn packed_map_range_violation_triggers_fallback_and_reports_cleanly() {
+    let report = spec(
+        "type Phase = | Think | Wait | Eat;",
+        "phase: Map<0..7, Phase>, owner: Map<0..7, 0..=7>, meals: Map<0..7, 0..=2>",
+        "phase: { i -> Think for i in 0..7 }, owner: { i -> i for i in 0..7 }, meals: { i -> 0 for i in 0..7 }",
+        "Self { ..self, meals: self.meals.update(0, self.meals[0] + 1) }",
+    );
+    // meals[0]: 0 -> 1 -> 2 -> 3 (out of 0..=2)
+    assert_eq!(violation(&report), ("State.meals: Map<0..=6, 0..=2>", 4));
+    let Outcome::InvariantViolated { trace, .. } = &report.outcome else { unreachable!() };
+    let last_meals = &trace.last().expect("a trace").fields[2];
+    let Value::Map(entries) = last_meals else { panic!("expected map, got {last_meals:?}") };
+    assert!(
+        entries.contains(&(Value::Int(0), Value::Int(3))),
+        "expected meals[0] == 3 in trace, got {entries:?}"
+    );
+}
+
 #[test]
 fn an_initial_state_outside_its_range_is_a_violation() {
     let report = spec("", "x: 0..3", "x: 5", "self");
