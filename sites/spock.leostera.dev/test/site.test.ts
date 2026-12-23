@@ -221,8 +221,8 @@ describe('spock.leostera.dev worker', () => {
     const v19Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.19'))!.text();
     for (const needle of [
       'CDCL(T)',
-      'ProofCert',
-      'Metal GPU LTL liveness SCC engine',
+      'proof certificates',
+      'Metal GPU LTL liveness engine',
       '46 Lean 4 theorems',
       '--auto-symmetry',
       'RFD0026',
