@@ -7,7 +7,7 @@
 
 mod common;
 
-use spock_engine::{Backend, Options, Outcome, Report, Value, check_on};
+use spock_engine::{Backend, Options, Outcome, Report, Value, check_arms, check_on};
 
 use common::load;
 
@@ -628,4 +628,149 @@ fn coi_projected_failure_replay_respects_explicit_rewrites_false() {
             vec![Value::Int(3), Value::Bool(true)]
         );
     }
+}
+
+#[test]
+fn unordered_sequence_elements_parity_and_negative_control() {
+    // 4-way `{rewrites=true, false} x {JIT, VM}` parity over empty, unsorted, and duplicate
+    // sequences for `all`, `exists`, `in`, multi-binder quantifiers, and nested comprehensions.
+    let ok_source = r#"
+        struct State { q: Seq<Int>, seen: Bool }
+        impl State {
+            action init() -> State { State { q: [], seen: false } }
+            action next(self) -> State {
+                require self.q.len() < 3;
+                any x in {2, 1, 2} {
+                    let q2 = self.q.push(x);
+                    let has_two = 2 in q2.elements();
+                    let all_ok = all e in q2.elements() { e == 1 || e == 2 };
+                    let pair_ok = all e in q2.elements(), y in {1, 2} { e + y <= 4 };
+                    let ex = exists e in q2.elements() { e == 1 };
+                    let in_comp = 1 in { e for e in q2.elements() };
+                    Self { q: q2, seen: has_two && all_ok && pair_ok && (ex == in_comp) }
+                }
+            }
+            fn holds(self) -> Bool {
+                all e in self.q.elements() { e >= 1 && e <= 2 }
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::holds];
+            deadlock = false;
+        }
+    "#;
+    let r = assert_rewrites_agree(ok_source, "m", 200);
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert_eq!(r.distinct, 15); // 1 + 2 + 4 + 8 sequences of length 0..=3 over {1, 2}
+
+    // Fallible body & fallible later domain error-order parity across all 4 modes.
+    let err_body = r#"
+        struct State { q: Seq<Int>, done: Bool }
+        impl State {
+            action init() -> State { State { q: [2, 0], done: false } }
+            action next(self) -> State { require !self.done; Self { ..self, done: true } }
+            fn holds(self) -> Bool {
+                !self.done || !(all y in self.q.elements() { if y == 2 { false } else { 10 / y != 77 } })
+            }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::holds]; deadlock = false; }
+    "#;
+    let r = assert_rewrites_agree(err_body, "m", 10);
+    assert!(matches!(r.outcome, Outcome::Error { ref message, .. } if message.contains("division by zero")));
+
+    // Fallible sequence expression (`self.q.tail()` on empty seq) fails identically across all 4 modes.
+    let err_seq = r#"
+        struct State { q: Seq<Int>, done: Bool }
+        impl State {
+            action init() -> State { State { q: [], done: false } }
+            action next(self) -> State { require !self.done; Self { ..self, done: true } }
+            fn holds(self) -> Bool { !self.done || (1 in self.q.tail().elements()) }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::holds]; deadlock = false; }
+    "#;
+    let r = assert_rewrites_agree(err_seq, "m", 10);
+    assert!(matches!(r.outcome, Outcome::Error { .. }));
+
+    // Negative control: invariant using `all m in self.q.elements() { m <= 2 }` must catch a
+    // pushed out-of-range element (`3`) at the same depth with the same trace in all 4 modes.
+    let bad_source = r#"
+        struct State { q: Seq<Int> }
+        impl State {
+            action init() -> State { State { q: [2, 1, 2] } }
+            action next(self) -> State {
+                require self.q.len() < 4;
+                Self { q: self.q.push(3) }
+            }
+            fn holds(self) -> Bool {
+                all e in self.q.elements() { e <= 2 }
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::holds];
+            deadlock = false;
+        }
+    "#;
+    let r = assert_rewrites_agree(bad_source, "m", 10);
+    let Outcome::InvariantViolated { name, trace } = &r.outcome else {
+        panic!("expected invariant violation, got {:?}", r.outcome);
+    };
+    assert_eq!((name.as_str(), trace.len()), ("State::holds", 2));
+}
+
+#[test]
+fn unordered_sequence_elements_check_arms_preserves_set_order() {
+    // Canonical set order for `[2, 0].elements()` visits 0 then 2, so the `exists` body
+    // executes both the `else` arm (x == 0) and the `then` arm (x == 2). Direct sequence
+    // order would visit 2 first and short-circuit before hitting the `else` arm.
+    let source = r#"
+        struct State { q: Seq<Int>, seen: Bool }
+        impl State {
+            action init() -> State { State { q: [2, 0], seen: false } }
+            action next(self) -> State {
+                Self { ..self, seen: exists x in self.q.elements() {
+                    if x == 2 { true } else { x == 1 }
+                } }
+            }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let program = load(source, "m");
+    let base = Options { workers: 1, progress: false, ..Options::exact() };
+    let (report_on, arms_on) = check_arms(&program, &Options { rewrites: true, ..base });
+    let (report_off, arms_off) = check_arms(&program, &Options { rewrites: false, ..base });
+
+    assert_eq!(report_on.outcome, Outcome::Ok);
+    assert_eq!(report_off.outcome, Outcome::Ok);
+    assert_eq!(arms_on, arms_off, "check_arms hit flags disagreed between rewrites=true and false");
+    assert_eq!(arms_on.len(), 2, "expected both arms of the `if` expression");
+    assert!(
+        arms_on.iter().all(|&(_, hit)| hit),
+        "expected both arms to be hit in canonical set order, got {arms_on:?}"
+    );
+}
+
+#[test]
+fn unordered_sequence_elements_membership_evaluates_probe_before_sequence() {
+    // Both the membership probe (`10 / 0`, division by zero) and the sequence (`self.q.tail()`
+    // on `[]`, empty sequence) fail with distinct errors. Probe evaluation must take precedence
+    // across all `{rewrites=true, false} x {JIT, VM}` modes.
+    let source = r#"
+        struct State { q: Seq<Int>, done: Bool }
+        impl State {
+            action init() -> State { State { q: [], done: false } }
+            action next(self) -> State { require !self.done; Self { ..self, done: true } }
+            fn holds(self) -> Bool { !self.done || ((10 / 0) in self.q.tail().elements()) }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::holds]; deadlock = false; }
+    "#;
+    let r = assert_rewrites_agree(source, "m", 10);
+    assert!(
+        matches!(r.outcome, Outcome::Error { ref message, .. } if message.contains("division by zero")),
+        "expected probe's division-by-zero error to take precedence, got {:?}",
+        r.outcome
+    );
 }

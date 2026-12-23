@@ -3202,6 +3202,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     Ok(self.op2(Op2::HasKey, map, x_reg))
                 }
             }
+            ExprKind::Builtin(Builtin::Elements, args) if self.rewrites && args.len() == 1 => {
+                let seq = self.expr(&args[0], scope)?;
+                let it = self.code.iters;
+                self.code.iters += 1;
+                self.emit(Inst::IterStart { it, src: seq });
+                self.hint_last(SetDom::NeverBitset);
+                let dst = self.fresh(Word::bool(false));
+                let (top, done) = (self.label(), self.label());
+                let elem = self.reg();
+                self.place(top);
+                self.emit(Inst::IterNext { it, dst: elem, done });
+                let eq = self.op2(Op2::Eq, elem, x_reg);
+                self.emit(Inst::Test { cond: eq, when: false, to: top });
+                self.emit(Inst::Const { dst, w: Word::bool(true) });
+                self.place(done);
+                Ok(dst)
+            }
             ExprKind::Builtin(Builtin::Maps, args) => {
                 let (keys, vals) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
                 let dst = self.reg();
@@ -4735,10 +4752,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     /// Like [`Compiler::nest`], but for order- and duplicate-invariant consumers (`all`/`exists`
-    /// and `x in { ... }`): fuses single-binder non-constant `SetOf` domains (and 1-hop
-    /// non-memoized helpers returning a `SetOf` that depend on an enclosing binder, like
-    /// `children(dag, v)`) directly into the loop without defeating loop-invariant hoisting or
-    /// `cur_memo`.
+    /// and `x in { ... }`): walks `seq.elements()` directly without materializing a set, and
+    /// fuses single-binder non-constant `SetOf` domains (and 1-hop non-memoized helpers
+    /// returning a `SetOf` that depend on an enclosing binder, like `children(dag, v)`) directly
+    /// into the loop without defeating loop-invariant hoisting or `cur_memo`.
     fn nest_unordered(
         &mut self,
         binders: &[(LocalId, Domain)],
@@ -4749,6 +4766,38 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let Some(((local, domain), rest)) = binders.split_first() else {
             return inner(self, scope);
         };
+        // Walk a sequence directly instead of building `seq.elements()` when neither the body
+        // nor any remaining binder domain can fail, and arm recording is off (sequence order
+        // differs from canonical set order, which can change short-circuit arm hits under
+        // `check_arms`, while duplicates are harmless for order- and duplicate-invariant
+        // consumers).
+        if self.rewrites
+            && self.arms.is_none()
+            && !body_can_fail
+            && rest.iter().all(|(_, d)| !self.hoist.domain_can_fail(d))
+            && let Domain::Set(set) = domain
+            && let ExprKind::Builtin(Builtin::Elements, args) = &set.kind
+            && args.len() == 1
+        {
+            let seq = self.expr(&args[0], scope)?;
+            let it = self.code.iters;
+            self.code.iters += 1;
+            self.emit(Inst::IterStart { it, src: seq });
+            self.hint_last(SetDom::NeverBitset);
+            let (top, done) = (self.label(), self.label());
+            let elem = self.reg();
+            self.place(top);
+            self.emit(Inst::IterNext { it, dst: elem, done });
+            let mut body_scope = scope.clone();
+            body_scope.set(*local, Bind::Reg(elem));
+            self.active_quant_locals.push(*local);
+            let r = self.nest_unordered(rest, body_can_fail, &mut body_scope, inner);
+            self.active_quant_locals.pop();
+            r?;
+            self.emit(Inst::Jump { to: top });
+            self.place(done);
+            return Ok(());
+        }
         let mentions_active = |e: &Expr, active: &[LocalId]| -> bool {
             if active.is_empty() {
                 return true;
@@ -5395,6 +5444,65 @@ mod tests {
             false
         ));
         assert!(builds_with_rewrites("s: { x * N for x in 0..4 }", false));
+    }
+
+    #[test]
+    fn unordered_sequence_elements_avoids_op1_elements() {
+        let emits_elements = |value: &str, rewrites: bool| -> bool {
+            let source = format!(
+                "struct State {{ z: Int, s: Set<Int>, q: Seq<Int>, b: Bool }}
+                impl State {{
+                    action init() -> State {{ State {{ z: 0, s: {{}}, q: [1, 2], b: false }} }}
+                    action next(self) -> State {{ Self {{ ..self, {value} }} }}
+                }}
+                model m {{ init = State::init; next = State::next; }}"
+            );
+            let program =
+                spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
+            let store = Store::new(12, 1);
+            let mut heap = Heap::new(store.writer(0));
+            let compiled = compile_with_options(
+                &program,
+                &[],
+                &[],
+                &mut heap,
+                Backend::default(),
+                CompileOptions { rewrites, ..CompileOptions::default() },
+            )
+            .expect("the spec compiles");
+            compiled
+                .code
+                .insts
+                .iter()
+                .any(|inst| matches!(inst, Inst::Op1 { op: Op1::Elements, .. }))
+        };
+
+        // Infallible `all`, `exists`, and membership over `.elements()` walk the sequence directly.
+        assert!(!emits_elements("b: all x in self.q.elements() { x > 0 }", true));
+        assert!(!emits_elements("b: exists x in self.q.elements() { x == self.z }", true));
+        assert!(!emits_elements("b: self.z in self.q.elements()", true));
+        assert!(!emits_elements(
+            "b: all x in self.q.elements(), y in self.s { x != y }",
+            true
+        ));
+        assert!(!emits_elements("b: self.z in { x for x in self.q.elements() }", true));
+
+        // Disabled under `rewrites = false`.
+        assert!(emits_elements("b: all x in self.q.elements() { x > 0 }", false));
+        assert!(emits_elements("b: exists x in self.q.elements() { x == self.z }", false));
+        assert!(emits_elements("b: self.z in self.q.elements()", false));
+
+        // Fallible body or fallible later domain keeps canonical set order via `Op1::Elements`.
+        assert!(emits_elements("b: all x in self.q.elements() { 10 / x > 0 }", true));
+        assert!(emits_elements(
+            "b: all x in self.q.elements(), y in {10 / x} { y > 0 }",
+            true
+        ));
+
+        // Non-unordered consumers (`choose`, `SetOf`, `.len()`) always materialize the set.
+        assert!(emits_elements("z: choose x in self.q.elements() { x > 0 }", true));
+        assert!(emits_elements("s: { x for x in self.q.elements() }", true));
+        assert!(emits_elements("z: self.q.elements().len()", true));
     }
 
     #[test]
