@@ -33,7 +33,7 @@ use crate::{
     Backend, branch,
     clock::Instant,
     code::{Arg, Compiled, Fields, Predicate, Src},
-    compile::{CompileOptions, compile, compile_with_options},
+    compile::{CompileOptions, compile_with_options},
     hash, live,
     pack::StatePacker,
     past,
@@ -584,7 +584,7 @@ fn checked(
     let (mut report, mut coverage) =
         checked_inner(search_prog, options, backend, cover, arms, tiered);
     if let Some(c) = &coi {
-        replay_coi_trace(active, &c.live_fields, &mut report, backend);
+        replay_coi_trace(active, &c.live_fields, &mut report, backend, options.rewrites);
     }
     if let Some(f) = &flat {
         unflatten_report(&mut report, &f.unflatten);
@@ -607,6 +607,7 @@ fn replay_coi_trace(
     live_fields: &[usize],
     report: &mut Report,
     backend: Backend,
+    rewrites: bool,
 ) {
     match &mut report.outcome {
         Outcome::Ok | Outcome::AssumptionViolated { .. } => (),
@@ -615,7 +616,7 @@ fn replay_coi_trace(
                 return;
             }
             if let Some((replayed, new_ending)) =
-                replay_projected_trace(original, live_fields, trace, Some(ending), backend)
+                replay_projected_trace(original, live_fields, trace, Some(ending), backend, rewrites)
             {
                 *trace = replayed;
                 if let Some(e) = new_ending {
@@ -631,7 +632,7 @@ fn replay_coi_trace(
                 return;
             }
             if let Some((replayed, _)) =
-                replay_projected_trace(original, live_fields, trace, None, backend)
+                replay_projected_trace(original, live_fields, trace, None, backend, rewrites)
             {
                 *trace = replayed;
             }
@@ -645,11 +646,20 @@ fn replay_projected_trace(
     projected: &[State],
     ending: Option<&Ending>,
     backend: Backend,
+    rewrites: bool,
 ) -> Option<(Vec<State>, Option<Ending>)> {
     threads::on_big_stack(|| {
         let store = Store::new(FIRST_LOG2, 2);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = compile(original, &[], &[], &mut heap, backend).ok()?;
+        let compiled = compile_with_options(
+            original,
+            &[],
+            &[],
+            &mut heap,
+            backend,
+            CompileOptions { rewrites, ..CompileOptions::default() },
+        )
+        .ok()?;
         let mut vm = Vm::new(&compiled.code, compiled.vars);
 
         let matches = |heap: &Heap, words: &[Word], target: &State| -> Option<State> {

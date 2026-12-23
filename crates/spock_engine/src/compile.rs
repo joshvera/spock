@@ -2928,7 +2928,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     fn membership_reg(&mut self, x_reg: Reg, s: &Expr, scope: &mut Scope) -> R<Reg> {
         match &s.kind {
-            ExprKind::SetOf { binders, filter, value } => {
+            ExprKind::SetOf { binders, filter, value } if self.rewrites => {
                 // Cartesian product membership: `x in { (c0, ..., ck) for c0 in D0, ... }`
                 // checks each tuple component directly in O(k) instead of building the product.
                 // Each binder's domain must be infallible so rejecting an earlier component
@@ -3077,7 +3077,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         // is wanted, is a loop that keeps a count or the best so far: no set is built,
         // sorted or interned, as GameOfLife's neighbour count was, once for each cell of each
         // state.
-        if let ([set], ExprKind::SetOf { binders, filter, value }) = (args, &args[0].kind) {
+        if self.rewrites
+            && let ([set], ExprKind::SetOf { binders, filter, value }) = (args, &args[0].kind)
+        {
             let filter = filter.as_deref();
             if b == Builtin::Len && reads_back(self.p, value, binders) {
                 return self.count_of(set.span, binders, filter, scope);
@@ -5115,6 +5117,10 @@ mod tests {
 
     /// Whether the code for a step setting `s` to `value` builds a value while checking.
     fn builds(value: &str) -> bool {
+        builds_with_rewrites(value, true)
+    }
+
+    fn builds_with_rewrites(value: &str, rewrites: bool) -> bool {
         let source = format!(
             "type Color = | Red | Green | Blue
             const N: Int;
@@ -5128,8 +5134,15 @@ mod tests {
         let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
         let store = Store::new(12, 1);
         let mut heap = Heap::new(store.writer(0));
-        let compiled =
-            compile(&program, &[], &[], &mut heap, Backend::default()).expect("the spec compiles");
+        let compiled = compile_with_options(
+            &program,
+            &[],
+            &[],
+            &mut heap,
+            Backend::default(),
+            CompileOptions { rewrites, ..CompileOptions::default() },
+        )
+        .expect("the spec compiles");
         compiled.code.insts.iter().any(|inst| {
             matches!(
                 inst,
@@ -5176,6 +5189,22 @@ mod tests {
         assert!(builds("z: { self.z for x in self.s }.len()"));
         // A min over loops no collection bounds may be of a set too large to build.
         assert!(builds("z: { x for x in 0..self.z }.min()"));
+
+        // With `rewrites = false`, the plain path materializes `SetOf` for membership,
+        // `count_of`, `extreme_of`, and closed comprehensions.
+        assert!(builds_with_rewrites("z: { x for x in self.s if x > 1 }.len()", false));
+        assert!(builds_with_rewrites(
+            "z: { (x, y) for x in self.s, y in self.s if x < y }.len()",
+            false
+        ));
+        assert!(builds_with_rewrites("z: { x + self.z for x in self.s }.min()", false));
+        assert!(builds_with_rewrites("z: { x % 2 for x in self.s if x > 0 }.max()", false));
+        assert!(builds_with_rewrites("b: self.z in { x * 2 for x in self.s if x > 0 }", false));
+        assert!(builds_with_rewrites(
+            "b: (self.z, self.z) in { (x, y) for x in self.s, y in self.s }",
+            false
+        ));
+        assert!(builds_with_rewrites("s: { x * N for x in 0..4 }", false));
     }
 
     #[test]

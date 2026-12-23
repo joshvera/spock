@@ -525,3 +525,102 @@ fn mutation_gate_runtime_error_must_fail() {
     );
     assert_eq!(trace.len(), 3);
 }
+
+#[test]
+fn diff_comprehension_membership_count_and_extrema() {
+    let source = r#"
+        struct State { s: Set<Int>, z: Int, ok_flag: Bool }
+        impl State {
+            action init() -> State {
+                State { s: {1, 2, 3}, z: 0, ok_flag: true }
+            }
+            action next(self) -> State {
+                any x in 1..=4 {
+                    let s2 = self.s | {x};
+                    let cnt = { a for a in s2 if a > 1 }.len();
+                    let pair_cnt = { (a, b) for a in s2, b in s2 if a < b }.len();
+                    let lo = { a + 10 for a in s2 if a > 0 }.min();
+                    let hi = { a * 3 for a in s2 }.max();
+                    let in_mapped = (x * 2) in { a * 2 for a in s2 if a > 0 };
+                    let in_prod = (x, 1) in { (a, b) for a in s2, b in s2 };
+                    Self {
+                        s: s2,
+                        z: cnt + pair_cnt + lo + hi,
+                        ok_flag: in_mapped && in_prod,
+                    }
+                }
+            }
+            fn holds(self) -> Bool {
+                self.ok_flag && self.z >= 0
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::holds];
+        }
+    "#;
+    let r = assert_rewrites_agree(source, "m", 200);
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert!(r.distinct > 1);
+}
+
+#[test]
+fn coi_projected_failure_replay_respects_explicit_rewrites_false() {
+    // `dead` is eliminated by COI during search (never read by `ok`), then restored by
+    // `replay_coi_trace` / `replay_projected_trace` on failure. Running with explicit
+    // `coi: true, rewrites: false` (opposite the process default) must agree with
+    // `coi: true, rewrites: true` and `coi: false, rewrites: false` across JIT and VM.
+    let source = r#"
+        struct State { x: Int, dead: Int }
+        impl State {
+            action init() -> State { State { x: 0, dead: 100 } }
+            action next(self) -> State {
+                Self { x: self.x + 1, dead: self.dead + 7 }
+            }
+            fn ok(self) -> Bool { self.x < 3 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::ok];
+        }
+    "#;
+    let program = load(source, "m");
+    let coi_off_rewrites_off = Options {
+        workers: 1,
+        progress: false,
+        max_distinct: Some(50),
+        coi: false,
+        por: false,
+        rewrites: false,
+        ..Options::default()
+    };
+    let coi_on_rewrites_off = Options { coi: true, rewrites: false, ..coi_off_rewrites_off };
+    let coi_on_rewrites_on = Options { coi: true, rewrites: true, ..coi_off_rewrites_off };
+
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let baseline = check_on(&program, &coi_off_rewrites_off, backend);
+        let replayed_off = check_on(&program, &coi_on_rewrites_off, backend);
+        let replayed_on = check_on(&program, &coi_on_rewrites_on, backend);
+
+        assert_eq!(
+            replayed_off.outcome, baseline.outcome,
+            "COI replay with rewrites=false disagreed with exact baseline on {backend:?}"
+        );
+        assert_eq!(
+            replayed_on.outcome, baseline.outcome,
+            "COI replay with rewrites=true disagreed with exact baseline on {backend:?}"
+        );
+        let Outcome::InvariantViolated { name, trace } = &replayed_off.outcome else {
+            panic!("expected invariant violation, got {:?}", replayed_off.outcome);
+        };
+        assert_eq!(name, "State::ok");
+        assert_eq!(trace.len(), 4);
+        // Dead field `dead` must be genuinely replayed: 100, 107, 114, 121.
+        assert_eq!(
+            trace.last().expect("trace").fields,
+            vec![Value::Int(3), Value::Int(121)]
+        );
+    }
+}
