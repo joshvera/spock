@@ -265,3 +265,94 @@ fn a_range_goes_over_large_integers_as_over_small_ones() {
         assert_eq!(counts(&report), (2, 2), "{lo}..={hi}");
     }
 }
+
+#[test]
+fn a_fused_domain_reaches_the_same_first_error_as_the_set() {
+    let run = |holds: &str| -> Report {
+        let source = format!(
+            "struct State {{ done: Bool }}
+            fn g(i: Int) -> Int {{ 3 - i }}
+            impl State {{
+                action init() -> State {{ State {{ done: false }} }}
+                action next(self) -> State {{ require !self.done; State {{ done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || {holds} }}
+            }}
+            model m {{
+                init = State::init; next = State::next; invariants = [State::holds];
+                deadlock = false;
+            }}"
+        );
+        check_both(&load(&source, "m"))
+    };
+
+    // {g(x) for x in 1..=3 if self.done} = {0, 1, 2}. At y = 0, body returns false before
+    // reaching y = 2 where 10 / (y - 2) would divide by zero.
+    let report = run(
+        "!(all y in {g(x) for x in 1..=3 if self.done} { if y == 0 { false } else { 10 / (y - 2) != 77 } })",
+    );
+    assert_eq!(counts(&report), (2, 2));
+
+    // Mirror: at y = 0, body divides by zero before reaching y = 2 where it would return false.
+    let report = run(
+        "!(all y in {g(x) for x in 1..=3 if self.done} { if y == 2 { false } else { 10 / y != 77 } })",
+    );
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+}
+
+#[test]
+fn an_error_in_a_later_element_isnt_skipped() {
+    let run = |holds: &str| -> Report {
+        let source = format!(
+            "struct State {{ done: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ done: false }} }}
+                action next(self) -> State {{ require !self.done; State {{ done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || {holds} }}
+            }}
+            model m {{
+                init = State::init; next = State::next; invariants = [State::holds];
+                deadlock = false;
+            }}"
+        );
+        check_both(&load(&source, "m"))
+    };
+
+    // Filter error at x = 2 must not be skipped when `all` exits early at x = 1.
+    let report = run(
+        "!(all y in {x for x in 1..=3 if self.done && (x == 1 || 10 / (x - 2) != 0)} { false })",
+    );
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+
+    // Value error at x = 2 must not be skipped when `all` exits early at x = 1.
+    let report = run(
+        "!(all y in {if x == 1 { 1 } else { 10 / (x - 2) } for x in 1..=3 if self.done} { false })",
+    );
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+
+    // Membership in a SetOf must not skip a filter or value error on a later element.
+    let report =
+        run("1 in {x for x in 1..=3 if self.done && (x == 1 || 10 / (x - 2) != 0)}");
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+
+    let report =
+        run("1 in {if x == 1 { 1 } else { 10 / (x - 2) } for x in 1..=3 if self.done}");
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+}
+
+#[test]
+fn cartesian_membership_doesnt_skip_a_later_domain_error() {
+    let source = "struct State { done: Bool, n: Int }
+        impl State {
+            action init() -> State { State { done: false, n: 1 } }
+            action next(self) -> State { require !self.done; State { done: true, n: 0 } }
+            fn holds(self) -> Bool {
+                !self.done || (9, 0) in {(a, b) for a in 1..=2, b in {10 / self.n}}
+            }
+        }
+        model m {
+            init = State::init; next = State::next; invariants = [State::holds];
+            deadlock = false;
+        }";
+    let report = check_both(&load(source, "m"));
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+}
