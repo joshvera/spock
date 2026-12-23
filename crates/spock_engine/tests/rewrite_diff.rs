@@ -823,3 +823,81 @@ fn rel_image_single_and_multi_source_agree_across_rewrites_and_backends() {
     let r_bad = assert_rewrites_agree(&bad_source, "m", 500);
     assert!(matches!(r_bad.outcome, Outcome::InvariantViolated { .. }));
 }
+
+/// Runs `check_arms` with rewrites on and off on a model whose step assigns `consumer` to
+/// `out: out_type`, over fixed `vs`, `es` and `from`, and asserts that both record exactly
+/// `expected` hits. The 300 initial states pass the tiered search's promotion threshold (256),
+/// so under the default backend every step runs as machine code, and under `SPOCK_VM=1` on the
+/// VM's loop.
+fn assert_rel_image_arms(
+    (vs, from): (&str, &str),
+    (out_type, out_init): (&str, &str),
+    consumer: &str,
+    expected: &[bool],
+) {
+    let source = format!(
+        r#"
+        struct State {{
+            n: Int, vs: Set<Int>, es: Set<(Int, Int)>, from: Set<Int>, out: {out_type}
+        }}
+        impl State {{
+            action init() -> State {{
+                any n in 1..=300 {{
+                    State {{ n: n, vs: {vs}, es: {{(1, 3)}}, from: {from}, out: {out_init} }}
+                }}
+            }}
+            action next(self) -> State {{ Self {{ ..self, out: {consumer} }} }}
+        }}
+        model m {{ init = State::init; next = State::next; }}
+    "#
+    );
+    let program = load(&source, "m");
+    let base = Options { workers: 1, progress: false, ..Options::exact() };
+    for rewrites in [false, true] {
+        let (report, arms) = check_arms(&program, &Options { rewrites, ..base });
+        assert_eq!(report.outcome, Outcome::Ok, "rewrites={rewrites}: {consumer}");
+        assert!(report.distinct >= 300, "too few states to reach machine code");
+        let hits: Vec<bool> = arms.iter().map(|&(_, hit)| hit).collect();
+        assert_eq!(hits, expected, "rewrites={rewrites}, vs={vs}, from={from}: {consumer}");
+    }
+}
+
+/// Asserts `set`'s arm hits as a materialized result, under `in`, and as a quantifier's domain.
+fn assert_rel_image_arms_in_every_consumer(domains: (&str, &str), set: &str, expected: &[bool]) {
+    assert_rel_image_arms(domains, ("Set<Int>", "{}"), set, expected);
+    assert_rel_image_arms(domains, ("Bool", "false"), &format!("2 in {set}"), expected);
+    assert_rel_image_arms(
+        domains,
+        ("Bool", "false"),
+        &format!("all d in {set} {{ d > 0 }}"),
+        expected,
+    );
+}
+
+const SINGLE_SOURCE_IMAGE: &str = "{ c for c in self.vs if (1, c) in \
+    (if self.vs.is_empty() { self.es } else { self.es | {(1, 2)} }) }";
+
+const MULTI_SOURCE_IMAGE: &str = "{ c for c in self.vs if exists v in self.from { (v, c) in \
+    (if self.from.is_empty() { self.es } else { self.es | {(1, 2)} }) } }";
+
+#[test]
+fn rel_image_check_arms_hits_nothing_for_empty_vertices() {
+    // With no candidate `c` the filter never runs, so neither arm of its `if` is taken.
+    let domains = ("{}", "{1}");
+    assert_rel_image_arms_in_every_consumer(domains, SINGLE_SOURCE_IMAGE, &[false, false]);
+    assert_rel_image_arms_in_every_consumer(domains, MULTI_SOURCE_IMAGE, &[false, false]);
+}
+
+#[test]
+fn rel_image_check_arms_hits_nothing_for_empty_sources() {
+    // Candidates exist, but `exists v in {}` never evaluates the edge set.
+    let domains = ("{2, 3}", "{}");
+    assert_rel_image_arms_in_every_consumer(domains, MULTI_SOURCE_IMAGE, &[false, false]);
+}
+
+#[test]
+fn rel_image_check_arms_hits_the_taken_arm_for_nonempty_domains() {
+    let domains = ("{2, 3}", "{1}");
+    assert_rel_image_arms_in_every_consumer(domains, SINGLE_SOURCE_IMAGE, &[false, true]);
+    assert_rel_image_arms_in_every_consumer(domains, MULTI_SOURCE_IMAGE, &[false, true]);
+}

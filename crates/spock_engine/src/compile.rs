@@ -2638,10 +2638,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.place(done_lbl);
                     return Ok(dst);
                 }
-                if self.rewrites
-                    && let Some(m) =
-                        match_rel_image_setof(&mut self.hoist, binders, filter.as_deref(), value)
-                {
+                if let Some(m) = self.rel_image(binders, filter.as_deref(), value) {
                     return self.emit_rel_image(m, scope);
                 }
                 let b = self.collector(Build::Set, binders.iter().map(|(_, domain)| domain));
@@ -3236,10 +3233,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     let sv = self.expr(s, scope)?;
                     return Ok(self.op2(Op2::In, x_reg, sv));
                 }
-                if self.rewrites
-                    && let Some(m) =
-                        match_rel_image_setof(&mut self.hoist, binders, filter.as_deref(), value)
-                {
+                if let Some(m) = self.rel_image(binders, filter.as_deref(), value) {
                     let sv = self.emit_rel_image(m, scope)?;
                     return Ok(self.op2(Op2::In, x_reg, sv));
                 }
@@ -4918,8 +4912,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let (inner_local, inner_dom) = &inner_binders[0];
                 let is_identity = matches!(value.kind, ExprKind::Local(l) if l == *inner_local);
                 let is_rel_image =
-                    match_rel_image_setof(&mut self.hoist, inner_binders, filter.as_deref(), value)
-                        .is_some();
+                    self.rel_image(inner_binders, filter.as_deref(), value).is_some();
                 let can_fuse = !is_rel_image
                     && !self.hoist.domain_can_fail(inner_dom)
                     && filter.as_ref().is_none_or(|fl| !self.hoist.can_fail(fl))
@@ -4963,13 +4956,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 {
                     let (inner_local, inner_dom) = &inner_binders[0];
                     let is_identity = matches!(value.kind, ExprKind::Local(l) if l == *inner_local);
-                    let is_rel_image = match_rel_image_setof(
-                        &mut self.hoist,
-                        inner_binders,
-                        filter.as_deref(),
-                        value,
-                    )
-                    .is_some();
+                    let is_rel_image =
+                        self.rel_image(inner_binders, filter.as_deref(), value).is_some();
                     let can_fuse = !is_rel_image
                         && !self.hoist.domain_can_fail(inner_dom)
                         && filter.as_ref().is_none_or(|fl| !self.hoist.can_fail(fl))
@@ -5019,6 +5007,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             c.active_quant_locals.pop();
             r
         })
+    }
+
+    /// The relational image a `SetOf` lowers to, if it's eligible. Both emission sites and both
+    /// fusion exclusions in [`Compiler::nest_unordered`] ask here, so they can't disagree.
+    ///
+    /// Never while recording arms: the instruction evaluates `E` and the source up front, and
+    /// would hit arms in them that the filter never reaches over an empty `V` or `vs`.
+    fn rel_image<'a>(
+        &mut self,
+        binders: &'a [(LocalId, Domain)],
+        filter: Option<&'a Expr>,
+        value: &'a Expr,
+    ) -> Option<RelImageMatch<'a>> {
+        if !self.rewrites || self.arms.is_some() {
+            return None;
+        }
+        match_rel_image_setof(&mut self.hoist, binders, filter, value)
     }
 
     fn emit_rel_image(&mut self, m: RelImageMatch<'_>, scope: &mut Scope) -> R<Reg> {
