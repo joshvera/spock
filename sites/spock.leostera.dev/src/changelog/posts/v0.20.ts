@@ -213,18 +213,18 @@ model hidden_changes {
         },
         {
           kind: 'p',
-          text: 'Symbolic checking has a narrower scope. **`spock check --symbolic`** supports the safety forms of these operators. **`spock prove`** supports safety `guarantees` and `forall_var`, but not `exists_var` or `refines ... hiding`: use bounded symbolic checking or explicit checking for those. The built-in solver works without an external install; Z3 remains available for an independent check.',
+          text: 'Symbolic checking has a narrower scope. **`spock check --symbolic`** supports safety properties written with these operators, but currently leaves a model’s **`refines ... hiding`** clauses unchecked. Use the explicit checker for that refinement. **`spock prove`** supports safety `guarantees` and `forall_var`, but not `exists_var` or `refines ... hiding`. The built-in solver works without an external install; Z3 remains available for an independent check.',
         },
         {
           kind: 'code',
           lang: 'terminal',
-          caption: 'Search for a bounded refinement bug, or prove the safety contract',
-          code: `$ spock check choice.spock --model refinement --symbolic --depth 6
+          caption: 'Check the finite refinement, then try proving the contract with the deliberate bug',
+          code: `$ spock check choice.spock --model refinement
 $ spock prove promises.spock --model contract`,
         },
         {
           kind: 'p',
-          text: 'The first command looks for a mismatch within six steps; it is not an unbounded proof. The second finds the deliberate simultaneous-failure bug from our first example. SMT support requires these operators at the top level, under conjunction, or under `all`; it does not cover arbitrary nesting or liveness bodies. For explicit checks, symmetry reductions and state views are not supported with these operators, nor are branching-time, probability, or past-time formulas inside them.',
+          text: 'The first command exhaustively checks the finite refinement. The second finds the deliberate simultaneous-failure bug from our first example. If you use bounded symbolic checking for other properties, remember that it is not an unbounded proof, and inspect any unchecked obligations too. SMT support requires these operators at the top level, under conjunction, or under `all`; it does not cover arbitrary nesting or liveness bodies. For explicit checks, symmetry reductions and state views are not supported with these operators, nor are branching-time, probability, or past-time formulas inside them.',
         },
         {
           kind: 'p',

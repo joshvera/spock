@@ -223,6 +223,7 @@ describe('spock.leostera.dev worker', () => {
     expect(idxHtml).toContain('Catch the moment your client and server both break their promises');
     expect(v20Html).not.toContain('\u0000SLOT');
     expect(v20Html).not.toContain('TLC refuses');
+    expect(v20Html).not.toContain('choice.spock --model refinement --symbolic');
     for (const needle of [
       'RFD0027',
       'guarantees',
@@ -239,6 +240,8 @@ describe('spock.leostera.dev worker', () => {
       'finite, enumerable domains',
       'but not <code>exists_var</code> or <code>refines ... hiding</code>',
       'not an unbounded proof',
+      'clauses unchecked',
+      'Use the explicit checker for that refinement',
       'Josh Vera',
       'https://github.com/joshvera',
       '#81–#89',
