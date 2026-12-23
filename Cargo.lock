@@ -3101,7 +3101,7 @@ dependencies = [
 
 [[package]]
 name = "spock-cli"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "spock_cache"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "blake3",
  "libc",
@@ -3162,7 +3162,7 @@ dependencies = [
 
 [[package]]
 name = "spock_check"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "humantime",
  "postcard",
@@ -3178,7 +3178,7 @@ dependencies = [
 
 [[package]]
 name = "spock_engine"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "corosensei",
  "cranelift-codegen 0.138.1",
@@ -3194,7 +3194,7 @@ dependencies = [
 
 [[package]]
 name = "spock_gpu"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "metal",
  "rustc-hash",
@@ -3206,14 +3206,14 @@ dependencies = [
 
 [[package]]
 name = "spock_ir"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "spock_lint"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3227,7 +3227,7 @@ dependencies = [
 
 [[package]]
 name = "spock_lsp"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "lsp-server",
  "lsp-types",
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "spock_migrate"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "logos",
  "serde_json",
@@ -3257,7 +3257,7 @@ dependencies = [
 
 [[package]]
 name = "spock_oracle"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "clap",
  "serde",
@@ -3266,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "spock_report"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "anstyle",
  "serde",
@@ -3280,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "spock_smt"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "rayon",
  "rustc-hash",
@@ -3293,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "spock_syntax"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "annotate-snippets",
  "logos",
@@ -3303,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "spock_trace"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "log",
  "serde",
@@ -3321,7 +3321,7 @@ dependencies = [
 
 [[package]]
 name = "spock_types"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "serde_json",
  "spock_ir",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "spock_wasm"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3454,7 +3454,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "tear_spock"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "quickcheck",
  "serde",
