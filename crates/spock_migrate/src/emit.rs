@@ -95,6 +95,9 @@ struct Emitter<'a> {
     tree_root_helpers: BTreeMap<String, String>,
     /// General synthesized pure helper functions (`(name, full_source)`).
     extra_helpers: Vec<(String, String)>,
+    /// Field-passing top-level helpers synthesized for state predicates called in `init`:
+    /// TLA+ op name -> (Spock helper fn name, ordered list of TLA+ state variable names).
+    init_state_helpers: HashMap<String, (String, Vec<String>)>,
 }
 
 /// Scope context while emitting expressions inside a function/action.
@@ -106,6 +109,9 @@ struct Scope {
     locals: HashMap<String, String>,
     /// Local variable inferred types (for Option wrapping, enum disambiguation, Seq 1->0 indexing).
     local_tys: HashMap<String, Ty>,
+    /// When emitting an `init` guard or synthesized field-passing helper, maps each TLA+ state
+    /// variable name to the local/parameter name holding its value without constructing `State`.
+    state_var_locals: HashMap<String, String>,
     /// Substitutions for primed variables that were bound via `let x_next = ...;` (topo-sort).
     primed_locals: HashMap<String, String>,
     /// Current `@` replacement inside `EXCEPT`.
@@ -123,6 +129,7 @@ impl Scope {
             in_step_prop: false,
             locals: HashMap::new(),
             local_tys: HashMap::new(),
+            state_var_locals: HashMap::new(),
             primed_locals: HashMap::new(),
             at_expr: None,
             at_ty: None,
@@ -229,6 +236,7 @@ pub fn emit_spock(
         lcp_helpers: BTreeMap::new(),
         tree_root_helpers: BTreeMap::new(),
         extra_helpers: Vec::new(),
+        init_state_helpers: HashMap::new(),
     };
 
     em.find_covered_type_invariants();
@@ -1770,6 +1778,11 @@ impl<'a> Emitter<'a> {
         for rhs in assigns.values() {
             free_idents(rhs, &mut assign_rhs_refs);
         }
+        if self.opts.optimize {
+            for g in &guards {
+                free_idents(g, &mut assign_rhs_refs);
+            }
+        }
         // Transitively expand helper defs (e.g. `ChooseFreeNode` -> `IsFree` -> `isLeaf`, `keysOf` in btree)
         // so state vars read by init helpers are hoisted into local bindings first!
         let mut ar_q: Vec<String> = assign_rhs_refs.iter().cloned().collect();
@@ -1871,6 +1884,14 @@ impl<'a> Emitter<'a> {
         }
         if post_state_guards.is_empty() {
             body_lines.push(format!("State {{ {} }}", fields.join(", ")));
+        } else if let Some(guard_scope) =
+            self.try_prepare_init_state_helpers(&post_state_guards, &scope)
+        {
+            for g in post_state_guards {
+                let gs = self.emit_expr(g, &guard_scope, Some(&Ty::Bool));
+                body_lines.push(format!("require {gs};"));
+            }
+            body_lines.push(format!("State {{ {} }}", fields.join(", ")));
         } else {
             body_lines.push(format!("let init_state = State {{ {} }};", fields.join(", ")));
             let post_scope = Scope::new(true);
@@ -1888,6 +1909,277 @@ impl<'a> Emitter<'a> {
         } else {
             format!("any {} {{\n{joined}\n}}", any_wrappers.join(", "))
         }
+    }
+
+    /// Synthesize top-level field-passing helpers for state predicates called from `init` so
+    /// candidate states are filtered before constructing and interning a `State` value.
+    /// Returns a `Scope` with `state_var_locals` populated if all guards can be emitted without
+    /// constructing `init_state`, or `None` to fall back to `let init_state = State { ... }`.
+    fn try_prepare_init_state_helpers(
+        &mut self,
+        post_state_guards: &[&Expr],
+        scope: &Scope,
+    ) -> Option<Scope> {
+        if !self.opts.optimize {
+            return None;
+        }
+
+        let is_elided_typeok = |name: &str| {
+            !self.opts.keep_typeok
+                && is_type_invariant_name(name)
+                && self.covered_type_invariants.contains(name)
+        };
+
+        let mut reachable_ops: BTreeSet<String> = BTreeSet::new();
+        let mut queue: Vec<String> = Vec::new();
+        let mut root_vars: HashSet<String> = HashSet::new();
+
+        for g in post_state_guards {
+            if expr_has_enabled(g) || expr_has_prime(g) || expr_has_module_ref(g) {
+                return None;
+            }
+            let mut ids = HashSet::new();
+            free_idents(g, &mut ids);
+            for id in ids {
+                if self.var_set.contains(id.as_str()) {
+                    root_vars.insert(id);
+                } else if let Some(sig) = self.env.ops.get(&id) {
+                    if sig.is_action || sig.is_temporal || sig.is_step_prop {
+                        return None;
+                    }
+                    if sig.uses_state && !is_elided_typeok(&id) && reachable_ops.insert(id.clone())
+                    {
+                        queue.push(id);
+                    }
+                }
+            }
+        }
+
+        let mut direct_vars: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut direct_callees: HashMap<String, HashSet<String>> = HashMap::new();
+
+        while let Some(op) = queue.pop() {
+            if self.spec.init_op.as_deref() == Some(op.as_str())
+                || self.env.polymorphic_ops.contains(&op)
+            {
+                return None;
+            }
+            let &def = self.defs.get(op.as_str())?;
+            let sig = self.env.ops.get(&op)?;
+            if !self.op_names.contains_key(&op)
+                || def.params.len() != sig.params.len()
+                || def.params.iter().any(|p| p.arity > 0)
+                || ty_has_unknown(&sig.ret)
+                || sig.params.iter().any(|(_, t)| ty_has_unknown(t))
+                || expr_has_enabled(&def.body)
+                || expr_has_prime(&def.body)
+                || expr_has_module_ref(&def.body)
+            {
+                return None;
+            }
+
+            let param_names: HashSet<&str> = def.params.iter().map(|p| p.name.as_str()).collect();
+            let mut body_ids = HashSet::new();
+            free_idents(&def.body, &mut body_ids);
+            let mut dvars = HashSet::new();
+            let mut dcallees = HashSet::new();
+            for id in body_ids {
+                if param_names.contains(id.as_str()) {
+                    continue;
+                }
+                if self.var_set.contains(id.as_str()) {
+                    dvars.insert(id);
+                } else if let Some(csig) = self.env.ops.get(&id) {
+                    if csig.is_action || csig.is_temporal || csig.is_step_prop {
+                        return None;
+                    }
+                    if csig.uses_state && !is_elided_typeok(&id) {
+                        dcallees.insert(id.clone());
+                        if reachable_ops.insert(id.clone()) {
+                            queue.push(id);
+                        }
+                    }
+                }
+            }
+            direct_vars.insert(op.clone(), dvars);
+            direct_callees.insert(op, dcallees);
+        }
+
+        // Bail out if any parameterized reachable op is passed as a bare function value (e.g. SelectSeq).
+        let mut non_callee_ids = HashSet::new();
+        for g in post_state_guards {
+            collect_non_callee_idents(g, &mut non_callee_ids);
+        }
+        for op in &reachable_ops {
+            if let Some(&def) = self.defs.get(op.as_str()) {
+                collect_non_callee_idents(&def.body, &mut non_callee_ids);
+            }
+        }
+        for op in &reachable_ops {
+            if self.env.ops.get(op).is_some_and(|s| !s.params.is_empty())
+                && non_callee_ids.contains(op)
+            {
+                return None;
+            }
+        }
+
+        // Fixed-point propagation of transitive state-variable dependencies across reachable ops.
+        let mut used_vars: HashMap<String, HashSet<String>> = direct_vars;
+        loop {
+            let mut changed = false;
+            for op in &reachable_ops {
+                let callees: Vec<String> =
+                    direct_callees.get(op).into_iter().flatten().cloned().collect();
+                for callee in callees {
+                    let c_vars: Vec<String> =
+                        used_vars.get(&callee).into_iter().flatten().cloned().collect();
+                    let entry = used_vars.entry(op.clone()).or_default();
+                    for v in c_vars {
+                        if entry.insert(v) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Verify all required state variables are cleanly bound in `scope` and not split-tag vars.
+        let mut all_needed_vars: HashSet<String> = root_vars;
+        for vs in used_vars.values() {
+            all_needed_vars.extend(vs.iter().cloned());
+        }
+        let mut guard_bound_names = HashSet::new();
+        for g in post_state_guards {
+            collect_bound_ident_names(g, &mut guard_bound_names);
+        }
+        for v in &all_needed_vars {
+            if self.split_vars.contains_key(v) {
+                return None;
+            }
+            let local = scope.locals.get(v)?;
+            if guard_bound_names.contains(local) {
+                return None;
+            }
+            let vty = self.env.vars.get(v).cloned().unwrap_or(Ty::Int);
+            if ty_has_unknown(&vty) {
+                return None;
+            }
+        }
+
+        // Register all reachable ops before emitting their bodies (supports recursion & any call order).
+        let mut taken_names: HashSet<String> = HashSet::new();
+        taken_names.extend(self.op_names.values().cloned());
+        taken_names.extend(self.const_hoisted_ops.values().cloned());
+        taken_names.extend(self.var_names.values().cloned());
+        taken_names.extend(self.extra_helpers.iter().map(|(n, _)| n.clone()));
+        taken_names.extend(self.init_state_helpers.values().map(|(n, _)| n.clone()));
+
+        let mut newly_added: HashSet<String> = HashSet::new();
+        for op in &reachable_ops {
+            if self.init_state_helpers.contains_key(op) {
+                continue;
+            }
+            let base = format!("{}_fields", self.op_names[op]);
+            let mut hname = base.clone();
+            let mut idx = 2usize;
+            while !taken_names.insert(hname.clone()) {
+                hname = format!("{base}_{idx}");
+                idx += 1;
+            }
+            let ordered_vars: Vec<String> = self
+                .module
+                .variables
+                .iter()
+                .filter(|v| used_vars.get(op).is_some_and(|s| s.contains(*v)))
+                .cloned()
+                .collect();
+            self.init_state_helpers.insert(op.clone(), (hname, ordered_vars));
+            newly_added.insert(op.clone());
+        }
+
+        // Emit newly registered helpers in module definition order.
+        if !newly_added.is_empty() {
+            let defs_order: Vec<String> = self
+                .module
+                .defs
+                .iter()
+                .filter(|d| newly_added.contains(&d.name))
+                .map(|d| d.name.clone())
+                .collect();
+            for op in &defs_order {
+                let &def = self.defs.get(op.as_str())?;
+                let sig = self.env.ops.get(op)?.clone();
+                let (hname, ordered_vars) = self.init_state_helpers[op].clone();
+
+                let mut avoid_names: HashSet<String> = HashSet::new();
+                for (pname, _) in &sig.params {
+                    avoid_names.insert(to_snake(pname));
+                }
+                collect_bound_ident_names(&def.body, &mut avoid_names);
+
+                let mut hscope = Scope::new(false);
+                let mut used_pnames: HashSet<String> = HashSet::new();
+                let mut param_strs: Vec<String> = Vec::new();
+                for v in &ordered_vars {
+                    let base = self.var_names[v].clone();
+                    let mut pname =
+                        if !avoid_names.contains(&base) && !used_pnames.contains(&base) {
+                            base.clone()
+                        } else {
+                            format!("_s_{base}")
+                        };
+                    let mut n = 2usize;
+                    while avoid_names.contains(&pname) || !used_pnames.insert(pname.clone()) {
+                        pname = format!("_s_{base}_{n}");
+                        n += 1;
+                    }
+                    hscope.state_var_locals.insert(v.clone(), pname.clone());
+                    let vty = self.env.vars.get(v).cloned().unwrap_or(Ty::Int);
+                    param_strs.push(format!("{pname}: {}", vty.render()));
+                }
+                for (pname_tla, pty) in &sig.params {
+                    let mut sp = fresh_local_name(pname_tla, &hscope);
+                    let mut n = 2usize;
+                    while !used_pnames.insert(sp.clone()) {
+                        sp = format!("{}_{n}", to_snake(pname_tla));
+                        n += 1;
+                    }
+                    hscope.locals.insert(pname_tla.clone(), sp.clone());
+                    hscope.local_tys.insert(pname_tla.clone(), pty.clone());
+                    param_strs.push(format!("{sp}: {}", pty.render()));
+                }
+
+                let body = if def.params.is_empty()
+                    && !self.opts.keep_typeok
+                    && is_type_invariant_name(&def.name)
+                {
+                    self.emit_type_invariant(def, &hscope)
+                } else {
+                    self.emit_expr(&def.body, &hscope, Some(&sig.ret))
+                };
+                let code = format!(
+                    "fn {hname}({}) -> {} {{\n    {body}\n}}",
+                    param_strs.join(", "),
+                    sig.ret.render()
+                );
+                self.extra_helpers.push((hname, code));
+            }
+            self.opts_applied.push(format!(
+                "init predicate field passing: synthesized {} field-taking helper(s) to avoid interning rejected initial states",
+                defs_order.len()
+            ));
+        }
+
+        let mut guard_scope = scope.clone();
+        for v in &self.module.variables {
+            if let Some(local) = scope.locals.get(v) {
+                guard_scope.state_var_locals.insert(v.clone(), local.clone());
+            }
+        }
+        Some(guard_scope)
     }
 
     fn expand_init_conjuncts_owned(&self, expr: &Expr, out: &mut Vec<Expr>) {
@@ -3568,12 +3860,28 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Ident(name) => {
                 // Inside `Init` (where state variables are local bindings, not `self.x`),
-                // inline zero-arg state predicates like `terminated()`!
+                // call a synthesized field-passing helper when available, otherwise inline
+                // zero-arg state predicates like `terminated()`!
                 if !scope.in_state_method
                     && !scope.locals.contains_key(name)
                     && self.env.ops.get(name).is_some_and(|s| s.uses_state && s.params.is_empty())
                     && let Some(&sub) = self.defs.get(name.as_str())
                 {
+                    if !self.opts.keep_typeok
+                        && is_type_invariant_name(name)
+                        && self.covered_type_invariants.contains(name)
+                    {
+                        return "true".into();
+                    }
+                    if let Some((hname, used_vars)) = self.init_state_helpers.get(name).cloned()
+                        && used_vars.iter().all(|v| scope.state_var_locals.contains_key(v))
+                    {
+                        let args: Vec<String> = used_vars
+                            .iter()
+                            .map(|v| scope.state_var_locals[v].clone())
+                            .collect();
+                        return format!("{hname}({})", args.join(", "));
+                    }
                     return format!("({})", self.emit_expr(&sub.body, scope, expected));
                 }
                 // `Init` is an `action` in Spock; inline its predicate body when referenced in a fn!
@@ -4935,6 +5243,11 @@ impl<'a> Emitter<'a> {
             return safe_atom_name(name);
         }
         if self.var_set.contains(name) {
+            if !scope.in_state_method
+                && let Some(local) = scope.state_var_locals.get(name)
+            {
+                return local.clone();
+            }
             let f = &self.var_names[name];
             return if scope.in_state_method { format!("self.{f}") } else { f.clone() };
         }
@@ -6443,6 +6756,21 @@ impl<'a> Emitter<'a> {
                     .collect();
                 let res = subst_expr(&pargs[1], &bindings);
                 return self.emit_expr(&res, scope, None);
+            }
+            // Call synthesized field-passing helper when inside `init` or another field-passing helper.
+            if !scope.in_state_method
+                && !scope.locals.contains_key(fname)
+                && let Some((hname, used_vars)) = self.init_state_helpers.get(fname).cloned()
+                && used_vars.iter().all(|v| scope.state_var_locals.contains_key(v))
+                && let Some(sig) = self.env.ops.get(fname)
+            {
+                let mut a_strs: Vec<String> =
+                    used_vars.iter().map(|v| scope.state_var_locals[v].clone()).collect();
+                for (i, a) in args.iter().enumerate() {
+                    let exp = sig.params.get(i).map(|(_, t)| t);
+                    a_strs.push(self.emit_expr(a, scope, exp));
+                }
+                return format!("{hname}({})", a_strs.join(", "));
             }
             // Inline structurally-polymorphic pure operators AND state-reading helpers called
             // inside `Init` (e.g. `ChooseFreeNode` -> `IsFree(n)` in btree)!
@@ -9207,4 +9535,210 @@ fn prime_state_vars(expr: &Expr, var_set: &HashSet<&str>) -> Expr {
         ),
         _ => expr.clone(),
     }
+}
+
+fn ty_has_unknown(t: &Ty) -> bool {
+    match t {
+        Ty::Unknown(_) | Ty::Var(_) => true,
+        Ty::Set(x) | Ty::Seq(x) | Ty::Option(x) => ty_has_unknown(x),
+        Ty::Map(k, v) => ty_has_unknown(k) || ty_has_unknown(v),
+        Ty::Tuple(ts) => ts.iter().any(ty_has_unknown),
+        _ => false,
+    }
+}
+
+fn visit_expr_children(expr: &Expr, f: &mut impl FnMut(&Expr)) {
+    match &expr.kind {
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Str(_)
+        | ExprKind::NatSet
+        | ExprKind::IntSet
+        | ExprKind::BoolSet
+        | ExprKind::StrSet
+        | ExprKind::Ident(_)
+        | ExprKind::PrevFuncVal
+        | ExprKind::Unsupported(_) => {}
+        ExprKind::Apply { callee, args } => {
+            f(callee);
+            for a in args {
+                f(a);
+            }
+        }
+        ExprKind::ModuleRef { op, .. } => f(op),
+        ExprKind::Prefix(_, e) | ExprKind::Postfix(_, e) | ExprKind::FieldAccess(e, _) => f(e),
+        ExprKind::Infix(_, a, b)
+        | ExprKind::FuncSet { domain: a, codomain: b }
+        | ExprKind::Fairness { vars: a, action: b, .. }
+        | ExprKind::Stutter { action: a, vars: b, .. } => {
+            f(a);
+            f(b);
+        }
+        ExprKind::ConjList(xs)
+        | ExprKind::DisjList(xs)
+        | ExprKind::SetLit(xs)
+        | ExprKind::TupleLit(xs) => {
+            for x in xs {
+                f(x);
+            }
+        }
+        ExprKind::Quant { bounds, body, .. } | ExprKind::FuncLit { bounds, body } => {
+            for b in bounds {
+                f(&b.domain);
+            }
+            f(body);
+        }
+        ExprKind::UnboundedQuant { body, .. } | ExprKind::Lambda { body, .. } => f(body),
+        ExprKind::Choose { domain, body, .. } => {
+            if let Some(d) = domain {
+                f(d);
+            }
+            f(body);
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            f(cond);
+            f(then_br);
+            f(else_br);
+        }
+        ExprKind::Case { arms, other } => {
+            for (g, v) in arms {
+                f(g);
+                f(v);
+            }
+            if let Some(o) = other {
+                f(o);
+            }
+        }
+        ExprKind::Let { defs, body } => {
+            for d in defs {
+                f(&d.body);
+            }
+            f(body);
+        }
+        ExprKind::SetFilter { bound, filter } => {
+            f(&bound.domain);
+            f(filter);
+        }
+        ExprKind::SetMap { expr: e, bounds } => {
+            for b in bounds {
+                f(&b.domain);
+            }
+            f(e);
+        }
+        ExprKind::FuncApply { base, args } => {
+            f(base);
+            for a in args {
+                f(a);
+            }
+        }
+        ExprKind::RecordLit(fs) | ExprKind::RecordSet(fs) => {
+            for (_, v) in fs {
+                f(v);
+            }
+        }
+        ExprKind::Except { base, updates } => {
+            f(base);
+            for u in updates {
+                for step in &u.path {
+                    if let ExceptStep::Index(idxs) = step {
+                        for i in idxs {
+                            f(i);
+                        }
+                    }
+                }
+                f(&u.value);
+            }
+        }
+    }
+}
+
+fn expr_has_enabled(expr: &Expr) -> bool {
+    if matches!(expr.kind, ExprKind::Prefix(PrefixOp::Enabled, _)) {
+        return true;
+    }
+    let mut found = false;
+    visit_expr_children(expr, &mut |child| {
+        if !found && expr_has_enabled(child) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn expr_has_module_ref(expr: &Expr) -> bool {
+    if matches!(expr.kind, ExprKind::ModuleRef { .. }) {
+        return true;
+    }
+    let mut found = false;
+    visit_expr_children(expr, &mut |child| {
+        if !found && expr_has_module_ref(child) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn collect_non_callee_idents(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Ident(n) => {
+            out.insert(n.clone());
+        }
+        ExprKind::Apply { callee, args } => {
+            if !matches!(callee.kind, ExprKind::Ident(_)) {
+                collect_non_callee_idents(callee, out);
+            }
+            for a in args {
+                collect_non_callee_idents(a, out);
+            }
+        }
+        _ => visit_expr_children(expr, &mut |child| collect_non_callee_idents(child, out)),
+    }
+}
+
+fn collect_bound_ident_names(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Quant { bounds, .. }
+        | ExprKind::FuncLit { bounds, .. }
+        | ExprKind::SetMap { bounds, .. } => {
+            for b in bounds {
+                for p in &b.pats {
+                    for n in p.names() {
+                        out.insert(to_snake(n));
+                    }
+                }
+            }
+        }
+        ExprKind::UnboundedQuant { vars, .. } => {
+            for v in vars {
+                out.insert(to_snake(v));
+            }
+        }
+        ExprKind::Choose { pat, .. } => {
+            for n in pat.names() {
+                out.insert(to_snake(n));
+            }
+        }
+        ExprKind::SetFilter { bound, .. } => {
+            for p in &bound.pats {
+                for n in p.names() {
+                    out.insert(to_snake(n));
+                }
+            }
+        }
+        ExprKind::Let { defs, .. } => {
+            for d in defs {
+                out.insert(to_snake(&d.name));
+                for p in &d.params {
+                    out.insert(to_snake(&p.name));
+                }
+            }
+        }
+        ExprKind::Lambda { params, .. } => {
+            for p in params {
+                out.insert(to_snake(p));
+            }
+        }
+        _ => {}
+    }
+    visit_expr_children(expr, &mut |child| collect_bound_ident_names(child, out));
 }
