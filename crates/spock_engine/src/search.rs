@@ -47,7 +47,7 @@ use crate::{
     split::Splitter,
     store::{FIRST_LOG2, Store},
     symmetry::{Renamer, Symmetry},
-    threads,
+    temporal_ext, threads,
     vm::Vm,
     word::Word,
 };
@@ -775,7 +775,7 @@ fn checked_inner(
             run(&lowered, options, backend, cover, arms, tiered);
         if !reached_graph_checks {
             report.unchecked = lowered.unchecked;
-        } else if lowered.past.plan.is_some() {
+        } else if lowered.past.plan.is_some() || !lowered.temporal_ext.is_empty() {
             report.unchecked = lowered
                 .unchecked
                 .into_iter()
@@ -1194,6 +1194,14 @@ fn seed_here<R: Send>(
                 .at(program.model.span),
         )));
     }
+    if !lowered.temporal_ext.is_empty() {
+        return f(RawSeedResult::Done(rejected(
+            Error::new(
+                "`guarantees`, `exists_var`, and `forall_var` properties require the CPU reachable-graph check",
+            )
+            .at(program.model.span),
+        )));
+    }
     let (program, initial) = (&*lowered.program, &lowered.initial[..]);
     let unchecked = &lowered.unchecked;
     let workers = threads::workers(options.workers);
@@ -1373,8 +1381,14 @@ fn run(
     arms: Option<&mut Vec<(Arm, bool)>>,
     tiered: bool,
 ) -> (Report, bool, Option<Coverage>) {
-    let (program, initial, live, branch, past) =
-        (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
+    let (program, initial, live, branch, past, temporal_ext) = (
+        &*lowered.program,
+        &lowered.initial,
+        &lowered.live,
+        &lowered.branch,
+        &lowered.past,
+        &lowered.temporal_ext,
+    );
     let started = Instant::now();
     let workers = threads::workers(options.workers);
     let store = Arc::new(Store::new(FIRST_LOG2, workers + 1));
@@ -1395,8 +1409,14 @@ fn run(
     {
         return (report(0, 0, 0, temporal_error(err)), false, None);
     }
+    if !temporal_ext.is_empty()
+        && let Err(err) = temporal_ext::check_model(&program.model)
+    {
+        return (report(0, 0, 0, temporal_error(err)), false, None);
+    }
     let probability = &lowered.probability;
     let mut fns = live.fns.clone();
+    fns.extend(temporal_ext.fns.iter().copied());
     fns.extend(probability.iter().map(|&(_, _, f)| (f, 1, 0)));
     fns.extend(branch.predicates.iter().chain(&past.predicates).map(|&(f, _)| (f, 1, 0)));
     // POR preserves unbounded safety & deadlock reachability (TypedTLA/POR.lean),
@@ -1436,7 +1456,8 @@ fn run(
         && arms.is_none()
         && live.properties.is_empty()
         && branch.formulas.is_empty()
-        && past.plan.is_none();
+        && past.plan.is_none()
+        && temporal_ext.is_empty();
     compiled.symmetry = match Symmetry::new(
         program,
         &compiled.code.layout,
@@ -1485,7 +1506,10 @@ fn run(
         }
     }
     let vars = compiled.vars;
-    let record = !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some();
+    let record = !live.properties.is_empty()
+        || !branch.formulas.is_empty()
+        || past.plan.is_some()
+        || !temporal_ext.is_empty();
     let packer = if !compiled.keyed() && !record {
         StatePacker::new(program, &compiled.code.layout)
     } else {
@@ -1569,7 +1593,8 @@ fn run(
                     return (outcome, depth, true, unchecked);
                 }
                 if shared.record {
-                    let (outcome, unchecked) = search.temporal(live, branch, past, &mut witnesses);
+                    let (outcome, unchecked) =
+                        search.temporal(live, branch, past, temporal_ext, &mut witnesses);
                     return (outcome, depth, true, unchecked);
                 }
             }
@@ -1976,6 +2001,7 @@ impl Search<'_, '_> {
         live: &Live,
         branch: &branch::Properties<'_>,
         past: &past::Properties,
+        temporal_ext: &temporal_ext::Properties,
         witnesses: &mut Vec<Witness>,
     ) -> (Outcome, Vec<String>) {
         let ids: Arc<[StateId]> = self.frontiers.iter().flat_map(|f| f.iter().copied()).collect();
@@ -1991,6 +2017,7 @@ impl Search<'_, '_> {
                     .map(|p| p.name.clone())
                     .chain(branch.formulas.iter().map(|(name, _)| (*name).to_owned()))
                     .chain(past.names.iter().cloned())
+                    .chain(temporal_ext.names.iter().cloned())
                     .collect();
                 return (temporal_error(err), unchecked);
             }
@@ -2022,6 +2049,7 @@ impl Search<'_, '_> {
                     .iter()
                     .map(|(name, _)| (*name).to_owned())
                     .chain(past.names.iter().cloned())
+                    .chain(temporal_ext.names.iter().cloned())
                     .collect();
                 return (outcome, unchecked);
             }
@@ -2031,10 +2059,127 @@ impl Search<'_, '_> {
                 self.branching(branch, &live.fairness, &ids, graph.clone(), &initial, witnesses);
             if outcome != Outcome::Ok {
                 unchecked.extend(past.names.iter().cloned());
+                unchecked.extend(temporal_ext.names.iter().cloned());
                 return (outcome, unchecked);
             }
         }
-        self.past_safety(past, &ids, graph, &initial)
+        if past.plan.is_some() {
+            let (outcome, mut unchecked) = self.past_safety(past, &ids, graph.clone(), &initial);
+            if outcome != Outcome::Ok {
+                unchecked.extend(temporal_ext.names.iter().cloned());
+                return (outcome, unchecked);
+            }
+        }
+        self.temporal_ext(temporal_ext, &live.fairness, &ids, graph, &initial)
+    }
+
+    fn temporal_ext(
+        &mut self,
+        ext: &temporal_ext::Properties,
+        fairness: &[properties::Fair],
+        ids: &Arc<[StateId]>,
+        graph: Arc<live::Graph>,
+        initial: &[u32],
+    ) -> (Outcome, Vec<String>) {
+        if ext.is_empty() {
+            return (Outcome::Ok, Vec::new());
+        }
+        let mut fair_instances = Vec::new();
+        let fair_eval = if !fairness.is_empty() {
+            let mut planner = live::Planner::for_formula(String::new());
+            match self
+                .temporal_plan(ids[0], |env| live::model_fairness(fairness, &mut planner, env))
+            {
+                Ok(instances) => fair_instances = instances,
+                Err(err) => return (temporal_error(err), ext.names.clone()),
+            }
+            let fair_plan = planner.finish_preds();
+            let eval = Arc::new(live::Eval::new(&fair_plan, graph.clone()));
+            if let Some(err) = run_live(
+                self.shared,
+                self.crew.as_mut(),
+                &eval,
+                ids,
+                live::Job::formulas(&fair_plan),
+            ) {
+                return (temporal_error(err), ext.names.clone());
+            }
+            Some(eval)
+        } else {
+            None
+        };
+
+        let shared = self.shared;
+        let seen = shared.seen;
+        let vars = shared.compiled.vars;
+        let max_distinct = self.options.max_distinct;
+
+        for (k, prop) in ext.items.iter().enumerate() {
+            let remaining = || -> Vec<String> {
+                let mut names = Vec::new();
+                for other in &ext.items[k + 1..] {
+                    if other.name != prop.name && !names.contains(&other.name) {
+                        names.push(other.name.clone());
+                    }
+                }
+                names
+            };
+            let result = {
+                let fair_values = fair_eval.as_ref().map(|e| e.values());
+                let fair = temporal_ext::ModelFair {
+                    instances: &fair_instances,
+                    values: fair_values.as_ref(),
+                };
+                // SAFETY: `record == true` disables `StatePacker`; workers wait at the barrier.
+                let words = |n: u32| &as_words(unsafe { seen.get(ids[n as usize]) })[..vars];
+                let mut ctx = temporal_ext::EvalCtx {
+                    params: &shared.compiled.params,
+                    store: shared.store,
+                    heap: &mut self.heap,
+                    vm: &mut self.walk,
+                    words: &words,
+                    max_distinct,
+                    fair,
+                };
+                temporal_ext::check_property(prop, &graph, initial, &mut ctx)
+            };
+            let failure = match result {
+                Ok(None) => continue,
+                Ok(Some(failure)) => failure,
+                Err(err) => {
+                    let mut unchecked = vec![prop.name.clone()];
+                    unchecked.extend(remaining());
+                    return (temporal_error(err), unchecked);
+                }
+            };
+            let states: Vec<StateId> = failure.states.iter().map(|&s| ids[s as usize]).collect();
+            let mut trace = vec![self.values(states[0])];
+            for step in states.windows(2) {
+                trace.push(if step[0] == step[1] {
+                    self.values(step[1])
+                } else {
+                    self.step_into(step[0], step[1])
+                });
+            }
+            let ending = match failure.ending {
+                temporal_ext::ExtEnding::Prefix => Ending::Prefix,
+                temporal_ext::ExtEnding::Lasso { back_to } => {
+                    let last = *states.last().expect("a state");
+                    if back_to + 1 == states.len() {
+                        Ending::Stutters
+                    } else if last == states[back_to] {
+                        Ending::Back { to: back_to, step: self.values(states[back_to]) }
+                    } else {
+                        Ending::Back { to: back_to, step: self.step_into(last, states[back_to]) }
+                    }
+                }
+            };
+            return (
+                Outcome::TemporalViolated { name: prop.name.clone(), trace, ending },
+                remaining(),
+            );
+        }
+        (Outcome::Ok, Vec::new())
     }
 
     fn graph(&mut self, ids: &[StateId]) -> Result<live::Graph, Error> {

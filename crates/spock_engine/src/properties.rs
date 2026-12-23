@@ -28,7 +28,7 @@ use spock_ir::{
     PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type, UnOp,
 };
 
-use crate::{branch, past, rt::Error};
+use crate::{branch, past, rt::Error, temporal_ext};
 
 /// A program whose model checks the safety parts of its properties.
 pub(crate) struct Lowered<'p> {
@@ -41,6 +41,7 @@ pub(crate) struct Lowered<'p> {
     pub live: Live,
     pub branch: branch::Properties<'p>,
     pub past: past::Properties,
+    pub temporal_ext: temporal_ext::Properties,
     pub probability: Vec<(&'p str, spock_ir::ProbabilityOp, FnId)>,
 }
 
@@ -116,7 +117,7 @@ enum Part<'t> {
 
 /// What a formula reads, the most of its parts.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Level {
+pub(crate) enum Level {
     State,
     Step,
     Temporal,
@@ -133,6 +134,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             live: Live::default(),
             branch: branch::Properties::default(),
             past: past::Properties::default(),
+            temporal_ext: temporal_ext::Properties::default(),
             probability: Vec::new(),
         });
     }
@@ -145,7 +147,9 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
     let mut initial = Vec::new();
     let mut unchecked = Vec::new();
     let mut live = Live::default();
+    let mut temporal_ext = temporal_ext::Properties::default();
     let mut probability = Vec::new();
+    let has_fairness = !program.model.fairness.is_empty();
     for property in properties {
         if let Temporal::Probability(op, f) = property.formula {
             probability.push((property.name.as_str(), op, f));
@@ -158,17 +162,16 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             unchecked.push(property.name.clone());
             continue;
         }
-        if property.formula.contains_temporal_ext() {
-            return Err(Error::new(format!(
-                "property {}: `guarantees`, `exists_var`, and `forall_var` are not yet supported by the engine",
-                property.name
-            ))
-            .at(property.span));
-        }
         let mut parts = Vec::new();
         conjuncts(&property.formula, &mut Vec::new(), &mut parts);
         let mut liveness = Vec::new();
+        let mut has_ext = false;
         for (binders, formula) in parts {
+            if formula.contains_temporal_ext() {
+                temporal_ext.add_part(&mut lowered, property, &binders, formula, has_fairness)?;
+                has_ext = true;
+                continue;
+            }
             match part(formula) {
                 Part::Initial(p) => initial.push(function(&mut lowered, property, &binders, p, 1)),
                 Part::Invariant(p) => {
@@ -196,13 +199,15 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
                 }
             }
         }
-        if !liveness.is_empty() {
+        if !liveness.is_empty() || has_ext {
             unchecked.push(property.name.clone());
+        }
+        if !liveness.is_empty() {
             let (name, locals) = (property.name.clone(), property.locals.len());
             live.properties.push(Liveness { name, locals, parts: liveness });
         }
     }
-    if !live.properties.is_empty() || branch.uses_fair_paths() {
+    if !live.properties.is_empty() || branch.uses_fair_paths() || !temporal_ext.is_empty() {
         for fairness in &program.model.fairness {
             let fair = fair(&mut lowered, fairness, &mut live.fns);
             live.fairness.push(fair);
@@ -215,6 +220,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
         live,
         branch,
         past,
+        temporal_ext,
         probability,
     })
 }
@@ -281,7 +287,7 @@ impl<'a> Template<'a> {
 }
 
 /// Adds `fn(locals..) -> Set<T>`, the set `domain` ranges over, and returns it.
-fn domain_function(
+pub(crate) fn domain_function(
     program: &mut Program,
     name: String,
     locals: &[Local],
@@ -473,29 +479,39 @@ fn part(formula: &Temporal) -> Part<'_> {
     }
 }
 
-fn level(formula: &Temporal) -> Level {
+pub(crate) fn level_opt(formula: &Temporal) -> Option<Level> {
     match formula {
-        Temporal::State(..) => Level::State,
-        Temporal::Step(..) => Level::Step,
+        Temporal::State(..) => Some(Level::State),
+        Temporal::Step(..) => Some(Level::Step),
         Temporal::Branch(_)
         | Temporal::Past(_)
         | Temporal::Probability(..)
         | Temporal::Guarantees(..)
         | Temporal::ExistsVar { .. }
-        | Temporal::ForallVar { .. } => {
-            unreachable!("graph and extended temporal properties are checked separately")
+        | Temporal::ForallVar { .. } => None,
+        Temporal::Always(_) | Temporal::Eventually(_) | Temporal::LeadsTo(..) => {
+            Some(Level::Temporal)
         }
-        Temporal::Always(_) | Temporal::Eventually(_) | Temporal::LeadsTo(..) => Level::Temporal,
-        Temporal::Not(p) | Temporal::All(_, _, p) | Temporal::Any(_, _, p) => level(p),
-        Temporal::Implies(p, q) => level(p).max(level(q)),
-        Temporal::And(ps) | Temporal::Or(ps) => ps.iter().map(level).max().unwrap_or(Level::State),
+        Temporal::Not(p) | Temporal::All(_, _, p) | Temporal::Any(_, _, p) => level_opt(p),
+        Temporal::Implies(p, q) => Some(level_opt(p)?.max(level_opt(q)?)),
+        Temporal::And(ps) | Temporal::Or(ps) => {
+            let mut max = Level::State;
+            for p in ps {
+                max = max.max(level_opt(p)?);
+            }
+            Some(max)
+        }
     }
+}
+
+pub(crate) fn level(formula: &Temporal) -> Level {
+    level_opt(formula).expect("graph and extended temporal properties are checked separately")
 }
 
 /// Adds the predicate `fn(self: State[, next: State]) -> Bool` that `formula` is under
 /// `binders`, and returns it. Its first `params` locals are the states, and the property's
 /// locals follow.
-fn function(
+pub(crate) fn function(
     program: &mut Program,
     property: &Property,
     binders: &[(LocalId, &Domain)],
