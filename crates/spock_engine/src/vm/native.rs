@@ -883,6 +883,98 @@ impl Gen<'_, '_> {
                     self.b.ins().store(self.mem.next, w, self.next, (slot * 8) as i32);
                 }
             }
+            Inst::MapEq { dst, a, b, puts: _, n } => {
+                if n == 0
+                    && let (MapSrc::Slot(sa, fa), MapSrc::Slot(sb, fb)) = (a, b)
+                    && let (Some(da), Some(db)) = (
+                        self.code.layout.fields[fa as usize].keys,
+                        self.code.layout.fields[fb as usize].keys,
+                    )
+                    && self.code.layout.domains[da as usize].keys
+                        == self.code.layout.domains[db as usize].keys
+                {
+                    if sa == sb && fa == fb {
+                        let t = self.imm(Word::TRUE.raw() as i64);
+                        self.set(dst, t);
+                    } else {
+                        let slot_a = self.code.layout.fields[fa as usize].slot;
+                        let slot_b = self.code.layout.fields[fb as usize].slot;
+                        let len = self.code.layout.domains[da as usize].keys.len() as u32;
+                        let (base_a, mem_a) = match sa {
+                            Src::Cur => (self.cur, self.mem.cur),
+                            Src::Next => (self.next, self.mem.next),
+                        };
+                        let (base_b, mem_b) = match sb {
+                            Src::Cur => (self.cur, self.mem.cur),
+                            Src::Next => (self.next, self.mem.next),
+                        };
+                        let (slow, neq, done) =
+                            (self.b.create_block(), self.b.create_block(), self.join());
+                        let fast = self.b.create_block();
+                        let overflow = if sa == sb {
+                            let any = if sa == Src::Cur { self.cur_any } else { self.next_any };
+                            self.b.ins().uload8(I64, self.mem.any, any, 0)
+                        } else {
+                            let c = self.b.ins().uload8(I64, self.mem.any, self.cur_any, 0);
+                            let n = self.b.ins().uload8(I64, self.mem.any, self.next_any, 0);
+                            self.b.ins().bor(c, n)
+                        };
+                        self.b.ins().brif(overflow, slow, &[], fast, &[]);
+                        self.b.switch_to_block(fast);
+                        if len <= 8 {
+                            for i in 0..len {
+                                let wa = self.load(mem_a, base_a, slot_a + i);
+                                let wb = self.load(mem_b, base_b, slot_b + i);
+                                let diff = self.b.ins().icmp(IntCC::NotEqual, wa, wb);
+                                let next = self.b.create_block();
+                                self.b.ins().brif(diff, neq, &[], next, &[]);
+                                self.b.switch_to_block(next);
+                            }
+                            let t = self.imm(Word::TRUE.raw() as i64);
+                            self.give(done, t);
+                        } else {
+                            let head = self.b.create_block();
+                            self.b.append_block_param(head, I64);
+                            let zero = self.imm(0);
+                            let limit = self.imm(i64::from(len) * 8);
+                            self.b.ins().jump(head, &[BlockArg::Value(zero)]);
+                            self.b.switch_to_block(head);
+                            let off = self.b.block_params(head)[0];
+                            let ptr_a = self.b.ins().iadd(base_a, off);
+                            let ptr_b = self.b.ins().iadd(base_b, off);
+                            let wa = self.b.ins().load(I64, mem_a, ptr_a, (slot_a * 8) as i32);
+                            let wb = self.b.ins().load(I64, mem_b, ptr_b, (slot_b * 8) as i32);
+                            let diff = self.b.ins().icmp(IntCC::NotEqual, wa, wb);
+                            let step = self.b.create_block();
+                            self.b.ins().brif(diff, neq, &[], step, &[]);
+                            self.b.switch_to_block(step);
+                            let next_off = self.b.ins().iadd_imm_s(off, 8);
+                            let more = self.b.ins().icmp(IntCC::UnsignedLessThan, next_off, limit);
+                            let eq_blk = self.b.create_block();
+                            self.b.ins().brif(
+                                more,
+                                head,
+                                &[BlockArg::Value(next_off)],
+                                eq_blk,
+                                &[],
+                            );
+                            self.b.switch_to_block(eq_blk);
+                            let t = self.imm(Word::TRUE.raw() as i64);
+                            self.give(done, t);
+                        }
+                        self.b.switch_to_block(neq);
+                        let f = self.imm(Word::FALSE.raw() as i64);
+                        self.give(done, f);
+                        self.b.switch_to_block(slow);
+                        let v = self.call(H::MapEq, &[at]);
+                        self.give(done, v);
+                        self.joined(done, dst);
+                    }
+                } else {
+                    let v = self.call(H::MapEq, &[at]);
+                    self.set(dst, v);
+                }
+            }
             Inst::Jump { to } => {
                 let block = self.block(to.0);
                 self.b.ins().jump(block, &[]);
@@ -2668,6 +2760,7 @@ enum H {
     Op2Ctor1,
     Op3Put,
     Op3InMaps,
+    MapEq,
 }
 
 type Helper = (&'static str, *const u8, usize);
@@ -2724,6 +2817,7 @@ const HELPERS: &[Helper] = &[
     ("spock_op2_ctor1", h_op2_ctor1 as *const u8, 2),
     ("spock_op3_put", h_op3_put as *const u8, 3),
     ("spock_op3_in_maps", h_op3_in_maps as *const u8, 3),
+    ("spock_map_eq", h_map_eq as *const u8, 1),
 ];
 
 /// A run's state, as a helper sees it.
@@ -3199,6 +3293,16 @@ extern "C" fn h_op3_in_maps(ctx: *mut Ctx, m: i64, k: i64, v: i64) -> i64 {
     .raw() as i64
 }
 
+extern "C" fn h_map_eq(ctx: *mut Ctx, at: i64) -> i64 {
+    helper_fast(ctx, |r| {
+        let Inst::MapEq { a, b, puts, n, .. } = r.vm.code.insts[at as usize] else {
+            unreachable!("the map_eq helper is called only for a MapEq instruction");
+        };
+        let eq = r.vm.map_eq(r.heap, r.cur(), a, b, puts, n);
+        Word::bool(eq).raw() as i64
+    })
+}
+
 extern "C" fn h_set_field(ctx: *mut Ctx, t: i64, index: i64, value: i64) -> i64 {
     heap_of(ctx)
         .set_field(Word::from_bits(t as u64), index as u32, Word::from_bits(value as u64))
@@ -3261,6 +3365,7 @@ mod tests {
             HELPERS[H::Op3InMaps as usize],
             ("spock_op3_in_maps", h_op3_in_maps as *const u8, 3)
         );
-        assert_eq!(HELPERS.len(), H::Op3InMaps as usize + 1);
+        assert_eq!(HELPERS[H::MapEq as usize], ("spock_map_eq", h_map_eq as *const u8, 1));
+        assert_eq!(HELPERS.len(), H::MapEq as usize + 1);
     }
 }

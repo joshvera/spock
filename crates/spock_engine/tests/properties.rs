@@ -232,3 +232,183 @@ fn a_formula_means_what_its_operators_mean() {
         assert_eq!(first_failure(formula), expected, "{formula}");
     }
 }
+
+#[test]
+fn a_function_of_next_is_shared_within_one_step_only() {
+    // `derived(self)` is costly (contains a map comprehension), so it is memoized for both
+    // `Src::Cur` and `Src::Next` in the step property. Keying by `(FnId, Src)` must keep
+    // `derived(s)` and `derived(t)` distinct, and resetting per step must prevent stale
+    // values across steps. Tested on 1w and 4w, JIT and VM.
+    let source = "type N = 0..3;
+        struct State { m: Map<N, Int> }
+        impl State {
+            action init() -> State { State { m: { i -> 0 for i: N } } }
+            action next(self) -> State {
+                any i: N {
+                    require self.m[i] < 2;
+                    Self { ..self, m: self.m.update(i, self.m[i] + 1) }
+                }
+            }
+            fn derived(self) -> Map<N, Int> {
+                { i -> self.m[i] * 2 + 1 for i: N }
+            }
+            fn prop() -> Temporal {
+                always(fn(s: State, t: State) {
+                    t.derived() != s.derived()
+                    && (exists i: N {
+                        t.derived() == s.derived().update(i, s.derived()[i] + 2)
+                        && t.m == s.m.update(i, s.m[i] + 1)
+                    })
+                })
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            properties = [State::prop];
+        }";
+    let program = load(source, "m");
+    let r1 = check_both(&program);
+    assert_eq!(r1.outcome, Outcome::Ok, "{r1:?}");
+    assert_eq!((r1.distinct, r1.depth), (27, 7));
+
+    // Negative control: if `s.derived()` and `t.derived()` were conflated into one cache
+    // entry, `t.derived() == s.derived()` would falsely hold.
+    let broken_source = source.replace("t.derived() != s.derived()", "t.derived() == s.derived()");
+    let r_bad = check_both(&load(&broken_source, "m"));
+    assert!(matches!(r_bad.outcome, Outcome::PropertyViolated { .. }), "{r_bad:?}");
+    assert_eq!(r_bad.outcome.trace().len(), 2);
+}
+
+#[test]
+fn a_shared_function_that_fails_is_reported_only_if_reached() {
+    let make = |cond: &str| {
+        format!(
+            "struct State {{ x: Int }}
+            impl State {{
+                action init() -> State {{ State {{ x: 0 }} }}
+                action next(self) -> State {{
+                    require self.x < 2;
+                    Self {{ ..self, x: self.x + 1 }}
+                }}
+                fn boom(self) -> Map<0..2, Int> {{
+                    {{ i -> 10 / (self.x - 1) for i in 0..2 }}
+                }}
+                fn prop() -> Temporal {{
+                    always(fn(s: State, t: State) {{
+                        {cond} || (t.boom()[0] == t.boom()[1] && s.x >= 0)
+                    }})
+                }}
+            }}
+            model m {{
+                init = State::init;
+                next = State::next;
+                deadlock = false;
+                properties = [State::prop];
+            }}"
+        )
+    };
+    // Short-circuited before `t.boom()` is reached: no error!
+    let ok = check_both(&load(&make("true"), "m"));
+    assert_eq!(ok.outcome, Outcome::Ok, "{ok:?}");
+    assert_eq!(ok.distinct, 3);
+
+    // Reached on step 0 -> 1 where `t.x == 1`: division by zero!
+    let err = check_both(&load(&make("false"), "m"));
+    let Outcome::Error { message, .. } = &err.outcome else {
+        panic!("expected division by zero error, got {:?}", err.outcome);
+    };
+    assert!(message.contains("division by zero"), "{message}");
+}
+
+#[test]
+fn ewd998_style_step_property_catches_broken_refinement() {
+    // Mini EWD998-style refinement check exercising next-side memoization (`pending`,
+    // `has_tok`) together with `Inst::MapEq` (slot-to-slot, slot-with-update, tuple-eq)
+    // and `x in m.keys()`. Both a valid spec and a broken mutant are checked with 1 and 4
+    // workers (via `check_both`).
+    let make = |buggy_send: bool| {
+        let send_counter = if buggy_send {
+            // Bug: bumps counter without sending Pl message, breaking the refinement.
+            "network: self.network,"
+        } else {
+            "network: self.network.update(to, self.network[to].update(0, self.network[to][0] + 1)),"
+        };
+        format!(
+            "type Node = 0..3;
+            struct State {{
+                network: Map<Node, Map<0..2, Int>>,
+                active: Map<Node, Bool>,
+                counter: Map<Node, Int>,
+            }}
+            impl State {{
+                action init() -> State {{
+                    State {{
+                        network: {{ n -> {{ 0 -> 0, 1 -> if n == 0 {{ 1 }} else {{ 0 }} }} for n: Node }},
+                        active: {{ n -> true for n: Node }},
+                        counter: {{ n -> 0 for n: Node }},
+                    }}
+                }}
+                action next(self) -> State {{
+                    any p: Node {{
+                        any {{
+                            {{
+                                require self.active[p] && self.counter[p] < 1;
+                                any to in (0..3) - {{p}} {{
+                                    Self {{
+                                        ..self,
+                                        {send_counter}
+                                        counter: self.counter.update(p, self.counter[p] + 1),
+                                    }}
+                                }}
+                            }},
+                            {{
+                                require self.active[p];
+                                Self {{ ..self, active: self.active.update(p, false) }}
+                            }},
+                        }}
+                    }}
+                }}
+                fn pending(self) -> Map<Node, Int> {{
+                    {{ n -> if 0 in self.network[n].keys() {{ self.network[n][0] }} else {{ 0 }} for n: Node }}
+                }}
+                fn ewd_spec() -> Temporal {{
+                    always(fn(s: State, t: State) {{
+                        (t.active, t.counter, t.pending()) == (s.active, s.counter, s.pending())
+                        || exists i: Node {{
+                            (
+                                s.active[i]
+                                && t.counter == s.counter.update(i, s.counter[i] + 1)
+                                && (exists j in (0..3) - {{i}} {{
+                                    t.pending() == s.pending().update(j, s.pending()[j] + 1)
+                                }})
+                                && t.active == s.active
+                            )
+                            || (
+                                s.active[i]
+                                && t.active == s.active.update(i, false)
+                                && (t.counter, t.pending()) == (s.counter, s.pending())
+                            )
+                        }}
+                    }})
+                }}
+            }}
+            model m {{
+                init = State::init;
+                next = State::next;
+                deadlock = false;
+                properties = [State::ewd_spec];
+            }}"
+        )
+    };
+    let valid = check_both(&load(&make(false), "m"));
+    assert_eq!(valid.outcome, Outcome::Ok, "{valid:?}");
+
+    let mutant = check_both(&load(&make(true), "m"));
+    let Outcome::PropertyViolated { name, trace } = &mutant.outcome else {
+        panic!("expected refinement violation on mutant, got {:?}", mutant.outcome);
+    };
+    assert_eq!(name, "State::ewd_spec");
+    assert_eq!(trace.len(), 2);
+}

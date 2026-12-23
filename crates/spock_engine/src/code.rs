@@ -62,10 +62,18 @@ impl SetDom {
 }
 
 /// Which state code reads: the current one, or the next one, being built or checked.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Src {
     Cur,
     Next,
+}
+
+/// A map operand to [`Inst::MapEq`]: either a state field laid out in slots or a
+/// materialized map in a register.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MapSrc {
+    Slot(Src, u32),
+    Reg(Reg),
 }
 
 /// A position in the code: an index into the label table while compiling, an instruction
@@ -266,6 +274,15 @@ pub(crate) enum Inst {
     CopyField {
         field: u32,
     },
+    /// Compares map `a` with map `b` overlaid with `n` `(key, value)` pairs from
+    /// `code.args[puts .. puts + 2 * n]` (later pairs win), writing a `Bool` to `dst`.
+    MapEq {
+        dst: Reg,
+        a: MapSrc,
+        b: MapSrc,
+        puts: u32,
+        n: u16,
+    },
     Jump {
         to: Label,
     },
@@ -454,6 +471,9 @@ impl Inst {
             Inst::Rational { op, .. } => op.hash(&mut h),
             Inst::Text { op, .. } => op.hash(&mut h),
             Inst::Test { when, .. } => when.hash(&mut h),
+            Inst::MapEq { a, b, n, .. } => {
+                (matches!(a, MapSrc::Slot(..)), matches!(b, MapSrc::Slot(..)), n != 0).hash(&mut h);
+            }
             _ => {}
         }
         (h.finish() as u16) ^ ((h.finish() >> 16) as u16)
@@ -478,6 +498,7 @@ impl Inst {
             | Inst::GetSlot { dst, .. }
             | Inst::HasSlot { dst, .. }
             | Inst::LoadField { dst, .. }
+            | Inst::MapEq { dst, .. }
             | Inst::IterNext { dst, .. }
             | Inst::BuildFinish { dst, .. }
             | Inst::Op1 { dst, .. }
