@@ -30,6 +30,7 @@ mod rational;
 pub mod requires;
 pub(crate) mod rt;
 pub(crate) mod search;
+pub mod seqfilter;
 pub(crate) mod split;
 pub(crate) mod symmetry;
 mod text;
