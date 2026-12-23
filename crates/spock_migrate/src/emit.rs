@@ -4384,8 +4384,12 @@ impl<'a> Emitter<'a> {
         self.expand_init_conjuncts_owned(init_body, &mut conjs);
 
         let mut assigns: BTreeMap<String, Expr> = BTreeMap::new();
-        let mut choices: Vec<(String, Expr)> = Vec::new();
-        let mut guards: Vec<Expr> = Vec::new();
+        let mut choices = BTreeMap::new();
+        enum Step {
+            Bind(String),
+            Guard(Expr),
+        }
+        let mut steps = Vec::new();
 
         // Unwrap any existential conjuncts (`\E Nbrs \in SUBSET Edges : ...` in `YoYoAllGraphs`)
         // into `any` wrappers and flatten their bodies into `conjs`!
@@ -4450,43 +4454,31 @@ impl<'a> Emitter<'a> {
         // would supply it. Keep the failure behind preceding guards.
         // Once every field has been assigned TLC evaluates remaining
         // conjuncts as expressions, including universal quantifiers.
-        let mut first_value_guard = None;
         for c in flat_conjs {
-            if assigns.len() + choices.len() == self.var_set.len() {
-                first_value_guard.get_or_insert(guards.len());
-            }
             match &c.kind {
                 ExprKind::Infix(InfixOp::Eq, lhs, rhs) => {
                     if let ExprKind::Ident(v) = &lhs.kind
                         && self.var_set.contains(v.as_str())
                     {
-                        let bound = |name: &str| {
-                            assigns.contains_key(name) || choices.iter().any(|(cv, _)| cv == name)
-                        };
-                        if let ExprKind::Ident(name) = &rhs.kind
-                            && self.var_set.contains(name.as_str())
-                            && !bound(name)
-                            && !scope.locals.contains_key(name)
-                        {
-                            guards.push(Self::unbound_read(name, rhs.span));
-                        }
-                        if bound(v) {
-                            guards.push(c);
+                        if assigns.contains_key(v) || choices.contains_key(v) {
+                            steps.push(Step::Guard(c));
                             continue;
                         }
+                        steps.push(Step::Bind(v.clone()));
                         assigns.insert(v.clone(), (**rhs).clone());
                         continue;
                     }
-                    guards.push(c);
+                    steps.push(Step::Guard(c));
                 }
                 ExprKind::Infix(InfixOp::In, lhs, rhs) => {
                     if let ExprKind::Ident(v) = &lhs.kind
                         && self.var_set.contains(v.as_str())
                     {
-                        if assigns.contains_key(v) || choices.iter().any(|(cv, _)| cv == v) {
-                            guards.push(c);
+                        if assigns.contains_key(v) || choices.contains_key(v) {
+                            steps.push(Step::Guard(c));
                             continue;
                         }
+                        steps.push(Step::Bind(v.clone()));
                         if let ExprKind::SetLit(items) = &rhs.kind
                             && items.len() == 1
                         {
@@ -4509,11 +4501,11 @@ impl<'a> Emitter<'a> {
                             );
                             assigns.insert(v.clone(), fl);
                         } else {
-                            choices.push((v.clone(), (**rhs).clone()));
+                            choices.insert(v.clone(), (**rhs).clone());
                         }
                         continue;
                     }
-                    guards.push(c);
+                    steps.push(Step::Guard(c));
                 }
                 ExprKind::If { cond, then_br, else_br } => {
                     // Both arms bind the same new variable. Choose from the
@@ -4536,9 +4528,9 @@ impl<'a> Emitter<'a> {
                         && name == other
                         && self.var_set.contains(name.as_str())
                         && !assigns.contains_key(&name)
-                        && !choices.iter().any(|(v, _)| *v == name)
+                        && !choices.contains_key(&name)
                     {
-                        let mut domain = Expr::new(
+                        let domain = Expr::new(
                             ExprKind::If {
                                 cond: cond.clone(),
                                 then_br: Box::new(yes),
@@ -4546,155 +4538,129 @@ impl<'a> Emitter<'a> {
                             },
                             c.span,
                         );
-                        // Do not demand a partial expression after a failed guard.
-                        if !guards.is_empty() {
-                            let test =
-                                Expr::new(ExprKind::ConjList(std::mem::take(&mut guards)), c.span);
-                            domain = Expr::new(
-                                ExprKind::If {
-                                    cond: Box::new(test),
-                                    then_br: Box::new(domain),
-                                    else_br: Box::new(Expr::new(ExprKind::SetLit(vec![]), c.span)),
-                                },
-                                c.span,
-                            );
-                        }
-                        choices.push((name, domain));
+                        steps.push(Step::Bind(name.clone()));
+                        choices.insert(name, domain);
                     } else {
-                        guards.push(c);
+                        steps.push(Step::Guard(c));
                     }
                 }
                 ExprKind::Bool(true) if self.opts.optimize => {}
-                _ => guards.push(c),
+                _ => steps.push(Step::Guard(c)),
             }
         }
 
-        let mut let_stmts = Vec::new();
-        let mut hoisted_assigns: HashSet<String> = HashSet::new();
-
-        // Bind just the dependencies of each choice, after earlier choices
-        // are in scope. For x in S, y = x, z in F(y) the let for y must
-        // come between the two choices. Follow aliases and helper operators.
-        // A final pass binds fields needed by the state and its guards.
-        for choice in choices.iter().map(Some).chain(std::iter::once(None)) {
-            let mut assign_rhs_refs = HashSet::new();
-            if let Some((_, dom)) = choice {
-                free_idents(dom, &mut assign_rhs_refs);
-            } else {
-                for rhs in assigns.values().chain(&guards) {
-                    free_idents(rhs, &mut assign_rhs_refs);
-                }
-            }
-            let mut pending: Vec<_> = assign_rhs_refs.iter().cloned().collect();
-            while let Some(name) = pending.pop() {
-                let expr =
-                    assigns.get(&name).or_else(|| self.defs.get(name.as_str()).map(|d| &d.body));
-                if let Some(expr) = expr {
-                    let mut refs = HashSet::new();
-                    free_idents(expr, &mut refs);
-                    for id in refs {
-                        if assign_rhs_refs.insert(id.clone()) {
-                            pending.push(id);
-                        }
+        // TLC evaluates a conjunction from left to right. Hoisting a later
+        // binding above a failed guard can demand an undefined expression.
+        // Satisfy helper dependencies through the current lexical scope.
+        let mut body_lines = Vec::new();
+        let mut guards = Vec::new();
+        let mut bound = 0;
+        for step in &steps {
+            let v = match step {
+                Step::Guard(g) => {
+                    if bound == self.var_set.len() {
+                        guards.push(g);
+                    } else {
+                        body_lines.push(self.emit_init_guard(g, &scope, true));
                     }
+                    continue;
                 }
-            }
-            for _ in 0..assigns.len() {
-                let mut progressed = false;
-                for v in &self.module.variables {
-                    if hoisted_assigns.contains(v) || !assign_rhs_refs.contains(v) {
-                        continue;
-                    }
-                    if let Some(rhs) = assigns.get(v) {
-                        let mut rhs_refs = HashSet::new();
-                        free_idents(rhs, &mut rhs_refs);
-                        if rhs_refs.iter().all(|r| {
-                            !self.var_set.contains(r.as_str())
-                                || hoisted_assigns.contains(r)
-                                || scope.locals.contains_key(r)
-                        }) {
-                            let sname = self.var_names[v].clone();
-                            let vty = self.env.vars.get(v).cloned();
-                            let val_s = self.emit_expr(rhs, &scope, vty.as_ref());
-                            let ty_ann = vty
-                                .as_ref()
-                                .filter(|t| !matches!(t, Ty::Unknown(_)))
-                                .map(|t| format!(": {}", t.render()))
-                                .unwrap_or_default();
-                            let_stmts.push(format!("let {sname}{ty_ann} = {val_s};"));
-                            scope.locals.insert(v.clone(), sname);
-                            if let Some(t) = vty {
-                                scope.local_tys.insert(v.clone(), t);
-                            }
-                            hoisted_assigns.insert(v.clone());
-                            progressed = true;
-                        }
-                    }
-                }
-                if !progressed {
-                    break;
-                }
-            }
-
-            let Some((v, dom)) = choice else { break };
-            let sname = self.var_names[v].clone();
+                Step::Bind(v) => v,
+            };
+            bound += 1;
+            let sname = fresh_local_name(&self.var_names[v], &scope);
             let vty = self.env.vars.get(v).cloned();
-            scope.locals.insert(v.clone(), sname.clone());
-            if let Some(t) = vty.clone() {
+            if let Some(rhs) = assigns.get(v) {
+                if self.split_vars.contains_key(v)
+                    && matches!(&rhs.kind, ExprKind::SetLit(xs) if xs.is_empty())
+                {
+                    continue;
+                }
+                let val = self.emit_expr(rhs, &scope, vty.as_ref());
+                let ty_ann = vty
+                    .as_ref()
+                    .filter(|t| !matches!(t, Ty::Unknown(_)))
+                    .map(|t| format!(": {}", t.render()))
+                    .unwrap_or_default();
+                body_lines.push(format!("let {sname}{ty_ann} = {val};"));
+            } else {
+                let dom = &choices[v];
+                if let Some(set_expr) =
+                    self.try_set_expr_for_one_of_typed(dom, vty.as_ref(), &scope)
+                {
+                    let ty_ann = vty
+                        .as_ref()
+                        .filter(|t| !matches!(t, Ty::Unknown(_)))
+                        .map(|t| format!(": {}", t.render()))
+                        .unwrap_or_default();
+                    body_lines.push(format!("let {sname}{ty_ann} = one_of({set_expr});"));
+                } else if let ExprKind::Ident(tn) = &dom.kind
+                    && let Some(ty) = self.env.set_def_types.get(tn)
+                    && self.can_enumerate_named_type(tn, ty)
+                {
+                    any_wrappers.push(format!("{sname}: {}", ty.render()));
+                } else if matches!(dom.kind, ExprKind::RecordSet(_))
+                    && let Some(Ty::Struct(sn)) = &vty
+                {
+                    let exp_set = Ty::Set(Box::new(Ty::Struct(sn.clone())));
+                    let set_expr = self.emit_expr(dom, &scope, Some(&exp_set));
+                    body_lines.push(format!("let {sname}: {sn} = one_of({set_expr});"));
+                } else {
+                    let d_str = self.emit_set_value(dom, &scope);
+                    let ty_ann = vty
+                        .as_ref()
+                        .filter(|t| !matches!(t, Ty::Unknown(_)))
+                        .map(|t| format!(": {}", t.render()))
+                        // When the field falls back to Int, an empty choice still
+                        // needs that type to express an init with no successors.
+                        .or_else(|| {
+                            matches!(&dom.kind, ExprKind::SetLit(xs) if xs.is_empty())
+                                .then(|| ": Int".to_owned())
+                        })
+                        .unwrap_or_default();
+                    body_lines.push(format!("let {sname}{ty_ann} = one_of({d_str});"));
+                }
+            }
+            scope.locals.insert(v.clone(), sname);
+            if let Some(t) = vty {
                 scope.local_tys.insert(v.clone(), t);
             }
-            if let Some(set_expr) = self.try_set_expr_for_one_of_typed(dom, vty.as_ref(), &scope) {
-                let ty_ann = vty
-                    .as_ref()
-                    .filter(|t| !matches!(t, Ty::Unknown(_)))
-                    .map(|t| format!(": {}", t.render()))
-                    .unwrap_or_default();
-                let_stmts.push(format!("let {sname}{ty_ann} = one_of({set_expr});"));
-            } else if let ExprKind::Ident(tn) = &dom.kind
-                && let Some(ty) = self.env.set_def_types.get(tn)
-                && self.can_enumerate_named_type(tn, ty)
-            {
-                any_wrappers.push(format!("{sname}: {}", ty.render()));
-            } else if matches!(dom.kind, ExprKind::RecordSet(_))
-                && let Some(Ty::Struct(sn)) = &vty
-            {
-                let exp_set = Ty::Set(Box::new(Ty::Struct(sn.clone())));
-                let set_expr = self.emit_expr(dom, &scope, Some(&exp_set));
-                let_stmts.push(format!("let {sname}: {sn} = one_of({set_expr});"));
-            } else {
-                let d_str = self.emit_set_value(dom, &scope);
-                let ty_ann = vty
-                    .as_ref()
-                    .filter(|t| !matches!(t, Ty::Unknown(_)))
-                    .map(|t| format!(": {}", t.render()))
-                    // When the field falls back to Int, an empty choice still
-                    // needs that type to express an init with no successors.
-                    .or_else(|| {
-                        matches!(&dom.kind, ExprKind::SetLit(xs) if xs.is_empty())
-                            .then(|| ": Int".to_owned())
-                    })
-                    .unwrap_or_default();
-                let_stmts.push(format!("let {sname}{ty_ann} = one_of({d_str});"));
-            }
         }
 
-        let mut body_lines = Vec::new();
-        body_lines.extend(let_stmts);
-
         let mut post_state_guards = Vec::new();
-        for (index, g) in guards.iter().enumerate() {
-            let as_action = first_value_guard.is_none_or(|first| index < first);
+        for g in guards {
             let mut ids = HashSet::new();
             free_idents(g, &mut ids);
+            // A leaf predicate that only reads local field bindings can
+            // run here, before constructing the state that it might discard.
+            if self.opts.optimize
+                && post_state_guards.is_empty()
+                && let ExprKind::Ident(name) = &g.kind
+                && let Some(def) = self.defs.get(name.as_str())
+                && def.params.is_empty()
+                && !def.is_recursive
+                && self
+                    .env
+                    .ops
+                    .get(name)
+                    .is_some_and(|sig| sig.uses_state && !sig.is_action && !sig.is_temporal)
+            {
+                let mut fields = HashSet::new();
+                free_idents(&def.body, &mut fields);
+                if fields.iter().all(|field| scope.locals.contains_key(field)) {
+                    body_lines.push(self.emit_init_guard(g, &scope, false));
+                    continue;
+                }
+            }
             let calls_state_method = ids.iter().any(|id| {
                 self.env.ops.get(id).is_some_and(|s| s.uses_state && !s.is_action && !s.is_temporal)
             });
             // A state method may guard a later partial expression. Keep the
             // whole suffix in source order, including guards on local bindings.
             if calls_state_method || !post_state_guards.is_empty() {
-                post_state_guards.push((g, as_action, calls_state_method));
+                post_state_guards.push((g, calls_state_method));
             } else {
-                body_lines.push(self.emit_init_guard(g, &scope, as_action));
+                body_lines.push(self.emit_init_guard(g, &scope, false));
             }
         }
 
@@ -4716,18 +4682,12 @@ impl<'a> Emitter<'a> {
                 }
             } else {
                 let sname = self.var_names[v].clone();
-                if hoisted_assigns.contains(v) {
-                    fields.push(sname);
-                } else if let Some(rhs) = assigns.get(v) {
-                    let expected = self.env.vars.get(v);
-                    let val = self.emit_expr(rhs, &scope, expected);
-                    if val == sname {
+                if let Some(local) = scope.locals.get(v) {
+                    if local == &sname {
                         fields.push(sname);
                     } else {
-                        fields.push(format!("{sname}: {val}"));
+                        fields.push(format!("{sname}: {local}"));
                     }
-                } else if choices.iter().any(|(cv, _)| cv == v) {
-                    fields.push(sname);
                 } else {
                     let ty = self.env.vars.get(v).cloned().unwrap_or(Ty::Int);
                     fields.push(format!("{sname}: /* TODO: init {} */", ty.render()));
@@ -4737,18 +4697,19 @@ impl<'a> Emitter<'a> {
         if post_state_guards.is_empty() {
             body_lines.push(format!("State {{ {} }}", fields.join(", ")));
         } else {
-            body_lines.push(format!("let init_state = State {{ {} }};", fields.join(", ")));
-            let mut post_scope = Scope::new(true);
-            post_scope.in_init = true;
-            for (g, as_action, calls_state_method) in post_state_guards {
+            let state = fresh_local_name("init_state", &scope);
+            body_lines.push(format!("let {state} = State {{ {} }};", fields.join(", ")));
+            let mut post_scope = scope.clone();
+            post_scope.in_state_method = true;
+            for (g, calls_state_method) in post_state_guards {
                 if calls_state_method {
-                    let guard = self.emit_init_guard(g, &post_scope, as_action);
-                    body_lines.push(guard.replace("self.", "init_state."));
+                    let guard = self.emit_init_guard(g, &post_scope, false);
+                    body_lines.push(guard.replace("self.", &format!("{state}.")));
                 } else {
-                    body_lines.push(self.emit_init_guard(g, &scope, as_action));
+                    body_lines.push(self.emit_init_guard(g, &scope, false));
                 }
             }
-            body_lines.push("init_state".to_string());
+            body_lines.push(state);
         }
 
         let joined = body_lines.join("\n");
@@ -9564,6 +9525,14 @@ impl<'a> Emitter<'a> {
                 // bucket structs or discard payload-free constructors.
                 self.needs_unsplit_layout = true;
                 return self.emit_split_var_value(&sv, scope);
+            }
+            if scope.in_init && !scope.in_state_method {
+                // A read through a helper must fail only if evaluated. An
+                // empty typed choice also preserves lazy IF and boolean guards.
+                let ty = self.env.vars.get(name).map(Ty::render).unwrap_or_else(|| "Int".into());
+                return format!(
+                    "({{ let _unbound: Set<{ty}> = {{}}; choose _missing in _unbound {{ false }} }})"
+                );
             }
             let f = &self.var_names[name];
             return if scope.in_state_method { format!("self.{f}") } else { f.clone() };
