@@ -779,6 +779,132 @@ impl<'c, 's> Vm<'c, 's> {
         self.next_overflow.set(field, (!fits).then_some(map));
     }
 
+    /// Compares map `a` with map `b` overlaid with `n` `(key, value)` pairs from
+    /// `code.args[puts .. puts + 2 * n]` (later pairs win), in slots where possible.
+    fn map_eq(
+        &self,
+        heap: &mut Heap<'s>,
+        cur: &[Word],
+        a: MapSrc,
+        b: MapSrc,
+        puts: u32,
+        n: u16,
+    ) -> bool {
+        let put_args = &self.code.args[puts as usize..puts as usize + 2 * usize::from(n)];
+
+        let materialize = |heap: &mut Heap<'s>, src: MapSrc| match src {
+            MapSrc::Slot(s, field) => self.load_field(heap, cur, s, field),
+            MapSrc::Reg(r) => self.regs[r as usize],
+        };
+        let fallback = |heap: &mut Heap<'s>| {
+            let ma = materialize(heap, a);
+            let mut mb = materialize(heap, b);
+            for &[kr, vr] in put_args.as_chunks::<2>().0 {
+                let k = self.regs[kr as usize];
+                let v = self.regs[vr as usize];
+                mb = heap.put(mb, k, v);
+            }
+            ma == mb
+        };
+        let slots_eq_map = |store: &crate::store::Store, keys: &[Word], slots: &[Word], map: Word| {
+            let pairs = store.words(map);
+            let mut j = 0;
+            for (&k, &v) in keys.iter().zip(slots) {
+                if v == Word::ABSENT {
+                    continue;
+                }
+                if j + 2 > pairs.len() || pairs[j] != k || pairs[j + 1] != v {
+                    return false;
+                }
+                j += 2;
+            }
+            j == pairs.len()
+        };
+
+        match (a, b) {
+            (MapSrc::Slot(sa, fa), MapSrc::Slot(sb, fb)) => {
+                if self.overflowed(sa, fa).is_some() || self.overflowed(sb, fb).is_some() {
+                    return fallback(heap);
+                }
+                let (slots_a, dom_a) = self.map_field(fa);
+                let (slots_b, dom_b) = self.map_field(fb);
+                if dom_a.keys != dom_b.keys {
+                    return fallback(heap);
+                }
+                let slice_a = &self.state(cur, sa)[slots_a];
+                let slice_b = &self.state(cur, sb)[slots_b];
+                match n {
+                    0 => slice_a == slice_b,
+                    1 => {
+                        let k = self.regs[put_args[0] as usize];
+                        let v = self.regs[put_args[1] as usize];
+                        // `a` has no overflow, so a key outside the shared domain cannot be in `a`.
+                        let Some(idx) = dom_b.index(heap.store, k) else {
+                            return false;
+                        };
+                        slice_a[idx] == v
+                            && slice_a[..idx] == slice_b[..idx]
+                            && slice_a[idx + 1..] == slice_b[idx + 1..]
+                    }
+                    _ => {
+                        let len = slice_b.len();
+                        let mut tmp = [Word::ABSENT; crate::layout::MAX_KEYS];
+                        tmp[..len].copy_from_slice(slice_b);
+                        for &[kr, vr] in put_args.as_chunks::<2>().0 {
+                            let k = self.regs[kr as usize];
+                            let v = self.regs[vr as usize];
+                            let Some(idx) = dom_b.index(heap.store, k) else {
+                                return false;
+                            };
+                            tmp[idx] = v;
+                        }
+                        slice_a == &tmp[..len]
+                    }
+                }
+            }
+            (MapSrc::Slot(sa, fa), MapSrc::Reg(rb)) => {
+                if self.overflowed(sa, fa).is_some() {
+                    return fallback(heap);
+                }
+                let (slots_a, dom_a) = self.map_field(fa);
+                let slice_a = &self.state(cur, sa)[slots_a];
+                let mut mb = self.regs[rb as usize];
+                for &[kr, vr] in put_args.as_chunks::<2>().0 {
+                    let k = self.regs[kr as usize];
+                    let v = self.regs[vr as usize];
+                    mb = heap.put(mb, k, v);
+                }
+                slots_eq_map(heap.store, &dom_a.keys, slice_a, mb)
+            }
+            (MapSrc::Reg(ra), MapSrc::Slot(sb, fb)) => {
+                if self.overflowed(sb, fb).is_some() {
+                    return fallback(heap);
+                }
+                let (slots_b, dom_b) = self.map_field(fb);
+                let slice_b = &self.state(cur, sb)[slots_b];
+                let ma = self.regs[ra as usize];
+                if n == 0 {
+                    slots_eq_map(heap.store, &dom_b.keys, slice_b, ma)
+                } else {
+                    let len = slice_b.len();
+                    let mut tmp = [Word::ABSENT; crate::layout::MAX_KEYS];
+                    tmp[..len].copy_from_slice(slice_b);
+                    for &[kr, vr] in put_args.as_chunks::<2>().0 {
+                        let k = self.regs[kr as usize];
+                        let v = self.regs[vr as usize];
+                        // `a` is a materialized map and may contain keys outside `dom_b`.
+                        let Some(idx) = dom_b.index(heap.store, k) else {
+                            return fallback(heap);
+                        };
+                        tmp[idx] = v;
+                    }
+                    slots_eq_map(heap.store, &dom_b.keys, &tmp[..len], ma)
+                }
+            }
+            (MapSrc::Reg(_), MapSrc::Reg(_)) => fallback(heap),
+        }
+    }
+
     /// Runs `f` with the map fields in `overflow`, which hold a key outside their slots, read
     /// whole in the state `src`: to check a state outside its types.
     pub fn with_overflow<T>(
@@ -871,6 +997,10 @@ impl<'c, 's> Vm<'c, 's> {
                     let first = layout.fields[field as usize].slot as usize;
                     let slots = first..first + layout.width(field as usize);
                     self.next[slots.clone()].copy_from_slice(&cur[slots]);
+                }
+                Inst::MapEq { dst, a, b, puts, n } => {
+                    let eq = self.map_eq(heap, cur, a, b, puts, n);
+                    self.regs[dst as usize] = Word::bool(eq);
                 }
                 Inst::Jump { to } => pc = to.0 as usize,
                 Inst::Test { cond, when, to } => {

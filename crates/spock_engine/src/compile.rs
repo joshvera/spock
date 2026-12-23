@@ -737,17 +737,33 @@ struct Compiler<'p, 'h, 's> {
     in_fn: bool,
     /// Cached compile-time evaluations of 0-arg pure functions (`None` = cannot fold / exceeded budget).
     const_fns: HashMap<FnId, Option<Word>>,
-    /// Per-entry lazy memoization for costly `self`-only methods (`FnId -> (cache_reg, thunk_lbl)`).
-    cur_memo: Option<HashMap<FnId, (Reg, Label)>>,
+    /// Per-entry lazy memoization for costly pure functions (`MemoKey -> (cache_reg, thunk_lbl)`).
+    cur_memo: Option<HashMap<MemoKey, (Reg, Label)>>,
     /// Thunks pending emission at the end of the current entry.
-    cur_memo_pending: Vec<(FnId, Reg, Label)>,
+    cur_memo_pending: Vec<(MemoKey, Reg, Label)>,
     /// Functions currently being compiled as a `cur_memo` thunk (guards re-entrancy).
-    cur_memo_active: std::collections::HashSet<FnId>,
+    cur_memo_active: std::collections::HashSet<MemoKey>,
+    /// Whether `Src::Next` is immutable for the current entry (true only in step predicates).
+    memo_next: bool,
     /// Locals bound by enclosing `Quant` loops, so `nest_unordered` never fuses a loop-invariant
     /// `SetOf` / helper call (which would defeat `hoist.rs` caching).
     active_quant_locals: Vec<LocalId>,
     /// Whether optional IR / lowering rewrites are enabled (`SPOCK_NO_REWRITES=1` sets `false`).
     rewrites: bool,
+}
+
+/// Key for per-entry lazy memoization (`Compiler::cur_memo`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum MemoKey {
+    Const(FnId),
+    State(FnId, Src),
+}
+
+/// A slotted state map field with zero or more chained single-step index updates.
+struct SlotMapUpdates<'a> {
+    src: Src,
+    field: u32,
+    puts: Vec<(&'a Expr, &'a Expr)>,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -796,6 +812,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             cur_memo: None,
             cur_memo_pending: Vec::new(),
             cur_memo_active: std::collections::HashSet::new(),
+            memo_next: false,
             active_quant_locals: Vec::new(),
             rewrites,
         }
@@ -1237,9 +1254,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
     }
 
-    /// Begins per-entry lazy memoization of costly `self`-only pure functions.
+    /// Begins per-entry lazy memoization of costly pure functions.
+    /// `memo_next` must only be set when `Src::Next` is immutable for the whole entry (step
+    /// predicates), never in actions where `next` is still being written.
     /// Returns `(init_lbl, body_lbl)` to be finalized by [`Self::end_cur_memo`].
-    fn begin_cur_memo(&mut self) -> Option<(Label, Label)> {
+    fn begin_cur_memo(&mut self, memo_next: bool) -> Option<(Label, Label)> {
         if !self.rewrites || self.arms.is_some() || self.in_const {
             return None;
         }
@@ -1249,6 +1268,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.place(body_lbl);
         self.cur_memo = Some(HashMap::new());
         self.cur_memo_pending.clear();
+        self.memo_next = memo_next;
         Some((init_lbl, body_lbl))
     }
 
@@ -1258,21 +1278,26 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             return Ok(());
         };
         let saved_span = self.span;
-        while let Some((f, cache_reg, thunk_lbl)) = self.cur_memo_pending.pop() {
+        while let Some((key, cache_reg, thunk_lbl)) = self.cur_memo_pending.pop() {
+            let (f, state_src) = match key {
+                MemoKey::Const(f) => (f, None),
+                MemoKey::State(f, src) => (f, Some(src)),
+            };
             let func = &self.p.fns[f.index()];
             self.span = func.span;
             self.place(thunk_lbl);
             let mut sub = Scope::new(func.locals.len());
-            if func.params == 1 {
-                sub.set(LocalId(0), Bind::State(Src::Cur));
+            if let Some(src) = state_src {
+                sub.set(LocalId(0), Bind::State(src));
             }
-            self.cur_memo_active.insert(f);
+            self.cur_memo_active.insert(key);
             let val = self.expr(&func.body, &mut sub)?;
-            self.cur_memo_active.remove(&f);
+            self.cur_memo_active.remove(&key);
             self.emit(Inst::Move { dst: cache_reg, src: val });
             self.emit(Inst::Ret);
         }
         self.span = saved_span;
+        self.memo_next = false;
         let memo = self.cur_memo.take().unwrap_or_default();
         self.place(init_lbl);
         let mut regs: Vec<Reg> = memo.values().map(|&(r, _)| r).collect();
@@ -1290,7 +1315,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.span = a.span;
         let at = self.label();
         self.place(at);
-        let memo = if has_self { self.begin_cur_memo() } else { None };
+        let memo = if has_self { self.begin_cur_memo(false) } else { None };
         let mut scope = Scope::new(a.locals.len());
         if has_self {
             scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
@@ -1311,7 +1336,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.span = a.span;
         let at = self.label();
         self.place(at);
-        let memo = self.begin_cur_memo();
+        let memo = self.begin_cur_memo(false);
         let mut scope = Scope::new(a.locals.len());
         scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
         self.actions.push(Frame { action: owner, args: Vec::new(), names: true });
@@ -1332,7 +1357,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.span = func.span;
         let at = self.label();
         self.place(at);
-        let memo = self.begin_cur_memo();
+        let memo = self.begin_cur_memo(srcs.contains(&Src::Next));
         let mut scope = Scope::new(func.locals.len());
         for (i, src) in srcs.iter().enumerate() {
             scope.set(LocalId(i as u32), Bind::State(*src));
@@ -2731,6 +2756,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         {
             return Ok(r);
         }
+        // Fast path 1b: slotted map equality (`next.f == self.f`, `next.f == self.f.update(...)`,
+        // or slotted field vs map expression): compare in slots without materializing maps.
+        if self.rewrites
+            && matches!(op, BinOp::Eq | BinOp::Ne)
+            && let Some(r) = self.try_map_eq(op == BinOp::Ne, a, b, scope)?
+        {
+            return Ok(r);
+        }
         // Fast path 2: `{e1, ..., ek} <= s` -> `(e1 in s) && ... && (ek in s)` without
         // constructing, sorting, and interning the LHS set literal.
         if self.rewrites
@@ -2814,6 +2847,114 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(x)
     }
 
+    /// If `e` is a slotted map field `src.field` with zero or more chained single-step index
+    /// updates (`m.update(k1, v1)...`), returns `Some(SlotMapUpdates)` with `puts` in
+    /// source evaluation order (later updates last).
+    fn slot_map_updates<'a>(&self, e: &'a Expr, scope: &Scope) -> Option<SlotMapUpdates<'a>> {
+        let mut cur = e;
+        let mut layers: Vec<&[(Vec<PathStep>, Expr)]> = Vec::new();
+        loop {
+            if let Some((src, field)) = self.map_field_of(cur, scope) {
+                let mut puts = Vec::new();
+                for updates in layers.into_iter().rev() {
+                    for (path, val) in updates {
+                        let [PathStep::Index(key)] = path.as_slice() else {
+                            return None;
+                        };
+                        puts.push((key, val));
+                    }
+                }
+                if puts.len() > u16::MAX as usize {
+                    return None;
+                }
+                return Some(SlotMapUpdates { src, field, puts });
+            }
+            match &cur.kind {
+                ExprKind::Update { base, updates } => {
+                    if !updates.iter().all(|(p, _)| matches!(p.as_slice(), [PathStep::Index(_)])) {
+                        return None;
+                    }
+                    layers.push(updates);
+                    cur = base;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn emit_map_eq(&mut self, a: MapSrc, b: MapSrc, put_regs: &[(Reg, Reg)]) -> Reg {
+        let puts = self.code.args.len() as u32;
+        for &(k, v) in put_regs {
+            self.code.args.push(k);
+            self.code.args.push(v);
+        }
+        let dst = self.reg();
+        self.emit(Inst::MapEq { dst, a, b, puts, n: put_regs.len() as u16 });
+        dst
+    }
+
+    /// Compares slotted map fields (and chained single-step `.update(k, v)` on them) in slots
+    /// without materializing whole maps, preserving left-to-right operand evaluation order.
+    fn try_map_eq(&mut self, ne: bool, a: &Expr, b: &Expr, scope: &mut Scope) -> R<Option<Reg>> {
+        let lhs = self.slot_map_updates(a, scope);
+        let rhs = self.slot_map_updates(b, scope);
+        let (map_a, map_b, put_regs) = match (lhs, rhs) {
+            (
+                Some(SlotMapUpdates { src: sa, field: fa, puts: puts_a }),
+                Some(SlotMapUpdates { src: sb, field: fb, puts: puts_b }),
+            ) => {
+                if puts_a.is_empty() {
+                    self.read(sa, fa);
+                    self.read(sb, fb);
+                    let mut regs = Vec::with_capacity(puts_b.len());
+                    for (k, v) in puts_b {
+                        regs.push((self.expr(k, scope)?, self.expr(v, scope)?));
+                    }
+                    (MapSrc::Slot(sa, fa), MapSrc::Slot(sb, fb), regs)
+                } else if puts_b.is_empty() {
+                    self.read(sa, fa);
+                    let mut regs = Vec::with_capacity(puts_a.len());
+                    for (k, v) in puts_a {
+                        regs.push((self.expr(k, scope)?, self.expr(v, scope)?));
+                    }
+                    self.read(sb, fb);
+                    // `==` is symmetric; operands were already evaluated left-to-right.
+                    (MapSrc::Slot(sb, fb), MapSrc::Slot(sa, fa), regs)
+                } else {
+                    // Both sides have updates: materialize `a` left-to-right, keep `b` in slots.
+                    let ra = self.expr(a, scope)?;
+                    self.read(sb, fb);
+                    let mut regs = Vec::with_capacity(puts_b.len());
+                    for (k, v) in puts_b {
+                        regs.push((self.expr(k, scope)?, self.expr(v, scope)?));
+                    }
+                    (MapSrc::Reg(ra), MapSrc::Slot(sb, fb), regs)
+                }
+            }
+            (Some(SlotMapUpdates { src: sa, field: fa, puts: puts_a }), None) => {
+                self.read(sa, fa);
+                let mut regs = Vec::with_capacity(puts_a.len());
+                for (k, v) in puts_a {
+                    regs.push((self.expr(k, scope)?, self.expr(v, scope)?));
+                }
+                let rb = self.expr(b, scope)?;
+                (MapSrc::Reg(rb), MapSrc::Slot(sa, fa), regs)
+            }
+            (None, Some(SlotMapUpdates { src: sb, field: fb, puts: puts_b })) => {
+                let ra = self.expr(a, scope)?;
+                self.read(sb, fb);
+                let mut regs = Vec::with_capacity(puts_b.len());
+                for (k, v) in puts_b {
+                    regs.push((self.expr(k, scope)?, self.expr(v, scope)?));
+                }
+                (MapSrc::Reg(ra), MapSrc::Slot(sb, fb), regs)
+            }
+            (None, None) => return Ok(None),
+        };
+        let eq = self.emit_map_eq(map_a, map_b, &put_regs);
+        Ok(Some(if ne { self.op1(Op1::Not, eq) } else { eq }))
+    }
+
     /// Compiles `(a1..ak) == (b1..bk)` (or `e == (b1..bk)` / `(a1..ak) == e`) without
     /// constructing and interning temporary tuples.
     fn try_tuple_eq(&mut self, ne: bool, a: &Expr, b: &Expr, scope: &mut Scope) -> R<Option<Reg>> {
@@ -2840,9 +2981,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     let dst = self.fresh(Word::bool(!ne));
                     let end = self.label();
                     for (ea, eb) in fa.iter().zip(fb) {
-                        let ra = self.expr(ea, scope)?;
-                        let rb = self.expr(eb, scope)?;
-                        let eq = self.op2(Op2::Eq, ra, rb);
+                        let eq = if let Some(eq) = self.try_map_eq(false, ea, eb, scope)? {
+                            eq
+                        } else {
+                            let ra = self.expr(ea, scope)?;
+                            let rb = self.expr(eb, scope)?;
+                            self.op2(Op2::Eq, ra, rb)
+                        };
                         let cont = self.label();
                         self.emit(Inst::Test { cond: eq, when: true, to: cont });
                         self.emit(Inst::Const { dst, w: Word::bool(ne) });
@@ -2853,18 +2998,32 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     return Ok(Some(dst));
                 }
                 // Preserve exact left-to-right evaluation of all subexpressions before comparing.
+                // Whole slotted state map fields are lazy and infallible, so keep them in slots.
                 let mut ra = Vec::with_capacity(fa.len());
                 for ea in fa {
-                    ra.push(self.expr(ea, scope)?);
+                    if let Some((src, field)) = self.map_field_of(ea, scope) {
+                        self.read(src, field);
+                        ra.push(MapSrc::Slot(src, field));
+                    } else {
+                        ra.push(MapSrc::Reg(self.expr(ea, scope)?));
+                    }
                 }
                 let mut rb = Vec::with_capacity(fb.len());
                 for eb in fb {
-                    rb.push(self.expr(eb, scope)?);
+                    if let Some((src, field)) = self.map_field_of(eb, scope) {
+                        self.read(src, field);
+                        rb.push(MapSrc::Slot(src, field));
+                    } else {
+                        rb.push(MapSrc::Reg(self.expr(eb, scope)?));
+                    }
                 }
                 let dst = self.fresh(Word::bool(!ne));
                 let end = self.label();
                 for (x, y) in ra.into_iter().zip(rb) {
-                    let eq = self.op2(Op2::Eq, x, y);
+                    let eq = match (x, y) {
+                        (MapSrc::Reg(rx), MapSrc::Reg(ry)) => self.op2(Op2::Eq, rx, ry),
+                        _ => self.emit_map_eq(x, y, &[]),
+                    };
                     let cont = self.label();
                     self.emit(Inst::Test { cond: eq, when: true, to: cont });
                     self.emit(Inst::Const { dst, w: Word::bool(ne) });
@@ -2877,7 +3036,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             (Some(fa), None) => {
                 let mut ra = Vec::with_capacity(fa.len());
                 for ea in fa {
-                    ra.push(self.expr(ea, scope)?);
+                    if let Some((src, field)) = self.map_field_of(ea, scope) {
+                        self.read(src, field);
+                        ra.push(MapSrc::Slot(src, field));
+                    } else {
+                        ra.push(MapSrc::Reg(self.expr(ea, scope)?));
+                    }
                 }
                 let rb = self.expr(b, scope)?;
                 let dst = self.fresh(Word::bool(!ne));
@@ -2885,7 +3049,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 for (i, x) in ra.into_iter().enumerate() {
                     let y = self.reg();
                     self.emit(Inst::Field { dst: y, src: rb, index: i as u32 });
-                    let eq = self.op2(Op2::Eq, x, y);
+                    let eq = match x {
+                        MapSrc::Reg(rx) => self.op2(Op2::Eq, rx, y),
+                        MapSrc::Slot(..) => self.emit_map_eq(x, MapSrc::Reg(y), &[]),
+                    };
                     let cont = self.label();
                     self.emit(Inst::Test { cond: eq, when: true, to: cont });
                     self.emit(Inst::Const { dst, w: Word::bool(ne) });
@@ -2899,14 +3066,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let ra = self.expr(a, scope)?;
                 let mut rb = Vec::with_capacity(fb.len());
                 for eb in fb {
-                    rb.push(self.expr(eb, scope)?);
+                    if let Some((src, field)) = self.map_field_of(eb, scope) {
+                        self.read(src, field);
+                        rb.push(MapSrc::Slot(src, field));
+                    } else {
+                        rb.push(MapSrc::Reg(self.expr(eb, scope)?));
+                    }
                 }
                 let dst = self.fresh(Word::bool(!ne));
                 let end = self.label();
                 for (i, y) in rb.into_iter().enumerate() {
                     let x = self.reg();
                     self.emit(Inst::Field { dst: x, src: ra, index: i as u32 });
-                    let eq = self.op2(Op2::Eq, x, y);
+                    let eq = match y {
+                        MapSrc::Reg(ry) => self.op2(Op2::Eq, x, ry),
+                        MapSrc::Slot(..) => self.emit_map_eq(MapSrc::Reg(x), y, &[]),
+                    };
                     let cont = self.label();
                     self.emit(Inst::Test { cond: eq, when: true, to: cont });
                     self.emit(Inst::Const { dst, w: Word::bool(ne) });
@@ -3015,6 +3190,17 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let t = self.expr(&args[0], scope)?;
                 let dom = self.set_dom_of(args[0].ty);
                 Ok(self.op2_hint(Op2::Subset, x_reg, t, dom))
+            }
+            ExprKind::Builtin(Builtin::Keys, args) if self.rewrites && args.len() == 1 => {
+                if let Some((src, field)) = self.map_field_of(&args[0], scope) {
+                    self.read(src, field);
+                    let dst = self.reg();
+                    self.emit(Inst::HasSlot { dst, src, field, key: x_reg });
+                    Ok(dst)
+                } else {
+                    let map = self.expr(&args[0], scope)?;
+                    Ok(self.op2(Op2::HasKey, map, x_reg))
+                }
             }
             ExprKind::Builtin(Builtin::Maps, args) => {
                 let (keys, vals) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
@@ -3765,21 +3951,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
             // If a costly 0-arg closed pure function exceeded the compile-time fold budget
             // (e.g. `test()` in `MCReachabilityTestAllGraphs`), memoize it once per entry!
+            let key = MemoKey::Const(f);
             if self.cur_memo.is_some()
                 && !func.recursive
-                && !self.cur_memo_active.contains(&f)
+                && !self.cur_memo_active.contains(&key)
                 && costly(&func.body)
             {
-                let existing = self.cur_memo.as_ref().and_then(|m| m.get(&f).copied());
+                let existing = self.cur_memo.as_ref().and_then(|m| m.get(&key).copied());
                 let (cache_reg, thunk_lbl) = match existing {
                     Some(pair) => pair,
                     None => {
                         let r = self.reg();
                         let l = self.label();
                         if let Some(m) = &mut self.cur_memo {
-                            m.insert(f, (r, l));
+                            m.insert(key, (r, l));
                         }
-                        self.cur_memo_pending.push((f, r, l));
+                        self.cur_memo_pending.push((key, r, l));
                         (r, l)
                     }
                 };
@@ -3821,30 +4008,33 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             && !self.in_const
             && self.arms.is_none()
             && !func.recursive
-            && !self.cur_memo_active.contains(&f)
-            && self.state_of(&args[0], scope) == Some(Src::Cur)
+            && let Some(src) = self.state_of(&args[0], scope)
+            && (src == Src::Cur || self.memo_next)
             && costly(&func.body)
         {
-            let existing = self.cur_memo.as_ref().and_then(|m| m.get(&f).copied());
-            let (cache_reg, thunk_lbl) = match existing {
-                Some(pair) => pair,
-                None => {
-                    let r = self.reg();
-                    let l = self.label();
-                    if let Some(m) = &mut self.cur_memo {
-                        m.insert(f, (r, l));
+            let key = MemoKey::State(f, src);
+            if !self.cur_memo_active.contains(&key) {
+                let existing = self.cur_memo.as_ref().and_then(|m| m.get(&key).copied());
+                let (cache_reg, thunk_lbl) = match existing {
+                    Some(pair) => pair,
+                    None => {
+                        let r = self.reg();
+                        let l = self.label();
+                        if let Some(m) = &mut self.cur_memo {
+                            m.insert(key, (r, l));
+                        }
+                        self.cur_memo_pending.push((key, r, l));
+                        (r, l)
                     }
-                    self.cur_memo_pending.push((f, r, l));
-                    (r, l)
-                }
-            };
-            let absent = self.konst(Word::ABSENT);
-            let is_absent = self.op2(Op2::Eq, cache_reg, absent);
-            let hit = self.label();
-            self.emit(Inst::Test { cond: is_absent, when: false, to: hit });
-            self.emit(Inst::Call { to: thunk_lbl });
-            self.place(hit);
-            return Ok(cache_reg);
+                };
+                let absent = self.konst(Word::ABSENT);
+                let is_absent = self.op2(Op2::Eq, cache_reg, absent);
+                let hit = self.label();
+                self.emit(Inst::Test { cond: is_absent, when: false, to: hit });
+                self.emit(Inst::Call { to: thunk_lbl });
+                self.place(hit);
+                return Ok(cache_reg);
+            }
         }
         if self.rewrites
             && func.recursive

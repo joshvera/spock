@@ -156,17 +156,19 @@ impl Domain {
     /// The map that slots `slots` hold (stack-buffered: `slots.len() <= MAX_KEYS`, zero heap alloc).
     pub(crate) fn map(&self, heap: &mut Heap, slots: &[Word]) -> Word {
         debug_assert!(slots.len() <= MAX_KEYS);
-        let mut buf = [Word::FALSE; 2 * MAX_KEYS];
+        let mut buf = [std::mem::MaybeUninit::<Word>::uninit(); 2 * MAX_KEYS];
         let mut len = 0usize;
         for (&k, &v) in self.keys.iter().zip(slots) {
             if v != Word::ABSENT {
-                buf[len] = k;
-                buf[len + 1] = v;
+                buf[len].write(k);
+                buf[len + 1].write(v);
                 len += 2;
             }
         }
+        // SAFETY: `buf[..len]` was initialized in the loop above (`len <= 2 * slots.len() <= 2 * MAX_KEYS`).
+        let init = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<Word>(), len) };
         // The keys are in the key type's order, which is spock's order on its values.
-        heap.map_sorted(&buf[..len])
+        heap.map_sorted(init)
     }
 
     /// Lays `map` out in `slots`, or returns false if one of its keys isn't one of the key
