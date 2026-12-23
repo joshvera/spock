@@ -2870,6 +2870,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             ExprKind::SetOf { binders, filter, value } => {
                 // Cartesian product membership: `x in { (c0, ..., ck) for c0 in D0, ... }`
                 // checks each tuple component directly in O(k) instead of building the product.
+                // Each binder's domain must be infallible so rejecting an earlier component
+                // cannot skip an error evaluating a later domain. (Checking `domain_can_fail`
+                // per binder rather than `can_fail(s)` preserves the shortcut for infallible
+                // products, matching `RangeSet`/`Subsets`/`Maps` membership below.)
                 if filter.is_none()
                     && let ExprKind::Tuple(elems) = &value.kind
                     && elems.len() == binders.len()
@@ -2890,6 +2894,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         });
                         !dep
                     })
+                    && binders.iter().all(|(_, dom)| !self.hoist.domain_can_fail(dom))
                 {
                     let dst = self.fresh(Word::bool(false));
                     let done = self.label();

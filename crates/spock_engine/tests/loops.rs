@@ -338,3 +338,21 @@ fn an_error_in_a_later_element_isnt_skipped() {
         run("1 in {if x == 1 { 1 } else { 10 / (x - 2) } for x in 1..=3 if self.done}");
     assert_eq!(error(&report), "evaluating State::holds: division by zero");
 }
+
+#[test]
+fn cartesian_membership_doesnt_skip_a_later_domain_error() {
+    let source = "struct State { done: Bool, n: Int }
+        impl State {
+            action init() -> State { State { done: false, n: 1 } }
+            action next(self) -> State { require !self.done; State { done: true, n: 0 } }
+            fn holds(self) -> Bool {
+                !self.done || (9, 0) in {(a, b) for a in 1..=2, b in {10 / self.n}}
+            }
+        }
+        model m {
+            init = State::init; next = State::next; invariants = [State::holds];
+            deadlock = false;
+        }";
+    let report = check_both(&load(source, "m"));
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+}
