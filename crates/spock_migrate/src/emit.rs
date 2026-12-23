@@ -10,7 +10,9 @@ use crate::action::{
 use crate::ast::*;
 use crate::cfg::TlcConfig;
 use crate::infer::{
-    Diagnostic, Ty, TypeEnv, is_type_invariant_name, split_conjuncts, split_disjuncts, to_snake,
+    Diagnostic, Ty, TypeEnv, eval_const_int_str, extract_string_set, flatten_cup,
+    is_type_invariant_name, split_conjuncts, split_disjuncts, to_snake, try_range_extend_cup,
+    try_range_type,
 };
 
 #[derive(Clone, Debug)]
@@ -135,10 +137,14 @@ pub fn emit_spock(
 
     let mut op_names = HashMap::new();
     let mut used_names: HashSet<String> = HashSet::new();
-    // Reserve `init` and `next` first.
+    // Reserve `init` and `next` first. When `init_op` is also listed in `.cfg` `INVARIANTS`,
+    // keep `"init"` reserved for `action init() -> State` so the state invariant function gets
+    // its own distinct method name (e.g. `inv`, or `init_fn` if the op itself is named `Init`).
     if let Some(i) = &spec.init_op {
-        op_names.insert(i.clone(), "init".into());
         used_names.insert("init".into());
+        if !cfg.invariants.contains(i) {
+            op_names.insert(i.clone(), "init".into());
+        }
     }
     if let Some(n) = &spec.next_op {
         op_names.insert(n.clone(), "next".into());
@@ -614,9 +620,14 @@ impl<'a> Emitter<'a> {
 
         // 9d. State functions, invariants, constraints, step properties, temporal properties.
         for def in &self.module.defs {
+            let is_elided_init = self.spec.init_op.as_deref() == Some(&def.name)
+                && (!self.cfg.invariants.contains(&def.name)
+                    || (!self.opts.keep_typeok
+                        && is_type_invariant_name(&def.name)
+                        && self.is_typeok_fully_covered(def)));
             if skip_ops.contains(&def.name)
                 || self.env.polymorphic_ops.contains(&def.name)
-                || self.spec.init_op.as_deref() == Some(&def.name)
+                || is_elided_init
                 || next_name.as_deref() == Some(&def.name)
             {
                 continue;
@@ -782,6 +793,7 @@ impl<'a> Emitter<'a> {
         let mut queue: Vec<String> = Vec::new();
         let enqueue = |name: &str, q: &mut Vec<String>, r: &mut HashSet<String>| {
             let allow_walk = !pre_skipped.contains(name)
+                || self.spec.init_op.as_deref() == Some(name)
                 || name.contains('_')
                 || self.cfg.properties.iter().any(|p| p == name);
             if allow_walk && r.insert(name.to_string()) {
@@ -805,9 +817,7 @@ impl<'a> Emitter<'a> {
             }
         }
         for inv in &self.cfg.invariants {
-            if self.spec.init_op.as_deref() != Some(inv.as_str()) {
-                enqueue(inv, &mut queue, &mut reachable);
-            }
+            enqueue(inv, &mut queue, &mut reachable);
         }
         for c in &self.cfg.constraints {
             enqueue(c, &mut queue, &mut reachable);
@@ -913,16 +923,1182 @@ impl<'a> Emitter<'a> {
     }
 
     fn is_typeok_fully_covered(&self, def: &OpDef) -> bool {
+        let mut seen = HashSet::new();
+        self.is_typeok_fully_covered_inner(def, &mut seen)
+    }
+
+    fn is_typeok_fully_covered_inner(&self, def: &OpDef, seen: &mut HashSet<String>) -> bool {
+        if !seen.insert(def.name.clone()) {
+            return false;
+        }
         let conjs = split_conjuncts(&def.body);
-        !conjs.is_empty() && conjs.iter().all(|c| match &c.kind {
-            ExprKind::Infix(InfixOp::In | InfixOp::SubsetEq, lhs, _) => {
-                matches!(&lhs.kind, ExprKind::Ident(v) if self.env.typeok_covered_vars.contains(v))
+        !conjs.is_empty() && conjs.iter().all(|c| self.is_typeok_conjunct_covered(c, seen))
+    }
+
+    fn is_typeok_conjunct_covered(&self, c: &Expr, seen: &mut HashSet<String>) -> bool {
+        match &c.kind {
+            ExprKind::Infix(InfixOp::In, lhs, rhs) => {
+                let ExprKind::Ident(v) = &lhs.kind else {
+                    return false;
+                };
+                if !self.var_set.contains(v.as_str()) {
+                    return false;
+                }
+                if let Some(sv) = self.split_vars.get(v) {
+                    return matches!(
+                        &rhs.kind,
+                        ExprKind::Prefix(PrefixOp::Powerset, inner)
+                            if self.set_expr_exact_match_ty(
+                                inner,
+                                &Ty::TaggedEnum(sv.enum_name.clone()),
+                                None,
+                                0,
+                            )
+                    );
+                }
+                self.env
+                    .vars
+                    .get(v)
+                    .is_some_and(|vty| self.set_expr_exact_match_ty(rhs, vty, Some(v.as_str()), 0))
             }
-            ExprKind::Ident(name) if is_type_invariant_name(name) => {
-                self.defs.get(name.as_str()).is_some_and(|d| self.is_typeok_fully_covered(d))
+            ExprKind::Infix(InfixOp::SubsetEq, lhs, rhs) => {
+                let ExprKind::Ident(v) = &lhs.kind else {
+                    return false;
+                };
+                if !self.var_set.contains(v.as_str()) {
+                    return false;
+                }
+                if let Some(sv) = self.split_vars.get(v) {
+                    return self.set_expr_exact_match_ty(
+                        rhs,
+                        &Ty::TaggedEnum(sv.enum_name.clone()),
+                        None,
+                        0,
+                    );
+                }
+                matches!(
+                    self.env.vars.get(v),
+                    Some(Ty::Set(et)) if self.set_expr_exact_match_ty(rhs, et, None, 0)
+                )
+            }
+            ExprKind::Ident(name) if is_type_invariant_name(name) => self
+                .defs
+                .get(name.as_str())
+                .is_some_and(|d| self.is_typeok_fully_covered_inner(d, seen)),
+            _ => false,
+        }
+    }
+
+    fn is_sentinel_expr(&self, expr: &Expr) -> bool {
+        let ExprKind::Ident(sname) = &expr.kind else {
+            return false;
+        };
+        if self.env.sentinels.contains_key(sname) {
+            return true;
+        }
+        self.defs.get(sname.as_str()).is_some_and(|d| {
+            d.params.is_empty()
+                && matches!(&d.body.kind, ExprKind::Ident(inner) if self.env.sentinels.contains_key(inner))
+        })
+    }
+
+    /// Returns `true` ONLY when `State`'s declared Spock type `ty` provably and strictly enforces
+    /// membership in the TLA+ set expression `expr` (exact match: never widened to `Int`/`Set`/etc.,
+    /// never missing extra enum variants, and never assuming partial `Map`s are total).
+    fn set_expr_exact_match_ty(
+        &self,
+        expr: &Expr,
+        ty: &Ty,
+        top_var: Option<&str>,
+        depth: usize,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let eff_ty: &Ty = match ty {
+            Ty::Alias(a) => self.env.aliases.get(a).unwrap_or(ty),
+            _ => ty,
+        };
+        if matches!(eff_ty, Ty::Var(_) | Ty::Unknown(_)) {
+            return false;
+        }
+        let defs_owned = self.defs_owned();
+
+        match &expr.kind {
+            ExprKind::BoolSet => matches!(eff_ty, Ty::Bool),
+            ExprKind::IntSet => matches!(eff_ty, Ty::Int),
+            ExprKind::StrSet => matches!(eff_ty, Ty::Str),
+            ExprKind::NatSet => match &self.env.nat_override {
+                Some(ov) => {
+                    let ov_peeled = match ov {
+                        Ty::Alias(a) => self.env.aliases.get(a).unwrap_or(ov),
+                        other => other,
+                    };
+                    eff_ty == ov_peeled
+                }
+                None => matches!(eff_ty, Ty::Nat),
+            },
+            ExprKind::Infix(InfixOp::Range, _, _) => {
+                try_range_type(expr, &defs_owned, self.env).as_ref() == Some(eff_ty)
+            }
+            ExprKind::SetLit(items) => {
+                if items.is_empty() {
+                    return false;
+                }
+                // `{"get", "insert", "update", NIL}` -> `Option<MappingOps>`
+                if let Ty::Option(inner) = eff_ty {
+                    let mut has_sentinel = false;
+                    let mut rest = Vec::new();
+                    for it in items {
+                        if self.is_sentinel_expr(it) {
+                            has_sentinel = true;
+                        } else {
+                            rest.push(it.clone());
+                        }
+                    }
+                    if has_sentinel && !rest.is_empty() {
+                        let rest_expr = Expr::new(ExprKind::SetLit(rest), expr.span);
+                        return self.set_expr_exact_match_ty(&rest_expr, inner, None, depth + 1);
+                    }
+                    return false;
+                }
+                if items.iter().all(|e| matches!(e.kind, ExprKind::Bool(_))) {
+                    let has_t = items.iter().any(|e| matches!(e.kind, ExprKind::Bool(true)));
+                    let has_f = items.iter().any(|e| matches!(e.kind, ExprKind::Bool(false)));
+                    return matches!(eff_ty, Ty::Bool) && has_t && has_f;
+                }
+                if let Some(strs) = extract_string_set(expr, &defs_owned) {
+                    if let Ty::Enum(en) = eff_ty
+                        && let Some(edef) = self.env.enums.get(en)
+                    {
+                        let want: BTreeSet<&str> = strs.iter().map(String::as_str).collect();
+                        let got: BTreeSet<&str> =
+                            edef.variants.iter().map(|(s, _)| s.as_str()).collect();
+                        return want == got;
+                    }
+                    return false;
+                }
+                if items.iter().all(|e| matches!(e.kind, ExprKind::Int(_))) {
+                    let ints: BTreeSet<i64> = items
+                        .iter()
+                        .filter_map(|e| match e.kind {
+                            ExprKind::Int(n) => Some(n),
+                            _ => None,
+                        })
+                        .collect();
+                    let min = *ints.iter().next().unwrap();
+                    let max = *ints.iter().next_back().unwrap();
+                    if (max - min + 1) as usize != ints.len() {
+                        return false;
+                    }
+                    if let Ty::Range { lo, hi, inclusive } = eff_ty
+                        && let (Some(lo_n), Some(hi_n)) =
+                            (eval_const_int_str(lo, self.env), eval_const_int_str(hi, self.env))
+                    {
+                        let eff_hi = if *inclusive { hi_n } else { hi_n - 1 };
+                        return lo_n == min && eff_hi == max;
+                    }
+                    return false;
+                }
+                false
+            }
+            ExprKind::Ident(name) => {
+                if let Some(at) = self.env.atom_types.get(name) {
+                    return matches!(eff_ty, Ty::Atom(an) if an == &at.spock_name);
+                }
+                if let Some(d) = self.defs.get(name.as_str())
+                    && d.params.is_empty()
+                {
+                    return self.set_expr_exact_match_ty(&d.body, eff_ty, top_var, depth + 1);
+                }
+                // A `.cfg` constant set (e.g. `CONSTANT Ballot = {0, 1}`) is a runtime `Set<Int>`,
+                // NOT enforced by `Int`!
+                false
+            }
+            ExprKind::Infix(InfixOp::Cup, lhs, rhs) => {
+                // 1. `Option<T>`: `Base \cup {Sentinel}` or `Base \cup {..., Sentinel}`.
+                if let Ty::Option(inner) = eff_ty {
+                    let arms = flatten_cup(expr);
+                    let mut has_sentinel = false;
+                    let mut rest_arms: Vec<Expr> = Vec::new();
+                    for arm in arms {
+                        if let ExprKind::SetLit(items) = &arm.kind {
+                            let mut non_s = Vec::new();
+                            for it in items {
+                                if self.is_sentinel_expr(it) {
+                                    has_sentinel = true;
+                                } else {
+                                    non_s.push(it.clone());
+                                }
+                            }
+                            if !non_s.is_empty() {
+                                rest_arms.push(Expr::new(ExprKind::SetLit(non_s), arm.span));
+                            }
+                        } else {
+                            rest_arms.push(arm.clone());
+                        }
+                    }
+                    if has_sentinel && !rest_arms.is_empty() {
+                        let mut combined = rest_arms.remove(0);
+                        for a in rest_arms {
+                            let sp = combined.span;
+                            combined = Expr::new(
+                                ExprKind::Infix(InfixOp::Cup, Box::new(combined), Box::new(a)),
+                                sp,
+                            );
+                        }
+                        return self.set_expr_exact_match_ty(&combined, inner, None, depth + 1);
+                    }
+                    return false;
+                }
+                // 2. Exact contiguous range extension (`Ballot \cup {-1}`, `Seats \cup {Count}`).
+                if let Ty::Range { .. } = eff_ty {
+                    if let Some(r) = try_range_extend_cup(lhs, rhs, &defs_owned, self.env)
+                        && &r == eff_ty
+                    {
+                        return true;
+                    }
+                    if let Some(r) = try_range_extend_cup(rhs, lhs, &defs_owned, self.env)
+                        && &r == eff_ty
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                // 3. Exact pure string-set enum union.
+                if let Ty::Enum(en) = eff_ty
+                    && let Some(strs) = extract_string_set(expr, &defs_owned)
+                    && let Some(edef) = self.env.enums.get(en)
+                {
+                    let want: BTreeSet<&str> = strs.iter().map(String::as_str).collect();
+                    let got: BTreeSet<&str> =
+                        edef.variants.iter().map(|(s, _)| s.as_str()).collect();
+                    return want == got;
+                }
+                // 4. Exact TaggedEnum union of RecordSets (verifying every payload field!).
+                if let Ty::TaggedEnum(tn) = eff_ty
+                    && let Some(te) = self.env.tagged_enums.get(tn)
+                {
+                    let raw_arms = flatten_cup(expr);
+                    let mut resolved_arms: Vec<&Vec<(String, Expr)>> = Vec::new();
+                    for arm in raw_arms {
+                        let target = match &arm.kind {
+                            ExprKind::Ident(n) => self
+                                .defs
+                                .get(n.as_str())
+                                .filter(|d| d.params.is_empty())
+                                .map(|d| &d.body)
+                                .unwrap_or(arm),
+                            _ => arm,
+                        };
+                        if let ExprKind::RecordSet(fs) = &target.kind {
+                            resolved_arms.push(fs);
+                        } else {
+                            return false;
+                        }
+                    }
+                    let mut matched_variants: HashSet<usize> = HashSet::new();
+                    for fs in &resolved_arms {
+                        let Some((_, tag_dom)) = fs.iter().find(|(k, _)| k == &te.tag_field) else {
+                            return false;
+                        };
+                        let Some(tags) = extract_string_set(tag_dom, &defs_owned) else {
+                            return false;
+                        };
+                        let payload_keys: BTreeSet<&str> = fs
+                            .iter()
+                            .filter(|(k, _)| k != &te.tag_field)
+                            .map(|(k, _)| k.as_str())
+                            .collect();
+                        for tag in tags {
+                            let Some((vi, variant)) =
+                                te.variants.iter().enumerate().find(|(_, v)| {
+                                    v.tla_tag == tag
+                                        && v.fields.len() == payload_keys.len()
+                                        && v.fields
+                                            .iter()
+                                            .all(|(fk, _)| payload_keys.contains(fk.as_str()))
+                                })
+                            else {
+                                return false;
+                            };
+                            for (fk, fty) in &variant.fields {
+                                let Some((_, fset)) = fs.iter().find(|(k, _)| k == fk) else {
+                                    return false;
+                                };
+                                if !self.set_expr_exact_match_ty(fset, fty, None, depth + 1) {
+                                    return false;
+                                }
+                            }
+                            matched_variants.insert(vi);
+                        }
+                    }
+                    return matched_variants.len() == te.variants.len();
+                }
+                // 5. Exact Sum union.
+                if let Ty::Sum(sn) = eff_ty
+                    && let Some(sd) = self.env.sums.get(sn)
+                {
+                    let arms = flatten_cup(expr);
+                    if arms.len() != sd.variants.len() {
+                        return false;
+                    }
+                    let mut matched: HashSet<usize> = HashSet::new();
+                    for arm in arms {
+                        let Some(vi) = sd.variants.iter().enumerate().find_map(|(i, (_, vty))| {
+                            (!matched.contains(&i)
+                                && self.set_expr_exact_match_ty(arm, vty, None, depth + 1))
+                            .then_some(i)
+                        }) else {
+                            return false;
+                        };
+                        matched.insert(vi);
+                    }
+                    return matched.len() == sd.variants.len();
+                }
+                false
+            }
+            ExprKind::RecordSet(fields) => {
+                if let Ty::Struct(sn) = eff_ty
+                    && let Some(sd) = self.env.structs.get(sn)
+                {
+                    if fields.len() != sd.fields.len() {
+                        return false;
+                    }
+                    return sd.fields.iter().all(|(fk, fty)| {
+                        fields.iter().find(|(k, _)| k == fk).is_some_and(|(_, fset)| {
+                            self.set_expr_exact_match_ty(fset, fty, None, depth + 1)
+                        })
+                    });
+                }
+                false
+            }
+            ExprKind::Prefix(PrefixOp::Powerset, inner) => {
+                matches!(eff_ty, Ty::Set(et) if self.set_expr_exact_match_ty(inner, et, None, depth + 1))
+            }
+            ExprKind::Apply { callee, args } => {
+                if let ExprKind::Ident(f) = &callee.kind
+                    && f == "Seq"
+                    && args.len() == 1
+                    && !self.env.cfg_overrides.contains_key("Seq")
+                    && let Ty::Seq(et) = eff_ty
+                {
+                    return self.set_expr_exact_match_ty(&args[0], et, None, depth + 1);
+                }
+                false
+            }
+            ExprKind::Infix(InfixOp::CartProd, _, _) => {
+                let Ty::Tuple(ts) = eff_ty else {
+                    return false;
+                };
+                let mut parts = Vec::new();
+                flatten_cart_prod(expr, &mut parts);
+                parts.len() == ts.len()
+                    && parts
+                        .iter()
+                        .zip(ts)
+                        .all(|(p, t)| self.set_expr_exact_match_ty(p, t, None, depth + 1))
+            }
+            ExprKind::FuncSet { domain, codomain } => {
+                let Ty::Map(kt, vt) = eff_ty else {
+                    return false;
+                };
+                // `Map<K, V>` in Spock allows partial maps; only claim coverage if `top_var`
+                // was statically verified total over `K` across Init and all actions!
+                top_var.is_some_and(|v| self.env.total_maps.contains(v))
+                    && self.set_expr_exact_match_ty(domain, kt, None, depth + 1)
+                    && self.set_expr_exact_match_ty(codomain, vt, None, depth + 1)
             }
             _ => false,
-        })
+        }
+    }
+
+    fn resolve_record_set_arms(&self, expr: &Expr) -> Option<Vec<Vec<(String, Expr)>>> {
+        let mut out = Vec::new();
+        for arm in flatten_cup(expr) {
+            let target = match &arm.kind {
+                ExprKind::Ident(n) => self
+                    .defs
+                    .get(n.as_str())
+                    .filter(|d| d.params.is_empty())
+                    .map(|d| &d.body)
+                    .unwrap_or(arm),
+                _ => arm,
+            };
+            match &target.kind {
+                ExprKind::RecordSet(fs) => out.push(fs.clone()),
+                ExprKind::Infix(InfixOp::Cup, _, _) => {
+                    let sub = self.resolve_record_set_arms(target)?;
+                    out.extend(sub);
+                }
+                _ => return None,
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn is_structural_set_rhs(&self, expr: &Expr, lhs_ty: Option<&Ty>, depth: usize) -> bool {
+        if depth > 12 {
+            return false;
+        }
+        let eff_ty = lhs_ty.map(|t| match t {
+            Ty::Alias(a) => self.env.aliases.get(a).unwrap_or(t),
+            other => other,
+        });
+        match &expr.kind {
+            ExprKind::IntSet | ExprKind::NatSet | ExprKind::StrSet | ExprKind::BoolSet => true,
+            ExprKind::Prefix(PrefixOp::Powerset, _) | ExprKind::RecordSet(_) => true,
+            ExprKind::Prefix(PrefixOp::Union, inner) => {
+                matches!(&inner.kind, ExprKind::SetLit(items) if !items.is_empty())
+                    || matches!(&inner.kind, ExprKind::SetMap { .. })
+            }
+            ExprKind::FuncSet { domain, .. } => {
+                !matches!(eff_ty, Some(Ty::Seq(_)))
+                    || matches!(
+                        &domain.kind,
+                        ExprKind::Infix(InfixOp::Range, lo, _) if matches!(lo.kind, ExprKind::Int(1))
+                    )
+            }
+            ExprKind::Apply { callee, args } => {
+                if let ExprKind::Ident(f) = &callee.kind {
+                    if f == "Seq" && args.len() == 1 && !self.env.cfg_overrides.contains_key("Seq")
+                    {
+                        return true;
+                    }
+                    let eff_f = self.env.cfg_overrides.get(f).map(String::as_str).unwrap_or(f);
+                    if let Some(&d) = self.defs.get(eff_f)
+                        && !d.is_recursive
+                        && d.params.len() == args.len()
+                        && matches!(
+                            &d.body.kind,
+                            ExprKind::Prefix(PrefixOp::Union, inner)
+                                if matches!(&inner.kind, ExprKind::SetMap { .. })
+                        )
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            ExprKind::Ident(n) => {
+                if let Some(Ty::Sum(sn)) = eff_ty
+                    && let Some(set_el) = self.env.set_def_types.get(n)
+                    && !matches!(set_el, Ty::Sum(s) if s == sn)
+                {
+                    return true;
+                }
+                // Only unfold a 0-arg named set def when its body is structural (e.g.
+                // `Message`, `SignedBlock`, `Ledger`), NOT a concrete constant or `Clock == Nat \ {0}`.
+                self.defs.get(n.as_str()).is_some_and(|d| {
+                    d.params.is_empty() && self.is_structural_set_rhs(&d.body, lhs_ty, depth + 1)
+                })
+            }
+            ExprKind::Infix(InfixOp::Cup, _, _) => {
+                if matches!(eff_ty, Some(Ty::Option(_) | Ty::Sum(_))) {
+                    return true;
+                }
+                if matches!(eff_ty, Some(Ty::TaggedEnum(_)))
+                    && self.resolve_record_set_arms(expr).is_some()
+                {
+                    return true;
+                }
+                false
+            }
+            ExprKind::SetLit(items) => {
+                if matches!(eff_ty, Some(Ty::Option(_)))
+                    && items.iter().any(|it| self.is_sentinel_expr(it))
+                {
+                    return true;
+                }
+                matches!(eff_ty, Some(Ty::Sum(_))) && !items.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    fn try_emit_structural_subset(
+        &mut self,
+        lhs: &Expr,
+        elem_set: &Expr,
+        scope: &Scope,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 12 {
+            return None;
+        }
+        // 1. Tag-split state variable: `msgs \subseteq Message` or `msgs \in SUBSET Message`.
+        if let ExprKind::Ident(v) = &lhs.kind
+            && let Some(sv) = self.split_vars.get(v).cloned()
+        {
+            let defs_owned = self.defs_owned();
+            let arms = self.resolve_record_set_arms(elem_set)?;
+            let mut clauses: Vec<String> = Vec::new();
+            for (tag, bucket) in &sv.tags {
+                let matching_arm = arms.iter().find(|fs| {
+                    let tag_ok =
+                        fs.iter().find(|(k, _)| k == &sv.tag_field).is_some_and(|(_, td)| {
+                            extract_string_set(td, &defs_owned)
+                                .is_some_and(|ts| ts.iter().any(|t| t == tag))
+                        });
+                    if !tag_ok {
+                        return false;
+                    }
+                    let pkeys: BTreeSet<&str> = fs
+                        .iter()
+                        .filter(|(k, _)| k != &sv.tag_field)
+                        .map(|(k, _)| k.as_str())
+                        .collect();
+                    bucket.fields.len() == pkeys.len()
+                        && bucket.fields.iter().all(|(bf, _)| pkeys.contains(bf.as_str()))
+                });
+                if bucket.struct_name.is_none() {
+                    if matching_arm.is_none() {
+                        clauses.push(format!("!self.{}", bucket.field_name));
+                    }
+                } else if let Some(fs) = matching_arm {
+                    let mv = fresh_local_name("_m", scope);
+                    let mut inner_scope = scope.clone();
+                    inner_scope.locals.insert(mv.clone(), mv.clone());
+                    let mut fchecks = Vec::new();
+                    for (bf, bty) in &bucket.fields {
+                        if let Some((_, fset)) = fs.iter().find(|(k, _)| k == bf) {
+                            let fstr = format!("{mv}.{}", to_snake(bf));
+                            let chk = self.emit_typed_membership_with_recv(
+                                &fstr,
+                                &fstr,
+                                Some(bty),
+                                fset,
+                                &inner_scope,
+                                depth + 1,
+                            );
+                            if chk != "true" {
+                                fchecks.push(chk);
+                            }
+                        }
+                    }
+                    if !fchecks.is_empty() {
+                        clauses.push(format!(
+                            "(all {mv} in self.{} {{ {} }})",
+                            bucket.field_name,
+                            fchecks.join(" && ")
+                        ));
+                    }
+                } else {
+                    clauses.push(format!("self.{}.is_empty()", bucket.field_name));
+                }
+            }
+            return if clauses.is_empty() {
+                Some("true".into())
+            } else {
+                Some(format!("({})", clauses.join(" && ")))
+            };
+        }
+
+        // 2. Non-split set with structural element set (e.g. `messages \subseteq Message`,
+        //    `received[_k] \subseteq SignedBlock`).
+        let lty = self.guess_expr_ty(lhs, scope);
+        let elem_ty = match &lty {
+            Some(Ty::Set(et)) => Some(et.as_ref()),
+            _ => None,
+        };
+        if !self.is_structural_set_rhs(elem_set, elem_ty, depth) {
+            return None;
+        }
+        let l_str = self.emit_expr(lhs, scope, None);
+        let ev = fresh_local_name("_e", scope);
+        let mut inner_scope = scope.clone();
+        inner_scope.locals.insert(ev.clone(), ev.clone());
+        if let Some(et) = elem_ty {
+            inner_scope.local_tys.insert(ev.clone(), et.clone());
+        }
+        let check = self.emit_typed_membership_with_recv(
+            &ev,
+            &ev,
+            elem_ty,
+            elem_set,
+            &inner_scope,
+            depth + 1,
+        );
+        if check == "true" {
+            Some("true".into())
+        } else {
+            Some(format!("(all {ev} in {l_str} {{ {check} }})"))
+        }
+    }
+
+    fn try_emit_structural_membership(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        scope: &Scope,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 12 {
+            return None;
+        }
+        if let ExprKind::Prefix(PrefixOp::Powerset, inner) = &rhs.kind {
+            return self.try_emit_structural_subset(lhs, inner, scope, depth);
+        }
+        let lty = self.guess_expr_ty(lhs, scope);
+        if !self.is_structural_set_rhs(rhs, lty.as_ref(), depth) {
+            return None;
+        }
+        let l_str = self.emit_expr(lhs, scope, None);
+        let l_recv = wrap_recv(&l_str, lhs);
+        Some(self.emit_typed_membership_with_recv(&l_str, &l_recv, lty.as_ref(), rhs, scope, depth))
+    }
+
+    fn set_item_matches_ty(&self, item: &Expr, ty: &Ty, scope: &Scope) -> bool {
+        let eff_ty = match ty {
+            Ty::Alias(a) => self.env.aliases.get(a).unwrap_or(ty),
+            other => other,
+        };
+        match &item.kind {
+            ExprKind::Str(s) => match eff_ty {
+                Ty::Str => true,
+                Ty::Enum(en) => self
+                    .env
+                    .enums
+                    .get(en)
+                    .is_some_and(|ed| ed.variants.iter().any(|(raw, _)| raw == s)),
+                Ty::Atom(an) => self.env.str_atom_members.get(s).is_some_and(|(at, _)| at == an),
+                _ => false,
+            },
+            ExprKind::Int(_) => eff_ty.is_int_like(),
+            ExprKind::Bool(_) => matches!(eff_ty, Ty::Bool),
+            ExprKind::Ident(n) => {
+                if let Some(at) = self.env.atom_members.get(n) {
+                    return matches!(eff_ty, Ty::Atom(an) if an == at);
+                }
+                if let Some(ci) = self.env.consts.get(n) {
+                    return self.same_value_family(&ci.ty, eff_ty);
+                }
+                if let Some(it_ty) = self.guess_expr_ty(item, scope) {
+                    return self.same_value_family(&it_ty, eff_ty);
+                }
+                false
+            }
+            _ => self
+                .guess_expr_ty(item, scope)
+                .is_some_and(|it_ty| self.same_value_family(&it_ty, eff_ty)),
+        }
+    }
+
+    fn emit_typed_membership_with_recv(
+        &mut self,
+        lhs_str: &str,
+        lhs_recv: &str,
+        lhs_ty: Option<&Ty>,
+        rhs: &Expr,
+        scope: &Scope,
+        depth: usize,
+    ) -> String {
+        if depth > 16 {
+            let r = self.emit_set_value(rhs, scope);
+            return format!("({lhs_str} in {r})");
+        }
+        let eff_ty = lhs_ty.map(|t| match t {
+            Ty::Alias(a) => self.env.aliases.get(a).unwrap_or(t),
+            other => other,
+        });
+
+        // 1. Primitive infinite / built-in TLA+ sets.
+        match &rhs.kind {
+            ExprKind::IntSet if eff_ty.is_none_or(Ty::is_int_like) => return "true".into(),
+            ExprKind::NatSet => {
+                if let Some(ov) = &self.env.nat_override {
+                    let s = self.set_expr_for_type(ov);
+                    return format!("({lhs_str} in {s})");
+                }
+                if matches!(eff_ty, Some(Ty::Nat)) {
+                    return "true".into();
+                }
+                return format!("({lhs_str} >= 0)");
+            }
+            ExprKind::StrSet if matches!(eff_ty, Some(Ty::Str | Ty::Enum(_))) => {
+                return "true".into();
+            }
+            ExprKind::BoolSet if matches!(eff_ty, Some(Ty::Bool)) => return "true".into(),
+            _ => {}
+        }
+
+        // 2. Unfold 0-arg named set defs ONLY when their body is structural.
+        if let ExprKind::Ident(name) = &rhs.kind
+            && let Some(&d) = self.defs.get(name.as_str())
+            && d.params.is_empty()
+            && self.is_structural_set_rhs(&d.body, lhs_ty, depth + 1)
+        {
+            return self.emit_typed_membership_with_recv(
+                lhs_str,
+                lhs_recv,
+                lhs_ty,
+                &d.body,
+                scope,
+                depth + 1,
+            );
+        }
+
+        // 2b. `UNION { S1, S2, ... }`: `x \in UNION { S1, S2 }` <-> `x \in S1 || x \in S2`.
+        if let ExprKind::Prefix(PrefixOp::Union, inner) = &rhs.kind
+            && let ExprKind::SetLit(items) = &inner.kind
+            && !items.is_empty()
+        {
+            let mut disj = Vec::new();
+            for it in items {
+                let chk = self.emit_typed_membership_with_recv(
+                    lhs_str,
+                    lhs_recv,
+                    lhs_ty,
+                    it,
+                    scope,
+                    depth + 1,
+                );
+                if chk == "true" {
+                    return "true".into();
+                }
+                disj.push(chk);
+            }
+            return if disj.len() == 1 {
+                disj.pop().unwrap()
+            } else {
+                format!("({})", disj.join(" || "))
+            };
+        }
+
+        // 2c. `UNION { E(y) : y \in D }`: `x \in UNION { E(y) : y \in D }` <-> `exists y in D { x \in E(y) }`!
+        if let ExprKind::Prefix(PrefixOp::Union, inner) = &rhs.kind
+            && let ExprKind::SetMap { expr: body_set, bounds } = &inner.kind
+        {
+            let mut inner_scope = scope.clone();
+            let bs = self.emit_binders_into(bounds, scope, &mut inner_scope);
+            let chk = self.emit_typed_membership_with_recv(
+                lhs_str,
+                lhs_recv,
+                lhs_ty,
+                body_set,
+                &inner_scope,
+                depth + 1,
+            );
+            return format!("(exists {bs} {{ {chk} }})");
+        }
+
+        // 2d. Parameterized `UNION { ... : ... }` operator call (including `.cfg` overrides such
+        //     as `Seq <- LimitedSeq` where `LimitedSeq(S) == UNION {[1..n -> S] : n \in 1..MaxSeqLen}`).
+        if let ExprKind::Apply { callee, args } = &rhs.kind
+            && let ExprKind::Ident(f) = &callee.kind
+        {
+            let eff_f = self.env.cfg_overrides.get(f).map(String::as_str).unwrap_or(f);
+            if let Some(&d) = self.defs.get(eff_f)
+                && !d.is_recursive
+                && d.params.len() == args.len()
+                && matches!(
+                    &d.body.kind,
+                    ExprKind::Prefix(PrefixOp::Union, inner)
+                        if matches!(&inner.kind, ExprKind::SetMap { .. })
+                )
+            {
+                let mut smap = HashMap::new();
+                for (p, a) in d.params.iter().zip(args) {
+                    smap.insert(p.name.clone(), a.clone());
+                }
+                let inst_body = crate::action::subst_expr(&d.body, &smap);
+                return self.emit_typed_membership_with_recv(
+                    lhs_str,
+                    lhs_recv,
+                    lhs_ty,
+                    &inst_body,
+                    scope,
+                    depth + 1,
+                );
+            }
+        }
+
+        // 3. `SUBSET S`: recursive element check when `S` is structural, else `lhs <= S`.
+        if let ExprKind::Prefix(PrefixOp::Powerset, inner) = &rhs.kind {
+            let el_ty = match eff_ty {
+                Some(Ty::Set(et)) => Some(et.as_ref()),
+                _ => None,
+            };
+            if self.is_structural_set_rhs(inner, el_ty, depth + 1) {
+                let ev = fresh_local_name("_e", scope);
+                let mut inner_scope = scope.clone();
+                inner_scope.locals.insert(ev.clone(), ev.clone());
+                if let Some(et) = el_ty {
+                    inner_scope.local_tys.insert(ev.clone(), et.clone());
+                }
+                let check = self.emit_typed_membership_with_recv(
+                    &ev,
+                    &ev,
+                    el_ty,
+                    inner,
+                    &inner_scope,
+                    depth + 1,
+                );
+                return if check == "true" {
+                    "true".into()
+                } else {
+                    format!("(all {ev} in {lhs_str} {{ {check} }})")
+                };
+            }
+            let s_dom = self.emit_set_value(inner, scope);
+            return format!("({lhs_str} <= {s_dom})");
+        }
+
+        // 4. `FuncSet` `[Dom -> Cod]`: recursively decompose nested maps/records/seqs!
+        if let ExprKind::FuncSet { domain, codomain } = &rhs.kind
+            && let Some(Ty::Seq(et)) = eff_ty
+            && let ExprKind::Infix(InfixOp::Range, lo, hi) = &domain.kind
+            && matches!(lo.kind, ExprKind::Int(1))
+        {
+            let hi_s = self.emit_expr(hi, scope, Some(&Ty::Int));
+            let ev = fresh_local_name("_e", scope);
+            let mut inner_scope = scope.clone();
+            inner_scope.locals.insert(ev.clone(), ev.clone());
+            inner_scope.local_tys.insert(ev.clone(), (**et).clone());
+            let elem_check = self.emit_typed_membership_with_recv(
+                &ev,
+                &ev,
+                Some(et.as_ref()),
+                codomain,
+                &inner_scope,
+                depth + 1,
+            );
+            let len_cmp = format!("{lhs_recv}.len() == (if {hi_s} >= 0 {{ {hi_s} }} else {{ 0 }})");
+            return if elem_check == "true" {
+                format!("({len_cmp})")
+            } else {
+                format!("({len_cmp} && all {ev} in {lhs_recv}.elements() {{ {elem_check} }})")
+            };
+        }
+        if let ExprKind::FuncSet { domain, codomain } = &rhs.kind
+            && !matches!(eff_ty, Some(Ty::Seq(_)))
+        {
+            let kv = fresh_local_name("_k", scope);
+            let k_dom = self.emit_set_value(domain, scope);
+            let (kt, vt) = match eff_ty {
+                Some(Ty::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+                _ => (None, None),
+            };
+            let mut inner_scope = scope.clone();
+            inner_scope.locals.insert(kv.clone(), kv.clone());
+            if let Some(k) = kt {
+                inner_scope.local_tys.insert(kv.clone(), k.clone());
+            }
+            let val_str = format!("{lhs_recv}[{kv}]");
+            let val_check = self.emit_typed_membership_with_recv(
+                &val_str,
+                &val_str,
+                vt,
+                codomain,
+                &inner_scope,
+                depth + 1,
+            );
+            return if val_check == "true" {
+                format!("({lhs_recv}.keys() == {k_dom})")
+            } else {
+                format!("({lhs_recv}.keys() == {k_dom} && all {kv} in {k_dom} {{ {val_check} }})")
+            };
+        }
+
+        // 5. `Seq(S)` (when `Seq` is not overridden).
+        if let ExprKind::Apply { callee, args } = &rhs.kind
+            && matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
+            && args.len() == 1
+            && !self.env.cfg_overrides.contains_key("Seq")
+        {
+            if let Some(Ty::Map(kt, vt)) = eff_ty {
+                let kv = fresh_local_name("_k", scope);
+                let mut inner_scope = scope.clone();
+                inner_scope.locals.insert(kv.clone(), kv.clone());
+                inner_scope.local_tys.insert(kv.clone(), (**kt).clone());
+                let val_str = format!("{lhs_recv}[{kv}]");
+                let check = self.emit_typed_membership_with_recv(
+                    &val_str,
+                    &val_str,
+                    Some(vt.as_ref()),
+                    &args[0],
+                    &inner_scope,
+                    depth + 1,
+                );
+                return if check == "true" {
+                    "true".into()
+                } else {
+                    format!("(all {kv} in {lhs_recv}.keys() {{ {check} }})")
+                };
+            }
+            let ev = fresh_local_name("_e", scope);
+            let et = match eff_ty {
+                Some(Ty::Seq(e)) => Some(e.as_ref()),
+                _ => None,
+            };
+            let mut inner_scope = scope.clone();
+            inner_scope.locals.insert(ev.clone(), ev.clone());
+            if let Some(e) = et {
+                inner_scope.local_tys.insert(ev.clone(), e.clone());
+            }
+            let check = self.emit_typed_membership_with_recv(
+                &ev,
+                &ev,
+                et,
+                &args[0],
+                &inner_scope,
+                depth + 1,
+            );
+            return if check == "true" {
+                "true".into()
+            } else {
+                format!("(all {ev} in {lhs_recv}.elements() {{ {check} }})")
+            };
+        }
+
+        // 6. `Option<T>`: peel sentinels from `Cup` / `SetLit` and emit `match lhs { None => ..., Some(_ov) => ... }`.
+        if let Some(Ty::Option(inner_ty)) = eff_ty {
+            let mut has_sentinel = false;
+            let mut rest_arms: Vec<Expr> = Vec::new();
+            for arm in flatten_cup(rhs) {
+                if let ExprKind::SetLit(items) = &arm.kind {
+                    let mut non_s = Vec::new();
+                    for it in items {
+                        if self.is_sentinel_expr(it) {
+                            has_sentinel = true;
+                        } else {
+                            non_s.push(it.clone());
+                        }
+                    }
+                    if !non_s.is_empty() {
+                        rest_arms.push(Expr::new(ExprKind::SetLit(non_s), arm.span));
+                    }
+                } else if self.is_sentinel_expr(arm) {
+                    has_sentinel = true;
+                } else {
+                    rest_arms.push(arm.clone());
+                }
+            }
+            let rhs_is_non_opt = matches!(
+                self.guess_expr_ty(rhs, scope),
+                Some(Ty::Set(rt)) if !matches!(rt.as_ref(), Ty::Option(_))
+            );
+            if has_sentinel || rhs_is_non_opt {
+                if rest_arms.is_empty() {
+                    return format!(
+                        "(match {lhs_str} {{ None => {has_sentinel}, Some(_) => false }})"
+                    );
+                }
+                let mut combined = rest_arms.remove(0);
+                for a in rest_arms {
+                    let sp = combined.span;
+                    combined = Expr::new(
+                        ExprKind::Infix(InfixOp::Cup, Box::new(combined), Box::new(a)),
+                        sp,
+                    );
+                }
+                let ov = fresh_local_name("_ov", scope);
+                let mut inner_scope = scope.clone();
+                inner_scope.locals.insert(ov.clone(), ov.clone());
+                inner_scope.local_tys.insert(ov.clone(), (**inner_ty).clone());
+                let inner_check = self.emit_typed_membership_with_recv(
+                    &ov,
+                    &ov,
+                    Some(inner_ty.as_ref()),
+                    &combined,
+                    &inner_scope,
+                    depth + 1,
+                );
+                return if has_sentinel && inner_check == "true" {
+                    "true".into()
+                } else {
+                    format!(
+                        "(match {lhs_str} {{ None => {has_sentinel}, Some({ov}) => {inner_check} }})"
+                    )
+                };
+            }
+        }
+
+        // 7. `Sum(sn)`: decompose heterogeneous `Cup` / `SetLit` / single-variant sets per sum variant.
+        if let Some(Ty::Sum(sn)) = eff_ty
+            && !matches!(
+                self.guess_expr_ty(rhs, scope),
+                Some(Ty::Set(et)) if matches!(et.as_ref(), Ty::Sum(s) if s == sn)
+            )
+            && let Some(sd) = self.env.sums.get(sn).cloned()
+        {
+            let mut set_arms: Vec<&Expr> = Vec::new();
+            let mut lit_items: Vec<&Expr> = Vec::new();
+            for arm in flatten_cup(rhs) {
+                if let ExprKind::SetLit(items) = &arm.kind {
+                    lit_items.extend(items.iter());
+                } else {
+                    set_arms.push(arm);
+                }
+            }
+            let mut match_arms = Vec::new();
+            for (ctor, vty) in &sd.variants {
+                let fq = self.env.format_ctor(sn, ctor);
+                let sv = fresh_local_name("_sv", scope);
+                let mut inner_scope = scope.clone();
+                inner_scope.locals.insert(sv.clone(), sv.clone());
+                inner_scope.local_tys.insert(sv.clone(), vty.clone());
+                let mut disj = Vec::new();
+                for &sa in &set_arms {
+                    let arm_matches = match self.guess_expr_ty(sa, scope) {
+                        Some(Ty::Set(et)) => self.same_value_family(&et, vty),
+                        _ => false,
+                    };
+                    if arm_matches {
+                        let chk = self.emit_typed_membership_with_recv(
+                            &sv,
+                            &sv,
+                            Some(vty),
+                            sa,
+                            &inner_scope,
+                            depth + 1,
+                        );
+                        disj.push(chk);
+                    }
+                }
+                let matched_lits: Vec<&Expr> = lit_items
+                    .iter()
+                    .copied()
+                    .filter(|it| self.set_item_matches_ty(it, vty, scope))
+                    .collect();
+                if !matched_lits.is_empty() {
+                    let rendered: Vec<String> = matched_lits
+                        .iter()
+                        .map(|it| self.emit_expr(it, &inner_scope, Some(vty)))
+                        .collect();
+                    if rendered.len() == 1 {
+                        disj.push(format!("{sv} == {}", rendered[0]));
+                    } else {
+                        disj.push(format!("{sv} in {{{}}}", rendered.join(", ")));
+                    }
+                }
+                if disj.is_empty() {
+                    match_arms.push(format!("{fq} {{ .. }} => false"));
+                } else if disj.iter().any(|d| d == "true") {
+                    match_arms.push(format!("{fq} {{ .. }} => true"));
+                } else {
+                    match_arms.push(format!("{fq} {{ val: {sv} }} => {}", disj.join(" || ")));
+                }
+            }
+            return format!("(match {lhs_str} {{ {} }})", match_arms.join(", "));
+        }
+
+        // 8. `RecordSet` for `Struct(sn)`: check each field directly instead of materializing all records.
+        if let ExprKind::RecordSet(fields) = &rhs.kind
+            && let Some(Ty::Struct(sn)) = eff_ty
+            && let Some(sd) = self.env.structs.get(sn).cloned()
+        {
+            let mut fchecks = Vec::new();
+            for (fk, fty) in &sd.fields {
+                if let Some((_, fset)) = fields.iter().find(|(k, _)| k == fk) {
+                    let fstr = format!("{lhs_recv}.{}", to_snake(fk));
+                    let chk = self.emit_typed_membership_with_recv(
+                        &fstr,
+                        &fstr,
+                        Some(fty),
+                        fset,
+                        scope,
+                        depth + 1,
+                    );
+                    if chk != "true" {
+                        fchecks.push(chk);
+                    }
+                }
+            }
+            return if fchecks.is_empty() {
+                "true".into()
+            } else {
+                format!("({})", fchecks.join(" && "))
+            };
+        }
+
+        // 9. `TaggedEnum(tn)`: match each variant against matching `RecordSet` arm(s).
+        if let Some(Ty::TaggedEnum(tn)) = eff_ty
+            && let Some(te) = self.env.tagged_enums.get(tn).cloned()
+            && let Some(arms) = self.resolve_record_set_arms(rhs)
+        {
+            let defs_owned = self.defs_owned();
+            let mut match_arms = Vec::new();
+            for variant in &te.variants {
+                let fq = self.env.format_ctor(tn, &variant.ctor_name);
+                let matching_arm = arms.iter().find(|fs| {
+                    let tag_ok =
+                        fs.iter().find(|(k, _)| k == &te.tag_field).is_some_and(|(_, td)| {
+                            extract_string_set(td, &defs_owned)
+                                .is_some_and(|ts| ts.iter().any(|t| t == &variant.tla_tag))
+                        });
+                    if !tag_ok {
+                        return false;
+                    }
+                    let pkeys: BTreeSet<&str> = fs
+                        .iter()
+                        .filter(|(k, _)| k != &te.tag_field)
+                        .map(|(k, _)| k.as_str())
+                        .collect();
+                    variant.fields.len() == pkeys.len()
+                        && variant.fields.iter().all(|(fk, _)| pkeys.contains(fk.as_str()))
+                });
+                let Some(fs) = matching_arm else {
+                    if variant.fields.is_empty() {
+                        match_arms.push(format!("{fq} => false"));
+                    } else {
+                        match_arms.push(format!("{fq} {{ .. }} => false"));
+                    }
+                    continue;
+                };
+                if variant.fields.is_empty() {
+                    match_arms.push(format!("{fq} => true"));
+                    continue;
+                }
+                let mut inner_scope = scope.clone();
+                let mut pat_fields = Vec::new();
+                let mut fchecks = Vec::new();
+                for (fk, fty) in &variant.fields {
+                    let sp_f = to_snake(fk);
+                    let bound_f = fresh_local_name(&sp_f, &inner_scope);
+                    inner_scope.locals.insert(bound_f.clone(), bound_f.clone());
+                    inner_scope.local_tys.insert(bound_f.clone(), fty.clone());
+                    if bound_f == sp_f {
+                        pat_fields.push(sp_f);
+                    } else {
+                        pat_fields.push(format!("{sp_f}: {bound_f}"));
+                    }
+                    if let Some((_, fset)) = fs.iter().find(|(k, _)| k == fk) {
+                        let chk = self.emit_typed_membership_with_recv(
+                            &bound_f,
+                            &bound_f,
+                            Some(fty),
+                            fset,
+                            &inner_scope,
+                            depth + 1,
+                        );
+                        if chk != "true" {
+                            fchecks.push(chk);
+                        }
+                    }
+                }
+                if fchecks.is_empty() {
+                    match_arms.push(format!("{fq} {{ .. }} => true"));
+                } else {
+                    match_arms.push(format!(
+                        "{fq} {{ {} }} => {}",
+                        pat_fields.join(", "),
+                        fchecks.join(" && ")
+                    ));
+                }
+            }
+            return format!("(match {lhs_str} {{ {} }})", match_arms.join(", "));
+        }
+
+        // 10. Fallback: standard set membership `lhs in rhs`.
+        let r = if let Some(lt) = lhs_ty
+            && matches!(rhs.kind, ExprKind::SetLit(_) | ExprKind::If { .. } | ExprKind::Case { .. })
+        {
+            self.emit_expr(rhs, scope, Some(&Ty::Set(Box::new(lt.clone()))))
+        } else {
+            self.emit_set_value(rhs, scope)
+        };
+        format!("({lhs_str} in {r})")
     }
 
     fn emit_fn(
@@ -5271,6 +6447,13 @@ impl<'a> Emitter<'a> {
                 if let Some(lt) = &lty
                     && matches!(rhs.kind, ExprKind::Infix(InfixOp::Cup, _, _))
                 {
+                    if let Some(check) = self.try_emit_structural_membership(lhs, rhs, scope, 0) {
+                        return if matches!(op, InfixOp::NotIn) {
+                            format!("!({check})")
+                        } else {
+                            check
+                        };
+                    }
                     let l = self.emit_expr(lhs, scope, None);
                     let r = self.emit_expr(rhs, scope, Some(&Ty::Set(Box::new(lt.clone()))));
                     return if matches!(op, InfixOp::NotIn) {
@@ -5725,6 +6908,11 @@ impl<'a> Emitter<'a> {
         }
 
         // Set operations need set values if an operand is a type name (e.g. `Node \ {0}`).
+        if matches!(op, InfixOp::SubsetEq)
+            && let Some(check) = self.try_emit_structural_subset(lhs, rhs, scope, 0)
+        {
+            return check;
+        }
         if matches!(op, InfixOp::Cup | InfixOp::Cap | InfixOp::SetMinus | InfixOp::SubsetEq) {
             let set_exp = if matches!(op, InfixOp::SubsetEq) {
                 None
@@ -5799,7 +6987,8 @@ impl<'a> Emitter<'a> {
                     };
                 }
             }
-            // Static type membership: `m \in Messages` when `m` already has static type `Messages`!
+            // Static type membership: `m \in Messages` when `m`'s static Spock type strictly
+            // enforces every constraint of `Messages` (never fold widened types!).
             if let ExprKind::Ident(tn) = &rhs.kind
                 && let Some(set_el_ty) = self.env.set_def_types.get(tn)
                 && matches!(
@@ -5807,6 +6996,7 @@ impl<'a> Emitter<'a> {
                     Ty::TaggedEnum(_) | Ty::Struct(_) | Ty::Enum(_) | Ty::Atom(_) | Ty::Sum(_)
                 )
                 && self.guess_expr_ty(lhs, scope).as_ref() == Some(set_el_ty)
+                && self.set_expr_exact_match_ty(rhs, set_el_ty, None, 0)
             {
                 return if matches!(op, InfixOp::NotIn) { "false".into() } else { "true".into() };
             }
@@ -5935,16 +7125,39 @@ impl<'a> Emitter<'a> {
                     };
                 }
             }
-            // `x \in Op` or `x \in { y \in D : P(y) }` where `D` is `SUBSET ...` or `[...]`
-            // (e.g. `UV \in DomainPartitions` in Quicksort where `DomainPartitions` filters
-            // `SUBSET (SUBSET (1..Len(seq0)))` = 2^16 sets!): inline as `{ let y = x; y in D && P }`!
+            // `x \in Op` or `x \in { y \in D : P(y) }` where `D` is `SUBSET ...`, `[...]`,
+            // `UNION ...`, or a structural set-returning call (e.g. `SortedSeqs` over
+            // `Seq(Values)` -> `LimitedSeq(Values)` in `MCBinarySearch`, or `DomainPartitions`
+            // in Quicksort): inline as `{ let y = x; y in D && P }`!
+            let is_inlinable_filter_dom = |dom: &Expr| -> bool {
+                matches!(
+                    dom.kind,
+                    ExprKind::Prefix(PrefixOp::Powerset | PrefixOp::Union, _)
+                        | ExprKind::FuncSet { .. }
+                ) || matches!(&dom.kind, ExprKind::Apply { callee, args } if {
+                    if let ExprKind::Ident(f) = &callee.kind {
+                        if f == "Seq" && args.len() == 1 {
+                            true
+                        } else {
+                            let eff_f = self.env.cfg_overrides.get(f).map(String::as_str).unwrap_or(f);
+                            self.defs.get(eff_f).is_some_and(|d| {
+                                !d.is_recursive
+                                    && d.params.len() == args.len()
+                                    && matches!(
+                                        &d.body.kind,
+                                        ExprKind::Prefix(PrefixOp::Union, inner)
+                                            if matches!(&inner.kind, ExprKind::SetMap { .. })
+                                    )
+                            })
+                        }
+                    } else {
+                        false
+                    }
+                })
+            };
             let set_filter_rhs: Option<(BoundPat, Expr, Expr)> = match &rhs.kind {
                 ExprKind::SetFilter { bound, filter }
-                    if bound.pats.len() == 1
-                        && matches!(
-                            bound.domain.kind,
-                            ExprKind::Prefix(PrefixOp::Powerset, _) | ExprKind::FuncSet { .. }
-                        ) =>
+                    if bound.pats.len() == 1 && is_inlinable_filter_dom(&bound.domain) =>
                 {
                     Some((bound.pats[0].clone(), bound.domain.clone(), (**filter).clone()))
                 }
@@ -5953,10 +7166,7 @@ impl<'a> Emitter<'a> {
                         && d.params.is_empty()
                         && let ExprKind::SetFilter { bound, filter } = &d.body.kind
                         && bound.pats.len() == 1
-                        && matches!(
-                            bound.domain.kind,
-                            ExprKind::Prefix(PrefixOp::Powerset, _) | ExprKind::FuncSet { .. }
-                        )
+                        && is_inlinable_filter_dom(&bound.domain)
                     {
                         Some((bound.pats[0].clone(), bound.domain.clone(), (**filter).clone()))
                     } else {
@@ -6021,6 +7231,11 @@ impl<'a> Emitter<'a> {
                 }
             }
 
+            // Structural membership decomposition for Powerset (including tag-split vars),
+            // nested FuncSets, RecordSets, TaggedEnums, Options, Sums, Seqs, and Int/Nat/Bool/Str.
+            if let Some(check) = self.try_emit_structural_membership(lhs, rhs, scope, 0) {
+                return if matches!(op, InfixOp::NotIn) { format!("!({check})") } else { check };
+            }
             // `X \in SUBSET (SUBSET S)` -> `all _e in X { _e <= S }` (avoids 2^|S| powerset)!
             // `X \in SUBSET S` -> `X <= S`!
             if let ExprKind::Prefix(PrefixOp::Powerset, inner) = &rhs.kind {
@@ -8040,7 +9255,10 @@ impl<'a> Emitter<'a> {
         }
         match (a, b) {
             (Ty::Int | Ty::Nat | Ty::Range { .. }, Ty::Int | Ty::Nat | Ty::Range { .. }) => true,
+            (Ty::Atom(x), Ty::Atom(y)) => x == y,
             (Ty::Enum(x), Ty::Enum(y)) => x == y,
+            (Ty::Struct(x), Ty::Struct(y)) => x == y,
+            (Ty::TaggedEnum(x), Ty::TaggedEnum(y)) => x == y,
             (Ty::Str, Ty::Str) => true,
             (Ty::Option(x), Ty::Option(y)) => self.same_value_family(x, y),
             (Ty::Option(x), other) | (other, Ty::Option(x)) => self.same_value_family(x, other),
@@ -8534,18 +9752,15 @@ impl<'a> Emitter<'a> {
             out.push_str(&format!("    assumptions = [{}];\n", assumption_fns.join(", ")));
         }
 
-        // Invariants (eliding fully statically-covered TypeOK and Init-as-TypeOK when optimizing).
+        // Invariants (eliding TypeOK ONLY when strictly enforced by State types).
         let mut invs = Vec::new();
         let mut elided_typeoks = Vec::new();
         for inv in &self.cfg.invariants {
-            let is_init_inv = self.spec.init_op.as_deref() == Some(inv.as_str());
-            if (is_init_inv || (!self.opts.keep_typeok && is_type_invariant_name(inv)))
+            if !self.opts.keep_typeok
+                && is_type_invariant_name(inv)
                 && self.defs.get(inv.as_str()).is_some_and(|d| self.is_typeok_fully_covered(d))
             {
                 elided_typeoks.push(inv.clone());
-                continue;
-            }
-            if is_init_inv {
                 continue;
             }
             if let Some(sp) = self.op_names.get(inv) {

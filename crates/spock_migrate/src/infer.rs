@@ -1216,8 +1216,8 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         &mut solver,
     );
 
-    // 11. Detect total maps (initialized over full key type & only updated via EXCEPT).
-    detect_total_maps(module, &defs_by_name, &mut env);
+    // 11. Detect total maps (initialized over full key type & only updated via domain-preserving ops).
+    detect_total_maps(module, cfg, &defs_by_name, &mut env);
 
     // 12. Classify every operator (action / temporal / step_prop / uses_state) & finalize sigs.
     let classifications = classify_operators(module, &var_set);
@@ -2020,7 +2020,11 @@ fn discover_named_types(
     }
 }
 
-fn try_range_type(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &TypeEnv) -> Option<Ty> {
+pub(crate) fn try_range_type(
+    expr: &Expr,
+    defs: &HashMap<String, &OpDef>,
+    env: &TypeEnv,
+) -> Option<Ty> {
     if let ExprKind::Infix(InfixOp::Range, lo, hi) = &expr.kind {
         let lo_s = try_render_const_int_expr(lo, defs, env)?;
         // Idiomatic Spock optimization: `0 .. N - 1` -> `0..N` (half-open)!
@@ -2036,7 +2040,10 @@ fn try_range_type(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &TypeEnv) ->
     None
 }
 
-fn extract_string_set(expr: &Expr, defs: &HashMap<String, &OpDef>) -> Option<Vec<String>> {
+pub(crate) fn extract_string_set(
+    expr: &Expr,
+    defs: &HashMap<String, &OpDef>,
+) -> Option<Vec<String>> {
     fn rec(
         expr: &Expr,
         defs: &HashMap<String, &OpDef>,
@@ -2085,7 +2092,7 @@ fn extract_string_set(expr: &Expr, defs: &HashMap<String, &OpDef>) -> Option<Vec
     if rec(expr, defs, &mut seen, &mut out) { Some(out) } else { None }
 }
 
-fn flatten_cup(expr: &Expr) -> Vec<&Expr> {
+pub(crate) fn flatten_cup(expr: &Expr) -> Vec<&Expr> {
     match &expr.kind {
         ExprKind::Infix(InfixOp::Cup, a, b) => {
             let mut v = flatten_cup(a);
@@ -2252,10 +2259,10 @@ fn type_from_set_expr(
             if let Some(opt) = try_option_cup(rhs, lhs, hint_name, defs, env, solver) {
                 return opt;
             }
-            if let Some(r) = try_range_extend_cup(lhs, rhs, env) {
+            if let Some(r) = try_range_extend_cup(lhs, rhs, defs, env) {
                 return r;
             }
-            if let Some(r) = try_range_extend_cup(rhs, lhs, env) {
+            if let Some(r) = try_range_extend_cup(rhs, lhs, defs, env) {
                 return r;
             }
             // Inline tagged record-set union
@@ -2272,10 +2279,25 @@ fn type_from_set_expr(
             let rt_raw = type_from_set_expr(rhs, hint_name, defs, env, solver);
             let lt = solver.resolve(&lt_raw);
             let rt = solver.resolve(&rt_raw);
-            match (&lt, &rt) {
+            // Peel `Ty::Alias` (e.g. `Seats = 0..COUNT`) before widening unions so
+            // `Seats \cup {X}` never collapses to the narrow `Seats` range!
+            let peel_alias = |t: &Ty| -> Ty {
+                if let Ty::Alias(a) = t {
+                    env.aliases.get(a).cloned().unwrap_or_else(|| t.clone())
+                } else {
+                    t.clone()
+                }
+            };
+            let lp = peel_alias(&lt);
+            let rp = peel_alias(&rt);
+            match (&lp, &rp) {
                 (Ty::Int | Ty::Nat, Ty::Range { .. } | Ty::Int | Ty::Nat)
                 | (Ty::Range { .. }, Ty::Int | Ty::Nat) => return Ty::Int,
-                (Ty::Range { .. }, Ty::Range { .. }) if lt != rt => return Ty::Int,
+                // Never collapse a range union with an unresolved arm (e.g. `Seats \cup {expr}`)
+                // back down to the narrow range!
+                (Ty::Range { .. } | Ty::Nat, Ty::Var(_))
+                | (Ty::Var(_), Ty::Range { .. } | Ty::Nat) => return Ty::Int,
+                (Ty::Range { .. }, Ty::Range { .. }) if lp != rp => return Ty::Int,
                 (Ty::Sum(sn), other) if env.find_sum_variant(sn, other).is_some() => return lt,
                 (other, Ty::Sum(sn)) if env.find_sum_variant(sn, other).is_some() => return rt,
                 _ => {}
@@ -2427,6 +2449,26 @@ fn type_from_set_expr(
                 if ints.len() >= 2 && (max - min + 1) as usize == ints.len() {
                     return Ty::Range { lo: min.to_string(), hi: max.to_string(), inclusive: true };
                 }
+                return Ty::Int;
+            }
+            if !items.is_empty()
+                && items.iter().all(|e| {
+                    matches!(
+                        &e.kind,
+                        ExprKind::Int(_)
+                            | ExprKind::Prefix(PrefixOp::Neg, _)
+                            | ExprKind::Infix(
+                                InfixOp::Add
+                                    | InfixOp::Sub
+                                    | InfixOp::Mul
+                                    | InfixOp::Div
+                                    | InfixOp::Mod,
+                                _,
+                                _
+                            )
+                    ) || try_render_const_int_expr(e, defs, env).is_some()
+                })
+            {
                 return Ty::Int;
             }
             if let Some(first) = items.first()
@@ -2692,24 +2734,112 @@ fn try_option_cup(
     None
 }
 
-fn try_range_extend_cup(base: &Expr, singleton: &Expr, env: &TypeEnv) -> Option<Ty> {
-    if let ExprKind::SetLit(items) = &singleton.kind
-        && items.len() == 1
-        && let ExprKind::Int(n) = items[0].kind
-    {
-        let base_range = match &base.kind {
-            ExprKind::NatSet => env.nat_override.clone(),
-            ExprKind::Ident(name) => env.set_def_types.get(name).and_then(|t| match t {
+pub(crate) fn eval_const_int_str(s: &str, env: &TypeEnv) -> Option<i64> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(n);
+    }
+    if let Some((a, b)) = s.rsplit_once(" - ") {
+        return Some(eval_const_int_str(a, env)? - eval_const_int_str(b, env)?);
+    }
+    if let Some((a, b)) = s.rsplit_once(" + ") {
+        return Some(eval_const_int_str(a, env)? + eval_const_int_str(b, env)?);
+    }
+    if let Some((a, b)) = s.rsplit_once(" * ") {
+        return Some(eval_const_int_str(a, env)? * eval_const_int_str(b, env)?);
+    }
+    env.consts
+        .values()
+        .find(|ci| ci.spock_name == s)
+        .and_then(|ci| ci.model_value.as_deref())
+        .and_then(|mv| mv.trim().parse::<i64>().ok())
+}
+
+pub(crate) fn try_range_extend_cup(
+    base: &Expr,
+    singleton: &Expr,
+    defs: &HashMap<String, &OpDef>,
+    env: &TypeEnv,
+) -> Option<Ty> {
+    let ExprKind::SetLit(items) = &singleton.kind else {
+        return None;
+    };
+    if items.len() != 1 {
+        return None;
+    }
+    let elem = &items[0];
+    let elem_s = try_render_const_int_expr(elem, defs, env)?;
+    let base_range = match &base.kind {
+        ExprKind::NatSet => env.nat_override.clone(),
+        ExprKind::Infix(InfixOp::Range, _, _) => try_range_type(base, defs, env),
+        ExprKind::Ident(name) => env
+            .set_def_types
+            .get(name)
+            .and_then(|t| match t {
                 Ty::Alias(a) => env.aliases.get(a).cloned(),
                 other => Some(other.clone()),
+            })
+            .or_else(|| {
+                defs.get(name.as_str())
+                    .filter(|d| d.params.is_empty())
+                    .and_then(|d| try_range_type(&d.body, defs, env))
             }),
-            _ => None,
-        };
-        if let Some(Ty::Range { lo, hi, inclusive }) = base_range
-            && let Ok(lo_n) = lo.parse::<i64>()
-            && n == lo_n - 1
+        _ => None,
+    };
+    let Some(Ty::Range { lo, hi, inclusive }) = base_range else {
+        return None;
+    };
+    let nonempty_if_known = |new_lo: &str, new_hi: &str, new_inc: bool| -> bool {
+        match (eval_const_int_str(new_lo, env), eval_const_int_str(new_hi, env)) {
+            (Some(l), Some(h)) => {
+                let eff_h = if new_inc { h } else { h - 1 };
+                l <= eff_h
+            }
+            _ => true,
+        }
+    };
+    // 1. Lower bound extension by 1 (literal or symbolic): `{-1} \cup 0..N`, `{X - 1} \cup X..hi`.
+    if let (Ok(n), Ok(lo_n)) = (elem_s.parse::<i64>(), lo.parse::<i64>())
+        && n == lo_n - 1
+    {
+        let new_lo = n.to_string();
+        if nonempty_if_known(&new_lo, &hi, inclusive) {
+            return Some(Ty::Range { lo: new_lo, hi, inclusive });
+        }
+    }
+    if (lo == format!("{elem_s} + 1") || elem_s == format!("{lo} - 1"))
+        && nonempty_if_known(&elem_s, &hi, inclusive)
+    {
+        return Some(Ty::Range { lo: elem_s, hi, inclusive });
+    }
+    // 2. Upper bound extension of half-open range: `0..COUNT \cup {COUNT}` -> `0..=COUNT`!
+    if !inclusive && elem_s == hi && nonempty_if_known(&lo, &hi, true) {
+        return Some(Ty::Range { lo, hi, inclusive: true });
+    }
+    // 3. Upper bound extension of inclusive range by 1 (literal or symbolic):
+    //    `0..=2 \cup {3}` -> `0..=3`, `0..=(N - 1) \cup {N}` -> `0..=N`.
+    if inclusive {
+        if let (Ok(n), Ok(hi_n)) = (elem_s.parse::<i64>(), hi.parse::<i64>())
+            && n == hi_n + 1
         {
-            return Some(Ty::Range { lo: n.to_string(), hi, inclusive });
+            let new_hi = n.to_string();
+            if nonempty_if_known(&lo, &new_hi, true) {
+                return Some(Ty::Range { lo, hi: new_hi, inclusive: true });
+            }
+        }
+        if (hi == format!("{elem_s} - 1") || elem_s == format!("{hi} + 1"))
+            && nonempty_if_known(&lo, &elem_s, true)
+        {
+            return Some(Ty::Range { lo, hi: elem_s, inclusive: true });
+        }
+    }
+    // 4. Singleton already strictly inside concrete numeric range: `0..=5 \cup {2}` -> `0..=5`.
+    if let (Ok(n), Ok(lo_n), Ok(hi_n)) =
+        (elem_s.parse::<i64>(), lo.parse::<i64>(), hi.parse::<i64>())
+    {
+        let eff_hi = if inclusive { hi_n } else { hi_n - 1 };
+        if lo_n <= n && n <= eff_hi {
+            return Some(Ty::Range { lo, hi, inclusive });
         }
     }
     None
@@ -3026,7 +3156,14 @@ fn infer_expr(
                         && !locals.contains_key(v)
                     {
                         let rich = type_from_set_expr(rhs, v, defs, env, solver);
-                        if !matches!(rich, Ty::Var(_) | Ty::Range { .. }) {
+                        let is_int_range_alias = matches!(
+                            &rich,
+                            Ty::Alias(a)
+                                if env.aliases.get(a).is_some_and(|t| matches!(t, Ty::Range { .. } | Ty::Nat))
+                        );
+                        if !matches!(rich, Ty::Var(_) | Ty::Range { .. } | Ty::Nat)
+                            && !is_int_range_alias
+                        {
                             let u = solver.unify(&lt, &rich);
                             env.vars.insert(v.clone(), u);
                             return Ty::Bool;
@@ -3056,15 +3193,30 @@ fn infer_expr(
                     if matches!(op, InfixOp::Cup) {
                         let lr = solver.resolve(&lt);
                         let rr = solver.resolve(&rt);
-                        if let (Ty::Set(le), Ty::Set(re)) = (&lr, &rr)
-                            && let Some((sn, _)) = env.sums.iter().find(|(sn, _)| {
+                        if let (Ty::Set(le), Ty::Set(re)) = (&lr, &rr) {
+                            let peel = |t: &Ty| -> Ty {
+                                if let Ty::Alias(a) = t {
+                                    env.aliases.get(a).cloned().unwrap_or_else(|| t.clone())
+                                } else {
+                                    t.clone()
+                                }
+                            };
+                            let lp = peel(le);
+                            let rp = peel(re);
+                            if lp != rp
+                                && matches!(lp, Ty::Int | Ty::Nat | Ty::Range { .. })
+                                && matches!(rp, Ty::Int | Ty::Nat | Ty::Range { .. })
+                            {
+                                return Ty::Set(Box::new(Ty::Int));
+                            }
+                            if let Some((sn, _)) = env.sums.iter().find(|(sn, _)| {
                                 (matches!(le.as_ref(), Ty::Sum(s) if s == *sn)
                                     || env.find_sum_variant(sn, le).is_some())
                                     && (matches!(re.as_ref(), Ty::Sum(s) if s == *sn)
                                         || env.find_sum_variant(sn, re).is_some())
-                            })
-                        {
-                            return Ty::Set(Box::new(Ty::Sum(sn.clone())));
+                            }) {
+                                return Ty::Set(Box::new(Ty::Sum(sn.clone())));
+                            }
                         }
                     }
                     let elem = solver.fresh();
@@ -3939,54 +4091,304 @@ fn bind_pat(pat: &BoundPat, ty: &Ty, locals: &mut HashMap<String, Ty>, solver: &
     }
 }
 
-fn detect_total_maps(module: &TlaModule, defs: &HashMap<String, &OpDef>, env: &mut TypeEnv) {
-    let Some(init) = defs
-        .values()
-        .find(|d| d.params.is_empty() && (d.name == "Init" || d.name.ends_with("Init")))
-    else {
+fn detect_total_maps(
+    module: &TlaModule,
+    cfg: &TlcConfig,
+    defs: &HashMap<String, &OpDef>,
+    env: &mut TypeEnv,
+) {
+    let spec = crate::action::unpack_spec(module, cfg);
+    let init = spec
+        .init_op
+        .as_deref()
+        .map(|n| env.cfg_overrides.get(n).map(String::as_str).unwrap_or(n))
+        .and_then(|n| defs.get(n).copied())
+        .or_else(|| {
+            defs.values()
+                .find(|d| d.params.is_empty() && (d.name == "Init" || d.name.ends_with("Init")))
+                .copied()
+        });
+    let Some(init) = init else {
         return;
     };
-    let is_full_domain = |dom: &Expr, k: &Ty| -> bool {
-        match &dom.kind {
-            ExprKind::Ident(dn) => {
-                env.set_def_types.get(dn).is_some_and(|t| t == k)
+
+    fn is_full_domain(dom: &Expr, k: &Ty, defs: &HashMap<String, &OpDef>, env: &TypeEnv) -> bool {
+        match (&dom.kind, k) {
+            (ExprKind::Ident(dn), _) => {
+                if env.set_def_types.get(dn).is_some_and(|t| t == k)
                     || env
                         .atom_types
                         .get(dn)
                         .is_some_and(|ai| matches!(k, Ty::Atom(an) if an == &ai.spock_name))
+                {
+                    return true;
+                }
+                if let Some(d) = defs.get(dn)
+                    && d.params.is_empty()
+                {
+                    return is_full_domain(&d.body, k, defs, env);
+                }
+                false
             }
-            ExprKind::BoolSet => matches!(k, Ty::Bool),
+            (ExprKind::BoolSet, Ty::Bool) => true,
+            (ExprKind::Infix(InfixOp::Range, _, _), Ty::Range { .. }) => {
+                try_range_type(dom, defs, env).as_ref() == Some(k)
+            }
+            (ExprKind::Infix(InfixOp::Range, _, _), Ty::Alias(a)) => env
+                .aliases
+                .get(a)
+                .is_some_and(|at| try_range_type(dom, defs, env).as_ref() == Some(at)),
+            (ExprKind::Infix(InfixOp::CartProd, _, _), Ty::Tuple(ts)) => {
+                fn flat_cp<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+                    if let ExprKind::Infix(InfixOp::CartProd, a, b) = &e.kind {
+                        flat_cp(a, out);
+                        flat_cp(b, out);
+                    } else {
+                        out.push(e);
+                    }
+                }
+                let mut parts = Vec::new();
+                flat_cp(dom, &mut parts);
+                parts.len() == ts.len()
+                    && parts.iter().zip(ts).all(|(p, t)| is_full_domain(p, t, defs, env))
+            }
             _ => false,
         }
-    };
-    for c in split_conjuncts(&init.body) {
-        match &c.kind {
-            ExprKind::Infix(InfixOp::Eq, lhs, rhs) => {
-                if let ExprKind::Ident(v) = &lhs.kind
-                    && let Some(Ty::Map(k, _)) = env.vars.get(v)
-                    && k.is_finite_type(env)
-                    && let ExprKind::FuncLit { bounds, .. } = &rhs.kind
-                    && bounds.len() == 1
-                    && is_full_domain(&bounds[0].domain, k)
-                {
-                    env.total_maps.insert(v.clone());
+    }
+
+    fn bounds_match_full_domain(
+        bounds: &[QuantBound],
+        k: &Ty,
+        defs: &HashMap<String, &OpDef>,
+        env: &TypeEnv,
+    ) -> bool {
+        if bounds.len() == 1 && bounds[0].pats.len() == 1 {
+            return is_full_domain(&bounds[0].domain, k, defs, env);
+        }
+        // Multi-binder FuncLit `[x \in A, y \in B |-> ...]` has Tuple key `(A, B)`.
+        if let Ty::Tuple(ts) = k {
+            let mut doms = Vec::new();
+            for b in bounds {
+                for _ in &b.pats {
+                    doms.push(&b.domain);
                 }
             }
-            ExprKind::Infix(InfixOp::In, lhs, rhs) => {
-                if let ExprKind::Ident(v) = &lhs.kind
-                    && let Some(Ty::Map(k, _)) = env.vars.get(v)
-                    && k.is_finite_type(env)
-                    && let ExprKind::FuncSet { domain, .. } = &rhs.kind
-                    && is_full_domain(domain, k)
-                {
-                    env.total_maps.insert(v.clone());
-                }
+            return doms.len() == ts.len()
+                && doms.iter().zip(ts).all(|(d, t)| is_full_domain(d, t, defs, env));
+        }
+        false
+    }
+
+    fn rhs_preserves_domain(
+        rhs: &Expr,
+        var: &str,
+        k: &Ty,
+        defs: &HashMap<String, &OpDef>,
+        env: &TypeEnv,
+        depth: usize,
+    ) -> bool {
+        if depth > 12 {
+            return false;
+        }
+        match &rhs.kind {
+            ExprKind::Ident(n) => n == var,
+            ExprKind::Except { base, .. } => {
+                rhs_preserves_domain(base, var, k, defs, env, depth + 1)
             }
-            _ => {}
+            ExprKind::FuncLit { bounds, .. } => bounds_match_full_domain(bounds, k, defs, env),
+            ExprKind::If { then_br, else_br, .. } => {
+                rhs_preserves_domain(then_br, var, k, defs, env, depth + 1)
+                    && rhs_preserves_domain(else_br, var, k, defs, env, depth + 1)
+            }
+            ExprKind::Case { arms, other } => {
+                arms.iter().all(|(_, e)| rhs_preserves_domain(e, var, k, defs, env, depth + 1))
+                    && other
+                        .as_ref()
+                        .is_none_or(|o| rhs_preserves_domain(o, var, k, defs, env, depth + 1))
+            }
+            ExprKind::Let { body, .. } => rhs_preserves_domain(body, var, k, defs, env, depth + 1),
+            _ => false,
         }
     }
-    // Verify no action assigns a map with a different domain (i.e. only EXCEPT or same-domain FuncLit).
-    let _ = module;
+
+    fn init_binds_full_domain(
+        expr: &Expr,
+        var: &str,
+        k: &Ty,
+        defs: &HashMap<String, &OpDef>,
+        env: &TypeEnv,
+        depth: usize,
+    ) -> bool {
+        if depth > 12 {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, _, _) => split_conjuncts(expr)
+                .into_iter()
+                .any(|c| init_binds_full_domain(c, var, k, defs, env, depth + 1)),
+            ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, _, _) => {
+                let ds = split_disjuncts(expr);
+                !ds.is_empty()
+                    && ds
+                        .into_iter()
+                        .all(|d| init_binds_full_domain(d, var, k, defs, env, depth + 1))
+            }
+            ExprKind::Quant { kind: QuantKind::Exists, body, .. } | ExprKind::Let { body, .. } => {
+                init_binds_full_domain(body, var, k, defs, env, depth + 1)
+            }
+            ExprKind::Ident(name) => defs
+                .get(name)
+                .filter(|d| d.params.is_empty())
+                .is_some_and(|d| init_binds_full_domain(&d.body, var, k, defs, env, depth + 1)),
+            ExprKind::Infix(InfixOp::Eq, lhs, rhs) => {
+                matches!(&lhs.kind, ExprKind::Ident(v) if v == var)
+                    && match &rhs.kind {
+                        ExprKind::FuncLit { bounds, .. } => {
+                            bounds_match_full_domain(bounds, k, defs, env)
+                        }
+                        ExprKind::If { then_br, else_br, .. } => {
+                            rhs_preserves_domain(then_br, var, k, defs, env, 0)
+                                && rhs_preserves_domain(else_br, var, k, defs, env, 0)
+                        }
+                        _ => false,
+                    }
+            }
+            ExprKind::Infix(InfixOp::In, lhs, rhs) => {
+                matches!(&lhs.kind, ExprKind::Ident(v) if v == var)
+                    && matches!(&rhs.kind, ExprKind::FuncSet { domain, .. } if is_full_domain(domain, k, defs, env))
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_only_domain_preserving_primes(
+        expr: &Expr,
+        var: &str,
+        k: &Ty,
+        defs: &HashMap<String, &OpDef>,
+        env: &TypeEnv,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::Postfix(PostfixOp::Prime, inner) => {
+                // Any bare `v'` outside an explicitly checked `v' = ...` / `v' \in ...` is unsafe.
+                !matches!(&inner.kind, ExprKind::Ident(v) if v == var)
+            }
+            ExprKind::Infix(InfixOp::Eq, lhs, rhs) if matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, inner) if matches!(&inner.kind, ExprKind::Ident(v) if v == var)) => {
+                rhs_preserves_domain(rhs, var, k, defs, env, 0)
+                    && expr_only_domain_preserving_primes(rhs, var, k, defs, env)
+            }
+            ExprKind::Infix(InfixOp::In, lhs, rhs) if matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, inner) if matches!(&inner.kind, ExprKind::Ident(v) if v == var)) => {
+                matches!(&rhs.kind, ExprKind::FuncSet { domain, .. } if is_full_domain(domain, k, defs, env))
+                    && expr_only_domain_preserving_primes(rhs, var, k, defs, env)
+            }
+            ExprKind::Prefix(_, e) => expr_only_domain_preserving_primes(e, var, k, defs, env),
+            ExprKind::Infix(_, a, b) => {
+                expr_only_domain_preserving_primes(a, var, k, defs, env)
+                    && expr_only_domain_preserving_primes(b, var, k, defs, env)
+            }
+            ExprKind::ConjList(xs)
+            | ExprKind::DisjList(xs)
+            | ExprKind::SetLit(xs)
+            | ExprKind::TupleLit(xs) => {
+                xs.iter().all(|x| expr_only_domain_preserving_primes(x, var, k, defs, env))
+            }
+            ExprKind::Apply { callee, args } => {
+                expr_only_domain_preserving_primes(callee, var, k, defs, env)
+                    && args.iter().all(|a| expr_only_domain_preserving_primes(a, var, k, defs, env))
+            }
+            ExprKind::ModuleRef { op, .. } => {
+                expr_only_domain_preserving_primes(op, var, k, defs, env)
+            }
+            ExprKind::Quant { bounds, body, .. }
+            | ExprKind::FuncLit { bounds, body }
+            | ExprKind::SetMap { expr: body, bounds } => {
+                bounds
+                    .iter()
+                    .all(|b| expr_only_domain_preserving_primes(&b.domain, var, k, defs, env))
+                    && expr_only_domain_preserving_primes(body, var, k, defs, env)
+            }
+            ExprKind::UnboundedQuant { body, .. } => {
+                expr_only_domain_preserving_primes(body, var, k, defs, env)
+            }
+            ExprKind::Choose { domain, body, .. } => {
+                domain
+                    .as_ref()
+                    .is_none_or(|d| expr_only_domain_preserving_primes(d, var, k, defs, env))
+                    && expr_only_domain_preserving_primes(body, var, k, defs, env)
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                expr_only_domain_preserving_primes(cond, var, k, defs, env)
+                    && expr_only_domain_preserving_primes(then_br, var, k, defs, env)
+                    && expr_only_domain_preserving_primes(else_br, var, k, defs, env)
+            }
+            ExprKind::Case { arms, other } => {
+                arms.iter().all(|(c, e)| {
+                    expr_only_domain_preserving_primes(c, var, k, defs, env)
+                        && expr_only_domain_preserving_primes(e, var, k, defs, env)
+                }) && other
+                    .as_ref()
+                    .is_none_or(|o| expr_only_domain_preserving_primes(o, var, k, defs, env))
+            }
+            ExprKind::Let { defs: ldefs, body } => {
+                ldefs.iter().all(|d| expr_only_domain_preserving_primes(&d.body, var, k, defs, env))
+                    && expr_only_domain_preserving_primes(body, var, k, defs, env)
+            }
+            ExprKind::SetFilter { bound, filter } => {
+                expr_only_domain_preserving_primes(&bound.domain, var, k, defs, env)
+                    && expr_only_domain_preserving_primes(filter, var, k, defs, env)
+            }
+            ExprKind::FuncSet { domain, codomain } => {
+                expr_only_domain_preserving_primes(domain, var, k, defs, env)
+                    && expr_only_domain_preserving_primes(codomain, var, k, defs, env)
+            }
+            ExprKind::FuncApply { base, args } => {
+                expr_only_domain_preserving_primes(base, var, k, defs, env)
+                    && args.iter().all(|a| expr_only_domain_preserving_primes(a, var, k, defs, env))
+            }
+            ExprKind::RecordLit(fs) | ExprKind::RecordSet(fs) => {
+                fs.iter().all(|(_, e)| expr_only_domain_preserving_primes(e, var, k, defs, env))
+            }
+            ExprKind::FieldAccess(e, _) => expr_only_domain_preserving_primes(e, var, k, defs, env),
+            ExprKind::Except { base, updates } => {
+                expr_only_domain_preserving_primes(base, var, k, defs, env)
+                    && updates.iter().all(|u| {
+                        u.path.iter().all(|s| match s {
+                            ExceptStep::Index(es) => es
+                                .iter()
+                                .all(|e| expr_only_domain_preserving_primes(e, var, k, defs, env)),
+                            ExceptStep::Field(_) => true,
+                        }) && expr_only_domain_preserving_primes(&u.value, var, k, defs, env)
+                    })
+            }
+            ExprKind::Fairness { vars, action, .. } | ExprKind::Stutter { action, vars, .. } => {
+                expr_only_domain_preserving_primes(vars, var, k, defs, env)
+                    && expr_only_domain_preserving_primes(action, var, k, defs, env)
+            }
+            ExprKind::Lambda { body, .. } => {
+                expr_only_domain_preserving_primes(body, var, k, defs, env)
+            }
+            _ => true,
+        }
+    }
+
+    let candidates: Vec<(String, Ty)> = env
+        .vars
+        .iter()
+        .filter_map(|(v, ty)| match ty {
+            Ty::Map(k, _) if k.is_finite_type(env) => Some((v.clone(), (**k).clone())),
+            _ => None,
+        })
+        .collect();
+    for (v, k) in candidates {
+        if init_binds_full_domain(&init.body, &v, &k, defs, env, 0)
+            && module
+                .defs
+                .iter()
+                .all(|d| expr_only_domain_preserving_primes(&d.body, &v, &k, defs, env))
+        {
+            env.total_maps.insert(v);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
