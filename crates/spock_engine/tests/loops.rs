@@ -356,3 +356,80 @@ fn cartesian_membership_doesnt_skip_a_later_domain_error() {
     let report = check_both(&load(source, "m"));
     assert_eq!(error(&report), "evaluating State::holds: division by zero");
 }
+
+#[test]
+fn all_over_a_sequences_elements_sees_every_element() {
+    let run = |seq: &str, holds: &str| -> Report {
+        let source = format!(
+            "struct State {{ s: Seq<Int>, done: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ s: {seq}, done: false }} }}
+                action next(self) -> State {{ require !self.done; Self {{ ..self, done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || ({holds}) }}
+            }}
+            model m {{
+                init = State::init; next = State::next; invariants = [State::holds];
+                deadlock = false;
+            }}"
+        );
+        check_both(&load(&source, "m"))
+    };
+
+    // Empty sequence: `all` holds vacuously, `exists` and `in` are false.
+    assert_eq!(counts(&run("[]", "all x in self.s.elements() { x > 0 }")), (2, 2));
+    assert_eq!(counts(&run("[]", "!(exists x in self.s.elements() { true })")), (2, 2));
+    assert_eq!(counts(&run("[]", "!(1 in self.s.elements())")), (2, 2));
+
+    // Unsorted sequence with duplicates: every element, including the last, is visited.
+    assert_eq!(
+        counts(&run("[3, 1, 3, 2, 1]", "all x in self.s.elements() { x >= 1 && x <= 3 }")),
+        (2, 2)
+    );
+    assert_eq!(
+        counts(&run("[3, 1, 3, 2, 4]", "exists x in self.s.elements() { x == 4 }")),
+        (2, 2)
+    );
+    assert_eq!(counts(&run("[3, 1, 3, 2, 4]", "4 in self.s.elements()")), (2, 2));
+    assert_eq!(counts(&run("[3, 1, 3, 2, 4]", "!(5 in self.s.elements())")), (2, 2));
+
+    // Negative control: a bad element at the very end of the sequence must fail the invariant.
+    let report = run("[1, 2, 2, 1, 9]", "all x in self.s.elements() { x <= 5 }");
+    let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+        panic!("expected invariant violation, got {:?}", report.outcome);
+    };
+    assert_eq!((name.as_str(), trace.len()), ("State::holds", 2));
+}
+
+#[test]
+fn a_body_that_can_fail_keeps_the_sets_order() {
+    let run = |holds: &str| -> Report {
+        let source = format!(
+            "struct State {{ s: Seq<Int>, done: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ s: [2, 0], done: false }} }}
+                action next(self) -> State {{ require !self.done; Self {{ ..self, done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || ({holds}) }}
+            }}
+            model m {{
+                init = State::init; next = State::next; invariants = [State::holds];
+                deadlock = false;
+            }}"
+        );
+        check_both(&load(&source, "m"))
+    };
+
+    // `[2, 0].elements()` is `{0, 2}`. In set order, y = 0 returns false before reaching y = 2
+    // where `10 / (y - 2)` would divide by zero.
+    let report =
+        run("!(all y in self.s.elements() { if y == 0 { false } else { 10 / (y - 2) != 77 } })");
+    assert_eq!(counts(&report), (2, 2));
+
+    // Mirror: in set order, y = 0 divides by zero before reaching y = 2 where it returns false.
+    let report = run("!(all y in self.s.elements() { if y == 2 { false } else { 10 / y != 77 } })");
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+
+    // Multi-binder with fallible later domain: `{0, 2}` hits `10 / 0` at y = 0 before y = 2
+    // could exit early.
+    let report = run("!(all y in self.s.elements(), z in {10 / y} { y != 2 })");
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+}

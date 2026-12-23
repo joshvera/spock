@@ -629,3 +629,94 @@ fn coi_projected_failure_replay_respects_explicit_rewrites_false() {
         );
     }
 }
+
+#[test]
+fn unordered_sequence_elements_parity_and_negative_control() {
+    // 4-way `{rewrites=true, false} x {JIT, VM}` parity over empty, unsorted, and duplicate
+    // sequences for `all`, `exists`, `in`, multi-binder quantifiers, and nested comprehensions.
+    let ok_source = r#"
+        struct State { q: Seq<Int>, seen: Bool }
+        impl State {
+            action init() -> State { State { q: [], seen: false } }
+            action next(self) -> State {
+                require self.q.len() < 3;
+                any x in {2, 1, 2} {
+                    let q2 = self.q.push(x);
+                    let has_two = 2 in q2.elements();
+                    let all_ok = all e in q2.elements() { e == 1 || e == 2 };
+                    let pair_ok = all e in q2.elements(), y in {1, 2} { e + y <= 4 };
+                    let ex = exists e in q2.elements() { e == 1 };
+                    let in_comp = 1 in { e for e in q2.elements() };
+                    Self { q: q2, seen: has_two && all_ok && pair_ok && (ex == in_comp) }
+                }
+            }
+            fn holds(self) -> Bool {
+                all e in self.q.elements() { e >= 1 && e <= 2 }
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::holds];
+            deadlock = false;
+        }
+    "#;
+    let r = assert_rewrites_agree(ok_source, "m", 200);
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert_eq!(r.distinct, 15); // 1 + 2 + 4 + 8 sequences of length 0..=3 over {1, 2}
+
+    // Fallible body & fallible later domain error-order parity across all 4 modes.
+    let err_body = r#"
+        struct State { q: Seq<Int>, done: Bool }
+        impl State {
+            action init() -> State { State { q: [2, 0], done: false } }
+            action next(self) -> State { require !self.done; Self { ..self, done: true } }
+            fn holds(self) -> Bool {
+                !self.done || !(all y in self.q.elements() { if y == 2 { false } else { 10 / y != 77 } })
+            }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::holds]; deadlock = false; }
+    "#;
+    let r = assert_rewrites_agree(err_body, "m", 10);
+    assert!(matches!(r.outcome, Outcome::Error { ref message, .. } if message.contains("division by zero")));
+
+    // Fallible sequence expression (`self.q.tail()` on empty seq) fails identically across all 4 modes.
+    let err_seq = r#"
+        struct State { q: Seq<Int>, done: Bool }
+        impl State {
+            action init() -> State { State { q: [], done: false } }
+            action next(self) -> State { require !self.done; Self { ..self, done: true } }
+            fn holds(self) -> Bool { !self.done || (1 in self.q.tail().elements()) }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::holds]; deadlock = false; }
+    "#;
+    let r = assert_rewrites_agree(err_seq, "m", 10);
+    assert!(matches!(r.outcome, Outcome::Error { .. }));
+
+    // Negative control: invariant using `all m in self.q.elements() { m <= 2 }` must catch a
+    // pushed out-of-range element (`3`) at the same depth with the same trace in all 4 modes.
+    let bad_source = r#"
+        struct State { q: Seq<Int> }
+        impl State {
+            action init() -> State { State { q: [2, 1, 2] } }
+            action next(self) -> State {
+                require self.q.len() < 4;
+                Self { q: self.q.push(3) }
+            }
+            fn holds(self) -> Bool {
+                all e in self.q.elements() { e <= 2 }
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::holds];
+            deadlock = false;
+        }
+    "#;
+    let r = assert_rewrites_agree(bad_source, "m", 10);
+    let Outcome::InvariantViolated { name, trace } = &r.outcome else {
+        panic!("expected invariant violation, got {:?}", r.outcome);
+    };
+    assert_eq!((name.as_str(), trace.len()), ("State::holds", 2));
+}
