@@ -33,7 +33,7 @@ use crate::{
     Backend, branch,
     clock::Instant,
     code::{Arg, Compiled, Fields, Predicate, Src},
-    compile::{compile, compile_with_options},
+    compile::{CompileOptions, compile, compile_with_options},
     hash, live,
     pack::StatePacker,
     past,
@@ -1266,7 +1266,14 @@ fn seed_here<R: Send>(
         unchecked: unchecked.clone(),
         distinct_by_depth: Vec::new(),
     };
-    let compiled = match compile(program, initial, &lowered.live.fns, &mut heap, backend) {
+    let compiled = match compile_with_options(
+        program,
+        initial,
+        &lowered.live.fns,
+        &mut heap,
+        backend,
+        CompileOptions { rewrites: options.rewrites, ..CompileOptions::default() },
+    ) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome =
@@ -1463,13 +1470,16 @@ fn run(
         &fns,
         &mut heap,
         backend,
-        options.por
-            && !cover
-            && arms.is_none()
-            && options.max_distinct.is_none()
-            && options.max_generated.is_none(),
-        arms.is_some(),
-        tiered,
+        CompileOptions {
+            rewrites: options.rewrites,
+            por: options.por
+                && !cover
+                && arms.is_none()
+                && options.max_distinct.is_none()
+                && options.max_generated.is_none(),
+            arms: arms.is_some(),
+            tiered,
+        },
     ) {
         Ok(compiled) => compiled,
         Err(err) => {

@@ -1,0 +1,527 @@
+//! Differential tests for `SPOCK_NO_REWRITES=1` (`Options::rewrites = false`) vs optimized
+//! lowering (`Options::rewrites = true`) across both JIT (`Backend::MachineCode`) and VM
+//! (`Backend::Vm`) backends, plus fail-first mutation gates (`verify.breaks` style).
+//!
+//! Any optional IR / lowering rewrite added in `compile.rs` (including Waves 2–3 passes) must
+//! gate on `self.rewrites` so plain vs optimized runs can be compared here and in fuzzers.
+
+mod common;
+
+use spock_engine::{Backend, Options, Outcome, Report, Value, check_on};
+
+use common::load;
+
+/// Observable report fields (excluding wall-clock time) that must match 100% across
+/// `{rewrites: true, rewrites: false} x {Backend::MachineCode, Backend::Vm}`.
+fn answer(r: &Report) -> (u64, u64, u32, Outcome, Vec<String>) {
+    (r.distinct, r.generated, r.depth, r.outcome.clone(), r.unchecked.clone())
+}
+
+/// Runs `source` (`model`) under all 4 combinations of `(rewrites, backend)` and asserts
+/// identical outcomes, distinct/generated counts, depths, traces, and runtime error messages.
+/// Returns the canonical report (MachineCode, rewrites = true).
+fn assert_rewrites_agree(source: &str, model: &str, max_distinct: u64) -> Report {
+    let program = load(source, model);
+    let base = Options {
+        workers: 1,
+        progress: false,
+        max_distinct: Some(max_distinct),
+        ..Options::exact()
+    };
+    let opt_on = Options { rewrites: true, ..base };
+    let opt_off = Options { rewrites: false, ..base };
+
+    let jit_on = check_on(&program, &opt_on, Backend::MachineCode);
+    let jit_off = check_on(&program, &opt_off, Backend::MachineCode);
+    let vm_on = check_on(&program, &opt_on, Backend::Vm);
+    let vm_off = check_on(&program, &opt_off, Backend::Vm);
+
+    let expected = answer(&jit_off);
+    assert_eq!(
+        answer(&jit_on),
+        expected,
+        "JIT rewrites=true disagreed with JIT rewrites=false on model `{model}`"
+    );
+    assert_eq!(
+        answer(&vm_off),
+        expected,
+        "VM rewrites=false disagreed with JIT rewrites=false on model `{model}`"
+    );
+    assert_eq!(
+        answer(&vm_on),
+        expected,
+        "VM rewrites=true disagreed with JIT rewrites=false on model `{model}`"
+    );
+    jit_on
+}
+
+// ---------------------------------------------------------------------------
+// 1. Differential suite: rewrites=true vs rewrites=false (JIT + VM)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn diff_set_fold_loops_and_recursion_rewrites() {
+    let source = r#"
+        fn sum_set(s: Set<Int>) -> Int {
+            if s.len() == 0 {
+                0
+            } else {
+                let x = choose x in s { true };
+                (x * 2) + sum_set(s - {x})
+            }
+        }
+
+        fn prod_set(s: Set<Int>) -> Int {
+            if s == {} {
+                1
+            } else {
+                let x = choose x in s { true };
+                x * prod_set(s - {x})
+            }
+        }
+
+        fn max_set(s: Set<Int>) -> Int {
+            if s.len() == 0 {
+                0
+            } else {
+                let x = choose x in s { true };
+                if x >= max_set(s - {x}) { x } else { max_set(s - {x}) }
+            }
+        }
+
+        fn union_pairs(s: Set<Int>) -> Set<Int> {
+            if s.len() == 0 {
+                {}
+            } else {
+                let x = choose x in s { true };
+                {x, x + 10} | union_pairs(s - {x})
+            }
+        }
+
+        fn tail_sum(n: Int, acc: Int) -> Int {
+            if n <= 0 { acc } else { tail_sum(n - 1, acc + n) }
+        }
+
+        struct State { s: Set<Int>, total: Int, prod: Int, hi: Int, u: Set<Int>, ts: Int }
+        impl State {
+            action init() -> State {
+                State { s: {1, 2, 3}, total: 0, prod: 1, hi: 0, u: {}, ts: 0 }
+            }
+            action next(self) -> State {
+                any x in 1..=4 {
+                    let s2 = self.s | {x};
+                    Self {
+                        s: s2,
+                        total: sum_set(s2),
+                        prod: prod_set(s2),
+                        hi: max_set(s2),
+                        u: union_pairs(s2),
+                        ts: tail_sum(x, 0),
+                    }
+                }
+            }
+            fn ok(self) -> Bool {
+                self.total >= 0 && self.prod >= 1 && self.hi >= 0 && self.ts >= 0
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::ok];
+        }
+    "#;
+    let r = assert_rewrites_agree(source, "m", 200);
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert!(r.distinct > 1);
+}
+
+#[test]
+fn diff_unordered_nests_and_comprehension_fusion() {
+    let source = r#"
+        fn shifted(s: Set<Int>, d: Int) -> Set<Int> {
+            { x + d for x in s if x > 0 }
+        }
+
+        struct State { s: Set<Int>, k: Int }
+        impl State {
+            action init() -> State {
+                State { s: {1, 2, 3}, k: 1 }
+            }
+            action next(self) -> State {
+                any d in 1..=3 {
+                    require all y in { x * 2 for x in self.s if x >= d } { y % 2 == 0 };
+                    require exists z in shifted(self.s, d) { z > 2 };
+                    Self { s: self.s, k: d }
+                }
+            }
+            fn check_all(self) -> Bool {
+                all a in self.s {
+                    all b in shifted(self.s, a) { b >= 2 }
+                }
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::check_all];
+        }
+    "#;
+    let r = assert_rewrites_agree(source, "m", 100);
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert_eq!(r.distinct, 3);
+}
+
+#[test]
+fn diff_range_map_hoist_memo_and_fast_paths() {
+    let source = r#"
+        type Mode = | Idle | Busy(0..=3);
+
+        fn heavy_const() -> Set<Int> {
+            { x * x for x in 1..=4 if x != 3 }
+        }
+
+        struct State {
+            m: Map<0..3, 0..=2>,
+            mode: Mode,
+            s: Set<Int>,
+        }
+        impl State {
+            action init() -> State {
+                State {
+                    m: { i -> 0 for i in 0..3 },
+                    mode: Idle,
+                    s: {1, 2, 3},
+                }
+            }
+            fn score(self) -> Int {
+                { k for k in 0..3 if self.m[k] > 0 }.len()
+            }
+            action next(self) -> State {
+                any i in 0..3 {
+                    // Loop-invariant let + require for hoisting, plus S - {x} peeling,
+                    // tuple equality fast path, subset-literal fast path, match deforest,
+                    // slot update, and self-only memoization.
+                    let base = self.score();
+                    require {1, 2} <= self.s;
+                    require (base, 0) != (99, 1);
+                    any j in self.s - {i} {
+                        let bonus = match self.mode {
+                            Idle => 1,
+                            Busy(v) => v,
+                        };
+                        let next_v = if self.m[i] + bonus <= 2 { self.m[i] + bonus } else { 0 };
+                        let next_mode = if j == 2 { Busy(1) } else { Idle };
+                        require next_v in heavy_const() || next_v <= 2;
+                        Self {
+                            ..self,
+                            m: self.m.update(i, next_v),
+                            mode: next_mode,
+                        }
+                    }
+                }
+            }
+            fn ok(self) -> Bool {
+                self.score() <= 3 && { k -> self.m[k] for k in 0..3 }[0] <= 2
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::ok];
+        }
+    "#;
+    let r = assert_rewrites_agree(source, "m", 250);
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert!(r.distinct > 10);
+}
+
+#[test]
+fn diff_error_ordering_and_runtime_error_messages() {
+    // 1. Hoisting must preserve domain evaluation errors even when an inner require is false.
+    let hoist_err = r#"
+        struct State { n: Int }
+        impl State {
+            action init() -> State { State { n: 0 } }
+            action next(self) -> State {
+                any x in 0..(1 / self.n) {
+                    require self.n > 0;
+                    Self { n: x }
+                }
+            }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let r1 = assert_rewrites_agree(hoist_err, "m", 10);
+    assert!(
+        matches!(&r1.outcome, Outcome::Error { message, .. } if message.contains("division by zero")),
+        "expected division by zero, got {:?}",
+        r1.outcome
+    );
+
+    // 2. Runtime error inside a comprehension filter / choose must report identically.
+    let filter_err = r#"
+        struct State { s: Set<Int> }
+        impl State {
+            action init() -> State { State { s: {1, 2, 3} } }
+            action next(self) -> State { self }
+            fn bad(self) -> Bool {
+                { x for x in self.s if 6 / (x - 2) > 0 }.len() > 0
+            }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::bad]; }
+    "#;
+    let r2 = assert_rewrites_agree(filter_err, "m", 10);
+    assert!(
+        matches!(&r2.outcome, Outcome::Error { message, .. } if message.contains("division by zero")),
+        "expected division by zero, got {:?}",
+        r2.outcome
+    );
+
+    // 3. Empty choose error must match across rewrites=true/false and JIT/VM.
+    let choose_err = r#"
+        struct State { s: Set<Int> }
+        impl State {
+            action init() -> State { State { s: {1, 2} } }
+            action next(self) -> State {
+                let x = choose y in self.s { y > 10 };
+                Self { s: {x} }
+            }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let r3 = assert_rewrites_agree(choose_err, "m", 10);
+    assert!(
+        matches!(&r3.outcome, Outcome::Error { message, .. } if message.contains("choose found no element")),
+        "expected choose error, got {:?}",
+        r3.outcome
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. L0 rewrite soundness regressions (try_set_fold_loop & nest_unordered)
+// ---------------------------------------------------------------------------
+
+/// Regression test for L0 `try_set_fold_loop` (`compile.rs`):
+/// Plain recursion accumulates right-to-left (`term(x0) + (term(x1) + (term(x2) + 0))`),
+/// whereas an unchecked left-to-right accumulator (`((0 + term(x0)) + term(x1)) + term(x2)`)
+/// would disagree on integer overflow. Both `rewrites=true` and `rewrites=false` must agree
+/// across JIT and VM.
+#[test]
+fn l0_try_set_fold_loop_overflow_order_parity() {
+    let source = r#"
+        fn term(x: Int) -> Int {
+            if x == 1 { 9223372036854775807 }
+            else if x == 2 { 1 }
+            else { -1 }
+        }
+
+        fn sum_set(s: Set<Int>) -> Int {
+            if s.len() == 0 {
+                0
+            } else {
+                let x = choose x in s { true };
+                term(x) + sum_set(s - {x})
+            }
+        }
+
+        struct State { s: Set<Int>, total: Int }
+        impl State {
+            action init() -> State { State { s: {1, 2, 3}, total: 0 } }
+            action next(self) -> State { Self { ..self, total: sum_set(self.s) } }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    assert_rewrites_agree(source, "m", 10);
+}
+
+/// Regression test for L0 `nest_unordered` (`compile.rs`):
+/// Plain lowering materializes the set comprehension `{ ... for x in {1, 2} }` before evaluating
+/// the outer `all` predicate, so a runtime error at `x = 2` is always raised. `nest_unordered`
+/// must not fuse fallible comprehensions in a way that short-circuits past the division-by-zero
+/// error at `x = 2`. Both `rewrites=true` and `rewrites=false` must agree across JIT and VM.
+#[test]
+fn l0_nest_unordered_error_short_circuit_parity() {
+    let source = r#"
+        struct State { s: Set<Int> }
+        impl State {
+            action init() -> State { State { s: {1, 2} } }
+            action next(self) -> State { self }
+            fn inv(self) -> Bool {
+                all y in { if x == 1 { 0 } else { 1 / 0 } for x in self.s } { y > 0 }
+            }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::inv]; }
+    "#;
+    assert_rewrites_agree(source, "m", 10);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fail-first mutation gates (`verify.breaks` style)
+//    Each mutated spec MUST fail with the exact expected Outcome variant and
+//    name/message across both rewrites=true/false and JIT/VM.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mutation_gate_out_of_range_packed_field_must_fail() {
+    // Philosophers7-shaped compact packed state (21 slots packed into 1 word).
+    // Mutating `meals[0]` past `0..=2` must NOT be masked by packing or rewrites.
+    let source = r#"
+        type Phase = | Think | Wait | Eat;
+        struct State {
+            phase: Map<0..7, Phase>,
+            owner: Map<0..7, 0..=7>,
+            meals: Map<0..7, 0..=2>,
+        }
+        impl State {
+            action init() -> State {
+                State {
+                    phase: { i -> Think for i in 0..7 },
+                    owner: { i -> i for i in 0..7 },
+                    meals: { i -> 0 for i in 0..7 },
+                }
+            }
+            action next(self) -> State {
+                Self { ..self, meals: self.meals.update(0, self.meals[0] + 1) }
+            }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let report = assert_rewrites_agree(source, "m", 100);
+    let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+        panic!("expected type/range violation, got {:?}", report.outcome);
+    };
+    assert_eq!(name, "State.meals: Map<0..=6, 0..=2>");
+    assert_eq!(trace.len(), 4);
+    let Value::Map(entries) = &trace.last().expect("trace").fields[2] else {
+        panic!("expected map for meals");
+    };
+    assert!(entries.contains(&(Value::Int(0), Value::Int(3))));
+}
+
+#[test]
+fn mutation_gate_broken_type_ok_message_must_fail() {
+    // Mutated message-passing model (MCLamportMutex-style): sends a message with an
+    // invalid negative clock, violating `State::type_ok`.
+    let source = r#"
+        type Proc = | P0 | P1;
+        type Msg = | Req(Int) | Ack(Int);
+        struct State {
+            clock: Map<Proc, Int>,
+            net: Set<(Proc, Msg)>,
+        }
+        impl State {
+            action init() -> State {
+                State {
+                    clock: { p -> 0 for p: Proc },
+                    net: {},
+                }
+            }
+            action next(self) -> State {
+                // Mutant: injects a negative-timestamp message.
+                Self { ..self, net: self.net | {(P0, Req(-1))} }
+            }
+            fn type_ok(self) -> Bool {
+                all p: Proc { self.clock[p] >= 0 }
+                    && all (_, msg) in self.net {
+                        match msg {
+                            Req(t) => t >= 0,
+                            Ack(t) => t >= 0,
+                        }
+                    }
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::type_ok];
+        }
+    "#;
+    let report = assert_rewrites_agree(source, "m", 100);
+    let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+        panic!("expected TypeOK violation, got {:?}", report.outcome);
+    };
+    assert_eq!(name, "State::type_ok");
+    assert_eq!(trace.len(), 2);
+}
+
+#[test]
+fn mutation_gate_broken_invariant_must_fail() {
+    let source = r#"
+        struct State { x: Int, y: Int }
+        impl State {
+            action init() -> State { State { x: 0, y: 0 } }
+            action next(self) -> State {
+                // Mutant: increments x without updating y, breaking x == y.
+                Self { ..self, x: self.x + 1 }
+            }
+            fn safety(self) -> Bool { self.x == self.y }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::safety];
+        }
+    "#;
+    let report = assert_rewrites_agree(source, "m", 100);
+    let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+        panic!("expected invariant violation, got {:?}", report.outcome);
+    };
+    assert_eq!(name, "State::safety");
+    assert_eq!(trace.len(), 2);
+}
+
+#[test]
+fn mutation_gate_broken_step_property_must_fail() {
+    let source = r#"
+        struct State { c: Int }
+        impl State {
+            action init() -> State { State { c: 1 } }
+            action next(self) -> State {
+                // Mutant: decrements c, violating the monotonic step property.
+                if self.c > 0 { Self { c: self.c - 1 } } else { self }
+            }
+            fn monotone(self, next: State) -> Bool { next.c >= self.c }
+            fn always_monotone() -> Temporal { always(State::monotone) }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            properties = [State::always_monotone];
+        }
+    "#;
+    let report = assert_rewrites_agree(source, "m", 100);
+    let Outcome::PropertyViolated { name, trace } = &report.outcome else {
+        panic!("expected step property violation, got {:?}", report.outcome);
+    };
+    assert_eq!(name, "State::always_monotone");
+    assert_eq!(trace.len(), 2);
+}
+
+#[test]
+fn mutation_gate_runtime_error_must_fail() {
+    let source = r#"
+        struct State { n: Int }
+        impl State {
+            action init() -> State { State { n: 2 } }
+            action next(self) -> State {
+                // Mutant: steps to n = 0 where the invariant divides by self.n.
+                Self { n: self.n - 1 }
+            }
+            fn ratio_ok(self) -> Bool { (10 / self.n) >= 0 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::ratio_ok];
+        }
+    "#;
+    let report = assert_rewrites_agree(source, "m", 100);
+    let Outcome::Error { message, trace, .. } = &report.outcome else {
+        panic!("expected runtime error, got {:?}", report.outcome);
+    };
+    assert!(
+        message.contains("division by zero"),
+        "expected division by zero message, got: {message}"
+    );
+    assert_eq!(trace.len(), 3);
+}

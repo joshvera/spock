@@ -272,6 +272,7 @@ fn run_case(
                 coi: *coi,
                 por: *por,
                 auto_symmetry: *auto_symmetry,
+                ..Options::default()
             };
             explicit(loaded, &options, cache, *gpu)
         }

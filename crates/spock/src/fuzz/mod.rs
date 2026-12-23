@@ -1138,6 +1138,7 @@ fn check_program_differentially(
         coi: false,
         por: false,
         auto_symmetry: false,
+        ..Options::default()
     };
     let jit_1w = match run_engine_safe(program, &exact_1w, Backend::MachineCode, "jit-1w-exact") {
         Ok(r) => r,

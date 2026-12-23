@@ -39,6 +39,7 @@ pub(crate) mod types;
 pub(crate) mod vm;
 pub mod writes;
 
+pub use compile::CompileOptions;
 pub use live::{LiveAutomaton, LiveFair, LiveLiteral, LivePart, LivePlan, LivePred};
 pub use report::{
     Arm, ArmKind, Coverage, Ending, Options, Outcome, Report, State, Status, Value, Witness,
@@ -182,6 +183,27 @@ mod backend_tests {
     fn wasm_always_selects_vm() {
         for flag in [None, Some(""), Some("0"), Some("1")] {
             assert_eq!(Backend::automatic(true, flag.map(OsStr::new)), Backend::Vm);
+        }
+    }
+
+    #[test]
+    fn no_rewrites_flag_is_off_when_unset_empty_or_zero() {
+        for flag in [None, Some(""), Some("0")] {
+            assert!(crate::CompileOptions::rewrites_from_env(false, flag.map(OsStr::new)));
+        }
+    }
+
+    #[test]
+    fn no_rewrites_flag_disables_rewrites_on_nonempty_nonzero_values() {
+        for flag in ["1", "true", "yes", "00"] {
+            assert!(!crate::CompileOptions::rewrites_from_env(false, Some(OsStr::new(flag))));
+        }
+    }
+
+    #[test]
+    fn wasm_always_keeps_rewrites_enabled_by_default() {
+        for flag in [None, Some(""), Some("0"), Some("1")] {
+            assert!(crate::CompileOptions::rewrites_from_env(true, flag.map(OsStr::new)));
         }
     }
 }
