@@ -876,8 +876,9 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
 
     // 4. Discover named set definitions (`Node == 0..N-1`, `Color == {"white","black"}`,
     //    `Message == [type: ...] \cup ...`, `Ballot == Nat` overridden by `0..MCMaxBallot`).
-    let checked_inv_refs = collect_checked_invariant_refs(cfg, &defs_by_name);
-    discover_named_types(module, &defs_by_name, &checked_inv_refs, &mut env, &mut solver);
+    let checked_invs = collect_uncond_checked_invariants(cfg, &defs_by_name, &var_set);
+    let ext_tagged_enums =
+        discover_named_types(module, &defs_by_name, &checked_invs.set_refs, &mut env, &mut solver);
 
     // 5. Initialize state variables with fresh type variables.
     for v in &module.variables {
@@ -954,7 +955,7 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
                 continue;
             }
             if is_type_invariant_name(&def.name) {
-                if !cfg.invariants.contains(&def.name) {
+                if !checked_invs.inv_ops.contains(&def.name) {
                     continue;
                 }
                 // On pass >= 1 (after Init/Next establish Seq vs Map types), still infer
@@ -1193,6 +1194,31 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
                 }
             }
             env.tagged_enums.insert(tn, te);
+        }
+    }
+    // Never let a narrowed `TaggedEnum` payload (from extended `SetLit`/`SetMap` normalization)
+    // leak into an unconstrained state variable: if any state variable whose type mentions `tn`
+    // is not unconditionally constrained to `def_name` by a `.cfg`-checked invariant, widen all
+    // narrowed range payload fields of `tn` to `Int` so `TypeOK` checks the constrained variables
+    // without rejecting valid values in unconstrained variables.
+    for (tname, def_name) in &ext_tagged_enums {
+        let leaked = module.variables.iter().any(|v| {
+            let Some(vty) = env.vars.get(v) else { return false };
+            let mut seen = HashSet::new();
+            if !ty_mentions_tagged_enum(vty, tname, &env, &mut seen) {
+                return false;
+            }
+            !checked_invs.var_sets.get(v).is_some_and(|rhss| {
+                rhss.iter().any(|rhs| set_expr_constrains_to(rhs, def_name, &defs_by_name, 0))
+            })
+        });
+        if leaked && let Some(mut te) = env.tagged_enums.remove(tname) {
+            for v in &mut te.variants {
+                for (_, ft) in &mut v.fields {
+                    *ft = widen_ranges(ft, &env);
+                }
+            }
+            env.tagged_enums.insert(tname.clone(), te);
         }
     }
     let sent_names: Vec<_> = env.sentinels.keys().cloned().collect();
@@ -1864,27 +1890,169 @@ fn try_render_const_int_expr(
     }
 }
 
-fn collect_checked_invariant_refs(
+struct UncondCheckedInvs<'a> {
+    /// Operator names unconditionally asserted by `.cfg` `INVARIANT`s (following only top-level
+    /// `/\` conjunctions, never inside `\/`, `=>`, `IF`, `~`, etc.).
+    inv_ops: HashSet<String>,
+    /// Named set definitions referenced in unconditional `v \in S` / `v \subseteq S` conjuncts.
+    set_refs: HashSet<String>,
+    /// For each state variable `v`, the RHS set expressions `S` from unconditional
+    /// `v \in S` / `v \subseteq S` conjuncts.
+    var_sets: HashMap<String, Vec<&'a Expr>>,
+}
+
+fn collect_uncond_checked_invariants<'a>(
     cfg: &TlcConfig,
-    defs_by_name: &HashMap<String, &OpDef>,
-) -> HashSet<String> {
-    let mut visited = HashSet::new();
+    defs_by_name: &HashMap<String, &'a OpDef>,
+    var_set: &HashSet<String>,
+) -> UncondCheckedInvs<'a> {
+    let mut out = UncondCheckedInvs {
+        inv_ops: HashSet::new(),
+        set_refs: HashSet::new(),
+        var_sets: HashMap::new(),
+    };
     let mut stack: Vec<String> = cfg.invariants.clone();
     while let Some(name) = stack.pop() {
-        if !visited.insert(name.clone()) {
+        if !out.inv_ops.insert(name.clone()) {
             continue;
         }
-        if let Some(def) = defs_by_name.get(name.as_str()) {
-            let mut refs = HashSet::new();
-            crate::action::free_idents(&def.body, &mut refs);
-            for r in refs {
-                if !visited.contains(&r) {
-                    stack.push(r);
+        let Some(def) = defs_by_name.get(name.as_str()) else {
+            continue;
+        };
+        if !def.params.is_empty() {
+            continue;
+        }
+        for c in split_conjuncts(&def.body) {
+            match &c.kind {
+                ExprKind::Ident(sub) => {
+                    if !out.inv_ops.contains(sub) {
+                        stack.push(sub.clone());
+                    }
                 }
+                ExprKind::Infix(InfixOp::In | InfixOp::SubsetEq, lhs, rhs) => {
+                    if let ExprKind::Ident(v) = &lhs.kind
+                        && var_set.contains(v)
+                    {
+                        out.var_sets.entry(v.clone()).or_default().push(rhs);
+                        let mut refs = HashSet::new();
+                        crate::action::free_idents(rhs, &mut refs);
+                        let mut rstack: Vec<String> = refs.into_iter().collect();
+                        while let Some(r) = rstack.pop() {
+                            if out.set_refs.insert(r.clone())
+                                && let Some(rd) = defs_by_name.get(r.as_str())
+                                && rd.params.is_empty()
+                            {
+                                let mut sub_refs = HashSet::new();
+                                crate::action::free_idents(&rd.body, &mut sub_refs);
+                                for sr in sub_refs {
+                                    if !out.set_refs.contains(&sr) {
+                                        rstack.push(sr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-    visited
+    out
+}
+
+/// True when `rhs` (from an unconditional `v \in rhs` / `v \subseteq rhs` checked invariant)
+/// constrains every element of `v` (through maps, sets, or sequences) to `target_def`.
+fn set_expr_constrains_to(
+    rhs: &Expr,
+    target_def: &str,
+    defs: &HashMap<String, &OpDef>,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    match &rhs.kind {
+        ExprKind::Ident(n) if n == target_def => true,
+        ExprKind::Ident(n) => defs
+            .get(n.as_str())
+            .filter(|d| !d.is_recursive && d.params.is_empty())
+            .is_some_and(|d| set_expr_constrains_to(&d.body, target_def, defs, depth + 1)),
+        ExprKind::FuncSet { codomain, .. } => {
+            set_expr_constrains_to(codomain, target_def, defs, depth + 1)
+        }
+        ExprKind::Prefix(PrefixOp::Powerset, inner) => {
+            set_expr_constrains_to(inner, target_def, defs, depth + 1)
+        }
+        ExprKind::Apply { callee, args }
+            if matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq") && args.len() == 1 =>
+        {
+            set_expr_constrains_to(&args[0], target_def, defs, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// True when `ty` references `Ty::TaggedEnum(target)` anywhere inside its structure.
+fn ty_mentions_tagged_enum(
+    ty: &Ty,
+    target: &str,
+    env: &TypeEnv,
+    seen: &mut HashSet<String>,
+) -> bool {
+    match ty {
+        Ty::TaggedEnum(n) => {
+            if n == target {
+                return true;
+            }
+            if !seen.insert(format!("te:{n}")) {
+                return false;
+            }
+            env.tagged_enums.get(n).is_some_and(|te| {
+                te.variants.iter().any(|v| {
+                    v.fields.iter().any(|(_, ft)| ty_mentions_tagged_enum(ft, target, env, seen))
+                })
+            })
+        }
+        Ty::Alias(a) => {
+            env.aliases.get(a).is_some_and(|inner| ty_mentions_tagged_enum(inner, target, env, seen))
+        }
+        Ty::Set(x) | Ty::Seq(x) | Ty::Option(x) => ty_mentions_tagged_enum(x, target, env, seen),
+        Ty::Map(k, v) => {
+            ty_mentions_tagged_enum(k, target, env, seen)
+                || ty_mentions_tagged_enum(v, target, env, seen)
+        }
+        Ty::Tuple(ts) => ts.iter().any(|t| ty_mentions_tagged_enum(t, target, env, seen)),
+        Ty::Struct(s) => {
+            if !seen.insert(format!("st:{s}")) {
+                return false;
+            }
+            env.structs.get(s).is_some_and(|sd| {
+                sd.fields.iter().any(|(_, ft)| ty_mentions_tagged_enum(ft, target, env, seen))
+            })
+        }
+        Ty::Sum(s) => {
+            if !seen.insert(format!("sum:{s}")) {
+                return false;
+            }
+            env.sums.get(s).is_some_and(|sd| {
+                sd.variants.iter().any(|(_, vt)| ty_mentions_tagged_enum(vt, target, env, seen))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Widen any integer range (or `Nat`, or alias to one) to `Int`, recursively through containers.
+fn widen_ranges(ty: &Ty, env: &TypeEnv) -> Ty {
+    match env.resolve_alias(ty) {
+        Ty::Range { .. } | Ty::Nat => Ty::Int,
+        Ty::Set(inner) => Ty::Set(Box::new(widen_ranges(&inner, env))),
+        Ty::Seq(inner) => Ty::Seq(Box::new(widen_ranges(&inner, env))),
+        Ty::Option(inner) => Ty::Option(Box::new(widen_ranges(&inner, env))),
+        Ty::Map(k, v) => Ty::Map(Box::new(widen_ranges(&k, env)), Box::new(widen_ranges(&v, env))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| widen_ranges(t, env)).collect()),
+        _ => ty.clone(),
+    }
 }
 
 fn discover_named_types(
@@ -1893,7 +2061,7 @@ fn discover_named_types(
     checked_inv_refs: &HashSet<String>,
     env: &mut TypeEnv,
     solver: &mut Solver,
-) {
+) -> Vec<(String, String)> {
     // First pass: ranges and closed string sets (enums), merging overlapping string sets into a
     // single unified unit Enum (e.g. `Direction = {"Up","Down"}` and
     // `ElevatorDirectionState = {"Up","Down","Stationary"}` -> one enum `ElevatorDirectionState`,
@@ -1986,6 +2154,7 @@ fn discover_named_types(
     // (like `Messages == P1aMessage \cup P1bMessage \cup ...`) as well as unions of record
     // literals and record-producing set maps (like `{Ack, Rel} \cup {Req(c) : c \in Clock}`).
     let mut tagged_arm_defs: HashSet<String> = HashSet::new();
+    let mut ext_tagged_enums: Vec<(String, String)> = Vec::new();
     for def in &module.defs {
         if !def.params.is_empty()
             || def.name.starts_with("MC")
@@ -2008,7 +2177,10 @@ fn discover_named_types(
         {
             let name = te.name.clone();
             env.tagged_enums.insert(name.clone(), te);
-            env.set_def_types.insert(def.name.clone(), Ty::TaggedEnum(name));
+            env.set_def_types.insert(def.name.clone(), Ty::TaggedEnum(name.clone()));
+            if used_ext {
+                ext_tagged_enums.push((name, def.name.clone()));
+            }
             tagged_arm_defs.extend(arm_names);
         }
     }
@@ -2033,6 +2205,7 @@ fn discover_named_types(
             env.set_def_types.insert(def.name.clone(), Ty::Struct(sname));
         }
     }
+    ext_tagged_enums
 }
 
 fn unfold_expr(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &TypeEnv) -> Expr {
@@ -2467,9 +2640,10 @@ fn type_from_set_expr(
             if let Some(r) = try_range_extend_cup(rhs, lhs, defs, env) {
                 return r;
             }
-            // Inline tagged record-set union (including record literals and record-producing maps)
+            // Inline tagged record-set union (pure `RecordSet` arms only; `SetLit`/`SetMap`
+            // normalization is gated on unconditionally checked invariants in `discover_named_types`).
             let mut inline_arm_names = Vec::new();
-            if let Some((normalized, _)) =
+            if let Some((normalized, false)) =
                 normalize_record_union_arms(expr, defs, env, &mut inline_arm_names)
             {
                 let arm_refs: Vec<&Expr> = normalized.iter().collect();
@@ -2642,7 +2816,8 @@ fn type_from_set_expr(
                     .collect();
                 let min = *ints.first().unwrap();
                 let max = *ints.last().unwrap();
-                if (max - min + 1) as usize == ints.len() {
+                let span = (max as i128) - (min as i128) + 1;
+                if span == ints.len() as i128 {
                     return Ty::Range { lo: min.to_string(), hi: max.to_string(), inclusive: true };
                 }
                 return Ty::Int;
@@ -3249,8 +3424,24 @@ fn infer_expr(
                         && var_set.contains(v)
                         && !locals.contains_key(v)
                     {
-                        let rich = type_from_set_expr(rhs, v, defs, env, solver);
-                        if !matches!(env.resolve_alias(&rich), Ty::Var(_) | Ty::Range { .. }) {
+                        let prev_structs: HashSet<String> = env.structs.keys().cloned().collect();
+                        let raw = type_from_set_expr(rhs, v, defs, env, solver);
+                        let new_structs: Vec<String> = env
+                            .structs
+                            .keys()
+                            .filter(|k| !prev_structs.contains(*k))
+                            .cloned()
+                            .collect();
+                        for sn in new_structs {
+                            if let Some(mut sd) = env.structs.remove(&sn) {
+                                for (_, ft) in &mut sd.fields {
+                                    *ft = widen_ranges(ft, env);
+                                }
+                                env.structs.insert(sn, sd);
+                            }
+                        }
+                        let rich = widen_ranges(&raw, env);
+                        if !matches!(rich, Ty::Var(_) | Ty::Int) {
                             let u = solver.unify(&lt, &rich);
                             env.vars.insert(v.clone(), u);
                             return Ty::Bool;

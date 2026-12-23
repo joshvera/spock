@@ -1361,3 +1361,131 @@ Spec == Init /\ [][Next]_inbox
         bad_report.outcome
     );
 }
+
+#[test]
+fn migrate_does_not_narrow_from_disjunctive_invariant_ref() {
+    let tla = r#"
+---- MODULE ConditionalInvRef ----
+EXTENDS Naturals
+Clock == 1..3
+Req(c) == [type |-> "req", clock |-> c]
+Ack == [type |-> "ack", clock |-> 0]
+Message == {Ack} \cup {Req(c) : c \in Clock}
+VARIABLES x, y
+vars == <<x, y>>
+TypeOK == x \in Message
+Inv == y = 0 \/ TypeOK
+Init == x = Req(5) /\ y = 0
+Next == UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT Inv\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(
+        report.outcome,
+        spock_engine::Outcome::Ok,
+        "valid init (y=0 satisfies Inv even though x=Req(5) violates TypeOK) must pass:\n{code}"
+    );
+    assert_eq!(report.distinct, 1, "{code}");
+    assert!(
+        !code.contains("type Message ="),
+        "disjunctive invariant ref must not unconditionally narrow Message:\n{code}"
+    );
+
+    // Negative control: when y = 1, `Inv` must fail because `TypeOK` is false for `x = Req(5)`.
+    let (bad_code, bad_report) = migrate_and_check(
+        &tla.replace("Init == x = Req(5) /\\ y = 0", "Init == x = Req(5) /\\ y = 1"),
+        cfg,
+    );
+    assert!(
+        matches!(bad_report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "when y=1, Inv must fail TypeOK: {:?}\n{bad_code}",
+        bad_report.outcome
+    );
+}
+
+#[test]
+fn migrate_does_not_leak_narrowed_union_payload_to_unconstrained_var() {
+    let tla = r#"
+---- MODULE SharedCtorUnconstrainedVar ----
+EXTENDS Naturals
+Clock == 1..3
+Req(c) == [type |-> "req", clock |-> c]
+Ack == [type |-> "ack", clock |-> 0]
+Message == {Ack} \cup {Req(c) : c \in Clock}
+VARIABLES x, y
+vars == <<x, y>>
+TypeOK == x \in Message
+Init == x = Req(1) /\ y = Req(5)
+Next == UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(
+        report.outcome,
+        spock_engine::Outcome::Ok,
+        "unconstrained variable y = Req(5) must not be rejected by x's TypeOK:\n{code}"
+    );
+    assert_eq!(report.distinct, 1, "{code}");
+    assert!(
+        code.contains("State::type_ok"),
+        "TypeOK must still be checked for x when Message payload is widened:\n{code}"
+    );
+
+    // Negative control: constrained `x = Req(5)` must still fail `TypeOK`.
+    let (bad_code, bad_report) = migrate_and_check(&tla.replace("x = Req(1)", "x = Req(5)"), cfg);
+    assert!(
+        matches!(bad_report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "constrained x = Req(5) must still fail TypeOK: {:?}\n{bad_code}",
+        bad_report.outcome
+    );
+}
+
+#[test]
+fn migrate_unchecked_guard_does_not_narrow_nested_range() {
+    let tla = r#"
+---- MODULE UncheckedNestedRange ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Guard == x \in [1..2 -> {1}]
+Init == x = [i \in 1..2 |-> 2] /\ y = 0
+Next == UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(
+        report.outcome,
+        spock_engine::Outcome::Ok,
+        "unchecked guard must not narrow nested map codomain to 1..=1:\n{code}"
+    );
+    assert_eq!(report.distinct, 1, "{code}");
+    assert!(
+        !code.contains("1..=1"),
+        "unchecked guard must not emit 1..=1 for x:\n{code}"
+    );
+}
+
+#[test]
+fn migrate_int_set_lit_extreme_values_does_not_overflow() {
+    let tla = r#"
+---- MODULE ExtremeIntSet ----
+EXTENDS Integers
+Big == {0, 9223372036854775807}
+VARIABLE x
+TypeOK == x \in Big
+Init == x = 0
+Next == x' = IF x = 0 THEN 9223372036854775807 ELSE 0
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 2, "{code}");
+}
