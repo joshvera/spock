@@ -219,8 +219,8 @@ describe('spock.leostera.dev worker', () => {
     }
 
     const v20Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.20'))!.text();
-    expect(v20Html).toContain('<h1 id="post-title">Check the promises between parts</h1>');
-    expect(idxHtml).toContain('but what if both break their promises at once?');
+    expect(v20Html).toContain('<h1 id="post-title">What if both sides break their promises?</h1>');
+    expect(idxHtml).toContain('Catch the moment your client and server both break their promises');
     expect(v20Html).not.toContain('\u0000SLOT');
     expect(v20Html).not.toContain('TLC refuses');
     for (const needle of [

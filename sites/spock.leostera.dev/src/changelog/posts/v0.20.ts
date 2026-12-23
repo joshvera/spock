@@ -7,9 +7,9 @@ export const V0_20: ReleasePost = {
   prevTag: 'v0.19.0',
   date: '2026-12-23',
   dateLabel: 'Dec. 23, 2026',
-  title: 'Check the promises between parts',
+  title: 'What if both sides break their promises?',
   summary:
-    'Your client and server depend on each other — but what if both break their promises at once? Spock 0.20.0 helps you catch it, match implementations to simpler designs with hidden proof variables, and check more confidently with nine soundness fixes.',
+    'Catch the moment your client and server both break their promises — and check that your implementation follows its design.',
   ogImage: 'https://spock.leostera.dev/og/v0.20.png',
   intro: [
     'A client promises to send valid requests, as long as the server replies correctly. The server promises to reply correctly, as long as the client sends valid requests. That sounds reasonable — until both break their promises at once, and each gets to blame the other.',
@@ -24,11 +24,11 @@ export const V0_20: ReleasePost = {
       blocks: [
         {
           kind: 'p',
-          text: 'Imagine two lights: one says the environment is keeping its promise, the other says your system is keeping its own. Both start green. A bug turns both red in the same step. Is “if the environment behaves, the system behaves” enough to catch it?',
+          text: 'Give the client (our environment) and the server (our system) a green light each. Green means it is keeping its promise. Both start green; a bug turns both red in the same step. Is “if the client behaves, the server behaves” enough to catch it?',
         },
         {
           kind: 'p',
-          text: 'Not with ordinary implication (`==>`). Once the environment’s promise is false, the implication no longer asks anything of the system. **`guarantees(environment, system)`** closes that escape hatch: the system must keep its promise through the step on which the environment first breaks its own.',
+          text: 'Not with ordinary implication (`==>`). Once the client’s promise is false, the implication no longer asks anything of the server. **`guarantees(environment, system)`** closes that escape hatch: the server must keep its promise through the step on which the client first breaks its own.',
         },
         {
           kind: 'code',
@@ -69,7 +69,7 @@ $ spock check promises.spock --model contract`,
         },
         {
           kind: 'p',
-          text: 'The first check passes. The second finds the transition from `(true, true)` to `(false, false)` and reports a counterexample. If the environment failed first and the system failed on a later step, this safety contract would allow it. The important difference is who broke the promise first.',
+          text: 'The first check passes. The second finds the transition from `(true, true)` to `(false, false)` and reports a counterexample. If the client failed first and the server failed on a later step, this safety contract would allow it. The important difference is who broke the promise first.',
         },
         {
           kind: 'p',
@@ -259,7 +259,7 @@ $ spock migrate handshake.spock --to tla -o Handshake_out.tla`,
       blocks: [
         {
           kind: 'p',
-          text: 'A big thank-you to **Josh Vera** ([@joshvera](https://github.com/joshvera)) for reporting nine careful soundness issues, **#81–#89**. All nine are fixed in 0.20.0. They address cases where an optimization, a variable’s scope, or an imported assumption could change what Spock checks:',
+          text: 'A big thank-you to **Josh Vera** ([@joshvera](https://github.com/joshvera)) for carefully reporting nine soundness issues, **#81–#89**. All nine are fixed in 0.20.0. They address cases where an optimization, a variable’s scope, or an imported assumption could change what Spock checks:',
         },
         {
           kind: 'bullets',
