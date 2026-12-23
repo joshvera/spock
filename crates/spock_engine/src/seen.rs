@@ -245,25 +245,33 @@ struct Arena {
     made: AtomicUsize,
 }
 
-/// Minimum table size in bytes to allocate directly via anonymous `mmap` on Unix.
+/// Minimum table size in bytes to allocate directly via anonymous `mmap` on non-wasm Unix.
 ///
 /// Smaller tables (e.g. unit tests) stay on the Rust heap; tables at or above 1 MiB (every
 /// non-wasm check's initial 8 MiB table and every grown table) are mapped directly from the OS
 /// and explicitly `munmap`ped on growth or drop so freed tables return to the OS immediately
 /// instead of lingering in the allocator's large cache.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_family = "wasm")))]
 const MMAP_MIN_BYTES: usize = 1 << 20;
+
+/// Computes `(len, byte_size)` for a slot table of `2^log2` `AtomicU64`s, enforcing Rust's
+/// `Layout::array` (`bytes <= isize::MAX`) precondition required by `slice::from_raw_parts`.
+fn checked_table_layout(log2: u32) -> Option<(usize, usize)> {
+    let len = 1usize.checked_shl(log2)?;
+    let layout = std::alloc::Layout::array::<AtomicU64>(len).ok()?;
+    Some((len, layout.size()))
+}
 
 /// Backing storage for the open-addressing slot table.
 ///
-/// On Unix, tables of at least [`MMAP_MIN_BYTES`] bytes are allocated with anonymous `mmap`
-/// (`MAP_PRIVATE | MAP_ANON`) and released with `munmap` on `Drop`. Smaller tables and non-Unix
-/// targets (including `wasm32`, RFD0011) use a standard boxed slice from [`zeroed_slots`].
+/// On non-wasm Unix, tables of at least [`MMAP_MIN_BYTES`] bytes are allocated with anonymous
+/// `mmap` (`MAP_PRIVATE | MAP_ANON`) and released with `munmap` on `Drop`. Smaller tables and
+/// non-Unix / `wasm` targets (RFD0011) use a standard boxed slice from [`zeroed_slots`].
 struct SlotTable {
     ptr: NonNull<AtomicU64>,
     len: usize,
     /// Non-zero byte length when backed by an anonymous `mmap`; zero when backed by `Box`.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_family = "wasm")))]
     mmap_bytes: usize,
 }
 
@@ -274,16 +282,13 @@ unsafe impl Sync for SlotTable {}
 
 impl SlotTable {
     fn zeroed(log2: u32) -> Self {
-        #[cfg(unix)]
-        {
-            let len = 1usize.checked_shl(log2).expect("seen-set table capacity overflow");
-            let bytes = len
-                .checked_mul(std::mem::size_of::<AtomicU64>())
-                .expect("seen-set table byte size overflow");
-            if bytes >= MMAP_MIN_BYTES {
-                return Self::mmap_zeroed(len, bytes);
-            }
+        let (len, bytes) = checked_table_layout(log2)
+            .unwrap_or_else(|| panic!("seen-set table size overflow for log2={log2}"));
+        #[cfg(all(unix, not(target_family = "wasm")))]
+        if bytes >= MMAP_MIN_BYTES {
+            return Self::mmap_zeroed(len, bytes);
         }
+        let _ = (len, bytes);
         Self::heap_zeroed(log2)
     }
 
@@ -297,15 +302,16 @@ impl SlotTable {
         SlotTable {
             ptr,
             len,
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_family = "wasm")))]
             mmap_bytes: 0,
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_family = "wasm")))]
     fn mmap_zeroed(len: usize, bytes: usize) -> Self {
         // SAFETY: anonymous private mapping with `addr = null`, `fd = -1`, `offset = 0`, and
-        // `bytes >= MMAP_MIN_BYTES > 0`. The kernel returns page-aligned zero-filled memory or
+        // `bytes >= MMAP_MIN_BYTES > 0` (and `bytes <= isize::MAX` verified by
+        // `checked_table_layout`). The kernel returns page-aligned zero-filled memory or
         // `MAP_FAILED`.
         let raw = unsafe {
             libc::mmap(
@@ -322,31 +328,30 @@ impl SlotTable {
             "out of memory for a table of {len} slots ({bytes} bytes via mmap): {}",
             std::io::Error::last_os_error()
         );
+        let ptr = NonNull::new(raw.cast::<AtomicU64>())
+            .expect("mmap returned null pointer for anonymous mapping");
         debug_assert_eq!(
-            (raw as usize) % std::mem::align_of::<AtomicU64>(),
+            (ptr.as_ptr() as usize) % std::mem::align_of::<AtomicU64>(),
             0,
             "mmap must be aligned for AtomicU64"
         );
-        // SAFETY: `raw` is not `MAP_FAILED`, so it is a valid non-null page-aligned mapping of
-        // `bytes` zeroed bytes; zero is a valid `AtomicU64`.
-        let ptr = unsafe { NonNull::new_unchecked(raw.cast::<AtomicU64>()) };
         SlotTable { ptr, len, mmap_bytes: bytes }
     }
 
     #[inline(always)]
     fn as_slice(&self) -> &[AtomicU64] {
-        // SAFETY: `self.ptr` points to `self.len` initialized `AtomicU64`s valid for the
-        // lifetime of `self`.
+        // SAFETY: `self.ptr` points to `self.len` initialized `AtomicU64`s (with byte length
+        // `<= isize::MAX` verified at construction) valid for the lifetime of `self`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     #[cfg(test)]
     fn is_mmap(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_family = "wasm")))]
         {
             self.mmap_bytes > 0
         }
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, not(target_family = "wasm"))))]
         {
             false
         }
@@ -355,16 +360,18 @@ impl SlotTable {
 
 impl Drop for SlotTable {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_family = "wasm")))]
         if self.mmap_bytes > 0 {
-            #[cfg(test)]
-            tests::UNMAPPED_BYTES.set(tests::UNMAPPED_BYTES.get() + self.mmap_bytes);
             // SAFETY: `self.ptr` and `self.mmap_bytes` came from `libc::mmap` in
             // `Self::mmap_zeroed`, and `self` uniquely owns the mapping.
             let rc = unsafe {
                 libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.mmap_bytes)
             };
             debug_assert_eq!(rc, 0, "munmap failed: {}", std::io::Error::last_os_error());
+            #[cfg(test)]
+            if rc == 0 {
+                tests::UNMAPPED_BYTES.set(tests::UNMAPPED_BYTES.get() + self.mmap_bytes);
+            }
             return;
         }
         // SAFETY: when not `mmap`-backed, `self.ptr` and `self.len` came from
@@ -680,7 +687,7 @@ mod tests {
         /// How many cells of their chunk tables this thread's seen sets read as they drop.
         pub(super) static READ: Cell<usize> = const { Cell::new(0) };
         /// Total bytes returned to the OS via `munmap` by `SlotTable::drop` on this thread.
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_family = "wasm")))]
         pub(super) static UNMAPPED_BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -874,7 +881,29 @@ mod tests {
         drop(table);
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn slot_table_layout_rejects_oversized_log2_without_allocating() {
+        // `AtomicU64` is 8 bytes (2^3). For `log2 = usize::BITS - 4`, `bytes = 2^(BITS - 1)`
+        // which exceeds `isize::MAX` (e.g. `log2 = 28` on 32-bit, `log2 = 60` on 64-bit).
+        let over_isize = usize::BITS - 4;
+        assert_eq!(checked_table_layout(over_isize), None);
+        assert_eq!(checked_table_layout(usize::BITS - 1), None);
+        assert_eq!(checked_table_layout(usize::BITS), None);
+        // One step below (`bytes = 2^(BITS - 2) <= isize::MAX`) is representable in `Layout`.
+        let max_valid = usize::BITS - 5;
+        assert_eq!(
+            checked_table_layout(max_valid),
+            Some((1usize << max_valid, (1usize << max_valid) * std::mem::size_of::<AtomicU64>()))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "seen-set table size overflow")]
+    fn slot_table_zeroed_panics_before_allocating_when_exceeding_isize_max() {
+        let _ = SlotTable::zeroed(usize::BITS - 4);
+    }
+
+    #[cfg(all(unix, not(target_family = "wasm")))]
     #[test]
     fn slot_table_uses_mmap_at_threshold_and_unmaps_on_grow_and_drop() {
         // 2^16 * 8 = 512 KiB (below 1 MiB threshold -> heap).

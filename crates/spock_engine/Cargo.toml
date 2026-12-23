@@ -27,7 +27,7 @@ cranelift-native = { workspace = true }
 corosensei = { workspace = true }
 
 # Anonymous mmap/munmap for large seen-set tables so freed tables return to the OS immediately.
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(all(unix, not(target_family = "wasm")))'.dependencies]
 libc = { workspace = true }
 
 [dev-dependencies]
