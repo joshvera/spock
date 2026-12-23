@@ -2407,7 +2407,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let dst = self.fresh(Word::bool(!exists));
                 let out = self.label();
                 let exists = *exists;
-                self.nest_unordered(binders, &[], scope, &mut |c, scope| {
+                let body_can_fail = self.hoist.can_fail(body);
+                self.nest_unordered(binders, body_can_fail, scope, &mut |c, scope| {
                     let b = c.expr(body, scope)?;
                     let skip = c.label();
                     // `all` goes on while its body holds, `any` while it doesn't.
@@ -2903,13 +2904,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.place(done);
                     return Ok(dst);
                 }
-                if self.is_closed_const_root(s) {
+                if self.is_closed_const_root(s) || self.hoist.can_fail(s) {
                     let sv = self.expr(s, scope)?;
                     return Ok(self.op2(Op2::In, x_reg, sv));
                 }
                 let dst = self.fresh(Word::bool(false));
                 let found = self.label();
-                self.nest_unordered(binders, &[], scope, &mut |c, scope| {
+                self.nest_unordered(binders, false, scope, &mut |c, scope| {
                     let skip = c.label();
                     if let Some(f) = filter {
                         let t = c.expr(f, scope)?;
@@ -3568,7 +3569,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
             })
         };
-        let term_expr = if is_rec_call(rhs) {
+        let is_right_rec = is_rec_call(rhs);
+        let term_expr = if is_right_rec {
             lhs.as_ref()
         } else if is_rec_call(lhs) {
             rhs.as_ref()
@@ -3590,18 +3592,51 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if !ok {
             return Ok(None);
         }
+        // Preserve evaluation order of fallible expressions:
+        // - `term <op> F(s - {x})` evaluates terms in ascending order before `base`; the loop
+        //   evaluates `base` first, so `base` must be infallible.
+        // - `F(s - {x}) <op> term` evaluates `base` then terms in descending order; the loop
+        //   runs in ascending order, so `term` must be infallible.
+        if is_right_rec {
+            if self.hoist.can_fail(base_expr) {
+                return Ok(None);
+            }
+        } else if self.hoist.can_fail(term_expr) {
+            return Ok(None);
+        }
         let mut sub = Scope::new(func.locals.len());
+        let mut arg_regs = Vec::with_capacity(args.len());
         let mut s_reg = 0;
         for (i, a) in args.iter().enumerate() {
             let r = self.expr(a, scope)?;
             if i == s_idx {
                 s_reg = r;
             }
+            arg_regs.push(r);
             sub.set(LocalId(i as u32), Bind::Reg(r));
         }
         let base_r = self.expr(base_expr.as_ref(), &mut sub)?;
         let acc = self.reg();
         self.emit(Inst::Move { dst: acc, src: base_r });
+
+        // For `Add`/`Mul`, track the saturating magnitude (`sum |t|` or `prod max(|t|, 1)`,
+        // base included). While it fits in `i64`, no evaluation order can overflow and the
+        // loop's result is exact; if it saturates (`-1`), fall back to the original `CallFn`.
+        let mag_guard = match op2 {
+            Op2::Add | Op2::Mul => {
+                let mag_op = if op2 == Op2::Add { Op2::AddMag } else { Op2::MulMag };
+                let init_w = Word::int(if op2 == Op2::Add { 0 } else { 1 });
+                let mag_init = self.konst(init_w);
+                let mag = self.op2(mag_op, mag_init, base_r);
+                let sentinel = self.konst(Word::int(-1));
+                let fallback = self.label();
+                let base_sat = self.op2(Op2::Eq, mag, sentinel);
+                self.emit(Inst::Test { cond: base_sat, when: true, to: fallback });
+                Some((mag_op, mag, sentinel, fallback))
+            }
+            _ => None,
+        };
+
         let it = self.code.iters;
         self.code.iters += 1;
         let s_dom = self.set_dom_of(args[s_idx].ty);
@@ -3613,10 +3648,26 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::IterNext { it, dst: elem, done });
         sub.set(*x_local, Bind::Reg(elem));
         let t = self.expr(term_expr, &mut sub)?;
+        if let Some((mag_op, mag, sentinel, fallback)) = mag_guard {
+            let next_mag = self.op2(mag_op, mag, t);
+            self.emit(Inst::Move { dst: mag, src: next_mag });
+            let sat = self.op2(Op2::Eq, mag, sentinel);
+            self.emit(Inst::Test { cond: sat, when: true, to: fallback });
+        }
         let next_acc = self.op2(op2, acc, t);
         self.emit(Inst::Move { dst: acc, src: next_acc });
         self.emit(Inst::Jump { to: top });
         self.place(done);
+        if let Some((_, _, _, fallback)) = mag_guard {
+            let end = self.label();
+            self.emit(Inst::Jump { to: end });
+            self.place(fallback);
+            let func_idx = self.function_index(f);
+            let start = self.code.args.len() as u32;
+            self.code.args.extend(arg_regs);
+            self.emit(Inst::CallFn { func: func_idx, args: start, dst: acc });
+            self.place(end);
+        }
         Ok(Some(acc))
     }
 
@@ -4427,7 +4478,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn nest_unordered(
         &mut self,
         binders: &[(LocalId, Domain)],
-        outer_locals: &[LocalId],
+        body_can_fail: bool,
         scope: &mut Scope,
         inner: &mut dyn FnMut(&mut Self, &mut Scope) -> R<()>,
     ) -> R<()> {
@@ -4448,7 +4499,6 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             });
             hit
         };
-        let _ = outer_locals;
         if rest.is_empty()
             && let Domain::Set(set) = domain
             && !self.is_closed_const_root(set)
@@ -4457,23 +4507,36 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             if let ExprKind::SetOf { binders: inner_binders, filter, value } = &set.kind
                 && inner_binders.len() == 1
             {
-                let mut inner_scope = scope.clone();
-                return self.nest_unordered(inner_binders, &[], &mut inner_scope, &mut |c, s| {
-                    let skip = c.label();
-                    if let Some(f) = filter {
-                        let t = c.expr(f, s)?;
-                        c.emit(Inst::Test { cond: t, when: false, to: skip });
-                    }
-                    let elem = c.expr(value, s)?;
-                    let mut outer_scope = scope.clone();
-                    outer_scope.set(*local, Bind::Reg(elem));
-                    c.active_quant_locals.push(*local);
-                    let r = inner(c, &mut outer_scope);
-                    c.active_quant_locals.pop();
-                    r?;
-                    c.place(skip);
-                    Ok(())
-                });
+                let (inner_local, inner_dom) = &inner_binders[0];
+                let is_identity = matches!(value.kind, ExprKind::Local(l) if l == *inner_local);
+                let can_fuse = !self.hoist.domain_can_fail(inner_dom)
+                    && filter.as_ref().is_none_or(|fl| !self.hoist.can_fail(fl))
+                    && !self.hoist.can_fail(value)
+                    && (!body_can_fail || is_identity);
+                if can_fuse {
+                    let mut inner_scope = scope.clone();
+                    return self.nest_unordered(
+                        inner_binders,
+                        body_can_fail,
+                        &mut inner_scope,
+                        &mut |c, s| {
+                            let skip = c.label();
+                            if let Some(f) = filter {
+                                let t = c.expr(f, s)?;
+                                c.emit(Inst::Test { cond: t, when: false, to: skip });
+                            }
+                            let elem = c.expr(value, s)?;
+                            let mut outer_scope = scope.clone();
+                            outer_scope.set(*local, Bind::Reg(elem));
+                            c.active_quant_locals.push(*local);
+                            let r = inner(c, &mut outer_scope);
+                            c.active_quant_locals.pop();
+                            r?;
+                            c.place(skip);
+                            Ok(())
+                        },
+                    );
+                }
             }
             if let ExprKind::Call(f, args) = &set.kind
                 && self.inlined < MAX_INLINED
@@ -4486,41 +4549,54 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         &func.body.kind
                     && inner_binders.len() == 1
                 {
-                    let mut fn_scope = Scope::new(func.locals.len());
-                    for (i, arg) in args.iter().enumerate() {
-                        let bind = self.bind_value(arg, scope)?;
-                        fn_scope.set(LocalId(i as u32), bind);
+                    let (inner_local, inner_dom) = &inner_binders[0];
+                    let is_identity =
+                        matches!(value.kind, ExprKind::Local(l) if l == *inner_local);
+                    let can_fuse = !self.hoist.domain_can_fail(inner_dom)
+                        && filter.as_ref().is_none_or(|fl| !self.hoist.can_fail(fl))
+                        && !self.hoist.can_fail(value)
+                        && (!body_can_fail || is_identity);
+                    if can_fuse {
+                        let mut fn_scope = Scope::new(func.locals.len());
+                        for (i, arg) in args.iter().enumerate() {
+                            let bind = self.bind_value(arg, scope)?;
+                            fn_scope.set(LocalId(i as u32), bind);
+                        }
+                        self.inlined += 1;
+                        let saved_active = std::mem::take(&mut self.active_quant_locals);
+                        let res = self.nest_unordered(
+                            inner_binders,
+                            body_can_fail,
+                            &mut fn_scope,
+                            &mut |c, s| {
+                                let skip = c.label();
+                                if let Some(fl) = filter {
+                                    let t = c.expr(fl, s)?;
+                                    c.emit(Inst::Test { cond: t, when: false, to: skip });
+                                }
+                                let elem = c.expr(value, s)?;
+                                let mut outer_scope = scope.clone();
+                                outer_scope.set(*local, Bind::Reg(elem));
+                                c.active_quant_locals = saved_active.clone();
+                                c.active_quant_locals.push(*local);
+                                let r = inner(c, &mut outer_scope);
+                                c.active_quant_locals.clear();
+                                r?;
+                                c.place(skip);
+                                Ok(())
+                            },
+                        );
+                        self.active_quant_locals = saved_active;
+                        self.inlined -= 1;
+                        return res;
                     }
-                    self.inlined += 1;
-                    let saved_active = std::mem::take(&mut self.active_quant_locals);
-                    let res =
-                        self.nest_unordered(inner_binders, &[], &mut fn_scope, &mut |c, s| {
-                            let skip = c.label();
-                            if let Some(fl) = filter {
-                                let t = c.expr(fl, s)?;
-                                c.emit(Inst::Test { cond: t, when: false, to: skip });
-                            }
-                            let elem = c.expr(value, s)?;
-                            let mut outer_scope = scope.clone();
-                            outer_scope.set(*local, Bind::Reg(elem));
-                            c.active_quant_locals = saved_active.clone();
-                            c.active_quant_locals.push(*local);
-                            let r = inner(c, &mut outer_scope);
-                            c.active_quant_locals.clear();
-                            r?;
-                            c.place(skip);
-                            Ok(())
-                        });
-                    self.active_quant_locals = saved_active;
-                    self.inlined -= 1;
-                    return res;
                 }
             }
         }
         self.each(domain, scope, |c, scope, elem| {
             scope.set(*local, Bind::Reg(elem));
             c.active_quant_locals.push(*local);
-            let r = c.nest_unordered(rest, &[], scope, inner);
+            let r = c.nest_unordered(rest, body_can_fail, scope, inner);
             c.active_quant_locals.pop();
             r
         })
@@ -5121,5 +5197,34 @@ mod tests {
         // Longer ranges, which may never be evaluated, aren't built when compiling.
         assert!(builds("s: 0..=4096"));
         assert!(builds("z: ((0..=4096) - {1}).len()"));
+    }
+
+    #[test]
+    fn sailfish_type_ok_still_fuses_children() {
+        let source = include_str!("../../../specs/sailfish.spock");
+        let program = spock_types::load("sailfish.spock", source, Some("three_nodes"))
+            .expect("sailfish loads");
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let compiled =
+            compile(&program, &[], &[], &mut heap, Backend::Vm).expect("sailfish compiles");
+        let type_ok = compiled
+            .invariants
+            .iter()
+            .find(|p| p.name == "State::type_ok")
+            .expect("State::type_ok present");
+        let start = compiled.code.labels[type_ok.entry.at.0 as usize] as usize;
+        let end = compiled.code.insts[start..]
+            .iter()
+            .position(|inst| matches!(inst, Inst::Ret))
+            .map(|off| start + off)
+            .expect("State::type_ok ends with Ret");
+        let builds_set = compiled.code.insts[start..end]
+            .iter()
+            .any(|inst| matches!(inst, Inst::BuildFinish { kind: Build::Set, .. }));
+        assert!(
+            !builds_set,
+            "State::type_ok must fuse children(self.dag(), v) without building a Set"
+        );
     }
 }

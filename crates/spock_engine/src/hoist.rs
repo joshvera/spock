@@ -228,9 +228,17 @@ impl<'p> Hoist<'p> {
         false
     }
 
+    /// Whether evaluating `d` can be an error.
+    pub(crate) fn domain_can_fail(&mut self, d: &Domain) -> bool {
+        match d {
+            Domain::Set(set) => self.can_fail(set),
+            Domain::Type(_) => false,
+        }
+    }
+
     /// Whether evaluating `e` can be an error. False only when no operation in it can fail,
     /// whatever the values.
-    fn can_fail(&mut self, e: &Expr) -> bool {
+    pub(crate) fn can_fail(&mut self, e: &Expr) -> bool {
         let mut fails = false;
         let mut calls = Vec::new();
         e.visit(&mut |e| {
