@@ -567,16 +567,17 @@ fn diff_comprehension_membership_count_and_extrema() {
 
 #[test]
 fn coi_projected_failure_replay_respects_explicit_rewrites_false() {
-    // `dead` is eliminated by COI during search (never read by `ok`), then restored by
-    // `replay_coi_trace` / `replay_projected_trace` on failure. Running with explicit
-    // `coi: true, rewrites: false` (opposite the process default) must agree with
-    // `coi: true, rewrites: true` and `coi: false, rewrites: false` across JIT and VM.
+    // `dead` is infallible (`!self.dead`) and unread by `ok`, so COI eliminates it during
+    // search and `replay_coi_trace` / `replay_projected_trace` restores it on failure.
+    // Running with explicit `coi: true, rewrites: false` (opposite the process default)
+    // must agree with `coi: true, rewrites: true` and `coi: false, rewrites: false` across
+    // JIT and VM.
     let source = r#"
-        struct State { x: Int, dead: Int }
+        struct State { x: Int, dead: Bool }
         impl State {
-            action init() -> State { State { x: 0, dead: 100 } }
+            action init() -> State { State { x: 0, dead: false } }
             action next(self) -> State {
-                Self { x: self.x + 1, dead: self.dead + 7 }
+                Self { x: self.x + 1, dead: !self.dead }
             }
             fn ok(self) -> Bool { self.x < 3 }
         }
@@ -587,6 +588,10 @@ fn coi_projected_failure_replay_respects_explicit_rewrites_false() {
         }
     "#;
     let program = load(source, "m");
+    let projected = spock_ir::coi::project_dead_fields(&program)
+        .expect("COI must project out the infallible dead field `dead`");
+    assert_eq!(projected.live_fields, vec![0], "only `x` (field 0) should remain live under COI");
+
     let coi_off_rewrites_off = Options {
         workers: 1,
         progress: false,
@@ -617,10 +622,10 @@ fn coi_projected_failure_replay_respects_explicit_rewrites_false() {
         };
         assert_eq!(name, "State::ok");
         assert_eq!(trace.len(), 4);
-        // Dead field `dead` must be genuinely replayed: 100, 107, 114, 121.
+        // Dead field `dead` must be genuinely replayed: false -> true -> false -> true.
         assert_eq!(
             trace.last().expect("trace").fields,
-            vec![Value::Int(3), Value::Int(121)]
+            vec![Value::Int(3), Value::Bool(true)]
         );
     }
 }
