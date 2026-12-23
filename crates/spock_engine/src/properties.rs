@@ -576,7 +576,7 @@ impl Build {
 }
 
 /// Moves every local `expr` names, bound or used, `by` places.
-fn shift(expr: &mut Expr, by: u32) {
+pub(crate) fn shift(expr: &mut Expr, by: u32) {
     let local = |local: &mut LocalId| local.0 += by;
     let binders = |binders: &mut Vec<(LocalId, Domain)>| {
         for (l, domain) in binders {
@@ -664,14 +664,14 @@ fn shift(expr: &mut Expr, by: u32) {
     }
 }
 
-fn shift_domain(domain: &mut Domain, by: u32) {
+pub(crate) fn shift_domain(domain: &mut Domain, by: u32) {
     match domain {
         Domain::Set(set) => shift(set, by),
         Domain::Type(_) => {}
     }
 }
 
-fn shift_pattern(pattern: &mut Pattern, by: u32) {
+pub(crate) fn shift_pattern(pattern: &mut Pattern, by: u32) {
     match pattern {
         Pattern::Bind(local) => local.0 += by,
         Pattern::Ctor(_, _, patterns)

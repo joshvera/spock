@@ -18,6 +18,7 @@ pub(crate) mod code;
 pub(crate) mod compile;
 pub mod cover;
 mod float;
+pub mod footprint;
 pub(crate) mod hoist;
 pub(crate) mod layout;
 pub(crate) mod live;

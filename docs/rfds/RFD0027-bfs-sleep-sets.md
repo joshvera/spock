@@ -1,7 +1,8 @@
 # RFD0027 - Per-slot footprints and exact BFS sleep sets
 
 - Feature Name: `bfs-sleep-sets`
-- Status: Draft, for cross-model review. Nothing here is implemented.
+- Status: Draft, for cross-model review. Phase 1's analysis is in `spock_engine::footprint`, value
+  bounds included; the search doesn't use it yet.
 - Author: Josh Vera
 - Start Date: 2026-12-23
 - Crates affected: `spock_engine`; `formal/TypedTLA`
@@ -464,8 +465,10 @@ real IR, or the preconditions that turn the feature off.
 
 ## Lean obligations
 
-These extend `formal/TypedTLA/TypedTLA/POR.lean`. None is proved yet; the argument above is on
-paper.
+These extend `formal/TypedTLA/TypedTLA/POR.lean`. Obligations 4 to 6 are proved there, for one
+search in frontier order: `sleep_covered` and `sleep_bfs_exact`, whose equal counts are 6. So is the
+constraint's half of 8, `sleep_constraint_writer_unsound`. The rest is on paper. In particular, that
+the barrier computes this search's masks with several workers is 7, and isn't proved.
 
 1. **`mayWrite_normalize`.** A system whose writes are may-writes satisfies `FieldMaskSystem` once
    `reads` includes `writes`, and `DisjointRW` is unchanged by adding them. Then
@@ -495,7 +498,8 @@ Each phase is separate, and off by default until its gate passes.
 
 1. **Footprints.** Unroll instances, prove one emission per gate, compute per-slot footprints, and
    print the plan in a debug dump. Nothing in the search changes. *Gate:* the checks below on every
-   port in `specs/`.
+   port in `specs/`. A model with fallible work before an empty choice is declined for now: there is
+   no ungated segment yet.
 2. **Sleep sets, any number of workers.** Gates in both backends, `Level`'s two arrays, the
    barrier pass, the opt-outs and `SPOCK_NO_SLEEP`. *Gate:* parity and speed, below.
 3. **Value bounds.** *Gate:* Philosophers7 skips about 81.7%, and the bounds hold on every
