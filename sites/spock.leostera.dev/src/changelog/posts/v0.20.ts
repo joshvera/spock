@@ -233,9 +233,9 @@ $ spock prove promises.spock --model contract`,
         {
           kind: 'code',
           lang: 'terminal',
-          caption: 'Move a TLA+ model into Spock and export it back',
-          code: `$ spock migrate Handshake.tla Handshake.cfg -o handshake.spock
-$ spock migrate handshake.spock --to tla -o Handshake_out.tla`,
+          caption: 'Export our contract to TLA+, then bring it back into Spock',
+          code: `$ spock migrate promises.spock --model contract --to tla -o Promises.tla
+$ spock migrate Promises.tla Promises.cfg -o promises_roundtrip.spock`,
         },
       ],
     },
