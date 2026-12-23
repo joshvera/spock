@@ -287,7 +287,7 @@ impl<'s> Shared<'s> {
         match &self.packer {
             Some(p) => {
                 buf.resize(self.compiled.vars, Word::FALSE);
-                p.unpack(raw, buf);
+                p.unpack(self.store, raw, buf);
                 buf.as_slice()
             }
             None => &raw[..self.compiled.vars],
@@ -304,7 +304,7 @@ impl<'s> Shared<'s> {
         match &self.packer {
             Some(p) => {
                 let mut out = vec![Word::FALSE; self.compiled.vars];
-                p.unpack(raw, &mut out);
+                p.unpack(self.store, raw, &mut out);
                 out
             }
             None => raw[..self.compiled.vars].to_vec(),
@@ -1543,7 +1543,7 @@ fn run(
     let vars = compiled.vars;
     let record = !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some();
     let packer = if !compiled.keyed() && !record {
-        StatePacker::new(program, &compiled.code.layout)
+        StatePacker::new(program, &compiled.code.layout, &store, &compiled.consts, workers + 1)
     } else {
         None
     };
@@ -2774,7 +2774,7 @@ fn find_initial<'c, 's>(
         let mut packed_init = Vec::new();
         let words = if let Some(p) = &shared.packer {
             packed_init.resize(p.packed_words, Word::FALSE);
-            p.pack(state, &mut packed_init);
+            p.pack(heap, state, &mut packed_init);
             as_u32(&packed_init)
         } else {
             as_u32(keys.entry(compiled, checks, heap, state)?)
@@ -2904,6 +2904,9 @@ impl Batch {
     #[inline]
     fn push(&mut self, at: u32, entry: &[Word], hash: u64) {
         debug_assert_eq!(entry.len(), self.width);
+        if self.found.is_empty() {
+            self.entries.clear();
+        }
         let len = entry.len();
         let cur = self.entries.len();
         if len <= 32 && cur + len <= self.entries.capacity() {
@@ -2925,14 +2928,22 @@ impl Batch {
     /// Packs `succ` directly into the next batch entry slot, computes its hash, and returns it
     /// (zero intermediate buffer copy, and `entries` stores only `packed_words` words).
     #[inline]
-    fn push_packed(&mut self, at: u32, packer: &StatePacker, succ: &[Word]) -> u64 {
+    fn push_packed(
+        &mut self,
+        heap: &mut Heap,
+        at: u32,
+        packer: &StatePacker,
+        succ: &[Word],
+    ) -> u64 {
         let len = self.width;
         debug_assert_eq!(len, packer.packed_words);
-        let cur = self.entries.len();
-        debug_assert!(cur + len <= self.entries.capacity());
-        self.entries.resize(cur + len, Word::FALSE);
+        let cur = self.found.len() * len;
+        // The words an earlier batch left are written over.
+        if self.entries.len() < cur + len {
+            self.entries.resize(cur + len, Word::FALSE);
+        }
         let dst = &mut self.entries[cur..cur + len];
-        packer.pack(succ, dst);
+        packer.pack(heap, succ, dst);
         let hash = hash::state_words(dst);
         self.found.push((at, hash));
         hash
@@ -2943,7 +2954,6 @@ impl Batch {
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
         self.found.clear();
     }
 }
@@ -3033,7 +3043,7 @@ impl<'s> Look<'_, '_, '_, 's> {
             match self.writer.insert(as_u32(packed_entry), hash, pos) {
                 Inserted::New(id) => {
                     self.found.new.push(id);
-                    packer.unpack(packed_entry, self.unpack_buf);
+                    packer.unpack(heap.store, packed_entry, self.unpack_buf);
                     let succ: &[Word] = self.unpack_buf;
                     let changed = changes(compiled, succ, Some(cur));
                     let checked = violated(self.checks, heap, compiled, succ, Some(cur), changed);
@@ -3072,15 +3082,22 @@ impl<'s> Look<'_, '_, '_, 's> {
         }
 
         // General packed path (with constraints / step constraints / step properties).
-        packer.unpack(packed_entry, self.unpack_buf);
+        let known = (!compiled.constraints.is_empty())
+            .then(|| seen.find(as_u32(packed_entry), hash))
+            .flatten();
+        // Most successors are seen, and the constraints let those in without reading them. So if
+        // no check reads the step, `succ` isn't read either, and is left as it was.
+        if known.is_none()
+            || !compiled.step_constraints.is_empty()
+            || !compiled.step_properties.is_empty()
+        {
+            packer.unpack(heap.store, packed_entry, self.unpack_buf);
+        }
         let succ: &[Word] = self.unpack_buf;
         let checks = &mut *self.checks;
         let mut changed_cache: Option<Fields> = None;
         let mut get_changed =
             || *changed_cache.get_or_insert_with(|| changes(compiled, succ, Some(cur)));
-        let known = (!compiled.constraints.is_empty())
-            .then(|| seen.find(as_u32(packed_entry), hash))
-            .flatten();
         let in_model = (known.is_some()
             || compiled.constraints.is_empty()
             || failing(checks, heap, &compiled.constraints, succ, None, get_changed())?.is_none())
@@ -3351,7 +3368,7 @@ fn expand_level<'s>(
                     let at = k as u32;
                     k += 1;
                     if let Some(packer) = &shared.packer {
-                        let hash = batch.push_packed(at, packer, succ);
+                        let hash = batch.push_packed(heap, at, packer, succ);
                         seen.prefetch(hash);
                     } else {
                         let entry = match look.keys.entry(compiled, look.checks, heap, succ) {
@@ -3410,7 +3427,7 @@ fn expand_level<'s>(
                     // Its slot starts loading now, and the batch looks it up after more
                     // successors are found.
                     if let Some(packer) = &shared.packer {
-                        let hash = batch.push_packed(at, packer, succ);
+                        let hash = batch.push_packed(heap, at, packer, succ);
                         seen.prefetch(hash);
                     } else {
                         let entry = match look.keys.entry(compiled, look.checks, heap, succ) {
@@ -3534,7 +3551,7 @@ fn try_por_ample<'s>(
             }
             let found_seen = if let Some(p) = &shared.packer {
                 let mut pack_buf = vec![Word::FALSE; p.packed_words];
-                p.pack(succ, &mut pack_buf);
+                p.pack(heap, succ, &mut pack_buf);
                 let h = hash::state_words(&pack_buf);
                 seen.find(as_u32(&pack_buf), h).is_some()
             } else {

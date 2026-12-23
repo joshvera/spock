@@ -75,7 +75,7 @@ impl Search<'_, '_> {
             let cur = unsafe { shared.read_state(source, &mut cur_buf) };
             let mut row = Row::default();
             self.walk
-                .run(&mut self.heap, &compiled.next, cur, &mut |_, successor, emitted| {
+                .run(&mut self.heap, &compiled.next, cur, &mut |heap, successor, emitted| {
                     budget = budget.checked_sub(1).ok_or_else(|| {
                         Error::new(format!("probability graph exceeds {MAX_OUTCOMES} outcomes"))
                     })?;
@@ -86,7 +86,7 @@ impl Search<'_, '_> {
                     let found = if compiled.vars == 0 {
                         Some(source)
                     } else if let Some(p) = &shared.packer {
-                        p.pack(successor, &mut pack_buf);
+                        p.pack(heap, successor, &mut pack_buf);
                         let words = as_u32(&pack_buf);
                         shared.seen.find(words, hash::words(words))
                     } else {
