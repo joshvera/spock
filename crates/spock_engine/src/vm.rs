@@ -806,20 +806,21 @@ impl<'c, 's> Vm<'c, 's> {
             }
             ma == mb
         };
-        let slots_eq_map = |store: &crate::store::Store, keys: &[Word], slots: &[Word], map: Word| {
-            let pairs = store.words(map);
-            let mut j = 0;
-            for (&k, &v) in keys.iter().zip(slots) {
-                if v == Word::ABSENT {
-                    continue;
+        let slots_eq_map =
+            |store: &crate::store::Store, keys: &[Word], slots: &[Word], map: Word| {
+                let pairs = store.words(map);
+                let mut j = 0;
+                for (&k, &v) in keys.iter().zip(slots) {
+                    if v == Word::ABSENT {
+                        continue;
+                    }
+                    if j + 2 > pairs.len() || pairs[j] != k || pairs[j + 1] != v {
+                        return false;
+                    }
+                    j += 2;
                 }
-                if j + 2 > pairs.len() || pairs[j] != k || pairs[j + 1] != v {
-                    return false;
-                }
-                j += 2;
-            }
-            j == pairs.len()
-        };
+                j == pairs.len()
+            };
 
         match (a, b) {
             (MapSrc::Slot(sa, fa), MapSrc::Slot(sb, fb)) => {

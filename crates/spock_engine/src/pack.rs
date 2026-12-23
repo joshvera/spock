@@ -1286,8 +1286,7 @@ mod tests {
                 assert_eq!(layout.slots, 21);
                 assert_eq!(packer.packed_words, 1);
 
-                let phase_ty =
-                    program.types.iter().position(|d| d.name == "Phase").unwrap() as u32;
+                let phase_ty = program.types.iter().position(|d| d.name == "Phase").unwrap() as u32;
                 let mut state = vec![Word::FALSE; layout.slots];
                 for i in 0..7 {
                     state[i] = Word::ctor(phase_ty, (i % 3) as u32);

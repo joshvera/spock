@@ -618,9 +618,14 @@ fn replay_coi_trace(
             if trace.is_empty() {
                 return;
             }
-            if let Some((replayed, new_ending)) =
-                replay_projected_trace(original, live_fields, trace, Some(ending), backend, rewrites)
-            {
+            if let Some((replayed, new_ending)) = replay_projected_trace(
+                original,
+                live_fields,
+                trace,
+                Some(ending),
+                backend,
+                rewrites,
+            ) {
                 *trace = replayed;
                 if let Some(e) = new_ending {
                     *ending = e;

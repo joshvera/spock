@@ -1214,7 +1214,8 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
             })
         });
         if leaked {
-            let _ = widen_ranges_in_env(&Ty::TaggedEnum(tname.clone()), &mut env, &mut widened_types);
+            let _ =
+                widen_ranges_in_env(&Ty::TaggedEnum(tname.clone()), &mut env, &mut widened_types);
         }
     }
     let sent_names: Vec<_> = env.sentinels.keys().cloned().collect();
@@ -2091,9 +2092,10 @@ fn ty_mentions_tagged_enum(
                 })
             })
         }
-        Ty::Alias(a) => {
-            env.aliases.get(a).is_some_and(|inner| ty_mentions_tagged_enum(inner, target, env, seen))
-        }
+        Ty::Alias(a) => env
+            .aliases
+            .get(a)
+            .is_some_and(|inner| ty_mentions_tagged_enum(inner, target, env, seen)),
         Ty::Set(x) | Ty::Seq(x) | Ty::Option(x) => ty_mentions_tagged_enum(x, target, env, seen),
         Ty::Map(k, v) => {
             ty_mentions_tagged_enum(k, target, env, seen)
@@ -2205,9 +2207,7 @@ fn widen_ranges_in_env(ty: &Ty, env: &mut TypeEnv, seen: &mut HashSet<String>) -
             Box::new(widen_ranges_in_env(&k, env, seen)),
             Box::new(widen_ranges_in_env(&v, env, seen)),
         ),
-        Ty::Tuple(ts) => {
-            Ty::Tuple(ts.iter().map(|t| widen_ranges_in_env(t, env, seen)).collect())
-        }
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| widen_ranges_in_env(t, env, seen)).collect()),
         Ty::Struct(s) => {
             if seen.insert(format!("st:{s}"))
                 && let Some(mut sd) = env.structs.remove(&s)
@@ -2364,9 +2364,7 @@ fn discover_named_types(
             continue;
         }
         let arm_refs: Vec<&Expr> = normalized.iter().collect();
-        if let Some(te) =
-            try_build_tagged_enum(&def.name, &arm_refs, defs_by_name, env, solver)
-        {
+        if let Some(te) = try_build_tagged_enum(&def.name, &arm_refs, defs_by_name, env, solver) {
             let name = te.name.clone();
             env.tagged_enums.insert(name.clone(), te);
             env.set_def_types.insert(def.name.clone(), Ty::TaggedEnum(name.clone()));

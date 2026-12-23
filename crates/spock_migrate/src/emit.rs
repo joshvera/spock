@@ -2228,12 +2228,12 @@ impl<'a> Emitter<'a> {
                 let mut param_strs: Vec<String> = Vec::new();
                 for v in &ordered_vars {
                     let base = self.var_names[v].clone();
-                    let mut pname =
-                        if !avoid_names.contains(&base) && !used_pnames.contains(&base) {
-                            base.clone()
-                        } else {
-                            format!("_s_{base}")
-                        };
+                    let mut pname = if !avoid_names.contains(&base) && !used_pnames.contains(&base)
+                    {
+                        base.clone()
+                    } else {
+                        format!("_s_{base}")
+                    };
                     let mut n = 2usize;
                     while avoid_names.contains(&pname) || !used_pnames.insert(pname.clone()) {
                         pname = format!("_s_{base}_{n}");
@@ -3979,10 +3979,8 @@ impl<'a> Emitter<'a> {
                     if let Some((hname, used_vars)) = self.init_state_helpers.get(name).cloned()
                         && used_vars.iter().all(|v| scope.state_var_locals.contains_key(v))
                     {
-                        let args: Vec<String> = used_vars
-                            .iter()
-                            .map(|v| scope.state_var_locals[v].clone())
-                            .collect();
+                        let args: Vec<String> =
+                            used_vars.iter().map(|v| scope.state_var_locals[v].clone()).collect();
                         return format!("{hname}({})", args.join(", "));
                     }
                     return format!("({})", self.emit_expr(&sub.body, scope, expected));
@@ -9873,7 +9871,10 @@ mod init_helper_unit_tests {
     fn expr_has_prime_deep_detects_prime_in_except_index_and_module_ref_detected() {
         let sp = Span::default();
         let primed_idx = Expr::new(
-            ExprKind::Postfix(PostfixOp::Prime, Box::new(Expr::new(ExprKind::Ident("i".into()), sp))),
+            ExprKind::Postfix(
+                PostfixOp::Prime,
+                Box::new(Expr::new(ExprKind::Ident("i".into()), sp)),
+            ),
             sp,
         );
         let except_with_primed_idx = Expr::new(
