@@ -15,7 +15,7 @@ use crate::{
     footprint::eval::Shape,
     layout::Layout,
     report::decode,
-    rt::Heap,
+    rt::{Error, Heap},
     store::Store,
     trace::encode,
     vm::Vm,
@@ -96,11 +96,12 @@ struct Successor {
     overflow: Option<Vec<Option<Word>>>,
 }
 
-/// What running some code did: the successors in order, repeats too, and then the error if any.
+/// What running some code did: the successors in order, repeats too, and then the error if any, with
+/// where it is: two may say the same of different places.
 #[derive(Clone, PartialEq)]
 struct Ran {
     out: Vec<Successor>,
-    error: Option<String>,
+    error: Option<Error>,
 }
 
 /// A model and each of its instances alone, compiled into one store.
@@ -178,7 +179,7 @@ fn drive<'s>(
         out.push(Successor { slots, overflow: emitted.overflow.map(<[_]>::to_vec) });
         Ok(out.len() < most)
     });
-    Ran { out, error: done.err().map(|err| err.message) }
+    Ran { out, error: done.err() }
 }
 
 impl Engine<'_, '_> {
@@ -193,10 +194,10 @@ impl Engine<'_, '_> {
     }
 
     /// Whether the constraints keep `s`.
-    fn kept(&mut self, s: &[Word]) -> Result<bool, String> {
+    fn kept(&mut self, s: &[Word]) -> Result<bool, Error> {
         for c in &self.model.constraints {
             let holds = self.vm.holds(&mut self.heap, &c.entry, s, None);
-            if !holds.map_err(|err| err.message)? {
+            if !holds.map_err(|err| err.context(&c.name))? {
                 return Ok(false);
             }
         }
@@ -208,13 +209,14 @@ impl Engine<'_, '_> {
     fn init(&mut self, most: usize) -> Result<(Vec<Vec<Word>>, usize), String> {
         let ran = drive(&mut self.vm, &mut self.heap, self.layout, &self.model.init, &[], most);
         if let Some(err) = ran.error {
-            return Err(format!("its `init` fails: {err}"));
+            return Err(format!("its `init` fails: {}", err.message));
         }
         let yielded = ran.out.len();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for s in ran.out {
-            if s.overflow.is_none() && self.kept(&s.slots)? && seen.insert(s.slots.clone()) {
+            let kept = s.overflow.is_none() && self.kept(&s.slots).map_err(|err| err.message)?;
+            if kept && seen.insert(s.slots.clone()) {
                 out.push(s.slots);
             }
         }
@@ -435,9 +437,14 @@ struct Search {
     /// The states expanded: all of them if the search finished.
     expanded: usize,
     /// Where an error, or a map that overflowed, stopped it: the parent, the instance, the error.
-    stopped: Option<(usize, usize, Option<String>)>,
+    stopped: Option<(usize, usize, Option<Error>)>,
     /// Whether it had all the initial states and expanded every state.
     finished: bool,
+}
+
+/// How many of the instances up to and including `c` are in `enabled`.
+fn emitted_by(enabled: u64, c: usize) -> u32 {
+    (enabled & (u64::MAX >> (63 - c))).count_ones()
 }
 
 /// A breadth-first search that expands `limit` states, with the sleep sets of `plan` if there is
@@ -490,7 +497,9 @@ fn search(
                 Ok(_) => {}
             }
         }
-        out.generated += u64::from(enabled.count_ones());
+        // A stop hides the instances after it, those asleep too.
+        let last = out.stopped.as_ref().map_or(63, |(_, c, _)| *c);
+        out.generated += u64::from(emitted_by(enabled, last));
         out.expanded += 1;
     }
     out.finished = yielded < limit && out.stopped.is_none() && out.expanded == out.order.len();
@@ -837,6 +846,87 @@ fn a_wrong_footprint_is_caught() {
     let mut silent = f();
     silent.instances.remove(3);
     caught(&p, &silent, "order: ");
+
+    // Two that fail with one message, in different places.
+    let p = load(
+        "struct State { z: Int }
+        impl State {
+            action init() -> State { State { z: 0 } }
+            action one(self) -> State { require 1 / self.z > 0; self }
+            action two(self) -> State { require 1 / self.z > 0; self }
+            action next(self) -> State { any { self.one(), self.two() } }
+        }
+        model m { init = State::init; next = State::next; }",
+    );
+    let mut f = analyze(&p, ValueBounds::FixedPoint).unwrap();
+    holds(&p, &f).unwrap();
+    let messages = on_engine(&p, &f, |e| {
+        let s = e.init(1).unwrap().0.remove(0);
+        [0, 1].map(|a| e.instance(a, &s).error.unwrap().message)
+    })
+    .unwrap();
+    assert_eq!(messages[0], messages[1]);
+    f.instances.swap(0, 1);
+    caught(&p, &f, "order: ");
+}
+
+#[test]
+fn a_search_that_stops_counts_no_later_sleeper() {
+    // After `go`, `a` sleeps after the instance that fails before it yields.
+    let before = load(
+        "struct State { a: Bool, go: Bool, z: Int }
+        impl State {
+            action init() -> State { State { a: false, go: false, z: 0 } }
+            action bad(self) -> State { require self.go; require 1 / self.z > 0; self }
+            action a(self) -> State { require !self.a; Self { ..self, a: true } }
+            action go(self) -> State { require !self.go; Self { ..self, go: true } }
+            action next(self) -> State { any { self.bad(), self.a(), self.go() } }
+        }
+        model m { init = State::init; next = State::next; }",
+    );
+    // After `go`, `a` sleeps before the instance whose successor the constraint fails on, and `b`
+    // after it. That successor counts, and so does `a`.
+    let after = load(
+        "struct State { a: Bool, b: Bool, go: Bool, z: Int }
+        impl State {
+            action init() -> State { State { a: false, b: false, go: false, z: 0 } }
+            action a(self) -> State { require !self.a; Self { ..self, a: true } }
+            action bad(self) -> State { require self.go; Self { ..self, z: 1 } }
+            action b(self) -> State { require !self.b; Self { ..self, b: true } }
+            action go(self) -> State { require !self.go; Self { ..self, go: true } }
+            action next(self) -> State { any { self.a(), self.bad(), self.b(), self.go() } }
+            fn fine(self) -> Bool { 1 / (1 - self.z) > 0 }
+        }
+        model m { init = State::init; next = State::next; constraints = [State::fine]; }",
+    );
+    for (p, sleepers, parent, generated) in [(before, 0b010, 2, 4), (after, 0b101, 3, 10)] {
+        let report = check_on(&p, &options(1000), Backend::Vm);
+        let Outcome::Error { message, span, .. } = report.outcome else {
+            panic!("{:?}", report.outcome)
+        };
+        assert_eq!(report.generated, generated);
+        let plan = sleep_plan(&p, ValueBounds::FixedPoint).unwrap();
+        let bad = at(&plan.footprints, "bad");
+        let go = at(&plan.footprints, "go");
+        assert_eq!(plan.can_sleep & !plan.dep[go] & sleepers, sleepers, "they sleep after `go`");
+        let (plain, with) = on_engine(&p, &plan.footprints, |e| {
+            (search(e, None, 1000).unwrap(), search(e, Some(&plan), 1000).unwrap())
+        })
+        .unwrap();
+        for found in [&plain, &with] {
+            let Some((at, c, Some(err))) = &found.stopped else { panic!("it doesn't stop") };
+            assert_eq!((*at, *c), (parent, bad));
+            // The engine says what it was doing, too.
+            assert!(message.ends_with(&err.message), "{message}, not {}", err.message);
+            assert_eq!(err.span, span);
+            let counts = (found.order.len() as u64, found.generated);
+            assert_eq!(counts, (report.distinct, generated));
+        }
+        assert!(plain == with);
+    }
+    assert_eq!(emitted_by(u64::MAX, 0), 1);
+    assert_eq!(emitted_by(u64::MAX, 63), 64);
+    assert_eq!(emitted_by(1 << 63, 62), 0);
 }
 
 #[test]
