@@ -120,6 +120,41 @@ model fair_mutex {
 }`,
   },
   {
+    id: 'assume-guarantee',
+    navLabel: 'Assume–guarantee & hiding',
+    tag: 'Compositional TLA+',
+    title: 'Check assume–guarantee contracts and hidden-state refinements',
+    leadHtml:
+      'For decades, TLA+ had <code>-+-&gt;</code> (while-plus assume–guarantee) and <code>\\EE</code> / <code>\\AA</code> (temporal hiding for history, stuttering, and prophecy variables) — and TLC refused to check any of them. Spock checks all three exactly, across both explicit-state search and native SMT.',
+    howHtml:
+      'Use <code>guarantees(F, G)</code> for sound circular assume–guarantee contracts where <code>G</code> must hold at least one step longer than <code>F</code>. Use <code>exists_var x: T { ... }</code> (with <code>after(x)</code> for the hidden variable’s next value), <code>forall_var x: T { ... }</code>, or first-class <code>refines = [abs via State::as_abs hiding guess: Val]</code> to verify prophecy and history refinements — including abstract liveness and fairness — without polluting your concrete <code>State</code>.',
+    file: 'prophecy_ag.spock',
+    code: `// Circular assume-guarantee (Abadi-Lamport -+->):
+fn mutual_contract() -> Temporal {
+    guarantees(env_c(), sys_c()) && guarantees(sys_c(), env_c())
+}
+
+// Prophecy refinement (Lamport \\EE) without auxiliary fields on State:
+fn prophecy_refines() -> Temporal {
+    exists_var guess: Val {
+        (fn(s: State) { s.out == None })
+            && always(fn(s: State, next: State) {
+                (s.out == None && next.out == Some(guess) && after(guess) == guess)
+                    || (next.out == s.out && after(guess) == guess)
+            })
+    }
+}
+
+model handshake_and_refinement {
+    type Val = {v1, v2, v3};
+    init = State::init;
+    next = State::next;
+    properties = [mutual_contract, prophecy_refines];
+    refines = [abs_choice via State::as_abs hiding guess: Val];
+}`,
+    note: 'Checked by spock check (CPU & WebAssembly, Phase 1 & Phase 2), spock prove, and --symbolic; 74 theorems (0 sorry) in TypedTLA/TemporalOps.lean.',
+  },
+  {
     id: 'past',
     navLabel: 'Past time',
     tag: 'History rules',
@@ -294,6 +329,18 @@ const LOGIC_MATRIX: readonly LogicRow[] = [
     lean: 'Temporal.lean, FairCycle.lean, Tableau.lean',
   },
   {
+    logic: 'Assume–guarantee (-+->)',
+    operators: 'guarantees(F, G)',
+    engines: 'check (CPU/WASM, Phase 1 & Phase 2), prove, --symbolic',
+    lean: 'TemporalOps.lean (74 theorems, 0 sorry)',
+  },
+  {
+    logic: 'Temporal hiding (\\EE / \\AA)',
+    operators: 'exists_var, forall_var, after(x), refines ... hiding',
+    engines: 'check (CPU/WASM, Phase 1 & Phase 2), prove, --symbolic',
+    lean: 'TemporalOps.lean (74 theorems, 0 sorry)',
+  },
+  {
     logic: 'Past time (LTL + Past)',
     operators: 'once, historically, since, prev_distinct',
     engines: 'check (CPU/WASM)',
@@ -319,9 +366,9 @@ const LOGIC_MATRIX: readonly LogicRow[] = [
   },
   {
     logic: 'Stuttering refinement',
-    operators: 'refines AbstractSpec via mapping',
-    engines: 'check (CPU/WASM), prove',
-    lean: 'Refinement.lean',
+    operators: 'refines AbstractSpec via mapping [hiding x: T]',
+    engines: 'check (CPU/WASM), prove, --symbolic',
+    lean: 'Refinement.lean, TemporalOps.lean',
   },
   {
     logic: 'Trace conformance',
@@ -373,7 +420,7 @@ export function featuresPage(): string {
     title: 'Features & Logics — spock',
     ogUrl: 'https://spock.leostera.dev/features',
     description:
-      'How Spock works, feature by feature — typed actions, LTL liveness, past time, step deadlines, branching recoverability, qualitative probability, inductive proofs, GPU search, and live trace conformance.',
+      'How Spock works, feature by feature — typed actions, LTL liveness, assume–guarantee (-+->), temporal hiding (\\EE/\\AA), past time, step deadlines, branching recoverability, qualitative probability, inductive proofs, GPU search, and live trace conformance.',
     body: [
       pageHero({
         id: 'features-title',

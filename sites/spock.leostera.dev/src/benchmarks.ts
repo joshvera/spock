@@ -9,25 +9,130 @@ import type {
   NumericBenchRow,
   SeriesPlot,
 } from '../../../bench/matrix-schema.ts';
+import exclusivesJson from '../../../bench/results/exclusives.json' with { type: 'json' };
 import matrixJson from '../../../bench/results/matrix.json' with { type: 'json' };
 import { pageBand, pageHead, pillBar } from './components.ts';
 import { esc } from './html.ts';
 import { pageShell } from './ui.ts';
 
+export type ExclusiveSupportStatus = 'supported' | 'rejected' | 'unsupported' | 'no_syntax';
+
+export interface ExclusiveSupportEntry {
+  supported: boolean;
+  status: ExclusiveSupportStatus;
+  note: string;
+}
+
+export interface ExclusiveCheckResult {
+  verdict: string;
+  passed: boolean;
+  distinct: number;
+  generated: number;
+  depth: number;
+  unchecked: string[];
+  medianMs: number;
+  minMs: number;
+  maxMs: number;
+  samplesMs: number[];
+}
+
+export interface ExclusiveProveResult {
+  verdict: string;
+  obligations: number;
+  proved: number;
+  failed: number;
+  unknown: number;
+  unchecked: string[];
+  medianMs: number;
+  minMs: number;
+  maxMs: number;
+  samplesMs: number[];
+}
+
+export interface ExclusiveSymbolicResult {
+  verdict: string;
+  depthChecked: number;
+  unchecked: string[];
+  medianMs: number;
+  minMs: number;
+  maxMs: number;
+  samplesMs: number[];
+}
+
+export interface ExclusiveTlcEmpirical {
+  tested: boolean;
+  status: string;
+  tlaPath: string;
+  cfgPath: string;
+  tlcVersion: string;
+  exitCode: number;
+  error: string;
+  wallMs: number;
+}
+
+export interface ExclusiveBenchmark {
+  id: string;
+  title: string;
+  category: string;
+  operator: string;
+  rfd: string;
+  description: string;
+  specPath: string;
+  model: string;
+  check: ExclusiveCheckResult;
+  prove?: ExclusiveProveResult;
+  symbolic?: ExclusiveSymbolicResult;
+  tlcEmpirical?: ExclusiveTlcEmpirical;
+  support: {
+    spock: ExclusiveSupportEntry;
+    tlc: ExclusiveSupportEntry;
+    apalache: ExclusiveSupportEntry;
+    quint: ExclusiveSupportEntry;
+    warpspec: ExclusiveSupportEntry;
+    everystate: ExclusiveSupportEntry;
+  };
+}
+
+export interface ExclusivesDataset {
+  schemaVersion: number;
+  generatedAt: string;
+  spockVersion: string;
+  spockBin: string;
+  tlcVersion: string;
+  repeats: number;
+  machine: {
+    os: string;
+    release: string;
+    arch: string;
+    cpu: string;
+    cpus: number;
+    ramBytes: number;
+  };
+  benchmarks: ExclusiveBenchmark[];
+}
+
 const MATRIX = matrixJson as unknown as BenchmarkMatrix;
+const EXCLUSIVES = exclusivesJson as unknown as ExclusivesDataset;
 
 export type { ArenaRow, CheckerMatrixGroup, CheckerMatrixRow, MatrixCell, NumericBenchRow };
 
 export const ARENA_ROWS: readonly ArenaRow[] = MATRIX.arenaRows;
 export const MATRIX_GROUPS: readonly CheckerMatrixGroup[] = MATRIX.matrixGroups;
+export const EXCLUSIVE_BENCHMARKS: readonly ExclusiveBenchmark[] = EXCLUSIVES.benchmarks;
 export const PROOF_ROWS: readonly CheckerMatrixRow[] = MATRIX.proofRows;
 export const NUMERIC_ROWS: readonly NumericBenchRow[] = MATRIX.numericRows;
 
 const REPO_BLOB = 'https://github.com/leostera/spock/blob/main/';
+const EXCLUSIVES_REPRO_CMD = 'bun bench/exclusives/run.ts --spock ./target/release/spock';
+
+function exclusiveSlug(id: string): string {
+  return `exclusive-${id.replaceAll('_', '-')}`;
+}
 
 const ALL_SLUGS = new Set<string>([
   ...ARENA_ROWS.map((r) => r.slug),
   ...MATRIX_GROUPS.flatMap((g) => g.rows.map((r) => r.slug)),
+  ...EXCLUSIVE_BENCHMARKS.map((b) => exclusiveSlug(b.id)),
   ...PROOF_ROWS.map((r) => r.slug),
   ...NUMERIC_ROWS.map((r) => r.slug),
 ]);
@@ -42,6 +147,11 @@ function fmtTime(secs: number): string {
   if (secs < 10) return `${secs.toFixed(2)} s`;
   if (secs < 100) return `${secs.toFixed(1)} s`;
   return `${Math.round(secs).toLocaleString('en-US')} s`;
+}
+
+function fmtMs(ms: number): string {
+  if (ms < 1000) return `${ms.toFixed(1)} ms`;
+  return `${(ms / 1000).toFixed(2)} s`;
 }
 
 function fmtRatio(ratio: number): string {
@@ -401,6 +511,253 @@ function renderCheckerMatrix(openSlug?: string): string {
   </section>`;
 }
 
+function exclusiveOperatorBadge(b: ExclusiveBenchmark): string {
+  switch (b.id) {
+    case 'guarantees_safety':
+    case 'guarantees_ltl':
+      return 'guarantees (-+->)';
+    case 'exists_var_prophecy':
+      return 'exists_var (\\EE)';
+    case 'exists_var_hiding_liveness':
+      return 'refines ... hiding';
+    case 'forall_var_liveness':
+      return 'forall_var (\\AA)';
+    case 'actors_request_reply':
+      return 'actor';
+    case 'past_time_monitor':
+      return 'once/since';
+    case 'ctl_branching_within':
+      return 'possibly/within';
+    case 'probabilistic_almost_surely':
+      return 'almost_surely';
+    default:
+      return b.operator;
+  }
+}
+
+function renderExclusiveCompetitorCell(
+  entry: ExclusiveSupportEntry,
+  tlcEmpirical?: ExclusiveTlcEmpirical,
+): string {
+  if (entry.status === 'rejected') {
+    const tip = tlcEmpirical ? `${tlcEmpirical.error} (exit ${tlcEmpirical.exitCode})` : entry.note;
+    const sub = tlcEmpirical ? `exit ${tlcEmpirical.exitCode}` : 'empirical';
+    return `<td class="umatrix-col-cell is-err" title="${esc(tip)}">
+      <span class="umatrix-cell-err">Rejected</span>
+      <span class="umatrix-cell-sub">${esc(sub)}</span>
+    </td>`;
+  }
+  return `<td class="umatrix-col-cell is-na" title="${esc(entry.note)}">
+    <span class="umatrix-cell-na">Unsupported</span>
+  </td>`;
+}
+
+function renderExclusiveDrawer(b: ExclusiveBenchmark, slug: string, open: boolean, machineLine: string): string {
+  const specFile = b.specPath.split('/').pop() ?? b.specPath;
+  const tlaFile = b.tlcEmpirical?.tlaPath.split('/').pop();
+
+  const facts: Array<{ label: string; value: string; good?: boolean }> = [
+    {
+      label: `Spock check (median / ${EXCLUSIVES.repeats} runs)`,
+      value: `${fmtMs(b.check.medianMs)} (${fmtMs(b.check.minMs)}–${fmtMs(b.check.maxMs)})`,
+      good: true,
+    },
+    {
+      label: 'State space',
+      value: `${b.check.distinct.toLocaleString('en-US')} distinct · ${b.check.generated.toLocaleString('en-US')} generated · depth ${b.check.depth}`,
+    },
+    b.prove
+      ? {
+          label: 'Inductive SMT prove',
+          value: `${b.prove.proved}/${b.prove.obligations} proved in ${fmtMs(b.prove.medianMs)}`,
+          good: true,
+        }
+      : b.symbolic
+        ? {
+            label: 'Bounded SMT (--symbolic)',
+            value: `depth ${b.symbolic.depthChecked} ok in ${fmtMs(b.symbolic.medianMs)}`,
+            good: true,
+          }
+        : {
+            label: `Operator (${b.rfd})`,
+            value: b.operator,
+          },
+    b.tlcEmpirical
+      ? {
+          label: 'TLC empirical result',
+          value: `Rejected (exit ${b.tlcEmpirical.exitCode} in ${fmtMs(b.tlcEmpirical.wallMs)})`,
+        }
+      : {
+          label: 'Other checkers',
+          value: 'Unsupported across TLC, Apalache, Quint, WarpSpec, Everystate',
+        },
+  ];
+
+  const factsHtml = facts
+    .map(
+      (f) => `<div class="umatrix-fact">
+        <span class="umatrix-fact-k">${esc(f.label)}</span>
+        <span class="umatrix-fact-v${f.good ? ' is-good' : ''}">${esc(f.value)}</span>
+      </div>`,
+    )
+    .join('');
+
+  const tlcBox = b.tlcEmpirical
+    ? `<div class="umatrix-viz-box">
+        <div class="umatrix-viz-head">
+          <span class="umatrix-viz-title">Empirical TLC rejection (${esc(b.tlcEmpirical.tlaPath)})</span>
+          <span class="umatrix-viz-legend">exit ${esc(String(b.tlcEmpirical.exitCode))} · ${esc(fmtMs(b.tlcEmpirical.wallMs))}</span>
+        </div>
+        <code class="umatrix-cmd">${esc(b.tlcEmpirical.error)}</code>
+        <div class="umatrix-viz-caption">Valid TLA+ syntax checked directly against TLC ${esc(b.tlcEmpirical.tlcVersion)}.</div>
+      </div>`
+    : '';
+
+  const supportItems: Array<[string, ExclusiveSupportEntry]> = [
+    ['Spock', b.support.spock],
+    ['TLC', b.support.tlc],
+    ['Apalache', b.support.apalache],
+    ['Quint', b.support.quint],
+    ['WarpSpec', b.support.warpspec],
+    ['Everystate', b.support.everystate],
+  ];
+
+  const supportBox = `<div class="umatrix-viz-box">
+    <div class="umatrix-viz-head">
+      <span class="umatrix-viz-title">Checker support breakdown</span>
+      <span class="umatrix-viz-legend">${esc(b.rfd)} · ${esc(b.model)}</span>
+    </div>
+    <div class="umatrix-facts">
+      ${supportItems
+        .map(
+          ([name, entry]) => `<div class="umatrix-fact">
+            <span class="umatrix-fact-k">${esc(name)}</span>
+            <span class="umatrix-fact-v${entry.supported ? ' is-good' : ''}">${esc(entry.note)}</span>
+          </div>`,
+        )
+        .join('')}
+    </div>
+  </div>`;
+
+  const vizHtml = tlcBox
+    ? `<div class="umatrix-viz-grid is-single">${tlcBox}${supportBox}</div>`
+    : `<div class="umatrix-viz-grid is-single">${supportBox}</div>`;
+
+  return `<tr class="umatrix-detail-row" data-detail-for="${esc(slug)}"${open ? '' : ' hidden'}>
+    <td colspan="7">
+      <div class="umatrix-card">
+        <div class="umatrix-card-top">
+          <p class="umatrix-summary">${esc(b.description)}</p>
+          <div class="umatrix-actions">
+            <a class="umatrix-btn umatrix-btn-primary" href="${esc(REPO_BLOB + b.specPath)}" target="_blank" rel="noopener">${esc(specFile)} ↗</a>
+            ${b.tlcEmpirical && tlaFile ? `<a class="umatrix-btn" href="${esc(REPO_BLOB + b.tlcEmpirical.tlaPath)}" target="_blank" rel="noopener">${esc(tlaFile)} ↗</a>` : ''}
+            <button type="button" class="umatrix-btn" data-copy-cmd="${esc(EXCLUSIVES_REPRO_CMD)}">Reproduce</button>
+            <button type="button" class="umatrix-btn" data-copy-link="/benchmarks/${esc(slug)}">Copy link</button>
+          </div>
+        </div>
+        <div class="umatrix-facts">${factsHtml}</div>
+        ${vizHtml}
+        <div class="umatrix-card-foot">
+          <span class="umatrix-env">${esc(machineLine)}</span>
+          <code class="umatrix-cmd">${esc(EXCLUSIVES_REPRO_CMD)}</code>
+        </div>
+      </div>
+    </td>
+  </tr>`;
+}
+
+function renderExclusiveRow(b: ExclusiveBenchmark, openSlug: string | undefined, machineLine: string): string {
+  const slug = exclusiveSlug(b.id);
+  const open = openSlug === slug;
+  const opBadge = exclusiveOperatorBadge(b);
+
+  const smtBadges: string[] = [];
+  if (b.prove) {
+    smtBadges.push(`prove: ${b.prove.proved}/${b.prove.obligations} in ${fmtMs(b.prove.medianMs)}`);
+  }
+  if (b.symbolic) {
+    smtBadges.push(`--symbolic: ${fmtMs(b.symbolic.medianMs)}`);
+  }
+  const smtHtml = smtBadges
+    .map((badge) => `<span class="umatrix-cell-sub">${esc(badge)}</span>`)
+    .join('');
+
+  return `<tr class="umatrix-row${open ? ' is-open' : ''}" id="bench-${esc(slug)}" data-bench-slug="${esc(slug)}" tabindex="0" aria-expanded="${open ? 'true' : 'false'}">
+    <td class="umatrix-col-name">
+      <span class="umatrix-badge">${esc(b.rfd)}</span>
+      <span class="umatrix-name-stack">
+        <span class="umatrix-name">${esc(b.title)}</span>
+        <span class="umatrix-sub"><code>${esc(opBadge)}</code> · ${esc(b.model)}</span>
+      </span>
+      <span class="umatrix-caret" aria-hidden="true"></span>
+    </td>
+    <td class="umatrix-col-cell is-best is-spock" title="${esc(b.support.spock.note)}">
+      <span class="umatrix-cell-val">✓ ${esc(fmtMs(b.check.medianMs))}</span>
+      <span class="umatrix-cell-sub">${esc(b.check.distinct.toLocaleString('en-US'))} distinct states</span>
+      ${smtHtml}
+    </td>
+    ${renderExclusiveCompetitorCell(b.support.tlc, b.tlcEmpirical)}
+    ${renderExclusiveCompetitorCell(b.support.apalache)}
+    ${renderExclusiveCompetitorCell(b.support.quint)}
+    ${renderExclusiveCompetitorCell(b.support.warpspec)}
+    ${renderExclusiveCompetitorCell(b.support.everystate)}
+  </tr>${renderExclusiveDrawer(b, slug, open, machineLine)}`;
+}
+
+function renderExclusivesSection(openSlug?: string): string {
+  const ramGb = Math.round(EXCLUSIVES.machine.ramBytes / 1024 ** 3);
+  const machineLine = `${EXCLUSIVES.spockVersion} · ${EXCLUSIVES.machine.cpu} (${EXCLUSIVES.machine.cpus} cores, ${ramGb} GB RAM)`;
+
+  const tlcRejected = EXCLUSIVE_BENCHMARKS.filter((b) => b.tlcEmpirical?.tested);
+  const beyondTla = EXCLUSIVE_BENCHMARKS.filter((b) => !b.tlcEmpirical?.tested);
+
+  const groups: Array<{ title: string; rows: readonly ExclusiveBenchmark[] }> = [
+    {
+      title: 'Valid TLA+ operators empirically rejected by TLC (-+->, \\EE, \\AA)',
+      rows: tlcRejected,
+    },
+    {
+      title: 'Native operators beyond TLA+ (actors, past-time LTL, CTL/within, MDP probability)',
+      rows: beyondTla,
+    },
+  ].filter((g) => g.rows.length > 0);
+
+  const body = groups
+    .map(
+      (g) =>
+        `<tr class="umatrix-group-row"><th colspan="7">${esc(g.title)}</th></tr>` +
+        g.rows.map((b) => renderExclusiveRow(b, openSlug, machineLine)).join(''),
+    )
+    .join('');
+
+  return `<section class="umatrix-section" id="exclusives" data-bench-panel="exclusives">
+    <div class="umatrix-section-head">
+      <h2>Beyond TLC: Operators Other Checkers Refuse</h2>
+      <p>9 Spock-exclusive benchmarks: valid TLA+ operators TLC empirically rejects (<code>-+-&gt;</code>, <code>\\EE</code>, <code>\\AA</code>) plus typed actors, past-time LTL, CTL branching/<code>within(k)</code>, and qualitative MDP probability. Click any row for empirical TLC errors, SMT timings, and repro commands.</p>
+    </div>
+    <div class="umatrix-wrap">
+      <table class="umatrix-table umatrix-table-checkers">
+        <thead>
+          <tr>
+            <th>Benchmark / Operator</th>
+            <th class="is-spock">Spock</th>
+            <th>TLC</th>
+            <th>Apalache</th>
+            <th>Quint</th>
+            <th>WarpSpec</th>
+            <th>Everystate</th>
+          </tr>
+        </thead>
+        <tbody>${body}</tbody>
+      </table>
+    </div>
+    <div class="umatrix-card-foot">
+      <span class="umatrix-env">${esc(machineLine)} · TLC ${esc(EXCLUSIVES.tlcVersion)} · median of ${EXCLUSIVES.repeats} runs</span>
+      <code class="umatrix-cmd">${esc(EXCLUSIVES_REPRO_CMD)}</code>
+    </div>
+  </section>`;
+}
+
 function renderProofsSection(openSlug?: string): string {
   const body = PROOF_ROWS.map((r) => renderMatrixRow(r, openSlug)).join('');
   return `<section class="umatrix-section" id="proofs" data-bench-panel="proofs">
@@ -506,7 +863,7 @@ export function benchmarksPage(openSlug?: string): string {
   const head = pageHead({
     id: 'bench-title',
     title: 'Benchmarks',
-    lede: `Spock v${esc(MATRIX.version)} vs. ttla, warpspec, manyan, everystate, TLC, Quint, Dafny, and CBMC. Click any row for live RSS memory, worker scaling, throughput, and repro commands.`,
+    lede: `Spock v${esc(MATRIX.version)} vs. ttla, warpspec, manyan, everystate, TLC, Apalache, Quint, Dafny, and CBMC. Click any row for live RSS memory, worker scaling, throughput, empirical TLC rejections, and repro commands.`,
   });
 
   const tabs = pillBar({
@@ -515,6 +872,7 @@ export function benchmarksPage(openSlug?: string): string {
       { label: 'All', active: true, dataAttr: 'data-bench-tab="all"' },
       { label: '158-Spec Arena', dataAttr: 'data-bench-tab="arena"' },
       { label: 'Model Checkers', dataAttr: 'data-bench-tab="checkers"' },
+      { label: 'Beyond TLC', dataAttr: 'data-bench-tab="exclusives"' },
       { label: 'Unbounded Proofs', dataAttr: 'data-bench-tab="proofs"' },
       { label: 'Numeric & GPU', dataAttr: 'data-bench-tab="numeric"' },
     ],
@@ -525,6 +883,7 @@ export function benchmarksPage(openSlug?: string): string {
     ${tabs}
     ${renderArenaTable(effectiveOpen)}
     ${renderCheckerMatrix(effectiveOpen)}
+    ${renderExclusivesSection(effectiveOpen)}
     ${renderProofsSection(effectiveOpen)}
     ${renderNumericSection(effectiveOpen)}`,
     { className: 'umatrix-page', attrs: 'data-benchmarks-root="1"' },

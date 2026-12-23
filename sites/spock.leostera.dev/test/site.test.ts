@@ -205,7 +205,7 @@ describe('spock.leostera.dev worker', () => {
     expect(idx?.headers.get('content-security-policy')).toContain("default-src 'none'");
     const idxHtml = await idx!.text();
     expect(idxHtml).toContain('<h1 id="changelog-title">Changelog</h1>');
-    for (const slug of ['v0.19', 'v0.18', 'v0.17', 'v0.16', 'v0.15', 'v0.14', 'v0.13']) {
+    for (const slug of ['v0.20', 'v0.19', 'v0.18', 'v0.17', 'v0.16', 'v0.15', 'v0.14', 'v0.13']) {
       expect(idxHtml).toContain(`id="${slug}"`);
       expect(idxHtml).toContain(`href="/changelog/${slug}"`);
       const postRes = handle(new Request(`https://spock.leostera.dev/changelog/${slug}`));
@@ -217,6 +217,26 @@ describe('spock.leostera.dev worker', () => {
       expect(handle(new Request(`https://spock.leostera.dev/changelog/${slug}/`))?.status).toBe(301);
       expect(handle(new Request(`https://spock.leostera.dev/changelog/${slug}.0`))?.status).toBe(301);
     }
+
+    const v20Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.20'))!.text();
+    expect(v20Html).toContain('<h1 id="post-title">Check the TLA+ operators TLC refuses</h1>');
+    for (const needle of [
+      'RFD0027',
+      'guarantees',
+      'exists_var',
+      'forall_var',
+      'after(',
+      'hiding',
+      '74 Lean 4 theorems',
+      'TypedTLA/TemporalOps.lean',
+      'Miyano–Hayashi',
+      'Kupferman–Vardi',
+      'Josh Vera',
+      'https://github.com/joshvera',
+      '#81–#89',
+      'i64::MIN',
+      'TypeOK',
+    ]) expect(v20Html).toContain(needle);
 
     const v19Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.19'))!.text();
     for (const needle of [
@@ -343,6 +363,25 @@ describe('spock.leostera.dev worker', () => {
     }
     expect(handle(new Request('https://spock.leostera.dev/compare/tlaplus'))?.status).toBe(301);
     expect(handle(new Request('https://spock.leostera.dev/compare/tlc'))?.status).toBe(301);
+
+    const tlaHtml = await handle(new Request('https://spock.leostera.dev/compare/tla'))!.text();
+    for (const needle of [
+      'guarantees',
+      '-+-&gt;',
+      'exists_var',
+      'forall_var',
+      'refines ... hiding',
+      'Apalache',
+      'WarpSpec',
+      'Everystate',
+      '74 Lean 4 theorems',
+      'TemporalOps.lean',
+    ]) expect(tlaHtml).toContain(needle);
+
+    const quintHtml = await handle(new Request('https://spock.leostera.dev/compare/quint'))!.text();
+    for (const needle of ['guarantees', 'exists_var', 'forall_var', '74 theorems', 'TemporalOps.lean']) {
+      expect(quintHtml).toContain(needle);
+    }
   });
 
   test('serves /research with strict CSP, companion papers, BibTeX, and Lean 4 index', async () => {
@@ -371,6 +410,12 @@ describe('spock.leostera.dev worker', () => {
     for (const token of [
       'wrapping_add',
       'weakly_fair',
+      'guarantees',
+      'exists_var',
+      'forall_var',
+      'hiding',
+      'TemporalOps.lean',
+      '74 theorems',
       'once',
       'within',
       'possibly',
@@ -387,6 +432,7 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('class="feat-section is-reversed" id="actions"');
     expect(html).toContain('<span class="feat-num">01</span>');
     expect(html).toContain('<span class="feat-num">10</span>');
+    expect(html).toContain('<span class="feat-num">11</span>');
     expect(handle(new Request('https://spock.leostera.dev/features/'))?.status).toBe(301);
     expect(handle(new Request('https://spock.leostera.dev/features', { method: 'POST' }))?.status).toBe(405);
   });
@@ -427,7 +473,7 @@ describe('spock.leostera.dev worker', () => {
   });
 
   test('all pages share consistent shell, prose column width, strict CSP, and defined CSS tokens', async () => {
-    const pages = ['/', '/learn', '/features', '/research', '/benchmarks', '/benchmarks/arena-158-auto', '/compare', '/changelog', '/changelog/v0.19', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16'];
+    const pages = ['/', '/learn', '/features', '/research', '/benchmarks', '/benchmarks/arena-158-auto', '/compare', '/changelog', '/changelog/v0.20', '/changelog/v0.19', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16'];
     for (const path of pages) {
       const res = handle(new Request(`https://spock.leostera.dev${path}`));
       expect(res?.status).toBe(200);
@@ -439,7 +485,7 @@ describe('spock.leostera.dev worker', () => {
       expect(html).toContain('href="/changelog"');
       expect(html).not.toMatch(/ style=/);
     }
-    for (const prosePath of ['/research', '/changelog', '/changelog/v0.19', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16']) {
+    for (const prosePath of ['/research', '/changelog', '/changelog/v0.20', '/changelog/v0.19', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16']) {
       const html = await handle(new Request(`https://spock.leostera.dev${prosePath}`))!.text();
       expect(html).toContain('class="container col-prose"');
     }
@@ -470,6 +516,7 @@ describe('spock.leostera.dev worker', () => {
       ['/compare/tla', ['<span class="k">VARIABLES</span>', '<span class="b">\\in</span>', '<span class="k">action</span>', '<span class="t">RMState</span>']],
       ['/compare/quint', ['<span class="k">action</span>', '<span class="t">Set</span>', '<span class="f">tmCommit</span>']],
       ['/compare/lemmascript', ['<span class="b">//@</span>', '<span class="k">requires</span>', '<span class="k">function</span>', '<span class="k">invariant</span>']],
+      ['/changelog/v0.20', ['<span class="f">guarantees</span>', '<span class="f">after</span>', '<span class="b">always</span>', '<span class="b">weakly_fair</span>', '<span class="k">via</span>']],
       ['/changelog/v0.19', ['<span class="k">actor</span>', '<span class="k">receive</span>', '<span class="k">send_all</span>']],
       ['/changelog/v0.17', ['<span class="k">struct</span>', '<span class="g">#', '<span class="t">Rational</span>']],
       ['/book/2-forks-in-the-road', ['<span class="k">action</span>', '<span class="k">require</span>', '<span class="t">DeskLamp</span>', '<span class="n">0</span>']],
