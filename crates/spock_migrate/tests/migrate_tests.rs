@@ -1142,3 +1142,33 @@ Spec == Init /\ [][Next]_msgs
     assert!(sp_code.contains("let init_state = State"), "{sp_code}");
     assert_eq!(sp_report.distinct, raw_sp_report.distinct, "{sp_code}");
 }
+
+#[test]
+fn migrate_init_post_guard_assign_never_shadows_existential_binder() {
+    // Regression: `\E X \in 1..3` normalizes to local `x`. Binding `x = 1` before `y = X` must
+    // allocate a collision-safe local (e.g. `x_`) and map `State { x: x_, y }` instead of
+    // shadowing the existential binder `x` and collapsing 3 initial states into 1.
+    let tla = r#"
+---- MODULE ExistsShadow ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Good == x > 0
+Init == \E X \in 1..3 : x = 1 /\ y = X /\ Good
+Next == UNCHANGED vars
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n";
+    let (opt_code, opt_report) = migrate_and_check(tla, cfg);
+    let raw_opts = MigrateOptions { optimize: false, ..MigrateOptions::default() };
+    let raw_out = migrate_str(tla, Some(cfg), &raw_opts).expect("raw migrate");
+    assert!(raw_out.typecheck_errors.is_empty(), "{:?}\n{}", raw_out.typecheck_errors, raw_out.code);
+    let raw_report = check_migrated(&raw_out.code);
+
+    assert_eq!(opt_report.outcome, spock_engine::Outcome::Ok, "{opt_code}");
+    assert!(!opt_code.contains("let init_state = State"), "{opt_code}");
+    assert_eq!(opt_report.distinct, 3, "{opt_code}");
+    assert_eq!(opt_report.distinct, raw_report.distinct, "{opt_code}");
+    assert_eq!(opt_report.generated, raw_report.generated, "{opt_code}");
+}

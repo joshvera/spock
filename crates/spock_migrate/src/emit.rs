@@ -1846,7 +1846,7 @@ impl<'a> Emitter<'a> {
         // evaluation point where `let init_state = State { ... }` would otherwise run) so we
         // preserve observable evaluation order/errors while avoiding interning `State` before
         // filtering. Only commit to the bindings if helper synthesis succeeds.
-        let mut post_bind_order: Vec<String> = Vec::new();
+        let mut post_bind_order: Vec<(String, String)> = Vec::new();
         let post_guard_scope = if !post_state_guards.is_empty() && self.opts.optimize {
             let mut planned_scope = scope.clone();
             let mut planned_bound: HashSet<String> = hoisted_assigns.clone();
@@ -1866,6 +1866,7 @@ impl<'a> Emitter<'a> {
                     if self.split_vars.contains_key(v)
                         || planned_bound.contains(v)
                         || !assigns.contains_key(v)
+                        || planned_scope.locals.contains_key(v)
                     {
                         continue;
                     }
@@ -1875,13 +1876,13 @@ impl<'a> Emitter<'a> {
                         .iter()
                         .all(|r| planned_bound.contains(r) || planned_scope.locals.contains_key(r))
                     {
-                        let sname = self.var_names[v].clone();
-                        planned_scope.locals.insert(v.clone(), sname);
+                        let local_name = fresh_local_name(v, &planned_scope);
+                        planned_scope.locals.insert(v.clone(), local_name.clone());
                         if let Some(t) = self.env.vars.get(v).cloned() {
                             planned_scope.local_tys.insert(v.clone(), t);
                         }
                         planned_bound.insert(v.clone());
-                        post_bind_order.push(v.clone());
+                        post_bind_order.push((v.clone(), local_name));
                         progressed = true;
                     }
                 }
@@ -1899,9 +1900,8 @@ impl<'a> Emitter<'a> {
         };
 
         if let Some(guard_scope) = post_guard_scope {
-            for v in &post_bind_order {
+            for (v, local_name) in &post_bind_order {
                 let rhs = &assigns[v];
-                let sname = self.var_names[v].clone();
                 let vty = self.env.vars.get(v).cloned();
                 let val_s = self.emit_expr(rhs, &scope, vty.as_ref());
                 let ty_ann = vty
@@ -1909,8 +1909,8 @@ impl<'a> Emitter<'a> {
                     .filter(|t| !matches!(t, Ty::Unknown(_)))
                     .map(|t| format!(": {}", t.render()))
                     .unwrap_or_default();
-                body_lines.push(format!("let {sname}{ty_ann} = {val_s};"));
-                scope.locals.insert(v.clone(), sname);
+                body_lines.push(format!("let {local_name}{ty_ann} = {val_s};"));
+                scope.locals.insert(v.clone(), local_name.clone());
                 if let Some(t) = vty {
                     scope.local_tys.insert(v.clone(), t);
                 }
@@ -1967,7 +1967,12 @@ impl<'a> Emitter<'a> {
             } else {
                 let sname = self.var_names[v].clone();
                 if hoisted_assigns.contains(v) {
-                    fields.push(sname);
+                    let local = scope.locals.get(v).cloned().unwrap_or_else(|| sname.clone());
+                    if local == sname {
+                        fields.push(sname);
+                    } else {
+                        fields.push(format!("{sname}: {local}"));
+                    }
                 } else if let Some(rhs) = assigns.get(v) {
                     let expected = self.env.vars.get(v);
                     let val = self.emit_expr(rhs, scope, expected);
