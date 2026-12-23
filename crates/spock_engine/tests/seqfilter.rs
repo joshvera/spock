@@ -569,6 +569,52 @@ model m {{
     let ok_report = check_both(&ok_prog);
     assert_eq!(ok_report.outcome, Outcome::Ok);
     assert_eq!(ok_report.distinct, 6);
+
+    // Parameter referenced only in an untaken branch (`if true { 2 } else { n }`) must still
+    // preserve eager call-site division by zero on both JIT and VM backends.
+    let untaken_branch_src = r#"
+fn _seqs_upto_0(elems: Set<Int>, k: Int) -> Set<Seq<Int>> {
+    if k <= 0 {
+        {[]}
+    } else {
+        let prev = _seqs_upto_0(elems, k - 1);
+        prev | {s.push(x) for s in prev, x in elems}
+    }
+}
+
+fn gen(n: Int) -> Set<Seq<Int>> {
+    _seqs_upto_0({1, 2}, if true { 2 } else { n })
+}
+
+struct State { seq: Seq<Int> }
+
+impl State {
+    action init() -> State {
+        let seq = one_of({
+            ss for ss in gen(1 / 0)
+            if all i in 1..=ss.len(), j in 1..=ss.len() { i < j ==> ss[i - 1] <= ss[j - 1] }
+        });
+        State { seq }
+    }
+    action next(self) -> State { self }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+}
+"#;
+    let untaken_prog = load(untaken_branch_src, "m");
+    assert!(
+        seqfilter::rewrite(&untaken_prog).is_none(),
+        "wrapper with potentially failing arg in untaken branch must be declined"
+    );
+    let untaken_report = check_both(&untaken_prog);
+    assert!(
+        matches!(untaken_report.outcome, Outcome::Error { ref message, .. } if message.contains("division by zero")),
+        "expected division by zero error, got {:?}",
+        untaken_report.outcome
+    );
 }
 
 #[test]

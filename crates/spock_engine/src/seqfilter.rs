@@ -870,26 +870,22 @@ fn is_seqs_upto_fn(program: &Program, fn_id: FnId) -> bool {
 
 /// Substitutes parameter locals `LocalId(0..args.len())` with `args` in `expr`.
 ///
-/// Enforces two safety invariants:
-/// 1. Bounds total cloned AST nodes by `budget` before cloning repeated parameter occurrences,
+/// Enforces three safety invariants:
+/// 1. Requires every actual argument to be provably infallible up front so eager call-site
+///    errors (e.g., `gen(1 / 0)` where the parameter is unused or only in an untaken branch)
+///    are never erased by substitution.
+/// 2. Bounds total cloned AST nodes by `budget` before cloning repeated parameter occurrences,
 ///    preventing exponential AST blowup in chained wrappers.
-/// 2. Requires every unused (eliminated) argument to be provably infallible so eager call-site
-///    errors (e.g., `gen(1 / 0)`) are never erased.
 /// 3. Declines if `expr` shadows any parameter local.
 fn subst_params(expr: &Expr, args: &[Expr], budget: &mut usize) -> Option<Expr> {
-    let n = args.len();
-    let arg_sizes: Vec<Option<usize>> = args.iter().map(|a| count_nodes(a, *budget)).collect();
-    let mut used = vec![false; n];
-    let out = subst_clone(expr, args, &arg_sizes, &mut used, budget)?;
-    for (i, &was_used) in used.iter().enumerate() {
-        if !was_used {
-            let mut check_budget = MAX_SUBST_NODES;
-            if !is_infallible_unused_arg(&args[i], &mut check_budget) {
-                return None;
-            }
+    for arg in args {
+        let mut check_budget = MAX_SUBST_NODES;
+        if !is_infallible_arg(arg, &mut check_budget) {
+            return None;
         }
     }
-    Some(out)
+    let arg_sizes: Vec<Option<usize>> = args.iter().map(|a| count_nodes(a, *budget)).collect();
+    subst_clone(expr, args, &arg_sizes, budget)
 }
 
 /// Counts AST nodes in `expr`, returning `None` immediately if the count exceeds `limit`.
@@ -908,7 +904,7 @@ fn count_nodes(expr: &Expr, limit: usize) -> Option<usize> {
 }
 
 /// Returns `true` only if evaluating `e` is guaranteed not to raise a runtime error.
-fn is_infallible_unused_arg(e: &Expr, budget: &mut usize) -> bool {
+fn is_infallible_arg(e: &Expr, budget: &mut usize) -> bool {
     if *budget == 0 {
         return false;
     }
@@ -926,12 +922,12 @@ fn is_infallible_unused_arg(e: &Expr, budget: &mut usize) -> bool {
         | ExprKind::Str(_) => true,
         ExprKind::Field(inner, _)
         | ExprKind::Component(inner, _)
-        | ExprKind::Unary(UnOp::Not, inner) => is_infallible_unused_arg(inner, budget),
+        | ExprKind::Unary(UnOp::Not, inner) => is_infallible_arg(inner, budget),
         ExprKind::Struct(_, xs)
         | ExprKind::Ctor(_, _, xs)
         | ExprKind::Tuple(xs)
         | ExprKind::Set(xs)
-        | ExprKind::Seq(xs) => xs.iter().all(|x| is_infallible_unused_arg(x, budget)),
+        | ExprKind::Seq(xs) => xs.iter().all(|x| is_infallible_arg(x, budget)),
         _ => false,
     }
 }
@@ -940,7 +936,6 @@ fn subst_clone(
     expr: &Expr,
     args: &[Expr],
     arg_sizes: &[Option<usize>],
-    used: &mut [bool],
     budget: &mut usize,
 ) -> Option<Expr> {
     let n = args.len() as u32;
@@ -948,7 +943,6 @@ fn subst_clone(
 
     if let ExprKind::Local(l) = expr.kind && is_param(l) {
         let idx = l.index();
-        used[idx] = true;
         let size = arg_sizes[idx]?;
         if size > *budget {
             return None;
@@ -974,55 +968,53 @@ fn subst_clone(
         ExprKind::Char(c) => ExprKind::Char(*c),
         ExprKind::Str(s) => ExprKind::Str(s.clone()),
         ExprKind::Field(e, f) => {
-            ExprKind::Field(Box::new(subst_clone(e, args, arg_sizes, used, budget)?), *f)
+            ExprKind::Field(Box::new(subst_clone(e, args, arg_sizes, budget)?), *f)
         }
         ExprKind::Component(e, c) => {
-            ExprKind::Component(Box::new(subst_clone(e, args, arg_sizes, used, budget)?), *c)
+            ExprKind::Component(Box::new(subst_clone(e, args, arg_sizes, budget)?), *c)
         }
         ExprKind::Unary(op, e) => {
-            ExprKind::Unary(*op, Box::new(subst_clone(e, args, arg_sizes, used, budget)?))
+            ExprKind::Unary(*op, Box::new(subst_clone(e, args, arg_sizes, budget)?))
         }
         ExprKind::Index(a, b) => ExprKind::Index(
-            Box::new(subst_clone(a, args, arg_sizes, used, budget)?),
-            Box::new(subst_clone(b, args, arg_sizes, used, budget)?),
+            Box::new(subst_clone(a, args, arg_sizes, budget)?),
+            Box::new(subst_clone(b, args, arg_sizes, budget)?),
         ),
         ExprKind::Binary(op, a, b) => ExprKind::Binary(
             *op,
-            Box::new(subst_clone(a, args, arg_sizes, used, budget)?),
-            Box::new(subst_clone(b, args, arg_sizes, used, budget)?),
+            Box::new(subst_clone(a, args, arg_sizes, budget)?),
+            Box::new(subst_clone(b, args, arg_sizes, budget)?),
         ),
         ExprKind::Builtin(b, xs) => {
-            ExprKind::Builtin(*b, subst_slice(xs, args, arg_sizes, used, budget)?)
+            ExprKind::Builtin(*b, subst_slice(xs, args, arg_sizes, budget)?)
         }
-        ExprKind::Call(f, xs) => {
-            ExprKind::Call(*f, subst_slice(xs, args, arg_sizes, used, budget)?)
-        }
+        ExprKind::Call(f, xs) => ExprKind::Call(*f, subst_slice(xs, args, arg_sizes, budget)?),
         ExprKind::Struct(s, xs) => {
-            ExprKind::Struct(*s, subst_slice(xs, args, arg_sizes, used, budget)?)
+            ExprKind::Struct(*s, subst_slice(xs, args, arg_sizes, budget)?)
         }
         ExprKind::Ctor(e, v, xs) => {
-            ExprKind::Ctor(*e, *v, subst_slice(xs, args, arg_sizes, used, budget)?)
+            ExprKind::Ctor(*e, *v, subst_slice(xs, args, arg_sizes, budget)?)
         }
-        ExprKind::Tuple(xs) => ExprKind::Tuple(subst_slice(xs, args, arg_sizes, used, budget)?),
-        ExprKind::Set(xs) => ExprKind::Set(subst_slice(xs, args, arg_sizes, used, budget)?),
-        ExprKind::Seq(xs) => ExprKind::Seq(subst_slice(xs, args, arg_sizes, used, budget)?),
+        ExprKind::Tuple(xs) => ExprKind::Tuple(subst_slice(xs, args, arg_sizes, budget)?),
+        ExprKind::Set(xs) => ExprKind::Set(subst_slice(xs, args, arg_sizes, budget)?),
+        ExprKind::Seq(xs) => ExprKind::Seq(subst_slice(xs, args, arg_sizes, budget)?),
         ExprKind::Enabled(a, xs) => {
-            ExprKind::Enabled(*a, subst_slice(xs, args, arg_sizes, used, budget)?)
+            ExprKind::Enabled(*a, subst_slice(xs, args, arg_sizes, budget)?)
         }
         ExprKind::Map(pairs) => {
             let mut out = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
                 out.push((
-                    subst_clone(k, args, arg_sizes, used, budget)?,
-                    subst_clone(v, args, arg_sizes, used, budget)?,
+                    subst_clone(k, args, arg_sizes, budget)?,
+                    subst_clone(v, args, arg_sizes, budget)?,
                 ));
             }
             ExprKind::Map(out)
         }
         ExprKind::If { cond, then, otherwise } => ExprKind::If {
-            cond: Box::new(subst_clone(cond, args, arg_sizes, used, budget)?),
-            then: Box::new(subst_clone(then, args, arg_sizes, used, budget)?),
-            otherwise: Box::new(subst_clone(otherwise, args, arg_sizes, used, budget)?),
+            cond: Box::new(subst_clone(cond, args, arg_sizes, budget)?),
+            then: Box::new(subst_clone(then, args, arg_sizes, budget)?),
+            otherwise: Box::new(subst_clone(otherwise, args, arg_sizes, budget)?),
         },
         ExprKind::Match { .. } | ExprKind::Update { .. } => return None,
         ExprKind::Let { local, value, body } => {
@@ -1031,8 +1023,8 @@ fn subst_clone(
             }
             ExprKind::Let {
                 local: *local,
-                value: Box::new(subst_clone(value, args, arg_sizes, used, budget)?),
-                body: Box::new(subst_clone(body, args, arg_sizes, used, budget)?),
+                value: Box::new(subst_clone(value, args, arg_sizes, budget)?),
+                body: Box::new(subst_clone(body, args, arg_sizes, budget)?),
             }
         }
         ExprKind::Quant { exists, binders, body } => {
@@ -1042,7 +1034,7 @@ fn subst_clone(
                     return None;
                 }
                 let new_dom = match dom {
-                    Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, used, budget)?),
+                    Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, budget)?),
                     Domain::Type(t) => Domain::Type(*t),
                 };
                 out_binders.push((*l, new_dom));
@@ -1050,7 +1042,7 @@ fn subst_clone(
             ExprKind::Quant {
                 exists: *exists,
                 binders: out_binders,
-                body: Box::new(subst_clone(body, args, arg_sizes, used, budget)?),
+                body: Box::new(subst_clone(body, args, arg_sizes, budget)?),
             }
         }
         ExprKind::Choose { local, domain, body } => {
@@ -1058,13 +1050,13 @@ fn subst_clone(
                 return None;
             }
             let new_dom = match domain.as_ref() {
-                Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, used, budget)?),
+                Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, budget)?),
                 Domain::Type(t) => Domain::Type(*t),
             };
             ExprKind::Choose {
                 local: *local,
                 domain: Box::new(new_dom),
-                body: Box::new(subst_clone(body, args, arg_sizes, used, budget)?),
+                body: Box::new(subst_clone(body, args, arg_sizes, budget)?),
             }
         }
         ExprKind::MapOf { local, domain, value } => {
@@ -1072,13 +1064,13 @@ fn subst_clone(
                 return None;
             }
             let new_dom = match domain.as_ref() {
-                Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, used, budget)?),
+                Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, budget)?),
                 Domain::Type(t) => Domain::Type(*t),
             };
             ExprKind::MapOf {
                 local: *local,
                 domain: Box::new(new_dom),
-                value: Box::new(subst_clone(value, args, arg_sizes, used, budget)?),
+                value: Box::new(subst_clone(value, args, arg_sizes, budget)?),
             }
         }
         ExprKind::SetOf { binders, filter, value } => {
@@ -1088,19 +1080,19 @@ fn subst_clone(
                     return None;
                 }
                 let new_dom = match dom {
-                    Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, used, budget)?),
+                    Domain::Set(s) => Domain::Set(subst_clone(s, args, arg_sizes, budget)?),
                     Domain::Type(t) => Domain::Type(*t),
                 };
                 out_binders.push((*l, new_dom));
             }
             let new_filter = match filter {
-                Some(f) => Some(Box::new(subst_clone(f, args, arg_sizes, used, budget)?)),
+                Some(f) => Some(Box::new(subst_clone(f, args, arg_sizes, budget)?)),
                 None => None,
             };
             ExprKind::SetOf {
                 binders: out_binders,
                 filter: new_filter,
-                value: Box::new(subst_clone(value, args, arg_sizes, used, budget)?),
+                value: Box::new(subst_clone(value, args, arg_sizes, budget)?),
             }
         }
     };
@@ -1112,12 +1104,11 @@ fn subst_slice(
     xs: &[Expr],
     args: &[Expr],
     arg_sizes: &[Option<usize>],
-    used: &mut [bool],
     budget: &mut usize,
 ) -> Option<Vec<Expr>> {
     let mut out = Vec::with_capacity(xs.len());
     for x in xs {
-        out.push(subst_clone(x, args, arg_sizes, used, budget)?);
+        out.push(subst_clone(x, args, arg_sizes, budget)?);
     }
     Some(out)
 }
