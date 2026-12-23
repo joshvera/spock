@@ -734,3 +734,22 @@ Spec == Init /\ [][Next]_x
         report.outcome
     );
 }
+
+#[test]
+fn migrate_int_set_lit_extreme_values_does_not_overflow() {
+    let tla = r#"
+---- MODULE ExtremeIntSet ----
+EXTENDS Integers
+Big == {0, 9223372036854775807}
+VARIABLE x
+TypeOK == x \in Big
+Init == x = 0
+Next == x' = IF x = 0 THEN 9223372036854775807 ELSE 0
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 2, "{code}");
+}

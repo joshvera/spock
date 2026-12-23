@@ -3078,16 +3078,17 @@ fn type_from_set_expr(
                 return Ty::Enum(ename);
             }
             if items.iter().all(|e| matches!(e.kind, ExprKind::Int(_))) && !items.is_empty() {
-                let ints: Vec<i64> = items
+                let ints: BTreeSet<i64> = items
                     .iter()
                     .filter_map(|e| match e.kind {
                         ExprKind::Int(n) => Some(n),
                         _ => None,
                     })
                     .collect();
-                let min = *ints.iter().min().unwrap();
-                let max = *ints.iter().max().unwrap();
-                if ints.len() >= 2 && (max - min + 1) as usize == ints.len() {
+                let min = *ints.first().unwrap();
+                let max = *ints.last().unwrap();
+                let span = (max as i128) - (min as i128) + 1;
+                if ints.len() >= 2 && span == ints.len() as i128 {
                     return Ty::Range { lo: min.to_string(), hi: max.to_string(), inclusive: true };
                 }
                 return Ty::Int;
