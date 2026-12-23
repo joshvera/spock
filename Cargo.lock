@@ -3186,6 +3186,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native 0.138.1",
+ "libc",
  "rustc-hash",
  "serde",
  "spock_ir",

@@ -27,6 +27,7 @@
 
 use std::{
     cell::UnsafeCell,
+    ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -244,6 +245,136 @@ struct Arena {
     made: AtomicUsize,
 }
 
+/// Minimum table size in bytes to allocate directly via anonymous `mmap` on Unix.
+///
+/// Smaller tables (e.g. unit tests) stay on the Rust heap; tables at or above 1 MiB (every
+/// non-wasm check's initial 8 MiB table and every grown table) are mapped directly from the OS
+/// and explicitly `munmap`ped on growth or drop so freed tables return to the OS immediately
+/// instead of lingering in the allocator's large cache.
+#[cfg(unix)]
+const MMAP_MIN_BYTES: usize = 1 << 20;
+
+/// Backing storage for the open-addressing slot table.
+///
+/// On Unix, tables of at least [`MMAP_MIN_BYTES`] bytes are allocated with anonymous `mmap`
+/// (`MAP_PRIVATE | MAP_ANON`) and released with `munmap` on `Drop`. Smaller tables and non-Unix
+/// targets (including `wasm32`, RFD0011) use a standard boxed slice from [`zeroed_slots`].
+struct SlotTable {
+    ptr: NonNull<AtomicU64>,
+    len: usize,
+    /// Non-zero byte length when backed by an anonymous `mmap`; zero when backed by `Box`.
+    #[cfg(unix)]
+    mmap_bytes: usize,
+}
+
+// SAFETY: `SlotTable` uniquely owns its backing allocation (either a boxed slice or an
+// anonymous `mmap` mapping) and only exposes `&[AtomicU64]`, where `AtomicU64: Send + Sync`.
+unsafe impl Send for SlotTable {}
+unsafe impl Sync for SlotTable {}
+
+impl SlotTable {
+    fn zeroed(log2: u32) -> Self {
+        #[cfg(unix)]
+        {
+            let len = 1usize.checked_shl(log2).expect("seen-set table capacity overflow");
+            let bytes = len
+                .checked_mul(std::mem::size_of::<AtomicU64>())
+                .expect("seen-set table byte size overflow");
+            if bytes >= MMAP_MIN_BYTES {
+                return Self::mmap_zeroed(len, bytes);
+            }
+        }
+        Self::heap_zeroed(log2)
+    }
+
+    fn heap_zeroed(log2: u32) -> Self {
+        let boxed = zeroed_slots(log2);
+        let len = boxed.len();
+        let raw = Box::into_raw(boxed).cast::<AtomicU64>();
+        // SAFETY: `Box::into_raw` on a non-empty boxed slice of `AtomicU64` is non-null and
+        // aligned to `align_of::<AtomicU64>()`.
+        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        SlotTable {
+            ptr,
+            len,
+            #[cfg(unix)]
+            mmap_bytes: 0,
+        }
+    }
+
+    #[cfg(unix)]
+    fn mmap_zeroed(len: usize, bytes: usize) -> Self {
+        // SAFETY: anonymous private mapping with `addr = null`, `fd = -1`, `offset = 0`, and
+        // `bytes >= MMAP_MIN_BYTES > 0`. The kernel returns page-aligned zero-filled memory or
+        // `MAP_FAILED`.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert!(
+            raw != libc::MAP_FAILED,
+            "out of memory for a table of {len} slots ({bytes} bytes via mmap): {}",
+            std::io::Error::last_os_error()
+        );
+        debug_assert_eq!(
+            (raw as usize) % std::mem::align_of::<AtomicU64>(),
+            0,
+            "mmap must be aligned for AtomicU64"
+        );
+        // SAFETY: `raw` is not `MAP_FAILED`, so it is a valid non-null page-aligned mapping of
+        // `bytes` zeroed bytes; zero is a valid `AtomicU64`.
+        let ptr = unsafe { NonNull::new_unchecked(raw.cast::<AtomicU64>()) };
+        SlotTable { ptr, len, mmap_bytes: bytes }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[AtomicU64] {
+        // SAFETY: `self.ptr` points to `self.len` initialized `AtomicU64`s valid for the
+        // lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[cfg(test)]
+    fn is_mmap(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.mmap_bytes > 0
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for SlotTable {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.mmap_bytes > 0 {
+            #[cfg(test)]
+            tests::UNMAPPED_BYTES.set(tests::UNMAPPED_BYTES.get() + self.mmap_bytes);
+            // SAFETY: `self.ptr` and `self.mmap_bytes` came from `libc::mmap` in
+            // `Self::mmap_zeroed`, and `self` uniquely owns the mapping.
+            let rc = unsafe {
+                libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.mmap_bytes)
+            };
+            debug_assert_eq!(rc, 0, "munmap failed: {}", std::io::Error::last_os_error());
+            return;
+        }
+        // SAFETY: when not `mmap`-backed, `self.ptr` and `self.len` came from
+        // `Box::into_raw(zeroed_slots(log2))` in `Self::heap_zeroed`.
+        drop(unsafe {
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len))
+        });
+    }
+}
+
 pub struct SeenSet {
     width: usize,
     /// Where an entry's key starts: 0 when the key is the whole entry.
@@ -251,7 +382,7 @@ pub struct SeenSet {
     /// Words from one entry to the next: the state, padded to an even length, and its mark.
     stride: usize,
     mark_at: usize,
-    slots: UnsafeCell<Box<[AtomicU64]>>,
+    slots: UnsafeCell<SlotTable>,
     mask: UnsafeCell<usize>,
     arenas: Box<[Arena]>,
     single_thread: AtomicBool,
@@ -289,7 +420,7 @@ impl SeenSet {
             key_at,
             stride: mark_at + 2,
             mark_at,
-            slots: UnsafeCell::new(zeroed_slots(capacity_log2)),
+            slots: UnsafeCell::new(SlotTable::zeroed(capacity_log2)),
             mask: UnsafeCell::new((1 << capacity_log2) - 1),
             arenas,
             single_thread: AtomicBool::new(workers == 1),
@@ -324,7 +455,7 @@ impl SeenSet {
 
     fn table(&self) -> (&[AtomicU64], usize) {
         // SAFETY: only `grow` replaces the table, and nothing uses the set while it does.
-        unsafe { (&*self.slots.get(), *self.mask.get()) }
+        unsafe { ((*self.slots.get()).as_slice(), *self.mask.get()) }
     }
 
     /// Slots in the table.
@@ -469,7 +600,8 @@ impl SeenSet {
     /// No other thread may use the set until it returns.
     pub unsafe fn grow(&self, threads: usize) {
         let log2 = self.capacity().trailing_zeros() + 1;
-        let slots = zeroed_slots(log2);
+        let slots = SlotTable::zeroed(log2);
+        let slice = slots.as_slice();
         let mask = (1usize << log2) - 1;
         // Runs of each arena's states, in order.
         let runs: Vec<(usize, usize, usize)> = (self.arenas.iter().enumerate())
@@ -493,17 +625,18 @@ impl SeenSet {
                     #[cfg(target_arch = "aarch64")]
                     // SAFETY: write prefetch of destination slot in the new table.
                     unsafe {
-                        let ptr = slots.as_ptr().add(hash as usize & mask);
+                        let ptr = slice.as_ptr().add(hash as usize & mask);
                         std::arch::asm!("prfm pstl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
                     }
                 }
                 for &(hash, raw) in &buf[..n] {
-                    put_rehashed(&slots, mask, hash, raw);
+                    put_rehashed(slice, mask, hash, raw);
                 }
                 idx += n;
             }
         });
-        // SAFETY: the caller guarantees no one else uses the set.
+        // SAFETY: the caller guarantees no one else uses the set. Assigning drops the previous
+        // `SlotTable`, which immediately `munmap`s large tables on Unix.
         unsafe {
             *self.slots.get() = slots;
             *self.mask.get() = mask;
@@ -546,6 +679,9 @@ mod tests {
     thread_local! {
         /// How many cells of their chunk tables this thread's seen sets read as they drop.
         pub(super) static READ: Cell<usize> = const { Cell::new(0) };
+        /// Total bytes returned to the OS via `munmap` by `SlotTable::drop` on this thread.
+        #[cfg(unix)]
+        pub(super) static UNMAPPED_BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
     #[test]
@@ -721,5 +857,70 @@ mod tests {
         let set = SeenSet::new(1, 4, 1);
         let _a = set.writer(0);
         let _b = set.writer(0);
+    }
+
+    #[test]
+    fn slot_table_heap_fallback_is_aligned_zeroed_and_drops_cleanly() {
+        let table = SlotTable::heap_zeroed(10);
+        assert!(!table.is_mmap());
+        let slice = table.as_slice();
+        assert_eq!(slice.len(), 1 << 10);
+        assert_eq!((slice.as_ptr() as usize) % std::mem::align_of::<AtomicU64>(), 0);
+        assert!(slice.iter().all(|s| s.load(Ordering::Relaxed) == 0));
+        slice[0].store(42, Ordering::Relaxed);
+        slice[1023].store(99, Ordering::Relaxed);
+        assert_eq!(slice[0].load(Ordering::Relaxed), 42);
+        assert_eq!(slice[1023].load(Ordering::Relaxed), 99);
+        drop(table);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slot_table_uses_mmap_at_threshold_and_unmaps_on_grow_and_drop() {
+        // 2^16 * 8 = 512 KiB (below 1 MiB threshold -> heap).
+        let set = SeenSet::new(2, 16, 1);
+        // SAFETY: no other thread uses `set`.
+        assert!(!unsafe { &*set.slots.get() }.is_mmap());
+        let mut w = set.writer(0);
+        let ids: Vec<_> = (0..128u32)
+            .map(|i| {
+                let s = [i, !i];
+                let Inserted::New(id) = w.insert(&s, hash::words(&s), u64::from(i)) else {
+                    panic!()
+                };
+                id
+            })
+            .collect();
+
+        UNMAPPED_BYTES.set(0);
+        // Grow across threshold: 512 KiB (heap) -> 1 MiB (mmap). Old table was heap, so 0 unmapped.
+        // SAFETY: no other thread uses `set`.
+        unsafe { set.grow(1) };
+        assert_eq!(UNMAPPED_BYTES.get(), 0);
+        // SAFETY: no other thread uses `set`.
+        let table_1m = unsafe { &*set.slots.get() };
+        assert!(table_1m.is_mmap());
+        assert_eq!(table_1m.as_slice().len(), 1 << 17);
+        assert_eq!((table_1m.as_slice().as_ptr() as usize) % std::mem::align_of::<AtomicU64>(), 0);
+
+        // Grow mmap -> mmap: 1 MiB -> 2 MiB; old 1 MiB table must be unmapped immediately.
+        // SAFETY: no other thread uses `set`.
+        unsafe { set.grow(2) };
+        assert_eq!(UNMAPPED_BYTES.get(), 1 << 20);
+        // SAFETY: no other thread uses `set`.
+        let table_2m = unsafe { &*set.slots.get() };
+        assert!(table_2m.is_mmap());
+        assert_eq!(table_2m.as_slice().len(), 1 << 18);
+
+        // All states and marks remain intact across heap -> mmap -> mmap growth.
+        for (i, id) in ids.iter().enumerate() {
+            let s = [i as u32, !(i as u32)];
+            assert_eq!(w.insert(&s, hash::words(&s), 0), Inserted::Seen(*id));
+            assert_eq!(set.mark(*id), i as u64);
+        }
+
+        // Dropping `set` unmaps the current 2 MiB table.
+        drop(set);
+        assert_eq!(UNMAPPED_BYTES.get(), (1 << 20) + (2 << 20));
     }
 }
