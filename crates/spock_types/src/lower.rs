@@ -7297,6 +7297,23 @@ impl<'a> Lowerer<'a> {
         out
     }
 
+    /// The enclosing locals that `body` may use, excluding names bound by `params`.
+    fn captures_for(
+        &self,
+        b: &Body,
+        params: &[ast::ClosureParam],
+        body: &Expr,
+    ) -> Vec<(String, LocalId)> {
+        let mut shadowed = HashSet::new();
+        for p in params {
+            defunc::pattern_bound_names(&p.pattern, &mut shadowed);
+        }
+        self.captures(b, body)
+            .into_iter()
+            .filter(|(name, _)| !shadowed.contains(name.as_str()))
+            .collect()
+    }
+
     /// Lifts a closure over states into a function, with its captures as parameters after the
     /// states: the function, and the captures as arguments.
     fn lift_fn(
@@ -7311,9 +7328,9 @@ impl<'a> Lowerer<'a> {
         if params.is_empty() || params.len() > 2 {
             return err(body.span, format!("a {what} takes one state, or two for a step"));
         }
-        let captures = self.captures(b, body);
+        let captures = self.captures_for(b, params, body);
         let mut inner = self.body(Ctx::Fn);
-        let mut param_lets = Vec::new();
+        let mut raw_params = Vec::with_capacity(params.len());
         for (i, p) in params.iter().enumerate() {
             let ty = match &p.ty {
                 Some(ann) => {
@@ -7323,25 +7340,36 @@ impl<'a> Lowerer<'a> {
                 }
                 None => state,
             };
-            if let Some(id) = p.as_ident() {
-                inner.bind(&id.text, ty, id.span);
+            let raw = if let Some(id) = p.as_ident() {
+                inner.fresh(&id.text, ty, id.span)
             } else {
-                let raw = inner.bind(&format!("__state_{i}"), ty, p.span);
-                let val = self.mk(ir::ExprKind::Local(raw), ty, p.span);
-                param_lets.extend(self.let_pattern(&mut inner, &p.pattern, val, p.span)?);
-            }
+                inner.fresh(&format!("__state_{i}"), ty, p.span)
+            };
+            raw_params.push((raw, ty, p));
         }
         for (name, id) in &captures {
             inner.bind(name, b.ty(*id), body.span);
         }
-        // The parameters are the states and the captures; the body may bind more locals.
-        let params = inner.locals.len() as u32;
+        // The parameters are the states and the captures; pattern bindings and the body may bind
+        // more locals.
+        let params_count = inner.locals.len() as u32;
+        inner.enter();
+        let mut param_lets = Vec::new();
+        for (raw, ty, p) in raw_params {
+            if let Some(id) = p.as_ident() {
+                inner.scopes.last_mut().expect("a scope").push((id.text.clone(), raw));
+            } else {
+                let val = self.mk(ir::ExprKind::Local(raw), ty, p.span);
+                param_lets.extend(self.let_pattern(&mut inner, &p.pattern, val, p.span)?);
+            }
+        }
         let value = with_lets(param_lets, self.expr(&mut inner, body, ret)?);
+        inner.leave();
         self.closures += 1;
         let id = FnId(self.program.fns.len() as u32);
         self.program.fns.push(ir::Function {
             name: format!("{} {}", what, self.closures),
-            params,
+            params: params_count,
             locals: inner.locals,
             ret: value.ty,
             body: value,
@@ -7383,9 +7411,14 @@ impl<'a> Lowerer<'a> {
                 if !body.stmts.is_empty() {
                     return err(body.span, "a fairness's quantifier has no `let`s");
                 }
-                let mut all = binders;
-                all.extend(self.names(b, more, "a fairness's")?);
-                self.fairness_in(b, all, &body.tail, state, out, depth)
+                b.enter();
+                let res = (|| {
+                    let mut all = binders;
+                    all.extend(self.names(b, more, "a fairness's")?);
+                    self.fairness_in(b, all, &body.tail, state, out, depth)
+                })();
+                b.leave();
+                res
             }
             ExprKind::Path(path) => match self.callables.get(&self.qualify(path)).cloned() {
                 Some(Callable::Formula { item, fairness: true, unit }) => {
@@ -7524,7 +7557,7 @@ impl<'a> Lowerer<'a> {
         state: Ty,
     ) -> R<(ActionId, Vec<ir::Expr>)> {
         let [param] = params else { return err(body.span, "a fairness's action takes one state") };
-        let captures = self.captures(b, body);
+        let captures = self.captures_for(b, params, body);
         let mut inner = self.body(Ctx::Action);
         let ty = match &param.ty {
             Some(ann) => {
@@ -7537,12 +7570,15 @@ impl<'a> Lowerer<'a> {
         let Some(param_id) = param.as_ident() else {
             return err(param.span, "a fairness action parameter must be an identifier");
         };
-        inner.bind(&param_id.text, ty, param_id.span);
+        let state_local = inner.fresh(&param_id.text, ty, param_id.span);
         for (name, id) in &captures {
             inner.bind(name, b.ty(*id), body.span);
         }
         let params_count = inner.locals.len() as u32;
+        inner.enter();
+        inner.scopes.last_mut().expect("a scope").push((param_id.text.clone(), state_local));
         let step = self.step_branch(&mut inner, body, state)?;
+        inner.leave();
         self.closures += 1;
         let id = ActionId(self.program.actions.len() as u32);
         self.program.actions.push(ir::Action {
