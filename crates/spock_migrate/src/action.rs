@@ -1202,3 +1202,46 @@ fn collect_symmetry_types(
         _ => {}
     }
 }
+
+/// `{[f |-> x, g |-> e] : x \in S}` as `[f : S, g : {e}]`, when each bound name is the whole value
+/// of one field and appears nowhere else.
+pub(crate) fn image_as_record_set(set: &Expr, resolve: impl Fn(&Expr) -> Expr) -> Option<Expr> {
+    let ExprKind::SetMap { expr, bounds } = &set.kind else {
+        return None;
+    };
+    let record = resolve(expr);
+    let ExprKind::RecordLit(fields) = &record.kind else {
+        return None;
+    };
+    let mut domains = HashMap::new();
+    for b in bounds {
+        for p in &b.pats {
+            let BoundPat::Ident(x) = p else { return None };
+            domains.insert(x.as_str(), &b.domain);
+        }
+    }
+    let mut sets = Vec::new();
+    for (field, value) in fields {
+        let field_set = match &value.kind {
+            ExprKind::Ident(x) if domains.contains_key(x.as_str()) => {
+                domains.remove(x.as_str())?.clone()
+            }
+            _ => {
+                let mut names = HashSet::new();
+                free_idents(value, &mut names);
+                if bounds
+                    .iter()
+                    .flat_map(|b| &b.pats)
+                    .flat_map(BoundPat::names)
+                    .any(|x| names.contains(x))
+                {
+                    return None;
+                }
+                Expr::new(ExprKind::SetLit(vec![value.clone()]), value.span)
+            }
+        };
+        sets.push((field.clone(), field_set));
+    }
+    // An unused bound name could range over an empty set.
+    domains.is_empty().then(|| Expr::new(ExprKind::RecordSet(sets), set.span))
+}

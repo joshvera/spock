@@ -876,7 +876,8 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
 
     // 4. Discover named set definitions (`Node == 0..N-1`, `Color == {"white","black"}`,
     //    `Message == [type: ...] \cup ...`, `Ballot == Nat` overridden by `0..MCMaxBallot`).
-    discover_named_types(module, &defs_by_name, &mut env, &mut solver);
+    let checked_inv_refs = collect_checked_invariant_refs(cfg, &defs_by_name);
+    discover_named_types(module, &defs_by_name, &checked_inv_refs, &mut env, &mut solver);
 
     // 5. Initialize state variables with fresh type variables.
     for v in &module.variables {
@@ -888,10 +889,8 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         extract_assume_constraints(&a.expr, &mut env, &mut solver);
     }
 
-    // 7. Seed from `TypeOK` / `TypeInv` / `TypeInvariant` (and `Init` if used as an INVARIANT like HourClock's HCini).
-    //    Run `.cfg`-listed invariants FIRST so extended type invariants (like `ACP_NB`'s `TypeInvNB`
-    //    adding a `forward` field to `Participant`) define the struct before any inherited base `TypeInv`,
-    //    while still letting `INSTANCE`d module `TypeOK`s (like `VoucherLifeCycle`'s `VLC!TypeOK`) contribute.
+    // 7. Seed from `.cfg`-checked `TypeOK` / `TypeInv` / `TypeInvariant` (and `Init` if used as
+    //    an INVARIANT like HourClock's HCini). Never narrow a field from an unchecked `TypeOK`.
     let mut type_inv_defs: Vec<&OpDef> = Vec::new();
     for def in &module.defs {
         if def.params.is_empty()
@@ -899,15 +898,10 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
             && (is_type_invariant_name(&def.name)
                 || cfg.init.as_deref() == Some(&def.name)
                 || def.name.ends_with("ini")
-                || def.name.ends_with("Init"))
-        {
-            type_inv_defs.push(def);
-        }
-    }
-    for def in module.defs.iter().rev() {
-        if def.params.is_empty()
-            && !cfg.invariants.contains(&def.name)
-            && is_type_invariant_name(&def.name)
+                || def.name.ends_with("Init")
+                || split_conjuncts(&def.body)
+                    .iter()
+                    .any(|c| matches!(&c.kind, ExprKind::Ident(n) if is_type_invariant_name(n))))
         {
             type_inv_defs.push(def);
         }
@@ -960,6 +954,9 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
                 continue;
             }
             if is_type_invariant_name(&def.name) {
+                if !cfg.invariants.contains(&def.name) {
+                    continue;
+                }
                 // On pass >= 1 (after Init/Next establish Seq vs Map types), still infer
                 // non-membership conjuncts inside TypeOK (e.g. `LET M == Sum(msgs, Procs) IN ...`
                 // in Huang!) so helper operator parameters get typed from TypeOK call sites.
@@ -1867,9 +1864,33 @@ fn try_render_const_int_expr(
     }
 }
 
+fn collect_checked_invariant_refs(
+    cfg: &TlcConfig,
+    defs_by_name: &HashMap<String, &OpDef>,
+) -> HashSet<String> {
+    let mut visited = HashSet::new();
+    let mut stack: Vec<String> = cfg.invariants.clone();
+    while let Some(name) = stack.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if let Some(def) = defs_by_name.get(name.as_str()) {
+            let mut refs = HashSet::new();
+            crate::action::free_idents(&def.body, &mut refs);
+            for r in refs {
+                if !visited.contains(&r) {
+                    stack.push(r);
+                }
+            }
+        }
+    }
+    visited
+}
+
 fn discover_named_types(
     module: &TlaModule,
     defs_by_name: &HashMap<String, &OpDef>,
+    checked_inv_refs: &HashSet<String>,
     env: &mut TypeEnv,
     solver: &mut Solver,
 ) {
@@ -1962,7 +1983,8 @@ fn discover_named_types(
     }
 
     // Second pass (2a): unions of record sets (`TaggedEnum`), including named `RecordSet` arms
-    // (like `Messages == P1aMessage \cup P1bMessage \cup ...`).
+    // (like `Messages == P1aMessage \cup P1bMessage \cup ...`) as well as unions of record
+    // literals and record-producing set maps (like `{Ack, Rel} \cup {Req(c) : c \in Clock}`).
     let mut tagged_arm_defs: HashSet<String> = HashSet::new();
     for def in &module.defs {
         if !def.params.is_empty()
@@ -1971,31 +1993,18 @@ fn discover_named_types(
         {
             continue;
         }
-        let raw_arms = flatten_cup(&def.body);
-        if raw_arms.len() < 2 {
+        let mut arm_names = Vec::new();
+        let Some((normalized, used_ext)) =
+            normalize_record_union_arms(&def.body, defs_by_name, env, &mut arm_names)
+        else {
+            continue;
+        };
+        if used_ext && !checked_inv_refs.contains(&def.name) {
             continue;
         }
-        let mut arm_names = Vec::new();
-        let resolved_arms: Vec<&Expr> = raw_arms
-            .iter()
-            .map(|e| match &e.kind {
-                ExprKind::Ident(n) => {
-                    if let Some(d) = defs_by_name.get(n.as_str())
-                        && d.params.is_empty()
-                        && matches!(d.body.kind, ExprKind::RecordSet(_))
-                    {
-                        arm_names.push(n.clone());
-                        &d.body
-                    } else {
-                        *e
-                    }
-                }
-                _ => *e,
-            })
-            .collect();
-        if resolved_arms.iter().all(|e| matches!(e.kind, ExprKind::RecordSet(_)))
-            && let Some(te) =
-                try_build_tagged_enum(&def.name, &resolved_arms, defs_by_name, env, solver)
+        let arm_refs: Vec<&Expr> = normalized.iter().collect();
+        if let Some(te) =
+            try_build_tagged_enum(&def.name, &arm_refs, defs_by_name, env, solver)
         {
             let name = te.name.clone();
             env.tagged_enums.insert(name.clone(), te);
@@ -2026,20 +2035,211 @@ fn discover_named_types(
     }
 }
 
-fn try_range_type(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &TypeEnv) -> Option<Ty> {
-    if let ExprKind::Infix(InfixOp::Range, lo, hi) = &expr.kind {
-        let lo_s = try_render_const_int_expr(lo, defs, env)?;
-        // Idiomatic Spock optimization: `0 .. N - 1` -> `0..N` (half-open)!
-        if let ExprKind::Infix(InfixOp::Sub, base, one) = &hi.kind
-            && matches!(one.kind, ExprKind::Int(1))
-        {
-            let hi_s = try_render_const_int_expr(base, defs, env)?;
-            return Some(Ty::Range { lo: lo_s, hi: hi_s, inclusive: false });
+fn unfold_expr(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &TypeEnv) -> Expr {
+    const MAX_UNFOLD: usize = 32;
+    let mut cur = expr.clone();
+    for _ in 0..MAX_UNFOLD {
+        let next = match &cur.kind {
+            ExprKind::Ident(n) if !env.sentinels.contains_key(n) => {
+                let target = env.cfg_overrides.get(n).unwrap_or(n);
+                defs.get(target.as_str())
+                    .filter(|d| !d.is_recursive && d.params.is_empty())
+                    .map(|d| d.body.clone())
+            }
+            ExprKind::Apply { callee, args } => match &callee.kind {
+                ExprKind::Ident(n) if !env.sentinels.contains_key(n) => {
+                    let target = env.cfg_overrides.get(n).unwrap_or(n);
+                    defs.get(target.as_str())
+                        .filter(|d| !d.is_recursive && d.params.len() == args.len())
+                        .map(|d| {
+                            let bindings = d
+                                .params
+                                .iter()
+                                .map(|p| p.name.clone())
+                                .zip(args.iter().cloned())
+                                .collect();
+                            crate::action::subst_expr(&d.body, &bindings)
+                        })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match next {
+            Some(next) => cur = next,
+            None => break,
         }
-        let hi_s = try_render_const_int_expr(hi, defs, env)?;
-        return Some(Ty::Range { lo: lo_s, hi: hi_s, inclusive: true });
     }
-    None
+    cur
+}
+
+/// Normalize a union of record sets, record literals, and record-producing set maps into a flat
+/// list of `RecordSet` expressions. Returns `(arms, used_extended_normalization)` where
+/// `used_extended_normalization` is true when `SetLit` or `SetMap` normalization was needed.
+fn normalize_record_union_arms(
+    expr: &Expr,
+    defs: &HashMap<String, &OpDef>,
+    env: &TypeEnv,
+    arm_names: &mut Vec<String>,
+) -> Option<(Vec<Expr>, bool)> {
+    fn collect(
+        e: &Expr,
+        defs: &HashMap<String, &OpDef>,
+        env: &TypeEnv,
+        arm_names: &mut Vec<String>,
+        out: &mut Vec<Expr>,
+        used_ext: &mut bool,
+        depth: usize,
+    ) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        if let ExprKind::Infix(InfixOp::Cup, a, b) = &e.kind {
+            return collect(a, defs, env, arm_names, out, used_ext, depth + 1)
+                && collect(b, defs, env, arm_names, out, used_ext, depth + 1);
+        }
+        if let ExprKind::Ident(n) = &e.kind
+            && let Some(d) = defs.get(n.as_str())
+            && !d.is_recursive
+            && d.params.is_empty()
+            && matches!(d.body.kind, ExprKind::RecordSet(_))
+        {
+            arm_names.push(n.clone());
+            out.push(d.body.clone());
+            return true;
+        }
+        let unfolded = unfold_expr(e, defs, env);
+        match &unfolded.kind {
+            ExprKind::Infix(InfixOp::Cup, a, b) => {
+                *used_ext = true;
+                collect(a, defs, env, arm_names, out, used_ext, depth + 1)
+                    && collect(b, defs, env, arm_names, out, used_ext, depth + 1)
+            }
+            ExprKind::RecordSet(_) => {
+                out.push(unfolded);
+                true
+            }
+            ExprKind::SetLit(items) if !items.is_empty() => {
+                *used_ext = true;
+                for item in items {
+                    let rec = unfold_expr(item, defs, env);
+                    let ExprKind::RecordLit(fs) = &rec.kind else {
+                        return false;
+                    };
+                    let singletons = fs
+                        .iter()
+                        .map(|(f, v)| {
+                            (f.clone(), Expr::new(ExprKind::SetLit(vec![v.clone()]), v.span))
+                        })
+                        .collect();
+                    out.push(Expr::new(ExprKind::RecordSet(singletons), item.span));
+                }
+                true
+            }
+            ExprKind::SetMap { .. } => {
+                *used_ext = true;
+                let Some(rs) =
+                    crate::action::image_as_record_set(&unfolded, |x| unfold_expr(x, defs, env))
+                else {
+                    return false;
+                };
+                out.push(rs);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut used_ext = false;
+    if collect(expr, defs, env, arm_names, &mut out, &mut used_ext, 0) && out.len() >= 2 {
+        Some((out, used_ext))
+    } else {
+        None
+    }
+}
+
+fn try_range_type(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &TypeEnv) -> Option<Ty> {
+    try_range_type_rec(expr, defs, env, 0)
+}
+
+fn try_range_type_rec(
+    expr: &Expr,
+    defs: &HashMap<String, &OpDef>,
+    env: &TypeEnv,
+    depth: usize,
+) -> Option<Ty> {
+    if depth > 16 {
+        return None;
+    }
+    match &expr.kind {
+        ExprKind::NatSet => {
+            if let Some(ov) = env.cfg_overrides.get("Nat")
+                && let Some(d) = defs.get(ov.as_str())
+                && d.params.is_empty()
+            {
+                return try_range_type_rec(&d.body, defs, env, depth + 1);
+            }
+            match env.nat_override.as_ref().map(|t| env.resolve_alias(t)) {
+                Some(r @ Ty::Range { .. }) => Some(r),
+                _ => None,
+            }
+        }
+        ExprKind::Ident(name) => {
+            if let Some(ov) = env.cfg_overrides.get(name)
+                && let Some(d) = defs.get(ov.as_str())
+                && d.params.is_empty()
+            {
+                return try_range_type_rec(&d.body, defs, env, depth + 1);
+            }
+            if let Some(t) = env.set_def_types.get(name)
+                && let r @ Ty::Range { .. } = env.resolve_alias(t)
+            {
+                return Some(r);
+            }
+            if let Some(d) = defs.get(name.as_str())
+                && !d.is_recursive
+                && d.params.is_empty()
+            {
+                return try_range_type_rec(&d.body, defs, env, depth + 1);
+            }
+            None
+        }
+        ExprKind::Infix(InfixOp::Range, lo, hi) => {
+            let lo_s = try_render_const_int_expr(lo, defs, env)?;
+            // Idiomatic Spock optimization: `0 .. N - 1` -> `0..N` (half-open)!
+            if let ExprKind::Infix(InfixOp::Sub, base, one) = &hi.kind
+                && matches!(one.kind, ExprKind::Int(1))
+            {
+                let hi_s = try_render_const_int_expr(base, defs, env)?;
+                return Some(Ty::Range { lo: lo_s, hi: hi_s, inclusive: false });
+            }
+            let hi_s = try_render_const_int_expr(hi, defs, env)?;
+            Some(Ty::Range { lo: lo_s, hi: hi_s, inclusive: true })
+        }
+        ExprKind::Infix(InfixOp::SetMinus, base, removed) => {
+            let Ty::Range { lo, hi, inclusive } = try_range_type_rec(base, defs, env, depth + 1)?
+            else {
+                return None;
+            };
+            let ExprKind::SetLit(items) = &removed.kind else {
+                return None;
+            };
+            let [item] = items.as_slice() else {
+                return None;
+            };
+            let item_s = try_render_const_int_expr(item, defs, env)?;
+            if item_s != lo {
+                return None;
+            }
+            let new_lo = match lo.parse::<i64>() {
+                Ok(n) => n.checked_add(1)?.to_string(),
+                Err(_) => format!("{lo} + 1"),
+            };
+            Some(Ty::Range { lo: new_lo, hi, inclusive })
+        }
+        _ => None,
+    }
 }
 
 fn extract_string_set(expr: &Expr, defs: &HashMap<String, &OpDef>) -> Option<Vec<String>> {
@@ -2214,6 +2414,9 @@ fn type_from_set_expr(
             solver.fresh()
         }
         ExprKind::Infix(InfixOp::Range, _, _) => try_range_type(expr, defs, env).unwrap_or(Ty::Int),
+        ExprKind::Infix(InfixOp::SetMinus, _, _) => {
+            try_range_type(expr, defs, env).unwrap_or_else(|| solver.fresh())
+        }
         // `Value \cup {None}` -> `Option<Value>`!
         // `Ballot \cup {-1}` -> `-1..=MAX_BALLOT`!
         ExprKind::Infix(InfixOp::Cup, lhs, rhs) => {
@@ -2264,11 +2467,14 @@ fn type_from_set_expr(
             if let Some(r) = try_range_extend_cup(rhs, lhs, defs, env) {
                 return r;
             }
-            // Inline tagged record-set union
-            let arms = flatten_cup(expr);
-            if arms.len() >= 2 && arms.iter().all(|e| matches!(e.kind, ExprKind::RecordSet(_))) {
+            // Inline tagged record-set union (including record literals and record-producing maps)
+            let mut inline_arm_names = Vec::new();
+            if let Some((normalized, _)) =
+                normalize_record_union_arms(expr, defs, env, &mut inline_arm_names)
+            {
+                let arm_refs: Vec<&Expr> = normalized.iter().collect();
                 let name = to_pascal(hint_name);
-                if let Some(te) = try_build_tagged_enum(&name, &arms, defs, env, solver) {
+                if let Some(te) = try_build_tagged_enum(&name, &arm_refs, defs, env, solver) {
                     let tname = te.name.clone();
                     env.tagged_enums.insert(tname.clone(), te);
                     return Ty::TaggedEnum(tname);
@@ -2427,16 +2633,16 @@ fn type_from_set_expr(
                 return Ty::Enum(ename);
             }
             if items.iter().all(|e| matches!(e.kind, ExprKind::Int(_))) && !items.is_empty() {
-                let ints: Vec<i64> = items
+                let ints: BTreeSet<i64> = items
                     .iter()
                     .filter_map(|e| match e.kind {
                         ExprKind::Int(n) => Some(n),
                         _ => None,
                     })
                     .collect();
-                let min = *ints.iter().min().unwrap();
-                let max = *ints.iter().max().unwrap();
-                if ints.len() >= 2 && (max - min + 1) as usize == ints.len() {
+                let min = *ints.first().unwrap();
+                let max = *ints.last().unwrap();
+                if (max - min + 1) as usize == ints.len() {
                     return Ty::Range { lo: min.to_string(), hi: max.to_string(), inclusive: true };
                 }
                 return Ty::Int;
@@ -3044,7 +3250,7 @@ fn infer_expr(
                         && !locals.contains_key(v)
                     {
                         let rich = type_from_set_expr(rhs, v, defs, env, solver);
-                        if !matches!(rich, Ty::Var(_) | Ty::Range { .. }) {
+                        if !matches!(env.resolve_alias(&rich), Ty::Var(_) | Ty::Range { .. }) {
                             let u = solver.unify(&lt, &rich);
                             env.vars.insert(v.clone(), u);
                             return Ty::Bool;

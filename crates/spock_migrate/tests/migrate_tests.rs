@@ -1172,3 +1172,192 @@ Spec == Init /\ [][Next]_vars
     assert_eq!(opt_report.distinct, raw_report.distinct, "{opt_code}");
     assert_eq!(opt_report.generated, raw_report.generated, "{opt_code}");
 }
+
+#[test]
+fn migrate_union_of_record_literals_and_an_image_is_a_tagged_enum() {
+    let tla = r#"
+---- MODULE LamportMsg ----
+EXTENDS Naturals, Sequences
+CONSTANTS MaxNat, maxClock
+NatOverride == 0..MaxNat
+Clock == Nat \ {0}
+VARIABLES clock, inbox, last_ack_clock
+vars == <<clock, inbox, last_ack_clock>>
+Req(c) == [type |-> "req", clock |-> c]
+Ack == [type |-> "ack", clock |-> 0]
+Rel == [type |-> "rel", clock |-> 0]
+Message == {Ack, Rel} \cup {Req(c) : c \in Clock}
+TypeOK == /\ clock \in Clock
+          /\ inbox \in Seq(Message)
+          /\ last_ack_clock \in Nat
+ClockConstraint == clock <= maxClock
+Init == /\ clock = 1
+        /\ inbox = <<>>
+        /\ last_ack_clock = 0
+Send == /\ Len(inbox) = 0
+        /\ inbox' = <<Req(clock), Ack, Rel>>
+        /\ clock' = clock + 1
+        /\ UNCHANGED last_ack_clock
+Recv == /\ Len(inbox) > 0
+        /\ LET m == Head(inbox) IN
+           /\ last_ack_clock' = IF m.type = "ack" THEN m.clock ELSE last_ack_clock
+           /\ inbox' = Tail(inbox)
+        /\ UNCHANGED clock
+Next == Send \/ Recv
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCONSTANTS MaxNat = 7\nmaxClock = 6\nNat <- NatOverride\nINVARIANT TypeOK\nCONSTRAINT ClockConstraint\nCHECK_DEADLOCK FALSE\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert!(code.contains("type Clock = 1..=MAX_NAT;"), "{code}");
+    assert!(code.contains("type Message ="), "{code}");
+    assert!(code.contains("Ack { clock: 0..=0 }"), "{code}");
+    assert!(code.contains("Rel { clock: 0..=0 }"), "{code}");
+    assert!(code.contains("Req { clock: Clock }"), "{code}");
+    assert!(!code.contains("State::type_ok"), "TypeOK should be covered and dropped:\n{code}");
+
+    // Clock reaches 7 (allowed by TypeOK `1..=7`, excluded by `ClockConstraint` `<= 6`):
+    // 6 clock values (1..=6) * 4 inbox lengths (0..=3), with `clock = 7` excluded by constraint.
+    // Specifically: at clock=1..=5, Send produces clock'=2..=6 with len 3, Recv drains 3->2->1->0.
+    // At clock=6, len 0, Send produces clock'=7 (excluded by ClockConstraint).
+    // Reachable distinct states: (1,len0) + for c in 2..=6: (c,len3),(c,len2),(c,len1),(c,len0) = 1 + 5*4 = 21.
+    assert_eq!(report.distinct, 21, "{code}");
+    assert_eq!(report.generated, 22, "{code}");
+
+    // Negative control (a): pushing `Req(8)` must fail (outside `1..=7`).
+    let (bad_code, bad_report) =
+        migrate_and_check(&tla.replace("Req(clock)", "Req(8)"), cfg);
+    assert!(
+        matches!(bad_report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "pushing Req(8) must fail: {:?}\n{bad_code}",
+        bad_report.outcome
+    );
+
+    // Negative control (b): narrowing `Clock` to `1..=6` instead of `1..=7` rejects the
+    // `clock = 7` boundary state (which `ClockConstraint` would otherwise exclude), changing
+    // the outcome / D/G counts.
+    let narrowed = code.replace("type Clock = 1..=MAX_NAT;", "type Clock = 1..=6;");
+    assert_ne!(narrowed, code);
+    let narrowed_report = check_migrated(&narrowed);
+    assert!(
+        narrowed_report.outcome != spock_engine::Outcome::Ok
+            || narrowed_report.distinct != report.distinct
+            || narrowed_report.generated != report.generated,
+        "narrowing 1..=6 must change verdict or D/G: {:?}\n{narrowed}",
+        narrowed_report
+    );
+}
+
+#[test]
+fn migrate_range_without_its_first_value_is_a_range() {
+    // `(lo..hi) \ {lo}` becomes `lo+1..=hi` (including through `.cfg` overrides).
+    let tla = r#"
+---- MODULE RangeMinusFirst ----
+EXTENDS Naturals
+CONSTANT MaxN
+NatOverride == 0..MaxN
+Pos == Nat \ {0}
+Gap == (0..4) \ {2}
+DropLast == (0..4) \ {4}
+VARIABLES a, b, c
+vars == <<a, b, c>>
+TypeOK == /\ a \in Pos
+          /\ b \in Gap
+          /\ c \in DropLast
+Init == a = 1 /\ b = 0 /\ c = 0
+Next == /\ a' = IF a < MaxN THEN a + 1 ELSE 1
+        /\ b' = IF b = 1 THEN 3 ELSE IF b = 4 THEN 0 ELSE b + 1
+        /\ c' = IF c = 3 THEN 0 ELSE c + 1
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCONSTANT MaxN = 4\nNat <- NatOverride\nINVARIANT TypeOK\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 4, "{code}");
+    assert!(code.contains("type Pos = 1..=MAX_N;"), "{code}");
+    assert!(!code.contains("type Gap ="), "must decline removing a middle element:\n{code}");
+    assert!(!code.contains("type DropLast ="), "must decline removing the last element:\n{code}");
+
+    // Hitting the removed element `2` in `Gap` or `4` in `DropLast` must still fail `TypeOK`.
+    assert_each_edit_breaks_an_invariant(
+        tla,
+        cfg,
+        4,
+        &[
+            ("IF b = 1 THEN 3 ELSE ", ""),
+            ("IF c = 3 THEN 0 ELSE c + 1", "IF c = 4 THEN 0 ELSE c + 1"),
+            ("IF a < MaxN THEN a + 1 ELSE 1", "IF a < MaxN THEN a + 1 ELSE 0"),
+        ],
+    );
+}
+
+#[test]
+fn migrate_does_not_narrow_from_an_unchecked_type_ok() {
+    let tla = r#"
+---- MODULE UncheckedTypeOK ----
+EXTENDS Naturals, Sequences
+CONSTANT MaxClock
+ASSUME MaxClock \in Nat
+Clock == 1..3
+Req(c) == [type |-> "req", clock |-> c]
+Ack == [type |-> "ack", clock |-> 0]
+Message == {Ack} \cup {Req(c) : c \in Clock}
+VARIABLES clock, inbox
+vars == <<clock, inbox>>
+TypeOK == /\ clock \in Clock
+          /\ inbox \in Seq(Message)
+Init == /\ clock = 1
+        /\ inbox = <<>>
+Next == /\ clock < MaxClock
+        /\ clock' = clock + 1
+        /\ inbox' = IF Len(inbox) < 1 THEN <<Req(clock + 1)>> ELSE <<>>
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    // Notice: NO `INVARIANT TypeOK` in `.cfg`! `clock` reaches 5 and pushes `Req(5)`.
+    let cfg = "SPECIFICATION Spec\nCONSTANT MaxClock = 5\nCHECK_DEADLOCK FALSE\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 5, "{code}");
+    assert!(code.contains("clock: Int,"), "unchecked TypeOK must not narrow clock:\n{code}");
+}
+
+#[test]
+fn migrate_declines_overlapping_tags() {
+    let tla = r#"
+---- MODULE OverlappingTags ----
+EXTENDS Naturals, Sequences
+Clock == 1..2
+Req(c) == [kind |-> "req", clock |-> c]
+ReqZero == [kind |-> "req", clock |-> 0]
+Message == {ReqZero} \cup {Req(c) : c \in Clock}
+VARIABLE inbox
+TypeOK == inbox \in Seq(Message)
+Init == inbox = <<>>
+Next == IF Len(inbox) = 0 THEN inbox' = <<ReqZero, Req(1)>> ELSE inbox' = Tail(inbox)
+Spec == Init /\ [][Next]_inbox
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 3, "{code}");
+    assert!(
+        !code.contains("type Message ="),
+        "overlapping tag `req` must decline TaggedEnum:\n{code}"
+    );
+    assert!(
+        code.contains("State::type_ok"),
+        "TypeOK must remain checked when TaggedEnum is declined:\n{code}"
+    );
+
+    // Bad payload `Req(9)` must still be caught by `TypeOK`.
+    let (bad_code, bad_report) = migrate_and_check(&tla.replace("Req(1)", "Req(9)"), cfg);
+    assert!(
+        matches!(bad_report.outcome, spock_engine::Outcome::InvariantViolated { .. }),
+        "bad payload must still fail TypeOK: {:?}\n{bad_code}",
+        bad_report.outcome
+    );
+}
