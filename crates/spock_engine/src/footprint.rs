@@ -23,7 +23,7 @@ mod tests;
 
 use std::fmt;
 
-use spock_ir::{Local, Program, Step, Ty, Type, TypeDefKind, Value};
+use spock_ir::{ConstId, Local, Program, Step, Ty, Type, Value};
 
 use crate::{
     footprint::{
@@ -31,7 +31,7 @@ use crate::{
         unroll::{Inlined, emissions, inline, unroll},
         value::Val,
     },
-    layout::MAX_KEYS,
+    layout::{Key, KeyType},
 };
 
 /// The most instances a model may have: a state's sleep set is a `u64`.
@@ -99,20 +99,20 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    fn new(p: &Program) -> Slots {
+    fn new(p: &Program) -> Result<Slots, Decline> {
         let none = Slots::default();
         let mut consts = Interp::new(p, &none, Vec::new(), FUEL);
         let mut slots = Slots::default();
         for field in p.state_fields() {
             let keys = match p.ty(field.ty) {
-                Type::Map(k, _) => key_values(p, &mut consts, *k),
+                Type::Map(k, _) => key_values(p, &mut consts, *k)?,
                 _ => None,
             };
             let first = slots.len;
             slots.len += keys.as_ref().map_or(1, Vec::len);
             slots.fields.push(FieldSlots { first, keys });
         }
-        slots
+        Ok(slots)
     }
 
     /// Whether `slot` is a key's, and so may be absent.
@@ -125,25 +125,17 @@ impl Slots {
     }
 }
 
-/// The values of `ty`, if a map with such keys has a slot for each: `layout::domain`'s rule.
-fn key_values(p: &Program, consts: &mut Interp<'_>, ty: Ty) -> Option<Vec<Val>> {
-    fn simple(p: &Program, ty: Ty) -> bool {
-        match p.ty(ty) {
-            Type::Range { .. } | Type::Bool => true,
-            Type::Def(id) => match &p.def(*id).kind {
-                TypeDefKind::Atoms(_) => true,
-                TypeDefKind::Variant(ctors) => ctors.iter().all(|c| c.fields.is_empty()),
-                _ => false,
-            },
-            Type::Tuple(items) => items.iter().all(|t| simple(p, *t)),
-            _ => false,
-        }
-    }
-    if !simple(p, ty) {
-        return None;
-    }
-    let keys = consts.values(ty)?;
-    (1..=MAX_KEYS).contains(&keys.len()).then(|| keys.into_iter().map(Val).collect())
+/// The keys that have a slot each in a map from `ty`, if they do in the engine.
+fn key_values(p: &Program, consts: &mut Interp<'_>, ty: Ty) -> Result<Option<Vec<Val>>, Decline> {
+    let int = &mut |c: ConstId| consts.int(c).ok_or(Decline::UnknownLayout);
+    let mut atom = |key| match key {
+        Key::Int(n) => Value::Int(n),
+        Key::Bool(b) => Value::Bool(b),
+        Key::Atom(ty, i) => Value::Atom(ty, i),
+        Key::Ctor(ty, i) => Value::Ctor(ty, i, Vec::new()),
+    };
+    let key = KeyType::of(p, ty, int)?;
+    Ok(key.map(|k| k.values(&mut atom, &mut Value::Tuple).into_iter().map(Val).collect()))
 }
 
 /// Why a model has no footprints, or no sleep sets.
@@ -165,6 +157,9 @@ pub enum Decline {
     TooManyInstances,
     /// A choice depends on the state, so one gate might guard several raw emissions.
     MultipleEmissions,
+    /// A map's key type depends on a constant the analysis can't evaluate, so it can't tell which
+    /// slots the engine gives the state.
+    UnknownLayout,
     /// Work before a choice with nothing in it may fail, and unrolling would lose the error.
     FalliblePrefix,
     /// The analysis gave up: the model is too large, or its code nests too deeply.
@@ -184,6 +179,9 @@ impl fmt::Display for Decline {
             Decline::Probability => "it has probabilistic choices",
             Decline::TooManyInstances => "it has too many action instances",
             Decline::MultipleEmissions => "an instance may yield more than once",
+            Decline::UnknownLayout => {
+                "its key types depend on a constant the analysis can't evaluate"
+            }
             Decline::FalliblePrefix => "work before an empty choice may fail",
             Decline::TooComplex => "it is too complex to analyze",
             Decline::NoIndependentPair => "no instance that may sleep is independent of another",
@@ -305,7 +303,7 @@ pub fn analyze(p: &Program, mode: ValueBounds) -> Result<Footprints, Decline> {
     if p.probability_model().unwrap_or(true) {
         return Err(Decline::Probability);
     }
-    let slots = Slots::new(p);
+    let slots = Slots::new(p)?;
     let next = inline(p, p.model.next)?;
     let paths = unroll(&next, &mut Interp::new(p, &slots, slots.any(), FUEL))?;
     let locals = next.locals;

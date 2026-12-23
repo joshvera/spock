@@ -517,12 +517,18 @@ Each phase is separate, and off by default until its gate passes.
 - **Footprints, writes.** Under `SPOCK_CHECK_FOOTPRINTS=1`, every successor equals its parent
   outside `writes(a)`, comparing whether each key is present as well as its value.
 - **Footprints, reads.** Under the same switch, change a slot outside `reads(a)` to another value
-  from its bounds, and run `a` again. It must be enabled or not as before, and write the same
-  values.
+  from its bounds, and run `a` again. It must be enabled or not as before, and give each slot in
+  `writes(a)` the same value as before, or leave it alone both times: a write may be one that only
+  some states make.
 - **Order.** With an empty mask, the unrolled entry gives the same raw emissions as `next`, in
   order and with repeats, and then the same error or none. On every state of the ports.
 - **Stops.** Models that end in a violation, deadlock, range violation and evaluation error, each
   with sleepers both before and after the instance that stops the search. Compare whole reports.
+
+Phase 1's tests make the footprint and order checks in the engine's VM, each instance compiled alone,
+in `src/footprint/tests.rs`. They stop at 120 states a port, and change slots in at most 24 of
+those, so they don't cover every state of the larger ports. They print which ports they finished,
+capped and declined, with `--nocapture`, and `SPOCK_FOOTPRINT_STATES` raises the cap.
 
 ### Regression cases
 

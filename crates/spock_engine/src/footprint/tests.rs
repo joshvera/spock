@@ -1,21 +1,28 @@
-//! Checks the analysis against the engine on the ports in `specs/`, state by state.
+//! Checks the analysis against the engine, on the ports in `specs/` and on small models.
 //!
-//! The engine says what the unrolled `next` does. The interpreter, given one state, runs one
-//! instance from it, and a plain search with it must count what the engine counts; then what each
-//! instance did is held against its footprint.
+//! The port and each instance alone are compiled into one store, so their states compare word for
+//! word. The engine says what each does: nothing here is the interpreter's word for it.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
-use spock_ir::{Program, Step};
+use spock_ir::{Program, Ty, Type};
 
 use super::*;
 use crate::{
-    Backend, Options, Outcome, check_on, compile::compile, footprint::eval::Shape, rt::Heap,
+    Backend, Options, Outcome, check_on,
+    code::{Compiled, Entry},
+    compile::compile,
+    footprint::eval::Shape,
+    layout::Layout,
+    report::decode,
+    rt::Heap,
     store::Store,
+    trace::encode,
+    vm::Vm,
+    word::Word,
 };
 
-/// A state, slot by slot, none where a key is absent.
-type Concrete = Vec<Option<Val>>;
+const MODES: [ValueBounds; 2] = [ValueBounds::Unbounded, ValueBounds::FixedPoint];
 
 fn ports() -> Vec<(String, String, String)> {
     let dir = format!("{}/../../specs", env!("CARGO_MANIFEST_DIR"));
@@ -38,179 +45,456 @@ fn ports() -> Vec<(String, String, String)> {
     out
 }
 
-/// Every port the analysis takes, with its program.
-fn analyzed(mode: ValueBounds) -> Vec<(String, Program, Footprints)> {
-    let mut out = Vec::new();
+/// The ports the analysis takes, each with its program, and why it doesn't take the others.
+struct Ports {
+    taken: Vec<(String, Program, Footprints)>,
+    declined: BTreeMap<String, Vec<String>>,
+}
+
+fn analyzed(mode: ValueBounds) -> Ports {
+    let mut out = Ports { taken: Vec::new(), declined: BTreeMap::new() };
     for (path, source, model) in ports() {
-        let Ok(mut p) = spock_types::load(&path, &source, Some(&model)) else { continue };
+        let file = path.rsplit('/').next().unwrap();
+        let name = format!("{file}:{model}");
+        let mut decline = |why: String| out.declined.entry(why).or_default().push(name.clone());
+        let Ok(mut p) = spock_types::load(&path, &source, Some(&model)) else {
+            decline("it doesn't load alone".into());
+            continue;
+        };
         // What a footprint is doesn't depend on these, and they need whole graphs.
         p.model.properties.clear();
         p.model.fairness.clear();
         // Models of one file often differ only in what they check.
         let same = |(_, q, _): &(String, Program, Footprints)| {
-            (&q.files, &q.actions, &q.consts, &q.model.constraints)
-                == (&p.files, &p.actions, &p.consts, &p.model.constraints)
+            (&q.files, &q.types, &q.actions, &q.consts, &q.model.constraints)
+                == (&p.files, &p.types, &p.actions, &p.consts, &p.model.constraints)
         };
-        if out.iter().any(same) {
+        if out.taken.iter().any(same) {
+            decline("it is another port but for what it checks".into());
             continue;
         }
-        // A model without instances checks only its assumptions.
-        if let Ok(f) = analyze(&p, mode)
-            && !f.instances.is_empty()
-        {
-            let file = path.rsplit('/').next().unwrap();
-            out.push((format!("{file}:{model}"), p, f));
+        match analyze(&p, mode) {
+            // Such a model checks only its assumptions.
+            Ok(f) if f.instances.is_empty() => decline("it has no instances".into()),
+            Ok(f) => out.taken.push((name, p, f)),
+            Err(why) => decline(why.to_string()),
         }
     }
     out
 }
 
-struct Machine<'p> {
-    p: &'p Program,
-    f: &'p Footprints,
-    interp: Interp<'p>,
+/// How many states of each port to expand: `SPOCK_FOOTPRINT_STATES`, or `default`.
+fn cap(default: usize) -> usize {
+    std::env::var("SPOCK_FOOTPRINT_STATES").map_or(default, |n| n.parse().expect("a number"))
 }
 
-enum Ran {
-    Disabled,
-    Next(Concrete),
-    /// An error, or something the interpreter doesn't follow.
-    Unknown,
+/// A successor's slots, and the maps of the fields that hold a key without a slot, whose slots
+/// then say nothing.
+#[derive(Clone, PartialEq)]
+struct Successor {
+    slots: Vec<Word>,
+    overflow: Option<Vec<Option<Word>>>,
 }
 
-impl<'p> Machine<'p> {
-    fn new(p: &'p Program, f: &'p Footprints) -> Machine<'p> {
-        Machine { p, f, interp: Interp::new(p, &f.slots, Vec::new(), 0) }
+/// What running some code did: the successors in order, repeats too, and then the error if any.
+#[derive(Clone, PartialEq)]
+struct Ran {
+    out: Vec<Successor>,
+    error: Option<String>,
+}
+
+/// A model and each of its instances alone, compiled into one store.
+struct Engine<'c, 's> {
+    p: &'c Program,
+    f: &'c Footprints,
+    heap: Heap<'s>,
+    layout: &'c Layout,
+    model: &'c Compiled,
+    vm: Vm<'c, 's>,
+    alone: Vec<(&'c Compiled, Vm<'c, 's>)>,
+    /// What each slot holds.
+    types: Vec<Ty>,
+}
+
+/// Runs `body` with the engine for `p` and the instances in `f`, unless `p` doesn't compile.
+fn on_engine<R>(
+    p: &Program,
+    f: &Footprints,
+    body: impl FnOnce(&mut Engine<'_, '_>) -> R,
+) -> Result<R, String> {
+    let store = Store::new(18, 1);
+    let mut heap = Heap::new(store.writer(0));
+    let mut build = |p: &Program| {
+        compile(p, &[], &[], &mut heap, Backend::Vm).map_err(|err| format!("it fails: {err}"))
+    };
+    let model = build(p)?;
+    let mut alone = Vec::new();
+    for a in &f.instances {
+        let mut q = p.clone();
+        let next = &mut q.actions[p.model.next.index()];
+        next.body = a.step.clone();
+        next.locals = f.locals.clone();
+        alone.push(build(&q)?);
     }
-
-    /// The interpreter, at the one state `s`.
-    fn at(&mut self, s: &Concrete) -> &mut Interp<'p> {
-        let bound = |v: &Option<Val>| Bound {
-            absent: v.is_none(),
-            vals: Some(std::rc::Rc::new(v.iter().cloned().collect())),
+    let layout = &model.code.layout;
+    let mut types = Vec::new();
+    for (i, field) in p.state_fields().iter().enumerate() {
+        let ty = match (layout.fields[i].keys, p.ty(field.ty)) {
+            (Some(_), Type::Map(_, v)) => *v,
+            _ => field.ty,
         };
-        self.interp.bounds = s.iter().map(bound).collect();
-        self.interp.fuel = FUEL;
-        self.interp.fx = Default::default();
-        &mut self.interp
+        types.extend(std::iter::repeat_n(ty, layout.width(i)));
     }
+    let vars = layout.slots;
+    Ok(body(&mut Engine {
+        p,
+        f,
+        heap,
+        layout,
+        model: &model,
+        vm: Vm::new(&model.code, vars),
+        alone: alone.iter().map(|c| (c, Vm::new(&c.code, vars))).collect(),
+        types,
+    }))
+}
 
-    fn run(&mut self, s: &Concrete, step: &Step) -> Ran {
-        let locals = self.f.locals.len();
-        let i = self.at(s);
-        run(i, step, locals);
-        if i.spent() || i.fx.faults > 0 || i.fx.overflow || i.fx.emits > 1 {
-            return Ran::Unknown;
-        }
-        if i.fx.emits == 0 {
-            return Ran::Disabled;
-        }
-        let mut next = s.clone();
-        for (slot, bound) in &i.fx.given {
-            match one(bound) {
-                Some(v) => next[*slot] = v,
-                None => return Ran::Unknown,
+fn drive<'s>(
+    vm: &mut Vm<'_, 's>,
+    heap: &mut Heap<'s>,
+    layout: &Layout,
+    entry: &Entry,
+    s: &[Word],
+    most: usize,
+) -> Ran {
+    let mut out = Vec::new();
+    let done = vm.run(heap, entry, s, &mut |_, slots, emitted| {
+        let mut slots = slots.to_vec();
+        for (i, map) in emitted.overflow.iter().copied().flatten().enumerate() {
+            if map.is_some() {
+                let first = layout.fields[i].slot as usize;
+                slots[first..first + layout.width(i)].fill(Word::ABSENT);
             }
         }
-        Ran::Next(next)
+        out.push(Successor { slots, overflow: emitted.overflow.map(<[_]>::to_vec) });
+        Ok(out.len() < most)
+    });
+    Ran { out, error: done.err().map(|err| err.message) }
+}
+
+impl Engine<'_, '_> {
+    fn next(&mut self, s: &[Word]) -> Ran {
+        drive(&mut self.vm, &mut self.heap, self.layout, &self.model.next, s, usize::MAX)
     }
 
-    /// Whether the constraints keep `s`, if that is known.
-    fn kept(&mut self, s: &Concrete) -> Option<bool> {
-        let p = self.p;
-        let i = self.at(s);
-        for f in &p.model.constraints {
-            let this = i.parent();
-            let holds = i.call(*f, vec![this]);
-            if i.fx.faults > 0 {
-                return None;
-            }
-            match holds.single()? {
-                Value::Bool(true) => {}
-                _ => return Some(false),
-            }
-        }
-        Some(true)
+    /// Runs instance `a` alone.
+    fn instance(&mut self, a: usize, s: &[Word]) -> Ran {
+        let (model, vm) = &mut self.alone[a];
+        drive(vm, &mut self.heap, self.layout, &model.next, s, usize::MAX)
     }
 
-    /// The initial states, if `init` yields one that is known.
-    fn init(&self) -> Option<Concrete> {
-        let init = inline(self.p, self.p.model.init).ok()?;
-        if emissions(&init.body) != Some(1) {
-            return None;
+    /// Whether the constraints keep `s`.
+    fn kept(&mut self, s: &[Word]) -> Result<bool, String> {
+        for c in &self.model.constraints {
+            let holds = self.vm.holds(&mut self.heap, &c.entry, s, None);
+            if !holds.map_err(|err| err.message)? {
+                return Ok(false);
+            }
         }
-        let mut i =
-            Interp::new(self.p, &self.f.slots, vec![Bound::empty(); self.f.slots.len], FUEL);
-        i.step(&init.body, &mut vec![None; init.locals.len()]);
-        (0..self.f.slots.len).map(|slot| one(i.fx.given.get(&slot)?)).collect()
+        Ok(true)
+    }
+
+    /// The initial states to search from, each once, of the first `most` that `init` yields, and how
+    /// many it yields.
+    fn init(&mut self, most: usize) -> Result<(Vec<Vec<Word>>, usize), String> {
+        let ran = drive(&mut self.vm, &mut self.heap, self.layout, &self.model.init, &[], most);
+        if let Some(err) = ran.error {
+            return Err(format!("its `init` fails: {err}"));
+        }
+        let yielded = ran.out.len();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for s in ran.out {
+            if s.overflow.is_none() && self.kept(&s.slots)? && seen.insert(s.slots.clone()) {
+                out.push(s.slots);
+            }
+        }
+        Ok((out, yielded))
+    }
+
+    fn show(&self, slot: usize, w: Word) -> String {
+        if w == Word::ABSENT {
+            return "nothing".into();
+        }
+        format!("{:?}", decode(self.p, self.heap.store, w, self.types[slot]))
+    }
+
+    /// Fails unless the bounds allow `s`.
+    fn bounded(&self, s: &[Word]) -> Result<(), String> {
+        for (slot, w) in s.iter().enumerate() {
+            let bound = &self.f.bounds[slot];
+            let ok = match &bound.vals {
+                _ if *w == Word::ABSENT => bound.absent,
+                Some(vals) => {
+                    vals.contains(&Val(decode(self.p, self.heap.store, *w, self.types[slot])))
+                }
+                None => true,
+            };
+            if !ok {
+                return Err(format!("bounds: slot {slot} holds {}", self.show(slot, *w)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails unless the instances, in order, do what `next` does in `s`: the same successors in
+    /// the same order, repeats too, and then the same error. Returns what each does.
+    fn ordered(&mut self, s: &[Word]) -> Result<Vec<Ran>, String> {
+        let all: Vec<Ran> = (0..self.alone.len()).map(|a| self.instance(a, s)).collect();
+        if let Some(a) = all.iter().position(|ran| ran.out.len() > 1) {
+            return Err(format!("order: {} yields twice", self.f.instances[a].name));
+        }
+        let mut whole = Ran { out: Vec::new(), error: None };
+        for ran in &all {
+            whole.out.extend(ran.out.iter().cloned());
+            if ran.error.is_some() {
+                whole.error = ran.error.clone();
+                break;
+            }
+        }
+        let next = self.next(s);
+        if next == whole {
+            return Ok(all);
+        }
+        let at = next.out.iter().zip(&whole.out).position(|(x, y)| x != y);
+        Err(format!(
+            "order: `next` yields {} and then {:?}, the instances {} and then {:?}; \
+             they first differ at {at:?}",
+            next.out.len(),
+            next.error,
+            whole.out.len(),
+            whole.error
+        ))
+    }
+
+    /// Fails if `ran`, instance `a` from `s`, changed a slot it isn't said to write.
+    fn writes(&self, a: usize, s: &[Word], ran: &Ran) -> Result<(), String> {
+        let a = &self.f.instances[a];
+        for t in &ran.out {
+            if t.overflow.is_some() && !a.overflow {
+                return Err(format!("writes: {} overflows a map", a.name));
+            }
+            let changed = |slot: &usize| s[*slot] != t.slots[*slot];
+            if let Some(slot) = (0..s.len()).filter(changed).find(|i| !a.writes.contains(*i)) {
+                return Err(format!("writes: {} changes slot {slot}", a.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails if instance `a`, which did `ran` from `s`, does something else from `t`, which
+    /// differs from `s` only in slots it isn't said to read.
+    fn unread(&mut self, a: usize, s: &[Word], ran: &Ran, t: &[Word]) -> Result<(), String> {
+        let other = self.instance(a, t);
+        let a = &self.f.instances[a];
+        // A slot it may write gets the same value both times, or is left alone both times.
+        let same_slot = |x: &[Word], y: &[Word], slot: usize| {
+            let left_alone = x[slot] == s[slot] && y[slot] == t[slot];
+            left_alone || a.writes.contains(slot) && x[slot] == y[slot]
+        };
+        let same = |(x, y): (&Successor, &Successor)| {
+            x.overflow == y.overflow
+                && (x.overflow.is_some()
+                    || (0..s.len()).all(|slot| same_slot(&x.slots, &y.slots, slot)))
+        };
+        if ran.error == other.error
+            && ran.out.len() == other.out.len()
+            && ran.out.iter().zip(&other.out).all(same)
+        {
+            return Ok(());
+        }
+        let changed: Vec<usize> = (0..s.len()).filter(|i| s[*i] != t[*i]).collect();
+        Err(format!("reads: {} depends on one of slots {changed:?}", a.name))
+    }
+
+    /// What to put in each slot: its bound's values, or without a bound those seen in `states`.
+    fn others(&mut self, states: &[Vec<Word>]) -> Vec<Vec<Word>> {
+        let mut out = Vec::new();
+        for (slot, bound) in self.f.bounds.iter().enumerate() {
+            let mut words: Vec<Word> = match &bound.vals {
+                Some(vals) => {
+                    vals.iter().map(|v| encode(&mut self.heap, &v.0).expect("a value")).collect()
+                }
+                None => {
+                    let mut seen = HashSet::new();
+                    states.iter().map(|s| s[slot]).filter(|w| seen.insert(*w)).take(32).collect()
+                }
+            };
+            if bound.absent && !words.contains(&Word::ABSENT) {
+                words.push(Word::ABSENT);
+            }
+            out.push(words);
+        }
+        out
     }
 }
 
-/// The one thing a bound allows.
-fn one(b: &Bound) -> Option<Option<Val>> {
-    let vals = b.vals.as_ref()?;
-    match (b.absent, vals.len()) {
-        (true, 0) => Some(None),
-        (false, 1) => Some(vals.first().cloned()),
-        _ => None,
-    }
+/// How much [`hold`] checked.
+#[derive(Debug, Default)]
+struct Held {
+    states: usize,
+    /// Whether those were all the states.
+    finished: bool,
+    /// The states whose slots were changed.
+    sampled: usize,
+    /// The runs with a slot changed that the instance doesn't read.
+    changed: u64,
+    /// The runs of two independent instances in both orders.
+    pairs: u64,
 }
 
-/// A search, as far as it went: the states in the order found, each with the parent and index that
-/// found it.
+/// The most states of a model to change slots in.
+const SAMPLE: usize = 24;
+
+/// Checks the footprints on the first `cap` states. On each: the bounds allow it, the instances
+/// do what `next` does in its order, and each changes only what it is said to write. On a sample of
+/// them: an instance does the same whatever the bounds allow in the slots it isn't said to read, and
+/// independent instances commute.
+fn hold(e: &mut Engine<'_, '_>, cap: usize) -> Result<Held, String> {
+    let (mut states, yielded) = e.init(cap)?;
+    // At the cap, there may be more initial states.
+    let all = yielded < cap;
+    let mut seen: HashSet<Vec<Word>> = states.iter().cloned().collect();
+    let mut held = Held::default();
+    while held.states < states.len().min(cap) {
+        let s = states[held.states].clone();
+        held.states += 1;
+        e.bounded(&s)?;
+        for (a, ran) in e.ordered(&s)?.into_iter().enumerate() {
+            e.writes(a, &s, &ran)?;
+            for t in ran.out.into_iter().filter(|t| t.overflow.is_none()) {
+                if !seen.contains(&t.slots) && e.kept(&t.slots) == Ok(true) {
+                    seen.insert(t.slots.clone());
+                    states.push(t.slots);
+                }
+            }
+        }
+    }
+    held.finished = all && held.states == states.len();
+
+    let others = e.others(&states);
+    let f = e.f;
+    for n in (0..held.states).step_by(held.states.div_ceil(SAMPLE).max(1)) {
+        let s = &states[n];
+        held.sampled += 1;
+        let ran: Vec<Ran> = (0..f.instances.len()).map(|a| e.instance(a, s)).collect();
+        for (i, a) in f.instances.iter().enumerate() {
+            // Each slot alone, and then all of them.
+            let mut all = s.clone();
+            for slot in (0..s.len()).filter(|slot| !a.reads.contains(*slot)) {
+                let words: Vec<Word> =
+                    others[slot].iter().copied().filter(|w| *w != s[slot]).collect();
+                let Some(w) = words.get((n + i) % words.len().max(1)) else { continue };
+                let mut t = s.clone();
+                t[slot] = *w;
+                e.unread(i, s, &ran[i], &t)?;
+                all[slot] = words[(n + i + slot) % words.len()];
+                held.changed += 1;
+            }
+            e.unread(i, s, &ran[i], &all)?;
+
+            let [Successor { slots: t, overflow: None }] = &ran[i].out[..] else { continue };
+            for (j, b) in f.instances.iter().enumerate() {
+                if i == j || a.depends_on(b) {
+                    continue;
+                }
+                held.pairs += 1;
+                let after = e.instance(j, t);
+                let turned = format!("commute: {} changes what {} does", a.name, b.name);
+                if after.error != ran[j].error || after.out.len() != ran[j].out.len() {
+                    return Err(turned);
+                }
+                if let [Successor { slots: u, overflow: None }] = &ran[j].out[..]
+                    && e.instance(i, u) != after
+                {
+                    return Err(turned);
+                }
+            }
+        }
+    }
+    Ok(held)
+}
+
+/// A search, as far as it went.
+#[derive(PartialEq)]
 struct Search {
-    order: Vec<Concrete>,
+    /// The states in the order found.
+    order: Vec<Vec<Word>>,
+    /// The parent of each and its index among the parent's successors, but for the initial ones.
     marks: Vec<Option<(usize, usize)>>,
     generated: u64,
     /// The states expanded: all of them if the search finished.
     expanded: usize,
+    /// Where an error, or a map that overflowed, stopped it: the parent, the instance, the error.
+    stopped: Option<(usize, usize, Option<String>)>,
+    /// Whether it had all the initial states and expanded every state.
+    finished: bool,
 }
 
 /// A breadth-first search that expands `limit` states, with the sleep sets of `plan` if there is
-/// one: each state's mask comes from the arrival with the lowest mark. None if the interpreter
-/// can't follow it.
-fn search(m: &mut Machine<'_>, plan: Option<&SleepPlan>, limit: usize) -> Option<Search> {
-    let init = m.init()?;
-    m.kept(&init)?.then_some(())?;
-    let mut seen = BTreeSet::from([init.clone()]);
-    let mut out = Search { order: vec![init], marks: vec![None], generated: 1, expanded: 0 };
-    let mut sleep = vec![0u64];
-    while out.expanded < out.order.len().min(limit) {
+/// one: each state's mask comes from the arrival with the lowest mark.
+fn search(
+    e: &mut Engine<'_, '_>,
+    plan: Option<&SleepPlan>,
+    limit: usize,
+) -> Result<Search, String> {
+    let (order, yielded) = e.init(limit)?;
+    let mut seen: HashSet<Vec<Word>> = order.iter().cloned().collect();
+    let mut sleep = vec![0u64; order.len()];
+    let mut out = Search {
+        marks: vec![None; order.len()],
+        generated: yielded as u64,
+        order,
+        expanded: 0,
+        stopped: None,
+        finished: false,
+    };
+    while out.stopped.is_none() && out.expanded < out.order.len().min(limit) {
         let at = out.expanded;
         let s = out.order[at].clone();
-        let mut enabled = sleep[at];
-        for (c, a) in m.f.instances.iter().enumerate() {
-            if sleep[at] >> c & 1 == 1 {
+        let asleep = sleep[at];
+        let mut enabled = asleep;
+        for c in (0..e.f.instances.len()).filter(|c| asleep >> c & 1 == 0) {
+            let mut ran = e.instance(c, &s);
+            let Some(t) = ran.out.pop() else {
+                if ran.error.is_some() {
+                    out.stopped = Some((at, c, ran.error));
+                    break;
+                }
                 continue;
-            }
-            let t = match m.run(&s, &a.step) {
-                Ran::Disabled => continue,
-                Ran::Unknown => return None,
-                Ran::Next(t) => t,
             };
-            let below = (1u64 << c) - 1;
-            let index = (enabled & below).count_ones() as usize;
-            let mask = plan.map_or(0, |p| (sleep[at] | enabled & below) & p.can_sleep & !p.dep[c]);
+            let below = enabled & ((1u64 << c) - 1);
+            let mask = plan.map_or(0, |p| (asleep | below) & p.can_sleep & !p.dep[c]);
             enabled |= 1 << c;
-            if m.kept(&t)? && seen.insert(t.clone()) {
-                out.order.push(t);
-                out.marks.push(Some((at, index)));
-                sleep.push(mask);
+            let kept =
+                if t.overflow.is_some() { Err(None) } else { e.kept(&t.slots).map_err(Some) };
+            match kept {
+                Err(err) => {
+                    out.stopped = Some((at, c, err));
+                    break;
+                }
+                Ok(true) if seen.insert(t.slots.clone()) => {
+                    out.order.push(t.slots);
+                    out.marks.push(Some((at, below.count_ones() as usize)));
+                    sleep.push(mask);
+                }
+                Ok(_) => {}
             }
         }
         out.generated += u64::from(enabled.count_ones());
         out.expanded += 1;
     }
-    Some(out)
-}
-
-/// `p` with its instances, in order, for `next`.
-fn unrolled(p: &Program, f: &Footprints) -> Program {
-    let mut q = p.clone();
-    let next = &mut q.actions[p.model.next.index()];
-    next.body = Step::Any(f.instances.iter().map(|a| a.step.clone()).collect());
-    next.locals = f.locals.clone();
-    q
+    out.finished = yielded < limit && out.stopped.is_none() && out.expanded == out.order.len();
+    Ok(out)
 }
 
 fn options(max_distinct: u64) -> Options {
@@ -223,142 +507,336 @@ fn options(max_distinct: u64) -> Options {
     }
 }
 
+/// Fails unless the analysis has the engine's slots, with its keys in its order.
+fn same_slots(e: &Engine<'_, '_>) -> Result<(), String> {
+    let (layout, slots) = (e.layout, &e.f.slots);
+    if layout.slots != slots.len {
+        return Err(format!("{} slots, not {}", slots.len, layout.slots));
+    }
+    for (i, field) in slots.fields.iter().enumerate() {
+        let at = layout.fields[i];
+        let keys = match (at.keys, e.p.ty(e.p.state_fields()[i].ty)) {
+            (Some(d), Type::Map(k, _)) => {
+                let words = &layout.domains[d as usize].keys;
+                Some(words.iter().map(|w| Val(decode(e.p, e.heap.store, *w, *k))).collect())
+            }
+            _ => None,
+        };
+        if at.slot as usize != field.first || keys != field.keys {
+            return Err(format!("field {i} is laid out differently"));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn slots_are_the_engines() {
-    for (name, p, f) in analyzed(ValueBounds::Unbounded) {
-        let store = Store::new(12, 1);
-        let mut heap = Heap::new(store.writer(0));
-        let Ok(compiled) = compile(&p, &[], &[], &mut heap, Backend::Vm) else { continue };
-        let layout = &compiled.code.layout;
-        assert_eq!(layout.slots, f.slots.len, "{name}");
-        for (i, field) in f.slots.fields.iter().enumerate() {
-            assert_eq!(layout.fields[i].slot as usize, field.first, "{name}, field {i}");
-            assert_eq!(layout.fields[i].keys.is_some(), field.keys.is_some(), "{name}, field {i}");
-        }
+    for (name, p, f) in analyzed(ValueBounds::Unbounded).taken {
+        let same =
+            on_engine(&p, &f, |e| same_slots(e)).unwrap_or_else(|why| panic!("{name}: {why}"));
+        assert_eq!(same, Ok(()), "{name}");
     }
 }
 
-/// Marks hold a successor's index among its parent's, so the instances must yield what `next`
-/// does, in its order. A limit on the states stops both searches at the same one if they do.
+/// The gate of RFD0027's first phase, as far as the cap lets it go. It says what it didn't cover.
 #[test]
-fn unrolled_instances_do_what_next_does() {
-    let mut checked = 0;
-    for (name, p, f) in analyzed(ValueBounds::FixedPoint) {
-        let q = unrolled(&p, &f);
-        {
-            let limit = 300;
-            let [a, b] = [&p, &q].map(|p| check_on(p, &options(limit), Backend::Vm));
-            let counts = |r: &crate::Report| (r.distinct, r.generated, r.depth);
-            assert_eq!(counts(&a), counts(&b), "{name}");
-            match (&a.outcome, &b.outcome) {
-                // The same states. The steps to them are named by action, which inlining loses.
-                (
-                    Outcome::InvariantViolated { name: x, trace: s },
-                    Outcome::InvariantViolated { name: y, trace: t },
-                ) => {
-                    assert_eq!(x, y, "{name}");
-                    let states = |t: &[crate::State]| -> Vec<_> {
-                        t.iter().map(|s| s.fields.clone()).collect()
-                    };
-                    assert_eq!(states(s), states(t), "{name}");
-                }
-                (a, b) => assert_eq!(
-                    std::mem::discriminant(a),
-                    std::mem::discriminant(b),
-                    "{name}: {a:?} and {b:?}"
-                ),
-            }
-        }
-        checked += 1;
-    }
-    assert!(checked >= 20, "only {checked} ports were unrolled");
-}
-
-/// Every state reached is in the bounds, every instance changes only what it says it writes, and
-/// two instances that are independent commute, neither turning the other on or off.
-#[test]
-fn footprints_hold_on_every_state_of_the_ports() {
-    let (mut searched, mut pairs) = (0, 0u64);
-    for (name, p, f) in analyzed(ValueBounds::FixedPoint) {
-        let mut m = Machine::new(&p, &f);
-        let Some(found) = search(&mut m, None, 60) else { continue };
-        searched += 1;
-        let stride = found.expanded.div_ceil(8);
-        for (n, s) in found.order[..found.expanded].iter().enumerate() {
-            for (slot, v) in s.iter().enumerate() {
-                let bound = &f.bounds[slot];
-                let ok = match (v, &bound.vals) {
-                    (None, _) => bound.absent,
-                    (Some(v), Some(vals)) => vals.contains(v),
-                    (Some(_), None) => true,
-                };
-                assert!(ok, "{name}: slot {slot} holds {v:?}, outside {bound:?}");
-            }
-            let next: Vec<Ran> = f.instances.iter().map(|a| m.run(s, &a.step)).collect();
-            for (a, ran) in f.instances.iter().zip(&next) {
-                let Ran::Next(t) = ran else { continue };
-                for slot in (0..s.len()).filter(|i| s[*i] != t[*i]) {
-                    assert!(a.writes.contains(slot), "{name}: {} writes slot {slot}", a.name);
-                }
-            }
-            if n % stride != 0 {
-                continue;
-            }
-            for (i, a) in f.instances.iter().enumerate() {
-                let Ran::Next(t) = &next[i] else { continue };
-                for (j, b) in f.instances.iter().enumerate() {
-                    if i == j || a.depends_on(b) {
-                        continue;
-                    }
-                    pairs += 1;
-                    match (&next[j], m.run(t, &b.step)) {
-                        (Ran::Disabled, Ran::Disabled) => {}
-                        (Ran::Next(u), Ran::Next(tb)) => {
-                            let Ran::Next(ua) = m.run(u, &a.step) else {
-                                panic!("{name}: {} turns {} off", b.name, a.name)
-                            };
-                            assert_eq!(tb, ua, "{name}: {} and {}", a.name, b.name);
-                        }
-                        _ => panic!("{name}: {} turns {} on or off", a.name, b.name),
-                    }
-                }
+fn footprints_hold_on_the_ports() {
+    let Ports { taken, declined } = analyzed(ValueBounds::FixedPoint);
+    let cap = cap(120);
+    let (mut finished, mut capped, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut changed, mut pairs) = (0, 0);
+    for (name, p, f) in &taken {
+        match on_engine(p, f, |e| (e.init(cap).err(), hold(e, cap))) {
+            Err(why) | Ok((Some(why), _)) => skipped.push(format!("{name}: {why}")),
+            Ok((None, held)) => {
+                let held = held.unwrap_or_else(|why| panic!("{name}: {why}"));
+                changed += held.changed;
+                pairs += held.pairs;
+                let states = format!("{name} ({}, {} sampled)", held.states, held.sampled);
+                if held.finished { finished.push(states) } else { capped.push(states) }
             }
         }
     }
-    assert!(searched >= 10, "only {searched} ports were searched");
+    println!("every state of {} models: {finished:#?}", finished.len());
+    println!("only the first {cap} states of {} models: {capped:#?}", capped.len());
+    println!("nothing of {} models: {skipped:#?}", skipped.len());
+    println!("declined: {declined:#?}");
+    println!("{changed} runs with an unread slot changed, {pairs} independent pairs");
+    assert_eq!(skipped, Vec::<String>::new(), "models the analysis takes but the engine doesn't");
+    assert!(finished.len() >= 20, "only {} models were covered", finished.len());
+    assert!(changed >= 10_000, "only {changed} unread slots were changed");
     assert!(pairs >= 1000, "only {pairs} independent pairs were tried");
 }
 
-/// The interpreter counts what the engine does, and with sleep sets it finds the same states, in
-/// the same order, from the same parents.
+/// With sleep sets a search finds the same states, in the same order, from the same parents, and
+/// stops at the same place. Without them, the search here counts what the engine's does.
 #[test]
 fn sleep_sets_change_no_mark_on_the_ports() {
+    let cap = cap(120);
     let (mut counted, mut slept) = (0, 0);
-    for (name, p, f) in analyzed(ValueBounds::FixedPoint) {
-        let mut m = Machine::new(&p, &f);
-        let Some(plain) = search(&mut m, None, 80) else { continue };
-        let finished = plain.expanded == plain.order.len();
-        let report = check_on(&p, &options(1_000), Backend::Vm);
-        // A plain search doesn't stop where the engine does.
-        if finished
-            && report.outcome == Outcome::Ok
+    for (name, p, f) in analyzed(ValueBounds::FixedPoint).taken {
+        let plan = sleep_plan(&p, ValueBounds::FixedPoint);
+        let (plain, with) = on_engine(&p, &f, |e| {
+            let plain = search(e, None, cap).unwrap();
+            (plain, plan.ok().map(|plan| search(e, Some(&plan), cap).unwrap()))
+        })
+        .unwrap_or_else(|why| panic!("{name}: {why}"));
+        // The engine stops where a plain search doesn't, and stores other states.
+        if plain.finished
             && p.model.symmetry.is_empty()
             && p.model.view.is_none()
             && p.model.step_constraints.is_empty()
         {
-            let counts = (plain.order.len() as u64, plain.generated);
-            assert_eq!(counts, (report.distinct, report.generated), "{name}");
-            counted += 1;
+            let report = check_on(&p, &options(cap as u64), Backend::Vm);
+            if report.outcome == Outcome::Ok {
+                let counts = (plain.order.len() as u64, plain.generated);
+                assert_eq!(counts, (report.distinct, report.generated), "{name}");
+                counted += 1;
+            }
         }
-        let Ok(plan) = sleep_plan(&p, ValueBounds::FixedPoint) else { continue };
-        let with = search(&mut m, Some(&plan), 80).expect("sleeping only skips work");
-        assert_eq!(plain.order, with.order, "{name}");
-        assert_eq!(plain.marks, with.marks, "{name}");
-        assert_eq!(plain.generated, with.generated, "{name}");
-        slept += 1;
+        if let Some(with) = with {
+            assert!(plain == with, "{name}: sleep sets change the search");
+            slept += 1;
+        }
     }
+    println!("{counted} models counted, {slept} searched with sleep sets, to {cap} states each");
     assert!(counted >= 10, "only {counted} ports were counted");
     assert!(slept >= 3, "only {slept} ports had a plan");
+}
+
+fn load(source: &str) -> Program {
+    spock_types::load("test.spock", source, Some("m")).unwrap_or_else(|err| panic!("{err:?}"))
+}
+
+/// Checks everything about a small model, all of whose states it visits.
+fn holds(p: &Program, f: &Footprints) -> Result<Held, String> {
+    on_engine(p, f, |e| {
+        same_slots(e)?;
+        let held = hold(e, 1000)?;
+        assert!(held.finished);
+        Ok(held)
+    })
+    .unwrap()
+}
+
+/// The index of the instance of action `name`.
+fn at(f: &Footprints, name: &str) -> usize {
+    f.instances.iter().position(|a| a.name.contains(name)).unwrap()
+}
+
+/// `put` does `put`, and `set` sets `flag`, in the order given.
+fn conditional(put: &str, order: &str, rest: &str) -> Program {
+    load(&format!(
+        "const FULL: Map<0..2, Int>;
+        struct State {{ flag: Bool, m: Map<0..2, Int>, done: Bool }}
+        impl State {{
+            action init() -> State {{ State {{ flag: false, m: {{}}, done: false }} }}
+            action put(self) -> State {{ require !self.done; {put} }}
+            action set(self) -> State {{ require !self.flag; Self {{ ..self, flag: true }} }}
+            action next(self) -> State {{ any {{ {order} }} }}
+            fn small(self) -> Bool {{
+                let mm = if self.flag {{ FULL }} else {{ {{}} }};
+                mm.len() == 0
+            }}
+        }}
+        model m {{ const FULL = {{0 -> 1}}; init = State::init; next = State::next; {rest} }}"
+    ))
+}
+
+#[test]
+fn a_map_chosen_by_a_branch_depends_on_what_chose_it() {
+    let choices = [
+        // A constant and a literal, both ways around, and a constant from a `match`.
+        "if self.flag { FULL } else { {} }",
+        "if self.flag { {} } else { FULL }",
+        "match self.flag { true => FULL, false => ({}) }",
+        // Maps the analysis has key by key.
+        "if self.flag { self.m.update(0, 1) } else { self.m }",
+        "if self.flag { {k -> 1 for k in {0}} } else { {k -> 1 for k in {1}} }",
+    ];
+    for choice in choices {
+        let put = format!("Self {{ ..self, done: true, m: {choice} }}");
+        let p = conditional(&put, "self.put(), self.set()", "");
+        for mode in MODES {
+            let f = analyze(&p, mode).unwrap();
+            let [put, set] = ["put", "set"].map(|name| &f.instances[at(&f, name)]);
+            assert!(put.reads.contains(0), "{choice}, {mode:?}: `put` reads `flag`");
+            assert!(put.depends_on(set), "{choice}, {mode:?}");
+            let differ = on_engine(&p, &f, |e| {
+                let [put, set] = ["put", "set"].map(|name| at(e.f, name));
+                let s = e.init(usize::MAX).unwrap().0.remove(0);
+                let mut then = |a, b| {
+                    let t = e.instance(a, &s).out.remove(0);
+                    e.instance(b, &t.slots).out.remove(0).slots
+                };
+                then(put, set) != then(set, put)
+            });
+            assert_eq!(differ, Ok(true), "{choice}: the orders reach two states");
+            holds(&p, &f).unwrap_or_else(|why| panic!("{choice}, {mode:?}: {why}"));
+        }
+    }
+}
+
+#[test]
+fn a_key_a_branch_may_leave_out_makes_an_error_depend_on_it() {
+    let put = "let mm = if !self.flag { FULL } else { {} };
+        let unused = mm[0];
+        Self { ..self, done: true }";
+    let p = conditional(put, "self.put(), self.set()", "");
+    for mode in MODES {
+        let f = analyze(&p, mode).unwrap();
+        assert!(f.instances[0].reads.contains(0), "{mode:?}: `flag` decides the error");
+        assert!(f.instances[0].depends_on(&f.instances[1]), "{mode:?}");
+        let errors = on_engine(&p, &f, |e| {
+            let s = e.init(usize::MAX).unwrap().0.remove(0);
+            let t = e.instance(1, &s).out.remove(0).slots;
+            [s, t].map(|s| e.instance(0, &s).error.is_some())
+        });
+        assert_eq!(errors, Ok([false, true]), "`put` fails only after `set`");
+        holds(&p, &f).unwrap_or_else(|why| panic!("{mode:?}: {why}"));
+    }
+}
+
+#[test]
+fn a_constraint_on_a_map_a_branch_chose_reads_what_chose_it() {
+    let put = "Self { ..self, done: true }";
+    let p = conditional(put, "self.set(), self.put()", "constraints = [State::small];");
+    for mode in MODES {
+        let f = analyze(&p, mode).unwrap();
+        assert!(f.constraint_reads.contains(0), "{mode:?}: the constraint reads `flag`");
+        // `put` is the only one left that may sleep, and nothing comes after it.
+        assert_eq!(sleep_plan(&p, mode).err(), Some(Decline::NoIndependentPair), "{mode:?}");
+        let kept = on_engine(&p, &f, |e| {
+            let s = e.init(usize::MAX).unwrap().0.remove(0);
+            let t = e.instance(at(e.f, "set"), &s).out.remove(0).slots;
+            [e.kept(&s), e.kept(&t)]
+        });
+        assert_eq!(kept, Ok([Ok(true), Ok(false)]), "`set` leaves the model");
+        holds(&p, &f).unwrap_or_else(|why| panic!("{mode:?}: {why}"));
+    }
+}
+
+#[test]
+fn keys_no_word_holds_leave_the_map_whole() {
+    use crate::word::{SMALL_MAX as MAX, SMALL_MIN as MIN};
+    let ranges = [
+        ((MAX - 1, MAX), true),
+        ((MAX, MAX + 1), false),
+        ((MAX + 1, MAX + 3), false),
+        ((MIN, MIN + 1), true),
+        ((MIN - 1, MIN), false),
+        ((MIN - 3, MIN - 1), false),
+    ];
+    for ((lo, hi), slotted) in ranges {
+        for (key, each) in [(format!("{lo}..={hi}"), 1), (format!("(Bool, {lo}..={hi})"), 2)] {
+            let p = load(&format!(
+                "struct State {{ m: Map<{key}, Int>, done: Bool }}
+                impl State {{
+                    action init() -> State {{ State {{ m: {{}}, done: false }} }}
+                    action next(self) -> State {{ require !self.done; Self {{ ..self, done: true }} }}
+                }}
+                model m {{ init = State::init; next = State::next; }}"
+            ));
+            for mode in MODES {
+                let f = analyze(&p, mode).unwrap();
+                let first = if slotted { each * (hi - lo + 1) as usize } else { 1 };
+                assert_eq!(f.slot(1, None), Some(first), "`done`, after a map from {key}");
+                assert_eq!(f.instances[0].writes, SlotSet::of(first), "{key}");
+                holds(&p, &f).unwrap_or_else(|why| panic!("{key}, {mode:?}: {why}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_layout_the_analysis_cannot_know_is_declined() {
+    // The engine runs the recursive function, and gives the map two slots. The analysis doesn't.
+    let p = load(
+        "fn down(n: Int) -> Int { if n == 0 { 1 } else { down(n - 1) } }
+        const N: Int;
+        struct State { m: Map<0..=N, Int>, done: Bool }
+        impl State {
+            action init() -> State { State { m: {}, done: false } }
+            action next(self) -> State { require !self.done; Self { ..self, done: true } }
+        }
+        model m { const N = down(3); init = State::init; next = State::next; }",
+    );
+    for mode in MODES {
+        assert_eq!(analyze(&p, mode).err(), Some(Decline::UnknownLayout));
+    }
+}
+
+/// The checks above must be able to fail: each wrong footprint here is one they must catch.
+#[test]
+fn a_wrong_footprint_is_caught() {
+    let without = |set: &SlotSet, slot| {
+        let mut out = SlotSet::default();
+        set.iter().filter(|s| *s != slot).for_each(|s| out.insert(s));
+        out
+    };
+    let caught = |p: &Program, f: &Footprints, by: &str| {
+        let why = holds(p, f).err().unwrap_or_else(|| panic!("not caught by {by}"));
+        assert!(why.starts_with(by), "{why}");
+    };
+
+    let put = "Self { ..self, done: true, m: if self.flag { FULL } else { {} } }";
+    let p = conditional(put, "self.put(), self.set()", "");
+    for mode in MODES {
+        let wrong = |change: &dyn Fn(&mut Footprints)| {
+            let mut f = analyze(&p, mode).unwrap();
+            holds(&p, &f).unwrap();
+            change(&mut f);
+            f
+        };
+        let selector = wrong(&|f| f.instances[0].reads = without(&f.instances[0].reads, 0));
+        caught(&p, &selector, "reads: ");
+        let write = wrong(&|f| f.instances[0].writes = without(&f.instances[0].writes, 1));
+        caught(&p, &write, "writes: ");
+        caught(&p, &wrong(&|f| f.instances.swap(0, 1)), "order: ");
+    }
+    // One that only sometimes writes what it writes: `flag` decides which.
+    let sometimes = conditional(
+        "Self { ..self, done: true, m: if self.flag { self.m.update(0, 1) } else { self.m } }",
+        "self.put(), self.set()",
+        "",
+    );
+    let mut f = analyze(&sometimes, ValueBounds::FixedPoint).unwrap();
+    holds(&sometimes, &f).unwrap();
+    f.instances[0].reads = without(&f.instances[0].reads, 0);
+    caught(&sometimes, &f, "reads: ");
+
+    let mut f = analyze(&p, ValueBounds::FixedPoint).unwrap();
+    f.bounds[0].vals = Some(Default::default());
+    caught(&p, &f, "bounds: ");
+
+    // Two instances with one successor, one that fails, and one the error hides. The same counts
+    // and outcome could come of another order.
+    let p = load(
+        "struct State { x: 0..3, m: Map<0..3, Int> }
+        impl State {
+            action init() -> State { State { x: 0, m: {0 -> 0} } }
+            action one(self) -> State { require self.x == 0; Self { ..self, x: 1 } }
+            action two(self) -> State { require self.x == 0; Self { ..self, x: 2 } }
+            action read(self) -> State { require self.m[self.x + 1] == 1; Self { ..self, x: 0 } }
+            action next(self) -> State {
+                any { self.one(), self.one(), self.two(), self.read(), self.two() }
+            }
+        }
+        model m { init = State::init; next = State::next; }",
+    );
+    let f = || analyze(&p, ValueBounds::FixedPoint).unwrap();
+    holds(&p, &f()).unwrap();
+    for (i, j) in [(1, 2), (2, 3), (3, 4)] {
+        let mut f = f();
+        f.instances.swap(i, j);
+        caught(&p, &f, "order: ");
+    }
+    let mut once = f();
+    once.instances.remove(1);
+    caught(&p, &once, "order: ");
+    let mut silent = f();
+    silent.instances.remove(3);
+    caught(&p, &silent, "order: ");
 }
 
 #[test]

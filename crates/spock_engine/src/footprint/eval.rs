@@ -204,13 +204,6 @@ impl Cell {
             _ => None,
         }
     }
-
-    fn tainted(self, deps: &SlotSet) -> Cell {
-        let vals = self.vals();
-        let mut own = self.av.deps;
-        own.union(deps);
-        Cell::new(self.absent, vals, own, self.av.copy)
-    }
 }
 
 /// The locals of the body being run.
@@ -413,8 +406,12 @@ impl<'p> Interp<'p> {
         Rc::new((0..n).map(part).collect())
     }
 
-    /// Either of `a` and `b`.
-    fn join(&mut self, a: Av, b: Av) -> Av {
+    /// Either of `a` and `b`, as the slots in `choice` decide.
+    ///
+    /// The choice is added to each joined value, key by key and field by field, and only then may
+    /// one be settled. Added to a side alone it would be lost: what is always one thing on its side
+    /// depends on nothing, and a key a side lacks has no cell there to hold it.
+    fn join(&mut self, a: Av, b: Av, choice: &SlotSet) -> Av {
         let copy = a.copy.filter(|_| a.copy == b.copy);
         match (&a.shape, &b.shape) {
             (Shape::State(_), _) | (_, Shape::State(_)) => {
@@ -422,8 +419,11 @@ impl<'p> Interp<'p> {
                     return if a.is_never() { b } else { a };
                 }
                 let (x, y) = (self.fields(&a), self.fields(&b));
-                let fields =
-                    x.iter().zip(y.iter()).map(|(x, y)| self.join(x.clone(), y.clone())).collect();
+                let fields = x
+                    .iter()
+                    .zip(y.iter())
+                    .map(|(x, y)| self.join(x.clone(), y.clone(), choice))
+                    .collect();
                 Av { shape: Shape::State(Rc::new(fields)), deps: SlotSet::default(), copy: None }
             }
             (Shape::Map(_), _) | (_, Shape::Map(_)) => {
@@ -433,6 +433,7 @@ impl<'p> Interp<'p> {
                 let (Some(x), Some(y)) = (self.cells(&a), self.cells(&b)) else {
                     let mut deps = a.all_deps();
                     deps.union(&b.all_deps());
+                    deps.union(choice);
                     return Av::any(deps);
                 };
                 let keys: BTreeSet<&Val> = x.keys().chain(y.keys()).collect();
@@ -440,7 +441,7 @@ impl<'p> Interp<'p> {
                 for k in keys {
                     let (c, d) = (x.get(k).cloned(), y.get(k).cloned());
                     let (c, d) = (c.unwrap_or(Cell::absent()), d.unwrap_or(Cell::absent()));
-                    cells.insert(k.clone(), self.join_cells(c, d));
+                    cells.insert(k.clone(), self.join_cells(c, d, choice));
                 }
                 Self::map_of(cells)
             }
@@ -455,18 +456,20 @@ impl<'p> Interp<'p> {
                 };
                 let mut deps = a.deps;
                 deps.union(&b.deps);
+                deps.union(choice);
                 Av { shape: Shape::Vals(vals), deps, copy }.settled()
             }
         }
     }
 
-    fn join_cells(&mut self, a: Cell, b: Cell) -> Cell {
+    fn join_cells(&mut self, a: Cell, b: Cell, choice: &SlotSet) -> Cell {
         let copy = a.av.copy.filter(|_| a.av.copy == b.av.copy);
         let absent = a.absent || b.absent;
         // Unsettled: what one side alone decides, the choice between them may not.
         let mut deps = a.av.deps.clone();
         deps.union(&b.av.deps);
-        let vals = match self.join(a.av, b.av).shape {
+        deps.union(choice);
+        let vals = match self.join(a.av, b.av, choice).shape {
             Shape::Vals(v) => v,
             _ => None,
         };
@@ -568,14 +571,14 @@ impl<'p> Interp<'p> {
             }
             let av = c.av.clone().settled();
             out = Some(match out {
-                Some(out) => self.join(out, av),
+                Some(out) => self.join(out, av, &choice),
                 None => av,
             });
         }
         if missing {
             self.charge(&decide);
         }
-        out.unwrap_or(Av::never()).tainted(&choice).settled()
+        out.unwrap_or(Av::never())
     }
 
     /// Whether `key` is a key of `map`.
@@ -656,7 +659,7 @@ impl<'p> Interp<'p> {
             Shape::Vals(Some(keys)) => {
                 for k in keys.iter() {
                     let old = cells.remove(k).unwrap_or(Cell::absent());
-                    let cell = self.join_cells(old, new.clone()).tainted(&key.deps);
+                    let cell = self.join_cells(old, new.clone(), &key.deps);
                     cells.insert(k.clone(), cell);
                 }
             }
@@ -1032,7 +1035,7 @@ impl<'p> Interp<'p> {
                     (false, false) => return Av::never(),
                     (true, true) => {
                         let (a, b) = (self.expr(then, env), self.expr(otherwise, env));
-                        self.join_on(a, b, &cond.deps)
+                        self.join(a, b, &cond.deps)
                     }
                 };
                 self.guard(before, &cond.deps);
@@ -1048,7 +1051,7 @@ impl<'p> Interp<'p> {
                     binds.into_iter().for_each(|(l, av)| env[l.index()] = Some(av));
                     let av = self.expr(&arms[arm].1, env);
                     out = Some(match out {
-                        Some(out) => self.join_on(out, av, &deps),
+                        Some(out) => self.join(out, av, &deps),
                         None => av,
                     });
                 }
@@ -1225,7 +1228,7 @@ impl<'p> Interp<'p> {
                     let v = self.expr(value, env);
                     let mut cell = Cell::present(self.flat(&v));
                     if !sure {
-                        cell = self.join_cells(cell, Cell::absent()).tainted(&deps);
+                        cell = self.join_cells(cell, Cell::absent(), &deps);
                     }
                     cells.insert(Val(k), cell);
                 }
@@ -1233,11 +1236,6 @@ impl<'p> Interp<'p> {
                 Self::map_of(cells)
             }
         }
-    }
-
-    /// Either of `a` and `b`, as `deps` decide.
-    fn join_on(&mut self, a: Av, b: Av, deps: &SlotSet) -> Av {
-        self.join(a.tainted(deps), b.tainted(deps))
     }
 
     fn build(&mut self, xs: &[Expr], env: &mut Env, f: impl Fn(Vec<Value>) -> Value) -> Av {
@@ -1500,33 +1498,6 @@ impl<'p> Interp<'p> {
         self.fx.writes.insert(slot);
         self.fx.reads.union(deps);
         self.fx.given.entry(slot).or_insert_with(Bound::empty).join(&bound, keyed);
-    }
-}
-
-impl Av {
-    /// The same value, chosen by `deps`. It isn't settled: a branch that can give only one value
-    /// still depends, once joined with another, on what chose between them.
-    fn tainted(self, deps: &SlotSet) -> Av {
-        let Av { shape, deps: mut own, copy } = self;
-        let shape = match shape {
-            Shape::Vals(v) => {
-                own.union(deps);
-                Shape::Vals(v)
-            }
-            Shape::Map(cells) => {
-                let taint = |(k, c): (&Val, &Cell)| {
-                    let mut c = c.clone();
-                    c.av.deps.union(deps);
-                    (k.clone(), c)
-                };
-                Shape::Map(Rc::new(cells.iter().map(taint).collect()))
-            }
-            Shape::State(fields) => {
-                let taint = |f: &Av| f.clone().tainted(deps);
-                Shape::State(Rc::new(fields.iter().map(taint).collect()))
-            }
-        };
-        Av { shape, deps: own, copy }
     }
 }
 
