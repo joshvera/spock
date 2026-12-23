@@ -357,7 +357,13 @@ impl<'p> CoiAnalyzer<'p> {
                 self.audit_temporal(a);
                 self.audit_temporal(b);
             }
-            T::Step(..) | T::Branch(..) | T::Past(..) | T::Probability(..) => {
+            T::Step(..)
+            | T::Branch(..)
+            | T::Past(..)
+            | T::Probability(..)
+            | T::Guarantees(..)
+            | T::ExistsVar { .. }
+            | T::ForallVar { .. } => {
                 self.mark_all_live();
             }
         }

@@ -7577,7 +7577,7 @@ impl<'a> Lowerer<'a> {
         let mut after_names = HashSet::new();
         names_and_after_in(body, !has_user_after, &mut bare_names, &mut after_names);
         let captures = self.captures_for_names(b, &bare_names);
-        let mut param_names: HashSet<String> = HashSet::new();
+        let mut param_names: HashSet<&str> = HashSet::new();
         for p in params {
             defunc::pattern_bound_names(&p.pattern, &mut param_names);
         }
@@ -7601,7 +7601,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut args: Vec<ir::Expr> = Vec::new();
         for (name, id) in &captures {
-            if !param_names.contains(name) {
+            if !param_names.contains(name.as_str()) {
                 inner.bind(name, b.ty(*id), body.span);
                 args.push(self.mk(ir::ExprKind::Local(*id), b.ty(*id), body.span));
             }
@@ -7617,7 +7617,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         for (name, pre_id) in visible {
-            if param_names.contains(&name) {
+            if param_names.contains(name.as_str()) {
                 continue;
             }
             if let Some(&post_id) = b.temporal_vars.get(&pre_id) {
