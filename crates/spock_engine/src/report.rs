@@ -38,6 +38,10 @@ pub struct Options {
     /// mechanized in `TypedTLA.symmetry_quotient_safety_iff`). Default `false` to preserve
     /// exact unreduced `distinct` counts unless explicitly enabled.
     pub auto_symmetry: bool,
+    /// Enable optional IR / lowering rewrites in the compiler (fold loops, unordered
+    /// comprehension fusion, hoisting, memoization, constant folding, etc.).
+    /// Defaults to `true`, or `false` when `SPOCK_NO_REWRITES` is set to a non-zero value.
+    pub rewrites: bool,
 }
 
 impl Default for Options {
@@ -52,6 +56,7 @@ impl Default for Options {
             coi: true,
             por: true,
             auto_symmetry: false,
+            rewrites: crate::compile::CompileOptions::default_rewrites(),
         }
     }
 }

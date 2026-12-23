@@ -453,6 +453,46 @@ enum Yield {
     Flag { reg: Reg, mark: Reg, done: Label },
 }
 
+/// Configuration for optional IR and lowering rewrites in [`compile`].
+///
+/// `rewrites` defaults to `true` unless `SPOCK_NO_REWRITES` is set to a non-empty value other
+/// than `"0"` (on non-wasm targets). Future Waves 2–3 optimization passes should gate on
+/// `self.rewrites` so differential tests and fuzzers can compare plain vs optimized lowering
+/// across both JIT and VM backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Enable optional IR / lowering rewrites (hoisting, loop-invariant caching, lazy
+    /// memoization, constant folding, `try_set_fold_loop`, `try_seq_from_loop`,
+    /// `try_tail_rec_loop`, `nest_unordered`, `try_bounded_subsets_step`, `try_slot_update`,
+    /// `try_deforest_match`, `try_tuple_eq`, singleton-diff iteration peeling, relation-join
+    /// rewrite, and `enabled()` pre-commit slicing).
+    pub rewrites: bool,
+    pub por: bool,
+    pub arms: bool,
+    pub tiered: bool,
+}
+
+impl CompileOptions {
+    /// Whether optional rewrites are enabled by default in this process: `false` when
+    /// `SPOCK_NO_REWRITES` is set to a non-empty value other than `"0"` (on non-wasm targets),
+    /// `true` otherwise.
+    pub fn default_rewrites() -> bool {
+        let wasm = cfg!(target_family = "wasm");
+        let flag = if wasm { None } else { std::env::var_os("SPOCK_NO_REWRITES") };
+        Self::rewrites_from_env(wasm, flag.as_deref())
+    }
+
+    pub(crate) fn rewrites_from_env(wasm: bool, flag: Option<&std::ffi::OsStr>) -> bool {
+        wasm || !flag.is_some_and(|value| !value.is_empty() && value != "0")
+    }
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self { rewrites: Self::default_rewrites(), por: false, arms: false, tiered: false }
+    }
+}
+
 /// Compiles `program` for the search, with `initial` checked on every initial state, and
 /// `live`, each with how many states it takes and how many arguments after them, for the
 /// liveness check. Its constants are run, and interned in `heap`.
@@ -463,7 +503,7 @@ pub(crate) fn compile(
     heap: &mut Heap,
     backend: Backend,
 ) -> R<Compiled> {
-    compile_with_options_extra(program, initial, live, &[], heap, backend, false, false, false)
+    compile_with_options_extra(program, initial, live, &[], heap, backend, CompileOptions::default())
 }
 
 /// Like [`compile`], also compiling `extra` zero-arg state functions (`fn(self) -> T`) into
@@ -475,24 +515,28 @@ pub(crate) fn compile_with_extra(
     heap: &mut Heap,
     backend: Backend,
 ) -> R<Compiled> {
-    compile_with_options_extra(program, initial, &[], extra, heap, backend, false, false, false)
+    compile_with_options_extra(
+        program,
+        initial,
+        &[],
+        extra,
+        heap,
+        backend,
+        CompileOptions::default(),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_with_options(
     program: &Program,
     initial: &[FnId],
     live: &[(FnId, usize, usize)],
     heap: &mut Heap,
     backend: Backend,
-    por: bool,
-    arms: bool,
-    tiered: bool,
+    opts: CompileOptions,
 ) -> R<Compiled> {
-    compile_with_options_extra(program, initial, live, &[], heap, backend, por, arms, tiered)
+    compile_with_options_extra(program, initial, live, &[], heap, backend, opts)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_with_options_extra(
     program: &Program,
     initial: &[FnId],
@@ -500,10 +544,9 @@ fn compile_with_options_extra(
     extra_fns: &[FnId],
     heap: &mut Heap,
     backend: Backend,
-    por: bool,
-    arms: bool,
-    tiered: bool,
+    opts: CompileOptions,
 ) -> R<Compiled> {
+    let CompileOptions { rewrites, por, arms, tiered } = opts;
     let model = &program.model;
     for def in &program.types {
         if matches!(def.kind, TypeDefKind::Abstract) {
@@ -525,7 +568,7 @@ fn compile_with_options_extra(
             .at(k.span));
         }
     }
-    let mut c = Compiler::new(program, heap, backend);
+    let mut c = Compiler::new(program, heap, backend, rewrites);
     c.constants()?;
     c.hoist.ints = c.consts.iter().map(|w| w.as_small()).collect();
     c.code.layout = Layout::new(program, c.heap, &c.consts);
@@ -703,6 +746,8 @@ struct Compiler<'p, 'h, 's> {
     /// Locals bound by enclosing `Quant` loops, so `nest_unordered` never fuses a loop-invariant
     /// `SetOf` / helper call (which would defeat `hoist.rs` caching).
     active_quant_locals: Vec<LocalId>,
+    /// Whether optional IR / lowering rewrites are enabled (`SPOCK_NO_REWRITES=1` sets `false`).
+    rewrites: bool,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -724,7 +769,7 @@ impl Drop for Bodies {
 }
 
 impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
-    fn new(p: &'p Program, heap: &'h mut Heap<'s>, backend: Backend) -> Self {
+    fn new(p: &'p Program, heap: &'h mut Heap<'s>, backend: Backend, rewrites: bool) -> Self {
         Compiler {
             p,
             heap,
@@ -752,6 +797,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             cur_memo_pending: Vec::new(),
             cur_memo_active: std::collections::HashSet::new(),
             active_quant_locals: Vec::new(),
+            rewrites,
         }
     }
 
@@ -1194,7 +1240,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Begins per-entry lazy memoization of costly `self`-only pure functions.
     /// Returns `(init_lbl, body_lbl)` to be finalized by [`Self::end_cur_memo`].
     fn begin_cur_memo(&mut self) -> Option<(Label, Label)> {
-        if self.arms.is_some() || self.in_const {
+        if !self.rewrites || self.arms.is_some() || self.in_const {
             return None;
         }
         let init_lbl = self.label();
@@ -1415,7 +1461,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             // Pre-commit `enabled()` slicing: under `Yield::Flag` (enabledness / fairness /
             // guard coverage), once we reach a step proved total (cannot stop) and error-free,
             // it is guaranteed to yield a successor without executing its post-commit body.
-            if let Yield::Flag { reg, mark, done } = y
+            if self.rewrites
+                && let Yield::Flag { reg, mark, done } = y
                 && self.p.step_is_total(s)
                 && !self.hoist.step_can_fail(s)
             {
@@ -1493,7 +1540,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 })
             }
             Step::OneOf { local, domain, then } => {
-                if !self.splits
+                if self.rewrites
+                    && !self.splits
                     && let Domain::Set(set_expr) = domain
                     && let ExprKind::Builtin(Builtin::Subsets, sub_args) = &set_expr.kind
                     && let Some(compiled) = self.try_bounded_subsets_step(
@@ -1682,7 +1730,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if let Some(body) = self.bodies.0.get(&id) {
             return body.clone();
         }
-        let body = Rc::new(self.hoist.step(&self.p.actions[id.index()].body));
+        let body = if self.rewrites {
+            Rc::new(self.hoist.step(&self.p.actions[id.index()].body))
+        } else {
+            Rc::new(self.p.actions[id.index()].body.clone())
+        };
         self.bodies.0.insert(id, body.clone());
         body
     }
@@ -1690,7 +1742,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// The loop that `e`, of depth `depth`, is computed once in each time it starts, if it is
     /// worth it: the outermost loop around the code whose iterations don't change `e`.
     fn cache_level(&self, e: &Expr, depth: u32) -> Option<usize> {
-        ((depth as usize) < self.loops.len() && costly(e)).then_some(depth as usize)
+        (self.rewrites && (depth as usize) < self.loops.len() && costly(e))
+            .then_some(depth as usize)
     }
 
     /// Compiles `e` to be computed once each time the loop at `level` starts. Each evaluation
@@ -1870,7 +1923,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     };
                     let i = *i as usize;
                     if rest.is_empty() {
-                        if self.try_slot_update(i, &mut fields[i], value, scope)? {
+                        if self.rewrites && self.try_slot_update(i, &mut fields[i], value, scope)? {
                             continue;
                         }
                         fields[i] = self.field_write(i, value, scope)?;
@@ -2346,7 +2399,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             ExprKind::Call(f, args) => self.call(*f, args, scope)?,
             ExprKind::If { .. } | ExprKind::Let { .. } => self.chain(e, scope)?,
             ExprKind::Match { scrutinee, arms } => {
-                if self.arms.is_none()
+                if self.rewrites
+                    && self.arms.is_none()
                     && let Some(dst) = self.try_deforest_match(scrutinee, arms, scope)?
                 {
                     dst
@@ -2448,14 +2502,18 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::SetOf { binders, filter, value } => {
-                if !self.in_const
+                if self.rewrites
+                    && !self.in_const
                     && self.arms.is_none()
                     && self.is_closed_const_root(e)
                     && let Some(w) = self.eval_const_expr(e, scope.locals.len())
                 {
                     return Ok(self.konst(w));
                 }
-                if let Some((r1, r2)) = match_rel_join_setof(binders, filter.as_deref(), value) {
+                if self.rewrites
+                    && let Some((r1, r2)) =
+                        match_rel_join_setof(binders, filter.as_deref(), value)
+                {
                     let r1_reg = self.expr(r1, scope)?;
                     let dst = self.reg();
                     let empty_lbl = self.label();
@@ -2492,7 +2550,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::MapOf { local, domain, value } => {
-                if !self.in_const
+                if self.rewrites
+                    && !self.in_const
                     && self.arms.is_none()
                     && self.is_closed_const_root(e)
                     && let Some(w) = self.eval_const_expr(e, scope.locals.len())
@@ -2666,14 +2725,16 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         // Fast path 1: tuple/struct literal equality `(a1..ak) == (b1..bk)` (e.g. TLA+'s
         // `UNCHANGED <<...>>`) or `e == (b1..bk)`: compare fields directly without building
         // and interning temporary tuples.
-        if matches!(op, BinOp::Eq | BinOp::Ne)
+        if self.rewrites
+            && matches!(op, BinOp::Eq | BinOp::Ne)
             && let Some(r) = self.try_tuple_eq(op == BinOp::Ne, a, b, scope)?
         {
             return Ok(r);
         }
         // Fast path 2: `{e1, ..., ek} <= s` -> `(e1 in s) && ... && (ek in s)` without
         // constructing, sorting, and interning the LHS set literal.
-        if op == BinOp::Subset
+        if self.rewrites
+            && op == BinOp::Subset
             && let ExprKind::Set(items) = &a.kind
             && !items.is_empty()
             && items.len() <= 8
@@ -2867,7 +2928,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     fn membership_reg(&mut self, x_reg: Reg, s: &Expr, scope: &mut Scope) -> R<Reg> {
         match &s.kind {
-            ExprKind::SetOf { binders, filter, value } => {
+            ExprKind::SetOf { binders, filter, value } if self.rewrites => {
                 // Cartesian product membership: `x in { (c0, ..., ck) for c0 in D0, ... }`
                 // checks each tuple component directly in O(k) instead of building the product.
                 // Each binder's domain must be infallible so rejecting an earlier component
@@ -3016,7 +3077,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         // is wanted, is a loop that keeps a count or the best so far: no set is built,
         // sorted or interned, as GameOfLife's neighbour count was, once for each cell of each
         // state.
-        if let ([set], ExprKind::SetOf { binders, filter, value }) = (args, &args[0].kind) {
+        if self.rewrites
+            && let ([set], ExprKind::SetOf { binders, filter, value }) = (args, &args[0].kind)
+        {
             let filter = filter.as_deref();
             if b == Builtin::Len && reads_back(self.p, value, binders) {
                 return self.count_of(set.span, binders, filter, scope);
@@ -3679,7 +3742,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn call(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         let func = &p.fns[f.index()];
-        if args.is_empty()
+        if self.rewrites
+            && args.is_empty()
             && !self.in_const
             && self.arms.is_none()
             && !(self.in_fn && self.reaches_recursive(f))
@@ -3728,7 +3792,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 return Ok(cache_reg);
             }
         }
-        if !args.is_empty()
+        if self.rewrites
+            && !args.is_empty()
             && !self.in_const
             && self.arms.is_none()
             && !(self.in_fn && self.reaches_recursive(f))
@@ -3781,14 +3846,16 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             self.place(hit);
             return Ok(cache_reg);
         }
-        if func.recursive
+        if self.rewrites
+            && func.recursive
             && !self.in_const
             && self.arms.is_none()
             && let Some(res) = self.try_set_fold_loop(f, args, scope)?
         {
             return Ok(res);
         }
-        if func.recursive
+        if self.rewrites
+            && func.recursive
             && !self.in_const
             && self.arms.is_none()
             && self.inlined < MAX_INLINED
@@ -3796,7 +3863,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         {
             return Ok(res);
         }
-        if func.recursive
+        if self.rewrites
+            && func.recursive
             && !self.in_const
             && self.arms.is_none()
             && self.inlined < MAX_INLINED
@@ -4358,7 +4426,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         // Fast path: iterating `S - {x}` (or `S - {x} - {y}`) without `split` peels singleton
         // exclusions and iterates `S` directly, skipping excluded elements (zero set-diff alloc,
         // zero `Store::intern`, exact canonical order preserved).
-        if split.is_none()
+        if self.rewrites
+            && split.is_none()
             && !defer_map
             && let Domain::Set(set_expr) = domain
         {
@@ -4504,7 +4573,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             });
             hit
         };
-        if rest.is_empty()
+        if self.rewrites
+            && rest.is_empty()
             && let Domain::Set(set) = domain
             && !self.is_closed_const_root(set)
             && mentions_active(set, &self.active_quant_locals)
@@ -5047,6 +5117,10 @@ mod tests {
 
     /// Whether the code for a step setting `s` to `value` builds a value while checking.
     fn builds(value: &str) -> bool {
+        builds_with_rewrites(value, true)
+    }
+
+    fn builds_with_rewrites(value: &str, rewrites: bool) -> bool {
         let source = format!(
             "type Color = | Red | Green | Blue
             const N: Int;
@@ -5060,8 +5134,15 @@ mod tests {
         let program = spock_types::load("test.spock", &source, Some("m")).expect("the spec loads");
         let store = Store::new(12, 1);
         let mut heap = Heap::new(store.writer(0));
-        let compiled =
-            compile(&program, &[], &[], &mut heap, Backend::default()).expect("the spec compiles");
+        let compiled = compile_with_options(
+            &program,
+            &[],
+            &[],
+            &mut heap,
+            Backend::default(),
+            CompileOptions { rewrites, ..CompileOptions::default() },
+        )
+        .expect("the spec compiles");
         compiled.code.insts.iter().any(|inst| {
             matches!(
                 inst,
@@ -5108,6 +5189,22 @@ mod tests {
         assert!(builds("z: { self.z for x in self.s }.len()"));
         // A min over loops no collection bounds may be of a set too large to build.
         assert!(builds("z: { x for x in 0..self.z }.min()"));
+
+        // With `rewrites = false`, the plain path materializes `SetOf` for membership,
+        // `count_of`, `extreme_of`, and closed comprehensions.
+        assert!(builds_with_rewrites("z: { x for x in self.s if x > 1 }.len()", false));
+        assert!(builds_with_rewrites(
+            "z: { (x, y) for x in self.s, y in self.s if x < y }.len()",
+            false
+        ));
+        assert!(builds_with_rewrites("z: { x + self.z for x in self.s }.min()", false));
+        assert!(builds_with_rewrites("z: { x % 2 for x in self.s if x > 0 }.max()", false));
+        assert!(builds_with_rewrites("b: self.z in { x * 2 for x in self.s if x > 0 }", false));
+        assert!(builds_with_rewrites(
+            "b: (self.z, self.z) in { (x, y) for x in self.s, y in self.s }",
+            false
+        ));
+        assert!(builds_with_rewrites("s: { x * N for x in 0..4 }", false));
     }
 
     #[test]
