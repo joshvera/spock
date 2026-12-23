@@ -14,7 +14,10 @@ use spock_ir::{Program, Span, TypeDefKind};
 use crate::{
     cache::VcCache,
     decode::{DecodedState, decode_int, decode_state_with_card},
-    encode::{Branch, Encoded, NamedPred, encode_for, smt_and, smt_or},
+    encode::{
+        Branch, Encoded, ExistsVarProp, ForallVarProp, GuaranteesProp, NamedPred, encode_for,
+        smt_and, smt_or,
+    },
     evidence::{CtiReachability, ObligationKind},
     progress::{Silent, TriageEvent, TriageObserver, TriageVerdict},
     prove::replace_ident,
@@ -254,6 +257,27 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
 
     let state_ty = enc.state_ty.index();
 
+    // Pre-check depth-independent properties for extended temporal operators (`guarantees` env
+    // initial satisfiability, `exists_var` hidden-only step reachability) before starting the
+    // incremental cursor.
+    let temporal_ext = match init_temporal_ext_state(
+        &enc,
+        options.solver,
+        &mut session,
+        &preamble_with_assumptions,
+        state_ty,
+    ) {
+        Ok(Ok(st)) => st,
+        Ok(Err(outcome)) => return finish(0, outcome, &session),
+        Err(message) => {
+            return finish(
+                0,
+                SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                &session,
+            );
+        }
+    };
+
     let mut inc = IncCursor::new(
         options.solver != Solver::Cvc5 && enc.abstract_sorts.is_empty() && !options.dump_smt,
     );
@@ -325,6 +349,30 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         writeln!(base_script, "(assert (typeok_{state_ty} s_0))");
     }
     append_proved_invariants(&enc, &mut base_script, 0);
+
+    // Check extended temporal properties (`guarantees`, `forall_var`, `exists_var`) at depth 0
+    // and append depth-0 monitor / belief-set definitions to `base_script`.
+    match check_temporal_ext_depth_0(
+        &enc,
+        options.solver,
+        &mut session,
+        &mut inc,
+        &mut base_script,
+        &step_branch_args,
+        &discharges,
+        &temporal_ext,
+        options.depth,
+    ) {
+        Ok(None) => {}
+        Ok(Some(outcome)) => return finish(0, outcome, &session),
+        Err(message) => {
+            return finish(
+                0,
+                SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                &session,
+            );
+        }
+    }
 
     // Depth-0 `typeok(s_0)` passed! First discover inductive total-map-domain lemmas (`dom_f*`)
     // from `init` + `next` branches, then discharge depth-independent `typeok /\ dom_f* => eval_check`
@@ -441,7 +489,31 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
 
     // Unroll steps 1..=depth.
     for d in 1..=options.depth {
+        let prev_base_len = base_script.len();
         if enc.next_branches.is_empty() {
+            // Even with no `next` branches, a visible stutter `(s_{d-1}, x) -> (s_{d-1}, x')`
+            // with `x != x'` is a valid step of the `forall_var` product system.
+            if d == 1 && !enc.forall_var_props.is_empty() {
+                match check_forall_var_visible_stutter(
+                    &enc,
+                    options.solver,
+                    &mut session,
+                    &mut inc,
+                    &base_script,
+                    d,
+                    &step_branch_args,
+                ) {
+                    Ok(None) => {}
+                    Ok(Some(outcome)) => return finish(d, outcome, &session),
+                    Err(message) => {
+                        return finish(
+                            d - 1,
+                            SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                            &session,
+                        );
+                    }
+                }
+            }
             return finish(options.depth, SymbolicOutcome::Ok, &session);
         }
         let prev = format!("s_{}", d - 1);
@@ -478,6 +550,31 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             writeln!(base_script, "(assert ({dom_fn} s_{d}))");
         }
         append_proved_invariants(&enc, &mut base_script, d);
+
+        // Check extended temporal properties (`guarantees`, `forall_var`, `exists_var`) at depth `d`
+        // and advance monitor / belief-set definitions in `base_script`.
+        match check_temporal_ext_depth_step(
+            &enc,
+            options.solver,
+            &mut session,
+            &mut inc,
+            &mut base_script,
+            prev_base_len,
+            d,
+            options.depth,
+            &step_branch_args,
+            &temporal_ext,
+        ) {
+            Ok(None) => {}
+            Ok(Some(outcome)) => return finish(d, outcome, &session),
+            Err(message) => {
+                return finish(
+                    d - 1,
+                    SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                    &session,
+                );
+            }
+        }
 
         // Check evaluation well-definedness of state & step constraints on `(s_{d-1}, s_d)`, then
         // enforce them before exploring depth `d + 1`.
@@ -2642,4 +2739,1461 @@ fn encode_value_smt(enc: &Encoded<'_>, ty: spock_ir::Ty, val: &spock_ir::Value) 
         }
         _ => None,
     }
+}
+
+/// Depth-independent pre-computed state for RFD0027 extended temporal properties in BMC.
+struct TemporalExtState {
+    /// For each `GuaranteesProp`, `true` iff `∃ s: State. InitE(s)` is satisfiable.
+    guarantees_env_sat: Vec<bool>,
+    /// For each `ExistsVarProp`, `true` iff hidden-only steps `(s, v_i) -> (s, v_j)` (`i != j`)
+    /// may be satisfiable (requiring exact `StutterReach` closure).
+    exists_var_hidden_steps: Vec<bool>,
+}
+
+fn init_temporal_ext_state(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    preamble_with_assumptions: &str,
+    state_ty: usize,
+) -> Result<Result<TemporalExtState, SymbolicOutcome>, String> {
+    let mut guarantees_env_sat = Vec::with_capacity(enc.guarantees_props.len());
+    for g in &enc.guarantees_props {
+        match check_guarantees_env_init_sat(
+            enc,
+            solver,
+            session,
+            preamble_with_assumptions,
+            state_ty,
+            g,
+        )? {
+            CheckSat::Sat => guarantees_env_sat.push(true),
+            CheckSat::Unsat => guarantees_env_sat.push(false),
+            CheckSat::Unknown(reason) => {
+                return Ok(Err(SymbolicOutcome::Unknown { depth: 0, reason }));
+            }
+        }
+    }
+
+    let mut exists_var_hidden_steps = Vec::with_capacity(enc.exists_var_props.len());
+    for (ei, ev) in enc.exists_var_props.iter().enumerate() {
+        let has_hidden = check_exists_var_hidden_steps(
+            enc,
+            solver,
+            session,
+            preamble_with_assumptions,
+            state_ty,
+            ei,
+            ev,
+        )?;
+        exists_var_hidden_steps.push(has_hidden);
+    }
+
+    Ok(Ok(TemporalExtState { guarantees_env_sat, exists_var_hidden_steps }))
+}
+
+fn check_guarantees_env_init_sat(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    preamble_with_assumptions: &str,
+    state_ty: usize,
+    g: &GuaranteesProp,
+) -> Result<CheckSat, String> {
+    let mut extra = Source::default();
+    writeln!(extra, "(declare-const s_cur {})", enc.state_sort);
+    if enc.state_typeok {
+        writeln!(extra, "(assert (typeok_{state_ty} s_cur))");
+    }
+    for sk in &g.env_init.skolems {
+        sk.declare(&mut extra);
+    }
+    for ax in &g.env_init.axioms {
+        writeln!(extra, "(assert {ax})");
+    }
+    writeln!(extra, "(assert {})", g.env_init.smt);
+    let (sat, _) = run_query(enc, solver, session, preamble_with_assumptions, &extra, false)?;
+    Ok(sat)
+}
+
+fn check_exists_var_hidden_steps(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    preamble_with_assumptions: &str,
+    state_ty: usize,
+    ei: usize,
+    ev: &ExistsVarProp,
+) -> Result<bool, String> {
+    let k = ev.elems.len();
+    if k <= 1 {
+        return Ok(false);
+    }
+    let mut extra = Source::default();
+    writeln!(extra, "(declare-const s_hs {})", enc.state_sort);
+    if enc.state_typeok {
+        writeln!(extra, "(assert (typeok_{state_ty} s_hs))");
+    }
+    for sk in &ev.dom_skolems {
+        sk.declare(&mut extra);
+    }
+    for ax in &ev.dom_axioms {
+        writeln!(extra, "(assert {ax})");
+    }
+    let mut disj = Vec::with_capacity(k * (k - 1));
+    for i in 0..k {
+        for j in 0..k {
+            if i == j {
+                continue;
+            }
+            let tag = format!("evhs_{ei}_{i}_{j}");
+            let step = eval_exists_var_step(ev, "s_hs", "s_hs", i, j, "", &tag, &mut extra);
+            disj.push(step);
+        }
+    }
+    writeln!(extra, "(assert {})", smt_or(&disj));
+    let (sat, _) = run_query(enc, solver, session, preamble_with_assumptions, &extra, false)?;
+    Ok(!matches!(sat, CheckSat::Unsat))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_temporal_ext_depth_0(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    inc: &mut IncCursor,
+    base_script: &mut Source,
+    step_branch_args: &[StepBranchArgs],
+    discharges: &InductiveDischarges,
+    ext: &TemporalExtState,
+    max_depth: usize,
+) -> Result<Option<SymbolicOutcome>, String> {
+    // 1. `guarantees(F, G)` at depth 0: if `InitE` is satisfiable, check `InitM(s_0)` and
+    //    initialize `env_ok_0 = InitE(s_0)`.
+    for (gi, g) in enc.guarantees_props.iter().enumerate() {
+        if !ext.guarantees_env_sat[gi] {
+            continue;
+        }
+        if let Some(outcome) = check_state_pred(
+            enc,
+            solver,
+            session,
+            inc,
+            base_script,
+            &g.sys_init,
+            0,
+            step_branch_args,
+            true,
+            discharges,
+        )? {
+            return Ok(Some(outcome));
+        }
+        if max_depth >= 1 {
+            // Check well-definedness of `env_init` on `s_0` if needed.
+            if (!g.env_init.choose_defined.is_empty() || !g.env_init.eval_checks.is_empty())
+                && let Some(outcome) = check_pred_wd_only(
+                    enc,
+                    solver,
+                    session,
+                    inc,
+                    base_script,
+                    &g.env_init,
+                    "s_0",
+                    None,
+                    &format!("_gewd0_{gi}"),
+                    0,
+                    step_branch_args,
+                    Some(g.span),
+                )?
+            {
+                return Ok(Some(outcome));
+            }
+            let tag = format!("_ge0_{gi}");
+            let mut smt = replace_ident(&g.env_init.smt, "s_cur", "s_0");
+            for sk in &g.env_init.skolems {
+                let sk_d = format!("{}{tag}", sk.name);
+                sk.declare_as(&sk_d, base_script);
+                smt = replace_ident(&smt, &sk.name, &sk_d);
+            }
+            for ax in &g.env_init.axioms {
+                let mut a = replace_ident(ax, "s_cur", "s_0");
+                for sk in &g.env_init.skolems {
+                    a = replace_ident(&a, &sk.name, &format!("{}{tag}", sk.name));
+                }
+                writeln!(base_script, "(assert {a})");
+            }
+            writeln!(base_script, "(declare-const __env_ok_{gi}_0 Bool)");
+            writeln!(base_script, "(assert (= __env_ok_{gi}_0 {smt}))");
+        }
+    }
+
+    // 2. `forall_var` at depth 0: check binder domain WD, `init_preds`, and `inv_preds`.
+    for (fi, fv) in enc.forall_var_props.iter().enumerate() {
+        if let Some(outcome) = check_forall_var_binder_wd(
+            enc,
+            solver,
+            session,
+            inc,
+            base_script,
+            fi,
+            fv,
+            step_branch_args,
+        )? {
+            return Ok(Some(outcome));
+        }
+        if let Some(outcome) = check_forall_var_state_preds(
+            enc,
+            solver,
+            session,
+            inc,
+            base_script,
+            fi,
+            fv,
+            0,
+            true,
+            step_branch_args,
+        )? {
+            return Ok(Some(outcome));
+        }
+    }
+
+    // 3. `exists_var` at depth 0: compute belief set `B_0` and check non-emptiness.
+    for (ei, ev) in enc.exists_var_props.iter().enumerate() {
+        let k = ev.elems.len();
+        if k == 0 {
+            // Empty domain: violated on any reachable initial state `s_0`.
+            match inc.run_query(enc, solver, session, base_script, "(assert true)\n", true)? {
+                (CheckSat::Unsat, _) => continue,
+                (CheckSat::Sat, card) => {
+                    let trace =
+                        decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                    return Ok(Some(SymbolicOutcome::PropertyViolated {
+                        name: ev.name.clone(),
+                        trace,
+                    }));
+                }
+                (CheckSat::Unknown(reason), _) => {
+                    return Ok(Some(SymbolicOutcome::Unknown { depth: 0, reason }));
+                }
+            }
+        }
+        let dom_tag = format!("_evd_{ei}");
+        for sk in &ev.dom_skolems {
+            sk.declare_as(&format!("{}{dom_tag}", sk.name), base_script);
+        }
+        for ax in &ev.dom_axioms {
+            let mut a = ax.clone();
+            for sk in &ev.dom_skolems {
+                a = replace_ident(&a, &sk.name, &format!("{}{dom_tag}", sk.name));
+            }
+            writeln!(base_script, "(assert {a})");
+        }
+        let has_hidden = ext.exists_var_hidden_steps[ei];
+        let raw_prefix = if has_hidden { format!("__evr_{ei}_0") } else { format!("__evb_{ei}_0") };
+        for j in 0..k {
+            if (!ev.init_pred.choose_defined.is_empty() || !ev.init_pred.eval_checks.is_empty())
+                && let Some(outcome) = check_exists_var_init_wd(
+                    enc,
+                    solver,
+                    session,
+                    inc,
+                    base_script,
+                    ev,
+                    ei,
+                    j,
+                    &dom_tag,
+                    step_branch_args,
+                )?
+            {
+                return Ok(Some(outcome));
+            }
+            let tag = format!("evi_{ei}_0_{j}");
+            let init_expr = eval_exists_var_init(ev, "s_0", j, &dom_tag, &tag, base_script);
+            writeln!(base_script, "(declare-const {raw_prefix}_{j} Bool)");
+            writeln!(base_script, "(assert (= {raw_prefix}_{j} {init_expr}))");
+        }
+        if has_hidden {
+            append_exists_var_stutter_closure(ev, ei, 0, "s_0", &dom_tag, base_script);
+        }
+        let all_empty: Vec<String> = (0..k).map(|j| format!("(not __evb_{ei}_0_{j})")).collect();
+        let cmd = format!("(assert {})\n", smt_and(&all_empty));
+        match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
+            (CheckSat::Unsat, _) => {
+                let any_live: Vec<String> = (0..k).map(|j| format!("__evb_{ei}_0_{j}")).collect();
+                writeln!(base_script, "(assert {})", smt_or(&any_live));
+            }
+            (CheckSat::Sat, card) => {
+                let trace =
+                    decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::PropertyViolated {
+                    name: ev.name.clone(),
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: 0, reason }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_temporal_ext_depth_step(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    inc: &mut IncCursor,
+    base_script: &mut Source,
+    prev_base_len: usize,
+    d: usize,
+    max_depth: usize,
+    step_branch_args: &[StepBranchArgs],
+    ext: &TemporalExtState,
+) -> Result<Option<SymbolicOutcome>, String> {
+    let s_prev = format!("s_{}", d - 1);
+    let s_d = format!("s_{d}");
+
+    // 1. `guarantees(F, G)` at depth `d >= 1`: check `env_ok_{d-1} /\ s_d != s_{d-1} => StepM`,
+    //    then advance `env_ok_d = env_ok_{d-1} /\ (s_d == s_{d-1} \/ StepE)`.
+    for (gi, g) in enc.guarantees_props.iter().enumerate() {
+        if !ext.guarantees_env_sat[gi] {
+            continue;
+        }
+        let mut prefix = Source::default();
+        writeln!(prefix, "(assert __env_ok_{gi}_{})", d - 1);
+        writeln!(prefix, "(assert (not (= {s_prev} {s_d})))");
+        let tag = format!("_gs{d}_{gi}");
+        let mut smt = replace_ident(&g.sys_step.smt, "s_cur", &s_prev);
+        smt = replace_ident(&smt, "s_next", &s_d);
+        for sk in &g.sys_step.skolems {
+            let sk_d = format!("{}{tag}", sk.name);
+            sk.declare_as(&sk_d, &mut prefix);
+            smt = replace_ident(&smt, &sk.name, &sk_d);
+        }
+        for ax in &g.sys_step.axioms {
+            let mut a = replace_ident(ax, "s_cur", &s_prev);
+            a = replace_ident(&a, "s_next", &s_d);
+            for sk in &g.sys_step.skolems {
+                a = replace_ident(&a, &sk.name, &format!("{}{tag}", sk.name));
+            }
+            writeln!(prefix, "(assert {a})");
+        }
+        if let Some(outcome) = check_pred_wd_with_prefix(
+            enc,
+            solver,
+            session,
+            inc,
+            base_script,
+            &prefix,
+            &g.sys_step,
+            &s_prev,
+            Some(&s_d),
+            &tag,
+            d,
+            step_branch_args,
+            Some(g.span),
+        )? {
+            return Ok(Some(outcome));
+        }
+        let cmd = format!("{prefix}(assert (not {smt}))\n");
+        match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                let trace =
+                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::PropertyViolated { name: g.name.clone(), trace }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+            }
+        }
+
+        if d < max_depth {
+            if !g.env_step.choose_defined.is_empty() || !g.env_step.eval_checks.is_empty() {
+                let mut e_prefix = Source::default();
+                writeln!(e_prefix, "(assert __env_ok_{gi}_{})", d - 1);
+                writeln!(e_prefix, "(assert (not (= {s_prev} {s_d})))");
+                let etag = format!("_gewd{d}_{gi}");
+                for sk in &g.env_step.skolems {
+                    sk.declare_as(&format!("{}{etag}", sk.name), &mut e_prefix);
+                }
+                for ax in &g.env_step.axioms {
+                    let mut a = replace_ident(ax, "s_cur", &s_prev);
+                    a = replace_ident(&a, "s_next", &s_d);
+                    for sk in &g.env_step.skolems {
+                        a = replace_ident(&a, &sk.name, &format!("{}{etag}", sk.name));
+                    }
+                    writeln!(e_prefix, "(assert {a})");
+                }
+                if let Some(outcome) = check_pred_wd_with_prefix(
+                    enc,
+                    solver,
+                    session,
+                    inc,
+                    base_script,
+                    &e_prefix,
+                    &g.env_step,
+                    &s_prev,
+                    Some(&s_d),
+                    &etag,
+                    d,
+                    step_branch_args,
+                    Some(g.span),
+                )? {
+                    return Ok(Some(outcome));
+                }
+            }
+            let etag = format!("_ges{d}_{gi}");
+            let mut env_smt = replace_ident(&g.env_step.smt, "s_cur", &s_prev);
+            env_smt = replace_ident(&env_smt, "s_next", &s_d);
+            for sk in &g.env_step.skolems {
+                let sk_d = format!("{}{etag}", sk.name);
+                sk.declare_as(&sk_d, base_script);
+                env_smt = replace_ident(&env_smt, &sk.name, &sk_d);
+            }
+            for ax in &g.env_step.axioms {
+                let mut a = replace_ident(ax, "s_cur", &s_prev);
+                a = replace_ident(&a, "s_next", &s_d);
+                for sk in &g.env_step.skolems {
+                    a = replace_ident(&a, &sk.name, &format!("{}{etag}", sk.name));
+                }
+                writeln!(base_script, "(assert {a})");
+            }
+            writeln!(base_script, "(declare-const __env_ok_{gi}_{d} Bool)");
+            writeln!(
+                base_script,
+                "(assert (= __env_ok_{gi}_{d} (and __env_ok_{gi}_{} (or (= {s_prev} {s_d}) {env_smt}))))",
+                d - 1
+            );
+        }
+    }
+
+    // 2. `forall_var` at depth `d >= 1`: check `inv_preds` at `s_d`, concrete `step_preds` on
+    //    `(s_{d-1}, s_d)`, and visible-stutter `step_preds` on `(s_{d-1}, s_{d-1})`.
+    for (fi, fv) in enc.forall_var_props.iter().enumerate() {
+        if let Some(outcome) = check_forall_var_state_preds(
+            enc,
+            solver,
+            session,
+            inc,
+            base_script,
+            fi,
+            fv,
+            d,
+            false,
+            step_branch_args,
+        )? {
+            return Ok(Some(outcome));
+        }
+        for (si, sp) in fv.step_preds.iter().enumerate() {
+            let tag = format!("_fvs{d}_{fi}_{si}");
+            let mut prefix = Source::default();
+            let mut stut_eqs = vec![format!("(= {s_prev} {s_d})")];
+            for (bi, b) in fv.binders.iter().enumerate() {
+                declare_forall_binder_pair(b, &format!("{tag}_b{bi}"), &mut prefix, &mut stut_eqs);
+            }
+            writeln!(prefix, "(assert (not {}))", smt_and(&stut_eqs));
+            let smt = instantiate_forall_pred(sp, fv, &s_prev, Some(&s_d), &tag, &mut prefix);
+            if let Some(outcome) = check_forall_pred_wd(
+                enc,
+                solver,
+                session,
+                inc,
+                base_script,
+                &prefix,
+                sp,
+                fv,
+                &s_prev,
+                Some(&s_d),
+                &tag,
+                d,
+                step_branch_args,
+                false,
+            )? {
+                return Ok(Some(outcome));
+            }
+            let cmd = format!("{prefix}(assert (not {smt}))\n");
+            match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
+                (CheckSat::Unsat, _) => {}
+                (CheckSat::Sat, card) => {
+                    let trace =
+                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                    return Ok(Some(SymbolicOutcome::PropertyViolated {
+                        name: fv.name.clone(),
+                        trace,
+                    }));
+                }
+                (CheckSat::Unknown(reason), _) => {
+                    return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+                }
+            }
+        }
+    }
+    if enc.forall_var_props.iter().any(|fv| !fv.step_preds.is_empty())
+        && let Some(outcome) = check_forall_var_visible_stutter(
+            enc,
+            solver,
+            session,
+            inc,
+            &base_script.as_str()[..prev_base_len],
+            d,
+            step_branch_args,
+        )?
+    {
+        return Ok(Some(outcome));
+    }
+
+    // 3. `exists_var` at depth `d >= 1`: propagate belief set `B_{d-1} -> B_d` and check non-empty.
+    for (ei, ev) in enc.exists_var_props.iter().enumerate() {
+        let k = ev.elems.len();
+        if k == 0 {
+            continue;
+        }
+        let dom_tag = format!("_evd_{ei}");
+        let has_hidden = ext.exists_var_hidden_steps[ei];
+        let raw_prefix =
+            if has_hidden { format!("__evr_{ei}_{d}") } else { format!("__evb_{ei}_{d}") };
+        for j in 0..k {
+            let mut disj = Vec::with_capacity(k);
+            for i in 0..k {
+                if (!ev.step_pred.choose_defined.is_empty() || !ev.step_pred.eval_checks.is_empty())
+                    && let Some(outcome) = check_exists_var_step_wd(
+                        enc,
+                        solver,
+                        session,
+                        inc,
+                        base_script,
+                        ev,
+                        ei,
+                        d,
+                        &s_prev,
+                        &s_d,
+                        i,
+                        j,
+                        &dom_tag,
+                        step_branch_args,
+                    )?
+                {
+                    return Ok(Some(outcome));
+                }
+                let tag = format!("evs_{ei}_{d}_{i}_{j}");
+                let raw =
+                    eval_exists_var_step(ev, &s_prev, &s_d, i, j, &dom_tag, &tag, base_script);
+                let step_ok = if i == j { format!("(or (= {s_prev} {s_d}) {raw})") } else { raw };
+                disj.push(format!("(and __evb_{ei}_{}_{i} {step_ok})", d - 1));
+            }
+            writeln!(base_script, "(declare-const {raw_prefix}_{j} Bool)");
+            writeln!(base_script, "(assert (= {raw_prefix}_{j} {}))", smt_or(&disj));
+        }
+        if has_hidden {
+            append_exists_var_stutter_closure(ev, ei, d, &s_d, &dom_tag, base_script);
+        }
+        let all_empty: Vec<String> = (0..k).map(|j| format!("(not __evb_{ei}_{d}_{j})")).collect();
+        let cmd = format!("(assert {})\n", smt_and(&all_empty));
+        match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
+            (CheckSat::Unsat, _) => {
+                let any_live: Vec<String> = (0..k).map(|j| format!("__evb_{ei}_{d}_{j}")).collect();
+                writeln!(base_script, "(assert {})", smt_or(&any_live));
+            }
+            (CheckSat::Sat, card) => {
+                let trace =
+                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::PropertyViolated {
+                    name: ev.name.clone(),
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_forall_var_state_preds(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    inc: &mut IncCursor,
+    base_script: &str,
+    fi: usize,
+    fv: &ForallVarProp,
+    d: usize,
+    include_init: bool,
+    step_branch_args: &[StepBranchArgs],
+) -> Result<Option<SymbolicOutcome>, String> {
+    let s_d = format!("s_{d}");
+    let preds: Vec<&NamedPred> = if include_init {
+        fv.init_preds.iter().chain(&fv.inv_preds).collect()
+    } else {
+        fv.inv_preds.iter().collect()
+    };
+    for (pi, pred) in preds.into_iter().enumerate() {
+        let tag = format!("_fvp{d}_{fi}_{pi}");
+        let mut prefix = Source::default();
+        for (bi, b) in fv.binders.iter().enumerate() {
+            declare_forall_binder_single(b, &format!("{tag}_b{bi}"), &mut prefix);
+        }
+        let smt = instantiate_forall_pred(pred, fv, &s_d, None, &tag, &mut prefix);
+        if let Some(outcome) = check_forall_pred_wd(
+            enc,
+            solver,
+            session,
+            inc,
+            base_script,
+            &prefix,
+            pred,
+            fv,
+            &s_d,
+            None,
+            &tag,
+            d,
+            step_branch_args,
+            false,
+        )? {
+            return Ok(Some(outcome));
+        }
+        let cmd = format!("{prefix}(assert (not {smt}))\n");
+        match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                let trace =
+                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::PropertyViolated {
+                    name: fv.name.clone(),
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_forall_var_visible_stutter(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    inc: &mut IncCursor,
+    prev_base_script: &str,
+    d: usize,
+    step_branch_args: &[StepBranchArgs],
+) -> Result<Option<SymbolicOutcome>, String> {
+    let s_prev = format!("s_{}", d - 1);
+    for (fi, fv) in enc.forall_var_props.iter().enumerate() {
+        if fv.step_preds.is_empty() || !fv.binders.iter().any(|b| !b.rigid) {
+            continue;
+        }
+        for (si, sp) in fv.step_preds.iter().enumerate() {
+            let tag = format!("_fvst{d}_{fi}_{si}");
+            let mut prefix = Source::default();
+            let mut hidden_eqs = Vec::new();
+            for (bi, b) in fv.binders.iter().enumerate() {
+                declare_forall_binder_pair(
+                    b,
+                    &format!("{tag}_b{bi}"),
+                    &mut prefix,
+                    &mut hidden_eqs,
+                );
+            }
+            writeln!(prefix, "(assert (not {}))", smt_and(&hidden_eqs));
+            let smt = instantiate_forall_pred(sp, fv, &s_prev, Some(&s_prev), &tag, &mut prefix);
+            if let Some(outcome) = check_forall_pred_wd(
+                enc,
+                solver,
+                session,
+                inc,
+                prev_base_script,
+                &prefix,
+                sp,
+                fv,
+                &s_prev,
+                Some(&s_prev),
+                &tag,
+                d,
+                step_branch_args,
+                true,
+            )? {
+                return Ok(Some(outcome));
+            }
+            let cmd = format!("{prefix}(assert (not {smt}))\n");
+            match inc.run_query(enc, solver, session, prev_base_script, &cmd, true)? {
+                (CheckSat::Unsat, _) => {}
+                (CheckSat::Sat, card) => {
+                    let mut trace = decode_trace(enc, session, d - 1, step_branch_args, card)
+                        .unwrap_or_default();
+                    if let Some(last) = trace.last().cloned() {
+                        trace.push(DecodedState {
+                            fields: last.fields,
+                            action: None,
+                            args: Vec::new(),
+                        });
+                    }
+                    return Ok(Some(SymbolicOutcome::PropertyViolated {
+                        name: fv.name.clone(),
+                        trace,
+                    }));
+                }
+                (CheckSat::Unknown(reason), _) => {
+                    return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn declare_forall_binder_single(b: &crate::encode::ForallVarBinder, tag: &str, out: &mut Source) {
+    let mut dom = b.domain_pred.clone();
+    for sk in &b.skolems {
+        let sk_n = format!("{}{tag}", sk.name);
+        sk.declare_as(&sk_n, out);
+        dom = replace_ident(&dom, &sk.name, &sk_n);
+    }
+    for ax in &b.axioms {
+        let mut a = ax.clone();
+        for sk in &b.skolems {
+            a = replace_ident(&a, &sk.name, &format!("{}{tag}", sk.name));
+        }
+        writeln!(out, "(assert {a})");
+    }
+    let pre = format!("{}{tag}", b.pre_var);
+    writeln!(out, "(declare-const {pre} {})", b.sort);
+    if dom != "true" {
+        writeln!(out, "(assert {})", replace_ident(&dom, "__fv", &pre));
+    }
+}
+
+fn declare_forall_binder_pair(
+    b: &crate::encode::ForallVarBinder,
+    tag: &str,
+    out: &mut Source,
+    hidden_eqs: &mut Vec<String>,
+) {
+    let mut dom = b.domain_pred.clone();
+    for sk in &b.skolems {
+        let sk_n = format!("{}{tag}", sk.name);
+        sk.declare_as(&sk_n, out);
+        dom = replace_ident(&dom, &sk.name, &sk_n);
+    }
+    for ax in &b.axioms {
+        let mut a = ax.clone();
+        for sk in &b.skolems {
+            a = replace_ident(&a, &sk.name, &format!("{}{tag}", sk.name));
+        }
+        writeln!(out, "(assert {a})");
+    }
+    let pre = format!("{}{tag}", b.pre_var);
+    writeln!(out, "(declare-const {pre} {})", b.sort);
+    if dom != "true" {
+        writeln!(out, "(assert {})", replace_ident(&dom, "__fv", &pre));
+    }
+    if !b.rigid {
+        let post = format!("{}{tag}", b.post_var);
+        writeln!(out, "(declare-const {post} {})", b.sort);
+        if dom != "true" {
+            writeln!(out, "(assert {})", replace_ident(&dom, "__fv", &post));
+        }
+        hidden_eqs.push(format!("(= {pre} {post})"));
+    }
+}
+
+fn rename_forall_expr(
+    raw: &str,
+    pred: &NamedPred,
+    fv: &ForallVarProp,
+    cur_var: &str,
+    next_var: Option<&str>,
+    tag: &str,
+) -> String {
+    let mut s = replace_ident(raw, "s_cur", cur_var);
+    if let Some(nv) = next_var {
+        s = replace_ident(&s, "s_next", nv);
+    }
+    for (bi, b) in fv.binders.iter().enumerate() {
+        let btag = format!("{tag}_b{bi}");
+        s = replace_ident(&s, &b.pre_var, &format!("{}{btag}", b.pre_var));
+        if !b.rigid && next_var.is_some() {
+            s = replace_ident(&s, &b.post_var, &format!("{}{btag}", b.post_var));
+        }
+    }
+    for sk in &pred.skolems {
+        s = replace_ident(&s, &sk.name, &format!("{}{tag}", sk.name));
+    }
+    s
+}
+
+fn instantiate_forall_pred(
+    pred: &NamedPred,
+    fv: &ForallVarProp,
+    cur_var: &str,
+    next_var: Option<&str>,
+    tag: &str,
+    out: &mut Source,
+) -> String {
+    for sk in &pred.skolems {
+        sk.declare_as(&format!("{}{tag}", sk.name), out);
+    }
+    for ax in &pred.axioms {
+        let a = rename_forall_expr(ax, pred, fv, cur_var, next_var, tag);
+        writeln!(out, "(assert {a})");
+    }
+    rename_forall_expr(&pred.smt, pred, fv, cur_var, next_var, tag)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_forall_pred_wd(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    inc: &mut IncCursor,
+    base_script: &str,
+    prefix: &str,
+    pred: &NamedPred,
+    fv: &ForallVarProp,
+    cur_var: &str,
+    next_var: Option<&str>,
+    tag: &str,
+    d: usize,
+    step_branch_args: &[StepBranchArgs],
+    stutter_trace: bool,
+) -> Result<Option<SymbolicOutcome>, String> {
+    let decode_d = if stutter_trace { d - 1 } else { d };
+    if !pred.choose_defined.is_empty() {
+        let defs: Vec<String> = pred
+            .choose_defined
+            .iter()
+            .map(|c| rename_forall_expr(c, pred, fv, cur_var, next_var, tag))
+            .collect();
+        let cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
+        match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                let trace = decode_trace(enc, session, decode_d, step_branch_args, card)
+                    .unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::Error {
+                    message: format!(
+                        "in property {}: choose found no element for which its condition holds",
+                        fv.name
+                    ),
+                    span: Some(fv.span),
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+            }
+        }
+    }
+    for ev in &pred.eval_checks {
+        if let Some(simple) = &ev.simple_smt {
+            let sr = rename_forall_expr(simple, pred, fv, cur_var, next_var, tag);
+            let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
+            if let Ok((CheckSat::Unsat, _)) =
+                inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
+            {
+                continue;
+            }
+        }
+        let r = rename_forall_expr(&ev.smt, pred, fv, cur_var, next_var, tag);
+        let cmd = format!("{prefix}(assert (not {r}))\n");
+        match inc.run_query(enc, solver, session, base_script, &cmd, !ev.uncertain_order)? {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                if ev.uncertain_order {
+                    return Ok(Some(SymbolicOutcome::Unknown {
+                        depth: d,
+                        reason: format!("evaluation order: {}", ev.reason),
+                    }));
+                }
+                let trace = decode_trace(enc, session, decode_d, step_branch_args, card)
+                    .unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::Error {
+                    message: format!("in property {}: {}", fv.name, ev.reason),
+                    span: ev.span.or(Some(fv.span)),
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_pred_wd_only(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    inc: &mut IncCursor,
+    base_script: &str,
+    pred: &NamedPred,
+    cur_var: &str,
+    next_var: Option<&str>,
+    tag: &str,
+    d: usize,
+    step_branch_args: &[StepBranchArgs],
+    span: Option<Span>,
+) -> Result<Option<SymbolicOutcome>, String> {
+    let mut prefix = Source::default();
+    for sk in &pred.skolems {
+        sk.declare_as(&format!("{}{tag}", sk.name), &mut prefix);
+    }
+    for ax in &pred.axioms {
+        let mut a = replace_ident(ax, "s_cur", cur_var);
+        if let Some(nv) = next_var {
+            a = replace_ident(&a, "s_next", nv);
+        }
+        for sk in &pred.skolems {
+            a = replace_ident(&a, &sk.name, &format!("{}{tag}", sk.name));
+        }
+        writeln!(prefix, "(assert {a})");
+    }
+    check_pred_wd_with_prefix(
+        enc,
+        solver,
+        session,
+        inc,
+        base_script,
+        &prefix,
+        pred,
+        cur_var,
+        next_var,
+        tag,
+        d,
+        step_branch_args,
+        span,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_pred_wd_with_prefix(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    inc: &mut IncCursor,
+    base_script: &str,
+    prefix: &str,
+    pred: &NamedPred,
+    cur_var: &str,
+    next_var: Option<&str>,
+    tag: &str,
+    d: usize,
+    step_branch_args: &[StepBranchArgs],
+    span: Option<Span>,
+) -> Result<Option<SymbolicOutcome>, String> {
+    let rename = |raw: &str| {
+        let mut s = replace_ident(raw, "s_cur", cur_var);
+        if let Some(nv) = next_var {
+            s = replace_ident(&s, "s_next", nv);
+        }
+        for sk in &pred.skolems {
+            s = replace_ident(&s, &sk.name, &format!("{}{tag}", sk.name));
+        }
+        s
+    };
+    if !pred.choose_defined.is_empty() {
+        let defs: Vec<String> = pred.choose_defined.iter().map(|c| rename(c)).collect();
+        let cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
+        match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                let trace =
+                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::Error {
+                    message: format!(
+                        "in property {}: choose found no element for which its condition holds",
+                        pred.name
+                    ),
+                    span,
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+            }
+        }
+    }
+    for ev in &pred.eval_checks {
+        if let Some(simple) = &ev.simple_smt {
+            let sr = rename(simple);
+            let fast_cmd = format!("{prefix}(assert (not {sr}))\n");
+            if let Ok((CheckSat::Unsat, _)) =
+                inc.run_query(enc, solver, session, base_script, &fast_cmd, false)
+            {
+                continue;
+            }
+        }
+        let r = rename(&ev.smt);
+        let cmd = format!("{prefix}(assert (not {r}))\n");
+        match inc.run_query(enc, solver, session, base_script, &cmd, !ev.uncertain_order)? {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                if ev.uncertain_order {
+                    return Ok(Some(SymbolicOutcome::Unknown {
+                        depth: d,
+                        reason: format!("evaluation order: {}", ev.reason),
+                    }));
+                }
+                let trace =
+                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::Error {
+                    message: format!("in property {}: {}", pred.name, ev.reason),
+                    span: ev.span.or(span),
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn rename_dom_skolems(ev: &ExistsVarProp, s: &str, dom_tag: &str) -> String {
+    if dom_tag.is_empty() || ev.dom_skolems.is_empty() {
+        return s.to_owned();
+    }
+    let mut out = s.to_owned();
+    for sk in &ev.dom_skolems {
+        out = replace_ident(&out, &sk.name, &format!("{}{dom_tag}", sk.name));
+    }
+    out
+}
+
+fn eval_exists_var_init(
+    ev: &ExistsVarProp,
+    state_var: &str,
+    j: usize,
+    dom_tag: &str,
+    tag: &str,
+    out: &mut Source,
+) -> String {
+    let elem = &ev.elems[j];
+    let vals: Vec<String> = elem.vals.iter().map(|v| rename_dom_skolems(ev, v, dom_tag)).collect();
+    let guard = rename_dom_skolems(ev, &elem.guard, dom_tag);
+    let body = if let Some(fname) = &ev.init_fn {
+        if vals.is_empty() {
+            format!("({fname} {state_var})")
+        } else {
+            format!("({fname} {state_var} {})", vals.join(" "))
+        }
+    } else {
+        let subst = |raw: &str| {
+            let mut s = replace_ident(raw, "s_cur", state_var);
+            for ((pre_var, _, _), val) in ev.binders.iter().zip(&vals) {
+                s = replace_ident(&s, pre_var, val);
+            }
+            s = rename_dom_skolems(ev, &s, dom_tag);
+            for sk in &ev.init_pred.skolems {
+                s = replace_ident(&s, &sk.name, &format!("{}_{tag}", sk.name));
+            }
+            s
+        };
+        for sk in &ev.init_pred.skolems {
+            sk.declare_as(&format!("{}_{tag}", sk.name), out);
+        }
+        for ax in &ev.init_pred.axioms {
+            writeln!(out, "(assert {})", subst(ax));
+        }
+        subst(&ev.init_pred.smt)
+    };
+    if guard == "true" { body } else { format!("(and {guard} {body})") }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_exists_var_step(
+    ev: &ExistsVarProp,
+    cur_var: &str,
+    next_var: &str,
+    i: usize,
+    j: usize,
+    dom_tag: &str,
+    tag: &str,
+    out: &mut Source,
+) -> String {
+    let elem_i = &ev.elems[i];
+    let elem_j = &ev.elems[j];
+    let vals_i: Vec<String> =
+        elem_i.vals.iter().map(|v| rename_dom_skolems(ev, v, dom_tag)).collect();
+    let vals_j: Vec<String> =
+        elem_j.vals.iter().map(|v| rename_dom_skolems(ev, v, dom_tag)).collect();
+    let guard_i = rename_dom_skolems(ev, &elem_i.guard, dom_tag);
+    let guard_j = rename_dom_skolems(ev, &elem_j.guard, dom_tag);
+    let body = if let Some(fname) = &ev.step_fn {
+        let mut args = vec![cur_var.to_owned(), next_var.to_owned()];
+        args.extend(vals_i);
+        args.extend(vals_j);
+        format!("({fname} {})", args.join(" "))
+    } else {
+        let subst = |raw: &str| {
+            let mut s = replace_ident(raw, "s_cur", cur_var);
+            s = replace_ident(&s, "s_next", next_var);
+            for ((pre_var, _, _), val) in ev.binders.iter().zip(&vals_i) {
+                s = replace_ident(&s, pre_var, val);
+            }
+            for ((_, post_var, _), val) in ev.binders.iter().zip(&vals_j) {
+                s = replace_ident(&s, post_var, val);
+            }
+            s = rename_dom_skolems(ev, &s, dom_tag);
+            for sk in &ev.step_pred.skolems {
+                s = replace_ident(&s, &sk.name, &format!("{}_{tag}", sk.name));
+            }
+            s
+        };
+        for sk in &ev.step_pred.skolems {
+            sk.declare_as(&format!("{}_{tag}", sk.name), out);
+        }
+        for ax in &ev.step_pred.axioms {
+            writeln!(out, "(assert {})", subst(ax));
+        }
+        subst(&ev.step_pred.smt)
+    };
+    let mut parts = Vec::with_capacity(3);
+    if guard_i != "true" {
+        parts.push(guard_i);
+    }
+    if guard_j != "true" {
+        parts.push(guard_j);
+    }
+    parts.push(body);
+    smt_and(&parts)
+}
+
+/// Closes raw belief set `__evr_{ei}_{d}_*` under hidden-only steps `(s_d, v_i) -> (s_d, v_j)`
+/// (`i != j`) via `K - 1` Boolean reachability rounds, defining `__evb_{ei}_{d}_*`.
+fn append_exists_var_stutter_closure(
+    ev: &ExistsVarProp,
+    ei: usize,
+    d: usize,
+    state_var: &str,
+    dom_tag: &str,
+    out: &mut Source,
+) {
+    let k = ev.elems.len();
+    for i in 0..k {
+        for j in 0..k {
+            if i == j {
+                continue;
+            }
+            let tag = format!("evh_{ei}_{d}_{i}_{j}");
+            let edge = eval_exists_var_step(ev, state_var, state_var, i, j, dom_tag, &tag, out);
+            writeln!(out, "(declare-const __evhe_{ei}_{d}_{i}_{j} Bool)");
+            writeln!(out, "(assert (= __evhe_{ei}_{d}_{i}_{j} {edge}))");
+        }
+    }
+    let rounds = k - 1;
+    let mut prev_prefix = format!("__evr_{ei}_{d}");
+    for r in 1..=rounds {
+        let cur_prefix =
+            if r == rounds { format!("__evb_{ei}_{d}") } else { format!("__evc_{ei}_{d}_{r}") };
+        for j in 0..k {
+            let mut disj = Vec::with_capacity(k);
+            disj.push(format!("{prev_prefix}_{j}"));
+            for i in 0..k {
+                if i == j {
+                    continue;
+                }
+                disj.push(format!("(and {prev_prefix}_{i} __evhe_{ei}_{d}_{i}_{j})"));
+            }
+            writeln!(out, "(declare-const {cur_prefix}_{j} Bool)");
+            writeln!(out, "(assert (= {cur_prefix}_{j} {}))", smt_or(&disj));
+        }
+        prev_prefix = cur_prefix;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_forall_var_binder_wd(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    inc: &mut IncCursor,
+    base_script: &str,
+    fi: usize,
+    fv: &ForallVarProp,
+    step_branch_args: &[StepBranchArgs],
+) -> Result<Option<SymbolicOutcome>, String> {
+    for (bi, b) in fv.binders.iter().enumerate() {
+        if b.choose_defined.is_empty() && b.eval_checks.is_empty() {
+            continue;
+        }
+        let tag = format!("_fvbwd_{fi}_{bi}");
+        let mut prefix = Source::default();
+        for sk in &b.skolems {
+            sk.declare_as(&format!("{}{tag}", sk.name), &mut prefix);
+        }
+        for ax in &b.axioms {
+            let mut a = ax.clone();
+            for sk in &b.skolems {
+                a = replace_ident(&a, &sk.name, &format!("{}{tag}", sk.name));
+            }
+            writeln!(prefix, "(assert {a})");
+        }
+        let var = format!("__fv_wd_{fi}_{bi}");
+        writeln!(prefix, "(declare-const {var} {})", b.sort);
+        let rename = |raw: &str| {
+            let mut s = replace_ident(raw, "__fv", &var);
+            for sk in &b.skolems {
+                s = replace_ident(&s, &sk.name, &format!("{}{tag}", sk.name));
+            }
+            s
+        };
+        if !b.choose_defined.is_empty() {
+            let defs: Vec<String> = b.choose_defined.iter().map(|c| rename(c)).collect();
+            let cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
+            match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
+                (CheckSat::Unsat, _) => {}
+                (CheckSat::Sat, card) => {
+                    let trace =
+                        decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                    return Ok(Some(SymbolicOutcome::Error {
+                        message: format!(
+                            "in property {} (binder `{}`): choose found no element for which its condition holds",
+                            fv.name, b.name
+                        ),
+                        span: Some(fv.span),
+                        trace,
+                    }));
+                }
+                (CheckSat::Unknown(reason), _) => {
+                    return Ok(Some(SymbolicOutcome::Unknown { depth: 0, reason }));
+                }
+            }
+        }
+        for ev in &b.eval_checks {
+            let r = rename(&ev.smt);
+            let cmd = format!("{prefix}(assert (not {r}))\n");
+            match inc.run_query(enc, solver, session, base_script, &cmd, !ev.uncertain_order)? {
+                (CheckSat::Unsat, _) => {}
+                (CheckSat::Sat, card) => {
+                    if ev.uncertain_order {
+                        return Ok(Some(SymbolicOutcome::Unknown {
+                            depth: 0,
+                            reason: format!("evaluation order: {}", ev.reason),
+                        }));
+                    }
+                    let trace =
+                        decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                    return Ok(Some(SymbolicOutcome::Error {
+                        message: format!(
+                            "in property {} (binder `{}`): {}",
+                            fv.name, b.name, ev.reason
+                        ),
+                        span: ev.span.or(Some(fv.span)),
+                        trace,
+                    }));
+                }
+                (CheckSat::Unknown(reason), _) => {
+                    return Ok(Some(SymbolicOutcome::Unknown { depth: 0, reason }));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_exists_var_init_wd(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    inc: &mut IncCursor,
+    base_script: &str,
+    ev: &ExistsVarProp,
+    ei: usize,
+    j: usize,
+    dom_tag: &str,
+    step_branch_args: &[StepBranchArgs],
+) -> Result<Option<SymbolicOutcome>, String> {
+    let elem = &ev.elems[j];
+    let vals: Vec<String> = elem.vals.iter().map(|v| rename_dom_skolems(ev, v, dom_tag)).collect();
+    let guard = rename_dom_skolems(ev, &elem.guard, dom_tag);
+    let tag = format!("eviwd_{ei}_{j}");
+    let subst = |raw: &str| {
+        let mut s = replace_ident(raw, "s_cur", "s_0");
+        for ((pre_var, _, _), val) in ev.binders.iter().zip(&vals) {
+            s = replace_ident(&s, pre_var, val);
+        }
+        s = rename_dom_skolems(ev, &s, dom_tag);
+        for sk in &ev.init_pred.skolems {
+            s = replace_ident(&s, &sk.name, &format!("{}_{tag}", sk.name));
+        }
+        s
+    };
+    let mut prefix = Source::default();
+    if guard != "true" {
+        writeln!(prefix, "(assert {guard})");
+    }
+    for sk in &ev.init_pred.skolems {
+        sk.declare_as(&format!("{}_{tag}", sk.name), &mut prefix);
+    }
+    for ax in &ev.init_pred.axioms {
+        writeln!(prefix, "(assert {})", subst(ax));
+    }
+    if !ev.init_pred.choose_defined.is_empty() {
+        let defs: Vec<String> = ev.init_pred.choose_defined.iter().map(|c| subst(c)).collect();
+        let cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
+        match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                let trace =
+                    decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::Error {
+                    message: format!(
+                        "in property {}: choose found no element for which its condition holds",
+                        ev.name
+                    ),
+                    span: Some(ev.span),
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: 0, reason }));
+            }
+        }
+    }
+    for check in &ev.init_pred.eval_checks {
+        let cmd = format!("{prefix}(assert (not {}))\n", subst(&check.smt));
+        match inc.run_query(enc, solver, session, base_script, &cmd, !check.uncertain_order)? {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                if check.uncertain_order {
+                    return Ok(Some(SymbolicOutcome::Unknown {
+                        depth: 0,
+                        reason: format!("evaluation order: {}", check.reason),
+                    }));
+                }
+                let trace =
+                    decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::Error {
+                    message: format!("in property {}: {}", ev.name, check.reason),
+                    span: check.span.or(Some(ev.span)),
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: 0, reason }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_exists_var_step_wd(
+    enc: &Encoded<'_>,
+    solver: Solver,
+    session: &mut Session,
+    inc: &mut IncCursor,
+    base_script: &str,
+    ev: &ExistsVarProp,
+    ei: usize,
+    d: usize,
+    cur_var: &str,
+    next_var: &str,
+    i: usize,
+    j: usize,
+    dom_tag: &str,
+    step_branch_args: &[StepBranchArgs],
+) -> Result<Option<SymbolicOutcome>, String> {
+    let elem_i = &ev.elems[i];
+    let elem_j = &ev.elems[j];
+    let vals_i: Vec<String> =
+        elem_i.vals.iter().map(|v| rename_dom_skolems(ev, v, dom_tag)).collect();
+    let vals_j: Vec<String> =
+        elem_j.vals.iter().map(|v| rename_dom_skolems(ev, v, dom_tag)).collect();
+    let guard_i = rename_dom_skolems(ev, &elem_i.guard, dom_tag);
+    let guard_j = rename_dom_skolems(ev, &elem_j.guard, dom_tag);
+    let tag = format!("evswd_{ei}_{d}_{i}_{j}");
+    let subst = |raw: &str| {
+        let mut s = replace_ident(raw, "s_cur", cur_var);
+        s = replace_ident(&s, "s_next", next_var);
+        for ((pre_var, _, _), val) in ev.binders.iter().zip(&vals_i) {
+            s = replace_ident(&s, pre_var, val);
+        }
+        for ((_, post_var, _), val) in ev.binders.iter().zip(&vals_j) {
+            s = replace_ident(&s, post_var, val);
+        }
+        s = rename_dom_skolems(ev, &s, dom_tag);
+        for sk in &ev.step_pred.skolems {
+            s = replace_ident(&s, &sk.name, &format!("{}_{tag}", sk.name));
+        }
+        s
+    };
+    let mut prefix = Source::default();
+    writeln!(prefix, "(assert __evb_{ei}_{}_{i})", d - 1);
+    if i == j {
+        writeln!(prefix, "(assert (not (= {cur_var} {next_var})))");
+    }
+    if guard_i != "true" {
+        writeln!(prefix, "(assert {guard_i})");
+    }
+    if guard_j != "true" {
+        writeln!(prefix, "(assert {guard_j})");
+    }
+    for sk in &ev.step_pred.skolems {
+        sk.declare_as(&format!("{}_{tag}", sk.name), &mut prefix);
+    }
+    for ax in &ev.step_pred.axioms {
+        writeln!(prefix, "(assert {})", subst(ax));
+    }
+    if !ev.step_pred.choose_defined.is_empty() {
+        let defs: Vec<String> = ev.step_pred.choose_defined.iter().map(|c| subst(c)).collect();
+        let cmd = format!("{prefix}(assert (not {}))\n", smt_and(&defs));
+        match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                let trace =
+                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::Error {
+                    message: format!(
+                        "in property {}: choose found no element for which its condition holds",
+                        ev.name
+                    ),
+                    span: Some(ev.span),
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+            }
+        }
+    }
+    for check in &ev.step_pred.eval_checks {
+        let cmd = format!("{prefix}(assert (not {}))\n", subst(&check.smt));
+        match inc.run_query(enc, solver, session, base_script, &cmd, !check.uncertain_order)? {
+            (CheckSat::Unsat, _) => {}
+            (CheckSat::Sat, card) => {
+                if check.uncertain_order {
+                    return Ok(Some(SymbolicOutcome::Unknown {
+                        depth: d,
+                        reason: format!("evaluation order: {}", check.reason),
+                    }));
+                }
+                let trace =
+                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                return Ok(Some(SymbolicOutcome::Error {
+                    message: format!("in property {}: {}", ev.name, check.reason),
+                    span: check.span.or(Some(ev.span)),
+                    trace,
+                }));
+            }
+            (CheckSat::Unknown(reason), _) => {
+                return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
+            }
+        }
+    }
+    Ok(None)
 }
