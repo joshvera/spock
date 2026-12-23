@@ -146,8 +146,16 @@ impl Domain {
     #[inline]
     pub(crate) fn index(&self, store: &Store, key: Word) -> Option<usize> {
         let i = match self.index {
-            // An integer below `lo` wraps to an index past the keys.
-            Index::Range { lo } => key.as_small()?.wrapping_sub(lo) as usize,
+            // Compare the full-width `u64` offset against `self.keys.len()` before narrowing
+            // to `usize`, so `wasm32` does not truncate `lo + (1 << 32)` to `0`.
+            Index::Range { lo } => {
+                let n = key.as_small()?;
+                if n < lo {
+                    return None;
+                }
+                let off = n.wrapping_sub(lo) as u64;
+                return (off < self.keys.len() as u64).then_some(off as usize);
+            }
             _ => self.index.of(store, key)?,
         };
         (i < self.keys.len()).then_some(i)

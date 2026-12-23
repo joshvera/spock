@@ -373,10 +373,12 @@ fn maps_compare_in_slots_as_they_do_whole() {
                     && self.m.update(0, 10) == next.m
                     && !(next.m == self.m.update(0, 10).update(99, 1))
                     && !(next.m == self.m.update(99, 1))
+                    && !(next.m == self.m.update(4294967296, 10))
                     && (next.big, next.t) == (self.big, self.t)
                     && 0 in next.m.keys()
                     && !(0 in self.m.keys())
                     && !(1 in next.m.keys())
+                    && !(4294967296 in next.m.keys())
                 } else if self.step == 1 {
                     // Chained puts where later put wins, last-slot difference in Big (>8 slots),
                     // and tuple-keyed slot map comparison.
