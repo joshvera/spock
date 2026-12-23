@@ -2583,12 +2583,21 @@ impl Gen<'_, '_> {
         let layout = &code.layout;
         let f = layout.fields[field as usize];
         let domain = &layout.domains[f.keys? as usize];
-        let immediate = domain.immediate()?;
-        let len = domain.keys.len() as i64;
         let (state, any) = match src {
             Src::Cur => (self.cur, self.cur_any),
             Src::Next => (self.next, self.next_any),
         };
+        // A constant key's slot is known now, a tuple's too. One that isn't a key has none.
+        if let Some(&key) = self.consts.get(&key) {
+            let index = domain.index(self.store, key)?;
+            let found = self.b.create_block();
+            let whole = self.b.ins().uload8(I64, self.mem.any, any, 0);
+            self.b.ins().brif(whole, slow, &[], found, &[]);
+            self.b.switch_to_block(found);
+            return Some((state, (f.slot as i32 + index as i32) * 8));
+        }
+        let immediate = domain.immediate()?;
+        let len = domain.keys.len() as i64;
         let (keyed, found) = (self.b.create_block(), self.b.create_block());
         let whole = self.b.ins().uload8(I64, self.mem.any, any, 0);
         self.b.ins().brif(whole, slow, &[], keyed, &[]);

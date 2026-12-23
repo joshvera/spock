@@ -26,6 +26,10 @@ use crate::{
     word::Word,
 };
 
+mod specialize;
+
+use specialize::{Pool, Specialize};
+
 type R<T> = std::result::Result<T, Error>;
 
 /// The most instructions a model compiles to.
@@ -58,7 +62,7 @@ struct Frame {
 }
 
 /// What a local is bound to.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bind {
     Reg(Reg),
     /// A state that isn't built: its fields are read from the current state or the next one.
@@ -73,6 +77,9 @@ enum Bind {
         vals: Reg,
         idx: Reg,
     },
+    /// The map that a function of the state is, checked but not built (`specialize`): read at a
+    /// known key without building it, and otherwise built once in each run of the entry.
+    MapCall(FnId, Src),
 }
 
 /// The locals of the body being compiled, by id.
@@ -790,7 +797,7 @@ struct Compiler<'p, 'h, 's> {
     type_values: HashMap<Ty, Word>,
     masks: HashMap<Vec<u32>, u32>,
     /// The register that holds each constant word, in `code.consts`.
-    pool: HashMap<Word, Reg>,
+    pool: Pool,
     /// While compiling a predicate of one state: the fields of it the code reads.
     reads: Option<Fields>,
     /// The loops of the action being compiled that enclose the code being compiled, outside
@@ -832,6 +839,7 @@ struct Compiler<'p, 'h, 's> {
     active_quant_locals: Vec<LocalId>,
     /// Whether optional IR / lowering rewrites are enabled (`SPOCK_NO_REWRITES=1` sets `false`).
     rewrites: bool,
+    special: Specialize,
 }
 
 /// Key for per-entry lazy memoization (`Compiler::cur_memo`).
@@ -839,6 +847,8 @@ struct Compiler<'p, 'h, 's> {
 enum MemoKey {
     Const(FnId),
     State(FnId, Src),
+    /// Whether the map a function of the state is fails to build (`Compiler::map_fails`).
+    MapFails(FnId, Src),
 }
 
 /// A slotted state map field with zero or more chained single-step index updates.
@@ -878,7 +888,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             pending: Vec::new(),
             type_values: HashMap::new(),
             masks: HashMap::new(),
-            pool: HashMap::new(),
+            pool: Pool::default(),
             reads: None,
             loops: Vec::new(),
             hoist: Hoist::new(p),
@@ -897,6 +907,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             memo_next: false,
             active_quant_locals: Vec::new(),
             rewrites,
+            special: Specialize::default(),
         }
     }
 
@@ -937,8 +948,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     /// A register that holds `w`, which no instruction may write.
     fn konst(&mut self, w: Word) -> Reg {
-        if let Some(reg) = self.pool.get(&w) {
-            return *reg;
+        if let Some(reg) = self.pool.reg(w) {
+            return reg;
         }
         let reg = self.reg();
         self.code.consts.push((reg, w));
@@ -1105,6 +1116,18 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Evaluates a closed, side-effect-free expression once at compile time on a bounded VM.
     /// Returns `None` if evaluation fails or exceeds the step budget (preserving runtime error semantics).
     fn eval_const_expr(&mut self, e: &Expr, locals_len: usize) -> Option<Word> {
+        self.eval_const_given(e, locals_len, &[], 2_000_000)
+    }
+
+    /// [`Compiler::eval_const_expr`], for an expression closed but for the locals of `known`,
+    /// in at most `steps` steps.
+    fn eval_const_given(
+        &mut self,
+        e: &Expr,
+        locals_len: usize,
+        known: &[(LocalId, Word)],
+        steps: usize,
+    ) -> Option<Word> {
         if self.in_const || self.arms.is_some() {
             return None;
         }
@@ -1124,6 +1147,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let at = self.label();
         self.place(at);
         let mut scope = Scope::new(locals_len);
+        for (local, w) in known {
+            let r = self.konst(*w);
+            scope.set(*local, Bind::Reg(r));
+        }
         let compiled = self.expr(e, &mut scope).and_then(|result| {
             self.emit(Inst::Ret);
             self.functions()?;
@@ -1144,12 +1171,17 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
         let result = compiled.ok()?;
         let mut vm = Vm::new(&code, 0);
-        vm.run_bounded(self.heap, &Entry { at, result }, 2_000_000).ok()?;
+        vm.run_bounded(self.heap, &Entry { at, result }, steps).ok()?;
         Some(vm.regs[result as usize])
     }
 
     fn is_closed_const_root(&self, e: &Expr) -> bool {
-        let mut bound = std::collections::HashSet::new();
+        self.is_closed_given(e, &[])
+    }
+
+    /// Whether `e` reads only constants and the locals of `known`.
+    fn is_closed_given(&self, e: &Expr, known: &[(LocalId, Word)]) -> bool {
+        let mut bound = known.iter().map(|(l, _)| *l).collect();
         let mut seen_fns = std::collections::HashSet::new();
         self.is_closed_const(e, &mut bound, &mut seen_fns, 0)
     }
@@ -1363,7 +1395,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         while let Some((key, cache_reg, thunk_lbl)) = self.cur_memo_pending.pop() {
             let (f, state_src) = match key {
                 MemoKey::Const(f) => (f, None),
-                MemoKey::State(f, src) => (f, Some(src)),
+                MemoKey::State(f, src) | MemoKey::MapFails(f, src) => (f, Some(src)),
             };
             let func = &self.p.fns[f.index()];
             self.span = func.span;
@@ -1373,7 +1405,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 sub.set(LocalId(0), Bind::State(src));
             }
             self.cur_memo_active.insert(key);
-            let val = self.expr(&func.body, &mut sub)?;
+            let val = match key {
+                MemoKey::MapFails(f, src) => self.map_fails(f, src)?,
+                _ => self.body_of(f, &func.body, &mut sub)?,
+            };
             self.cur_memo_active.remove(&key);
             self.emit(Inst::Move { dst: cache_reg, src: val });
             self.emit(Inst::Ret);
@@ -1394,6 +1429,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn action_entry(&mut self, id: ActionId, has_self: bool) -> R<Entry> {
         let p = self.p;
         let a = &p.actions[id.index()];
+        self.start_unrolling();
         self.span = a.span;
         let at = self.label();
         self.place(at);
@@ -1415,6 +1451,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Compiles a standalone sub-step of `owner` (used for POR ample-set candidates).
     fn step_entry(&mut self, owner: ActionId, body: &Step) -> R<Entry> {
         let a = &self.p.actions[owner.index()];
+        self.start_unrolling();
         self.span = a.span;
         let at = self.label();
         self.place(at);
@@ -1434,6 +1471,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// A predicate's code, and the fields of the state it reads: all of them for one on a
     /// step.
     fn predicate(&mut self, f: FnId, srcs: &[Src]) -> R<(Entry, Fields)> {
+        self.start_unrolling();
         let p = self.p;
         let func = &p.fns[f.index()];
         self.span = func.span;
@@ -1456,6 +1494,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Compiles `f`, whose first locals are the states `srcs` and whose next `extra` are
     /// arguments, for the liveness check to run with any arguments (RFD0006).
     fn parametric(&mut self, f: FnId, srcs: &[Src], extra: usize) -> R<Param> {
+        self.start_unrolling();
         let p = self.p;
         let func = &p.fns[f.index()];
         self.span = func.span;
@@ -1515,6 +1554,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let p = self.p;
         let prev_in_fn = std::mem::replace(&mut self.in_fn, true);
         while let Some(f) = self.pending.pop() {
+            self.start_unrolling();
             let func = &p.fns[f.index()];
             let index = self.fns[&f] as usize;
             let (regs, iters, builders) = (self.code.regs, self.code.iters, self.code.builders);
@@ -1984,7 +2024,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         Bind::State(Src::Cur) => Arg::Cur,
                         Bind::State(Src::Next) => Arg::Next,
                         Bind::StateField(src, field) => Arg::Reg(self.load_field(*src, *field)),
-                        Bind::MapAt { .. } => unreachable!("action arguments are materialized"),
+                        Bind::MapAt { .. } | Bind::MapCall(..) => {
+                            unreachable!("action arguments are materialized")
+                        }
                     })
                     .collect();
                 let site = Site { action: action.0, args };
@@ -2363,7 +2405,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     fn expr(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
         let saved = std::mem::replace(&mut self.span, e.span);
-        let r = self.expr_kind(e, scope);
+        let r = self.whole_expr(e, scope);
         self.span = saved;
         r
     }
@@ -2375,6 +2417,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn chain(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
         // Each `if` passed: its register, the label after it, and its span.
         let mut ifs = Vec::new();
+        let outer = self.shared_len();
         let mut e = e;
         while matches!(e.kind, ExprKind::Let { .. } | ExprKind::If { .. }) {
             // As `expr` sets it for each expression it compiles. Neither is a literal.
@@ -2383,10 +2426,15 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 ExprKind::Let { local, value, body } => {
                     let bind = self.bind_value(value, scope)?;
                     scope.set(*local, bind);
+                    self.share_calls(Some(*local), scope);
                     e = body;
                 }
                 ExprKind::If { cond, then, otherwise } => {
                     let c = self.expr(cond, scope)?;
+                    if let Some(cond) = self.known(c).and_then(Word::as_bool) {
+                        e = if cond { then } else { otherwise };
+                        continue;
+                    }
                     let dst = self.reg();
                     let (other, end) = (self.label(), self.label());
                     self.emit(Inst::Test { cond: c, when: false, to: other });
@@ -2403,6 +2451,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
         }
         let mut value = self.expr(e, scope)?;
+        self.unshare(outer);
         for (dst, end, span) in ifs.into_iter().rev() {
             self.span = span;
             self.emit(Inst::Move { dst, src: value });
@@ -2416,6 +2465,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let p = self.p;
         if self.is_literal(e) {
             let w = self.literal(e);
+            return Ok(self.konst(w));
+        }
+        if let Some(w) = self.known_value(e, scope) {
             return Ok(self.konst(w));
         }
         Ok(match &e.kind {
@@ -2452,6 +2504,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.emit(Inst::Op3 { op: Op3::MapAt, dst, a: keys, b: vals, c: idx });
                     dst
                 }
+                Bind::MapCall(f, src) => self.memoized(MemoKey::State(f, src)),
             },
             ExprKind::Field(base, i) => match self.state_of(base, scope) {
                 Some(src) => self.load_field(src, *i),
@@ -2478,13 +2531,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::Index(base, key) => {
+                if let Some(r) = self.index_unbuilt(base, key, scope)? {
+                    return Ok(r);
+                }
                 let op = match p.ty(base.ty) {
                     Type::Map(..) => Op2::Get,
                     Type::Seq(_) => Op2::Index,
                     _ => return Err(self.error("indexing a value that isn't a map or a sequence")),
                 };
                 let (b, k) = (self.expr(base, scope)?, self.expr(key, scope)?);
-                self.op2(op, b, k)
+                match self.fold_get(base.ty, b, k) {
+                    Some(r) => r,
+                    None => self.op2(op, b, k),
+                }
             }
             ExprKind::Unary(op, a) => {
                 let a = self.expr(a, scope)?;
@@ -2596,7 +2655,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let found = self.label();
                 self.each(domain, scope, |c, scope, elem| {
                     scope.set(*local, Bind::Reg(elem));
-                    let b = c.expr(body, scope)?;
+                    let b = c.where_bound(*local, scope, |c, scope| c.expr(body, scope))?;
                     let skip = c.label();
                     c.emit(Inst::Test { cond: b, when: false, to: skip });
                     c.emit(Inst::Move { dst, src: elem });
@@ -2609,12 +2668,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::SetOf { binders, filter, value } => {
-                if self.rewrites
-                    && !self.in_const
-                    && self.arms.is_none()
-                    && self.is_closed_const_root(e)
-                    && let Some(w) = self.eval_const_expr(e, scope.locals.len())
-                {
+                if let Some(w) = self.fold(e, scope) {
                     return Ok(self.konst(w));
                 }
                 if self.rewrites
@@ -2659,19 +2713,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::MapOf { local, domain, value } => {
-                if self.rewrites
-                    && !self.in_const
-                    && self.arms.is_none()
-                    && self.is_closed_const_root(e)
-                    && let Some(w) = self.eval_const_expr(e, scope.locals.len())
-                {
+                if let Some(w) = self.fold(e, scope) {
                     return Ok(self.konst(w));
                 }
                 let b = self.collector(Build::SortedMap, std::iter::once(&**domain));
                 self.emit(Inst::BuildStart { b });
-                self.each(domain, scope, |c, scope, elem| {
+                self.each_unrolled(domain, scope, |c, scope, elem| {
                     scope.set(*local, Bind::Reg(elem));
-                    let v = c.expr(value, scope)?;
+                    let v = c.where_bound(*local, scope, |c, scope| c.expr(value, scope))?;
                     c.emit(Inst::BuildPush { b, src: elem });
                     c.emit(Inst::BuildPush { b, src: v });
                     Ok(())
@@ -2904,6 +2953,15 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         for (at, then) in levels.into_iter().rev() {
             self.span = at;
             x = match then {
+                AfterLeft::Short { when, value, right }
+                    if let Some(left) = self.known(x).and_then(Word::as_bool) =>
+                {
+                    if left == when {
+                        self.konst(Word::bool(value))
+                    } else {
+                        self.expr(right, scope)?
+                    }
+                }
                 AfterLeft::Short { when, value, right } => {
                     // `x` decides it when `x == when`, and then the result is `value`.
                     let dst = self.fresh(Word::bool(value));
@@ -2916,6 +2974,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
                 AfterLeft::Op2 { op, right } => {
                     let y = self.expr(right, scope)?;
+                    if let (Some(a), Some(b)) = (self.known(x), self.known(y))
+                        && let Some(w) = self.fold_op2(op, a, b)
+                    {
+                        x = self.konst(w);
+                        continue;
+                    }
                     let dom = match op {
                         Op2::Union | Op2::Intersect | Op2::Diff | Op2::Subset => {
                             self.set_dom_of(right.ty)
@@ -3836,6 +3900,18 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(Some(dst))
     }
 
+    /// The registers of a function's first `n` locals, its arguments, with a map that wasn't
+    /// built built.
+    fn bound_args(&mut self, scope: &Scope, n: usize) -> R<Vec<Reg>> {
+        (0..n as u32)
+            .map(|i| match self.bound(scope, LocalId(i))? {
+                Bind::Reg(r) => Ok(r),
+                Bind::MapCall(f, src) => Ok(self.memoized(MemoKey::State(f, src))),
+                bind => Err(self.error(format!("a fold's argument is bound to {bind:?}"))),
+            })
+            .collect()
+    }
+
     /// Compiles a recursive set-fold function
     /// `fn F(a0.., s) { if s.is_empty() { base } else { let x = choose x in s { true }; term(x) <op> F(a0.., s - {x}) } }`
     /// into a zero-allocation inline `IterStart(s)` accumulator loop.
@@ -3964,17 +4040,52 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             return Ok(None);
         }
         let mut sub = Scope::new(func.locals.len());
-        let mut arg_regs = Vec::with_capacity(args.len());
-        let mut s_reg = 0;
+        let known_set = self.known_set(&args[s_idx], scope);
+        let elements = known_set.as_ref().and_then(|(_, elements)| elements.as_deref());
         for (i, a) in args.iter().enumerate() {
-            let r = self.expr(a, scope)?;
-            if i == s_idx {
-                s_reg = r;
-            }
-            arg_regs.push(r);
-            sub.set(LocalId(i as u32), Bind::Reg(r));
+            let bind = match (&known_set, self.map_of_state(a, scope)) {
+                (Some((set, _)), _) if i == s_idx => Bind::Reg(self.konst(*set)),
+                // Each term reads the map at a known key: there may be no need to build it.
+                (_, Some((g, src)))
+                    if elements.is_some()
+                        && let Some(map) = self.elided_map(g, src) =>
+                {
+                    self.check_elided_map(g, src, &map);
+                    Bind::MapCall(g, src)
+                }
+                _ => Bind::Reg(self.expr(a, scope)?),
+            };
+            sub.set(LocalId(i as u32), bind);
         }
         let base_r = self.expr(base_expr.as_ref(), &mut sub)?;
+        if let Some(elements) = elements {
+            let locals = sub.clone();
+            let mut recursion = |c: &mut Self| {
+                let regs = c.bound_args(&locals, args.len())?;
+                let func = c.function_index(f);
+                let start = c.code.args.len() as u32;
+                c.code.args.extend(regs);
+                let dst = c.reg();
+                c.emit(Inst::CallFn { func, args: start, dst });
+                Ok(dst)
+            };
+            if let Some(r) = self.unroll_fold(
+                op2,
+                base_r,
+                elements,
+                *x_local,
+                term_expr,
+                &mut sub,
+                &mut recursion,
+            )? {
+                return Ok(Some(r));
+            }
+        }
+        let arg_regs = self.bound_args(&sub, args.len())?;
+        for (i, r) in arg_regs.iter().enumerate() {
+            sub.set(LocalId(i as u32), Bind::Reg(*r));
+        }
+        let s_reg = arg_regs[s_idx];
         let acc = self.reg();
         self.emit(Inst::Move { dst: acc, src: base_r });
 
@@ -4030,6 +4141,44 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(Some(acc))
     }
 
+    /// The value of `key`, computed by the first use that the run of the entry reaches.
+    fn memoized(&mut self, key: MemoKey) -> Reg {
+        let existing = self.cur_memo.as_ref().and_then(|m| m.get(&key).copied());
+        let (cache_reg, thunk_lbl) = match existing {
+            Some(pair) => pair,
+            None => {
+                let r = self.reg();
+                let l = self.label();
+                if let Some(m) = &mut self.cur_memo {
+                    m.insert(key, (r, l));
+                }
+                self.cur_memo_pending.push((key, r, l));
+                (r, l)
+            }
+        };
+        let absent = self.konst(Word::ABSENT);
+        let is_absent = self.op2(Op2::Eq, cache_reg, absent);
+        let hit = self.label();
+        self.emit(Inst::Test { cond: is_absent, when: false, to: hit });
+        self.emit(Inst::Call { to: thunk_lbl });
+        self.place(hit);
+        cache_reg
+    }
+
+    /// The body of `f`, which isn't recursive, compiled here for `args`.
+    fn inline_call(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
+        let func = &self.p.fns[f.index()];
+        let mut inner = Scope::new(func.locals.len());
+        for (i, arg) in args.iter().enumerate() {
+            let bind = self.bind_value(arg, scope)?;
+            inner.set(LocalId(i as u32), bind);
+        }
+        self.inlined += 1;
+        let r = self.body_of(f, &func.body, &mut inner);
+        self.inlined -= 1;
+        r
+    }
+
     fn call(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         let func = &p.fns[f.index()];
@@ -4062,26 +4211,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 && !self.cur_memo_active.contains(&key)
                 && costly(&func.body)
             {
-                let existing = self.cur_memo.as_ref().and_then(|m| m.get(&key).copied());
-                let (cache_reg, thunk_lbl) = match existing {
-                    Some(pair) => pair,
-                    None => {
-                        let r = self.reg();
-                        let l = self.label();
-                        if let Some(m) = &mut self.cur_memo {
-                            m.insert(key, (r, l));
-                        }
-                        self.cur_memo_pending.push((key, r, l));
-                        (r, l)
-                    }
-                };
-                let absent = self.konst(Word::ABSENT);
-                let is_absent = self.op2(Op2::Eq, cache_reg, absent);
-                let hit = self.label();
-                self.emit(Inst::Test { cond: is_absent, when: false, to: hit });
-                self.emit(Inst::Call { to: thunk_lbl });
-                self.place(hit);
-                return Ok(cache_reg);
+                return Ok(self.memoized(key));
             }
         }
         if self.rewrites
@@ -4089,13 +4219,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             && !self.in_const
             && self.arms.is_none()
             && !(self.in_fn && self.reaches_recursive(f))
-            && args.iter().all(|a| self.is_closed_const_root(a))
+            && args
+                .iter()
+                .all(|a| self.is_closed_const_root(a) || self.known_value(a, scope).is_some())
         {
             let synthetic =
                 Expr { kind: ExprKind::Call(f, args.to_vec()), ty: func.ret, span: self.span };
-            if self.is_closed_const_root(&synthetic)
-                && let Some(w) = self.eval_const_expr(&synthetic, scope.locals.len())
-            {
+            if let Some(w) = self.fold(&synthetic, scope) {
                 return Ok(self.konst(w));
             }
         }
@@ -4119,26 +4249,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         {
             let key = MemoKey::State(f, src);
             if !self.cur_memo_active.contains(&key) {
-                let existing = self.cur_memo.as_ref().and_then(|m| m.get(&key).copied());
-                let (cache_reg, thunk_lbl) = match existing {
-                    Some(pair) => pair,
-                    None => {
-                        let r = self.reg();
-                        let l = self.label();
-                        if let Some(m) = &mut self.cur_memo {
-                            m.insert(key, (r, l));
-                        }
-                        self.cur_memo_pending.push((key, r, l));
-                        (r, l)
-                    }
-                };
-                let absent = self.konst(Word::ABSENT);
-                let is_absent = self.op2(Op2::Eq, cache_reg, absent);
-                let hit = self.label();
-                self.emit(Inst::Test { cond: is_absent, when: false, to: hit });
-                self.emit(Inst::Call { to: thunk_lbl });
-                self.place(hit);
-                return Ok(cache_reg);
+                return Ok(self.memoized(key));
             }
         }
         if self.rewrites
@@ -4176,15 +4287,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             self.emit(Inst::CallFn { func, args: start, dst });
             return Ok(dst);
         }
-        let mut inner = Scope::new(func.locals.len());
-        for (i, arg) in args.iter().enumerate() {
-            let bind = self.bind_value(arg, scope)?;
-            inner.set(LocalId(i as u32), bind);
+        if let Some(at) = self.shared_call(f, args, scope) {
+            return self.use_shared(at, f, args, scope);
         }
-        self.inlined += 1;
-        let r = self.expr(&func.body, &mut inner);
-        self.inlined -= 1;
-        r
+        self.inline_call(f, args, scope)
     }
 
     /// Compiles recursive sequence builders of the shape
@@ -4688,14 +4794,40 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
     // Domains and patterns.
 
+    /// The range from `lo` to `hi`, if they are known and it is short.
+    fn known_range(&mut self, lo: Reg, hi: Reg, inclusive: bool) -> Option<Reg> {
+        let (lo, hi) = (self.known(lo)?, self.known(hi)?);
+        let (a, b) = (lo.as_small()?, hi.as_small()?);
+        if b.checked_sub(a)? > FOLD_MAX as i64 {
+            return None;
+        }
+        let range = if inclusive { self.heap.range(lo, hi) } else { self.heap.range_excl(lo, hi) };
+        let w = range.ok()?;
+        Some(self.konst(w))
+    }
+
     /// A loop over a domain's elements, in order, with `body` compiled once inside it.
     fn each(
         &mut self,
         domain: &Domain,
         scope: &mut Scope,
-        body: impl FnOnce(&mut Self, &mut Scope, Reg) -> R<()>,
+        mut body: impl FnMut(&mut Self, &mut Scope, Reg) -> R<()>,
     ) -> R<()> {
         self.each_bind(domain, scope, None, false, |c, scope, bind| match bind {
+            Bind::Reg(elem) => body(c, scope, elem),
+            _ => unreachable!("non-deferred each binds a register"),
+        })
+    }
+
+    /// Like [`Compiler::each`], but with `body` compiled once for each element when the domain
+    /// is a small set known now (`Compiler::unroll`).
+    fn each_unrolled(
+        &mut self,
+        domain: &Domain,
+        scope: &mut Scope,
+        mut body: impl FnMut(&mut Self, &mut Scope, Reg) -> R<()>,
+    ) -> R<()> {
+        self.each_kind(domain, scope, None, false, true, |c, scope, bind| match bind {
             Bind::Reg(elem) => body(c, scope, elem),
             _ => unreachable!("non-deferred each binds a register"),
         })
@@ -4711,7 +4843,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         scope: &mut Scope,
         split: Option<(u32, bool)>,
         defer_map: bool,
-        body: impl FnOnce(&mut Self, &mut Scope, Bind) -> R<()>,
+        body: impl FnMut(&mut Self, &mut Scope, Bind) -> R<()>,
+    ) -> R<()> {
+        self.each_kind(domain, scope, split, defer_map, false, body)
+    }
+
+    fn each_kind(
+        &mut self,
+        domain: &Domain,
+        scope: &mut Scope,
+        split: Option<(u32, bool)>,
+        defer_map: bool,
+        unroll: bool,
+        mut body: impl FnMut(&mut Self, &mut Scope, Bind) -> R<()>,
     ) -> R<()> {
         enum Lazy {
             Direct,
@@ -4744,6 +4888,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 for x in peeled.into_iter().rev() {
                     skip_vals.push(self.expr(x, scope)?);
                 }
+                if unroll && self.unroll(src, &skip_vals, scope, &mut body)? {
+                    return Ok(());
+                }
                 let s_dom = self.set_dom_of(set_ref.ty);
                 self.emit(Inst::IterStart { it, src });
                 self.hint_last(s_dom);
@@ -4767,11 +4914,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Domain::Set(set) => match &set.kind {
                 ExprKind::Builtin(Builtin::RangeSet, args) => {
                     let (lo, hi) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
+                    if unroll
+                        && let Some(src) = self.known_range(lo, hi, true)
+                        && self.unroll(src, &[], scope, &mut body)?
+                    {
+                        return Ok(());
+                    }
                     self.emit(Inst::IterRange { it, lo, hi, inclusive: true });
                     Lazy::Direct
                 }
                 ExprKind::Builtin(Builtin::RangeSetExcl, args) => {
                     let (lo, hi) = (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?);
+                    if unroll
+                        && let Some(src) = self.known_range(lo, hi, false)
+                        && self.unroll(src, &[], scope, &mut body)?
+                    {
+                        return Ok(());
+                    }
                     self.emit(Inst::IterRange { it, lo, hi, inclusive: false });
                     Lazy::Direct
                 }
@@ -4791,6 +4950,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
                 _ => {
                     let src = self.expr(set, scope)?;
+                    if unroll && self.unroll(src, &[], scope, &mut body)? {
+                        return Ok(());
+                    }
                     let s_dom = self.set_dom_of(set.ty);
                     self.emit(Inst::IterStart { it, src });
                     self.hint_last(s_dom);
@@ -4800,6 +4962,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Domain::Type(ty) => {
                 let w = self.type_values(*ty)?;
                 let src = self.konst(w);
+                if unroll && self.unroll(src, &[], scope, &mut body)? {
+                    return Ok(());
+                }
                 let s_dom = self.elem_set_dom(*ty);
                 self.emit(Inst::IterStart { it, src });
                 self.hint_last(s_dom);
@@ -4879,7 +5044,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let mut body_scope = scope.clone();
             body_scope.set(*local, Bind::Reg(elem));
             self.active_quant_locals.push(*local);
-            let r = self.nest_unordered(rest, body_can_fail, &mut body_scope, inner);
+            let r = self.where_bound(*local, &mut body_scope, |c, scope| {
+                c.nest_unordered(rest, body_can_fail, scope, inner)
+            });
             self.active_quant_locals.pop();
             r?;
             self.emit(Inst::Jump { to: top });
@@ -4934,7 +5101,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                             let mut outer_scope = scope.clone();
                             outer_scope.set(*local, Bind::Reg(elem));
                             c.active_quant_locals.push(*local);
-                            let r = inner(c, &mut outer_scope);
+                            let r = c.where_bound(*local, &mut outer_scope, |c, s| inner(c, s));
                             c.active_quant_locals.pop();
                             r?;
                             c.place(skip);
@@ -4986,7 +5153,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                                 outer_scope.set(*local, Bind::Reg(elem));
                                 c.active_quant_locals = saved_active.clone();
                                 c.active_quant_locals.push(*local);
-                                let r = inner(c, &mut outer_scope);
+                                let r = c.where_bound(*local, &mut outer_scope, |c, s| inner(c, s));
                                 c.active_quant_locals.clear();
                                 r?;
                                 c.place(skip);
@@ -5000,10 +5167,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
             }
         }
-        self.each(domain, scope, |c, scope, elem| {
+        self.each_unrolled(domain, scope, |c, scope, elem| {
             scope.set(*local, Bind::Reg(elem));
             c.active_quant_locals.push(*local);
-            let r = c.nest_unordered(rest, body_can_fail, scope, inner);
+            let r = c.where_bound(*local, scope, |c, scope| {
+                c.nest_unordered(rest, body_can_fail, scope, inner)
+            });
             c.active_quant_locals.pop();
             r
         })
@@ -5049,9 +5218,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     ) -> R<()> {
         match binders.split_first() {
             None => inner(self, scope),
-            Some(((local, domain), rest)) => self.each(domain, scope, |c, scope, elem| {
+            Some(((local, domain), rest)) => self.each_unrolled(domain, scope, |c, scope, elem| {
                 scope.set(*local, Bind::Reg(elem));
-                c.nest(rest, scope, inner)
+                c.where_bound(*local, scope, |c, scope| c.nest(rest, scope, inner))
             }),
         }
     }
