@@ -1532,6 +1532,28 @@ Spec == Init /\ [][Next]_vars
         "b = 7 must fail NotFirst (9..12): {:?}\n{bad_code2}",
         bad_report2.outcome
     );
+
+    // Checked i64 reassociation: `1 + (M - M)` must not reassociate to `(1 + M) - M` (overflow).
+    let assoc_tla = r#"
+---- MODULE RangeAssoc ----
+EXTENDS Naturals
+M == 9223372036854775807
+S == (0..(1 + (M - M))) \ {0}
+VARIABLE x
+TypeOK == x \in S
+Init == x = 1
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let (assoc_code, assoc_report) = migrate_and_check(assoc_tla, cfg);
+    assert_eq!(
+        assoc_report.outcome,
+        spock_engine::Outcome::Ok,
+        "1 + (M - M) must not overflow by reassociating:\n{assoc_code}"
+    );
+    assert_eq!(assoc_report.distinct, 1, "{assoc_code}");
+    assert!(assoc_code.contains("1 + (9223372036854775807 - 9223372036854775807)"), "{assoc_code}");
 }
 
 #[test]

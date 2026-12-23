@@ -1927,14 +1927,17 @@ impl ConstIntExpr {
         match self {
             Self::Int(n) => n.to_string(),
             Self::Const(s) => s.clone(),
-            Self::Add(a, b) => format!("{} + {}", a.render(), b.render()),
+            Self::Add(a, b) => {
+                let rhs = if b.prec() <= 1 { format!("({})", b.render()) } else { b.render() };
+                format!("{} + {rhs}", a.render())
+            }
             Self::Sub(a, b) => {
                 let rhs = if b.prec() <= 1 { format!("({})", b.render()) } else { b.render() };
                 format!("{} - {rhs}", a.render())
             }
             Self::Mul(a, b) => {
                 let lhs = if a.prec() < 2 { format!("({})", a.render()) } else { a.render() };
-                let rhs = if b.prec() < 2 { format!("({})", b.render()) } else { b.render() };
+                let rhs = if b.prec() <= 2 { format!("({})", b.render()) } else { b.render() };
                 format!("{lhs} * {rhs}")
             }
         }
