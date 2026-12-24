@@ -355,6 +355,10 @@ safe_close(Port) ->
         _:_ -> ok
     end.
 
+%% A run past --max-states is an error with cause "budget", exit 20.
+exit_for_outcome(<<"error">>, #{<<"cause">> := <<"budget">>}) -> {ok, 20};
+exit_for_outcome(Kind, _) -> exit_for_kind(Kind).
+
 exit_for_kind(<<"matches">>) -> {ok, 0};
 exit_for_kind(<<"invariant">>) -> {ok, 12};
 exit_for_kind(<<"step_property">>) -> {ok, 13};
@@ -372,7 +376,7 @@ parse_report(Stdout, Stderr, ExitCode, ExpectedModel) ->
             try json:decode(Trimmed) of
                 #{<<"version">> := 1, <<"outcome">> := #{<<"kind">> := Kind} = Outcome} = Doc
                   when is_binary(Kind) ->
-                    case exit_for_kind(Kind) of
+                    case exit_for_outcome(Kind, Outcome) of
                         error ->
                             {error, {protocol_error, {unknown_outcome, Kind}}};
                         {ok, ExpectedExit} when ExitCode =/= ExpectedExit ->

@@ -73,11 +73,13 @@ export type TraceOutcome =
   | Readonly<{ kind: "coverage"; errors: readonly string[] }>
   | Readonly<{ kind: "invariant"; name: string; line: number }>
   | Readonly<{ kind: "step_property"; name: string; line: number }>
-  | Readonly<{ kind: "diverges"; line: number; misses: readonly TraceMiss[] }>
+  | Readonly<{ kind: "diverges"; line: number; misses: readonly TraceMiss[]; states: number }>
   | Readonly<{
       kind: "error";
       message: string;
       location: SpockLocation | null;
+      /** "budget" when the run could be in more states than `maxStates` (exit 20). */
+      cause?: "budget" | undefined;
       line: number | null;
     }>;
 

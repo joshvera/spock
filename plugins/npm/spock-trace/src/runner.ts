@@ -222,7 +222,9 @@ function parseAndValidateReport(
     throw new SpockProtocolError("spock trace report is missing outcome.kind", exitCode, stderr);
   }
   const kind = report.outcome.kind as TraceOutcome["kind"];
-  const expectedExit = EXIT_FOR_KIND[kind];
+  // A run past --max-states is an error with cause "budget", exit 20.
+  const budget = report.outcome.kind === "error" && report.outcome.cause === "budget";
+  const expectedExit = budget ? 20 : EXIT_FOR_KIND[kind];
   if (expectedExit === undefined) {
     throw new SpockProtocolError(`unknown spock trace outcome kind: ${kind}`, exitCode, stderr);
   }

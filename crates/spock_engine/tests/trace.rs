@@ -165,7 +165,9 @@ fn a_lost_update_diverges_at_the_line_no_behavior_explains() {
     );
     let (a, b) = (atom(&program, "Proc", 0), atom(&program, "Proc", 1));
     let incr = Some(action(&program, "State::incr"));
-    let Outcome::Diverges { at, behavior, misses } = &report.outcome else { panic!("{report:?}") };
+    let Outcome::Diverges { at, behavior, misses, .. } = &report.outcome else {
+        panic!("{report:?}")
+    };
     assert_eq!(*at, 2);
     assert_eq!(steps(behavior), [(Some(0), None, vec![]), (Some(1), incr, vec![a.clone()])]);
     let after_a = step(incr, vec![a.clone()], vec![int(1), set(vec![a.clone()])]);
@@ -218,7 +220,12 @@ fn a_first_line_no_initial_state_matches_diverges_there() {
         Why::Differs { step: Some(initial), differences: vec![x], candidates: 1, allowed: vec![] };
     assert_eq!(
         report.outcome,
-        Outcome::Diverges { at: 0, behavior: vec![], misses: vec![Miss { from: None, why }] }
+        Outcome::Diverges {
+            at: 0,
+            behavior: vec![],
+            misses: vec![Miss { from: None, why }],
+            states: 1
+        }
     );
     assert_eq!(report.matched, 0);
 }
@@ -1134,7 +1141,7 @@ fn the_answer_is_the_brute_force_one_on_random_traces() {
                 assert_witness(&events, behavior, hidden);
                 matches += 1;
             }
-            (Outcome::Diverges { at, behavior, misses }, brute::Expected::Diverges(exp)) => {
+            (Outcome::Diverges { at, behavior, misses, .. }, brute::Expected::Diverges(exp)) => {
                 assert_eq!(*at, exp, "case {case}");
                 assert_eq!(report.matched, exp, "case {case}");
                 assert!(!misses.is_empty());

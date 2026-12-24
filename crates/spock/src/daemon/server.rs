@@ -35,8 +35,8 @@ use jsonrpc_core::{Error as RpcError, ErrorCode, IoHandler, Params, Value};
 use notify::{Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use serde_json::json;
 use spock_engine::trace::{
-    GenerateOptions, GenerateStrategy, Options as TraceOptions, Outcome as TraceOutcome, Session,
-    SessionMark,
+    Cause, GenerateOptions, GenerateStrategy, Options as TraceOptions, Outcome as TraceOutcome,
+    Session, SessionMark,
 };
 use spock_ir::{Program, Ty, Type, TypeDefKind, Value as IrValue};
 use spock_report::{Sources, TraceFile, json as report_json, json::TraceCoverage};
@@ -1129,6 +1129,9 @@ impl EngineState {
                 (format!("property_violated:{name}"), 13)
             }
             TraceOutcome::Diverges { at, .. } => (format!("diverges_at_event_{at}"), 14),
+            TraceOutcome::Error { message, cause: Some(Cause::Budget), .. } => {
+                (format!("error:{message}"), 20)
+            }
             TraceOutcome::Error { message, .. } => (format!("error:{message}"), 150),
         };
 

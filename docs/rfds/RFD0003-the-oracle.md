@@ -234,8 +234,8 @@ other, and a `--baseline` run against an unchanged build takes seconds.
 `spock trace --json` prints the report of checking a trace of a system's run against a
 model (RFD0008), as one object in the same way. It exits 0 when a behavior of the model
 matches the trace, 12 when an invariant is violated, 13 when a step property is violated,
-14 when no behavior matches, and 150 for an error in the spec or the trace, or while
-checking it. The oracle doesn't read it; it is for CI and tools.
+14 when no behavior matches, 20 when the run could be in more states than `--max-states`, and
+150 for an error in the spec or the trace, or while checking it. The oracle doesn't read it; it is for CI and tools.
 
 ```json
 {
@@ -259,7 +259,8 @@ checking it. The oracle doesn't read it; it is for CI and tools.
           "differences": [{ "path": "x", "seen": 1, "spec": 2 }]
         }
       }
-    ]
+    ],
+    "states": 1
   },
   "states": 3,
   "matched": 2,
@@ -277,9 +278,11 @@ checking it. The oracle doesn't read it; it is for CI and tools.
   - `invariant` and `step_property` give the violated `name` and the `line` of the trace at
     or before which it failed; `behavior` ends in the violating state.
   - `diverges` gives the `line` of the trace's first state that no behavior explains, and
-    `misses`: why its step fails from a few of the states the run could be in before it.
+    `misses`: why its step fails from a few of the states the run could be in before it, and
+    `states`, how many there were: `misses` is a sample when it is shorter.
   - `error` has a `message`, a `location` as `spock check`'s, in the spec or the trace, and
-    the `line` of the trace the check had got to, or `null`.
+    the `line` of the trace the check had got to, or `null`. When the run could be in more
+    states than `--max-states`, it also has `"cause": "budget"`, and the exit is 20.
 - A miss's `from` is that state, as a step of `trace` in `spock check`'s report, or `null`
   at the first line. Its `why` is one of these:
   - `{ "kind": "not_enabled" }`: the line's action isn't enabled there, or, at the first

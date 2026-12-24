@@ -27,6 +27,6 @@ Publishable ecosystem packages organized by package registry (`plugins/<registry
 
 ## Requirements
 
-Use the Spock 0.20.0 CLI with these plugins from `v0.20.0` (found via `SPOCK_BIN` or `PATH`). All packages execute `spock trace <spec> - --json` and validate the v1 JSON report and exit codes (`0`, `12`, `13`, `14`, `16`, `150`).
+Use the Spock 0.20.0 CLI with these plugins from `v0.20.0` (found via `SPOCK_BIN` or `PATH`). All packages execute `spock trace <spec> - --json` and validate the v1 JSON report and exit codes (`0`, `12`, `13`, `14`, `16`, `150`, and `20` for an `error` whose `cause` is `budget`).
 
 See [`.github/workflows/plugins.yml`](../.github/workflows/plugins.yml) for the exact CI commands per ecosystem.

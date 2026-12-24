@@ -20,6 +20,8 @@ const EXPECTED_OUTCOME_BY_EXIT: Readonly<Record<number, TraceOutcome["kind"]>> =
   14: "diverges",
   16: "coverage",
   2: "error",
+  // A run past --max-states: cause "budget".
+  20: "error",
   150: "error",
 };
 

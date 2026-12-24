@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import diagnosticsChannel from "node:diagnostics_channel";
 import { EventEmitter } from "node:events";
-import { resolve } from "node:path";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -541,4 +543,14 @@ describe("spock-trace", () => {
     const response = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     assert.ok(Object.is(response.state.x, -0));
   });
+});
+
+test("a run past maxStates is a checker report, not a protocol error", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "spock-budget-"));
+  const spec = join(dir, "ticking.spock");
+  await writeFile(spec, "struct State { h: Int }\nimpl State {\n    action init() -> State { State { h: 0 } }\n    action tick(self) -> State { require self.h < 3; State { h: self.h + 1 } }\n    action next(self) -> State { self.tick() }\n}\nmodel m { init = State::init; next = State::next; deadlock = false; hidden = [State::tick]; }\n");
+  const { report, exitCode } = await checkTrace("{}\n{}\n", spec, { maxStates: 1 });
+  assert.equal(exitCode, 20);
+  assert.equal(report.outcome.kind, "error");
+  assert.equal(report.outcome.cause, "budget");
 });

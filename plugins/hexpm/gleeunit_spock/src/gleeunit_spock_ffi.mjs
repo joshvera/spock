@@ -224,7 +224,9 @@ export function run(spockBin, argsList, ndjson, timeoutMs, expectedModel) {
     );
   }
   const kind = doc.outcome.kind;
-  const expectedExit = EXIT_FOR_KIND[kind];
+  // A run past --max-states is an error with cause "budget", exit 20.
+  const budget = kind === "error" && doc.outcome.cause === "budget";
+  const expectedExit = budget ? 20 : EXIT_FOR_KIND[kind];
   if (expectedExit === undefined) {
     return new GleamError(new ProtocolError(`unknown outcome kind: ${kind}`));
   }

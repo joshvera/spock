@@ -385,7 +385,8 @@ line, breadth first over the product of the model's states and the trace's posit
    - The successors that match `ei` are kept, deduplicated, and so are the states that
      match as a stutter when `ei` names no action.
 3. **An empty set** is a divergence at `ei`. A set past `max_states` is an error at `ei`,
-   saying to log more of the state or to name the actions.
+   saying to log more of the state or to name the actions. Its cause is the budget, not the
+   spec or the trace.
 
 Each state kept remembers the state it came from and its step: the line, a hidden action,
 or a stutter, with the action's arguments. A behavior is one path back from a state in the
@@ -435,11 +436,19 @@ pub enum Outcome {
     /// An initial state or step along a behavior matching up to `at` violates property
     /// `name`. `behavior` ends in that state.
     PropertyViolated { name: String, at: usize, behavior: Vec<Matched> },
-    /// No behavior matches the event `at`. `behavior` matches the events before it, and
-    /// `misses` says why the step fails from a few of the states the run could be in.
-    Diverges { at: usize, behavior: Vec<Matched>, misses: Vec<Miss> },
+    /// No behavior matches the event `at`. `behavior` matches the events before it.
+    /// `misses` is a sample: why the step fails from a few of the `states` states the run
+    /// could be in before it.
+    Diverges { at: usize, behavior: Vec<Matched>, misses: Vec<Miss>, states: usize },
     /// The check stopped: at the event `at`, if it got to one, after `behavior`.
-    Error { message: String, span: Option<Span>, at: Option<usize>, behavior: Vec<Matched> },
+    /// `cause` is `Budget` when the run could be in more than `max_states` states.
+    Error {
+        message: String,
+        span: Option<Span>,
+        at: Option<usize>,
+        behavior: Vec<Matched>,
+        cause: Option<Cause>,
+    },
 }
 
 /// A state of the behavior, after the event `event`, or after a hidden step when it is
@@ -486,7 +495,9 @@ divergence as an error at the line, then each miss's reason, then the matched be
 `spock check` prints one, with `// line N` or `// hidden` on each state, so it reads back as
 a trace. It exits with 0 when a behavior matches, 12 or 13 when one does and an invariant
 or a property fails on it, 14 when none does, 16 when it matches but misses a coverage gate,
-and 150 on an error. A model's `expect` never grades a trace.
+and 150 on an error. It exits with 20 when the run could be in more than `--max-states` states:
+no answer, reported as an `error` with `cause: "budget"`. Of several traces, a failure found
+in another outranks it. A model's `expect` never grades a trace.
 Its `--json` report is RFD0003's "The trace report".
 
 ### The library

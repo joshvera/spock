@@ -226,7 +226,7 @@ validate_report(Status, Stdout, ExpectedModel) ->
 
 validate_doc(Status, #{<<"version">> := 1, <<"outcome">> := Outcome} = Doc, ExpectedModel) when is_map(Outcome) ->
     Kind = maps:get(<<"kind">>, Outcome, <<>>),
-    case exit_for_kind(Kind) of
+    case exit_for_outcome(Kind, Outcome) of
         unknown ->
             {error, {protocol_error, iolist_to_binary([<<"unknown outcome kind: ">>, to_bin(Kind)])}};
         ExpectedExit when Status =/= ExpectedExit ->
@@ -251,6 +251,10 @@ validate_doc(Status, #{<<"version">> := 1, <<"outcome">> := Outcome} = Doc, Expe
     end;
 validate_doc(_Status, _Doc, _ExpectedModel) ->
     {error, {protocol_error, <<"spock trace report missing version 1 or outcome">>}}.
+
+%% A run past --max-states is an error with cause "budget", exit 20.
+exit_for_outcome(<<"error">>, #{<<"cause">> := <<"budget">>}) -> 20;
+exit_for_outcome(Kind, _) -> exit_for_kind(Kind).
 
 exit_for_kind(<<"matches">>) -> 0;
 exit_for_kind(<<"invariant">>) -> 12;

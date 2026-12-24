@@ -82,6 +82,7 @@ export type TraceOutcome =
       message: string;
       line: number | null;
       location: SpockLocation | null;
+      cause?: "budget" | undefined;
     }>;
 
 /** JSON report emitted by `spock trace --json` (version 1). */

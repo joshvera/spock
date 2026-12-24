@@ -23,6 +23,7 @@ object SpockTrace {
     const val EXIT_DIVERGES = 14
     const val EXIT_COVERAGE = 16
     const val EXIT_CHECKER_ERROR = 150
+    const val EXIT_BUDGET = 20
 
     private const val MAX_STDOUT_BYTES = 4 * 1024 * 1024
     private const val MAX_STDERR_BYTES = 64 * 1024
@@ -251,7 +252,9 @@ object SpockTrace {
         if (version != 1 || outObj == null || kind == null) {
             throw SpockProtocolException("spock trace report missing version 1 or outcome.kind", exitCode, errText)
         }
-        val expectedExit = exitForKind[kind]
+        // A run past --max-states is an error with cause "budget", exit 20.
+        val budget = kind == "error" && outObj.stringOrNull("cause") == "budget"
+        val expectedExit = (if (budget) EXIT_BUDGET else exitForKind[kind])
             ?: throw SpockProtocolException("unknown outcome kind \"$kind\"", exitCode, errText)
         if (exitCode != expectedExit) {
             throw SpockProtocolException(

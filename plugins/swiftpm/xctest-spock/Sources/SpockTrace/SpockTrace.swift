@@ -481,7 +481,9 @@ public enum SpockTrace {
                 stderr: stderrText
             )
         }
-        guard let expectedExit = exitForKind(kind) else {
+        // A run past --max-states is an error with cause "budget", exit 20.
+        let budget = kind == "error" && outcomeObj["cause"] as? String == "budget"
+        guard let expectedExit = budget ? 20 : exitForKind(kind) else {
             throw SpockProtocolError("unknown outcome kind: \(kind)", exitCode: exitCode, stderr: stderrText)
         }
         guard exitCode == expectedExit else {
