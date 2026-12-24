@@ -10,6 +10,7 @@ pub mod infer;
 pub mod parse;
 pub mod quint;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub use cfg::TlcConfig;
@@ -32,8 +33,56 @@ pub fn migrate_str(
         None => TlcConfig::default(),
     };
     parse::inline_primed_arg_calls(&mut module, &cfg);
-    let env = infer::infer_module(&module, &cfg);
-    Ok(emit::emit_spock(&module, &cfg, &env, opts))
+    Ok(infer_and_emit(&module, &cfg, opts))
+}
+
+/// Emits `module` with the shapes its unchecked type invariants give variables, but for those that
+/// are wrong: nothing checks them, so that one can say `x \in BOOLEAN` of an integer. Typechecking
+/// tells which, as the types inferred without a shape that is needed are no guide.
+fn infer_and_emit(
+    module: &ast::TlaModule,
+    cfg: &TlcConfig,
+    opts: &MigrateOptions,
+) -> MigrateResult {
+    let emit = |ignored: &BTreeSet<usize>| {
+        let env = infer::infer_module(module, cfg, ignored);
+        (emit::emit_spock(module, cfg, &env, opts), env.hints)
+    };
+    let (all, hints) = emit(&BTreeSet::new());
+    if all.typecheck_errors.is_empty() || hints == 0 {
+        return all;
+    }
+    // Ignores a hint, or stops ignoring it, wherever that leaves fewer errors.
+    let improve = |mut ignored: BTreeSet<usize>, mut best: MigrateResult| {
+        for hint in 0..hints {
+            if best.typecheck_errors.is_empty() {
+                break;
+            }
+            let mut candidate = ignored.clone();
+            if !candidate.remove(&hint) {
+                candidate.insert(hint);
+            }
+            let (result, _) = emit(&candidate);
+            if result.typecheck_errors.len() < best.typecheck_errors.len() {
+                (ignored, best) = (candidate, result);
+            }
+        }
+        best
+    };
+    let from_all = improve(BTreeSet::new(), all);
+    if from_all.typecheck_errors.is_empty() {
+        return from_all;
+    }
+    // Wrong hints for related variables can agree with each other, so that ignoring one of them
+    // helps nothing. Starting from none, only the hints that help come back.
+    let ignored: BTreeSet<usize> = (0..hints).collect();
+    let (none, _) = emit(&ignored);
+    let from_none = improve(ignored, none);
+    if from_none.typecheck_errors.len() < from_all.typecheck_errors.len() {
+        from_none
+    } else {
+        from_all
+    }
 }
 
 /// Migrate a `.tla` file on disk (resolving local `EXTENDS` modules in the same directory)
@@ -71,6 +120,5 @@ pub fn migrate_file(
             tla_path.file_name().and_then(|n| n.to_str()).map(String::from);
     }
 
-    let env = infer::infer_module(&merged, &cfg);
-    Ok(emit::emit_spock(&merged, &cfg, &env, &effective_opts))
+    Ok(infer_and_emit(&merged, &cfg, &effective_opts))
 }

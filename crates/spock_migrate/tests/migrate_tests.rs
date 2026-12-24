@@ -1603,3 +1603,339 @@ Spec == Init /\ [][Next]_vars
         bad_report.outcome
     );
 }
+
+/// Writes `modules` to a fresh directory, migrates the first with `cfg`, checks the result, and
+/// returns the generated code with the engine's report.
+fn migrate_modules_and_check(
+    name: &str,
+    modules: &[(&str, &str)],
+    cfg: &str,
+) -> (String, spock_engine::Report) {
+    let dir = std::env::temp_dir().join(format!("spock_migrate_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("creates the directory");
+    for (module, tla) in modules {
+        std::fs::write(dir.join(format!("{module}.tla")), tla).expect("writes the module");
+    }
+    let root = dir.join(format!("{}.tla", modules[0].0));
+    let cfg_path = root.with_extension("cfg");
+    std::fs::write(&cfg_path, cfg).expect("writes the config");
+    let migrated = migrate_file(&root, Some(&cfg_path), &MigrateOptions::default());
+    std::fs::remove_dir_all(&dir).expect("removes the directory");
+    let code = migrated.expect("migrates").code;
+    let report = check_migrated(&code);
+    (code, report)
+}
+
+const STORE: &str = r#"
+---- MODULE Store ----
+EXTENDS Naturals
+CONSTANTS Keys, Vals, NIL
+VARIABLES args, ret
+TypeOK == /\ args \in {<<k>> : k \in Keys} \union {<<k, v>> : k \in Keys, v \in Vals} \union {NIL}
+          /\ ret \in Vals \union {NIL}
+Init == args = NIL /\ ret = NIL
+====
+"#;
+
+const TREE: &str = r#"
+---- MODULE Tree ----
+EXTENDS Naturals, Sequences
+CONSTANTS Keys, Vals, READY, GET, PUT
+NIL == CHOOSE x : x \notin Keys
+VARIABLES args, ret, dict, state
+vars == <<args, ret, dict, state>>
+TypeOk == /\ ret \in Vals \union {NIL}
+          /\ state \in {READY, GET, PUT}
+Init == args = NIL /\ ret = NIL /\ dict = [k \in 1..3 |-> NIL] /\ state = READY
+GetReq(key) == /\ state = READY
+               /\ args' = <<key>>
+               /\ ret' = NIL
+               /\ state' = GET
+               /\ UNCHANGED dict
+PutReq(key, val) == /\ state = READY
+                    /\ args' = <<key, val>>
+                    /\ ret' = NIL
+                    /\ state' = PUT
+                    /\ UNCHANGED dict
+Get == LET key == args[1] IN
+       /\ state = GET
+       /\ ret' = dict[key]
+       /\ state' = READY
+       /\ UNCHANGED <<args, dict>>
+Put == LET key == args[1]
+           val == args[2] IN
+       /\ state = PUT
+       /\ dict' = [dict EXCEPT ![key] = val]
+       /\ state' = READY
+       /\ UNCHANGED <<args, ret>>
+Next == \/ \E key \in Keys, val \in Vals : PutReq(key, val)
+        \/ \E key \in Keys : GetReq(key)
+        \/ Get
+        \/ Put
+Spec == Init /\ [][Next]_vars
+Mapping == INSTANCE Store
+====
+"#;
+
+const TREE_CFG: &str = "SPECIFICATION Spec
+CONSTANTS
+    READY = ready
+    GET = get
+    PUT = put
+    NIL = nil
+    Vals = {x, y}
+    Keys = {1, 2, 3}
+INVARIANT TypeOk
+CHECK_DEADLOCK FALSE
+";
+
+/// `Tree`'s distinct states and depth, as TLC counts them.
+const TREE_COUNTS: (u64, u32) = (379, 9);
+
+#[test]
+fn migrate_union_of_one_and_two_tuples_comes_from_a_refined_module() {
+    // `MCbtree`: only `Mapping!TypeOK`, which the `.cfg` doesn't check, says that `args` is a
+    // `<<key>>` or a `<<key, val>>`.
+    let (code, report) =
+        migrate_modules_and_check("union", &[("Tree", TREE), ("Store", STORE)], TREE_CFG);
+    assert_eq!(report.outcome, Outcome::Ok, "{code}");
+    assert_eq!((report.distinct, report.depth), TREE_COUNTS, "{code}");
+    assert!(code.contains("VSeq { val: Seq<"), "{code}");
+    assert!(code.contains("args: Option<ArgsVal>,"), "{code}");
+}
+
+#[test]
+fn migrate_drops_only_the_unchecked_hints_that_are_wrong() {
+    // `args` needs its shape from `Mapping!TypeOK`, and `bad` and `worse` are integers whatever
+    // the unchecked `TypeInvariant` says of them.
+    let with_bad = TREE
+        .replace("VARIABLES args,", "VARIABLES bad, worse, args,")
+        .replace("vars == <<args,", "vars == <<bad, worse, args,")
+        .replace("Init == args", "Init == bad = 3 /\\ worse = 3 /\\ args")
+        .replace("UNCHANGED dict", "UNCHANGED <<bad, worse, dict>>")
+        .replace("UNCHANGED <<args,", "UNCHANGED <<bad, worse, args,");
+    let hints = [
+        "bad \\in BOOLEAN",
+        "bad \\in Seq(1..2)",
+        "bad \\in BOOLEAN /\\ worse \\in Seq(1..2)",
+        "bad \\in BOOLEAN /\\ args \\in BOOLEAN",
+    ];
+    // Unrelated variables, and then ones whose wrong hints agree with each other.
+    let related = with_bad.replace(
+        "UNCHANGED <<bad, worse, args, dict>>",
+        "UNCHANGED <<args, dict>> /\\ bad' = worse /\\ worse' = bad",
+    );
+    assert_ne!(related, with_bad);
+    let cases = hints
+        .map(|hint| (&with_bad, hint))
+        .into_iter()
+        .chain([(&related, "bad \\in BOOLEAN /\\ worse \\in BOOLEAN")]);
+    for (tree, hint) in cases {
+        let tree = tree.replace("Mapping ==", &format!("TypeInvariant == {hint}\nMapping =="));
+        let (code, report) =
+            migrate_modules_and_check("wrong_hint", &[("Tree", &tree), ("Store", STORE)], TREE_CFG);
+        assert_eq!(report.outcome, Outcome::Ok, "{hint}:\n{code}");
+        assert_eq!((report.distinct, report.depth), TREE_COUNTS, "{hint}:\n{code}");
+        assert!(code.contains("args: Option<ArgsVal>,"), "{hint}:\n{code}");
+        assert!(code.contains("bad: Int,"), "{hint}:\n{code}");
+    }
+}
+
+#[test]
+fn migrate_unchecked_union_of_tuples_does_not_narrow_its_payload() {
+    // The unchecked `TypeOK` is wrong about the keys, which TLC never notices.
+    let narrow = STORE
+        .replace("{<<k>> : k \\in Keys}", "{<<k>> : k \\in 1..2}")
+        .replace("k \\in Keys, v", "k \\in 1..2, v");
+    assert_eq!(narrow.matches("1..2").count(), 2, "{narrow}");
+    let (code, report) =
+        migrate_modules_and_check("narrow", &[("Tree", TREE), ("Store", &narrow)], TREE_CFG);
+    assert_eq!(report.outcome, Outcome::Ok, "{code}");
+    assert_eq!((report.distinct, report.depth), TREE_COUNTS, "{code}");
+}
+
+#[test]
+fn migrate_record_set_reuses_a_refined_modules_named_record() {
+    // `EWD998PCal`: the refined `Init` draws `token` from `[pos : Node, q : {0}]`, whose `q` is
+    // narrower than `Token`'s, but it is the same record. The module's name matters: `LoopToken`
+    // sorts before the `Rec` a second struct would be called, as `EWD998Token` does.
+    let spec = r#"
+---- MODULE Loop ----
+EXTENDS Integers
+CONSTANT N
+Node == 0..N-1
+Token == [pos : Node, q : Int]
+VARIABLE token
+TypeOK == token \in Token
+Init == token \in [pos : Node, q : {0}]
+Next == \/ /\ token.pos > 0
+           /\ token' = [pos |-> token.pos - 1, q |-> token.q + 1]
+        \/ /\ token.pos = 0
+           /\ token' = [pos |-> N-1, q |-> 0]
+====
+"#;
+    let refining = r#"
+---- MODULE LoopImpl ----
+EXTENDS Integers
+CONSTANT N
+VARIABLES at, sum
+vars == <<at, sum>>
+Init == at = N-1 /\ sum = 0
+Next == \/ at > 0 /\ at' = at - 1 /\ sum' = sum + 1
+        \/ at = 0 /\ at' = N-1 /\ sum' = 0
+Spec == Init /\ [][Next]_vars
+token == [pos |-> at, q |-> sum]
+Loop == INSTANCE Loop
+LoopSpec == Loop!Init /\ [][Loop!Next]_token
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCONSTANT N = 3\nPROPERTY LoopSpec\n";
+    let (code, report) =
+        migrate_modules_and_check("record", &[("LoopImpl", refining), ("Loop", spec)], cfg);
+    assert_eq!(report.outcome, Outcome::Ok, "{code}");
+    assert_eq!((report.distinct, report.depth), (3, 3), "{code}");
+    assert_eq!(code.matches("struct ").count(), 2, "only `State` and `Token`:\n{code}");
+
+    // Negative control: a token whose first `q` isn't 0 doesn't refine `Loop!Init`.
+    let bad = refining.replace("at = N-1 /\\ sum = 0", "at = N-1 /\\ sum = 1");
+    assert_ne!(bad, refining);
+    let (bad_code, bad_report) =
+        migrate_modules_and_check("record_bad", &[("LoopImpl", &bad), ("Loop", spec)], cfg);
+    assert_ne!(bad_report.outcome, Outcome::Ok, "{bad_code}");
+}
+
+#[test]
+fn migrate_unchecked_union_of_record_sets_does_not_narrow_its_payload() {
+    let tla = r#"
+---- MODULE UncheckedInlineUnion ----
+EXTENDS Naturals
+VARIABLES msgs, n
+vars == <<msgs, n>>
+TypeOK == msgs \in SUBSET ([type : {"a"}, v : 1..2] \cup [type : {"b"}, w : {0}])
+Init == msgs = {} /\ n = 1
+Next == \/ n < 5 /\ n' = n + 1 /\ msgs' = msgs \cup {[type |-> "a", v |-> n]}
+        \/ n = 5 /\ n' = 6 /\ msgs' = msgs \cup {[type |-> "b", w |-> n]}
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let (code, report) = migrate_and_check(tla, "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n");
+    assert_eq!(report.outcome, Outcome::Ok, "{code}");
+    assert_eq!((report.distinct, report.depth), (6, 6), "{code}");
+
+    // Negative control: checked, the same `TypeOK` fails on `v = 3`.
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    let (checked_code, checked_report) = migrate_and_check(tla, cfg);
+    assert!(
+        matches!(checked_report.outcome, Outcome::InvariantViolated { .. }),
+        "{:?}\n{checked_code}",
+        checked_report.outcome
+    );
+}
+
+#[test]
+fn migrate_unchecked_type_ok_does_not_narrow_a_checked_ones_record() {
+    let tla = r#"
+---- MODULE SharedRecordShape ----
+EXTENDS Integers, Sequences
+VARIABLES x, y, n
+vars == <<x, y, n>>
+TypeOK == x \in [q : Seq(Int)]
+TypeInvariant == y \in [q : Seq(1..2)]
+Init == x = [q |-> <<>>] /\ y = [q |-> <<>>] /\ n = 0
+Next == n < 3 /\ n' = n + 1 /\ x' = [q |-> Append(x.q, n + 5)] /\ y' = y
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, Outcome::Ok, "{code}");
+    assert_eq!((report.distinct, report.depth), (4, 4), "{code}");
+}
+
+#[test]
+fn migrate_unchecked_record_sets_of_one_shape_are_one_struct() {
+    let tla = r#"
+---- MODULE SameRecordShape ----
+EXTENDS Naturals
+VARIABLES x, y, n
+vars == <<x, y, n>>
+TypeOK == /\ x \in [s : SUBSET (1..2)]
+          /\ y \in [s : SUBSET (1..2)]
+Init == x = [s |-> {}] /\ y = [s |-> {}] /\ n = 0
+Next == n < 3 /\ n' = n + 1 /\ x' = y /\ y' = [s |-> {n}]
+Spec == Init /\ [][Next]_vars
+====
+"#;
+    let (code, report) = migrate_and_check(tla, "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n");
+    assert_eq!(report.outcome, Outcome::Ok, "{code}");
+    assert_eq!((report.distinct, report.depth), (4, 4), "{code}");
+}
+
+const COMPETING_RECORDS: &str = r#"
+---- MODULE CompetingRecords ----
+EXTENDS Integers, Sequences
+VARIABLE x
+vars == <<x>>
+A == [q : Int]
+B == [q : 1..2]
+TypeOK == x \in DOMAIN_SET
+Init == x = INITIAL
+Next == x' = LATER
+Spec == Init /\ [][Next]_vars
+====
+"#;
+
+/// Asserts that `x \in set`, for a `set` that has `initial` and not `later`, is violated when the
+/// `.cfg` checks it and constrains nothing when it doesn't.
+fn assert_only_a_checked_membership_constrains(set: &str, initial: &str, later: &str) {
+    let tla = COMPETING_RECORDS
+        .replace("DOMAIN_SET", set)
+        .replace("INITIAL", initial)
+        .replace("LATER", later);
+    let cfg = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n";
+    let (code, report) = migrate_and_check(&tla, cfg);
+    assert_eq!(report.outcome, Outcome::Ok, "unchecked {set}:\n{code}");
+    assert_eq!((report.distinct, report.depth), (2, 2), "unchecked {set}:\n{code}");
+
+    let (code, report) = migrate_and_check(&tla, &format!("{cfg}INVARIANT TypeOK\n"));
+    assert!(
+        matches!(report.outcome, Outcome::InvariantViolated { .. }),
+        "checked {set}: {:?}\n{code}",
+        report.outcome
+    );
+}
+
+#[test]
+fn migrate_only_a_checked_inline_record_set_constrains_its_fields() {
+    assert_only_a_checked_membership_constrains("[q : 1..2]", "[q |-> 1]", "[q |-> 5]");
+}
+
+#[test]
+fn migrate_only_a_checked_named_record_set_constrains_its_fields() {
+    assert_only_a_checked_membership_constrains("B", "[q |-> 1]", "[q |-> 5]");
+}
+
+#[test]
+fn migrate_only_a_checked_record_set_in_a_container_constrains_its_fields() {
+    assert_only_a_checked_membership_constrains("Seq(B)", "<<[q |-> 1]>>", "<<[q |-> 5]>>");
+    assert_only_a_checked_membership_constrains(
+        "[1..2 -> B]",
+        "[i \\in 1..2 |-> [q |-> 1]]",
+        "[i \\in 1..2 |-> [q |-> 5]]",
+    );
+}
+
+#[test]
+fn migrate_an_unchecked_type_ok_gives_way_to_the_actions() {
+    // Nothing checks that `x`, an integer, is in `set`, so TLC never notices that it isn't.
+    for set in ["BOOLEAN", "Seq(1..2)", "SUBSET (1..2)", "{\"a\", \"b\"}", "[q : 1..2]"] {
+        let tla = COMPETING_RECORDS
+            .replace("DOMAIN_SET", set)
+            .replace("INITIAL", "3")
+            .replace("LATER", "x");
+        let (code, report) = migrate_and_check(&tla, "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n");
+        assert_eq!(report.outcome, Outcome::Ok, "{set}:\n{code}");
+        assert_eq!(report.distinct, 1, "{set}:\n{code}");
+        assert!(code.contains("x: Int,"), "{set}:\n{code}");
+    }
+}
