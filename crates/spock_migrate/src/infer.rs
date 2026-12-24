@@ -214,6 +214,8 @@ pub struct TypeEnv {
     pub nat_override: Option<Ty>,
     /// State variable types (keyed by TLA+ variable name).
     pub vars: BTreeMap<String, Ty>,
+    /// How many memberships of a state variable the type invariants the `.cfg` doesn't check have.
+    pub hints: usize,
     /// Operator signatures (keyed by TLA+ operator name).
     pub ops: HashMap<String, OpSig>,
     /// Duplicate enum constructor names across all enums/tagged enums (need `Enum::Ctor`).
@@ -731,16 +733,10 @@ impl Solver {
     }
 }
 
-/// What to make of the type invariants the `.cfg` doesn't check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UncheckedTypeOk {
-    /// They give variables their shapes, though never an integer range.
-    Shape,
-    /// Nothing, as they can be wrong without TLC noticing.
-    Ignore,
-}
-
-pub fn infer_module(module: &TlaModule, cfg: &TlcConfig, unchecked: UncheckedTypeOk) -> TypeEnv {
+/// Infers `module`'s types. The type invariants the `.cfg` doesn't check give variables their shapes
+/// too, one hint for each membership, except those whose numbers, below `TypeEnv::hints`, are in
+/// `ignored`: such an invariant can be wrong without TLC noticing.
+pub fn infer_module(module: &TlaModule, cfg: &TlcConfig, ignored: &BTreeSet<usize>) -> TypeEnv {
     let mut env = TypeEnv::default();
     let mut solver = Solver::new();
 
@@ -930,20 +926,19 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig, unchecked: UncheckedTyp
         }
     }
     for def in type_inv_defs {
-        extract_typeok_constraints(&def.body, true, &defs_by_name, &var_set, &mut env, &mut solver);
+        extract_typeok_constraints(&def.body, None, &defs_by_name, &var_set, &mut env, &mut solver);
     }
     // Then from the unchecked ones, such as a refined module's `Mapping!TypeOK` in `MCbtree`, which
     // is the only place that says `args` is a `<<key>>` or a `<<key, val>>`. Nothing checks them, so
     // they give a variable its shape and never a range.
     for def in module.defs.iter().rev() {
-        if unchecked == UncheckedTypeOk::Shape
-            && def.params.is_empty()
+        if def.params.is_empty()
             && is_type_invariant_name(&def.name)
             && !checked_invs.inv_ops.contains(&def.name)
         {
             extract_typeok_constraints(
                 &def.body,
-                false,
+                Some(ignored),
                 &defs_by_name,
                 &var_set,
                 &mut env,
@@ -3511,20 +3506,24 @@ fn forget_ranges(ty: &Ty, before: &TypeEnv, env: &TypeEnv, solver: &mut Solver) 
     })
 }
 
-/// Gives `v` the type of `set`'s elements, in a `Set` for `v \subseteq set`, without the integer
-/// ranges if nothing checks the membership.
+/// Gives `v` the type of `set`'s elements, in a `Set` for `v \subseteq set`, unless `ignored`
+/// has the number of this hint. With `ignored`, nothing checks the membership, and the type has no
+/// integer ranges.
 fn seed_variable(
     v: &str,
     set: &Expr,
     is_subset: bool,
-    is_checked: bool,
+    ignored: Option<&BTreeSet<usize>>,
     defs: &HashMap<String, &OpDef>,
     env: &mut TypeEnv,
     solver: &mut Solver,
 ) {
-    let elem = if is_checked {
-        type_from_set_expr(set, v, defs, env, solver)
-    } else {
+    let elem = if let Some(ignored) = ignored {
+        let hint = env.hints;
+        env.hints += 1;
+        if ignored.contains(&hint) {
+            return;
+        }
         let (old_env, old_solver) = (env.clone(), solver.clone());
         let raw = unchecked_type_from_set_expr(set, v, defs, env, solver);
         let Some(elem) = forget_ranges(&raw, &old_env, env, solver) else {
@@ -3533,6 +3532,8 @@ fn seed_variable(
             return;
         };
         elem
+    } else {
+        type_from_set_expr(set, v, defs, env, solver)
     };
     let ty = if is_subset { Ty::Set(Box::new(elem)) } else { elem };
     if let Some(vt) = env.vars.get(v).cloned() {
@@ -3543,7 +3544,7 @@ fn seed_variable(
 
 fn extract_typeok_constraints(
     expr: &Expr,
-    is_checked: bool,
+    ignored: Option<&BTreeSet<usize>>,
     defs: &HashMap<String, &OpDef>,
     var_set: &HashSet<String>,
     env: &mut TypeEnv,
@@ -3556,14 +3557,7 @@ fn extract_typeok_constraints(
                 if let Some(sub_def) = defs.get(name)
                     && sub_def.params.is_empty()
                 {
-                    extract_typeok_constraints(
-                        &sub_def.body,
-                        is_checked,
-                        defs,
-                        var_set,
-                        env,
-                        solver,
-                    );
+                    extract_typeok_constraints(&sub_def.body, ignored, defs, var_set, env, solver);
                 }
             }
             ExprKind::Infix(op @ (InfixOp::In | InfixOp::SubsetEq), lhs, rhs) => {
@@ -3571,7 +3565,7 @@ fn extract_typeok_constraints(
                     && var_set.contains(v)
                 {
                     let is_subset = matches!(op, InfixOp::SubsetEq);
-                    seed_variable(v, rhs, is_subset, is_checked, defs, env, solver);
+                    seed_variable(v, rhs, is_subset, ignored, defs, env, solver);
                 }
             }
             _ => {}
