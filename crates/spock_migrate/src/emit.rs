@@ -1051,15 +1051,16 @@ impl<'a> Emitter<'a> {
                         .collect();
                     let min = *ints.iter().next().unwrap();
                     let max = *ints.iter().next_back().unwrap();
-                    if (max - min + 1) as usize != ints.len() {
+                    // As wide as `i64` itself, a set's span doesn't fit in one.
+                    if i128::from(max) - i128::from(min) + 1 != ints.len() as i128 {
                         return false;
                     }
                     if let Ty::Range { lo, hi, inclusive } = eff_ty
                         && let (Some(lo_n), Some(hi_n)) =
                             (eval_const_int_str(lo, self.env), eval_const_int_str(hi, self.env))
                     {
-                        let eff_hi = if *inclusive { hi_n } else { hi_n - 1 };
-                        return lo_n == min && eff_hi == max;
+                        let eff_hi = if *inclusive { Some(hi_n) } else { hi_n.checked_sub(1) };
+                        return lo_n == min && eff_hi == Some(max);
                     }
                     return false;
                 }
