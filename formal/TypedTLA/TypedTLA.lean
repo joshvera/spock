@@ -168,6 +168,12 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.por_nonvacuous_witness
 #print axioms TypedTLA.por_disabled_dependent_nonvacuous_witness
 #print axioms TypedTLA.por_bounded_depth_unsound_counterexample
+#print axioms TypedTLA.sleep_covered
+#print axioms TypedTLA.sleep_bfs_exact
+#print axioms TypedTLA.indep_diamond
+#print axioms TypedTLA.disjoint_footprints_sleep_sound
+#print axioms TypedTLA.sleep_nonvacuous
+#print axioms TypedTLA.sleep_constraint_writer_unsound
 -- v0.16-v0.17: Sized Floats (`f8`, `f16`, `f32`, `f64`)
 #print axioms TypedTLA.FloatVal.fromBits_canonical
 #print axioms TypedTLA.FloatVal.fromBits_idempotent

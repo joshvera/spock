@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use spock_engine::{Backend, Options, Outcome, Report};
 use spock_gpu::{GpuCheckResult, GpuOptions};
-use spock_ir::Program;
+use spock_ir::{FnId, Program};
 use spock_lint::LintOptions;
 use spock_migrate::{ExportOptions, ExportTarget, export_spock_str};
 use spock_smt::{ProveOptions, ProveOutcome, Solver, SymbolicOptions, SymbolicOutcome};
@@ -1272,14 +1272,21 @@ fn check_program_differentially(
     // 5. Optional metamorphic equivalence (semantics-preserving rewrites must produce identical result).
     if args.metamorphic {
         let mut mrng = Rng::new(iter_seed ^ 0xA5A5_5A5A);
-        if let Some(meta_src) = metamorphic_equivalent(source, &mut mrng)
-            && let Ok(meta_file) = spock_syntax::parse(&meta_src)
+        if let Some(rewrite) = metamorphic_equivalent(source, &mut mrng)
+            && let Ok(meta_file) = spock_syntax::parse(&rewrite.source)
             && let Ok(meta_prog) = spock_types::lower(&meta_file, path_for_lower, Some(model_name))
         {
             summary.metamorphic_checks += 1;
+            let compare = |a: &Report, b: &Report| {
+                if rewrite.reorders {
+                    compare_reordered(program, a, b)
+                } else {
+                    compare_strict(a, b, false)
+                }
+            };
             if let Ok(meta_rep) =
                 run_engine_safe(&meta_prog, &exact_1w, Backend::MachineCode, "metamorphic")
-                && let Some(reason) = compare_strict(&jit_1w, &meta_rep, false)
+                && let Some(reason) = compare(&jit_1w, &meta_rep)
             {
                 return Some(Disagreement {
                     oracle: "metamorphic",
@@ -1976,6 +1983,61 @@ fn compare_strict(lhs: &Report, rhs: &Report, same_worker_count: bool) -> Option
     None
 }
 
+/// The level whose expansion a breadth-first search of `program` stopped in, the initial states'
+/// being 1, or 0 if an initial state failed. None if the outcome isn't a violation or error found
+/// at a state, or if where the error arose isn't known.
+fn stopped_expanding(program: &Program, o: &Outcome) -> Option<usize> {
+    match o {
+        // The last state is a successor of the one being expanded.
+        Outcome::InvariantViolated { trace, .. } | Outcome::PropertyViolated { trace, .. } => {
+            trace.len().checked_sub(1)
+        }
+        // The last state is the one being expanded.
+        Outcome::Deadlock { trace } => Some(trace.len()),
+        Outcome::Error { message, trace, .. } => {
+            // The engine says in the message what it was doing.
+            if message.starts_with("computing the initial states: ") {
+                return Some(0);
+            }
+            // The other errors at a state have a trace to it.
+            let level = trace.len().checked_sub(1)?;
+            if message.starts_with("computing the successors of a state: ") {
+                return Some(level + 1);
+            }
+            // An invariant is evaluated on a successor, `terminal` and `view` while the last state
+            // is expanded. A function that is both doesn't say which.
+            let evaluating = message.strip_prefix("evaluating ")?;
+            let is_named = |id: &FnId| {
+                let name = program.fns.get(id.index()).map(|f| f.name.as_str());
+                name.and_then(|n| evaluating.strip_prefix(n)).is_some_and(|m| m.starts_with(": "))
+            };
+            let model = &program.model;
+            let on_successor = model.invariants.iter().chain(&model.inductive).any(is_named);
+            let on_expanded = model.terminal.iter().chain(&model.view).any(is_named);
+            match (on_successor, on_expanded) {
+                (true, false) => Some(level),
+                (false, true) => Some(level + 1),
+                _ => None,
+            }
+        }
+        Outcome::Ok | Outcome::AssumptionViolated { .. } | Outcome::TemporalViolated { .. } => None,
+    }
+}
+
+/// [`compare_strict`] for `program` and a rewrite of it whose successors come in another order. Each level has the same
+/// states, but they are expanded in another order, so if several violations are found in expanding
+/// one level, either may be found first.
+fn compare_reordered(program: &Program, lhs: &Report, rhs: &Report) -> Option<String> {
+    let differ = outcome_tag(&lhs.outcome) != outcome_tag(&rhs.outcome);
+    if let (true, Some(a), Some(b)) =
+        (differ, stopped_expanding(program, &lhs.outcome), stopped_expanding(program, &rhs.outcome))
+        && a == b
+    {
+        return None;
+    }
+    compare_strict(lhs, rhs, false)
+}
+
 /// Soundness comparison between exact BFS (`coi=false, por=false`) and reduced (`coi=true, por=true`).
 fn compare_exact_vs_reduced(exact: &Report, reduced: &Report) -> Option<String> {
     if is_budget_stop(&exact.outcome) || is_budget_stop(&reduced.outcome) {
@@ -2408,5 +2470,153 @@ mod tests {
         assert!(compare_strict(&mk_ok(10, 3), &mk_ok(10, 4), true).is_some());
         assert!(compare_exact_vs_reduced(&mk_ok(20, 4), &mk_ok(12, 4)).is_none());
         assert!(compare_exact_vs_reduced(&mk_ok(20, 4), &mk_ok(21, 4)).is_some());
+    }
+
+    /// After `a` and `b`, one state is a deadlock and the other's successor breaks the invariant, so
+    /// the order of the two decides which the search finds.
+    const TWO_VIOLATIONS: &str = "struct S { x: 0..=3 }
+impl S {
+    action init() -> S { S { x: 0 } }
+    action a(self) -> S { require self.x == 0; S { x: 1 } }
+    action b(self) -> S { require self.x == 0; S { x: 2 } }
+    action c(self) -> S { require self.x == 2; S { x: 3 } }
+    action next(self) -> S {
+        any { self.a(), self.b(), self.c() }
+    }
+    fn ok(self) -> Bool { self.x != 3 }
+}
+model m { init = S::init; next = S::next; invariants = [S::ok]; }
+";
+
+    fn lower(source: &str) -> Program {
+        let parsed = spock_syntax::parse(source).unwrap();
+        spock_types::lower(&parsed, "<unit-fuzz>.spock", Some("m")).unwrap()
+    }
+
+    fn report(source: &str) -> Report {
+        let options = Options { workers: 1, progress: false, ..Options::exact() };
+        run_engine_safe(&lower(source), &options, Backend::Vm, "vm").ok().unwrap()
+    }
+
+    #[test]
+    fn a_rewrite_that_reorders_may_find_another_violation_of_the_same_level() {
+        let reversing = |seed: &u64| {
+            let rewrite = metamorphic_equivalent(TWO_VIOLATIONS, &mut Rng::new(seed ^ 0xA5A5_5A5A));
+            rewrite.is_some_and(|r| r.reorders)
+        };
+        let seed = (0..1000).find(reversing).expect("a seed that reverses the arms");
+        let mut rng = Rng::new(seed ^ 0xA5A5_5A5A);
+        let rewrite = metamorphic_equivalent(TWO_VIOLATIONS, &mut rng).unwrap();
+        let (first, second) = (report(TWO_VIOLATIONS), report(&rewrite.source));
+        assert_eq!(outcome_tag(&first.outcome), "deadlock");
+        assert_eq!(outcome_tag(&second.outcome), "invariant");
+
+        let bug = check_program_differentially(
+            &lower(TWO_VIOLATIONS),
+            TWO_VIOLATIONS,
+            "<unit-fuzz>.spock",
+            "m",
+            None,
+            seed,
+            &test_args(),
+            &mut TraceBits::default(),
+            &mut FuzzSummary::default(),
+        );
+        assert!(bug.is_none(), "{}", bug.unwrap().reason);
+
+        // A rewrite that keeps the order must still find the same one.
+        assert!(compare_strict(&first, &second, false).is_some());
+    }
+
+    #[test]
+    fn a_rewrite_that_reorders_must_find_a_violation_of_the_same_level() {
+        let program = lower(TWO_VIOLATIONS);
+        let deadlock = report(TWO_VIOLATIONS);
+        let reversed =
+            TWO_VIOLATIONS.replace("self.a(), self.b(), self.c()", "self.c(), self.b(), self.a()");
+        let invariant = report(&reversed);
+        assert!(compare_reordered(&program, &deadlock, &invariant).is_none());
+        // The invariant can't be evaluated on the successor, or the action on the state itself.
+        for (from, to) in [("self.x != 3 }", "1 / (3 - self.x) != 9 }"), ("x: 3 }", "x: 1 / 0 }")] {
+            let error = report(&reversed.replace(from, to));
+            assert_eq!(outcome_tag(&error.outcome), "error");
+            assert!(compare_reordered(&program, &deadlock, &error).is_none());
+        }
+
+        // The invariant fails in the initial state, or a level later.
+        let initial = report(&reversed.replace("self.x != 3 }", "self.x != 0 }"));
+        assert_eq!(outcome_tag(&initial.outcome), "invariant");
+        assert!(compare_reordered(&program, &deadlock, &initial).is_some());
+        let later = reversed
+            .replace("0..=3", "0..=4")
+            .replace(
+                "S { x: 3 } }",
+                "S { x: 3 } }\n    action d(self) -> S { require self.x == 3; S { x: 4 } }",
+            )
+            .replace("self.c(),", "self.d(), self.c(),")
+            .replace("require self.x == 0; S { x: 1 }", "require false; S { x: 1 }")
+            .replace("self.x != 3 }", "self.x != 4 }");
+        let later = report(&later);
+        assert_eq!(outcome_tag(&later.outcome), "invariant");
+        assert!(compare_reordered(&program, &deadlock, &later).is_some());
+        // The invariant can't be evaluated a level earlier. The trace is as long as the deadlock's.
+        let earlier = report(&TWO_VIOLATIONS.replace("self.x != 3 }", "1 / (1 - self.x) != 9 }"));
+        assert!(matches!(&earlier.outcome, Outcome::Error { trace, .. } if trace.len() == 2));
+        assert!(compare_reordered(&program, &deadlock, &earlier).is_some());
+        // Nor in the initial state, whose trace is as long as that of an action failing on it.
+        let initial = report(&TWO_VIOLATIONS.replace("self.x != 3 }", "1 / self.x != 9 }"));
+        let action = report(&TWO_VIOLATIONS.replace("S { x: 1 }", "S { x: 1 / 0 }"));
+        for error in [&initial, &action] {
+            assert!(matches!(&error.outcome, Outcome::Error { trace, .. } if trace.len() == 1));
+        }
+        assert_eq!(stopped_expanding(&program, &initial.outcome), Some(0));
+        assert_eq!(stopped_expanding(&program, &action.outcome), Some(1));
+        // An error with no known origin could be of either level.
+        let mut unknown = earlier;
+        if let Outcome::Error { message, .. } = &mut unknown.outcome {
+            *message = "failed".to_owned();
+        }
+        assert!(compare_reordered(&program, &deadlock, &unknown).is_some());
+        // Finding nothing is no answer to a violation.
+        let none = report(&reversed.replace("invariants = [S::ok];", "deadlock = false;"));
+        assert_eq!(outcome_tag(&none.outcome), "ok");
+        assert!(compare_reordered(&program, &deadlock, &none).is_some());
+    }
+
+    #[test]
+    fn an_error_in_terminal_or_view_stops_the_search_at_the_state_it_expands() {
+        let reverse =
+            |s: &str| s.replace("self.a(), self.b(), self.c()", "self.c(), self.b(), self.a()");
+        // Each fails on x = 1, which the search is expanding, or on its successor x = 3.
+        let terminal = TWO_VIOLATIONS
+            .replace("    fn ok", "    fn end(self) -> Bool { 1 / (1 - self.x) == 9 }\n    fn ok")
+            .replace("invariants =", "terminal = S::end; invariants =");
+        let view = TWO_VIOLATIONS
+            .replace(
+                "    fn ok",
+                "    fn key(self) -> Int { 1 / (3 - self.x) * 0 + self.x }\n    fn ok",
+            )
+            .replace("invariants =", "view = S::key; invariants =");
+        for (source, name) in [(terminal, "S::end"), (view, "S::key")] {
+            let program = lower(&source);
+            // Without the invariant, nothing else is found at that level.
+            let error = report(&reverse(&source).replace("self.x != 3 }", "true }"));
+            let Outcome::Error { message, trace, .. } = &error.outcome else {
+                panic!("{name}: {:?}", error.outcome)
+            };
+            assert!(message.starts_with(&format!("evaluating {name}: ")), "{message}");
+            assert_eq!(trace.len(), 2, "{name}");
+            assert_eq!(stopped_expanding(&program, &error.outcome), Some(2), "{name}");
+
+            let same_level = report(&reverse(TWO_VIOLATIONS));
+            assert_eq!(outcome_tag(&same_level.outcome), "invariant");
+            assert!(compare_reordered(&program, &error, &same_level).is_none(), "{name}");
+            // An invariant that fails on x = 1 has as long a trace, but is found a level earlier.
+            let earlier = report(&TWO_VIOLATIONS.replace("self.x != 3 }", "self.x != 1 }"));
+            assert!(
+                matches!(&earlier.outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 2)
+            );
+            assert!(compare_reordered(&program, &error, &earlier).is_some(), "{name}");
+        }
     }
 }

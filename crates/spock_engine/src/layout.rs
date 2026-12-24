@@ -10,7 +10,9 @@
 //! hold another, with a key outside a range, is outside its types (RFD0001): the code keeps
 //! that field's map whole while it builds the state, and the search reports the state.
 
-use spock_ir::{Program, Ty, Type, TypeDefKind};
+use std::convert::Infallible;
+
+use spock_ir::{ConstId, Program, Ty, Type, TypeDefKind, TypeId};
 
 use crate::{
     code::Fields,
@@ -217,60 +219,144 @@ impl Index {
     }
 }
 
-/// The values of `ty`, if it is finite, has at most `MAX_KEYS` of them, and a value's word
-/// gives its index: a range, an atom type, a variant whose constructors have no payload,
-/// `Bool`, or a tuple of these.
-fn domain(program: &Program, heap: &mut Heap, consts: &[Word], ty: Ty) -> Option<Domain> {
-    let named = |tag, ty: u32, n: usize, word: fn(u32, u32) -> Word| {
-        (1..=MAX_KEYS).contains(&n).then(|| Domain {
-            keys: (0..n as u32).map(|i| word(ty, i)).collect(),
-            index: Index::Named { tag, ty },
-        })
-    };
-    match program.ty(ty) {
-        Type::Range { lo, hi } => {
-            let store = heap.store;
-            let (lo, hi) = (int_of(store, consts[lo.index()]), int_of(store, consts[hi.index()]));
-            let n = hi.checked_sub(lo)?.checked_add(1)?;
-            if !(1..=MAX_KEYS as i64).contains(&n) {
-                return None;
+/// A key type whose values each get a slot: it is finite, has at most `MAX_KEYS` values, and a
+/// value's word gives its index. The one rule for which map fields have a slot per key, for the
+/// layout and for the footprints (`crate::footprint`), which must number the slots alike.
+#[derive(Debug)]
+pub(crate) enum KeyType {
+    /// Every integer in it is small ([`Word::small`]): a larger one's word is a store entry.
+    Range {
+        lo: i64,
+        hi: i64,
+    },
+    Bool,
+    Atoms {
+        ty: TypeId,
+        n: u32,
+    },
+    /// A variant whose constructors have no payload.
+    Ctors {
+        ty: TypeId,
+        n: u32,
+    },
+    Tuple(Vec<KeyType>),
+}
+
+impl KeyType {
+    /// What `ty` is, if its values get a slot each. `int` evaluates an integer constant.
+    pub(crate) fn of<E>(
+        program: &Program,
+        ty: Ty,
+        int: &mut dyn FnMut(ConstId) -> Result<i64, E>,
+    ) -> Result<Option<KeyType>, E> {
+        let key = match program.ty(ty) {
+            Type::Range { lo, hi } => {
+                let (lo, hi) = (int(*lo)?, int(*hi)?);
+                let small = |n| Word::small(n).is_some();
+                (small(lo) && small(hi)).then_some(KeyType::Range { lo, hi })
             }
-            let keys = (lo..=hi).map(Word::small).collect::<Option<Vec<_>>>()?;
-            Some(Domain { keys, index: Index::Range { lo } })
-        }
-        Type::Bool => Some(Domain { keys: vec![Word::FALSE, Word::TRUE], index: Index::Bool }),
-        Type::Def(id) => match &program.def(*id).kind {
-            TypeDefKind::Atoms(atoms) => named(Tag::Atom, id.0, atoms.len(), Word::atom),
-            TypeDefKind::Variant(ctors) if ctors.iter().all(|c| c.fields.is_empty()) => {
-                named(Tag::Ctor, id.0, ctors.len(), Word::ctor)
+            Type::Bool => Some(KeyType::Bool),
+            Type::Def(id) => match &program.def(*id).kind {
+                TypeDefKind::Atoms(atoms) => {
+                    u32::try_from(atoms.len()).ok().map(|n| KeyType::Atoms { ty: *id, n })
+                }
+                TypeDefKind::Variant(ctors) if ctors.iter().all(|c| c.fields.is_empty()) => {
+                    u32::try_from(ctors.len()).ok().map(|n| KeyType::Ctors { ty: *id, n })
+                }
+                _ => None,
+            },
+            Type::Tuple(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(part) = KeyType::of(program, *item, int)? else { return Ok(None) };
+                    parts.push(part);
+                }
+                Some(KeyType::Tuple(parts))
             }
             _ => None,
-        },
-        Type::Tuple(items) => {
-            let parts: Vec<Domain> =
-                items.iter().map(|t| domain(program, heap, consts, *t)).collect::<Option<_>>()?;
-            let n = parts.iter().try_fold(1usize, |n, d| n.checked_mul(d.keys.len()))?;
-            if !(1..=MAX_KEYS).contains(&n) {
-                return None;
-            }
-            // Every combination, the first component varying slowest: spock's order on tuples.
-            let mut keys = Vec::with_capacity(n);
-            let mut digits = vec![0; parts.len()];
-            for _ in 0..n {
-                let fields: Vec<Word> =
-                    parts.iter().zip(&digits).map(|(d, i)| d.keys[*i]).collect();
-                keys.push(heap.tuple(&fields));
-                for (digit, d) in digits.iter_mut().zip(&parts).rev() {
-                    *digit += 1;
-                    if *digit < d.keys.len() {
-                        break;
-                    }
-                    *digit = 0;
-                }
-            }
-            let index = Index::Tuple(parts.into_iter().map(|d| (d.index, d.keys.len())).collect());
-            Some(Domain { keys, index })
-        }
-        _ => None,
+        };
+        Ok(key.filter(|key| key.len().is_some_and(|n| (1..=MAX_KEYS).contains(&n))))
     }
+
+    /// How many values it has, unless they are too many to count.
+    fn len(&self) -> Option<usize> {
+        match self {
+            KeyType::Range { lo, hi } if lo > hi => Some(0),
+            KeyType::Range { lo, hi } => usize::try_from(hi.abs_diff(*lo)).ok()?.checked_add(1),
+            KeyType::Bool => Some(2),
+            KeyType::Atoms { n, .. } | KeyType::Ctors { n, .. } => usize::try_from(*n).ok(),
+            KeyType::Tuple(parts) => {
+                parts.iter().try_fold(1usize, |n, part| n.checked_mul(part.len()?))
+            }
+        }
+    }
+
+    /// Its values in spock's order, each made by `atom`, and a tuple's by `tuple`.
+    pub(crate) fn values<V: Clone>(
+        &self,
+        atom: &mut dyn FnMut(Key) -> V,
+        tuple: &mut dyn FnMut(Vec<V>) -> V,
+    ) -> Vec<V> {
+        match self {
+            KeyType::Range { lo, hi } => (*lo..=*hi).map(|n| atom(Key::Int(n))).collect(),
+            KeyType::Bool => vec![atom(Key::Bool(false)), atom(Key::Bool(true))],
+            KeyType::Atoms { ty, n } => (0..*n).map(|i| atom(Key::Atom(*ty, i))).collect(),
+            KeyType::Ctors { ty, n } => (0..*n).map(|i| atom(Key::Ctor(*ty, i))).collect(),
+            KeyType::Tuple(parts) => {
+                // Every combination, the first component varying slowest: spock's order on tuples.
+                let mut rows = vec![Vec::new()];
+                for part in parts {
+                    let column = part.values(atom, tuple);
+                    let extend = |row: &Vec<V>| -> Vec<Vec<V>> {
+                        column.iter().map(|v| row.iter().chain([v]).cloned().collect()).collect()
+                    };
+                    rows = rows.iter().flat_map(extend).collect();
+                }
+                rows.into_iter().map(tuple).collect()
+            }
+        }
+    }
+
+    fn index(&self) -> Index {
+        match self {
+            KeyType::Range { lo, .. } => Index::Range { lo: *lo },
+            KeyType::Bool => Index::Bool,
+            KeyType::Atoms { ty, .. } => Index::Named { tag: Tag::Atom, ty: ty.0 },
+            KeyType::Ctors { ty, .. } => Index::Named { tag: Tag::Ctor, ty: ty.0 },
+            KeyType::Tuple(parts) => {
+                // The whole has at most `MAX_KEYS` values, so each part's can be counted.
+                Index::Tuple(parts.iter().map(|p| (p.index(), p.len().unwrap_or(0))).collect())
+            }
+        }
+    }
+}
+
+/// A key that isn't a tuple.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Key {
+    Int(i64),
+    Bool(bool),
+    Atom(TypeId, u32),
+    Ctor(TypeId, u32),
+}
+
+/// The slots of a map field with keys of type `ty`, if it has one for each.
+fn domain(program: &Program, heap: &mut Heap, consts: &[Word], ty: Ty) -> Option<Domain> {
+    let store = heap.store;
+    let int = &mut |c: ConstId| Ok::<_, Infallible>(int_of(store, consts[c.index()]));
+    let Ok(key) = KeyType::of(program, ty, int);
+    let key = key?;
+    let mut atom = |key| match key {
+        // `KeyType::of` lets only small integers in, whose words these are.
+        Key::Int(n) => Word::small(n),
+        Key::Bool(b) => Some(Word::bool(b)),
+        Key::Atom(ty, i) => Some(Word::atom(ty.0, i)),
+        Key::Ctor(ty, i) => Some(Word::ctor(ty.0, i)),
+    };
+    let mut tuple = |row: Vec<Option<Word>>| {
+        let row: Vec<Word> = row.into_iter().collect::<Option<_>>()?;
+        Some(heap.tuple(&row))
+    };
+    let keys = key.values(&mut atom, &mut tuple).into_iter().collect::<Option<_>>()?;
+    Some(Domain { keys, index: key.index() })
 }

@@ -282,12 +282,22 @@ fn extract_standalone_fn(lines: &[&str]) -> Option<String> {
     None
 }
 
+/// A spec rewritten by [`metamorphic_equivalent`].
+pub struct Rewrite {
+    pub source: String,
+    /// Whether it changes the order of a state's successors, and so which of several violations at
+    /// the same depth the search finds first.
+    pub reorders: bool,
+}
+
 /// Semantics-preserving metamorphic transformation!
-/// The transformed spec MUST produce the EXACT SAME outcome, distinct state count, and depth.
+/// The transformed spec has the same states at the same depths, and the same violations. It must
+/// report the same outcome too, unless it reorders successors: see [`Rewrite::reorders`].
 /// Returns `None` if no transform applied cleanly to `source`.
-pub fn metamorphic_equivalent(source: &str, rng: &mut Rng) -> Option<String> {
+pub fn metamorphic_equivalent(source: &str, rng: &mut Rng) -> Option<Rewrite> {
     let mut lines: Vec<String> = source.lines().map(ToOwned::to_owned).collect();
     let mut changed = false;
+    let mut reorders = false;
 
     match rng.usize(6) {
         // 0: Reverse arms in `any { a, b, c }` -> `any { c, b, a }` (nondeterminism is commutative!)
@@ -298,6 +308,7 @@ pub fn metamorphic_equivalent(source: &str, rng: &mut Rng) -> Option<String> {
                 {
                     *line = rev;
                     changed = true;
+                    reorders = true;
                     break;
                 }
             }
@@ -386,7 +397,7 @@ pub fn metamorphic_equivalent(source: &str, rng: &mut Rng) -> Option<String> {
         }
     }
 
-    if changed { Some(lines.join("\n") + "\n") } else { None }
+    changed.then(|| Rewrite { source: lines.join("\n") + "\n", reorders })
 }
 
 fn reverse_any_arms(line: &str) -> Option<String> {
