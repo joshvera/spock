@@ -93,6 +93,13 @@ sections with RFD0001 and the [compiled engine](../../docs/rfds/RFD0004-compiled
   The four-to-three-state example demonstrates actual reduction. General shortest-path
   preservation and validation of the computed masks remain outside the proof.
 
+* [SleepSets](TypedTLA/SleepSets.lean) compares two sequential breadth-first searches
+  over deterministic action instances. Under closure, preservation of state constraints
+  by sleepers, and commutation, both searches have identical discovery order, parent
+  marks and generated counts after each expansion. Sleeping a constraint writer can
+  lose a reachable state. This model leaves runtime footprint inference, parallel level
+  barriers and any connection to the Rust engine unproved.
+
 ## Temporal and probabilistic reasoning
 
 The relevant specifications are [liveness](../../docs/rfds/RFD0006-liveness.md),

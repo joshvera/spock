@@ -20,6 +20,7 @@ import TypedTLA.Tableau
 import TypedTLA.Structs
 import TypedTLA.COI
 import TypedTLA.POR
+import TypedTLA.SleepSets
 import TypedTLA.Float
 import TypedTLA.Rational
 import TypedTLA.Ghost
@@ -187,6 +188,13 @@ the dependencies of selected results. `Audit.lean` checks every declaration.
 #print axioms TypedTLA.por_nonvacuous_witness
 #print axioms TypedTLA.por_disabled_dependent_nonvacuous_witness
 #print axioms TypedTLA.por_bounded_depth_unsound_counterexample
+#print axioms TypedTLA.sleep_covered
+#print axioms TypedTLA.sleep_bfs_exact
+#print axioms TypedTLA.indep_diamond
+#print axioms TypedTLA.disjoint_footprints_sleep_sound
+#print axioms TypedTLA.sleep_nonvacuous
+#print axioms TypedTLA.sleep_two_flags_exact
+#print axioms TypedTLA.sleep_constraint_writer_unsound
 -- v0.16-v0.17: Sized Floats (`f8`, `f16`, `f32`, `f64`)
 #print axioms TypedTLA.FloatVal.fromBits_canonical
 #print axioms TypedTLA.FloatVal.fromBits_idempotent
