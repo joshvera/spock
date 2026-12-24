@@ -8,7 +8,12 @@ import json, os, subprocess, sys, tempfile
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sleep_diff.py")
 REPORT = json.dumps({"model": "m", "outcome": {"kind": "deadlock"}, "distinct": 2, "generated": 2,
                      "depth": 2, "seconds": 0.1, "trace": []})
-PROOF = json.dumps({"model": "m", "outcome": {"kind": "proved"}, "obligations": 1, "proved": 1})
+PROOF = json.dumps({"model": "m", "outcome": {"kind": "proved"}, "obligations": 1, "proved": 1,
+                    "failed": 0, "unknown": 0})
+NULL_OUTCOME = json.dumps({"model": "m", "outcome": None})
+NO_KIND = json.dumps({**json.loads(REPORT), "outcome": {}})
+NO_MODEL = json.dumps({**json.loads(REPORT), "model": None})
+BAD_COUNT = json.dumps({**json.loads(REPORT), "distinct": "2"})
 SPEC = "model m { }\n"
 
 # Each stand-in's shell script, the exit code sleep_diff.py must give, and what it must say.
@@ -18,6 +23,10 @@ CONTROLS = {
     "isn't json": ("echo oops", 1, "1 failed to run"),
     "is cut short": ("echo '{\"outcome\":'", 1, "1 failed to run"),
     "isn't a report": ("echo '{}'", 1, "1 failed to run"),
+    "has a null outcome": (f"echo '{NULL_OUTCOME}'; exit 1", 1, "1 failed to run"),
+    "has an outcome of no kind": (f"echo '{NO_KIND}'", 1, "1 failed to run"),
+    "names no model": (f"echo '{NO_MODEL}'", 1, "1 failed to run"),
+    "has a count that isn't a number": (f"echo '{BAD_COUNT}'", 1, "1 failed to run"),
     "fails with sleep sets alone": (
         f"[ -n \"$SPOCK_NO_SLEEP\" ] && echo '{REPORT}'", 1, "1 failed to run"),
     "finds a violation": (f"echo '{REPORT}'; exit 12", 0, "0 difference(s) in 1 models"),

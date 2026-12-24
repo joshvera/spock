@@ -1207,7 +1207,10 @@ impl<'p> Interp<'p> {
                 for (k, v) in pairs {
                     let (k, v) = (self.expr(k, env), self.expr(v, env));
                     let (k, v) = (self.flat(&k), self.flat(&v));
-                    self.copy(k.single().map_or(0, value::size));
+                    if !self.copy(k.single().map_or(0, value::size)) {
+                        all.extend([k, v]);
+                        return self.unknown(&all.iter().collect::<Vec<_>>());
+                    }
                     let new = k
                         .single()
                         .map(|k| cells.insert(Val(k.clone()), Cell::present(v.clone())).is_none());

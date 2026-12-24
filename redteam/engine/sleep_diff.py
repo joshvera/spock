@@ -16,13 +16,26 @@ from differential import models_of, specs_in
 from workers_diff import strip
 
 BACKENDS = {"machine_code": {}, "vm": {"SPOCK_VM": "1"}}
-# What every report has. One by proof has no counts of states.
-REPORT = {"model", "outcome"}
+# The counts in a report by search, and in one by proof, which has no counts of states.
+SEARCH = ("distinct", "generated", "depth")
+PROOF = ("obligations", "proved", "failed", "unknown")
 SKIPPED = re.compile(r"sleep sets: skipped (\d+) of (\d+)")
 
 class NoReport(Exception):
     """A run that gave no report, so there is nothing to compare: the tool's failure, however many
     runs fail alike."""
+
+def is_report(report):
+    """Whether it has a model, a verdict and its counts, as spock_oracle's answer.rs reads them."""
+    if not isinstance(report, dict) or not isinstance(report.get("model"), str):
+        return False
+    outcome = report.get("outcome")
+    kind = outcome.get("kind") if isinstance(outcome, dict) else None
+    if not isinstance(kind, str) or not kind:
+        return False
+    counts = [report.get(c) for c in (PROOF if "obligations" in report else SEARCH)]
+    # A bool is an int to Python, but not a count.
+    return all(type(n) is int and n >= 0 for n in counts)
 
 def check(spock, spec, model, workers, extra, timeout, after):
     """The stripped report, or None if it takes too long, and stderr. A violation or an error in the
@@ -41,7 +54,7 @@ def check(spock, spec, model, workers, extra, timeout, after):
         report = json.loads(p.stdout)
     except json.JSONDecodeError:
         report = None
-    if not isinstance(report, dict) or not REPORT <= report.keys():
+    if not is_report(report):
         raise NoReport(f"exit {p.returncode}: {(p.stderr or p.stdout)[-200:].strip()}")
     return json.dumps(strip(report), sort_keys=True), p.stderr
 
