@@ -32,8 +32,26 @@ pub fn migrate_str(
         None => TlcConfig::default(),
     };
     parse::inline_primed_arg_calls(&mut module, &cfg);
-    let env = infer::infer_module(&module, &cfg);
-    Ok(emit::emit_spock(&module, &cfg, &env, opts))
+    Ok(infer_and_emit(&module, &cfg, opts))
+}
+
+/// Emits `module` with the shapes its unchecked type invariants give variables, unless those are
+/// wrong: nothing checks them, so that one can say `x \in BOOLEAN` of an integer.
+fn infer_and_emit(
+    module: &ast::TlaModule,
+    cfg: &TlcConfig,
+    opts: &MigrateOptions,
+) -> MigrateResult {
+    let emit = |unchecked| {
+        let env = infer::infer_module(module, cfg, unchecked);
+        emit::emit_spock(module, cfg, &env, opts)
+    };
+    let shaped = emit(infer::UncheckedTypeOk::Shape);
+    if shaped.typecheck_errors.is_empty() {
+        return shaped;
+    }
+    let plain = emit(infer::UncheckedTypeOk::Ignore);
+    if plain.typecheck_errors.len() < shaped.typecheck_errors.len() { plain } else { shaped }
 }
 
 /// Migrate a `.tla` file on disk (resolving local `EXTENDS` modules in the same directory)
@@ -71,6 +89,5 @@ pub fn migrate_file(
             tla_path.file_name().and_then(|n| n.to_str()).map(String::from);
     }
 
-    let env = infer::infer_module(&merged, &cfg);
-    Ok(emit::emit_spock(&merged, &cfg, &env, &effective_opts))
+    Ok(infer_and_emit(&merged, &cfg, &effective_opts))
 }

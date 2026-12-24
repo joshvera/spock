@@ -1833,3 +1833,72 @@ Spec == Init /\ [][Next]_vars
     assert_eq!(report.outcome, Outcome::Ok, "{code}");
     assert_eq!((report.distinct, report.depth), (4, 4), "{code}");
 }
+
+const COMPETING_RECORDS: &str = r#"
+---- MODULE CompetingRecords ----
+EXTENDS Integers, Sequences
+VARIABLE x
+vars == <<x>>
+A == [q : Int]
+B == [q : 1..2]
+TypeOK == x \in DOMAIN_SET
+Init == x = INITIAL
+Next == x' = LATER
+Spec == Init /\ [][Next]_vars
+====
+"#;
+
+/// Asserts that `x \in set`, for a `set` that has `initial` and not `later`, is violated when the
+/// `.cfg` checks it and constrains nothing when it doesn't.
+fn assert_only_a_checked_membership_constrains(set: &str, initial: &str, later: &str) {
+    let tla = COMPETING_RECORDS
+        .replace("DOMAIN_SET", set)
+        .replace("INITIAL", initial)
+        .replace("LATER", later);
+    let cfg = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n";
+    let (code, report) = migrate_and_check(&tla, cfg);
+    assert_eq!(report.outcome, Outcome::Ok, "unchecked {set}:\n{code}");
+    assert_eq!((report.distinct, report.depth), (2, 2), "unchecked {set}:\n{code}");
+
+    let (code, report) = migrate_and_check(&tla, &format!("{cfg}INVARIANT TypeOK\n"));
+    assert!(
+        matches!(report.outcome, Outcome::InvariantViolated { .. }),
+        "checked {set}: {:?}\n{code}",
+        report.outcome
+    );
+}
+
+#[test]
+fn migrate_only_a_checked_inline_record_set_constrains_its_fields() {
+    assert_only_a_checked_membership_constrains("[q : 1..2]", "[q |-> 1]", "[q |-> 5]");
+}
+
+#[test]
+fn migrate_only_a_checked_named_record_set_constrains_its_fields() {
+    assert_only_a_checked_membership_constrains("B", "[q |-> 1]", "[q |-> 5]");
+}
+
+#[test]
+fn migrate_only_a_checked_record_set_in_a_container_constrains_its_fields() {
+    assert_only_a_checked_membership_constrains("Seq(B)", "<<[q |-> 1]>>", "<<[q |-> 5]>>");
+    assert_only_a_checked_membership_constrains(
+        "[1..2 -> B]",
+        "[i \\in 1..2 |-> [q |-> 1]]",
+        "[i \\in 1..2 |-> [q |-> 5]]",
+    );
+}
+
+#[test]
+fn migrate_an_unchecked_type_ok_gives_way_to_the_actions() {
+    // Nothing checks that `x`, an integer, is in `set`, so TLC never notices that it isn't.
+    for set in ["BOOLEAN", "Seq(1..2)", "SUBSET (1..2)", "{\"a\", \"b\"}", "[q : 1..2]"] {
+        let tla = COMPETING_RECORDS
+            .replace("DOMAIN_SET", set)
+            .replace("INITIAL", "3")
+            .replace("LATER", "x");
+        let (code, report) = migrate_and_check(&tla, "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n");
+        assert_eq!(report.outcome, Outcome::Ok, "{set}:\n{code}");
+        assert_eq!(report.distinct, 1, "{set}:\n{code}");
+        assert!(code.contains("x: Int,"), "{set}:\n{code}");
+    }
+}
