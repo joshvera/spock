@@ -54,7 +54,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/write-pkg-types.mjs",
     "prepack": "npm run build",
-    "typecheck": "tsc -p tsconfig.esm.json --noEmit && tsc -p tsconfig.cjs.json --noEmit",
+    "typecheck": "tsc -p tsconfig.esm.json --noEmit && tsc -p tsconfig.cjs.json --noEmit && tsc -p tsconfig.types.json",
     "test": "npm run build && node --test tests/*.test.mjs tests/*.test.cjs"
   },
   "devDependencies": {

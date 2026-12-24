@@ -73,7 +73,13 @@ export type TraceOutcome =
   | Readonly<{ kind: "coverage"; errors: readonly string[] }>
   | Readonly<{ kind: "invariant"; name: string; line: number }>
   | Readonly<{ kind: "step_property"; name: string; line: number }>
-  | Readonly<{ kind: "diverges"; line: number; misses: readonly TraceMiss[]; states: number }>
+  | Readonly<{
+      kind: "diverges";
+      line: number;
+      misses: readonly TraceMiss[];
+      /** How many states the run could be in before `line`. Spock 0.20.0 and older leave it out. */
+      states?: number | undefined;
+    }>
   | Readonly<{
       kind: "error";
       message: string;

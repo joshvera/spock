@@ -554,3 +554,17 @@ test("a run past maxStates is a checker report, not a protocol error", async () 
   assert.equal(report.outcome.kind, "error");
   assert.equal(report.outcome.cause, "budget");
 });
+
+test("a divergence reads with or without the count of states before it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "spock-wire-"));
+  for (const outcome of [
+    { kind: "diverges", line: 2, misses: [] },
+    { kind: "diverges", line: 2, misses: [], states: 4 },
+  ]) {
+    const spockBin = join(dir, `spock-${outcome.states ?? "older"}`);
+    const report = JSON.stringify({ version: 1, model: "m", outcome });
+    await writeFile(spockBin, `#!/bin/sh\ncat >/dev/null\necho '${report}'\nexit 14\n`, { mode: 0o755 });
+    const { report: read } = await checkTrace("{}\n", SPEC, { spockBin });
+    assert.deepEqual(read.outcome, outcome);
+  }
+});

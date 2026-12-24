@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -410,4 +410,30 @@ test("drive helpers (runDrive + runHostDrive) serve mode = drive JSON stdio prot
       .map((l) => JSON.parse(l)),
     [{ state: { free: 2, held: 0 } }, { state: { free: 1, held: 1 } }],
   );
+});
+
+/** A stand-in `spock` that answers any trace with `outcome` and exits `status`. */
+function answering(dir, outcome, status) {
+  const bin = join(dir, `spock-${status}-${outcome.cause ?? "none"}`);
+  const report = JSON.stringify({ version: 1, outcome });
+  writeFileSync(bin, `#!/bin/sh\ncat >/dev/null\necho '${report}'\nexit ${status}\n`, { mode: 0o755 });
+  return bin;
+}
+
+test("exit 20 goes with an error of cause budget, and only with it", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "tear-spock-budget-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const error = { kind: "error", message: "stopped", line: null, location: null };
+  const budget = { ...error, cause: "budget" };
+  const check = async (outcome, status) => {
+    const options = { spec: SPEC, spockBin: answering(dir, outcome, status) };
+    const { report } = await checkTrace("{}\n", options);
+    assert.deepEqual(checkTraceSync("{}\n", options).report, report);
+    return report.outcome;
+  };
+
+  assert.deepEqual(await check(budget, 20), budget);
+  assert.deepEqual(await check(error, 150), error);
+  assert.match((await check(error, 20)).message, /exit code 20 disagreed/);
+  assert.match((await check(budget, 150)).message, /exit code 150 disagreed/);
 });
