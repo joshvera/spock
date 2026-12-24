@@ -286,7 +286,10 @@ impl TypeEnv {
         {
             return Some((c.clone(), t.clone()));
         }
-        None
+        // A payload widened to `Int` takes a value whose type is a range there, such as `Seq<Keys>`
+        // for `Seq<Int>`.
+        let wide = widen_ranges(ty, self);
+        sd.variants.iter().find(|(_, vt)| *vt == wide).cloned()
     }
 
     /// Look up a tagged enum variant matching a record literal `[(field, expr), ...]`.
@@ -373,6 +376,9 @@ struct Solver {
     /// Value vs Set<Value> pairs unified during inference (e.g. `temp` in DijkstraMutex holding
     /// both `Proc` and `Set<Proc>` -> synthesized `Ty::Sum`).
     value_set_clashes: Vec<(Ty, Ty)>,
+    /// Whether a type being created comes from a membership nothing checks, so that its payloads
+    /// can't have integer ranges (`unchecked_type_from_set_expr`).
+    widen_payloads: bool,
 }
 
 impl Solver {
@@ -383,7 +389,13 @@ impl Solver {
             pass: 0,
             struct_clashes: Vec::new(),
             value_set_clashes: Vec::new(),
+            widen_payloads: false,
         }
+    }
+
+    /// The type to give a field or a variant of a type being created from a set of `ty`.
+    fn payload(&self, ty: &Ty, env: &TypeEnv) -> Ty {
+        if self.widen_payloads { widen_ranges(ty, env) } else { ty.clone() }
     }
 
     fn fresh(&mut self) -> Ty {
@@ -891,7 +903,7 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     }
 
     // 7. Seed from `.cfg`-checked `TypeOK` / `TypeInv` / `TypeInvariant` (and `Init` if used as
-    //    an INVARIANT like HourClock's HCini). Never narrow a field from an unchecked `TypeOK`.
+    //    an INVARIANT like HourClock's HCini), ranges included.
     let mut type_inv_defs: Vec<&OpDef> = Vec::new();
     for def in &module.defs {
         if def.params.is_empty()
@@ -908,7 +920,32 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         }
     }
     for def in type_inv_defs {
-        extract_typeok_constraints(&def.body, &defs_by_name, &var_set, &mut env, &mut solver);
+        extract_typeok_constraints(
+            &def.body,
+            TypeOkUse::Checked,
+            &defs_by_name,
+            &var_set,
+            &mut env,
+            &mut solver,
+        );
+    }
+    // Then from the unchecked ones, such as a refined module's `Mapping!TypeOK` in `MCbtree`, which
+    // is the only place that says `args` is a `<<key>>` or a `<<key, val>>`. Nothing checks them, so
+    // they give a variable its shape and never a range.
+    for def in module.defs.iter().rev() {
+        if def.params.is_empty()
+            && is_type_invariant_name(&def.name)
+            && !checked_invs.inv_ops.contains(&def.name)
+        {
+            extract_typeok_constraints(
+                &def.body,
+                TypeOkUse::Unchecked,
+                &defs_by_name,
+                &var_set,
+                &mut env,
+                &mut solver,
+            );
+        }
     }
 
     // 8. Initialize operator signatures and detect action/temporal/state-usage classification.
@@ -2732,7 +2769,7 @@ fn try_build_tagged_enum(
                 continue;
             }
             let fty = type_from_set_expr(fset, fname, defs, env, solver);
-            payload.push((fname.clone(), fty));
+            payload.push((fname.clone(), solver.payload(&fty, env)));
         }
         for tag in tags {
             let mut ctor_name = to_variant_name(&tag);
@@ -2910,6 +2947,7 @@ fn type_from_set_expr(
                     || matches!((a, b), (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() != ys.len())
             };
             if is_heterogeneous_pair(&lt, &rt) {
+                let (lt, rt) = (solver.payload(&lt, env), solver.payload(&rt, env));
                 return find_or_create_sum_type(&lt, &rt, hint_name, env);
             }
             solver.unify(&lt, &rt)
@@ -3055,6 +3093,16 @@ fn type_from_set_expr(
                 let fty = type_from_set_expr(fset, fname, defs, env, solver);
                 sfields.push((fname.clone(), fty));
             }
+            if solver.widen_payloads {
+                // The same set as an existing struct's is that struct, ranges and all: its record
+                // literals have that type already. Any other gets no range from here.
+                if let Some(same) = env.structs.values().find(|sd| sd.fields == sfields) {
+                    return Ty::Struct(same.name.clone());
+                }
+                for (_, fty) in &mut sfields {
+                    *fty = widen_ranges(fty, env);
+                }
+            }
             // Reuse an existing struct if its field names & types match (or share exact field
             // names where one side still has an unresolved `Ty::Var` or `Map(1..n, T)` vs `Seq(T)`).
             let existing_match = env.structs.iter().find_map(|(existing_name, existing_def)| {
@@ -3095,6 +3143,18 @@ fn type_from_set_expr(
                     }
                 }
                 return Ty::Struct(existing_name);
+            }
+            // Or one whose fields have `Int` for this set's ranges, such as `Token`'s `q : Int` for
+            // `[pos : Node, q : {0}, color : Color]`, the refined `Init`'s `token` in `EWD998PCal`.
+            let wider = env.structs.values().find(|existing| {
+                existing.fields.len() == sfields.len()
+                    && existing.fields.iter().zip(&sfields).all(|((k1, t1), (k2, t2))| {
+                        let (r1, r2) = (solver.resolve(t1), solver.resolve(t2));
+                        k1 == k2 && (r1 == r2 || r1 == widen_ranges(&r2, env))
+                    })
+            });
+            if let Some(existing) = wider {
+                return Ty::Struct(existing.name.clone());
             }
             let base_name = to_pascal(hint_name);
             let mut sname = base_name.clone();
@@ -3219,7 +3279,7 @@ fn try_option_cup(
                     } else if let ExprKind::Ident(kn) = &ns.kind
                         && let Some(ci_ty) = env.consts.get(kn).map(|c| c.ty.clone())
                     {
-                        let resolved_in = solver.resolve(&inner);
+                        let resolved_in = solver.payload(&solver.resolve(&inner), env);
                         let resolved_ci = solver.resolve(&ci_ty);
                         if matches!(
                             (&resolved_in, &resolved_ci),
@@ -3259,7 +3319,7 @@ fn try_option_cup(
                                 .or_insert(EnumDef { name: ename.clone(), variants });
                             Ty::Enum(ename)
                         });
-                    let resolved_in = solver.resolve(&inner);
+                    let resolved_in = solver.payload(&solver.resolve(&inner), env);
                     if matches!(resolved_in, Ty::Var(_)) {
                         inner = enum_ty;
                     } else if resolved_in != enum_ty {
@@ -3346,8 +3406,69 @@ fn extract_assume_constraints(expr: &Expr, env: &mut TypeEnv, solver: &mut Solve
     }
 }
 
+/// `type_from_set_expr` for a membership nothing checks: the structs, tagged enums and sums it
+/// creates have `Int` for every integer range, and those there before it stay as they were. The
+/// type itself keeps its ranges, for the caller to drop.
+fn unchecked_type_from_set_expr(
+    expr: &Expr,
+    hint_name: &str,
+    defs: &HashMap<String, &OpDef>,
+    env: &mut TypeEnv,
+    solver: &mut Solver,
+) -> Ty {
+    let old_tagged_enums = env.tagged_enums.clone();
+    let outer = std::mem::replace(&mut solver.widen_payloads, true);
+    let raw = type_from_set_expr(expr, hint_name, defs, env, solver);
+    solver.widen_payloads = outer;
+    env.tagged_enums.extend(old_tagged_enums);
+    raw
+}
+
+/// `ty` with a fresh variable for every integer range, for the actions to infer.
+fn forget_ranges(ty: &Ty, env: &TypeEnv, solver: &mut Solver) -> Ty {
+    match env.resolve_alias(ty) {
+        Ty::Range { .. } | Ty::Nat => solver.fresh(),
+        Ty::Set(inner) => Ty::Set(Box::new(forget_ranges(&inner, env, solver))),
+        Ty::Seq(inner) => Ty::Seq(Box::new(forget_ranges(&inner, env, solver))),
+        Ty::Option(inner) => Ty::Option(Box::new(forget_ranges(&inner, env, solver))),
+        Ty::Map(k, v) => Ty::Map(
+            Box::new(forget_ranges(&k, env, solver)),
+            Box::new(forget_ranges(&v, env, solver)),
+        ),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| forget_ranges(t, env, solver)).collect()),
+        _ => ty.clone(),
+    }
+}
+
+/// Whether the `.cfg` checks a type invariant, so that its integer ranges hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeOkUse {
+    Checked,
+    Unchecked,
+}
+
+impl TypeOkUse {
+    fn element_type(
+        self,
+        set: &Expr,
+        hint_name: &str,
+        defs: &HashMap<String, &OpDef>,
+        env: &mut TypeEnv,
+        solver: &mut Solver,
+    ) -> Ty {
+        match self {
+            Self::Checked => type_from_set_expr(set, hint_name, defs, env, solver),
+            Self::Unchecked => {
+                let raw = unchecked_type_from_set_expr(set, hint_name, defs, env, solver);
+                forget_ranges(&raw, env, solver)
+            }
+        }
+    }
+}
+
 fn extract_typeok_constraints(
     expr: &Expr,
+    usage: TypeOkUse,
     defs: &HashMap<String, &OpDef>,
     var_set: &HashSet<String>,
     env: &mut TypeEnv,
@@ -3360,14 +3481,14 @@ fn extract_typeok_constraints(
                 if let Some(sub_def) = defs.get(name)
                     && sub_def.params.is_empty()
                 {
-                    extract_typeok_constraints(&sub_def.body, defs, var_set, env, solver);
+                    extract_typeok_constraints(&sub_def.body, usage, defs, var_set, env, solver);
                 }
             }
             ExprKind::Infix(InfixOp::In, lhs, rhs) => {
                 if let ExprKind::Ident(v) = &lhs.kind
                     && var_set.contains(v)
                 {
-                    let ty = type_from_set_expr(rhs, v, defs, env, solver);
+                    let ty = usage.element_type(rhs, v, defs, env, solver);
                     if let Some(vt) = env.vars.get(v).cloned() {
                         let u = solver.unify(&vt, &ty);
                         env.vars.insert(v.clone(), u);
@@ -3378,7 +3499,7 @@ fn extract_typeok_constraints(
                 if let ExprKind::Ident(v) = &lhs.kind
                     && var_set.contains(v)
                 {
-                    let elem_ty = type_from_set_expr(rhs, v, defs, env, solver);
+                    let elem_ty = usage.element_type(rhs, v, defs, env, solver);
                     let set_ty = Ty::Set(Box::new(elem_ty));
                     if let Some(vt) = env.vars.get(v).cloned() {
                         let u = solver.unify(&vt, &set_ty);
@@ -3620,22 +3741,7 @@ fn infer_expr(
                         && var_set.contains(v)
                         && !locals.contains_key(v)
                     {
-                        let prev_structs: HashSet<String> = env.structs.keys().cloned().collect();
-                        let raw = type_from_set_expr(rhs, v, defs, env, solver);
-                        let new_structs: Vec<String> = env
-                            .structs
-                            .keys()
-                            .filter(|k| !prev_structs.contains(*k))
-                            .cloned()
-                            .collect();
-                        for sn in new_structs {
-                            if let Some(mut sd) = env.structs.remove(&sn) {
-                                for (_, ft) in &mut sd.fields {
-                                    *ft = widen_ranges(ft, env);
-                                }
-                                env.structs.insert(sn, sd);
-                            }
-                        }
+                        let raw = unchecked_type_from_set_expr(rhs, v, defs, env, solver);
                         let rich = widen_ranges(&raw, env);
                         if !matches!(rich, Ty::Var(_) | Ty::Int) {
                             let u = solver.unify(&lt, &rich);
