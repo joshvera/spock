@@ -4,8 +4,9 @@ SPOCK_NO_SLEEP=1, on machine code and on the VM's loop, for each number of worke
 first problem found and its trace.
 
 A state limit turns sleep sets off, so none is given: a model whose plain check outlasts
---timeout is skipped, and named at the end. A model that uses them says how many successors they
-skipped, unless its check stops at a problem.
+--timeout is skipped, and named at the end. A run that gives no report fails, even if every run
+does. A model that uses them says how many successors they skipped, unless its check stops at a
+problem.
 
 usage: sleep_diff.py [--workers 1,4] [--jobs 2] [--spock BIN] [--out DIR] SPEC_OR_DIR.."""
 import argparse, concurrent.futures as cf, json, os, re, subprocess, sys
@@ -15,10 +16,17 @@ from differential import models_of, specs_in
 from workers_diff import strip
 
 BACKENDS = {"machine_code": {}, "vm": {"SPOCK_VM": "1"}}
+# What every report has. One by proof has no counts of states.
+REPORT = {"model", "outcome"}
 SKIPPED = re.compile(r"sleep sets: skipped (\d+) of (\d+)")
 
+class NoReport(Exception):
+    """A run that gave no report, so there is nothing to compare: the tool's failure, however many
+    runs fail alike."""
+
 def check(spock, spec, model, workers, extra, timeout, after):
-    """The stripped report, or why there is none, or None if it takes too long; and stderr."""
+    """The stripped report, or None if it takes too long, and stderr. A violation or an error in the
+    model is a report. Raises NoReport if there is none."""
     env = {k: v for k, v in os.environ.items() if k not in ("SPOCK_VM", "SPOCK_NO_SLEEP")}
     env.update(extra, SPOCK_SLEEP_STATS="1", SPOCK_SLEEP_AFTER=after)
     cmd = [spock, "check", spec, "--model", model, "--exact", "--json", "--no-cache",
@@ -27,10 +35,15 @@ def check(spock, spec, model, workers, extra, timeout, after):
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return None, ""
+    except OSError as e:
+        raise NoReport(str(e)) from e
     try:
-        return json.dumps(strip(json.loads(p.stdout)), sort_keys=True), p.stderr
+        report = json.loads(p.stdout)
     except json.JSONDecodeError:
-        return f"no json (exit {p.returncode}) {p.stderr[-200:]}", p.stderr
+        report = None
+    if not isinstance(report, dict) or not REPORT <= report.keys():
+        raise NoReport(f"exit {p.returncode}: {(p.stderr or p.stdout)[-200:].strip()}")
+    return json.dumps(strip(report), sort_keys=True), p.stderr
 
 def main():
     ap = argparse.ArgumentParser()
@@ -46,10 +59,15 @@ def main():
     jobs = [(s, m) for s in specs_in(a.paths) for m in models_of(s)]
 
     def one(job):
-        spec, model = job
+        try:
+            return *job, *compare(*job)
+        except NoReport as e:
+            return *job, e, None
+
+    def compare(spec, model):
         plain, _ = check(a.spock, spec, model, "1", {"SPOCK_NO_SLEEP": "1"}, a.timeout, "0")
         if plain is None:
-            return spec, model, None, None
+            return None, None
         res, skipped = {"plain": plain}, None
         for backend, extra in BACKENDS.items():
             for workers in a.workers.split(","):
@@ -58,14 +76,18 @@ def main():
                 res[f"{backend}.{workers}w"] = got or "timed out"
                 if m := SKIPPED.search(err):
                     skipped = m.groups()
-        return spec, model, res, skipped
+        return res, skipped
 
-    diffs, slept, late = 0, 0, []
+    diffs, slept, late, failed = 0, 0, [], 0
     with cf.ThreadPoolExecutor(a.jobs) as pool:
         for spec, model, res, skipped in pool.map(one, jobs):
             name = f"{spec} --model {model}"
             if res is None:
                 late.append(name)
+                continue
+            if isinstance(res, NoReport):
+                failed += 1
+                print(f"FAILED {name}: a run gave no report ({res})", flush=True)
                 continue
             slept += skipped is not None
             note = f" (skipped {skipped[0]} of {skipped[1]})" if skipped else ""
@@ -79,9 +101,9 @@ def main():
                 print(f"same {name}{note}", flush=True)
     for name in late:
         print(f"skipped {name}: its plain check takes over {a.timeout} s")
-    print(f"{diffs} difference(s) in {len(jobs) - len(late)} models; {slept} said what sleep sets skipped; "
-          f"{len(late)} not checked")
-    sys.exit(1 if diffs else 0)
+    print(f"{diffs} difference(s) in {len(jobs) - len(late) - failed} models; "
+          f"{slept} said what sleep sets skipped; {len(late)} not checked; {failed} failed to run")
+    sys.exit(1 if diffs or failed else 0)
 
 if __name__ == "__main__":
     main()

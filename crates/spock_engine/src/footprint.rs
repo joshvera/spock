@@ -28,7 +28,7 @@ use spock_ir::{ConstId, Local, Program, Step, Ty, Type, Value};
 
 use crate::{
     footprint::{
-        eval::{Bound, Env, Interp},
+        eval::{Bound, Env, Interp, weight},
         unroll::{Inlined, emissions, inline, unroll},
         value::Val,
     },
@@ -393,6 +393,9 @@ fn fixed_point(
         let mut grew = false;
         let mut join = |interp: &mut Interp<'_>| {
             for (slot, given) in std::mem::take(&mut interp.fx).given {
+                if !interp.copy(weight(&interp.bounds[slot].vals) + weight(&given.vals)) {
+                    return;
+                }
                 grew |= interp.bounds[slot].join(&given, slots.keyed(slot));
             }
         };

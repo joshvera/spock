@@ -9,7 +9,7 @@ use crate::{
     footprint::{
         Decline, MAX_INSTANCES,
         eval::{Av, Env, Interp, Taken},
-        value::literal,
+        value::{literal, size, total},
     },
     properties::{shift, shift_domain, shift_pattern},
 };
@@ -239,7 +239,10 @@ impl Unroller<'_, '_> {
                 let (v, _) = self.eval(|i| i.expr(value, env));
                 env[local.index()] = Some(v);
                 let mut paths = self.paths(then, env)?;
-                let name = self.inlined.calls.get(local).map(|a| self.call(*a, *local, env));
+                let name = match self.inlined.calls.get(local) {
+                    Some(action) => Some(self.call(*action, *local, env, paths.len())?),
+                    None => None,
+                };
                 for path in &mut paths {
                     path.wrap(|then| Step::Let { local: *local, value: value.clone(), then });
                     path.names.splice(0..0, name.clone());
@@ -359,6 +362,11 @@ impl Unroller<'_, '_> {
                 let ty = self.inlined.locals[local.index()].ty;
                 let mut out = Vec::new();
                 for v in self.constant_domain(domain, env)? {
+                    // Itself, as an expression, and in a name.
+                    let size = size(&v);
+                    if !self.interp.copy(3 * size) {
+                        return Err(Decline::TooComplex);
+                    }
                     env[local.index()] = Some(Av::known(v.clone()));
                     let span = match domain {
                         Domain::Set(set) => set.span,
@@ -370,7 +378,11 @@ impl Unroller<'_, '_> {
                         self.inlined.locals[local.index()].name,
                         v.show(self.interp.p)
                     );
-                    for mut path in self.paths(then, env)? {
+                    let paths = self.paths(then, env)?;
+                    if !self.interp.copy(2 * size * paths.len() as u64) {
+                        return Err(Decline::TooComplex);
+                    }
+                    for mut path in paths {
                         if path.step != Step::Stop {
                             path.wrap(|then| Step::Let {
                                 local: *local,
@@ -407,7 +419,12 @@ impl Unroller<'_, '_> {
             Domain::Set(set) => {
                 let (av, fails) = self.eval(|i| i.expr(set, env));
                 match av.single() {
-                    Some(Value::Set(items)) if !fails => Ok(items.clone()),
+                    Some(Value::Set(items)) if !fails => {
+                        if !self.interp.copy(total(items)) {
+                            return Err(Decline::TooComplex);
+                        }
+                        Ok(items.clone())
+                    }
                     // The set is known, but finding it may fail.
                     Some(_) => Err(Decline::FalliblePrefix),
                     None => Err(Decline::MultipleEmissions),
@@ -416,18 +433,28 @@ impl Unroller<'_, '_> {
         }
     }
 
-    /// The name of a call of `action` whose first parameter is `first`. The arguments after it
-    /// are bound by now.
-    fn call(&self, action: ActionId, first: LocalId, env: &Env) -> String {
+    /// The name of a call of `action` whose first parameter is `first`, for `paths` paths. The
+    /// arguments after it are bound by now.
+    fn call(
+        &mut self,
+        action: ActionId,
+        first: LocalId,
+        env: &Env,
+        paths: usize,
+    ) -> Result<String, Decline> {
         let p = self.interp.p;
         let a = &p.actions[action.index()];
+        let args = (0..a.params).filter_map(|i| env[(first.0 + i) as usize].as_ref()?.single());
+        if !self.interp.copy(total(args) * (1 + paths as u64)) {
+            return Err(Decline::TooComplex);
+        }
         let arg = |i: u32| {
             let local = &a.locals[i as usize];
             let value = env[(first.0 + i) as usize].as_ref()?.single()?;
             Some(format!("{} = {}", local.name, value.show(p)))
         };
         let args: Vec<String> = (0..a.params).filter_map(arg).collect();
-        format!("{}({})", a.name, args.join(", "))
+        Ok(format!("{}({})", a.name, args.join(", ")))
     }
 }
 

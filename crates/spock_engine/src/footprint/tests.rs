@@ -950,6 +950,93 @@ fn a_join_keeps_what_chose_between_two_known_values() {
     assert_eq!(f.instances[1].writes, SlotSet::of(1));
 }
 
+/// Two independent actions, the first of which runs `work`.
+fn working(types: &str, work: &str) -> Program {
+    load(&format!(
+        "{types}
+        struct State {{ a: Bool, b: Bool }}
+        impl State {{
+            action init() -> State {{ State {{ a: false, b: false }} }}
+            action a(self) -> State {{ require !self.a; {work} Self {{ ..self, a: true }} }}
+            action b(self) -> State {{ require !self.b; Self {{ ..self, b: true }} }}
+            action next(self) -> State {{ any {{ self.a(), self.b() }} }}
+        }}
+        model m {{ init = State::init; next = State::next; deadlock = false; }}"
+    ))
+}
+
+/// `let`s that each hold the one before twice, `n` deep: the engine shares it, and a tree doubles.
+pub(crate) fn doubled(n: usize, twice: &str) -> Program {
+    let lets: String = (1..=n)
+        .map(|i| format!("let s{i} = {};", twice.replace('$', &format!("s{}", i - 1))))
+        .collect();
+    working("", &format!("let s0 = {{1}}; {lets} require s{n} == s{n};"))
+}
+
+const TWICE: [&str; 5] =
+    ["[$, $]", "($, $)", "{0 -> $, 1 -> $}", "{($, 0), ($, 1)}", "[$].push($)"];
+
+#[test]
+fn values_that_double_in_size_run_out_of_copies() {
+    for twice in TWICE {
+        assert!(sleep_plan(&doubled(4, twice), ValueBounds::FixedPoint).is_ok(), "{twice}");
+        // From 2^16 values up, all from as many small expressions as `n`.
+        for n in [16, 17, 18, 40] {
+            let plan = sleep_plan(&doubled(n, twice), ValueBounds::FixedPoint);
+            assert_eq!(plan.err(), Some(Decline::TooComplex), "{n}: {twice}");
+        }
+    }
+}
+
+#[test]
+fn a_choice_of_values_that_double_in_size_runs_out_of_copies() {
+    // Each type has one value, which holds the one before twice.
+    let choice = |n: usize| {
+        let types: String =
+            (1..=n).map(|i| format!("struct T{i} {{ x: T{0}, y: T{0} }}\n", i - 1)).collect();
+        load(&format!(
+            "struct T0 {{ x: 0..=0 }}
+            {types}
+            struct State {{ a: Bool, b: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ a: false, b: false }} }}
+                action a(self) -> State {{
+                    require !self.a;
+                    any v: T{n} {{ Self {{ ..self, a: v == v }} }}
+                }}
+                action b(self) -> State {{ require !self.b; Self {{ ..self, b: true }} }}
+                action next(self) -> State {{ any {{ self.a(), self.b() }} }}
+            }}
+            model m {{ init = State::init; next = State::next; deadlock = false; }}"
+        ))
+    };
+    assert!(sleep_plan(&choice(3), ValueBounds::FixedPoint).is_ok());
+    assert!(sleep_plan(&choice(16), ValueBounds::FixedPoint).is_err());
+}
+
+#[test]
+fn a_bound_that_doubles_in_size_is_given_up() {
+    // The bounds don't follow that `n` stops `t`: they would hold 32 trees, the last of 2^32
+    // values.
+    let p = load(
+        "type Tree = | Leaf | Node(Tree, Tree)
+        struct State { t: Tree, n: 0..=2, b: Bool }
+        impl State {
+            action init() -> State { State { t: Leaf, n: 0, b: false } }
+            action grow(self) -> State {
+                require self.n < 2;
+                Self { ..self, t: Node(self.t, self.t), n: self.n + 1 }
+            }
+            action b(self) -> State { require !self.b; Self { ..self, b: true } }
+            action next(self) -> State { any { self.grow(), self.b() } }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }",
+    );
+    let plan = sleep_plan(&p, ValueBounds::FixedPoint).unwrap();
+    assert_eq!(plan.footprints.bound(0), Some((false, None)), "`t` may be anything");
+    holds(&p, &plan.footprints).unwrap();
+}
+
 #[test]
 fn values_are_ordered_as_spock_orders_them() {
     let set = |xs: &[i64]| Val(value::set(xs.iter().copied().map(Value::Int).collect()));

@@ -65,6 +65,7 @@ jobs:
       - run: cargo gc test -p spock_engine --locked --config 'profile.dev.package."*".opt-level=0'
         env:
           SPOCK_SLEEP_AFTER: "0"
+      - run: python3 redteam/engine/sleep_diff_control.py
       - name: Build release spock binary for differential and integration checks
         run: cargo gc build --release -p spock-cli --locked
       - name: Differential COI / POR / exact soundness sweep

@@ -66,6 +66,77 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Ordering {
     }
 }
 
+/// How many values `v` is made of, itself included. Two parts that the engine shares are counted
+/// twice: here each has a tree of its own.
+pub(crate) fn size(v: &Value) -> u64 {
+    1 + match v {
+        Value::Struct(_, xs)
+        | Value::Ctor(_, _, xs)
+        | Value::Tuple(xs)
+        | Value::Set(xs)
+        | Value::Seq(xs) => total(xs),
+        Value::Map(ps) => ps.iter().map(|(k, v)| size(k) + size(v)).sum(),
+        _ => 0,
+    }
+}
+
+/// The [`size`] of all of `vs`.
+pub(crate) fn total<'a>(vs: impl IntoIterator<Item = &'a Value>) -> u64 {
+    vs.into_iter().map(size).sum()
+}
+
+/// At least as many values as [`binary`] copies or compares.
+pub(crate) fn binary_cost(op: BinOp, a: &Value, b: &Value) -> u64 {
+    match op {
+        // It is looked up in a sorted set.
+        BinOp::In => size(a),
+        _ => size(a) + size(b),
+    }
+}
+
+/// At least as many values as [`builtin`] copies.
+pub(crate) fn builtin_cost(b: Builtin, args: &[&Value]) -> u64 {
+    match (b, args) {
+        (Builtin::Len, _) => 1,
+        (Builtin::Head, [Value::Seq(xs)]) | (Builtin::Min, [Value::Set(xs)]) => {
+            1 + total(xs.first())
+        }
+        (Builtin::Max, [Value::Set(xs)]) => 1 + total(xs.last()),
+        (Builtin::Subsets, [set @ Value::Set(items)]) if items.len() <= 6 => {
+            size(set) << items.len()
+        }
+        (Builtin::Maps, [keys @ Value::Set(ks), Value::Set(vs)]) if ks.len() <= 8 => {
+            // Too many are never made.
+            let n = (vs.len() as u64).saturating_pow(ks.len() as u32).min(256);
+            let each = size(keys) + ks.len() as u64 * vs.iter().map(size).max().unwrap_or(0);
+            // They are built up a key at a time, each time at least twice as many if there are two
+            // values.
+            let times = if vs.len() < 2 { 1 + ks.len() as u64 } else { 2 };
+            n.saturating_mul(each).saturating_mul(times)
+        }
+        _ => 1 + total(args.iter().copied()),
+    }
+}
+
+/// At least as many values as [`part`] copies.
+pub(crate) fn part_cost(v: &Value, i: u32) -> u64 {
+    match v {
+        Value::Struct(_, xs) | Value::Tuple(xs) => 1 + total(xs.get(i as usize)),
+        _ => 1,
+    }
+}
+
+/// At least as many values as [`element`] copies.
+pub(crate) fn element_cost(seq: &Value, i: &Value, new: Option<&Value>) -> u64 {
+    match (seq, i, new) {
+        (_, _, Some(new)) => size(seq) + size(new),
+        (Value::Seq(xs), Value::Int(i), None) => {
+            1 + total(usize::try_from(*i).ok().and_then(|i| xs.get(i)))
+        }
+        _ => 1,
+    }
+}
+
 /// What an operation on known values gives.
 pub(crate) enum Res {
     Ok(Value),

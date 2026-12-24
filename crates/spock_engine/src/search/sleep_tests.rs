@@ -289,6 +289,33 @@ fn instances_with_one_successor_and_empty_choices_count_as_in_next() {
     assert_eq!((plain.generated, skipped), (2, None), "the model has no plan");
 }
 
+#[test]
+fn a_model_too_costly_to_plan_is_searched_without_sleep_sets() {
+    let sequences = |n| crate::footprint::tests::doubled(n, "[$, $]");
+    let (small, skipped) = same("doubled 4 times", &sequences(4));
+    assert_eq!((small.distinct, small.generated, skipped), (4, 5, Some(1)));
+    for n in [16, 18, 40] {
+        let (large, skipped) = same(&format!("doubled {n} times"), &sequences(n));
+        assert_eq!((&large, skipped), (&small, None));
+    }
+}
+
+#[test]
+fn vm_edge_coverage_runs_every_successor() {
+    let p = load(&format!(
+        "{SQUARE} model m {{ init = State::init; next = State::next; deadlock = false; }}"
+    ));
+    let on = options(1, true);
+    assert_eq!(run(&p, Backend::Vm, &on, Probe::default()).1, Some(1));
+    let probe: &'static Probe = Box::leak(Box::new(Probe::default()));
+    let mut bitmap = Box::new([0; crate::cov::MAP_SIZE]);
+    let report =
+        crate::check_vm_with_coverage(&p, &Options { probe: Some(probe), ..on }, &mut bitmap);
+    assert_eq!((report.outcome, report.generated), (Outcome::Ok, 5));
+    assert_eq!(*probe.skipped.lock().unwrap(), None, "sleep sets were used");
+    assert_eq!(probe.marks.lock().unwrap().len(), 3, "the probe saw the search");
+}
+
 /// A constraint that a write to one slot can leave, and a write to another come back to.
 fn constrained() -> Program {
     load(

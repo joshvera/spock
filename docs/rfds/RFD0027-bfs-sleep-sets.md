@@ -659,6 +659,9 @@ concurrency tester (`pkg/verify/conc.blood`) uses them over schedules and prompt
 
 - The limit on values per slot. The unrolled entry's is 8,192 instructions. If it is too large
   for machine code and the model's own code isn't, the search goes on without sleep sets.
+- The limits on size: the analysis gives up on a value made of over 2^14, and each part of it after
+  copying 2^20. A value held twice counts twice, since the engine shares it and the analysis
+  doesn't: a few nested `let`s can make a value of millions.
 - When to start using them: after 2^19 successors, for now.
 - Whether the run-time cutoff's threshold, one successor in 16, is the right one.
 - Whether guards shared by several instances should be evaluated once, before their gates.
