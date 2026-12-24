@@ -101,7 +101,8 @@ pub fn check_vm_with_coverage(
     options: &Options,
     bitmap: &mut [u8; cov::MAP_SIZE],
 ) -> Report {
-    let single_thread = Options { workers: 1, ..*options };
+    // Sleep sets run code of their own, and leave out what they skip (RFD0027).
+    let single_thread = Options { workers: 1, sleep: false, ..*options };
     cov::with_coverage_map(bitmap, || search::check(program, &single_thread, Backend::Vm))
 }
 

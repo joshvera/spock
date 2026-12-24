@@ -28,6 +28,13 @@ use crate::footprint::{
 const MAX_BOUND: usize = 32;
 /// The most values a value inside an action may have before it may be any.
 const MAX_VALUES: usize = 256;
+/// The most values an interpreter may copy or compare, counted by [`value::size`]. One step can copy
+/// a value of any size, and a value can hold another twice over, so `fuel` alone bounds neither its
+/// time nor its memory.
+const MAX_COPIED: u64 = 1 << 20;
+/// The largest value it makes, counted the same way: some way under `MAX_COPIED`, so that it gives up
+/// on one that keeps doubling before that costs much.
+const MAX_SIZE: u64 = 1 << 14;
 /// The deepest nesting of expressions, steps and calls the interpreter follows.
 const MAX_DEPTH: u32 = 96;
 
@@ -104,6 +111,11 @@ impl Bound {
     fn is_absent(&self) -> bool {
         self.absent && self.vals.as_ref().is_some_and(|v| v.is_empty())
     }
+}
+
+/// How many values `vals` holds, by [`value::size`].
+pub(crate) fn weight(vals: &Vals) -> u64 {
+    vals.as_ref().map_or(0, |vals| value::total(vals.iter().map(|v| &v.0)))
 }
 
 fn none() -> Vals {
@@ -264,16 +276,27 @@ pub(crate) struct Interp<'p> {
     pub fx: Effects,
     /// How much more it may do. At zero its results mean nothing: see [`Interp::spent`].
     pub fuel: u64,
+    /// How many more values it may copy or compare: see [`Interp::copy`].
+    copies: u64,
     consts: BTreeMap<ConstId, Av>,
     depth: u32,
 }
 
 impl<'p> Interp<'p> {
     pub(crate) fn new(p: &'p Program, slots: &'p Slots, bounds: Vec<Bound>, fuel: u64) -> Self {
-        Interp { p, slots, bounds, fx: Effects::default(), fuel, consts: BTreeMap::new(), depth: 0 }
+        Interp {
+            p,
+            slots,
+            bounds,
+            fx: Effects::default(),
+            fuel,
+            copies: MAX_COPIED,
+            consts: BTreeMap::new(),
+            depth: 0,
+        }
     }
 
-    /// Whether it ran out of fuel, or met code nested too deeply, and so gave up.
+    /// Whether it ran out of fuel or of copies, or met code nested too deeply, and so gave up.
     pub(crate) fn spent(&self) -> bool {
         self.fuel == 0
     }
@@ -281,6 +304,21 @@ impl<'p> Interp<'p> {
     fn burn(&mut self, n: u64) -> bool {
         self.fuel = self.fuel.saturating_sub(n);
         self.fuel > 0
+    }
+
+    /// Whether it may copy `n` values. It must ask before it does, and if not, it gives up.
+    pub(crate) fn copy(&mut self, n: u64) -> bool {
+        match self.copies.checked_sub(n) {
+            Some(left) => self.copies = left,
+            None => (self.copies, self.fuel) = (0, 0),
+        }
+        self.fuel > 0
+    }
+
+    /// [`Interp::copy`], to make `count` values, none of them over [`MAX_SIZE`] on average.
+    fn make(&mut self, n: u64, count: usize) -> bool {
+        let large = n / (count as u64).max(1) > MAX_SIZE;
+        self.copy(if large { u64::MAX } else { n })
     }
 
     /// Something that `deps` decide may be an error.
@@ -333,10 +371,20 @@ impl<'p> Interp<'p> {
             Shape::State(_) => Av::any(av.all_deps()),
             Shape::Map(cells) => {
                 let mut maps: Vec<Vec<(Value, Value)>> = vec![Vec::new()];
+                // The size of all of `maps`.
+                let mut size = 1;
                 for (k, c) in cells.iter() {
                     let Some(vals) = c.vals() else { return Av::any(av.all_deps()) };
                     let n = maps.len() * (vals.len() + usize::from(c.absent));
                     if n > MAX_VALUES || !self.burn(n as u64) {
+                        return Av::any(av.all_deps());
+                    }
+                    let ways = vals.len() as u64;
+                    let added =
+                        value::size(&k.0).saturating_mul(ways) + weight(&Some(vals.clone()));
+                    size = u64::saturating_mul(size, ways + u64::from(c.absent))
+                        .saturating_add(added.saturating_mul(maps.len() as u64));
+                    if !self.make(size, n) {
                         return Av::any(av.all_deps());
                     }
                     let mut next = Vec::with_capacity(n);
@@ -359,11 +407,14 @@ impl<'p> Interp<'p> {
     }
 
     /// `av`, a map, key by key, if its possible keys are known.
-    fn cells(&self, av: &Av) -> Option<Rc<BTreeMap<Val, Cell>>> {
+    fn cells(&mut self, av: &Av) -> Option<Rc<BTreeMap<Val, Cell>>> {
         match &av.shape {
             Shape::Map(cells) => Some(cells.clone()),
             Shape::State(_) | Shape::Vals(None) => None,
-            Shape::Vals(Some(maps)) => {
+            Shape::Vals(vals @ Some(maps)) => {
+                if !self.copy(weight(vals)) {
+                    return None;
+                }
                 let mut cells: BTreeMap<Val, (usize, BTreeSet<Val>)> = BTreeMap::new();
                 for m in maps.iter() {
                     let Value::Map(pairs) = &m.0 else { return None };
@@ -387,11 +438,16 @@ impl<'p> Interp<'p> {
     }
 
     /// `av`, a state, field by field.
-    fn fields(&self, av: &Av) -> Rc<Vec<Av>> {
+    fn fields(&mut self, av: &Av) -> Rc<Vec<Av>> {
         if let Shape::State(fields) = &av.shape {
             return fields.clone();
         }
         let n = self.slots.fields.len();
+        if let Shape::Vals(vals) = &av.shape
+            && !self.copy(weight(vals))
+        {
+            return Rc::new(vec![Av::any(av.deps.clone()); n]);
+        }
         let part = |i: usize| match &av.shape {
             Shape::Vals(Some(states)) => {
                 let field = |s: &Val| match value::part(&s.0, i as u32) {
@@ -439,6 +495,9 @@ impl<'p> Interp<'p> {
                 let keys: BTreeSet<&Val> = x.keys().chain(y.keys()).collect();
                 let mut cells = BTreeMap::new();
                 for k in keys {
+                    if !self.copy(value::size(&k.0)) {
+                        break;
+                    }
                     let (c, d) = (x.get(k).cloned(), y.get(k).cloned());
                     let (c, d) = (c.unwrap_or(Cell::absent()), d.unwrap_or(Cell::absent()));
                     cells.insert(k.clone(), self.join_cells(c, d, choice));
@@ -447,6 +506,7 @@ impl<'p> Interp<'p> {
             }
             (Shape::Vals(x), Shape::Vals(y)) => {
                 let vals = match (x, y) {
+                    (Some(_), Some(_)) if !self.copy(weight(x) + weight(y)) => None,
                     (Some(x), Some(y)) => {
                         let all: BTreeSet<Val> = x.union(y).cloned().collect();
                         self.burn(all.len() as u64);
@@ -479,8 +539,14 @@ impl<'p> Interp<'p> {
     // Operations on sets of values.
 
     /// `f` of every combination of `args`. `total` says it can't fail, even on values not
-    /// known here, and gives what it can be then.
-    fn lift(&mut self, args: &[Av], total: Option<Vals>, f: impl Fn(&[&Value]) -> Res) -> Av {
+    /// known here, and gives what it can be then. `cost` is at least as many values as `f` copies.
+    fn lift(
+        &mut self,
+        args: &[Av],
+        total: Option<Vals>,
+        cost: impl Fn(&[&Value]) -> u64,
+        f: impl Fn(&[&Value]) -> Res,
+    ) -> Av {
         let args: Vec<Av> = args.iter().map(|a| self.flat(a)).collect();
         if args.iter().any(Av::is_never) {
             return Av::never();
@@ -515,6 +581,9 @@ impl<'p> Interp<'p> {
                 row.push(s[i % s.len()]);
                 i /= s.len();
             }
+            if !self.make(cost(&row), 1) {
+                return Av::any(deps);
+            }
             match f(&row) {
                 Res::Ok(v) => {
                     out.insert(Val(v));
@@ -537,7 +606,14 @@ impl<'p> Interp<'p> {
 
     /// The keys `key` may be of those in `cells`, whether it may be another, and the slots that
     /// choose between them.
-    fn keys(cells: &BTreeMap<Val, Cell>, key: &Av) -> (Vec<Val>, bool, SlotSet) {
+    fn keys(&mut self, cells: &BTreeMap<Val, Cell>, key: &Av) -> (Vec<Val>, bool, SlotSet) {
+        let copied = match &key.shape {
+            Shape::Vals(keys @ Some(_)) => weight(keys),
+            _ => value::total(cells.keys().map(|k| &k.0)),
+        };
+        if !self.copy(copied) {
+            return (Vec::new(), true, key.all_deps());
+        }
         match &key.shape {
             Shape::Vals(Some(keys)) => {
                 let (there, others): (Vec<Val>, Vec<Val>) =
@@ -560,7 +636,7 @@ impl<'p> Interp<'p> {
             self.charge(&deps);
             return Av::any(deps);
         };
-        let (keys, mut missing, choice) = Self::keys(&cells, &key);
+        let (keys, mut missing, choice) = self.keys(&cells, &key);
         let mut decide = choice.clone();
         let mut out: Option<Av> = None;
         for k in &keys {
@@ -592,7 +668,7 @@ impl<'p> Interp<'p> {
             deps.union(&key.deps);
             return Av::bools(true, true, deps);
         };
-        let (keys, mut absent, mut deps) = Self::keys(&cells, &key);
+        let (keys, mut absent, mut deps) = self.keys(&cells, &key);
         let mut present = false;
         for k in &keys {
             let c = &cells[k];
@@ -612,7 +688,14 @@ impl<'p> Interp<'p> {
         let mut deps = SlotSet::default();
         let mut sets: Vec<Vec<Value>> = vec![Vec::new()];
         let mut known = true;
+        // The size of all of `sets`.
+        let mut size = 1;
         for (k, c) in cells.iter().filter(|(_, c)| !c.is_absent()) {
+            let added = value::size(&k.0).saturating_mul(sets.len() as u64);
+            size = u64::saturating_mul(size, 1 + u64::from(c.absent)).saturating_add(added);
+            if !self.copy(if c.absent { size } else { added }) {
+                return Av::any(map.all_deps());
+            }
             let without = c.absent.then(|| sets.clone());
             sets.iter_mut().for_each(|s| s.push(k.0.clone()));
             if let Some(without) = without {
@@ -649,6 +732,13 @@ impl<'p> Interp<'p> {
             Some(av) => Cell::present(av),
             None => Cell::absent(),
         };
+        let key_weight = match &key.shape {
+            Shape::Vals(keys) => weight(keys),
+            _ => 0,
+        };
+        if !self.copy(value::total(cells.keys().map(|k| &k.0)) + key_weight) {
+            return Av::any(deps);
+        }
         let mut cells = (*cells).clone();
         match &key.shape {
             Shape::Vals(Some(keys)) if keys.len() == 1 => {
@@ -694,7 +784,7 @@ impl<'p> Interp<'p> {
                     let old = self.part(&base, *i);
                     self.replace(old, part, rest, new)
                 };
-                self.lift(&[base, new], None, |v| value::with_part(v[0], *i, v[1]))
+                self.lift(&[base, new], None, copies_all, |v| value::with_part(v[0], *i, v[1]))
             }
             At::Key(key) => match *self.p.ty(ty) {
                 Type::Map(_, v) => {
@@ -711,11 +801,16 @@ impl<'p> Interp<'p> {
                     let new = if rest.is_empty() {
                         new
                     } else {
-                        let old = self.lift(&args, None, |v| value::element(v[0], v[1], None));
+                        let old = self.element(&args);
                         self.replace(old, t, rest, new)
                     };
                     let [base, key] = args;
-                    self.lift(&[base, key, new], None, |v| value::element(v[0], v[1], Some(v[2])))
+                    self.lift(
+                        &[base, key, new],
+                        None,
+                        |v| value::element_cost(v[0], v[1], Some(v[2])),
+                        |v| value::element(v[0], v[1], Some(v[2])),
+                    )
                 }
                 _ => self.unknown(&[&base, key, &new]),
             },
@@ -740,7 +835,22 @@ impl<'p> Interp<'p> {
             return field.clone();
         }
         // A part of a value not known here can't fail to be there.
-        self.lift(std::slice::from_ref(base), Some(None), |v| value::part(v[0], i))
+        self.lift(
+            std::slice::from_ref(base),
+            Some(None),
+            |v| value::part_cost(v[0], i),
+            |v| value::part(v[0], i),
+        )
+    }
+
+    /// Element `args[1]` of the sequence `args[0]`.
+    fn element(&mut self, args: &[Av; 2]) -> Av {
+        self.lift(
+            args,
+            None,
+            |v| value::element_cost(v[0], v[1], None),
+            |v| value::element(v[0], v[1], None),
+        )
     }
 
     /// Any value or an error, decided by `args`.
@@ -761,6 +871,12 @@ impl<'p> Interp<'p> {
             for ty in tys {
                 let column = me.values(ty)?;
                 if rows.len() * column.len() > MAX_VALUES {
+                    return None;
+                }
+                let copied = value::total(rows.iter().flatten())
+                    .saturating_mul(column.len() as u64)
+                    + value::total(&column).saturating_mul(rows.len() as u64);
+                if !me.make(copied, rows.len() * column.len()) {
                     return None;
                 }
                 let extend = |row: &Vec<Value>| -> Vec<Vec<Value>> {
@@ -839,7 +955,7 @@ impl<'p> Interp<'p> {
             }
         };
         let items = match &set.shape {
-            Shape::Vals(Some(sets)) => {
+            Shape::Vals(vals @ Some(sets)) if self.copy(weight(vals)) => {
                 let mut counts: BTreeMap<Val, usize> = BTreeMap::new();
                 for s in sets.iter() {
                     if let Value::Set(items) = &s.0 {
@@ -971,16 +1087,12 @@ impl<'p> Interp<'p> {
             ExprKind::Index(a, k) => {
                 let map = matches!(self.p.ty(a.ty), Type::Map(..));
                 let (a, k) = (self.expr(a, env), self.expr(k, env));
-                if map {
-                    self.get(&a, &k)
-                } else {
-                    self.lift(&[a, k], None, |v| value::element(v[0], v[1], None))
-                }
+                if map { self.get(&a, &k) } else { self.element(&[a, k]) }
             }
             ExprKind::Unary(op, a) => {
                 let a = self.expr(a, env);
                 let total = if *op == UnOp::Not { Self::either() } else { None };
-                self.lift(&[a], total, |v| value::unary(*op, v[0]))
+                self.lift(&[a], total, |_| 1, |v| value::unary(*op, v[0]))
             }
             ExprKind::Binary(op @ (BinOp::And | BinOp::Or | BinOp::Implies), a, b) => {
                 self.lazy(*op, a, b, env)
@@ -998,21 +1110,34 @@ impl<'p> Interp<'p> {
                     | BinOp::Subset => Self::either(),
                     _ => None,
                 };
-                self.lift(&args, total, |v| value::binary(*op, v[0], v[1]))
+                self.lift(
+                    &args,
+                    total,
+                    |v| value::binary_cost(*op, v[0], v[1]),
+                    |v| value::binary(*op, v[0], v[1]),
+                )
             }
             ExprKind::Builtin(b, args) => {
                 let map = args.first().is_some_and(|a| matches!(self.p.ty(a.ty), Type::Map(..)));
                 let args = self.exprs(args, env);
+                let mut lift = |args: &[Av], total| {
+                    self.lift(
+                        args,
+                        total,
+                        |v| value::builtin_cost(*b, v),
+                        |v| value::builtin(*b, v),
+                    )
+                };
                 match (b, args.as_slice()) {
                     (Builtin::HasKey, [m, k]) => self.has_key(m, k),
                     (Builtin::Keys, [m]) => self.key_set(m),
                     (Builtin::Remove, [m, k]) => self.put(m, k, None),
                     (Builtin::Len, [m]) if map => {
                         let keys = self.key_set(m);
-                        self.lift(&[keys], Some(None), |v| value::builtin(Builtin::Len, v))
+                        self.lift(&[keys], Some(None), |_| 1, |v| value::builtin(*b, v))
                     }
-                    (Builtin::Len, _) => self.lift(&args, Some(None), |v| value::builtin(*b, v)),
-                    _ => self.lift(&args, None, |v| value::builtin(*b, v)),
+                    (Builtin::Len, _) => lift(&args, Some(None)),
+                    _ => lift(&args, None),
                 }
             }
             ExprKind::Call(f, args) => {
@@ -1082,6 +1207,10 @@ impl<'p> Interp<'p> {
                 for (k, v) in pairs {
                     let (k, v) = (self.expr(k, env), self.expr(v, env));
                     let (k, v) = (self.flat(&k), self.flat(&v));
+                    if !self.copy(k.single().map_or(0, value::size)) {
+                        all.extend([k, v]);
+                        return self.unknown(&all.iter().collect::<Vec<_>>());
+                    }
                     let new = k
                         .single()
                         .map(|k| cells.insert(Val(k.clone()), Cell::present(v.clone())).is_none());
@@ -1136,7 +1265,7 @@ impl<'p> Interp<'p> {
                 let mut picked = BTreeSet::new();
                 let mut found = false;
                 for (v, sure) in items.iter().flatten() {
-                    if !self.burn(1) {
+                    if !self.burn(1) || !self.copy(2 * value::size(v)) {
                         break;
                     }
                     env[local.index()] = Some(Av::known(v.clone()));
@@ -1185,7 +1314,11 @@ impl<'p> Interp<'p> {
                     let Some(old) = &sets else { return };
                     let maybe = f || !combo.sure;
                     let n = old.len() * (vals.len() + usize::from(maybe));
-                    if n > 4 * MAX_VALUES || !me.burn(n as u64) {
+                    // Each old set, for each value added and once as it is.
+                    let copied = value::total(old.iter().map(|s| &s.0))
+                        .saturating_mul(1 + vals.len() as u64)
+                        + weight(&Some(vals.clone())).saturating_mul(old.len() as u64);
+                    if n > 4 * MAX_VALUES || !me.burn(n as u64) || !me.copy(copied) {
                         sets = None;
                         return;
                     }
@@ -1221,7 +1354,7 @@ impl<'p> Interp<'p> {
                 };
                 let mut cells = BTreeMap::new();
                 for (k, sure) in items {
-                    if !self.burn(1) {
+                    if !self.burn(1) || !self.copy(value::size(&k)) {
                         break;
                     }
                     env[local.index()] = Some(Av::known(k.clone()));
@@ -1241,7 +1374,9 @@ impl<'p> Interp<'p> {
     fn build(&mut self, xs: &[Expr], env: &mut Env, f: impl Fn(Vec<Value>) -> Value) -> Av {
         let args = self.exprs(xs, env);
         // Making a value can't fail: `Some(None)` is any value.
-        self.lift(&args, Some(None), |v| Res::Ok(f(v.iter().map(|v| (*v).clone()).collect())))
+        self.lift(&args, Some(None), copies_all, |v| {
+            Res::Ok(f(v.iter().map(|v| (*v).clone()).collect()))
+        })
     }
 
     /// The operators that may not evaluate their right side.
@@ -1294,6 +1429,10 @@ impl<'p> Interp<'p> {
             }
             // Only what this arm leaves can reach the next.
             if let Shape::Vals(Some(vals)) = &v.shape {
+                // What the pattern binds, and what is left.
+                if !self.copy(2 * weight(&Some(vals.clone()))) {
+                    return out;
+                }
                 let left = |x: &&Val| !value::matches(pattern, &x.0, &mut Vec::new());
                 let left: BTreeSet<Val> = vals.iter().filter(left).cloned().collect();
                 v.shape = Shape::Vals(Some(Rc::new(left)));
@@ -1334,6 +1473,10 @@ impl<'p> Interp<'p> {
             bind_any(pattern, &v.deps, binds);
             return (true, irrefutable(pattern));
         };
+        if !self.copy(weight(&Some(vals.clone()))) {
+            bind_any(pattern, &v.deps, binds);
+            return (true, irrefutable(pattern));
+        }
         let mut found: BTreeMap<LocalId, BTreeSet<Val>> = BTreeMap::new();
         let mut matched = 0;
         for x in vals.iter() {
@@ -1497,8 +1640,16 @@ impl<'p> Interp<'p> {
     fn give(&mut self, slot: usize, bound: Bound, keyed: bool, deps: &SlotSet) {
         self.fx.writes.insert(slot);
         self.fx.reads.union(deps);
-        self.fx.given.entry(slot).or_insert_with(Bound::empty).join(&bound, keyed);
+        let old = self.fx.given.get(&slot).map_or(0, |old| weight(&old.vals));
+        if self.copy(old + weight(&bound.vals)) {
+            self.fx.given.entry(slot).or_insert_with(Bound::empty).join(&bound, keyed);
+        }
     }
+}
+
+/// The cost of an operation that copies each of its arguments once.
+fn copies_all(args: &[&Value]) -> u64 {
+    1 + value::total(args.iter().copied())
 }
 
 /// Whether every value matches `pattern`.

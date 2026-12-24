@@ -456,6 +456,17 @@ pub(crate) enum Inst {
     Hit {
         arm: u32,
     },
+    /// Starts action instance `bit` of an unrolled `next` (RFD0027): records it as the current
+    /// one, and jumps to `to`, past it, if `Vm::sleep` has its bit.
+    SleepGate {
+        bit: u8,
+        to: Label,
+    },
+}
+
+/// The bits of the instances up to `bit`, which a `SleepGate` leaves in `Vm::gates`.
+pub(crate) fn gates_through(bit: u8) -> u64 {
+    u64::MAX >> (63 - bit)
 }
 
 impl Inst {
@@ -540,6 +551,7 @@ impl Inst {
             | Inst::RetFn { .. }
             | Inst::StackReset { .. }
             | Inst::Hit { .. }
+            | Inst::SleepGate { .. }
             | Inst::Cached { .. } => None,
             Inst::Cache { .. } => unreachable!("Inst::writes takes Cache's two registers"),
         }
@@ -551,6 +563,7 @@ impl Inst {
             Inst::IterNext { done, .. } => Some(done),
             Inst::Cached { to, .. } => Some(to),
             Inst::Split { skip, .. } => Some(skip),
+            Inst::SleepGate { to, .. } => Some(to),
             _ => None,
         }
     }
@@ -737,6 +750,20 @@ pub(crate) struct Predicate {
 pub(crate) struct PorCandidate {
     pub ample: Entry,
     pub guard_disabled: Option<Entry>,
+}
+
+/// What a breadth-first search needs to skip the successors it is known to find elsewhere
+/// (RFD0027).
+pub(crate) struct SleepSets {
+    /// The code of `entry` alone, with the layout and constants of the search's own.
+    pub code: Code,
+    /// `next`, unrolled into its action instances, with a `SleepGate` before each. It emits
+    /// what `next` does, in its order, and then gives the same error or none.
+    pub entry: Entry,
+    /// `dep[a]` has bit `b` if instances `a` and `b` may be dependent, and bit `a`.
+    pub dep: Box<[u64]>,
+    /// The instances that can't change what a state constraint says.
+    pub can_sleep: u64,
 }
 
 /// A compiled model: its code, and the entries the search runs.

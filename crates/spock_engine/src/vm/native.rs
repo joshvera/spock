@@ -109,6 +109,9 @@ struct Ctx {
     next_any: *const bool,
     tables: *const *const std::sync::atomic::AtomicPtr<u64>,
     builders: *mut Builder,
+    /// `Vm::sleep`, and `Vm::gates`, which machine code writes here.
+    sleep: u64,
+    gates: u64,
     cur_len: usize,
     /// The VM, the heap and the sink of the run, with their lifetimes erased: a helper uses
     /// them only while the run lasts.
@@ -130,6 +133,8 @@ const CUR_ANY: i32 = 40;
 const NEXT_ANY: i32 = 48;
 const TABLES: i32 = 56;
 const BUILDERS: i32 = 64;
+const SLEEP: i32 = 72;
+const GATES: i32 = 80;
 
 // Machine code pushes to a builder at these offsets.
 const BUILDER_SIZE: i64 = 48;
@@ -155,6 +160,8 @@ const _: () = {
     assert!(std::mem::offset_of!(Ctx, next_any) == NEXT_ANY as usize);
     assert!(std::mem::offset_of!(Ctx, tables) == TABLES as usize);
     assert!(std::mem::offset_of!(Ctx, builders) == BUILDERS as usize);
+    assert!(std::mem::offset_of!(Ctx, sleep) == SLEEP as usize);
+    assert!(std::mem::offset_of!(Ctx, gates) == GATES as usize);
     assert!(std::mem::size_of::<Builder>() == BUILDER_SIZE as usize);
     assert!(std::mem::offset_of!(Builder, ptr) == BUILDER_PTR as usize);
     assert!(std::mem::offset_of!(Builder, len) == BUILDER_LEN as usize);
@@ -261,6 +268,8 @@ impl Native {
             next_any: &vm.next_overflow.any,
             tables: heap.store.chunk_tables(),
             builders: vm.builders.as_mut_ptr(),
+            sleep: vm.sleep,
+            gates: vm.gates,
             cur_len: cur.len(),
             vm: std::ptr::from_mut(vm).cast(),
             heap: std::ptr::from_mut(heap).cast(),
@@ -270,6 +279,7 @@ impl Native {
             panic: None,
         };
         let r = (self.func)(&mut ctx, i64::from(id));
+        vm.gates = ctx.gates;
         if let Some(panic) = ctx.panic.take() {
             std::panic::resume_unwind(panic);
         }
@@ -374,6 +384,7 @@ fn leaders(code: &Code, ids: &[u32]) -> Vec<bool> {
             Inst::IterNext { done, .. } => Some(done),
             Inst::Cached { to, .. } => Some(to),
             Inst::Split { skip, .. } => Some(skip),
+            Inst::SleepGate { to, .. } => Some(to),
             _ => None,
         };
         if let Some(to) = target {
@@ -508,8 +519,10 @@ const REG_REGIONS: usize = 64;
 struct Mem {
     /// The registers, by their number modulo [`REG_REGIONS`].
     regs: [MemFlagsData; REG_REGIONS],
-    /// The context's fields, which machine code only reads.
+    /// The context's fields, which machine code only reads, but for `gates`.
     ctx: MemFlagsData,
+    /// The context's `gates`, which machine code only writes.
+    gates: MemFlagsData,
     /// The current state, which no one writes during a run. It isn't always there to read:
     /// code of the constants runs without one.
     cur: MemFlagsData,
@@ -539,11 +552,12 @@ impl Mem {
         let (iters, epochs) = (region(3, "iters"), region(4, "epochs"));
         let (builders, built) = (region(5, "builders"), region(6, "built"));
         let (any, store) = (region(7, "any"), region(8, "store"));
-        let hits = region(9, "hits");
+        let (hits, gates) = (region(9, "hits"), region(10, "gates"));
         let regs = std::array::from_fn(|i| region(16 + i as u32, "registers"));
         Mem {
             regs,
             ctx: ctx.with_readonly(true),
+            gates,
             cur: cur.with_readonly(true),
             next,
             iters,
@@ -1050,6 +1064,16 @@ impl Gen<'_, '_> {
                 self.b.ins().store(self.mem.hits, one, addr, 0);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
+            }
+            Inst::SleepGate { bit, to } => {
+                let gates = self.imm(gates_through(bit) as i64);
+                self.b.ins().store(self.mem.gates, gates, self.ctx, GATES);
+                let sleep = self.b.ins().load(I64, self.mem.ctx, self.ctx, SLEEP);
+                let own = self.imm((1u64 << bit) as i64);
+                let asleep = self.b.ins().band(sleep, own);
+                let (skip, run) = (self.block(to.0), self.block(pc as u32 + 1));
+                self.b.ins().brif(asleep, skip, &[], run, &[]);
+                return false;
             }
             Inst::Fail { message } => {
                 let s = self.call(H::Fail, &[message.into(), at]);
@@ -3000,6 +3024,7 @@ extern "C" fn h_emit(ctx: *mut Ctx, site: i64, at: i64) -> i64 {
     helper(ctx, |r| {
         // SAFETY: the run's sink, which lives until it returns.
         let emit = unsafe { &mut *r.ctx.emit.cast::<Sink<'static, 'static>>() };
+        r.vm.gates = r.ctx.gates;
         match r.vm.emit(r.heap, site as u32, &mut **emit) {
             Ok(true) => 0,
             Ok(false) => STOPPED,

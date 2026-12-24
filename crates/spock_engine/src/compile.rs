@@ -17,6 +17,7 @@ use spock_ir::{
 use crate::{
     Backend,
     code::*,
+    footprint::{Footprints, SleepPlan, ValueBounds, sleep_plan},
     hoist::Hoist,
     layout::Layout,
     order::int_of,
@@ -39,6 +40,8 @@ const MAX_INSTS: usize = 1 << 23;
 const MAX_NATIVE_INSTS: usize = 16_384;
 const MAX_NATIVE_REGS: u32 = 8_192;
 const MAX_NATIVE_FNS: usize = 128;
+/// The most instructions `next` may take once unrolled for sleep sets (RFD0027).
+const MAX_SLEEP_INSTS: usize = 8_192;
 /// The most calls inlined inside one another before emitting a subroutine call (`CallFn`)
 /// instead. Keeps non-recursive call chains from exhausting the compiler's call stack —
 /// especially in wasm, where the stack is the JavaScript engine's (P2-BB, RFD0011).
@@ -563,6 +566,25 @@ impl CompileOptions {
         Self::rewrites_from_env(wasm, flag.as_deref())
     }
 
+    /// Whether sleep sets are used by default in this process: `false` when `SPOCK_NO_SLEEP` is
+    /// set to a non-empty value other than `"0"` (on non-wasm targets), `true` otherwise.
+    pub fn default_sleep() -> bool {
+        let wasm = cfg!(target_family = "wasm");
+        let flag = if wasm { None } else { std::env::var_os("SPOCK_NO_SLEEP") };
+        Self::rewrites_from_env(wasm, flag.as_deref())
+    }
+
+    /// How many successors a search generates before it uses sleep sets: `SPOCK_SLEEP_AFTER`, if it
+    /// is a number (on non-wasm targets), so that tests can use them from the start.
+    pub(crate) fn default_sleep_after() -> u64 {
+        let set = if cfg!(target_family = "wasm") {
+            None
+        } else {
+            std::env::var("SPOCK_SLEEP_AFTER").ok()
+        };
+        set.and_then(|n| n.parse().ok()).unwrap_or(1 << 19)
+    }
+
     pub(crate) fn rewrites_from_env(wasm: bool, flag: Option<&std::ffi::OsStr>) -> bool {
         wasm || !flag.is_some_and(|value| !value.is_empty() && value != "0")
     }
@@ -752,10 +774,7 @@ fn compile_with_options_extra(
         .chain(params.values().map(|p| p.entry))
         .map(|e| c.code.pos(e.at))
         .collect::<Vec<_>>();
-    c.code.wants_native = c.backend == Backend::MachineCode
-        && c.code.insts.len() <= MAX_NATIVE_INSTS
-        && c.code.regs <= MAX_NATIVE_REGS
-        && c.code.functions.len() <= MAX_NATIVE_FNS;
+    c.code.wants_native = c.backend == Backend::MachineCode && c.fits_native();
     c.code.init_heavy = c.code.insts.len() <= 2_500
         && c.code.insts[init_start..init_end].iter().any(|i| matches!(i, Inst::IterMaps { .. }));
     c.code.native_entries = entries;
@@ -784,6 +803,37 @@ fn compile_with_options_extra(
         por_candidates,
         extra,
     })
+}
+
+/// The sleep sets of `program` (RFD0027), which `compiled` is the code of, with its `next` unrolled
+/// into action instances. `None` if no instance can sleep, or the unrolled code would be too large
+/// or slower than `compiled`'s: the search then goes on without them.
+///
+/// It is code of its own, so that a search can make it once it proves long enough to repay it.
+pub(crate) fn sleep_sets(
+    program: &Program,
+    compiled: &Compiled,
+    heap: &mut Heap,
+    backend: Backend,
+    rewrites: bool,
+) -> Option<SleepSets> {
+    let SleepPlan { footprints, dep, can_sleep } =
+        sleep_plan(program, ValueBounds::FixedPoint).ok()?;
+    let mut c = Compiler::new(program, heap, backend, rewrites);
+    // Running them again could take long.
+    c.consts.clone_from(&compiled.consts);
+    c.hoist.ints = c.consts.iter().map(|w| w.as_small()).collect();
+    c.code.layout = Layout::new(program, c.heap, &c.consts);
+    let entry = c.instances_entry(&footprints).ok()?;
+    c.functions().ok()?;
+    if c.code.insts.len() > MAX_SLEEP_INSTS || compiled.code.wants_native && !c.fits_native() {
+        return None;
+    }
+    c.code.resolve();
+    c.code.wants_native = c.backend == Backend::MachineCode && c.fits_native();
+    c.code.native_entries = vec![c.code.pos(entry.at)];
+    c.code.promote_native(c.heap.store).ok()?;
+    Some(SleepSets { code: c.code, entry, dep, can_sleep })
 }
 
 struct Compiler<'p, 'h, 's> {
@@ -1460,6 +1510,38 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
         self.actions.push(Frame { action: owner, args: Vec::new(), names: true });
         self.step(body, &mut scope, Yield::Emit)?;
+        self.actions.pop();
+        self.emit(Inst::Ret);
+        self.end_cur_memo(memo)?;
+        self.check_size()?;
+        Ok(Entry { at, result: 0 })
+    }
+
+    /// Whether the code so far is small enough to make machine code of.
+    fn fits_native(&self) -> bool {
+        self.code.insts.len() <= MAX_NATIVE_INSTS
+            && self.code.regs <= MAX_NATIVE_REGS
+            && self.code.functions.len() <= MAX_NATIVE_FNS
+    }
+
+    /// Compiles the instances of `next` in order, each behind its gate.
+    fn instances_entry(&mut self, next: &Footprints) -> R<Entry> {
+        let owner = self.p.model.next;
+        self.start_unrolling();
+        self.span = self.p.actions[owner.index()].span;
+        let at = self.label();
+        self.place(at);
+        let memo = self.begin_cur_memo(false);
+        // A trace names its steps by running `next` itself, so no instance needs its own name.
+        self.actions.push(Frame { action: owner, args: Vec::new(), names: true });
+        for (bit, instance) in next.instances.iter().enumerate() {
+            let over = self.label();
+            self.emit(Inst::SleepGate { bit: bit as u8, to: over });
+            let mut scope = Scope::new(next.locals.len());
+            scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
+            self.step(&instance.step, &mut scope, Yield::Emit)?;
+            self.place(over);
+        }
         self.actions.pop();
         self.emit(Inst::Ret);
         self.end_cur_memo(memo)?;
