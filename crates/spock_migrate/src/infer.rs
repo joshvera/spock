@@ -597,6 +597,10 @@ struct Solver {
     signed_args: HashMap<String, HashSet<usize>>,
     /// Records inferred from literal expressions have no declared field domains.
     literal_structs: HashSet<String>,
+    /// An unchecked TypeOK can suggest a record layout but cannot impose integer bounds.
+    unchecked_record_hint: bool,
+    /// Named record sets that supply a hint, pending the configured dependency check.
+    hinted_records: HashSet<String>,
     /// A union sentinel or EXCEPT can introduce a field outside its generator.
     updated_fields: HashMap<String, HashSet<String>>,
     /// Value at the innermost EXCEPT update path, visible as `@` on its RHS.
@@ -622,6 +626,8 @@ impl Solver {
             pass: 0,
             signed_args: HashMap::new(),
             literal_structs: HashSet::new(),
+            unchecked_record_hint: false,
+            hinted_records: HashSet::new(),
             updated_fields: HashMap::new(),
             previous_value: None,
             struct_clashes: Vec::new(),
@@ -1432,6 +1438,7 @@ fn infer_layout(
         // An induction candidate can be both INIT and INVARIANT. Its
         // bounds enumerate initial states, but an escaping successor must
         // fail the named candidate, not a synthetic storage range.
+        solver.unchecked_record_hint = !cfg.invariants.contains(&def.name);
         extract_typeok_constraints(
             &def.body,
             &defs_by_name,
@@ -1445,6 +1452,8 @@ fn infer_layout(
                 && (cfg.init.as_deref() != Some(&def.name) || is_type_invariant_name(&def.name)),
         );
     }
+
+    solver.unchecked_record_hint = false;
 
     // An alias of an entire atom carrier still has that exact domain.
     // Do not let a union at one use site widen the alias at its other uses.
@@ -1861,8 +1870,7 @@ fn infer_layout(
     // 12. Classify every operator (action / temporal / step_prop / uses_state) & finalize sigs.
     let classifications = classify_operators(module, &var_set);
     let configured = (cfg.init.is_some() && cfg.next.is_some()) || cfg.specification.is_some();
-    // An unused declaration can be polymorphic even when the configured
-    // model is concrete. Only collect references if a signature has a gap.
+    // Compute dependencies only when needed for record hints or polymorphic signatures.
     let referenced = std::cell::LazyCell::new(|| {
         let mut names = HashSet::new();
         for assumption in &module.assumes {
@@ -1901,6 +1909,20 @@ fn infer_layout(
         }
         names
     });
+    // A named set that the model never uses cannot enforce a field bound.
+    // Keep the exact type whenever an action or checked predicate needs it.
+    if configured {
+        for name in &solver.hinted_records {
+            if !referenced.contains(name)
+                && let Some(Ty::Struct(n)) = env.set_def_types.get(name)
+                && let Some(record) = env.structs.get_mut(n)
+            {
+                for (_, field) in &mut record.fields {
+                    widen_inferred_numbers(field, &env.aliases);
+                }
+            }
+        }
+    }
     for def in &module.defs {
         let (params, ret) = op_raw_sigs[&def.name].clone();
         let mut class = classifications.get(&def.name).copied().unwrap_or_default();
@@ -3146,7 +3168,10 @@ fn try_build_tagged_enum(
             if fname == &candidate_tag {
                 continue;
             }
-            let fty = type_from_set_expr(fset, fname, defs, env, solver);
+            let mut fty = type_from_set_expr(fset, fname, defs, env, solver);
+            if solver.unchecked_record_hint {
+                widen_inferred_numbers(&mut fty, &env.aliases);
+            }
             payload.push((fname.clone(), fty));
         }
         for tag in tags {
@@ -3196,6 +3221,19 @@ fn heterogeneous_product(
     Some(merged)
 }
 
+// A named record set may still be used to enumerate values elsewhere.
+// Reuse its wider counterpart without changing the set itself.
+fn wider_record_shape(fields: &[(String, Ty)], env: &TypeEnv) -> Option<Ty> {
+    let mut wide = fields.to_vec();
+    for (_, ty) in &mut wide {
+        widen_inferred_numbers(ty, &env.aliases);
+    }
+    if wide == fields {
+        return None;
+    }
+    env.structs.values().find(|s| s.fields == wide).map(|s| Ty::Struct(s.name.clone()))
+}
+
 /// Interpret a TLA+ set expression (as used on the RHS of `\in` or `\subseteq` in `TypeOK`) as
 /// the Spock type of its elements!
 fn type_from_set_expr(
@@ -3215,6 +3253,15 @@ fn type_from_set_expr(
                 return Ty::Tuple(vec![Ty::Int, Ty::Int]);
             }
             if let Some(t) = env.set_def_types.get(name) {
+                if solver.unchecked_record_hint
+                    && let Ty::Struct(n) = t
+                    && let Some(def) = env.structs.get(n)
+                {
+                    if let Some(wide) = wider_record_shape(&def.fields, env) {
+                        return wide;
+                    }
+                    solver.hinted_records.insert(name.clone());
+                }
                 return t.clone();
             }
             if let Some(c) = env.consts.get(name)
@@ -3439,7 +3486,10 @@ fn type_from_set_expr(
             merged
         }
         ExprKind::FuncSet { domain, codomain } => {
+            // A total map needs its exact domain for enumeration.
+            let hint = std::mem::take(&mut solver.unchecked_record_hint);
             let kt = type_from_set_expr(domain, &format!("{hint_name}_key"), defs, env, solver);
+            solver.unchecked_record_hint = hint;
             let vt = type_from_set_expr(codomain, hint_name, defs, env, solver);
             Ty::Map(Box::new(kt), Box::new(vt))
         }
@@ -3658,6 +3708,11 @@ fn type_from_set_expr(
                 let fty = type_from_set_expr(fset, fname, defs, env, solver);
                 sfields.push((fname.clone(), fty));
             }
+            if solver.unchecked_record_hint
+                && let Some(wide) = wider_record_shape(&sfields, env)
+            {
+                return wide;
+            }
             // Reuse an existing struct if its field names & types match (or share exact field
             // names where one side still has an unresolved `Ty::Var` or `Map(1..n, T)` vs `Seq(T)`).
             fn row_matches(a: &Ty, b: &Ty) -> bool {
@@ -3721,6 +3776,11 @@ fn type_from_set_expr(
             {
                 sname = format!("{base_name}Rec{idx}");
                 idx += 1;
+            }
+            // Keep the original shape for matching generators during inference.
+            // Widen the inferred payload at finalization just like a record literal.
+            if solver.unchecked_record_hint {
+                solver.literal_structs.insert(sname.clone());
             }
             env.structs.insert(sname.clone(), StructDef { name: sname.clone(), fields: sfields });
             Ty::Struct(sname)
