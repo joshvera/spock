@@ -156,6 +156,11 @@ impl Graph {
         self.start.len() - 1
     }
 
+    /// How many steps there are, without stutters.
+    pub fn step_count(&self) -> usize {
+        self.succ.len()
+    }
+
     /// The non-stuttering successors, for the branching-time check.
     pub fn successors(&self, s: u32) -> &[u32] {
         &self.succ[self.edges(s)]

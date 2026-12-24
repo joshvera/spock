@@ -46,19 +46,14 @@ pub(crate) fn check(
     }
 
     let n_vis = base_graph.states();
-    let n_prod = n_vis
-        .checked_mul(k)
-        .ok_or_else(|| Error::new("`forall_var` product graph size overflowed"))?;
-    let limit = ctx.product_limit();
-    if n_prod as u64 > limit {
-        return Err(Error::new(format!(
-            "`forall_var` product graph has {n_prod} states, exceeding limit of {limit}"
-        )));
-    }
+    product_size(n_vis as u64, base_graph.step_count() as u64, k as u64, ctx.product_limit())?;
 
-    // Build exact `S x T` product graph (including hidden changes during visible stutters).
+    // Build exact `S x T` product graph (including hidden changes during visible stutters), a
+    // visible state's steps at a time.
+    let mut g_prod = GraphBuilder::new();
     let mut prod_steps = Vec::new();
     for s in 0..n_vis as u32 {
+        prod_steps.clear();
         let s_base = s * k as u32;
         let vis_succs = base_graph.successors(s);
         for x in 0..k as u32 {
@@ -77,13 +72,12 @@ pub(crate) fn check(
                 }
             }
         }
+        g_prod.add(k, &prod_steps);
     }
-    let mut g_prod = GraphBuilder::new();
-    g_prod.add(n_prod, &prod_steps);
     drop(prod_steps);
     let g_prod = g_prod
         .finish()
-        .ok_or_else(|| Error::new("`forall_var` product graph has 2^32 steps or more"))?;
+        .ok_or_else(|| Error::new("`forall_var` product graph has 2^32 - 1 steps or more"))?;
 
     let mut prod_initial = Vec::with_capacity(base_initial.len() * k);
     for &s0 in base_initial {
@@ -110,6 +104,31 @@ pub(crate) fn check(
         ForallBody::ExistsVarLtl { binders: inner, body: inner_body } => {
             exists_var::check_ltl(&view, name, inner, inner_body, args, ctx)
         }
+    }
+}
+
+/// Rejects a product of `states` visible states, with `steps` steps between them that aren't
+/// stutters, and `hidden` values, if it has more states than `limit` or than `u32` can number, or
+/// more steps than [`GraphBuilder`] can index. Both are known before any of it is built.
+fn product_size(states: u64, steps: u64, hidden: u64, limit: u64) -> Result<(), Error> {
+    const MAX: u128 = u32::MAX as u128;
+    let (states, steps, hidden) = (u128::from(states), u128::from(steps), u128::from(hidden));
+    let n = states * hidden;
+    let limit = u128::from(limit).min(MAX);
+    if n > limit {
+        return Err(Error::new(format!(
+            "`forall_var` product graph has {n} states, exceeding limit of {limit}"
+        )));
+    }
+    // Each visible step pairs any two hidden values, and each hidden value changes to any other.
+    let visible = steps.checked_mul(hidden * hidden);
+    let count = visible.and_then(|v| v.checked_add(n * (hidden - 1)));
+    match count {
+        Some(count) if count < MAX => Ok(()),
+        _ => Err(Error::new(format!(
+            "`forall_var` product graph of {states} states and {hidden} hidden values has 2^32 - 1 \
+             steps or more"
+        ))),
     }
 }
 
@@ -409,5 +428,43 @@ impl FairSystem for ForallLtlSys<'_, '_, '_, '_, '_> {
 
     fn visible_state(&self, n: u32) -> u32 {
         self.view.visible_state(self.nodes[n as usize].0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX: u64 = u32::MAX as u64;
+
+    fn error(states: u64, steps: u64, hidden: u64, limit: u64) -> String {
+        match product_size(states, steps, hidden, limit) {
+            Ok(()) => panic!("{states} states, {steps} steps, {hidden} hidden values are accepted"),
+            Err(err) => err.message,
+        }
+    }
+
+    #[test]
+    fn a_product_with_too_many_steps_is_rejected_by_its_count() {
+        // A complete graph of 17 states with 4096 hidden values: only 69,632 product states, and
+        // 4,848,545,792 steps.
+        assert!(error(17, 17 * 16, 4096, 1_000_000).contains("steps"));
+        // The last count that `u32` step indices can hold, with `u32::MAX` itself the stutter.
+        assert!(product_size(2, MAX - 1, 1, u64::MAX).is_ok());
+        assert!(error(2, MAX, 1, u64::MAX).contains("steps"));
+        // Hidden changes alone: 65,536 * 65,535 steps fit, and one visible step more doesn't.
+        assert!(product_size(1, 0, 1 << 16, u64::MAX).is_ok());
+        assert!(error(1, 1, 1 << 16, u64::MAX).contains("steps"));
+        // The count itself overflows `u64`.
+        assert!(error(1, u64::MAX, 2, u64::MAX).contains("steps"));
+    }
+
+    #[test]
+    fn a_product_with_too_many_states_is_rejected_before_they_are_numbered() {
+        assert!(error(11, 0, 10, 100).contains("limit of 100"));
+        // A limit the user raised doesn't raise what a `u32` can number.
+        assert!(product_size(MAX, 0, 1, u64::MAX).is_ok());
+        assert!(error(MAX + 1, 0, 1, u64::MAX).contains("states"));
+        assert!(error(u64::MAX, 0, 2, u64::MAX).contains("states"));
     }
 }
