@@ -699,3 +699,38 @@ Inv == x = 0 /\ PRED
     assert!(nested.typecheck_errors.is_empty(), "{:?}", nested.typecheck_errors);
     assert_eq!(check_migrated(&nested.code).outcome, Outcome::Ok);
 }
+
+fn migrate_and_check(tla: &str, cfg: &str) -> (String, spock_engine::Report) {
+    let code = migrate_str(tla, Some(cfg), &MigrateOptions::default()).expect("migrates").code;
+    let report = check_migrated(&code);
+    (code, report)
+}
+
+#[test]
+fn migrate_named_record_of_extreme_integers_does_not_overflow() {
+    let tla = r#"
+---- MODULE ExtremeRecord ----
+EXTENDS Integers
+VARIABLE x
+Msg == [q : {0, 9223372036854775807}]
+Inv == x \in Msg
+Init == x = [q |-> 0]
+Next == x' = [q |-> 9223372036854775807]
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 2, "{code}");
+
+    // The set has only its two ends, so a value between them breaks `Inv`.
+    let (code, report) =
+        migrate_and_check(&tla.replace("x' = [q |-> 9223372036854775807]", "x' = [q |-> 5]"), cfg);
+    assert!(
+        matches!(&report.outcome, spock_engine::Outcome::InvariantViolated { name, trace }
+            if name == "State::inv" && trace.len() == 2),
+        "{:?}\n{code}",
+        report.outcome
+    );
+}
