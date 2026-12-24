@@ -454,3 +454,61 @@ fn an_update_that_fails_still_fails_inside_a_comparison() {
     };
     assert!(message.contains("division by zero"), "{message}");
 }
+
+#[test]
+fn a_constant_tuple_key_reads_its_slot() {
+    // Keys (0, 0), (0, 1), (1, 0) and (1, 1), of which (1, 1) is missing.
+    let check = |holds: &str| {
+        let source = format!(
+            "struct State {{ m: Map<(0..2, 0..2), Int>, done: Bool }}
+            impl State {{
+                action init() -> State {{
+                    State {{ m: {{ (0, 0) -> 1, (0, 1) -> 2, (1, 0) -> 3 }}, done: false }}
+                }}
+                action next(self) -> State {{ Self {{ ..self, done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || ({holds}) }}
+            }}
+            model m {{ init = State::init; next = State::next; invariants = [State::holds]; }}"
+        );
+        check_capped(&load(&source, "m"), 1_000).outcome
+    };
+    let missing = |holds: &str| match check(holds) {
+        Outcome::Error { message, .. } => {
+            assert_eq!(message, "evaluating State::holds: the key isn't in the map", "{holds}")
+        }
+        outcome => panic!("{holds}: not an error: {outcome:?}"),
+    };
+    // Present, each in its own slot.
+    assert_eq!(
+        check("self.m[(0, 0)] == 1 && self.m[(0, 1)] == 2 && self.m[(1, 0)] == 3"),
+        Outcome::Ok
+    );
+    assert_eq!(check("self.m.contains_key((1, 0)) && !self.m.contains_key((1, 1))"), Outcome::Ok);
+    // Absent, and outside the slots.
+    missing("self.m[(1, 1)] == 0");
+    missing("self.m[(2, 0)] == 0");
+    missing("self.m[(0, 2)] == 3");
+    missing("self.m[(0, -1)] == 0");
+    assert_eq!(check("!self.m.contains_key((2, 0)) && !self.m.contains_key((0, 2))"), Outcome::Ok);
+
+    // The key (2, 0) puts the state outside its types: the map is held whole, and the slot of
+    // (0, 1) keeps what it had.
+    let program = load(
+        "struct State { m: Map<(0..2, 0..2), Int> }
+        impl State {
+            action init() -> State { State { m: { (0, 1) -> 2 } } }
+            action next(self) -> State {
+                require self.m.len() == 1;
+                Self { m: self.m.update((2, 0), 5).update((0, 1), 7) }
+            }
+            fn c(self, next: State) -> Bool {
+                next.m[(0, 1)] == 7 && next.m[(2, 0)] == 5 && !next.m.contains_key((1, 0))
+            }
+        }
+        model m { init = State::init; next = State::next; step_constraints = [State::c]; }",
+        "m",
+    );
+    let report = check_capped(&program, 1_000);
+    assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }), "{report:?}");
+    assert_eq!(report.distinct, 2);
+}

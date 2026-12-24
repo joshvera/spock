@@ -901,3 +901,358 @@ fn rel_image_check_arms_hits_the_taken_arm_for_nonempty_domains() {
     assert_rel_image_arms_in_every_consumer(domains, SINGLE_SOURCE_IMAGE, &[false, true]);
     assert_rel_image_arms_in_every_consumer(domains, MULTI_SOURCE_IMAGE, &[false, true]);
 }
+
+// ---------------------------------------------------------------------------
+// Loops over few constants, repeated calls and maps read at a constant key
+// ---------------------------------------------------------------------------
+
+/// GameOfLife as `spock migrate` writes it, on an `n` by `n` grid, where a dead cell comes
+/// alive with `birth` neighbours. `init` is the grids it starts from.
+fn game_of_life(n: u32, birth: u32, init: &str) -> String {
+    format!(
+        "const N: Int;
+        fn sum(f: Map<(0..=N + 1, 0..=N + 1), Int>, s: Set<(0..=N + 1, 0..=N + 1)>) -> Int {{
+            if s.is_empty() {{ 0 }} else {{
+                let x = choose x in s {{ true }};
+                f[x] + sum(f, s - {{x}})
+            }}
+        }}
+        fn pos() -> Set<(1..=N, 1..=N)> {{ {{ (x, y) for x in 1..=N, y in 1..=N }} }}
+        struct State {{ grid: Map<(1..=N, 1..=N), Bool> }}
+        impl State {{
+            action init() -> State {{
+                let grid: Map<(1..=N, 1..=N), Bool> = {init};
+                State {{ grid }}
+            }}
+            action next(self) -> State {{
+                Self {{
+                    ..self,
+                    grid: {{
+                        p -> if self.grid[p] && (self.score(p) == 2 || self.score(p) == 3)
+                            || !self.grid[p] && self.score(p) == {birth} {{ true }} else {{ false }}
+                        for p in pos()
+                    }},
+                }}
+            }}
+            fn sc(self) -> Map<(0..=N + 1, 0..=N + 1), Int> {{
+                {{
+                    (x, y) -> if x == 0 || y == 0 || x > N || y > N || !self.grid[(x, y)] {{ 0 }}
+                        else {{ 1 }}
+                    for (x, y) in {{ (c0, c1) for c0 in 0..=N + 1, c1 in 0..=N + 1 }}
+                }}
+            }}
+            fn score(self, p: (1..=N, 1..=N)) -> Int {{
+                let nbrs = {{ x for x in {{ (c0, c1) for c0 in {{-1, 0, 1}}, c1 in {{-1, 0, 1}} }} if x != (0, 0) }};
+                let points = {{ (p.0 + x, p.1 + y) for (x, y) in nbrs }};
+                sum(self.sc(), points)
+            }}
+            fn lonely(self) -> Bool {{ {{ p for p in pos() if self.grid[p] }}.len() != 1 }}
+        }}
+        model m {{ const N = {n}; init = State::init; next = State::next; }}
+        model lonely {{
+            const N = {n}; init = State::init; next = State::next; invariants = [State::lonely];
+        }}"
+    )
+}
+
+const EVERY_GRID: &str = "one_of(maps(pos(), {true, false}))";
+/// Three live cells in a row, which turn a quarter round at each step.
+const BLINKER: &str = "{ p -> p.0 == 2 for p in pos() }";
+
+#[test]
+fn diff_game_of_life_and_its_mutant() {
+    let every = assert_rewrites_agree(&game_of_life(3, 3, EVERY_GRID), "m", 1_000);
+    assert_eq!((&every.outcome, every.distinct, every.generated), (&Outcome::Ok, 512, 1_024));
+    let blinker = assert_rewrites_agree(&game_of_life(3, 3, BLINKER), "lonely", 100);
+    assert_eq!((&blinker.outcome, blinker.distinct), (&Outcome::Ok, 2));
+
+    // Negative control: with births at 4 neighbours nothing is born, so only the middle cell,
+    // with its two neighbours, survives the first step. A rewrite that got a score or a key
+    // wrong wouldn't tell the rules apart.
+    let mutant = assert_rewrites_agree(&game_of_life(3, 4, BLINKER), "lonely", 100);
+    let Outcome::InvariantViolated { name, trace } = &mutant.outcome else {
+        panic!("expected the mutant to leave a lonely cell, got {:?}", mutant.outcome);
+    };
+    assert_eq!((name.as_str(), trace.len()), ("State::lonely", 2));
+    let mutant = assert_rewrites_agree(&game_of_life(3, 4, BLINKER), "m", 100);
+    assert_eq!(mutant.distinct, 3, "the row, the middle cell, and nothing");
+    let every = assert_rewrites_agree(&game_of_life(3, 4, EVERY_GRID), "m", 1_000);
+    assert_eq!((every.distinct, every.generated), (512, 1_024));
+}
+
+#[test]
+fn diff_neighbours_that_coincide_count_once() {
+    // On a 2 by 2 grid that wraps round, a cell's eight neighbours are three cells: with every
+    // cell alive each has 3 live neighbours, not 8, and stays alive.
+    let source = "
+        fn sum(f: Map<(0..2, 0..2), Int>, s: Set<(0..2, 0..2)>) -> Int {
+            if s.is_empty() { 0 } else {
+                let x = choose x in s { true };
+                f[x] + sum(f, s - {x})
+            }
+        }
+        struct State { grid: Map<(0..2, 0..2), Bool> }
+        impl State {
+            action init() -> State { State { grid: { p -> true for p: (0..2, 0..2) } } }
+            fn sc(self) -> Map<(0..2, 0..2), Int> {
+                { p -> if self.grid[p] { 1 } else { 0 } for p: (0..2, 0..2) }
+            }
+            fn score(self, p: (0..2, 0..2)) -> Int {
+                let points = {
+                    ((p.0 + dx + 2) % 2, (p.1 + dy + 2) % 2)
+                    for dx in -1..=1, dy in -1..=1 if dx != 0 || dy != 0
+                };
+                sum(self.sc(), points)
+            }
+            action next(self) -> State {
+                Self { grid: { p -> self.score(p) == 3 for p: (0..2, 0..2) } }
+            }
+        }
+        model m { init = State::init; next = State::next; }";
+    let r = assert_rewrites_agree(source, "m", 100);
+    assert_eq!((&r.outcome, r.distinct, r.generated), (&Outcome::Ok, 1, 2));
+}
+
+#[test]
+fn diff_a_map_read_at_a_constant_key_fails_as_building_it_does() {
+    // `doubled` is a map over 0..3 of a map that lacks the key 2: building it fails, whichever
+    // key is read. Once 2 is there only the keys outside 0..3 are missing.
+    let run = |full: bool, holds: &str| {
+        let m = if full { "{0 -> 1, 1 -> 2, 2 -> 3}" } else { "{0 -> 1, 1 -> 2}" };
+        let source = format!(
+            "fn total(f: Map<Int, Int>, s: Set<Int>) -> Int {{
+                if s.is_empty() {{ 0 }} else {{
+                    let x = choose x in s {{ true }};
+                    f[x] + total(f, s - {{x}})
+                }}
+            }}
+            struct State {{ m: Map<0..3, Int>, z: Int, done: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ m: {m}, z: 0, done: false }} }}
+                action next(self) -> State {{ Self {{ ..self, done: true }} }}
+                fn doubled(self) -> Map<Int, Int> {{ {{ k -> if self.m[k] > 1 {{ 2 }} else {{ 1 }} for k in 0..3 }} }}
+                fn safe(self) -> Map<Int, Int> {{ {{ k -> if k == 2 || self.m[k] > 1 {{ 2 }} else {{ 1 }} for k in 0..3 }} }}
+                fn holds(self) -> Bool {{ !self.done || ({holds}) }}
+            }}
+            model m {{ init = State::init; next = State::next; invariants = [State::holds]; }}"
+        );
+        assert_rewrites_agree(&source, "m", 10).outcome
+    };
+    let missing = |outcome: Outcome| {
+        assert!(
+            matches!(&outcome, Outcome::Error { message, .. } if message.contains("the key isn't in the map")),
+            "{outcome:?}"
+        );
+    };
+    for holds in ["self.doubled()[0] == 1", "total(self.doubled(), {0, 1}) == 3"] {
+        missing(run(false, holds));
+        assert_eq!(run(true, holds), Outcome::Ok, "{holds}");
+    }
+    // The key 2 is never read, so its being missing fails nothing.
+    assert_eq!(
+        run(false, "self.safe()[1] == 2 && total(self.safe(), {0, 1, 2}) == 5"),
+        Outcome::Ok
+    );
+    // Not reached, and reached after another error.
+    assert_eq!(run(false, "self.z == 0 || self.doubled()[0] == 1"), Outcome::Ok);
+    let first = run(false, "1 / self.z == 0 && self.doubled()[0] == 1");
+    assert!(
+        matches!(first, Outcome::Error { ref message, .. } if message.contains("division by zero"))
+    );
+    // Outside its keys, and in a map written where it is read.
+    missing(run(true, "self.doubled()[3] == 1"));
+    missing(run(true, "total(self.doubled(), {2, 3}) == 1"));
+    missing(run(true, "{ k -> k + self.z for k in 0..3 }[3] == 3"));
+    assert_eq!(run(true, "{ k -> k == self.z for k in 0..3 }[0]"), Outcome::Ok);
+    missing(run(true, "{ k -> k == self.z for k in 0..3 }[4]"));
+}
+
+#[test]
+fn diff_an_unrolled_fold_overflows_where_the_recursion_does() {
+    // As `l0_try_set_fold_loop_overflow_order_parity`, over a constant set.
+    let run = |terms: [&str; 3], op: &str, base: &str| {
+        let source = format!(
+            "struct State {{ m: Map<0..3, Int>, r: Int }}
+            impl State {{
+                action init() -> State {{
+                    State {{ m: {{0 -> {}, 1 -> {}, 2 -> {}}}, r: 0 }}
+                }}
+                fn fold(self, s: Set<Int>) -> Int {{
+                    if s.is_empty() {{ {base} }} else {{
+                        let x = choose x in s {{ true }};
+                        self.m[x] {op} self.fold(s - {{x}})
+                    }}
+                }}
+                action next(self) -> State {{ Self {{ ..self, r: self.fold({{0, 1, 2}}) }} }}
+            }}
+            model m {{ init = State::init; next = State::next; }}",
+            terms[0], terms[1], terms[2]
+        );
+        assert_rewrites_agree(&source, "m", 10).outcome
+    };
+    let max = "9223372036854775807";
+    let overflows = |outcome: Outcome| matches!(outcome, Outcome::Error { ref message, .. } if message.contains("integer overflow"));
+    assert_eq!(run([max, "1", "-1"], "+", "0"), Outcome::Ok);
+    assert!(overflows(run(["-1", "1", max], "+", "0")));
+    assert_eq!(run(["2", max, "0"], "*", "1"), Outcome::Ok);
+    assert!(overflows(run(["0", max, "2"], "*", "1")));
+    assert_eq!(run(["1", "2", "3"], "+", "4"), Outcome::Ok);
+}
+
+#[test]
+fn specialized_code_takes_the_same_arms() {
+    let source = "
+        struct State { m: Map<0..3, Int>, r: Bool }
+        impl State {
+            action init() -> State { State { m: {0 -> 0, 1 -> 1, 2 -> 2}, r: false } }
+            fn big(self, k: Int) -> Bool { exists j in 0..3 { if j == k { self.m[j] > 1 } else { false } } }
+            action next(self) -> State {
+                Self {
+                    ..self,
+                    r: exists k in {0, 1, 2} {
+                        if k == 0 { false } else if self.big(k) { self.big(k) } else { k == 1 }
+                    },
+                }
+            }
+        }
+        model m { init = State::init; next = State::next; }";
+    for source in [source.to_string(), game_of_life(3, 3, BLINKER)] {
+        let program = load(&source, "m");
+        let base = Options { workers: 1, progress: false, ..Options::exact() };
+        let (on, arms_on) = check_arms(&program, &Options { rewrites: true, ..base });
+        let (off, arms_off) = check_arms(&program, &Options { rewrites: false, ..base });
+        assert_eq!(answer(&on), answer(&off));
+        assert_eq!(arms_on, arms_off, "check_arms disagreed between rewrites=true and false");
+        assert!(arms_on.iter().any(|(_, hit)| *hit));
+    }
+}
+
+/// A model whose `s` is {1, 2, 3, 4, 5} in each of 300 initial states, enough for machine code
+/// to check the steps,
+/// with the invariant `holds`.
+fn shared_calls(holds: &str) -> Outcome {
+    let source = format!(
+        "struct State {{ s: Set<Int>, w: Int, k: Int }}
+        impl State {{
+            action init() -> State {{
+                any w in 0..300 {{ State {{ s: {{1, 2, 3, 4, 5}}, w: w, k: 0 }} }}
+            }}
+            action next(self) -> State {{ require self.k < 2; Self {{ ..self, k: self.k + 1 }} }}
+            fn g(self, p: Int) -> Int {{ {{ y for y in self.s if y <= p }}.len() }}
+            fn f(self, p: Int) -> Int {{ {{ y for y in self.s if y <= self.g(p) }}.len() }}
+            fn h(self, p: Int) -> Int {{ self.g(p) + self.g(p) + self.f(p) }}
+            fn holds(self) -> Bool {{ self.k < 2 || ({holds}) }}
+        }}
+        model m {{
+            init = State::init; next = State::next; invariants = [State::holds];
+            deadlock = false;
+        }}"
+    );
+    assert_rewrites_agree(&source, "m", 1_000).outcome
+}
+
+#[test]
+fn diff_a_shared_call_keeps_no_value_of_a_call_shared_only_where_it_is_first_used() {
+    // `f(p)` is first used inside `h`, which shares `g(p)` too. The later use of `f(p)`, on
+    // the other branch, may not read the `g(p)` of the element that last went through `h`.
+    let holds = "all p in self.s {
+        if p % 2 == 1 { self.h(p) == 3 * p } else { self.f(p) == p && self.f(p) >= p }
+    }";
+    assert_eq!(shared_calls(holds), Outcome::Ok);
+    // The same, where the stale value would hide the violation.
+    let broken = "all p in self.s {
+        if p % 2 == 1 { self.h(p) == 3 * p } else { self.f(p) == p - 1 && self.f(p) >= p - 1 }
+    }";
+    assert!(matches!(shared_calls(broken), Outcome::InvariantViolated { .. }));
+
+    // In an action, where it would change the next state.
+    let source = "
+        struct State { s: Set<Int> }
+        impl State {
+            action init() -> State { State { s: {1, 2, 3} } }
+            fn rank(self, p: Int) -> Int { { y for y in self.s if y <= p }.len() }
+            fn load(self, p: Int) -> Int { { y for y in self.s if y <= self.rank(p) }.len() }
+            fn busy(self, p: Int) -> Bool {
+                self.rank(p) > 0 && self.rank(p) < 9 && self.load(p) > 0
+            }
+            action next(self) -> State {
+                Self { s: { q for q in self.s
+                    if (q == 1 && self.busy(q)) || (self.load(q) == q && self.load(q) != 9) } }
+            }
+        }
+        model m { init = State::init; next = State::next; }";
+    let r = assert_rewrites_agree(source, "m", 10);
+    assert_eq!((&r.outcome, r.distinct, r.generated), (&Outcome::Ok, 1, 2));
+}
+
+#[test]
+fn diff_a_loop_too_big_to_unroll_leaves_nothing_bound() {
+    // Unrolling `z` goes over budget because of `big`, and is undone. The `y` it bound, and
+    // whose register is used again, may not make `both(x, y)` seem shared by every `y`. That
+    // takes the two copies giving `y` the same register, which they do for some of these sizes.
+    let big: Vec<String> = (5_000..5_420).map(|n| format!("self.z != {n}")).collect();
+    let big = big.join(" && ");
+    for (pad, more) in (1..=6).flat_map(|pad| (0..3).map(move |more| (pad, more))) {
+        let more: String = (0..more).map(|n| format!("&& z + {} != self.z ", 4_000 + n)).collect();
+        let source = format!(
+            "struct State {{ s: Set<Int>, z: Int }}
+            impl State {{
+                action init() -> State {{ State {{ s: {{1, 2, 3, 4, 5}}, z: 0 }} }}
+                action next(self) -> State {{ self }}
+                fn both(self, p: Int, q: Int) -> Int {{ {{ v for v in self.s if v <= p + q }}.len() }}
+                fn big(self, k: Int) -> Bool {{ {big} && k < 100 }}
+                fn holds(self) -> Bool {{
+                    all z in {{0, 1}} {{ all x in self.s {{
+                        (all w in 0..(z + {pad}) {{ self.z != w + 1000 }})
+                        && (if z == 0 {{ self.z != -5 }} else {{ self.z != 2000 }}) {more}
+                        && (all y in self.s {{
+                            self.both(x, y) == (if x + y > 5 {{ 5 }} else {{ x + y }})
+                            && self.both(x, y) <= 5
+                        }})
+                        && self.big(x)
+                    }} }}
+                }}
+            }}
+            model m {{ init = State::init; next = State::next; invariants = [State::holds]; }}"
+        );
+        assert_eq!(assert_rewrites_agree(&source, "m", 10).outcome, Outcome::Ok, "{pad} {more}");
+    }
+}
+
+#[test]
+fn diff_nested_constant_loops_over_nothing_answer_as_loops_do() {
+    // Five loops of 16 around an empty one are too many copies to unroll, though none of them
+    // would make an instruction.
+    let run = |holds: &str| {
+        let source = format!(
+            "struct State {{ z: Int, done: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ z: 0, done: false }} }}
+                action next(self) -> State {{ Self {{ ..self, done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || ({holds}) }}
+            }}
+            model m {{ init = State::init; next = State::next; invariants = [State::holds]; }}"
+        );
+        assert_rewrites_agree(&source, "m", 10).outcome
+    };
+    let nest = "v0 in 0..16, v1 in 0..16, v2 in 0..16, v3 in 0..16, v4 in 0..16";
+    assert_eq!(
+        run(&format!("self.z == 0 || all {nest}, k in 0..0 {{ self.z != k }}")),
+        Outcome::Ok
+    );
+    // A domain that fails before the empty one still does, whether or not the loops around it
+    // are unrolled, and one after it is never reached.
+    for holds in [
+        format!("all w in 0..(1 / self.z), {nest}, k in 0..0 {{ self.z != k }}"),
+        format!("all {nest}, w in 0..(1 / self.z), k in 0..0 {{ self.z != k }}"),
+        "all v in 0..16, w in 0..(1 / self.z), k in 0..0 { self.z != k }".to_string(),
+    ] {
+        let outcome = run(&holds);
+        assert!(
+            matches!(&outcome, Outcome::Error { message, .. } if message.contains("division by zero")),
+            "{holds}: {outcome:?}"
+        );
+    }
+    let after = "all v in 0..16, k in 0..0, w in 0..(1 / self.z) { self.z != k }";
+    assert_eq!(run(after), Outcome::Ok);
+}

@@ -234,3 +234,78 @@ model m { init = S::init; next = S::next; invariants = [S::ok]; deadlock = false
     assert_eq!(check_both(&p_ok).outcome, Outcome::Ok);
     assert_eq!(spock_engine::check_arms(&p_ok, &opts).0.outcome, Outcome::Ok);
 }
+
+/// `s` is {1, 2, 3, 4, 5} and `z` 0 in the state after the first step, where the invariant is
+/// `holds`: initial states are checked by the VM, whatever the backend.
+/// `upto(self, p)` is how many elements of `s` are at most `p`: `p`, for each of them.
+fn repeated(holds: &str) -> Outcome {
+    let source = format!(
+        "struct State {{ s: Set<Int>, z: Int, done: Bool }}
+        impl State {{
+            action init() -> State {{ State {{ s: {{1, 2, 3, 4, 5}}, z: 0, done: false }} }}
+            action next(self) -> State {{ Self {{ ..self, done: true }} }}
+            fn upto(self, p: Int) -> Int {{ {{ y for y in self.s if y <= p }}.len() }}
+            fn both(self, p: (Int, Int)) -> Int {{ {{ y for y in self.s if y <= p.0 + p.1 }}.len() }}
+            fn quotients(self, p: Int) -> Int {{ {{ y for y in self.s if 10 / (p - 2) != y }}.len() }}
+            fn holds(self) -> Bool {{ !self.done || ({holds}) }}
+        }}
+        model m {{ init = State::init; next = State::next; invariants = [State::holds]; }}"
+    );
+    check_both(&load(&source, "m")).outcome
+}
+
+#[test]
+fn a_repeated_call_is_computed_once_per_binding() {
+    // Neither use comes before the other on every path, and each element has a value of its
+    // own: one kept from the element before would be wrong.
+    for holds in [
+        "all p in self.s { (p % 2 == 0 && self.upto(p) == p) || (p % 2 == 1 && self.upto(p) == p) }",
+        "{ p -> if p > 2 { self.upto(p) } else { self.upto(p) + 0 } for p in self.s } == { p -> p for p in self.s }",
+        "{ self.upto(p) * 10 for p in self.s if self.upto(p) > 3 } == {40, 50}",
+        // Bound by a `let`, whose value changes with the loop.
+        "all p in self.s { let q = p - 1; self.upto(q) == q && self.upto(q) != p }",
+        // By two loops, of which only the inner one goes on.
+        "all p in self.s, q in self.s {
+            p + q > 5 || (self.both((p, q)) == p + q && self.both((p, q)) != 0)
+        }",
+        // Not the same call: its arguments differ, or are in the other order.
+        "all p in self.s, q in self.s { self.both((p, 0)) == p && self.both((q, 0)) == q }",
+        "self.upto(1) == 1 && self.upto(2) == 2 && self.upto(1) == 1",
+        // One loop unrolled, one not.
+        "all p in {1, 2, 3} { self.upto(p) == p && self.upto(p) < 4 }",
+        "all p in 0..40 { self.upto(p) == (if p > 5 { 5 } else { p }) && self.upto(p) <= 5 }",
+    ] {
+        assert_eq!(repeated(holds), Outcome::Ok, "{holds}");
+    }
+}
+
+#[test]
+fn a_repeated_call_that_fails_is_reported_only_where_its_reached() {
+    // `quotients(2)` divides by zero.
+    for holds in [
+        "all p in self.s { p == 2 || (self.quotients(p) >= 0 && self.quotients(p) <= 5) }",
+        "all p in {1, 2, 3} { p == 2 || (self.quotients(p) >= 0 && self.quotients(p) <= 5) }",
+        "self.z == 0 || self.quotients(self.z + 2) == self.quotients(self.z + 2)",
+        "all p in self.s { if p < 2 { self.quotients(p) >= 0 } else { p < 9 || self.quotients(p) > 0 } }",
+    ] {
+        assert_eq!(repeated(holds), Outcome::Ok, "{holds}");
+    }
+    let error = |holds: &str| match repeated(holds) {
+        Outcome::Error { message, .. } => message,
+        outcome => panic!("{holds}: not an error: {outcome:?}"),
+    };
+    assert_eq!(
+        error("all p in self.s { self.quotients(p) >= 0 && self.quotients(p) <= 5 }"),
+        "evaluating State::holds: division by zero"
+    );
+    // What comes before the first use fails first.
+    assert_eq!(
+        error(
+            "all p in self.s {
+                p == 1 || ({ y for y in self.s if y > 9 }.min() == 0
+                    && self.quotients(p) == self.quotients(p))
+            }"
+        ),
+        "evaluating State::holds: min of an empty set"
+    );
+}
