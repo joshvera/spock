@@ -1178,7 +1178,8 @@ mod tests {
     /// invariant is `holds`.
     fn iterators_and_elements(holds: &str) -> (u32, usize) {
         let source = format!(
-            "struct State {{ z: Int }}
+            "fn zero(n: Int) -> Int {{ if n == 0 {{ 0 }} else {{ zero(n - 1) }} }}
+            struct State {{ z: Int }}
             impl State {{
                 action init() -> State {{ State {{ z: 0 }} }}
                 action next(self) -> State {{ self }}
@@ -1207,11 +1208,25 @@ mod tests {
             assert!(iters <= 6, "{domain}: {iters} iterators");
             assert!((1..=super::UNROLL_WORK).contains(&elements), "{domain}: {elements} elements");
         }
+        // Nor does working out a bound by a recursive call, which compiles a function of its
+        // own for each copy, give the budget back.
+        for bound in ["zero(0)", "zero(v0)"] {
+            let binders: Vec<String> = (0..4).map(|i| format!("v{i} in 0..16")).collect();
+            let holds = format!(
+                "self.z == 0 || all {}, k in 0..{bound} {{ self.z != k }}",
+                binders.join(", ")
+            );
+            let (iters, elements) = iterators_and_elements(&holds);
+            assert!(iters <= 5, "{bound}: {iters} iterators");
+            assert!((1..=super::UNROLL_WORK).contains(&elements), "{bound}: {elements} elements");
+        }
         // Within budget they are gone, and take no iterators.
-        for (domain, copies) in [("0..16", 16), ("(0..16) - {3}", 15)] {
+        for (domain, bound, copies) in
+            [("0..16", "0", 16), ("(0..16) - {3}", "0", 15), ("0..16", "zero(0)", 16)]
+        {
             let holds =
-                format!("self.z == 0 || all i in {domain}, k in 0..0 {{ self.z != k + i }}");
-            assert_eq!(iterators_and_elements(&holds), (0, copies), "{domain}");
+                format!("self.z == 0 || all i in {domain}, k in 0..{bound} {{ self.z != k + i }}");
+            assert_eq!(iterators_and_elements(&holds), (0, copies), "{domain}, 0..{bound}");
         }
     }
 }

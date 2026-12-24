@@ -1554,7 +1554,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let p = self.p;
         let prev_in_fn = std::mem::replace(&mut self.in_fn, true);
         while let Some(f) = self.pending.pop() {
-            self.start_unrolling();
+            // A constant worked out while a loop is unrolled spends that entry's budget, and
+            // unrolls nothing itself.
+            if !self.in_const {
+                self.start_unrolling();
+            }
             let func = &p.fns[f.index()];
             let index = self.fns[&f] as usize;
             let (regs, iters, builders) = (self.code.regs, self.code.iters, self.code.builders);
