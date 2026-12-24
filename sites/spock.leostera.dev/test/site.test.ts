@@ -205,7 +205,7 @@ describe('spock.leostera.dev worker', () => {
     expect(idx?.headers.get('content-security-policy')).toContain("default-src 'none'");
     const idxHtml = await idx!.text();
     expect(idxHtml).toContain('<h1 id="changelog-title">Changelog</h1>');
-    for (const slug of ['v0.18', 'v0.17', 'v0.16', 'v0.15', 'v0.14', 'v0.13']) {
+    for (const slug of ['v0.20', 'v0.19', 'v0.18', 'v0.17', 'v0.16', 'v0.15', 'v0.14', 'v0.13']) {
       expect(idxHtml).toContain(`id="${slug}"`);
       expect(idxHtml).toContain(`href="/changelog/${slug}"`);
       const postRes = handle(new Request(`https://spock.leostera.dev/changelog/${slug}`));
@@ -217,6 +217,55 @@ describe('spock.leostera.dev worker', () => {
       expect(handle(new Request(`https://spock.leostera.dev/changelog/${slug}/`))?.status).toBe(301);
       expect(handle(new Request(`https://spock.leostera.dev/changelog/${slug}.0`))?.status).toBe(301);
     }
+
+    const v20Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.20'))!.text();
+    expect(v20Html).toContain('<h1 id="post-title">What if both sides break their promises?</h1>');
+    expect(idxHtml).toContain('Catch the moment your client and server both break their promises');
+    expect(v20Html).not.toContain('\u0000SLOT');
+    expect(v20Html).not.toContain('TLC refuses');
+    expect(v20Html).not.toContain('choice.spock --model refinement --symbolic');
+    for (const needle of [
+      'RFD0027',
+      'guarantees',
+      'exists_var',
+      'forall_var',
+      'after(',
+      'hiding',
+      '74 Lean 4 theorems',
+      'TypedTLA/TemporalOps.lean',
+      'promises.spock --model implication',
+      'promises.spock --model contract',
+      'choice.spock --model refinement',
+      'choice.spock --model hidden_changes',
+      'finite, enumerable domains',
+      'but not <code>exists_var</code> or <code>refines ... hiding</code>',
+      'not an unbounded proof',
+      'clauses unchecked',
+      'Use the explicit checker for that refinement',
+      'Josh Vera',
+      'https://github.com/joshvera',
+      '#81–#89',
+      'i64::MIN',
+      'TypeOK',
+    ]) expect(v20Html).toContain(needle);
+
+    const v19Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.19'))!.text();
+    for (const needle of [
+      'CDCL(T)',
+      'proof certificates',
+      'Metal GPU LTL liveness engine',
+      '46 Lean 4 theorems',
+      '--auto-symmetry',
+      'RFD0026',
+      'spock upgrade',
+      '--max-hidden',
+      '--require-terminal',
+      '--observe-fields',
+      'bunkerd',
+      'TraceSession',
+    ]) expect(v19Html).toContain(needle);
+    expect(v19Html.toLowerCase()).not.toContain('spock cloud');
+    expect(v19Html.toLowerCase()).not.toContain('p2p mesh');
 
     const v16Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.16'))!.text();
     expect(v16Html).toContain(
@@ -325,6 +374,25 @@ describe('spock.leostera.dev worker', () => {
     }
     expect(handle(new Request('https://spock.leostera.dev/compare/tlaplus'))?.status).toBe(301);
     expect(handle(new Request('https://spock.leostera.dev/compare/tlc'))?.status).toBe(301);
+
+    const tlaHtml = await handle(new Request('https://spock.leostera.dev/compare/tla'))!.text();
+    for (const needle of [
+      'guarantees',
+      '-+-&gt;',
+      'exists_var',
+      'forall_var',
+      'refines ... hiding',
+      'Apalache',
+      'WarpSpec',
+      'Everystate',
+      '74 Lean 4 theorems',
+      'TemporalOps.lean',
+    ]) expect(tlaHtml).toContain(needle);
+
+    const quintHtml = await handle(new Request('https://spock.leostera.dev/compare/quint'))!.text();
+    for (const needle of ['guarantees', 'exists_var', 'forall_var', '74 theorems', 'TemporalOps.lean']) {
+      expect(quintHtml).toContain(needle);
+    }
   });
 
   test('serves /research with strict CSP, companion papers, BibTeX, and Lean 4 index', async () => {
@@ -353,6 +421,12 @@ describe('spock.leostera.dev worker', () => {
     for (const token of [
       'wrapping_add',
       'weakly_fair',
+      'guarantees',
+      'exists_var',
+      'forall_var',
+      'hiding',
+      'TemporalOps.lean',
+      '74 theorems',
       'once',
       'within',
       'possibly',
@@ -369,6 +443,7 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('class="feat-section is-reversed" id="actions"');
     expect(html).toContain('<span class="feat-num">01</span>');
     expect(html).toContain('<span class="feat-num">10</span>');
+    expect(html).toContain('<span class="feat-num">11</span>');
     expect(handle(new Request('https://spock.leostera.dev/features/'))?.status).toBe(301);
     expect(handle(new Request('https://spock.leostera.dev/features', { method: 'POST' }))?.status).toBe(405);
   });
@@ -378,10 +453,10 @@ describe('spock.leostera.dev worker', () => {
     const repo = 'https://github.com/leostera/spock';
     const html = await handle(new Request(`${origin}/features`))!.text();
     const guide = await handle(new Request(`${origin}/install.md`))!.text();
-    expect(html).toContain('Spock 0.18.0 CLI');
-    expect(guide).toContain('## Examples from Spock 0.18.0');
-    expect(html).toContain(`href="${repo}/tree/v0.18.0/examples"`);
-    expect(guide).toContain(`${repo}/tree/v0.18.0/examples`);
+    expect(html).toContain('Spock 0.20.0 CLI');
+    expect(guide).toContain('## Examples from Spock 0.20.0');
+    expect(html).toContain(`href="${repo}/tree/v0.20.0/examples"`);
+    expect(guide).toContain(`${repo}/tree/v0.20.0/examples`);
 
     for (const [file, chapter] of [
       ['recovery_routes.spock', 'paths-and-deadlines'],
@@ -390,7 +465,7 @@ describe('spock.leostera.dev worker', () => {
       ['retry_delivery.spock', 'chance-and-schedulers'],
       ['sequence_window.spock', 'machine-arithmetic'],
     ] as const) {
-      const source = `${repo}/blob/v0.18.0/examples/${file}`;
+      const source = `${repo}/blob/v0.20.0/examples/${file}`;
       expect(html).toContain(`href="${source}"`);
       expect(guide).toContain(source);
       expect(readFileSync(resolve(import.meta.dir, '../../../examples', file), 'utf8').trim()).not.toBe('');
@@ -409,7 +484,7 @@ describe('spock.leostera.dev worker', () => {
   });
 
   test('all pages share consistent shell, prose column width, strict CSP, and defined CSS tokens', async () => {
-    const pages = ['/', '/learn', '/features', '/research', '/benchmarks', '/benchmarks/arena-158-auto', '/compare', '/changelog', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16'];
+    const pages = ['/', '/learn', '/features', '/research', '/benchmarks', '/benchmarks/arena-158-auto', '/compare', '/changelog', '/changelog/v0.20', '/changelog/v0.19', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16'];
     for (const path of pages) {
       const res = handle(new Request(`https://spock.leostera.dev${path}`));
       expect(res?.status).toBe(200);
@@ -417,11 +492,11 @@ describe('spock.leostera.dev worker', () => {
       const html = await res!.text();
       expect(html).toContain('media="(prefers-color-scheme: dark)"');
       expect(html).toContain('href="/fonts/bricolage.woff2"');
-      expect(html).toContain('href="/changelog/v0.18"');
+      expect(html).toContain('href="/changelog/v0.20"');
       expect(html).toContain('href="/changelog"');
       expect(html).not.toMatch(/ style=/);
     }
-    for (const prosePath of ['/research', '/changelog', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16']) {
+    for (const prosePath of ['/research', '/changelog', '/changelog/v0.20', '/changelog/v0.19', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16']) {
       const html = await handle(new Request(`https://spock.leostera.dev${prosePath}`))!.text();
       expect(html).toContain('class="container col-prose"');
     }
@@ -452,6 +527,8 @@ describe('spock.leostera.dev worker', () => {
       ['/compare/tla', ['<span class="k">VARIABLES</span>', '<span class="b">\\in</span>', '<span class="k">action</span>', '<span class="t">RMState</span>']],
       ['/compare/quint', ['<span class="k">action</span>', '<span class="t">Set</span>', '<span class="f">tmCommit</span>']],
       ['/compare/lemmascript', ['<span class="b">//@</span>', '<span class="k">requires</span>', '<span class="k">function</span>', '<span class="k">invariant</span>']],
+      ['/changelog/v0.20', ['<span class="f">guarantees</span>', '<span class="f">after</span>', '<span class="b">always</span>', '<span class="k">via</span>']],
+      ['/changelog/v0.19', ['<span class="k">actor</span>', '<span class="k">receive</span>', '<span class="k">send_all</span>']],
       ['/changelog/v0.17', ['<span class="k">struct</span>', '<span class="g">#', '<span class="t">Rational</span>']],
       ['/book/2-forks-in-the-road', ['<span class="k">action</span>', '<span class="k">require</span>', '<span class="t">DeskLamp</span>', '<span class="n">0</span>']],
     ];

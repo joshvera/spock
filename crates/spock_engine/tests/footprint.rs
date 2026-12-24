@@ -1,4 +1,4 @@
-//! The footprints of action instances (RFD0027): which slots each may read and write, which of
+//! The footprints of action instances (RFD0028): which slots each may read and write, which of
 //! them are independent, and which models are declined. The answers on whole ports are checked
 //! against the engine in `src/footprint/tests.rs`.
 

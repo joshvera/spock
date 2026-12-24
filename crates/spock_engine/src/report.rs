@@ -42,7 +42,7 @@ pub struct Options {
     /// comprehension fusion, hoisting, memoization, constant folding, etc.).
     /// Defaults to `true`, or `false` when `SPOCK_NO_REWRITES` is set to a non-zero value.
     pub rewrites: bool,
-    /// Skip successors that a search is known to find elsewhere (sleep sets, RFD0027). The report
+    /// Skip successors that a search is known to find elsewhere (sleep sets, RFD0028). The report
     /// is the same but for its time. Defaults to `true`, or `false` when `SPOCK_NO_SLEEP` is set
     /// to a non-zero value.
     pub sleep: bool,

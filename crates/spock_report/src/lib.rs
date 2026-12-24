@@ -216,6 +216,9 @@ pub fn check(sources: &Sources, report: &Report) -> String {
                     spock_ir::Temporal::Branch(_)
                         | spock_ir::Temporal::Past(_)
                         | spock_ir::Temporal::Probability(..)
+                        | spock_ir::Temporal::Guarantees(..)
+                        | spock_ir::Temporal::ExistsVar { .. }
+                        | spock_ir::Temporal::ForallVar { .. }
                 )
             })
         }) {

@@ -1,4 +1,4 @@
-//! Sleep sets for the breadth-first search (RFD0027): which action instances each frontier state
+//! Sleep sets for the breadth-first search (RFD0028): which action instances each frontier state
 //! can skip, because their successors are found from states before it.
 //!
 //! A state's mask is worked out at the level's barrier, from its final mark: the least position
@@ -90,7 +90,7 @@ pub(crate) struct Probe {
     pub skipped: std::sync::Mutex<Option<u64>>,
 }
 
-/// A mistake a search could make (RFD0027's negative controls).
+/// A mistake a search could make (RFD0028's negative controls).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {

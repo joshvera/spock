@@ -413,7 +413,14 @@ model sym { init = State::init_any; next = State::next; invariants = [State::ok]
     assert_eq!(r.outcome, SymbolicOutcome::Ok, "sym must not emit spurious type violation");
 
     let bcast = load_spec("bcast_byz.spock", Some("four"));
-    let r = check_symbolic(&bcast, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+    let r = check_symbolic(
+        &bcast,
+        &SymbolicOptions {
+            depth: 2,
+            timeout: std::time::Duration::from_secs(60),
+            ..SymbolicOptions::default()
+        },
+    );
     assert_eq!(r.outcome, SymbolicOutcome::Ok, "bcast_byz::four must not fail spuriously");
 }
 

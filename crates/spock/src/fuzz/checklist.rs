@@ -456,6 +456,11 @@ impl SemanticChecklist {
                 self.walk_temporal(a);
                 self.walk_temporal(b);
             }
+            Temporal::Guarantees(a, b) => {
+                self.temporal.insert("LTL::Guarantees");
+                self.walk_temporal(a);
+                self.walk_temporal(b);
+            }
             Temporal::All(_, _, inner) => {
                 self.temporal.insert("LTL::All");
                 self.walk_temporal(inner);
@@ -463,6 +468,14 @@ impl SemanticChecklist {
             Temporal::Any(_, _, inner) => {
                 self.temporal.insert("LTL::Any");
                 self.walk_temporal(inner);
+            }
+            Temporal::ExistsVar { body, .. } => {
+                self.temporal.insert("LTL::ExistsVar");
+                self.walk_temporal(body);
+            }
+            Temporal::ForallVar { body, .. } => {
+                self.temporal.insert("LTL::ForallVar");
+                self.walk_temporal(body);
             }
             Temporal::Branch(bf) => self.walk_branch(bf),
             Temporal::Past(pf) => self.walk_past(pf),

@@ -29,6 +29,7 @@ import TypedTLA.ClosuresTry
 import TypedTLA.CoverageTransforms
 import TypedTLA.GpuLowering
 import TypedTLA.TypeDirectedOpts
+import TypedTLA.TemporalOps
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -335,3 +336,68 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.symmetry_reach_equivariant
 #print axioms TypedTLA.symmetry_quotient_safety_iff
 #print axioms TypedTLA.symmetry_breaking_counterexample
+-- v0.20: Temporal Quantification (`\EE`, `\AA`) & While-Plus (`-+->` / `guarantees`, RFD0027)
+#print axioms TypedTLA.stutterEquiv_iff_canon_eq
+#print axioms TypedTLA.safetyClosure_extensive
+#print axioms TypedTLA.safetyClosure_idempotent
+#print axioms TypedTLA.guarantees_isSafety
+#print axioms TypedTLA.guarantees_eq_closures
+#print axioms TypedTLA.guarantees_implies_closure_imp
+#print axioms TypedTLA.guarantees_composition
+#print axioms TypedTLA.guarantees_stutter_invariant
+#print axioms TypedTLA.safetySpec_with_inv_iff
+#print axioms TypedTLA.safetySpec_isSafety
+#print axioms TypedTLA.envOk_stutter_step
+#print axioms TypedTLA.safety_guarantees_iff_monitor
+#print axioms TypedTLA.safety_guarantees_iff_monitor_nonempty
+#print axioms TypedTLA.guarantees_strict_vs_imp_witness
+#print axioms TypedTLA.existsVar_stutter_invariant
+#print axioms TypedTLA.forallVar_stutter_invariant
+#print axioms TypedTLA.forallVar_iff_neg_existsVar_neg
+#print axioms TypedTLA.konig_lemma
+#print axioms TypedTLA.safety_existsVarSync_iff_beliefSync_nonempty
+#print axioms TypedTLA.beliefStep_stutter_idempotent
+#print axioms TypedTLA.beliefAt_stutterRefines
+#print axioms TypedTLA.safety_existsVar_iff_belief_nonempty
+#print axioms TypedTLA.prophecy_existsVar_witness
+#print axioms TypedTLA.forallVar_iff_product
+#print axioms TypedTLA.forallVarSync_iff_product
+-- v0.20 Phase 2: General LTL `guarantees`, NBA Projection, Live Pruning, Degeneralization,
+-- Miyano–Hayashi Weak Complementation, and Kupferman–Vardi Rank-Based Complementation
+#print axioms TypedTLA.predCard_mono
+#print axioms TypedTLA.predCard_strict_lt
+#print axioms TypedTLA.predCard_eq_zero_iff
+#print axioms TypedTLA.GraphReach.trans
+#print axioms TypedTLA.GraphReachPlus.toReach
+#print axioms TypedTLA.GraphReachPlus.trans_reach
+#print axioms TypedTLA.GraphReach.trans_plus
+#print axioms TypedTLA.SameScc.refl
+#print axioms TypedTLA.SameScc.symm
+#print axioms TypedTLA.SameScc.trans
+#print axioms TypedTLA.run_eventually_in_scc
+#print axioms TypedTLA.nba_isLive_iff_canReachAccCycle
+#print axioms TypedTLA.live_prune_preserves_language
+#print axioms TypedTLA.gba_live_prune_preserves_language
+#print axioms TypedTLA.tnba_live_prune_preserves_language
+#print axioms TypedTLA.gba_degen_preserves_language
+#print axioms TypedTLA.gba_scc_degen_preserves_language
+#print axioms TypedTLA.prefixSubset_iff_finiteRun
+#print axioms TypedTLA.safetyClosureAut_liveSubset_iff
+#print axioms TypedTLA.safetyClosureAut_prefix_iff
+#print axioms TypedTLA.safetyClosureAut_accepts_iff
+#print axioms TypedTLA.guarantees_general_ltl_iff
+#print axioms TypedTLA.guarantees_general_ltl_bfs_iff
+#print axioms TypedTLA.guarantees_implies_imp_of_safety
+#print axioms TypedTLA.guarantees_liveness_decomp_iff
+#print axioms TypedTLA.stutterEquiv_common_refinement
+#print axioms TypedTLA.projNba_accepts_iff_stutterRefines_witness
+#print axioms TypedTLA.projNba_accepts_iff_exists_witness
+#print axioms TypedTLA.miyano_hayashi_weak_complement_iff
+#print axioms TypedTLA.kv_ranking_sound
+#print axioms TypedTLA.kv_ranking_breakpoint_iff
+#print axioms TypedTLA.all_out_acc_even_rank_sound
+#print axioms TypedTLA.all_out_acc_even_rank_iff
+#print axioms TypedTLA.kv_ranking_complete_tight
+#print axioms TypedTLA.kv_ranking_complete_cyclic_scc
+#print axioms TypedTLA.kv_ranking_complete_nonAcc
+#print axioms TypedTLA.kv_ranking_complete

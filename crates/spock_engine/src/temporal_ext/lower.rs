@@ -1,0 +1,845 @@
+//! Lowering for `Temporal::Guarantees`, `Temporal::ExistsVar`, and `Temporal::ForallVar`
+//! (RFD0027 Phase 1 and Phase 2).
+
+use std::collections::{HashMap, HashSet};
+
+use spock_ir::{
+    BinOp, Domain, Expr, ExprKind, FnId, Function, Local, LocalId, Program, Property, Temporal, Ty,
+    Type, TypeDefKind, TypeId,
+};
+
+use crate::{
+    properties::{self, Formula, Level},
+    rt::Error,
+};
+
+/// A single temporal variable binder (`pre` = current value, `post` = next value, `domain` = `Set<T>`).
+#[derive(Debug, Clone)]
+pub(crate) struct TemporalBinder {
+    pub pre: LocalId,
+    pub post: LocalId,
+    pub domain: FnId,
+}
+
+/// A decomposed safety specification `Init(s) && always(Inv(s)) && always(Step(s, s'))`.
+/// Predicates take `1 + property.locals.len()` (for `init`/`inv`) or `2 + property.locals.len()`
+/// (for `step`) arguments.
+#[derive(Debug, Clone)]
+pub(crate) struct SafetySpecFns {
+    pub init: Option<FnId>,
+    pub inv: Option<FnId>,
+    pub step: Option<FnId>,
+    /// Whether `init`/`inv` transitively reads `self: State`.
+    pub init_reads_state: bool,
+    /// Whether `init`/`inv` is syntactically unsatisfiable (`false` or `P && !P`).
+    pub init_const_false: bool,
+    /// Optional 0-state `exists s: State { init(s) && inv(s) }` check for small finite `State`.
+    pub init_sat: Option<FnId>,
+}
+
+/// Body of a `forall_var` quantifier (evaluated on the `S x T` product graph).
+#[derive(Debug)]
+pub(crate) enum ForallBody {
+    Safety(SafetySpecFns),
+    Ltl(Formula),
+    GuaranteesSafety { lhs: SafetySpecFns, rhs: SafetySpecFns },
+    GuaranteesLtl { lhs: Formula, rhs: Formula, state_reads: HashMap<FnId, bool> },
+    ExistsVarSafety { binders: Vec<TemporalBinder>, spec: SafetySpecFns },
+    ExistsVarLtl { binders: Vec<TemporalBinder>, body: Formula },
+}
+
+/// Lowered form of one extended temporal property part.
+#[derive(Debug)]
+pub(crate) enum ExtKind {
+    GuaranteesSafety { lhs: SafetySpecFns, rhs: SafetySpecFns },
+    GuaranteesLtl { lhs: Formula, rhs: Formula, state_reads: HashMap<FnId, bool> },
+    ExistsVarSafety { binders: Vec<TemporalBinder>, spec: SafetySpecFns },
+    ExistsVarLtl { binders: Vec<TemporalBinder>, body: Formula },
+    ForallVar { binders: Vec<TemporalBinder>, body: Box<ForallBody> },
+}
+
+/// One lowered extended temporal property part, possibly under outer rigid `all` binders.
+#[derive(Debug)]
+pub(crate) struct ExtProperty {
+    pub name: String,
+    pub locals: usize,
+    pub outer_binders: Vec<(LocalId, FnId)>,
+    pub kind: ExtKind,
+}
+
+/// All extended temporal properties lowered for a model.
+#[derive(Default, Debug)]
+pub(crate) struct Properties {
+    pub items: Vec<ExtProperty>,
+    /// All synthesized functions to compile: `(FnId, state_params, extra_params)`.
+    pub fns: Vec<(FnId, usize, usize)>,
+    /// Distinct property names handled here, in declaration order.
+    pub names: Vec<String>,
+}
+
+impl Properties {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub(crate) fn add_part(
+        &mut self,
+        program: &mut Program,
+        property: &Property,
+        outer_binders: &[(LocalId, &Domain)],
+        formula: &Temporal,
+        has_model_fairness: bool,
+    ) -> Result<(), Error> {
+        let mut compiled_outer = Vec::with_capacity(outer_binders.len());
+        for &(local, domain) in outer_binders {
+            let f = add_domain_fn(program, property, domain, &mut self.fns);
+            compiled_outer.push((local, f));
+        }
+        let normalized = normalize_ext(formula);
+        let kind =
+            lower_ext_kind(program, property, &normalized, has_model_fairness, &mut self.fns)?;
+        self.items.push(ExtProperty {
+            name: property.name.clone(),
+            locals: property.locals.len(),
+            outer_binders: compiled_outer,
+            kind,
+        });
+        if !self.names.contains(&property.name) {
+            self.names.push(property.name.clone());
+        }
+        Ok(())
+    }
+}
+
+/// Pushes negations past `ExistsVar`/`ForallVar` (De Morgan duality) and strips double negations.
+fn normalize_ext(formula: &Temporal) -> Temporal {
+    match formula {
+        Temporal::Not(inner) => match inner.as_ref() {
+            Temporal::Not(p) => normalize_ext(p),
+            Temporal::ExistsVar { pre, post, domain, body } => Temporal::ForallVar {
+                pre: *pre,
+                post: *post,
+                domain: domain.clone(),
+                body: Box::new(normalize_ext(&Temporal::Not(body.clone()))),
+            },
+            Temporal::ForallVar { pre, post, domain, body } => Temporal::ExistsVar {
+                pre: *pre,
+                post: *post,
+                domain: domain.clone(),
+                body: Box::new(normalize_ext(&Temporal::Not(body.clone()))),
+            },
+            _ => formula.clone(),
+        },
+        Temporal::ExistsVar { pre, post, domain, body } => Temporal::ExistsVar {
+            pre: *pre,
+            post: *post,
+            domain: domain.clone(),
+            body: Box::new(normalize_ext(body)),
+        },
+        Temporal::ForallVar { pre, post, domain, body } => Temporal::ForallVar {
+            pre: *pre,
+            post: *post,
+            domain: domain.clone(),
+            body: Box::new(normalize_ext(body)),
+        },
+        Temporal::Guarantees(lhs, rhs) => {
+            Temporal::Guarantees(Box::new(normalize_ext(lhs)), Box::new(normalize_ext(rhs)))
+        }
+        _ => formula.clone(),
+    }
+}
+
+/// Peels nested `ExistsVar` binders (including prenexing `ExistsVar` across `And`, which is
+/// exact because `Program::validate` forbids binder shadowing and temporal formulas are
+/// stuttering-invariant).
+fn peel_exists_vars(
+    formula: &Temporal,
+    out_binders: &mut Vec<(LocalId, LocalId, Domain)>,
+) -> Temporal {
+    match formula {
+        Temporal::ExistsVar { pre, post, domain, body } => {
+            out_binders.push((*pre, *post, domain.clone()));
+            peel_exists_vars(body, out_binders)
+        }
+        Temporal::And(ps) => {
+            let mut stripped = Vec::with_capacity(ps.len());
+            for p in ps {
+                stripped.push(peel_exists_vars(p, out_binders));
+            }
+            Temporal::And(stripped)
+        }
+        _ => formula.clone(),
+    }
+}
+
+/// Peels nested `ForallVar` binders.
+fn peel_forall_vars(
+    formula: &Temporal,
+    out_binders: &mut Vec<(LocalId, LocalId, Domain)>,
+) -> Temporal {
+    match formula {
+        Temporal::ForallVar { pre, post, domain, body } => {
+            out_binders.push((*pre, *post, domain.clone()));
+            peel_forall_vars(body, out_binders)
+        }
+        _ => formula.clone(),
+    }
+}
+
+fn lower_ext_kind(
+    program: &mut Program,
+    property: &Property,
+    formula: &Temporal,
+    has_model_fairness: bool,
+    fns: &mut Vec<(FnId, usize, usize)>,
+) -> Result<ExtKind, Error> {
+    match formula {
+        Temporal::Guarantees(lhs, rhs) => {
+            if lhs.contains_temporal_ext() || rhs.contains_temporal_ext() {
+                return Err(Error::new(format!(
+                    "property {}: nesting `guarantees`/`exists_var`/`forall_var` inside `guarantees` operands is not supported",
+                    property.name
+                ))
+                .at(property.span));
+            }
+            if let (Some(lhs_spec), Some(rhs_spec)) =
+                (decompose_safety(lhs), decompose_safety(rhs))
+            {
+                let lhs_fns = compile_safety_spec(program, property, &lhs_spec, true, fns);
+                let rhs_fns = compile_safety_spec(program, property, &rhs_spec, false, fns);
+                Ok(ExtKind::GuaranteesSafety { lhs: lhs_fns, rhs: rhs_fns })
+            } else {
+                let mut state_reads = HashMap::new();
+                let lhs_f = lower_ltl(program, property, lhs, fns, &mut state_reads);
+                let rhs_f = lower_ltl(program, property, rhs, fns, &mut state_reads);
+                Ok(ExtKind::GuaranteesLtl { lhs: lhs_f, rhs: rhs_f, state_reads })
+            }
+        }
+        Temporal::ExistsVar { .. } => {
+            let mut raw_binders = Vec::new();
+            let inner = peel_exists_vars(formula, &mut raw_binders);
+            let inner = normalize_ext(&inner);
+            if inner.contains_temporal_ext() {
+                return Err(Error::new(format!(
+                    "property {}: nesting `guarantees` or `forall_var` inside `exists_var` is not supported",
+                    property.name
+                ))
+                .at(property.span));
+            }
+            let binders = compile_temporal_binders(program, property, &raw_binders, fns);
+            if let Some(spec) = decompose_safety(&inner) {
+                let spec_fns = compile_safety_spec(program, property, &spec, false, fns);
+                Ok(ExtKind::ExistsVarSafety { binders, spec: spec_fns })
+            } else {
+                let mut state_reads = HashMap::new();
+                let body = lower_ltl(program, property, &inner, fns, &mut state_reads);
+                Ok(ExtKind::ExistsVarLtl { binders, body })
+            }
+        }
+        Temporal::ForallVar { .. } => {
+            let mut raw_binders = Vec::new();
+            let inner = peel_forall_vars(formula, &mut raw_binders);
+            let inner = normalize_ext(&inner);
+            let binders = compile_temporal_binders(program, property, &raw_binders, fns);
+            let body = lower_forall_body(
+                program,
+                property,
+                &inner,
+                has_model_fairness,
+                fns,
+            )?;
+            Ok(ExtKind::ForallVar { binders, body: Box::new(body) })
+        }
+        _ => Err(Error::new(format!(
+            "property {}: `guarantees`, `exists_var`, and `forall_var` must appear at the top level (or under `&&`, `all`, or `forall_var`)",
+            property.name
+        ))
+        .at(property.span)),
+    }
+}
+
+fn lower_forall_body(
+    program: &mut Program,
+    property: &Property,
+    formula: &Temporal,
+    has_model_fairness: bool,
+    fns: &mut Vec<(FnId, usize, usize)>,
+) -> Result<ForallBody, Error> {
+    match formula {
+        Temporal::Guarantees(lhs, rhs) => {
+            if lhs.contains_temporal_ext() || rhs.contains_temporal_ext() {
+                return Err(Error::new(format!(
+                    "property {}: nesting extended temporal operators inside `guarantees` operands is not supported",
+                    property.name
+                ))
+                .at(property.span));
+            }
+            if let (Some(lhs_spec), Some(rhs_spec)) = (decompose_safety(lhs), decompose_safety(rhs))
+            {
+                let lhs_fns = compile_safety_spec(program, property, &lhs_spec, true, fns);
+                let rhs_fns = compile_safety_spec(program, property, &rhs_spec, false, fns);
+                Ok(ForallBody::GuaranteesSafety { lhs: lhs_fns, rhs: rhs_fns })
+            } else {
+                let mut state_reads = HashMap::new();
+                let lhs_f = lower_ltl(program, property, lhs, fns, &mut state_reads);
+                let rhs_f = lower_ltl(program, property, rhs, fns, &mut state_reads);
+                Ok(ForallBody::GuaranteesLtl { lhs: lhs_f, rhs: rhs_f, state_reads })
+            }
+        }
+        Temporal::ExistsVar { .. } => {
+            let mut raw_binders = Vec::new();
+            let inner = peel_exists_vars(formula, &mut raw_binders);
+            let inner = normalize_ext(&inner);
+            if inner.contains_temporal_ext() {
+                return Err(Error::new(format!(
+                    "property {}: unsupported nested extended temporal operator inside `exists_var`",
+                    property.name
+                ))
+                .at(property.span));
+            }
+            let binders = compile_temporal_binders(program, property, &raw_binders, fns);
+            if let Some(spec) = decompose_safety(&inner) {
+                let spec_fns = compile_safety_spec(program, property, &spec, false, fns);
+                Ok(ForallBody::ExistsVarSafety { binders, spec: spec_fns })
+            } else {
+                let mut state_reads = HashMap::new();
+                let body = lower_ltl(program, property, &inner, fns, &mut state_reads);
+                Ok(ForallBody::ExistsVarLtl { binders, body })
+            }
+        }
+        _ if formula.contains_temporal_ext() => Err(Error::new(format!(
+            "property {}: unsupported nested extended temporal operator inside `forall_var`",
+            property.name
+        ))
+        .at(property.span)),
+        _ => {
+            // Pure safety fast path when model has no fairness; with model fairness, use the
+            // full LTL product checker so fairness is respected on every behavior.
+            if !has_model_fairness && let Some(spec) = decompose_safety(formula) {
+                let spec_fns = compile_safety_spec(program, property, &spec, false, fns);
+                return Ok(ForallBody::Safety(spec_fns));
+            }
+            let mut state_reads = HashMap::new();
+            let ltl = lower_ltl(program, property, formula, fns, &mut state_reads);
+            Ok(ForallBody::Ltl(ltl))
+        }
+    }
+}
+
+fn compile_temporal_binders(
+    program: &mut Program,
+    property: &Property,
+    raw: &[(LocalId, LocalId, Domain)],
+    fns: &mut Vec<(FnId, usize, usize)>,
+) -> Vec<TemporalBinder> {
+    raw.iter()
+        .map(|(pre, post, domain)| {
+            let d_fn = add_domain_fn(program, property, domain, fns);
+            TemporalBinder { pre: *pre, post: *post, domain: d_fn }
+        })
+        .collect()
+}
+
+fn add_domain_fn(
+    program: &mut Program,
+    property: &Property,
+    domain: &Domain,
+    fns: &mut Vec<(FnId, usize, usize)>,
+) -> FnId {
+    let name = format!("{} (a domain)", property.name);
+    let f = properties::domain_function(program, name, &property.locals, domain, property.span);
+    fns.push((f, 0, property.locals.len()));
+    f
+}
+
+/// Decomposed AST parts of a canonical safety spec `Init && always(Inv) && always(Step)`.
+struct RawSafetySpec {
+    inits: Vec<Temporal>,
+    invs: Vec<Temporal>,
+    steps: Vec<Temporal>,
+}
+
+fn decompose_safety(formula: &Temporal) -> Option<RawSafetySpec> {
+    let mut spec = RawSafetySpec { inits: Vec::new(), invs: Vec::new(), steps: Vec::new() };
+    collect_safety(formula, &mut Vec::new(), &mut spec)?;
+    Some(spec)
+}
+
+fn wrap_all(binders: &[(LocalId, Domain)], body: Temporal) -> Temporal {
+    binders
+        .iter()
+        .rev()
+        .fold(body, |acc, (local, domain)| Temporal::All(*local, domain.clone(), Box::new(acc)))
+}
+
+fn collect_safety(
+    formula: &Temporal,
+    binders: &mut Vec<(LocalId, Domain)>,
+    out: &mut RawSafetySpec,
+) -> Option<()> {
+    match formula {
+        Temporal::And(ps) => {
+            for p in ps {
+                collect_safety(p, binders, out)?;
+            }
+            Some(())
+        }
+        Temporal::All(local, domain, body) => {
+            binders.push((*local, domain.clone()));
+            let r = collect_safety(body, binders, out);
+            binders.pop();
+            r
+        }
+        Temporal::Always(inner) => collect_always(inner, binders, out),
+        p => match properties::level_opt(p)? {
+            Level::State => {
+                out.inits.push(wrap_all(binders, p.clone()));
+                Some(())
+            }
+            Level::Step | Level::Temporal => None,
+        },
+    }
+}
+
+fn collect_always(
+    formula: &Temporal,
+    binders: &mut Vec<(LocalId, Domain)>,
+    out: &mut RawSafetySpec,
+) -> Option<()> {
+    match formula {
+        Temporal::And(ps) => {
+            for p in ps {
+                collect_always(p, binders, out)?;
+            }
+            Some(())
+        }
+        Temporal::Always(inner) => collect_always(inner, binders, out),
+        Temporal::All(local, domain, body) => {
+            binders.push((*local, domain.clone()));
+            let r = collect_always(body, binders, out);
+            binders.pop();
+            r
+        }
+        p => match properties::level_opt(p)? {
+            Level::State => {
+                out.invs.push(wrap_all(binders, p.clone()));
+                Some(())
+            }
+            Level::Step => {
+                out.steps.push(wrap_all(binders, p.clone()));
+                Some(())
+            }
+            Level::Temporal => None,
+        },
+    }
+}
+
+fn compile_safety_spec(
+    program: &mut Program,
+    property: &Property,
+    raw: &RawSafetySpec,
+    build_sat_check: bool,
+    fns: &mut Vec<(FnId, usize, usize)>,
+) -> SafetySpecFns {
+    let locals_n = property.locals.len();
+    let compile_conj = |program: &mut Program,
+                        parts: &[Temporal],
+                        states: u32,
+                        fns: &mut Vec<(FnId, usize, usize)>|
+     -> Option<FnId> {
+        if parts.is_empty() {
+            return None;
+        }
+        let combined =
+            if parts.len() == 1 { parts[0].clone() } else { Temporal::And(parts.to_vec()) };
+        let f = properties::function(program, property, &[], &combined, states);
+        program.fns[f.index()].params += locals_n as u32;
+        fns.push((f, states as usize, locals_n));
+        Some(f)
+    };
+
+    let init = compile_conj(program, &raw.inits, 1, fns);
+    let inv = compile_conj(program, &raw.invs, 1, fns);
+    let step = compile_conj(program, &raw.steps, 2, fns);
+
+    let init_reads_state = init.is_some_and(|f| fn_reads_state(program, f))
+        || inv.is_some_and(|f| fn_reads_state(program, f));
+
+    let mut combined_init_parts = raw.inits.clone();
+    combined_init_parts.extend(raw.invs.iter().cloned());
+    let init_const_false = is_syntactic_contradiction(program, &combined_init_parts);
+
+    let init_sat = if build_sat_check
+        && !init_const_false
+        && init_reads_state
+        && (init.is_some() || inv.is_some())
+        && is_small_finite_state(program)
+    {
+        Some(build_exists_state_fn(program, property, init, inv, fns))
+    } else {
+        None
+    };
+
+    SafetySpecFns { init, inv, step, init_reads_state, init_const_false, init_sat }
+}
+
+/// Synthesizes `fn(locals..) -> Bool { exists s: State { init(s, locals..) && inv(s, locals..) } }`
+/// for exact `InitE` satisfiability on small finite `State` types.
+fn build_exists_state_fn(
+    program: &mut Program,
+    property: &Property,
+    init: Option<FnId>,
+    inv: Option<FnId>,
+    fns: &mut Vec<(FnId, usize, usize)>,
+) -> FnId {
+    let span = property.span;
+    let state_ty = program.intern(Type::Def(program.state));
+    let bool_ty = program.intern(Type::Bool);
+    let locals_n = property.locals.len();
+    let mut locals = property.locals.clone();
+    let s_local = LocalId(locals.len() as u32);
+    locals.push(Local { name: "__s".to_owned(), ty: state_ty, span });
+
+    let call = |f: FnId| -> Expr {
+        let mut args = Vec::with_capacity(1 + locals_n);
+        args.push(Expr { kind: ExprKind::Local(s_local), ty: state_ty, span });
+        for (i, l) in property.locals.iter().enumerate() {
+            args.push(Expr { kind: ExprKind::Local(LocalId(i as u32)), ty: l.ty, span });
+        }
+        Expr { kind: ExprKind::Call(f, args), ty: bool_ty, span }
+    };
+
+    let pred = match (init, inv) {
+        (Some(a), Some(b)) => Expr {
+            kind: ExprKind::Binary(BinOp::And, Box::new(call(a)), Box::new(call(b))),
+            ty: bool_ty,
+            span,
+        },
+        (Some(a), None) | (None, Some(a)) => call(a),
+        (None, None) => Expr { kind: ExprKind::Bool(true), ty: bool_ty, span },
+    };
+    let body = Expr {
+        kind: ExprKind::Quant {
+            exists: true,
+            binders: vec![(s_local, Domain::Type(state_ty))],
+            body: Box::new(pred),
+        },
+        ty: bool_ty,
+        span,
+    };
+    program.fns.push(Function {
+        name: format!("{} (env init sat)", property.name),
+        params: locals_n as u32,
+        locals,
+        ret: bool_ty,
+        body,
+        recursive: false,
+        span,
+    });
+    let f = FnId(u32::try_from(program.fns.len() - 1).expect("fewer than 2^32 functions"));
+    fns.push((f, 0, locals_n));
+    f
+}
+
+/// Lowers an ordinary LTL formula (without nested extended ops) into `properties::Formula`,
+/// recording for every state atom whether it reads `self: State`.
+fn lower_ltl(
+    program: &mut Program,
+    property: &Property,
+    formula: &Temporal,
+    fns: &mut Vec<(FnId, usize, usize)>,
+    state_reads: &mut HashMap<FnId, bool>,
+) -> Formula {
+    let mut atoms: Vec<(Temporal, FnId)> = Vec::new();
+    lower_ltl_rec(program, property, formula, fns, &mut atoms, state_reads)
+}
+
+fn lower_ltl_rec(
+    program: &mut Program,
+    property: &Property,
+    formula: &Temporal,
+    fns: &mut Vec<(FnId, usize, usize)>,
+    atoms: &mut Vec<(Temporal, FnId)>,
+    state_reads: &mut HashMap<FnId, bool>,
+) -> Formula {
+    let lvl = properties::level(formula);
+    if lvl != Level::Temporal {
+        let step = lvl == Level::Step;
+        if let Some((_, f)) = atoms.iter().find(|(made, _)| made == formula) {
+            return Formula::Atom { f: *f, step };
+        }
+        let states = if step { 2 } else { 1 };
+        let f = properties::function(program, property, &[], formula, states);
+        program.fns[f.index()].params += property.locals.len() as u32;
+        fns.push((f, states as usize, property.locals.len()));
+        atoms.push((formula.clone(), f));
+        if !step {
+            state_reads.insert(f, fn_reads_state(program, f));
+        }
+        return Formula::Atom { f, step };
+    }
+    let mut go = |p: &Temporal| lower_ltl_rec(program, property, p, fns, atoms, state_reads);
+    match formula {
+        Temporal::Not(p) => Formula::Not(Box::new(go(p))),
+        Temporal::Implies(p, q) => Formula::Implies(Box::new(go(p)), Box::new(go(q))),
+        Temporal::Always(p) => Formula::Always(Box::new(go(p))),
+        Temporal::Eventually(p) => Formula::Eventually(Box::new(go(p))),
+        Temporal::LeadsTo(p, q) => Formula::LeadsTo(Box::new(go(p)), Box::new(go(q))),
+        Temporal::And(ps) => Formula::And(ps.iter().map(go).collect()),
+        Temporal::Or(ps) => Formula::Or(ps.iter().map(go).collect()),
+        Temporal::All(local, domain, body) | Temporal::Any(local, domain, body) => {
+            let exists = matches!(formula, Temporal::Any(..));
+            let domain = add_domain_fn(program, property, domain, fns);
+            let body = Box::new(lower_ltl_rec(program, property, body, fns, atoms, state_reads));
+            Formula::Quant { exists, local: *local, domain, body }
+        }
+        _ => unreachable!("handled by level != Temporal or rejected before lower_ltl"),
+    }
+}
+
+/// Checks whether function `f` transitively reads its parameter `LocalId(0)` (`self: State`).
+pub(crate) fn fn_reads_state(program: &Program, f: FnId) -> bool {
+    let mut visiting = HashSet::new();
+    fn_reads_param(program, f, LocalId(0), &mut visiting)
+}
+
+fn fn_reads_param(
+    program: &Program,
+    f: FnId,
+    param: LocalId,
+    visiting: &mut HashSet<(FnId, LocalId)>,
+) -> bool {
+    if !visiting.insert((f, param)) {
+        return true; // Conservative on recursion.
+    }
+    let result = expr_reads_param(program, &program.fns[f.index()].body, param, visiting);
+    visiting.remove(&(f, param));
+    result
+}
+
+fn expr_reads_param(
+    program: &Program,
+    expr: &Expr,
+    param: LocalId,
+    visiting: &mut HashSet<(FnId, LocalId)>,
+) -> bool {
+    match &expr.kind {
+        ExprKind::Local(l) => *l == param,
+        ExprKind::Call(callee, args) => args.iter().enumerate().any(|(i, arg)| {
+            expr_reads_param(program, arg, param, visiting)
+                && fn_reads_param(program, *callee, LocalId(i as u32), visiting)
+        }),
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_)
+        | ExprKind::Atom(..)
+        | ExprKind::Const(_) => false,
+        ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => {
+            expr_reads_param(program, a, param, visiting)
+        }
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+            expr_reads_param(program, a, param, visiting)
+                || expr_reads_param(program, b, param, visiting)
+        }
+        ExprKind::Builtin(_, args)
+        | ExprKind::Struct(_, args)
+        | ExprKind::Ctor(_, _, args)
+        | ExprKind::Tuple(args)
+        | ExprKind::Set(args)
+        | ExprKind::Seq(args)
+        | ExprKind::Enabled(_, args) => {
+            args.iter().any(|a| expr_reads_param(program, a, param, visiting))
+        }
+        ExprKind::If { cond, then, otherwise } => {
+            expr_reads_param(program, cond, param, visiting)
+                || expr_reads_param(program, then, param, visiting)
+                || expr_reads_param(program, otherwise, param, visiting)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_reads_param(program, scrutinee, param, visiting)
+                || arms.iter().any(|(_, arm)| expr_reads_param(program, arm, param, visiting))
+        }
+        ExprKind::Let { value, body, .. } => {
+            expr_reads_param(program, value, param, visiting)
+                || expr_reads_param(program, body, param, visiting)
+        }
+        ExprKind::Map(pairs) => pairs.iter().any(|(k, v)| {
+            expr_reads_param(program, k, param, visiting)
+                || expr_reads_param(program, v, param, visiting)
+        }),
+        ExprKind::Update { base, updates } => {
+            expr_reads_param(program, base, param, visiting)
+                || updates.iter().any(|(path, v)| {
+                    expr_reads_param(program, v, param, visiting)
+                        || path.iter().any(|step| match step {
+                            spock_ir::PathStep::Index(k) => {
+                                expr_reads_param(program, k, param, visiting)
+                            }
+                            spock_ir::PathStep::Field(_) | spock_ir::PathStep::Component(_) => {
+                                false
+                            }
+                        })
+                })
+        }
+        ExprKind::Quant { binders, body, .. } => {
+            binders.iter().any(|(_, d)| domain_reads_param(program, d, param, visiting))
+                || expr_reads_param(program, body, param, visiting)
+        }
+        ExprKind::SetOf { binders, filter, value } => {
+            binders.iter().any(|(_, d)| domain_reads_param(program, d, param, visiting))
+                || filter.as_ref().is_some_and(|f| expr_reads_param(program, f, param, visiting))
+                || expr_reads_param(program, value, param, visiting)
+        }
+        ExprKind::Choose { domain, body, .. } => {
+            domain_reads_param(program, domain, param, visiting)
+                || expr_reads_param(program, body, param, visiting)
+        }
+        ExprKind::MapOf { domain, value, .. } => {
+            domain_reads_param(program, domain, param, visiting)
+                || expr_reads_param(program, value, param, visiting)
+        }
+    }
+}
+
+fn domain_reads_param(
+    program: &Program,
+    domain: &Domain,
+    param: LocalId,
+    visiting: &mut HashSet<(FnId, LocalId)>,
+) -> bool {
+    match domain {
+        Domain::Set(set) => expr_reads_param(program, set, param, visiting),
+        Domain::Type(_) => false,
+    }
+}
+
+/// Checks for obvious syntactic contradictions (`false` or `P && !P`) in init conjuncts.
+fn is_syntactic_contradiction(program: &Program, parts: &[Temporal]) -> bool {
+    let mut flat = Vec::new();
+    for p in parts {
+        flatten_and(p, &mut flat);
+    }
+    for p in &flat {
+        if let Temporal::State(f, _) = p
+            && matches!(program.fns[f.index()].body.kind, ExprKind::Bool(false))
+        {
+            return true;
+        }
+        if let Temporal::Not(inner) = p {
+            if let Temporal::State(f, _) = inner.as_ref()
+                && matches!(program.fns[f.index()].body.kind, ExprKind::Bool(true))
+            {
+                return true;
+            }
+            if flat.iter().any(|q| *q == inner.as_ref()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn flatten_and<'a>(formula: &'a Temporal, out: &mut Vec<&'a Temporal>) {
+    match formula {
+        Temporal::And(ps) => {
+            for p in ps {
+                flatten_and(p, out);
+            }
+        }
+        _ => out.push(formula),
+    }
+}
+
+/// Conservative static check: is `State` guaranteed finite and enumerable with at most 256 states?
+fn is_small_finite_state(program: &Program) -> bool {
+    let state_ty = program.types_iter_find_state();
+    let Some(ty) = state_ty else { return false };
+    let mut visiting = HashSet::new();
+    small_type_card(program, ty, &mut visiting).is_some_and(|c| c <= 256)
+}
+
+trait ProgramStateTy {
+    fn types_iter_find_state(&self) -> Option<Ty>;
+}
+
+impl ProgramStateTy for Program {
+    fn types_iter_find_state(&self) -> Option<Ty> {
+        let state = self.state;
+        // Find the already-interned `Type::Def(self.state)` if present.
+        self.tys
+            .iter()
+            .enumerate()
+            .find_map(|(i, t)| matches!(t, Type::Def(id) if *id == state).then_some(Ty(i as u32)))
+    }
+}
+
+fn small_type_card(program: &Program, ty: Ty, visiting: &mut HashSet<TypeId>) -> Option<usize> {
+    const CAP: usize = 256;
+    match program.ty(ty) {
+        Type::Bool => Some(2),
+        Type::Def(id) => {
+            if !visiting.insert(*id) {
+                return None;
+            }
+            let res = match &program.def(*id).kind {
+                TypeDefKind::Atoms(atoms) => (atoms.len() <= CAP).then_some(atoms.len()),
+                TypeDefKind::Abstract => None,
+                TypeDefKind::Struct(fields) => {
+                    let mut prod = 1usize;
+                    for f in fields {
+                        let c = small_type_card(program, f.ty, visiting)?;
+                        prod = prod.checked_mul(c)?;
+                        if prod > CAP {
+                            return None;
+                        }
+                    }
+                    Some(prod)
+                }
+                TypeDefKind::Variant(ctors) => {
+                    let mut sum = 0usize;
+                    for ctor in ctors {
+                        let mut prod = 1usize;
+                        for f in &ctor.fields {
+                            let c = small_type_card(program, f.ty, visiting)?;
+                            prod = prod.checked_mul(c)?;
+                            if prod > CAP {
+                                return None;
+                            }
+                        }
+                        sum = sum.checked_add(prod)?;
+                        if sum > CAP {
+                            return None;
+                        }
+                    }
+                    Some(sum)
+                }
+            };
+            visiting.remove(id);
+            res
+        }
+        Type::Tuple(tys) => {
+            let mut prod = 1usize;
+            for &t in tys {
+                let c = small_type_card(program, t, visiting)?;
+                prod = prod.checked_mul(c)?;
+                if prod > CAP {
+                    return None;
+                }
+            }
+            Some(prod)
+        }
+        Type::Set(t) => {
+            let c = small_type_card(program, *t, visiting)?;
+            if c > 8 {
+                return None;
+            }
+            let pow = 1usize << c;
+            (pow <= CAP).then_some(pow)
+        }
+        _ => None,
+    }
+}

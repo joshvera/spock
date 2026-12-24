@@ -130,21 +130,31 @@ pub fn project_dead_fields(program: &Program) -> Option<CoiProgram> {
     analyzer.seed_action_hazards(m.init);
     analyzer.seed_action_hazards(m.next);
 
+    // 2b. Whole-program audit across all reachable functions, actions, constants, temporal
+    //     formulas, and fairness specs for:
+    //     - Issue #83: fallible field expressions inside ANY `State` literal or update
+    //       (even non-yielded ones in guards, lets, collections, or helpers without a State param)
+    //     - Issue #84: any whole-`State` observation (equality, comparison, Set membership,
+    //       Map key/value, container/tuple/variant/struct storage, typed domain enumeration, etc.)
+    analyzer.audit_reachable_program();
+
     // 3. Backward data-flow & control-flow fixpoint.
-    loop {
-        analyzer.changed = false;
-        let mut seen = HashSet::new();
-        analyzer.propagate_action(m.init, &mut seen);
-        seen.clear();
-        analyzer.propagate_action(m.next, &mut seen);
-        if ghost_only {
-            for fair in &m.fairness {
-                seen.clear();
-                analyzer.propagate_action(fair.action, &mut seen);
+    if !analyzer.all_live() {
+        loop {
+            analyzer.changed = false;
+            let mut seen = HashSet::new();
+            analyzer.propagate_action(m.init, &mut seen);
+            seen.clear();
+            analyzer.propagate_action(m.next, &mut seen);
+            if ghost_only {
+                for fair in &m.fairness {
+                    seen.clear();
+                    analyzer.propagate_action(fair.action, &mut seen);
+                }
             }
-        }
-        if !analyzer.changed {
-            break;
+            if !analyzer.changed || analyzer.all_live() {
+                break;
+            }
         }
     }
 
@@ -213,6 +223,625 @@ impl<'p> CoiAnalyzer<'p> {
     fn mark_all_live(&mut self) {
         for i in 0..self.live.len() {
             self.mark_live(i);
+        }
+    }
+
+    fn all_live(&self) -> bool {
+        self.live.iter().all(|&b| b)
+    }
+
+    fn expr_can_fail(&self, expr: &Expr, state_locals: &HashSet<LocalId>) -> bool {
+        expr_can_fail(self.p, expr, self.state_ty, self.state_ty_id, state_locals)
+    }
+
+    fn audit_reachable_program(&mut self) {
+        let (reach_fns, reach_actions) = reachable_items(self.p);
+        let empty = HashSet::new();
+
+        // Constants are not rewritten by `rewrite_program`; any `State` type or construction
+        // inside a constant pins all fields live.
+        for c in &self.p.consts {
+            if self.all_live() {
+                return;
+            }
+            if ty_contains_state(self.p, c.ty, self.state_ty_id) {
+                self.mark_all_live();
+                return;
+            }
+            if let Some(val) = &c.value {
+                if expr_mentions_state_type(self.p, val, self.state_ty_id) {
+                    self.mark_all_live();
+                    return;
+                }
+                self.audit_expr(val, &empty);
+            }
+        }
+
+        // Fairness arguments and temporal expressions are not rewritten by `rewrite_program`.
+        for fair in &self.p.model.fairness {
+            for arg in &fair.args {
+                if self.all_live() {
+                    return;
+                }
+                if expr_mentions_state_type(self.p, arg, self.state_ty_id) {
+                    self.mark_all_live();
+                    return;
+                }
+                self.audit_expr(arg, &empty);
+            }
+        }
+        for prop in &self.p.model.properties {
+            if self.all_live() {
+                return;
+            }
+            self.audit_temporal(&prop.formula);
+        }
+
+        for fid in reach_fns {
+            if self.all_live() {
+                return;
+            }
+            let f = &self.p.fns[fid.index()];
+            // A reachable function returning `State` (or a compound type containing `State`),
+            // or taking a compound type containing `State`, may observe/store whole `State`.
+            if ty_contains_state(self.p, f.ret, self.state_ty_id) {
+                self.mark_all_live();
+                return;
+            }
+            for param in f.locals.iter().take(f.params as usize) {
+                let pty = param.ty;
+                if pty != self.state_ty && ty_contains_state(self.p, pty, self.state_ty_id) {
+                    self.mark_all_live();
+                    return;
+                }
+            }
+            let state_locals = state_param_locals(f, self.state_ty);
+            self.audit_expr(&f.body, &state_locals);
+        }
+
+        for aid in reach_actions {
+            if self.all_live() {
+                return;
+            }
+            let act = &self.p.actions[aid.index()];
+            for param in act.locals.iter().take(act.params as usize) {
+                let pty = param.ty;
+                if pty != self.state_ty && ty_contains_state(self.p, pty, self.state_ty_id) {
+                    self.mark_all_live();
+                    return;
+                }
+            }
+            let state_locals = state_action_locals(act, self.state_ty);
+            self.audit_step(&act.body, &state_locals);
+        }
+    }
+
+    fn audit_temporal(&mut self, t: &crate::Temporal) {
+        use crate::Temporal as T;
+        if self.all_live() {
+            return;
+        }
+        let empty = HashSet::new();
+        match t {
+            T::State(_, args) => {
+                for a in args {
+                    if expr_mentions_state_type(self.p, a, self.state_ty_id) {
+                        self.mark_all_live();
+                        return;
+                    }
+                    self.audit_expr(a, &empty);
+                }
+            }
+            T::Not(a) | T::Always(a) | T::Eventually(a) => self.audit_temporal(a),
+            T::All(_, dom, a) | T::Any(_, dom, a) => {
+                match dom {
+                    Domain::Type(ty) if ty_contains_state(self.p, *ty, self.state_ty_id) => {
+                        self.mark_all_live();
+                        return;
+                    }
+                    Domain::Set(e) if expr_mentions_state_type(self.p, e, self.state_ty_id) => {
+                        self.mark_all_live();
+                        return;
+                    }
+                    Domain::Set(e) => self.audit_expr(e, &empty),
+                    Domain::Type(_) => {}
+                }
+                self.audit_temporal(a);
+            }
+            T::And(xs) | T::Or(xs) => {
+                for x in xs {
+                    self.audit_temporal(x);
+                }
+            }
+            T::Implies(a, b) | T::LeadsTo(a, b) => {
+                self.audit_temporal(a);
+                self.audit_temporal(b);
+            }
+            T::Step(..)
+            | T::Branch(..)
+            | T::Past(..)
+            | T::Probability(..)
+            | T::Guarantees(..)
+            | T::ExistsVar { .. }
+            | T::ForallVar { .. } => {
+                self.mark_all_live();
+            }
+        }
+    }
+
+    fn audit_domain(&mut self, dom: &Domain, state_locals: &HashSet<LocalId>) {
+        match dom {
+            Domain::Type(ty) => {
+                if ty_contains_state(self.p, *ty, self.state_ty_id) {
+                    self.mark_all_live();
+                }
+            }
+            Domain::Set(e) => {
+                if ty_contains_state(self.p, e.ty, self.state_ty_id) {
+                    self.mark_all_live();
+                    return;
+                }
+                self.audit_expr(e, state_locals);
+            }
+        }
+    }
+
+    fn audit_step(&mut self, step: &Step, state_locals: &HashSet<LocalId>) {
+        if self.all_live() {
+            return;
+        }
+        match step {
+            Step::Stop => {}
+            Step::Yield(e) => {
+                if e.ty == self.state_ty {
+                    self.audit_yield_expr(e, state_locals);
+                } else {
+                    if ty_contains_state(self.p, e.ty, self.state_ty_id) {
+                        self.mark_all_live();
+                        return;
+                    }
+                    self.audit_expr(e, state_locals);
+                }
+            }
+            Step::Let { local, value, then } => {
+                if value.ty == self.state_ty {
+                    if matches!(value.kind, ExprKind::Local(l) if state_locals.contains(&l)) {
+                        let mut next = state_locals.clone();
+                        next.insert(*local);
+                        self.audit_step(then, &next);
+                    } else {
+                        self.mark_all_live();
+                    }
+                } else {
+                    if ty_contains_state(self.p, value.ty, self.state_ty_id) {
+                        self.mark_all_live();
+                        return;
+                    }
+                    self.audit_expr(value, state_locals);
+                    if state_locals.contains(local) {
+                        let mut next = state_locals.clone();
+                        next.remove(local);
+                        self.audit_step(then, &next);
+                    } else {
+                        self.audit_step(then, state_locals);
+                    }
+                }
+            }
+            Step::OneOf { local, domain, then } => {
+                self.audit_domain(domain, state_locals);
+                if state_locals.contains(local) {
+                    let mut next = state_locals.clone();
+                    next.remove(local);
+                    self.audit_step(then, &next);
+                } else {
+                    self.audit_step(then, state_locals);
+                }
+            }
+            Step::Random { .. } => self.mark_all_live(),
+            Step::Any(bs) => {
+                for b in bs {
+                    self.audit_step(b, state_locals);
+                }
+            }
+            Step::If { cond, then, otherwise } => {
+                self.audit_expr(cond, state_locals);
+                self.audit_step(then, state_locals);
+                self.audit_step(otherwise, state_locals);
+            }
+            Step::Match { scrutinee, arms } => {
+                if ty_contains_state(self.p, scrutinee.ty, self.state_ty_id) {
+                    if scrutinee.ty == self.state_ty
+                        && matches!(scrutinee.kind, ExprKind::Local(l) if state_locals.contains(&l))
+                        && arms
+                            .iter()
+                            .all(|(p, _)| state_struct_pat_fields(p, self.state_ty_id).is_some())
+                    {
+                        for (_, b) in arms {
+                            self.audit_step(b, state_locals);
+                        }
+                    } else {
+                        self.mark_all_live();
+                    }
+                } else {
+                    self.audit_expr(scrutinee, state_locals);
+                    for (_, b) in arms {
+                        self.audit_step(b, state_locals);
+                    }
+                }
+            }
+            Step::Bind { args, local, then, .. } => {
+                for a in args {
+                    if a.ty == self.state_ty {
+                        if !matches!(a.kind, ExprKind::Local(l) if state_locals.contains(&l)) {
+                            self.mark_all_live();
+                            return;
+                        }
+                    } else {
+                        if ty_contains_state(self.p, a.ty, self.state_ty_id) {
+                            self.mark_all_live();
+                            return;
+                        }
+                        self.audit_expr(a, state_locals);
+                    }
+                }
+                let is_tail_yield = matches!(
+                    then.as_ref(),
+                    Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if l == local
+                );
+                if !is_tail_yield {
+                    if state_locals.contains(local) {
+                        let mut next = state_locals.clone();
+                        next.remove(local);
+                        self.audit_step(then, &next);
+                    } else {
+                        self.audit_step(then, state_locals);
+                    }
+                }
+            }
+        }
+    }
+
+    fn audit_yield_expr(&mut self, expr: &Expr, state_locals: &HashSet<LocalId>) {
+        if self.all_live() {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Local(l) if state_locals.contains(l) => {}
+            ExprKind::Struct(id, fields) if *id == self.state_ty_id => {
+                for (i, val) in fields.iter().enumerate() {
+                    self.audit_expr(val, state_locals);
+                    if self.expr_can_fail(val, state_locals) {
+                        self.mark_live(i);
+                        let mut sf = HashSet::new();
+                        self.mark_expr_reads(val, state_locals, &mut sf);
+                    }
+                }
+            }
+            ExprKind::Update { base, updates } if base.ty == self.state_ty => {
+                if !matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l)) {
+                    self.audit_yield_expr(base, state_locals);
+                }
+                for (path, val) in updates {
+                    for ps in path {
+                        if let PathStep::Index(ix) = ps {
+                            self.audit_expr(ix, state_locals);
+                        }
+                    }
+                    self.audit_expr(val, state_locals);
+                    match path.as_slice() {
+                        [PathStep::Field(idx)] => {
+                            if self.expr_can_fail(val, state_locals) {
+                                self.mark_live(*idx as usize);
+                                let mut sf = HashSet::new();
+                                self.mark_expr_reads(val, state_locals, &mut sf);
+                            }
+                        }
+                        [PathStep::Field(idx), rest @ ..] => {
+                            self.mark_live(*idx as usize);
+                            let mut sf = HashSet::new();
+                            for ps in rest {
+                                if let PathStep::Index(ix) = ps {
+                                    self.mark_expr_reads(ix, state_locals, &mut sf);
+                                }
+                            }
+                            self.mark_expr_reads(val, state_locals, &mut sf);
+                        }
+                        _ => self.mark_all_live(),
+                    }
+                }
+            }
+            ExprKind::If { cond, then, otherwise } => {
+                self.audit_expr(cond, state_locals);
+                self.audit_yield_expr(then, state_locals);
+                self.audit_yield_expr(otherwise, state_locals);
+            }
+            ExprKind::Let { local, value, body } => {
+                if value.ty == self.state_ty {
+                    if matches!(value.kind, ExprKind::Local(l) if state_locals.contains(&l)) {
+                        let mut next = state_locals.clone();
+                        next.insert(*local);
+                        self.audit_yield_expr(body, &next);
+                    } else {
+                        self.mark_all_live();
+                    }
+                } else {
+                    if ty_contains_state(self.p, value.ty, self.state_ty_id) {
+                        self.mark_all_live();
+                        return;
+                    }
+                    self.audit_expr(value, state_locals);
+                    if state_locals.contains(local) {
+                        let mut next = state_locals.clone();
+                        next.remove(local);
+                        self.audit_yield_expr(body, &next);
+                    } else {
+                        self.audit_yield_expr(body, state_locals);
+                    }
+                }
+            }
+            _ => self.mark_all_live(),
+        }
+    }
+
+    /// Audits an expression in non-yield position for fallible `State` literal/update fields
+    /// (#83) and any whole-`State` observation (#84).
+    fn audit_expr(&mut self, expr: &Expr, state_locals: &HashSet<LocalId>) {
+        if self.all_live() {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Field(base, idx) if base.ty == self.state_ty => {
+                if matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l)) {
+                    // Safe direct field projection on a verified `State` parameter.
+                } else {
+                    self.mark_live(*idx as usize);
+                    self.audit_expr(base, state_locals);
+                }
+            }
+            ExprKind::Struct(id, fields) if *id == self.state_ty_id => {
+                for (i, val) in fields.iter().enumerate() {
+                    self.audit_expr(val, state_locals);
+                    if self.expr_can_fail(val, state_locals) {
+                        self.mark_live(i);
+                        let mut sf = HashSet::new();
+                        self.mark_expr_reads(val, state_locals, &mut sf);
+                    }
+                }
+            }
+            ExprKind::Update { base, updates } if base.ty == self.state_ty => {
+                if !matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l)) {
+                    self.audit_expr(base, state_locals);
+                }
+                for (path, val) in updates {
+                    for ps in path {
+                        if let PathStep::Index(ix) = ps {
+                            self.audit_expr(ix, state_locals);
+                        }
+                    }
+                    self.audit_expr(val, state_locals);
+                    match path.as_slice() {
+                        [PathStep::Field(idx)] => {
+                            if self.expr_can_fail(val, state_locals) {
+                                self.mark_live(*idx as usize);
+                                let mut sf = HashSet::new();
+                                self.mark_expr_reads(val, state_locals, &mut sf);
+                            }
+                        }
+                        [PathStep::Field(idx), rest @ ..] => {
+                            self.mark_live(*idx as usize);
+                            let mut sf = HashSet::new();
+                            for ps in rest {
+                                if let PathStep::Index(ix) = ps {
+                                    self.mark_expr_reads(ix, state_locals, &mut sf);
+                                }
+                            }
+                            self.mark_expr_reads(val, state_locals, &mut sf);
+                        }
+                        _ => self.mark_all_live(),
+                    }
+                }
+            }
+            ExprKind::Local(_) => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id) {
+                    self.mark_all_live();
+                }
+            }
+            ExprKind::Call(_, args) => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id) {
+                    self.mark_all_live();
+                    return;
+                }
+                for a in args {
+                    if a.ty == self.state_ty {
+                        if !matches!(a.kind, ExprKind::Local(l) if state_locals.contains(&l)) {
+                            self.mark_all_live();
+                            return;
+                        }
+                    } else {
+                        if ty_contains_state(self.p, a.ty, self.state_ty_id) {
+                            self.mark_all_live();
+                            return;
+                        }
+                        self.audit_expr(a, state_locals);
+                    }
+                }
+            }
+            ExprKind::Enabled(..) => self.mark_all_live(),
+            ExprKind::Let { local, value, body } => {
+                if value.ty == self.state_ty {
+                    if matches!(value.kind, ExprKind::Local(l) if state_locals.contains(&l)) {
+                        let mut next = state_locals.clone();
+                        next.insert(*local);
+                        self.audit_expr(body, &next);
+                    } else {
+                        self.mark_all_live();
+                    }
+                } else {
+                    if ty_contains_state(self.p, value.ty, self.state_ty_id) {
+                        self.mark_all_live();
+                        return;
+                    }
+                    self.audit_expr(value, state_locals);
+                    if state_locals.contains(local) {
+                        let mut next = state_locals.clone();
+                        next.remove(local);
+                        self.audit_expr(body, &next);
+                    } else {
+                        self.audit_expr(body, state_locals);
+                    }
+                }
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id)
+                    || ty_contains_state(self.p, a.ty, self.state_ty_id)
+                    || ty_contains_state(self.p, b.ty, self.state_ty_id)
+                {
+                    self.mark_all_live();
+                    return;
+                }
+                self.audit_expr(a, state_locals);
+                self.audit_expr(b, state_locals);
+            }
+            ExprKind::Unary(_, e) | ExprKind::Field(e, _) | ExprKind::Component(e, _) => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id)
+                    || ty_contains_state(self.p, e.ty, self.state_ty_id)
+                {
+                    self.mark_all_live();
+                    return;
+                }
+                self.audit_expr(e, state_locals);
+            }
+            ExprKind::Builtin(_, es)
+            | ExprKind::Tuple(es)
+            | ExprKind::Set(es)
+            | ExprKind::Seq(es)
+            | ExprKind::Struct(_, es)
+            | ExprKind::Ctor(_, _, es) => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id)
+                    || es.iter().any(|e| ty_contains_state(self.p, e.ty, self.state_ty_id))
+                {
+                    self.mark_all_live();
+                    return;
+                }
+                for e in es {
+                    self.audit_expr(e, state_locals);
+                }
+            }
+            ExprKind::Map(ps) => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id) {
+                    self.mark_all_live();
+                    return;
+                }
+                for (k, v) in ps {
+                    if ty_contains_state(self.p, k.ty, self.state_ty_id)
+                        || ty_contains_state(self.p, v.ty, self.state_ty_id)
+                    {
+                        self.mark_all_live();
+                        return;
+                    }
+                    self.audit_expr(k, state_locals);
+                    self.audit_expr(v, state_locals);
+                }
+            }
+            ExprKind::Update { base, updates } => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id)
+                    || ty_contains_state(self.p, base.ty, self.state_ty_id)
+                {
+                    self.mark_all_live();
+                    return;
+                }
+                self.audit_expr(base, state_locals);
+                for (path, v) in updates {
+                    for ps in path {
+                        if let PathStep::Index(ix) = ps {
+                            if ty_contains_state(self.p, ix.ty, self.state_ty_id) {
+                                self.mark_all_live();
+                                return;
+                            }
+                            self.audit_expr(ix, state_locals);
+                        }
+                    }
+                    if ty_contains_state(self.p, v.ty, self.state_ty_id) {
+                        self.mark_all_live();
+                        return;
+                    }
+                    self.audit_expr(v, state_locals);
+                }
+            }
+            ExprKind::If { cond, then, otherwise } => {
+                self.audit_expr(cond, state_locals);
+                self.audit_expr(then, state_locals);
+                self.audit_expr(otherwise, state_locals);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                if ty_contains_state(self.p, scrutinee.ty, self.state_ty_id) {
+                    if scrutinee.ty == self.state_ty
+                        && matches!(scrutinee.kind, ExprKind::Local(l) if state_locals.contains(&l))
+                        && arms
+                            .iter()
+                            .all(|(p, _)| state_struct_pat_fields(p, self.state_ty_id).is_some())
+                    {
+                        for (_, body) in arms {
+                            self.audit_expr(body, state_locals);
+                        }
+                    } else {
+                        self.mark_all_live();
+                    }
+                } else {
+                    self.audit_expr(scrutinee, state_locals);
+                    for (_, body) in arms {
+                        self.audit_expr(body, state_locals);
+                    }
+                }
+            }
+            ExprKind::Quant { binders, body, .. } => {
+                for (_, d) in binders {
+                    self.audit_domain(d, state_locals);
+                }
+                self.audit_expr(body, state_locals);
+            }
+            ExprKind::Choose { domain, body, .. } => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id) {
+                    self.mark_all_live();
+                    return;
+                }
+                self.audit_domain(domain, state_locals);
+                self.audit_expr(body, state_locals);
+            }
+            ExprKind::SetOf { binders, filter, value } => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id) {
+                    self.mark_all_live();
+                    return;
+                }
+                for (_, d) in binders {
+                    self.audit_domain(d, state_locals);
+                }
+                if let Some(f) = filter {
+                    self.audit_expr(f, state_locals);
+                }
+                self.audit_expr(value, state_locals);
+            }
+            ExprKind::MapOf { domain, value, .. } => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id) {
+                    self.mark_all_live();
+                    return;
+                }
+                self.audit_domain(domain, state_locals);
+                self.audit_expr(value, state_locals);
+            }
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Atom(_, _)
+            | ExprKind::Const(_)
+            | ExprKind::BitVec(_)
+            | ExprKind::Float(_)
+            | ExprKind::Rational(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_) => {
+                if ty_contains_state(self.p, expr.ty, self.state_ty_id) {
+                    self.mark_all_live();
+                }
+            }
         }
     }
 
@@ -390,10 +1019,14 @@ impl<'p> CoiAnalyzer<'p> {
             return had;
         }
         seen.insert(aid, true);
+        let saved_ranges = std::mem::take(&mut self.local_ranges);
+        let saved_safe = std::mem::take(&mut self.safe_locals);
         let act = &self.p.actions[aid.index()];
         let state_locals = state_action_locals(act, self.state_ty);
         let mut local_defs: HashMap<LocalId, &Expr> = HashMap::new();
         let had = self.seed_step_hazards(act, &act.body, &state_locals, &mut local_defs, seen);
+        self.local_ranges = saved_ranges;
+        self.safe_locals = saved_safe;
         seen.insert(aid, had);
         had
     }
@@ -413,7 +1046,7 @@ impl<'p> CoiAnalyzer<'p> {
             Step::Stop => true,
             Step::Yield(e) => self.check_yield_expr_hazards(e, state_locals, local_defs),
             Step::Let { local, value, then } => {
-                let val_fails = expr_can_fail(self.p, value);
+                let val_fails = self.expr_can_fail(value, state_locals);
                 if val_fails {
                     let mut sf = HashSet::new();
                     self.mark_expr_reads(value, state_locals, &mut sf);
@@ -476,7 +1109,7 @@ impl<'p> CoiAnalyzer<'p> {
                     self.seed_step_hazards(act, then, state_locals, local_defs, seen_actions);
                 let o_haz =
                     self.seed_step_hazards(act, otherwise, state_locals, local_defs, seen_actions);
-                let haz = expr_can_fail(self.p, cond)
+                let haz = self.expr_can_fail(cond, state_locals)
                     || t_haz
                     || o_haz
                     || step_has_stop_or_nondet(self.p, then)
@@ -488,7 +1121,7 @@ impl<'p> CoiAnalyzer<'p> {
                 haz
             }
             Step::Match { scrutinee, arms } => {
-                let mut haz = expr_can_fail(self.p, scrutinee) || arms.is_empty();
+                let mut haz = self.expr_can_fail(scrutinee, state_locals) || arms.is_empty();
                 for (_, b) in arms {
                     haz |= self.seed_step_hazards(act, b, state_locals, local_defs, seen_actions)
                         || step_has_stop_or_nondet(self.p, b);
@@ -516,7 +1149,7 @@ impl<'p> CoiAnalyzer<'p> {
             Step::Bind { action, args, local, then } => {
                 let mut haz = false;
                 for a in args {
-                    if a.ty != self.state_ty && expr_can_fail(self.p, a) {
+                    if a.ty != self.state_ty && self.expr_can_fail(a, state_locals) {
                         haz = true;
                         let mut sf = HashSet::new();
                         self.mark_expr_reads(a, state_locals, &mut sf);
@@ -562,14 +1195,14 @@ impl<'p> CoiAnalyzer<'p> {
         if expr.ty != self.state_ty {
             let mut sf = HashSet::new();
             self.mark_expr_reads(expr, state_locals, &mut sf);
-            return expr_can_fail(self.p, expr);
+            return self.expr_can_fail(expr, state_locals);
         }
         match &expr.kind {
             ExprKind::Local(l) if state_locals.contains(l) => false,
             ExprKind::Struct(id, fields) if *id == self.state_ty_id => {
                 let mut haz = false;
                 for (i, val) in fields.iter().enumerate() {
-                    if expr_can_fail(self.p, val)
+                    if self.expr_can_fail(val, state_locals)
                         || !self.write_is_type_safe(i, val, state_locals, local_defs)
                     {
                         haz = true;
@@ -591,7 +1224,7 @@ impl<'p> CoiAnalyzer<'p> {
                     match path.as_slice() {
                         [PathStep::Field(idx)] => {
                             let i = *idx as usize;
-                            if expr_can_fail(self.p, val)
+                            if self.expr_can_fail(val, state_locals)
                                 || !self.write_is_type_safe(i, val, state_locals, local_defs)
                             {
                                 haz = true;
@@ -624,7 +1257,7 @@ impl<'p> CoiAnalyzer<'p> {
             ExprKind::If { cond, then, otherwise } => {
                 let t_haz = self.check_yield_expr_hazards(then, state_locals, local_defs);
                 let o_haz = self.check_yield_expr_hazards(otherwise, state_locals, local_defs);
-                let haz = expr_can_fail(self.p, cond) || t_haz || o_haz;
+                let haz = self.expr_can_fail(cond, state_locals) || t_haz || o_haz;
                 if haz {
                     let mut sf = HashSet::new();
                     self.mark_expr_reads(cond, state_locals, &mut sf);
@@ -632,10 +1265,19 @@ impl<'p> CoiAnalyzer<'p> {
                 haz
             }
             ExprKind::Let { local, value, body } => {
-                let v_haz = expr_can_fail(self.p, value);
+                let v_haz = self.expr_can_fail(value, state_locals);
                 if v_haz {
                     let mut sf = HashSet::new();
                     self.mark_expr_reads(value, state_locals, &mut sf);
+                }
+                if value.ty == self.state_ty {
+                    if matches!(value.kind, ExprKind::Local(l) if state_locals.contains(&l)) {
+                        let mut next = state_locals.clone();
+                        next.insert(*local);
+                        return v_haz | self.check_yield_expr_hazards(body, &next, local_defs);
+                    }
+                    self.mark_all_live();
+                    return true;
                 }
                 let mut defs2 = local_defs.clone();
                 defs2.insert(*local, value);
@@ -689,7 +1331,13 @@ impl<'p> CoiAnalyzer<'p> {
                 self.mark_temporal_reads(a);
                 self.mark_temporal_reads(b);
             }
-            T::Step(..) | T::Branch(..) | T::Past(..) | T::Probability(..) => {
+            T::Step(..)
+            | T::Guarantees(..)
+            | T::ExistsVar { .. }
+            | T::ForallVar { .. }
+            | T::Branch(..)
+            | T::Past(..)
+            | T::Probability(..) => {
                 self.mark_all_live();
             }
         }
@@ -1554,100 +2202,350 @@ fn step_has_stop_or_nondet(p: &Program, step: &Step) -> bool {
     false
 }
 
-/// Conservative check whether evaluating `expr` can raise any runtime error.
-fn expr_can_fail(p: &Program, expr: &Expr) -> bool {
-    let mut seen_fns = HashSet::new();
-    expr_can_fail_inner(p, expr, &mut seen_fns)
+/// Returns `true` iff `ty` is `state_ty_id` or recursively contains `state_ty_id` anywhere
+/// (inside `Set`, `Seq`, `Map`, `Tuple`, `Struct`, or `Variant`).
+fn ty_contains_state(p: &Program, ty: Ty, state_ty_id: TypeId) -> bool {
+    let mut seen = HashSet::new();
+    ty_contains_state_inner(p, ty, state_ty_id, &mut seen)
 }
 
-fn expr_can_fail_inner(p: &Program, expr: &Expr, seen_fns: &mut HashSet<FnId>) -> bool {
-    let mut fails = false;
+fn ty_contains_state_inner(
+    p: &Program,
+    ty: Ty,
+    state_ty_id: TypeId,
+    seen: &mut HashSet<TypeId>,
+) -> bool {
+    match p.ty(ty) {
+        Type::Bool
+        | Type::Int
+        | Type::Range { .. }
+        | Type::Nat
+        | Type::BitVec(_)
+        | Type::Float(_)
+        | Type::Rational
+        | Type::Char
+        | Type::String => false,
+        Type::Set(e) | Type::Seq(e) => ty_contains_state_inner(p, *e, state_ty_id, seen),
+        Type::Map(k, v) => {
+            ty_contains_state_inner(p, *k, state_ty_id, seen)
+                || ty_contains_state_inner(p, *v, state_ty_id, seen)
+        }
+        Type::Tuple(es) => es.iter().any(|&e| ty_contains_state_inner(p, e, state_ty_id, seen)),
+        Type::Def(tid) => {
+            if *tid == state_ty_id {
+                return true;
+            }
+            if !seen.insert(*tid) {
+                return false;
+            }
+            match &p.types[tid.index()].kind {
+                TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
+                TypeDefKind::Struct(fs) => {
+                    fs.iter().any(|f| ty_contains_state_inner(p, f.ty, state_ty_id, seen))
+                }
+                TypeDefKind::Variant(ctors) => ctors.iter().any(|c| {
+                    c.fields.iter().any(|f| ty_contains_state_inner(p, f.ty, state_ty_id, seen))
+                }),
+            }
+        }
+    }
+}
+
+/// Returns `true` iff `expr` mentions `state_ty_id` anywhere in its subexpressions or domains.
+fn expr_mentions_state_type(p: &Program, expr: &Expr, state_ty_id: TypeId) -> bool {
+    let mut found = false;
     expr.visit(&mut |e| {
-        if fails {
+        if found {
+            return;
+        }
+        if ty_contains_state(p, e.ty, state_ty_id) {
+            found = true;
             return;
         }
         match &e.kind {
-            ExprKind::Binary(BinOp::Div | BinOp::Rem, _, _)
-            | ExprKind::Index(_, _)
-            | ExprKind::Choose { .. }
-            | ExprKind::Enabled(..)
-            | ExprKind::Map(_) => {
-                fails = true;
-            }
-            ExprKind::Update { updates, .. }
-                if updates
-                    .iter()
-                    .any(|(path, _)| path.iter().any(|ps| matches!(ps, PathStep::Index(_)))) =>
-            {
-                fails = true;
-            }
-            ExprKind::Builtin(b, _) => {
-                if matches!(
-                    b,
-                    Builtin::Head
-                        | Builtin::Tail
-                        | Builtin::Slice
-                        | Builtin::Min
-                        | Builtin::Max
-                        | Builtin::ToNat
-                        | Builtin::RangeSet
-                        | Builtin::RangeSetExcl
-                        | Builtin::Subsets
-                        | Builtin::Maps
-                        | Builtin::BitVec(_)
-                        | Builtin::Float(crate::float::FloatOp::ToInt)
-                        | Builtin::Text(crate::TextOp::StrIndex | crate::TextOp::StrSlice)
-                        | Builtin::Rational(
-                            crate::RationalOp::New
-                                | crate::RationalOp::Add
-                                | crate::RationalOp::Sub
-                                | crate::RationalOp::Mul
-                                | crate::RationalOp::Div
-                                | crate::RationalOp::Neg
-                                | crate::RationalOp::Abs
-                                | crate::RationalOp::Ceil
-                                | crate::RationalOp::Round,
-                        )
-                ) {
-                    fails = true;
+            ExprKind::Quant { binders, .. } | ExprKind::SetOf { binders, .. } => {
+                if binders.iter().any(|(_, d)| {
+                    matches!(d, Domain::Type(ty) if ty_contains_state(p, *ty, state_ty_id))
+                }) {
+                    found = true;
                 }
             }
-            ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, a, b) => {
-                if !expr_is_small_int(p, a) || !expr_is_small_int(p, b) {
-                    fails = true;
-                }
-            }
-            ExprKind::Unary(UnOp::Neg, a) => {
-                if !expr_is_small_int(p, a) {
-                    fails = true;
-                }
-            }
-            ExprKind::Const(cid) => {
-                if let Some(val) = &p.consts[cid.index()].value
-                    && expr_can_fail_inner(p, val, seen_fns)
+            ExprKind::Choose { domain, .. } | ExprKind::MapOf { domain, .. } => {
+                if matches!(domain.as_ref(), Domain::Type(ty) if ty_contains_state(p, *ty, state_ty_id))
                 {
-                    fails = true;
+                    found = true;
                 }
-            }
-            ExprKind::Call(fid, _)
-                if p.fns[fid.index()].recursive
-                    || (seen_fns.insert(*fid)
-                        && expr_can_fail_inner(p, &p.fns[fid.index()].body, seen_fns)) =>
-            {
-                fails = true;
             }
             _ => {}
         }
     });
-    fails
+    found
 }
 
-fn expr_is_small_int(p: &Program, e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Int(v) => v.abs() <= 1_000_000,
-        _ => {
-            matches!(range_bounds(p, e.ty), Some((lo, hi)) if lo.abs() <= 1_000_000 && hi.abs() <= 1_000_000)
+/// Conservative check whether evaluating `expr` can raise any runtime error.
+fn expr_can_fail(
+    p: &Program,
+    expr: &Expr,
+    state_ty: Ty,
+    state_ty_id: TypeId,
+    state_locals: &HashSet<LocalId>,
+) -> bool {
+    let mut memo = HashMap::new();
+    let mut visiting = HashSet::new();
+    expr_can_fail_inner(p, expr, state_ty, state_ty_id, state_locals, &mut memo, &mut visiting)
+}
+
+fn expr_can_fail_inner(
+    p: &Program,
+    expr: &Expr,
+    state_ty: Ty,
+    state_ty_id: TypeId,
+    state_locals: &HashSet<LocalId>,
+    memo: &mut HashMap<(FnId, Vec<u32>), bool>,
+    visiting: &mut HashSet<FnId>,
+) -> bool {
+    match &expr.kind {
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Atom(_, _)
+        | ExprKind::Local(_)
+        | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_) => false,
+        ExprKind::Binary(BinOp::Div | BinOp::Rem, _, _)
+        | ExprKind::Index(_, _)
+        | ExprKind::Choose { .. }
+        | ExprKind::Enabled(..)
+        | ExprKind::Map(_) => true,
+        ExprKind::Unary(op, a) => {
+            if matches!(op, UnOp::Neg)
+                && !expr_is_small_int(p, a, state_ty, state_ty_id, state_locals)
+            {
+                return true;
+            }
+            expr_can_fail_inner(p, a, state_ty, state_ty_id, state_locals, memo, visiting)
         }
+        ExprKind::Binary(op, a, b) => {
+            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                && (!expr_is_small_int(p, a, state_ty, state_ty_id, state_locals)
+                    || !expr_is_small_int(p, b, state_ty, state_ty_id, state_locals))
+            {
+                return true;
+            }
+            expr_can_fail_inner(p, a, state_ty, state_ty_id, state_locals, memo, visiting)
+                || expr_can_fail_inner(p, b, state_ty, state_ty_id, state_locals, memo, visiting)
+        }
+        ExprKind::Builtin(b, es) => {
+            if matches!(
+                b,
+                Builtin::Head
+                    | Builtin::Tail
+                    | Builtin::Slice
+                    | Builtin::Min
+                    | Builtin::Max
+                    | Builtin::ToNat
+                    | Builtin::RangeSet
+                    | Builtin::RangeSetExcl
+                    | Builtin::Subsets
+                    | Builtin::Maps
+                    | Builtin::BitVec(_)
+                    | Builtin::Float(crate::float::FloatOp::ToInt)
+                    | Builtin::Text(crate::TextOp::StrIndex | crate::TextOp::StrSlice)
+                    | Builtin::Rational(
+                        crate::RationalOp::New
+                            | crate::RationalOp::Add
+                            | crate::RationalOp::Sub
+                            | crate::RationalOp::Mul
+                            | crate::RationalOp::Div
+                            | crate::RationalOp::Neg
+                            | crate::RationalOp::Abs
+                            | crate::RationalOp::Ceil
+                            | crate::RationalOp::Round,
+                    )
+            ) {
+                return true;
+            }
+            es.iter().any(|e| {
+                expr_can_fail_inner(p, e, state_ty, state_ty_id, state_locals, memo, visiting)
+            })
+        }
+        ExprKind::Field(e, _) | ExprKind::Component(e, _) => {
+            expr_can_fail_inner(p, e, state_ty, state_ty_id, state_locals, memo, visiting)
+        }
+        ExprKind::Tuple(es)
+        | ExprKind::Set(es)
+        | ExprKind::Seq(es)
+        | ExprKind::Struct(_, es)
+        | ExprKind::Ctor(_, _, es) => es.iter().any(|e| {
+            expr_can_fail_inner(p, e, state_ty, state_ty_id, state_locals, memo, visiting)
+        }),
+        ExprKind::If { cond, then, otherwise } => {
+            expr_can_fail_inner(p, cond, state_ty, state_ty_id, state_locals, memo, visiting)
+                || expr_can_fail_inner(p, then, state_ty, state_ty_id, state_locals, memo, visiting)
+                || expr_can_fail_inner(
+                    p,
+                    otherwise,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    memo,
+                    visiting,
+                )
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            if expr_can_fail_inner(
+                p,
+                scrutinee,
+                state_ty,
+                state_ty_id,
+                state_locals,
+                memo,
+                visiting,
+            ) {
+                return true;
+            }
+            arms.iter().any(|(_, b)| {
+                expr_can_fail_inner(p, b, state_ty, state_ty_id, state_locals, memo, visiting)
+            })
+        }
+        ExprKind::Let { local, value, body } => {
+            if expr_can_fail_inner(p, value, state_ty, state_ty_id, state_locals, memo, visiting) {
+                return true;
+            }
+            if value.ty == state_ty
+                && matches!(value.kind, ExprKind::Local(l) if state_locals.contains(&l))
+            {
+                let mut next = state_locals.clone();
+                next.insert(*local);
+                expr_can_fail_inner(p, body, state_ty, state_ty_id, &next, memo, visiting)
+            } else if state_locals.contains(local) {
+                let mut next = state_locals.clone();
+                next.remove(local);
+                expr_can_fail_inner(p, body, state_ty, state_ty_id, &next, memo, visiting)
+            } else {
+                expr_can_fail_inner(p, body, state_ty, state_ty_id, state_locals, memo, visiting)
+            }
+        }
+        ExprKind::Update { base, updates } => {
+            if updates
+                .iter()
+                .any(|(path, _)| path.iter().any(|ps| matches!(ps, PathStep::Index(_))))
+            {
+                return true;
+            }
+            expr_can_fail_inner(p, base, state_ty, state_ty_id, state_locals, memo, visiting)
+                || updates.iter().any(|(_, v)| {
+                    expr_can_fail_inner(p, v, state_ty, state_ty_id, state_locals, memo, visiting)
+                })
+        }
+        ExprKind::Quant { binders, body, .. } => {
+            binders.iter().any(|(_, d)| match d {
+                Domain::Set(e) => {
+                    expr_can_fail_inner(p, e, state_ty, state_ty_id, state_locals, memo, visiting)
+                }
+                Domain::Type(_) => false,
+            }) || expr_can_fail_inner(p, body, state_ty, state_ty_id, state_locals, memo, visiting)
+        }
+        ExprKind::SetOf { binders, filter, value } => {
+            binders.iter().any(|(_, d)| match d {
+                Domain::Set(e) => {
+                    expr_can_fail_inner(p, e, state_ty, state_ty_id, state_locals, memo, visiting)
+                }
+                Domain::Type(_) => false,
+            }) || filter.as_ref().is_some_and(|f| {
+                expr_can_fail_inner(p, f, state_ty, state_ty_id, state_locals, memo, visiting)
+            }) || expr_can_fail_inner(p, value, state_ty, state_ty_id, state_locals, memo, visiting)
+        }
+        ExprKind::MapOf { domain, value, .. } => {
+            matches!(
+                domain.as_ref(),
+                Domain::Set(e)
+                    if expr_can_fail_inner(p, e, state_ty, state_ty_id, state_locals, memo, visiting)
+            ) || expr_can_fail_inner(p, value, state_ty, state_ty_id, state_locals, memo, visiting)
+        }
+        ExprKind::Const(cid) => p.consts[cid.index()].value.as_ref().is_some_and(|val| {
+            let empty = HashSet::new();
+            expr_can_fail_inner(p, val, state_ty, state_ty_id, &empty, memo, visiting)
+        }),
+        ExprKind::Call(fid, args) => {
+            if args.iter().any(|a| {
+                expr_can_fail_inner(p, a, state_ty, state_ty_id, state_locals, memo, visiting)
+            }) {
+                return true;
+            }
+            let callee = &p.fns[fid.index()];
+            if callee.recursive {
+                return true;
+            }
+            let mut callee_sl = HashSet::new();
+            for (i, a) in args.iter().enumerate() {
+                if a.ty == state_ty
+                    && matches!(a.kind, ExprKind::Local(l) if state_locals.contains(&l))
+                {
+                    callee_sl.insert(LocalId(i as u32));
+                }
+            }
+            let mut key_locals: Vec<u32> = callee_sl.iter().map(|l| l.0).collect();
+            key_locals.sort_unstable();
+            let key = (*fid, key_locals);
+            if let Some(&res) = memo.get(&key) {
+                return res;
+            }
+            if !visiting.insert(*fid) {
+                return true;
+            }
+            let res = expr_can_fail_inner(
+                p,
+                &callee.body,
+                state_ty,
+                state_ty_id,
+                &callee_sl,
+                memo,
+                visiting,
+            );
+            visiting.remove(fid);
+            memo.insert(key, res);
+            res
+        }
+    }
+}
+
+/// Returns `true` iff `e` is statically guaranteed to evaluate to an integer with `|v| <= 1_000_000`.
+///
+/// Only literal constants and direct field accesses on a verified `State` parameter (`self.f`)
+/// are trusted: arbitrary `Range`-typed expressions (unchecked function parameters, freshly
+/// constructed `State { .. }`, or updated `State { ..self, .. }`) have NOT been range-checked.
+fn expr_is_small_int(
+    p: &Program,
+    e: &Expr,
+    state_ty: Ty,
+    state_ty_id: TypeId,
+    state_locals: &HashSet<LocalId>,
+) -> bool {
+    match &e.kind {
+        ExprKind::Int(v) => v.unsigned_abs() <= 1_000_000,
+        ExprKind::Const(id) => const_int(p, *id).is_some_and(|v| v.unsigned_abs() <= 1_000_000),
+        ExprKind::Unary(UnOp::Neg, inner) => {
+            expr_is_small_int(p, inner, state_ty, state_ty_id, state_locals)
+        }
+        ExprKind::Field(base, idx)
+            if base.ty == state_ty
+                && matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l)) =>
+        {
+            let TypeDefKind::Struct(fs) = &p.types[state_ty_id.index()].kind else {
+                return false;
+            };
+            let Some(f) = fs.get(*idx as usize) else {
+                return false;
+            };
+            matches!(
+                range_bounds(p, f.ty),
+                Some((lo, hi)) if lo.unsigned_abs() <= 1_000_000 && hi.unsigned_abs() <= 1_000_000
+            )
+        }
+        _ => false,
     }
 }
 
@@ -1948,11 +2846,13 @@ fn rewrite_program(
     let mut ok = true;
     for (i, f) in out.fns.iter_mut().enumerate() {
         let mut f_ok = true;
+        let state_locals = state_param_locals(&program.fns[i], state_ty);
         rewrite_expr(
             program,
             &mut f.body,
             state_ty,
             state_ty_id,
+            &state_locals,
             live_fields,
             old_to_new,
             &mut f_ok,
@@ -1969,11 +2869,13 @@ fn rewrite_program(
     }
     for (i, a) in out.actions.iter_mut().enumerate() {
         let mut a_ok = true;
+        let state_locals = state_action_locals(&program.actions[i], state_ty);
         rewrite_step(
             program,
             &mut a.body,
             state_ty,
             state_ty_id,
+            &state_locals,
             live_fields,
             old_to_new,
             &mut a_ok,
@@ -2159,11 +3061,13 @@ fn dummy_expr_for_ty(p: &Program, ty: Ty, span: crate::Span) -> Option<Expr> {
     Some(Expr { kind, ty, span })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_step(
     p: &Program,
     step: &mut Step,
     state_ty: Ty,
     state_ty_id: TypeId,
+    state_locals: &HashSet<LocalId>,
     live_fields: &[usize],
     old_to_new: &[Option<usize>],
     ok: &mut bool,
@@ -2173,50 +3077,179 @@ fn rewrite_step(
     }
     match step {
         Step::Stop => {}
-        Step::Yield(e) => rewrite_expr(p, e, state_ty, state_ty_id, live_fields, old_to_new, ok),
+        Step::Yield(e) => {
+            rewrite_expr(p, e, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok)
+        }
         Step::Let { local, value, then } => {
-            rewrite_step(p, then, state_ty, state_ty_id, live_fields, old_to_new, ok);
-            if !step_uses_local(then, *local) && !expr_can_fail(p, value) {
+            let mut next_sl;
+            let then_sl = if value.ty == state_ty
+                && matches!(value.kind, ExprKind::Local(l) if state_locals.contains(&l))
+            {
+                next_sl = state_locals.clone();
+                next_sl.insert(*local);
+                &next_sl
+            } else if state_locals.contains(local) {
+                next_sl = state_locals.clone();
+                next_sl.remove(local);
+                &next_sl
+            } else {
+                state_locals
+            };
+            rewrite_step(p, then, state_ty, state_ty_id, then_sl, live_fields, old_to_new, ok);
+            if !step_uses_local(then, *local)
+                && !expr_can_fail(p, value, state_ty, state_ty_id, state_locals)
+            {
                 let next = (**then).clone();
                 *step = next;
             } else {
-                rewrite_expr(p, value, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    value,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
         }
-        Step::OneOf { domain, then, .. } => {
+        Step::OneOf { local, domain, then } => {
             if let Domain::Set(e) = domain {
-                rewrite_expr(p, e, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    e,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
-            rewrite_step(p, then, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            if state_locals.contains(local) {
+                let mut next_sl = state_locals.clone();
+                next_sl.remove(local);
+                rewrite_step(p, then, state_ty, state_ty_id, &next_sl, live_fields, old_to_new, ok);
+            } else {
+                rewrite_step(
+                    p,
+                    then,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
+            }
         }
         Step::Random { domain, outcome, .. } => {
             if let Domain::Set(e) = domain {
-                rewrite_expr(p, e, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    e,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
-            rewrite_expr(p, outcome, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(
+                p,
+                outcome,
+                state_ty,
+                state_ty_id,
+                state_locals,
+                live_fields,
+                old_to_new,
+                ok,
+            );
         }
         Step::Any(bs) => {
             for b in bs {
-                rewrite_step(p, b, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_step(
+                    p,
+                    b,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
         }
         Step::If { cond, then, otherwise } => {
-            rewrite_expr(p, cond, state_ty, state_ty_id, live_fields, old_to_new, ok);
-            rewrite_step(p, then, state_ty, state_ty_id, live_fields, old_to_new, ok);
-            rewrite_step(p, otherwise, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(p, cond, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
+            rewrite_step(p, then, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
+            rewrite_step(
+                p,
+                otherwise,
+                state_ty,
+                state_ty_id,
+                state_locals,
+                live_fields,
+                old_to_new,
+                ok,
+            );
         }
         Step::Match { scrutinee, arms } => {
-            rewrite_expr(p, scrutinee, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(
+                p,
+                scrutinee,
+                state_ty,
+                state_ty_id,
+                state_locals,
+                live_fields,
+                old_to_new,
+                ok,
+            );
             for (pat, b) in arms {
                 rewrite_pat(pat, state_ty_id, live_fields, old_to_new, ok);
-                rewrite_step(p, b, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_step(
+                    p,
+                    b,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
         }
-        Step::Bind { args, then, .. } => {
+        Step::Bind { args, local, then, .. } => {
             for a in args {
-                rewrite_expr(p, a, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    a,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
-            rewrite_step(p, then, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            if state_locals.contains(local) {
+                let mut next_sl = state_locals.clone();
+                next_sl.remove(local);
+                rewrite_step(p, then, state_ty, state_ty_id, &next_sl, live_fields, old_to_new, ok);
+            } else {
+                rewrite_step(
+                    p,
+                    then,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
+            }
         }
     }
 }
@@ -2293,11 +3326,13 @@ fn rewrite_pat(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_expr(
     p: &Program,
     expr: &mut Expr,
     state_ty: Ty,
     state_ty_id: TypeId,
+    state_locals: &HashSet<LocalId>,
     live_fields: &[usize],
     old_to_new: &[Option<usize>],
     ok: &mut bool,
@@ -2307,7 +3342,7 @@ fn rewrite_expr(
     }
     match &mut expr.kind {
         ExprKind::Field(base, idx) if base.ty == state_ty => {
-            rewrite_expr(p, base, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(p, base, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
             match old_to_new.get(*idx as usize).copied().flatten() {
                 Some(new_idx) => *idx = new_idx as u32,
                 None => *ok = false,
@@ -2317,13 +3352,22 @@ fn rewrite_expr(
             let mut kept = Vec::with_capacity(live_fields.len());
             for &old_idx in live_fields {
                 let mut e = fields[old_idx].clone();
-                rewrite_expr(p, &mut e, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    &mut e,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
                 kept.push(e);
             }
             *fields = kept;
         }
         ExprKind::Update { base, updates } if base.ty == state_ty => {
-            rewrite_expr(p, base, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(p, base, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
             let mut kept = Vec::new();
             for (mut path, mut val) in std::mem::take(updates) {
                 match path.first_mut() {
@@ -2337,6 +3381,7 @@ fn rewrite_expr(
                                         ix,
                                         state_ty,
                                         state_ty_id,
+                                        state_locals,
                                         live_fields,
                                         old_to_new,
                                         ok,
@@ -2348,6 +3393,7 @@ fn rewrite_expr(
                                 &mut val,
                                 state_ty,
                                 state_ty_id,
+                                state_locals,
                                 live_fields,
                                 old_to_new,
                                 ok,
@@ -2376,11 +3422,11 @@ fn rewrite_expr(
         | ExprKind::Char(_)
         | ExprKind::Str(_) => {}
         ExprKind::Unary(_, e) | ExprKind::Field(e, _) | ExprKind::Component(e, _) => {
-            rewrite_expr(p, e, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(p, e, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
         }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            rewrite_expr(p, a, state_ty, state_ty_id, live_fields, old_to_new, ok);
-            rewrite_expr(p, b, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(p, a, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
+            rewrite_expr(p, b, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
         }
         ExprKind::Builtin(_, es)
         | ExprKind::Tuple(es)
@@ -2391,77 +3437,237 @@ fn rewrite_expr(
         | ExprKind::Call(_, es)
         | ExprKind::Enabled(_, es) => {
             for e in es {
-                rewrite_expr(p, e, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    e,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
         }
         ExprKind::If { cond, then, otherwise } => {
-            rewrite_expr(p, cond, state_ty, state_ty_id, live_fields, old_to_new, ok);
-            rewrite_expr(p, then, state_ty, state_ty_id, live_fields, old_to_new, ok);
-            rewrite_expr(p, otherwise, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(p, cond, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
+            rewrite_expr(p, then, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
+            rewrite_expr(
+                p,
+                otherwise,
+                state_ty,
+                state_ty_id,
+                state_locals,
+                live_fields,
+                old_to_new,
+                ok,
+            );
         }
         ExprKind::Match { scrutinee, arms } => {
-            rewrite_expr(p, scrutinee, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(
+                p,
+                scrutinee,
+                state_ty,
+                state_ty_id,
+                state_locals,
+                live_fields,
+                old_to_new,
+                ok,
+            );
             for (pat, b) in arms {
                 rewrite_pat(pat, state_ty_id, live_fields, old_to_new, ok);
-                rewrite_expr(p, b, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    b,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
         }
         ExprKind::Let { local, value, body } => {
-            rewrite_expr(p, body, state_ty, state_ty_id, live_fields, old_to_new, ok);
-            if !expr_uses_local(body, *local) && !expr_can_fail(p, value) {
+            let mut next_sl;
+            let body_sl = if value.ty == state_ty
+                && matches!(value.kind, ExprKind::Local(l) if state_locals.contains(&l))
+            {
+                next_sl = state_locals.clone();
+                next_sl.insert(*local);
+                &next_sl
+            } else if state_locals.contains(local) {
+                next_sl = state_locals.clone();
+                next_sl.remove(local);
+                &next_sl
+            } else {
+                state_locals
+            };
+            rewrite_expr(p, body, state_ty, state_ty_id, body_sl, live_fields, old_to_new, ok);
+            if !expr_uses_local(body, *local)
+                && !expr_can_fail(p, value, state_ty, state_ty_id, state_locals)
+            {
                 let next = (**body).clone();
                 *expr = next;
             } else {
-                rewrite_expr(p, value, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    value,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
         }
         ExprKind::Map(ps) => {
             for (k, v) in ps {
-                rewrite_expr(p, k, state_ty, state_ty_id, live_fields, old_to_new, ok);
-                rewrite_expr(p, v, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    k,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
+                rewrite_expr(
+                    p,
+                    v,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
         }
         ExprKind::Update { base, updates } => {
-            rewrite_expr(p, base, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(p, base, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
             for (path, v) in updates {
                 for ps in path {
                     if let PathStep::Index(ix) = ps {
-                        rewrite_expr(p, ix, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                        rewrite_expr(
+                            p,
+                            ix,
+                            state_ty,
+                            state_ty_id,
+                            state_locals,
+                            live_fields,
+                            old_to_new,
+                            ok,
+                        );
                     }
                 }
-                rewrite_expr(p, v, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    v,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
         }
         ExprKind::Quant { binders, body, .. } => {
             for (_, d) in binders {
                 if let Domain::Set(e) = d {
-                    rewrite_expr(p, e, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                    rewrite_expr(
+                        p,
+                        e,
+                        state_ty,
+                        state_ty_id,
+                        state_locals,
+                        live_fields,
+                        old_to_new,
+                        ok,
+                    );
                 }
             }
-            rewrite_expr(p, body, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(p, body, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
         }
         ExprKind::Choose { domain, body, .. } => {
             if let Domain::Set(e) = &mut **domain {
-                rewrite_expr(p, e, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    e,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
-            rewrite_expr(p, body, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(p, body, state_ty, state_ty_id, state_locals, live_fields, old_to_new, ok);
         }
         ExprKind::SetOf { binders, filter, value } => {
             for (_, d) in binders {
                 if let Domain::Set(e) = d {
-                    rewrite_expr(p, e, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                    rewrite_expr(
+                        p,
+                        e,
+                        state_ty,
+                        state_ty_id,
+                        state_locals,
+                        live_fields,
+                        old_to_new,
+                        ok,
+                    );
                 }
             }
             if let Some(f) = filter {
-                rewrite_expr(p, f, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    f,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
-            rewrite_expr(p, value, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(
+                p,
+                value,
+                state_ty,
+                state_ty_id,
+                state_locals,
+                live_fields,
+                old_to_new,
+                ok,
+            );
         }
         ExprKind::MapOf { domain, value, .. } => {
             if let Domain::Set(e) = &mut **domain {
-                rewrite_expr(p, e, state_ty, state_ty_id, live_fields, old_to_new, ok);
+                rewrite_expr(
+                    p,
+                    e,
+                    state_ty,
+                    state_ty_id,
+                    state_locals,
+                    live_fields,
+                    old_to_new,
+                    ok,
+                );
             }
-            rewrite_expr(p, value, state_ty, state_ty_id, live_fields, old_to_new, ok);
+            rewrite_expr(
+                p,
+                value,
+                state_ty,
+                state_ty_id,
+                state_locals,
+                live_fields,
+                old_to_new,
+                ok,
+            );
         }
     }
 }
@@ -2548,7 +3754,13 @@ fn temporal_is_state_only(t: &crate::Temporal) -> bool {
         T::Implies(a, b) | T::LeadsTo(a, b) => {
             temporal_is_state_only(a) && temporal_is_state_only(b)
         }
-        T::Step(..) | T::Branch(..) | T::Past(..) | T::Probability(..) => false,
+        T::Step(..)
+        | T::Guarantees(..)
+        | T::ExistsVar { .. }
+        | T::ForallVar { .. }
+        | T::Branch(..)
+        | T::Past(..)
+        | T::Probability(..) => false,
     }
 }
 
@@ -2572,7 +3784,10 @@ fn collect_temporal_calls(
         T::Not(a) | T::Always(a) | T::Eventually(a) => {
             collect_temporal_calls(a, fns, fn_q, acts, act_q);
         }
-        T::All(_, dom, a) | T::Any(_, dom, a) => {
+        T::All(_, dom, a)
+        | T::Any(_, dom, a)
+        | T::ExistsVar { domain: dom, body: a, .. }
+        | T::ForallVar { domain: dom, body: a, .. } => {
             if let Domain::Set(e) = dom {
                 collect_expr_calls(e, fns, fn_q, acts, act_q);
             }
@@ -2583,7 +3798,7 @@ fn collect_temporal_calls(
                 collect_temporal_calls(x, fns, fn_q, acts, act_q);
             }
         }
-        T::Implies(a, b) | T::LeadsTo(a, b) => {
+        T::Implies(a, b) | T::LeadsTo(a, b) | T::Guarantees(a, b) => {
             collect_temporal_calls(a, fns, fn_q, acts, act_q);
             collect_temporal_calls(b, fns, fn_q, acts, act_q);
         }

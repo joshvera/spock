@@ -685,3 +685,71 @@ actor ResourceManager(RMState) {
     assert_eq!(formatted, reformatted);
     parse(&formatted).expect("formatted actor spec re-parses");
 }
+
+#[test]
+fn parses_guarantees_temporal_quantifiers_and_refinement_hiding() {
+    let show = |s: &str| sexp(&parse_expr(s).unwrap());
+    // guarantees(F, G) parses as an ordinary Call.
+    assert_eq!(show("guarantees(env, sys)"), "(call guarantees env sys)");
+    // exists_var and forall_var parse as Quant::ExistsVar / Quant::ForallVar.
+    assert_eq!(
+        show("exists_var x: Bool { always(fn(s: State, n: State) { after(x) == x }) }"),
+        "(ExistsVar [x: type] {(call always (closure 2 {(== (call after x) x)}))})"
+    );
+    assert_eq!(
+        show("forall_var a: Proc, b in S { always(State::ok) }"),
+        "(ForallVar [a: type] [b in S] {(call always State::ok)})"
+    );
+    // Refinement hiding: single and multiple hidden variables.
+    let file = parse(
+        r#"
+model m {
+    init = State::init;
+    next = State::next;
+    refines = [
+        abs::main via State::as_abs hiding guess: Val,
+        other::main via State::as_other hiding (h1: Bool, h2 in {0, 1},),
+    ];
+}
+"#,
+    )
+    .expect("refines hiding parses");
+    let spock_syntax::ast::Item::Model(m) = &file.items[0] else { panic!() };
+    let spock_syntax::ast::ModelEntry::Refines { refinements, .. } = &m.entries[2] else {
+        panic!()
+    };
+    assert_eq!(refinements.len(), 2);
+    assert_eq!(refinements[0].hiding.len(), 1);
+    assert_eq!(refinements[1].hiding.len(), 2);
+
+    // Empty `hiding ()` is rejected.
+    assert!(
+        parse("model m { init = State::init; next = State::next; refines = [a::main via f hiding ()]; }")
+            .is_err()
+    );
+}
+
+#[test]
+fn temporal_ext_contextual_identifiers_remain_valid_ordinary_names() {
+    let show = |s: &str| sexp(&parse_expr(s).unwrap());
+    let src = r#"
+fn guarantees(exists_var: Int, forall_var: Int) -> Int {
+    let after = exists_var + forall_var;
+    let hiding = after + 1;
+    hiding
+}
+
+fn caller(x: Int) -> Int {
+    let exists_var = x;
+    let forall_var = exists_var + 1;
+    let after = fn(y: Int) { y };
+    guarantees(exists_var, forall_var) + after(x)
+}
+"#;
+    let file = parse(src).expect("contextual names parse as ordinary identifiers");
+    assert_eq!(file.items.len(), 2);
+    // Also check `exists_var in S` is ordinary `in` binary expression, not a quantifier.
+    assert_eq!(show("exists_var in S"), "(in exists_var S)");
+    assert_eq!(show("forall_var + 1"), "(+ forall_var 1)");
+    assert_eq!(show("exists_var(1, 2)"), "(call exists_var 1 2)");
+}

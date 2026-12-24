@@ -61,7 +61,7 @@ jobs:
       - run: cargo gc test -p spock_engine --locked --config 'profile.dev.package."*".opt-level=0'
         env:
           SPOCK_VM: "1"
-      # A search uses sleep sets (RFD0027) only once it is long, which few tests are.
+      # A search uses sleep sets (RFD0028) only once it is long, which few tests are.
       - run: cargo gc test -p spock_engine --locked --config 'profile.dev.package."*".opt-level=0'
         env:
           SPOCK_SLEEP_AFTER: "0"

@@ -1279,6 +1279,22 @@
     }
   },
   {
+    "type": "hiding_clause",
+    "named": true,
+    "fields": {
+      "binder": {
+        "multiple": true,
+        "required": true,
+        "types": [
+          {
+            "type": "binder",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
     "type": "hole",
     "named": true,
     "fields": {}
@@ -1899,6 +1915,14 @@
           {
             "type": "exists",
             "named": false
+          },
+          {
+            "type": "exists_var",
+            "named": false
+          },
+          {
+            "type": "forall_var",
+            "named": false
           }
         ]
       }
@@ -2378,6 +2402,16 @@
           }
         ]
       }
+    },
+    "children": {
+      "multiple": false,
+      "required": false,
+      "types": [
+        {
+          "type": "hiding_clause",
+          "named": true
+        }
+      ]
     }
   },
   {
@@ -3408,6 +3442,10 @@
     "named": false
   },
   {
+    "type": "exists_var",
+    "named": false
+  },
+  {
     "type": "false",
     "named": false
   },
@@ -3425,6 +3463,14 @@
   },
   {
     "type": "for",
+    "named": false
+  },
+  {
+    "type": "forall_var",
+    "named": false
+  },
+  {
+    "type": "hiding",
     "named": false
   },
   {

@@ -34,6 +34,7 @@ pub(crate) mod search;
 pub mod seqfilter;
 pub(crate) mod split;
 pub(crate) mod symmetry;
+pub(crate) mod temporal_ext;
 mod text;
 pub(crate) mod threads;
 pub mod trace;
@@ -101,7 +102,7 @@ pub fn check_vm_with_coverage(
     options: &Options,
     bitmap: &mut [u8; cov::MAP_SIZE],
 ) -> Report {
-    // Sleep sets run code of their own, and leave out what they skip (RFD0027).
+    // Sleep sets run code of their own, and leave out what they skip (RFD0028).
     let single_thread = Options { workers: 1, sleep: false, ..*options };
     cov::with_coverage_map(bitmap, || search::check(program, &single_thread, Backend::Vm))
 }

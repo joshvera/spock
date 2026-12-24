@@ -80,6 +80,10 @@
       "match": "\\b(?:send|send_all)\\b(?=\\s*\\()"
     },
     {
+      "name": "keyword.control.spock",
+      "match": "\\b(?:exists_var|forall_var)\\b(?=\\s+[A-Za-z_][A-Za-z0-9_]*\\s*(?::|\\bin\\b))"
+    },
+    {
       "name": "variable.language.spock",
       "match": "\\b(?:self)\\b"
     },
@@ -101,7 +105,7 @@
     },
     {
       "name": "support.function.spock",
-      "match": "\\b(?:always|eventually|leads_to|weakly_fair|strongly_fair|enabled|steps_to|maps|one_of|possibly|possibly_fair|inevitably|within|once|historically|previously|weak_previously|prev_distinct|since|almost_surely)\\b(?=\\s*\\()"
+      "match": "\\b(?:always|eventually|leads_to|guarantees|after|weakly_fair|strongly_fair|enabled|steps_to|maps|one_of|possibly|possibly_fair|inevitably|within|once|historically|previously|weak_previously|prev_distinct|since|almost_surely)\\b(?=\\s*\\()"
     },
     {
       "name": "entity.name.function.spock",

@@ -25,7 +25,7 @@ and `crates/spock_engine/src/search.rs`:
 7. **`por_without_c3_unsound_counterexample`**: Concrete sharpness counterexample proving
    why the C3-BFS cycle proviso is necessary: an invisible independent cycle `a: 0 ↔ 1`
    satisfies C0 + C1 + C2 everywhere yet ignores a reachable violation `b = true` without C3.
-8. **`sleep_bfs_exact`**: BFS sleep sets (RFD0027) find the same states, in the same order, with the
+8. **`sleep_bfs_exact`**: BFS sleep sets (RFD0028) find the same states, in the same order, with the
    same marks and the same number generated, as the plain search. `sleep_covered` is its lemma, and
    `disjoint_footprints_sleep_sound` derives what it needs from disjoint footprints.
 -/
@@ -881,7 +881,7 @@ theorem por_bounded_depth_unsound_counterexample :
     · rfl
     · simp [G, s11] at hle
 
-/-! ### BFS sleep sets (RFD0027)
+/-! ### BFS sleep sets (RFD0028)
 
 A breadth-first search that skips an instance whose successor it is sure to have found already.
 It drops no state, so its answers are those of the plain search. One search in frontier order

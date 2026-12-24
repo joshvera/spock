@@ -529,8 +529,8 @@ a shortest behavior to a state that violates it, 6 states:`,
     {
       kind: 'qa',
       id: 'f48',
-      q: ['What does the triage line add in that run?'],
-      a: ['It says the pre-state is unreachable **within 6 steps**. Our separate reasoning explains why that pre-state is impossible at any depth. The bounded result alone cannot.'],
+      q: ['Why does that run print no triage witness or unreachability line?'],
+      a: ['Triage probes only finite shard counts for an unbound sort. Because it found no witness there, it refuses to claim unreachability across all populations; our separate reasoning is what explains why the pre-state is impossible.'],
     },
     {
       kind: 'qa',
@@ -641,7 +641,7 @@ a shortest behavior to a state that violates it, 6 states:`,
       expectExit: 12,
       expectContains: [
         "State::decide doesn't preserve State::consistent",
-        'triage: pre-state is unreachable within 6 steps',
+        'rm_state = {r0 -> Committed, r1 -> Working}',
       ],
     },
     {

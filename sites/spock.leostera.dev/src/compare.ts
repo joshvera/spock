@@ -259,9 +259,46 @@ export function compareTlaPage(): string {
         TLA+ shines at safety invariants, linear temporal logic with weak/strong fairness (<code>WF</code>/<code>SF</code>), and refinement mappings, with TLAPS available when you are ready to write interactive hierarchical proofs by hand.
       </p>
       <p>
-        Spock supports all of those — safety, LTL with fairness, and stuttering refinement — and extends the language with four property families that require awkward ghost-variable encodings or external tools in TLA+:
+        Spock supports all of those — safety, LTL with fairness, and stuttering refinement — and also checks the TLA+ behavioral operators that <strong>TLC, Apalache, Quint, WarpSpec, and Everystate all refuse</strong>, plus four additional property families that require awkward ghost-variable encodings or external tools in TLA+:
       </p>
+      <div class="table-card bm-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th scope="col">TLA+ Behavioral Operator</th>
+              <th scope="col">Spock</th>
+              <th scope="col">TLC</th>
+              <th scope="col">Apalache</th>
+              <th scope="col">Quint</th>
+              <th scope="col">WarpSpec</th>
+              <th scope="col">Everystate</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Assume–guarantee <code>guarantees</code> (<code>-+-&gt;</code>)</th>
+              <td><strong>Yes</strong> (CPU/VM/SMT)</td>
+              <td>No</td>
+              <td>No</td>
+              <td>No</td>
+              <td>No</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <th scope="row">Temporal hiding <code>exists_var</code> / <code>forall_var</code> (<code>\\EE</code>/<code>\\AA</code>) &amp; <code>refines ... hiding</code></th>
+              <td><strong>Yes</strong> (CPU/VM/SMT)</td>
+              <td>No</td>
+              <td>No</td>
+              <td>No</td>
+              <td>No</td>
+              <td>No</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
       <ul class="cmp-list">
+        <li><strong>Assume–guarantee (<code>guarantees(F, G)</code>, TLA+ <code>-+-&gt;</code>):</strong> verify circular open-system contracts without vacuous simultaneous failures, via a 1-bit monitor for safety (Phase 1) and safety-closure powerset DFAs for general LTL (Phase 2), plus native SMT <code>prove</code> and <code>--symbolic</code>.</li>
+        <li><strong>Temporal hiding (<code>exists_var</code> / <code>forall_var</code>, TLA+ <code>\\EE</code> / <code>\\AA</code> &amp; <code>refines ... hiding</code>):</strong> check history, stuttering, and Abadi–Lamport prophecy refinements without polluting <code>State</code> — using stuttering-closed belief-set tracking (Phase 1), Miyano–Hayashi &amp; Kupferman–Vardi Büchi complementation for liveness and abstract fairness (Phase 2), and <code>S × T</code> product checking for <code>forall_var</code>. Proved sound and complete in <strong>74 Lean 4 theorems</strong> (<code>0 sorry</code>) in <code>TemporalOps.lean</code>.</li>
         <li><strong>Past time (<code>once</code>, <code>since</code>, <code>previously</code>):</strong> assert history directly (“every commit was preceded by all votes”) without polluting the state vector with manual ghost flags.</li>
         <li><strong>Step-bounded temporal (<code>within(k)</code>):</strong> bound recovery deadlines natively without adding clock variables that multiply the state space.</li>
         <li><strong>Branching time (<code>CTL ∖ X</code>):</strong> check recoverability (<code>AG EF healthy</code>) and inevitable recovery (<code>AF</code>), which LTL cannot express.</li>
@@ -388,9 +425,9 @@ export function compareQuintPage(): string {
     <div class="container cmp-article">
       <h2 id="quint-mbt">3. Logics, MBT, and mechanized soundness</h2>
       <ul class="cmp-list">
-        <li><strong>Temporal &amp; probabilistic logics:</strong> Quint focuses on state invariants and temporal properties via Apalache. Spock natively supports LTL + WF/SF fairness, past-time (<code>once</code>, <code>since</code>), step-bounded <code>within(k)</code>, branching <code>CTL ∖ X</code> (<code>AG EF</code>), and qualitative MDP probability (<code>random</code> + <code>almost_surely</code>).</li>
+        <li><strong>Temporal &amp; probabilistic logics:</strong> Quint focuses on state invariants and temporal properties via Apalache — neither Quint nor Apalache nor TLC supports assume–guarantee (<code>-+-&gt;</code>) or temporal hiding (<code>\\EE</code>/<code>\\AA</code>). Spock natively supports LTL + WF/SF fairness, <code>guarantees(F, G)</code> (<code>-+-&gt;</code>), <code>exists_var</code> / <code>forall_var</code> (<code>\\EE</code>/<code>\\AA</code>) &amp; <code>refines ... hiding</code>, past-time (<code>once</code>, <code>since</code>), step-bounded <code>within(k)</code>, branching <code>CTL ∖ X</code> (<code>AG EF</code>), and qualitative MDP probability (<code>random</code> + <code>almost_surely</code>).</li>
         <li><strong>Model-based testing &amp; trace checking:</strong> Quint has an excellent ITF trace ecosystem and <code>quint-connect</code> for Rust/Go/TS MBT. Spock ships first-class trace and MBT packages across 10+ ecosystems (<code>vitest-spock</code>, <code>tear-spock</code>, Rust <code>spock_trace</code> with <code>turmoil</code>, plus Go, Python, Ruby, Elixir, Gleam, Swift, Kotlin, and C#).</li>
-        <li><strong>Mechanized meta-theory:</strong> Spock’s core type system, COI/POR reductions, symmetry, refinement, branching, and qualitative probability semantics are mechanized in <strong>13,407 lines of Lean 4</strong> with zero <code>sorry</code>s (<a class="inline-link" href="/research">read the papers →</a>).</li>
+        <li><strong>Mechanized meta-theory:</strong> Spock’s core type system, COI/POR reductions, symmetry, refinement, branching, qualitative probability, and Phase 1 &amp; Phase 2 assume–guarantee and temporal hiding constructions (<strong>74 theorems in <code>TemporalOps.lean</code></strong>) are mechanized in <strong>25,300+ lines of Lean 4</strong> with <code>0 sorry</code> (<a class="inline-link" href="/research">read the papers →</a>).</li>
       </ul>
     </div>
   </section>

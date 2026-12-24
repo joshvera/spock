@@ -278,7 +278,7 @@ impl<'p> MaskAnalyzer<'p> {
         state_locals: &HashSet<LocalId>,
         reads: &mut u64,
         can_err: &mut bool,
-        seen_fns: &mut HashSet<FnId>,
+        seen_fns: &mut HashSet<(FnId, Vec<u32>)>,
     ) {
         match &expr.kind {
             ExprKind::Field(base, idx) if base.ty == self.state_ty => {
@@ -286,6 +286,7 @@ impl<'p> MaskAnalyzer<'p> {
                     *reads |= 1u64 << (*idx as usize).min(63);
                 } else {
                     *reads |= self.all_mask();
+                    self.expr_reads(base, state_locals, reads, can_err, seen_fns);
                 }
             }
             ExprKind::Local(l) if state_locals.contains(l) => {
@@ -303,12 +304,15 @@ impl<'p> MaskAnalyzer<'p> {
                             csl.insert(LocalId(i as u32));
                         } else {
                             *reads |= self.all_mask();
+                            self.expr_reads(a, state_locals, reads, can_err, seen_fns);
                         }
                     } else {
                         self.expr_reads(a, state_locals, reads, can_err, seen_fns);
                     }
                 }
-                if seen_fns.insert(*fid) {
+                let mut key_locals: Vec<u32> = csl.iter().map(|l| l.0).collect();
+                key_locals.sort_unstable();
+                if seen_fns.insert((*fid, key_locals)) {
                     self.expr_reads(&callee.body, &csl, reads, can_err, seen_fns);
                 }
             }
@@ -324,15 +328,30 @@ impl<'p> MaskAnalyzer<'p> {
                         self.expr_reads(body, &next, reads, can_err, seen_fns);
                     } else {
                         *reads |= self.all_mask();
+                        self.expr_reads(value, state_locals, reads, can_err, seen_fns);
+                        if state_locals.contains(local) {
+                            let mut next = state_locals.clone();
+                            next.remove(local);
+                            self.expr_reads(body, &next, reads, can_err, seen_fns);
+                        } else {
+                            self.expr_reads(body, state_locals, reads, can_err, seen_fns);
+                        }
                     }
                 } else {
                     self.expr_reads(value, state_locals, reads, can_err, seen_fns);
-                    self.expr_reads(body, state_locals, reads, can_err, seen_fns);
+                    if state_locals.contains(local) {
+                        let mut next = state_locals.clone();
+                        next.remove(local);
+                        self.expr_reads(body, &next, reads, can_err, seen_fns);
+                    } else {
+                        self.expr_reads(body, state_locals, reads, can_err, seen_fns);
+                    }
                 }
             }
             ExprKind::Const(cid) => {
                 if let Some(val) = &self.p.consts[cid.index()].value {
-                    self.expr_reads(val, state_locals, reads, can_err, seen_fns);
+                    let empty = HashSet::new();
+                    self.expr_reads(val, &empty, reads, can_err, seen_fns);
                 }
             }
             ExprKind::Bool(_)
@@ -345,7 +364,7 @@ impl<'p> MaskAnalyzer<'p> {
             | ExprKind::Char(_)
             | ExprKind::Str(_) => {}
             ExprKind::Unary(op, e) => {
-                if matches!(op, UnOp::Neg) && !is_small_int(self.p, e) {
+                if matches!(op, UnOp::Neg) && !self.is_small_int(e, state_locals) {
                     *can_err = true;
                 }
                 self.expr_reads(e, state_locals, reads, can_err, seen_fns);
@@ -357,7 +376,8 @@ impl<'p> MaskAnalyzer<'p> {
                 match op {
                     BinOp::Div | BinOp::Rem => *can_err = true,
                     BinOp::Add | BinOp::Sub | BinOp::Mul
-                        if !is_small_int(self.p, a) || !is_small_int(self.p, b) =>
+                        if !self.is_small_int(a, state_locals)
+                            || !self.is_small_int(b, state_locals) =>
                     {
                         *can_err = true;
                     }
@@ -387,6 +407,17 @@ impl<'p> MaskAnalyzer<'p> {
                         | Builtin::BitVec(_)
                         | Builtin::Float(spock_ir::float::FloatOp::ToInt)
                         | Builtin::Text(spock_ir::TextOp::StrIndex | spock_ir::TextOp::StrSlice)
+                        | Builtin::Rational(
+                            spock_ir::RationalOp::New
+                                | spock_ir::RationalOp::Add
+                                | spock_ir::RationalOp::Sub
+                                | spock_ir::RationalOp::Mul
+                                | spock_ir::RationalOp::Div
+                                | spock_ir::RationalOp::Neg
+                                | spock_ir::RationalOp::Abs
+                                | spock_ir::RationalOp::Ceil
+                                | spock_ir::RationalOp::Round,
+                        )
                 ) {
                     *can_err = true;
                 }
@@ -569,7 +600,7 @@ impl<'p> MaskAnalyzer<'p> {
         reads: &mut u64,
         writes: &mut u64,
         can_err: &mut bool,
-        seen_fns: &mut HashSet<FnId>,
+        seen_fns: &mut HashSet<(FnId, Vec<u32>)>,
     ) {
         if expr.ty != self.state_ty {
             self.expr_reads(expr, state_locals, reads, can_err, seen_fns);
@@ -630,15 +661,70 @@ impl<'p> MaskAnalyzer<'p> {
                 self.yield_rw(then, state_locals, reads, writes, can_err, seen_fns);
                 self.yield_rw(otherwise, state_locals, reads, writes, can_err, seen_fns);
             }
-            ExprKind::Let { value, body, .. } => {
-                self.expr_reads(value, state_locals, reads, can_err, seen_fns);
-                self.yield_rw(body, state_locals, reads, writes, can_err, seen_fns);
+            ExprKind::Let { local, value, body } => {
+                if value.ty == self.state_ty {
+                    if matches!(value.kind, ExprKind::Local(l) if state_locals.contains(&l)) {
+                        let mut next = state_locals.clone();
+                        next.insert(*local);
+                        self.yield_rw(body, &next, reads, writes, can_err, seen_fns);
+                    } else {
+                        *reads |= self.all_mask();
+                        *writes |= self.all_mask();
+                        *can_err = true;
+                    }
+                } else {
+                    self.expr_reads(value, state_locals, reads, can_err, seen_fns);
+                    if state_locals.contains(local) {
+                        let mut next = state_locals.clone();
+                        next.remove(local);
+                        self.yield_rw(body, &next, reads, writes, can_err, seen_fns);
+                    } else {
+                        self.yield_rw(body, state_locals, reads, writes, can_err, seen_fns);
+                    }
+                }
             }
             _ => {
                 *reads |= self.all_mask();
                 *writes |= self.all_mask();
                 *can_err = true;
             }
+        }
+    }
+
+    /// Returns `true` iff `e` is statically guaranteed to evaluate to an integer with
+    /// `|v| <= 1_000_000`.
+    ///
+    /// Only literal constants and direct field accesses on a verified `State` parameter
+    /// (`self.f`) are trusted; arbitrary `Range`-typed expressions (unchecked function
+    /// parameters, freshly constructed `State { .. }`, or updated `State { ..self, .. }`) have
+    /// NOT been range-checked.
+    fn is_small_int(&self, e: &Expr, state_locals: &HashSet<LocalId>) -> bool {
+        match &e.kind {
+            ExprKind::Int(v) => v.unsigned_abs() <= 1_000_000,
+            ExprKind::Const(id) => {
+                const_int(self.p, *id).is_some_and(|v| v.unsigned_abs() <= 1_000_000)
+            }
+            ExprKind::Unary(UnOp::Neg, inner) => self.is_small_int(inner, state_locals),
+            ExprKind::Field(base, idx)
+                if base.ty == self.state_ty
+                    && matches!(base.kind, ExprKind::Local(l) if state_locals.contains(&l)) =>
+            {
+                let TypeDefKind::Struct(fs) = &self.p.types[self.state_ty_id.index()].kind else {
+                    return false;
+                };
+                let Some(f) = fs.get(*idx as usize) else {
+                    return false;
+                };
+                match self.p.ty(f.ty) {
+                    Type::Range { lo, hi } => matches!(
+                        (const_int(self.p, *lo), const_int(self.p, *hi)),
+                        (Some(a), Some(b))
+                            if a.unsigned_abs() <= 1_000_000 && b.unsigned_abs() <= 1_000_000
+                    ),
+                    _ => false,
+                }
+            }
+            _ => false,
         }
     }
 }
@@ -653,18 +739,5 @@ fn const_int(p: &Program, id: spock_ir::ConstId) -> Option<i64> {
         },
         ExprKind::Const(other) => const_int(p, *other),
         _ => None,
-    }
-}
-
-fn is_small_int(p: &Program, e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Int(v) => v.abs() <= 1_000_000,
-        ExprKind::Const(id) => const_int(p, *id).is_some_and(|v| v.abs() <= 1_000_000),
-        _ => match p.ty(e.ty) {
-            Type::Range { lo, hi } => {
-                matches!((const_int(p, *lo), const_int(p, *hi)), (Some(a), Some(b)) if a.abs() <= 1_000_000 && b.abs() <= 1_000_000)
-            }
-            _ => false,
-        },
     }
 }

@@ -547,7 +547,7 @@ fn slots_are_the_engines() {
     }
 }
 
-/// The gate of RFD0027's first phase, as far as the cap lets it go. It says what it didn't cover.
+/// The gate of RFD0028's first phase, as far as the cap lets it go. It says what it didn't cover.
 #[test]
 fn footprints_hold_on_the_ports() {
     let Ports { taken, declined } = analyzed(ValueBounds::FixedPoint);

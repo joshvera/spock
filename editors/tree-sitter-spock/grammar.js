@@ -55,9 +55,9 @@ module.exports = grammar({
 
   word: $ => $.identifier,
 
-  // The lexer's keywords are never names (lexer.rs `keywords!`). `actor`, `done`, `init`,
-  // `loop`, `random`, `receive`, `refines`, `send`, `send_all` and `via` are keywords only
-  // where the parser looks for them, and names everywhere else.
+  // The lexer's keywords are never names (lexer.rs `keywords!`). `actor`, `done`, `exists_var`,
+  // `forall_var`, `hiding`, `init`, `loop`, `random`, `receive`, `refines`, `send`, `send_all`
+  // and `via` are keywords only where the parser looks for them, and names everywhere else.
   reserved: {
     global: _ => [
       'action', 'all', 'any', 'as', 'choose', 'const', 'else', 'exists', 'false', 'fn', 'for',
@@ -305,11 +305,24 @@ module.exports = grammar({
 
     spec_entry: $ => seq('spec', '=', field('spec', $._path), ';'),
 
-    // `refines = [consensus::main via State::as_consensus];` (RFD0005). `refines` and `via`
-    // are names everywhere else.
+    // `refines = [consensus::main via State::as_consensus hiding x: T];` (RFD0005, RFD0027).
+    // `refines`, `via` and `hiding` are names everywhere else.
     refines_entry: $ => seq('refines', '=', '[', commaSep($.refinement), ']', ';'),
 
-    refinement: $ => seq(field('spec', $._path), 'via', field('map', $._path)),
+    refinement: $ => seq(
+      field('spec', $._path),
+      'via',
+      field('map', $._path),
+      optional($.hiding_clause),
+    ),
+
+    hiding_clause: $ => seq(
+      'hiding',
+      choice(
+        field('binder', $.binder),
+        seq('(', commaSep1(field('binder', $.binder)), ')'),
+      ),
+    ),
 
     // `init = State::init;`, a model's or a spec's setting.
     setting: $ => seq(field('name', $.identifier), '=', field('value', $._expression), ';'),
@@ -359,6 +372,8 @@ module.exports = grammar({
       $.self,
       $.hole,
       $.identifier,
+      alias('exists_var', $.identifier),
+      alias('forall_var', $.identifier),
       $.scoped_identifier,
       $.parenthesized_expression,
       $.tuple_expression,
@@ -496,6 +511,8 @@ module.exports = grammar({
       $.self,
       $.hole,
       $.identifier,
+      alias('exists_var', $.identifier),
+      alias('forall_var', $.identifier),
       $.scoped_identifier,
       $.parenthesized_expression,
       $.tuple_expression,
@@ -750,13 +767,29 @@ module.exports = grammar({
     // After `=>` and in `any`, braces start a block.
     _branch: $ => choice($.block, $._expression),
 
-    // `all x in S { .. }`, `exists p: Proc { .. }`, `choose v in S { .. }` (RFD0019).
+    // `all x in S { .. }`, `exists p: Proc { .. }`, `choose v in S { .. }` (RFD0019),
+    // `exists_var x: T { .. }`, `forall_var x: T { .. }` (RFD0027).
+    // `exists_var` and `forall_var` are names everywhere else.
     quantifier_expression: $ => seq(
       choice(
         seq(field('quantifier', choice('all', 'exists')), $._binders),
+        seq(field('quantifier', choice('exists_var', 'forall_var')), $._temporal_binders),
         seq(field('quantifier', 'choose'), field('binder', $.binder)),
       ),
       field('body', $.block),
+    ),
+
+    _temporal_binders: $ => seq(
+      field('binder', alias($.temporal_binder, $.binder)),
+      repeat(seq(',', field('binder', alias($.temporal_binder, $.binder)))),
+    ),
+
+    temporal_binder: $ => seq(
+      field('pattern', $.identifier),
+      choice(
+        seq('in', field('domain', $._expression)),
+        seq(':', field('type', $._type)),
+      ),
     ),
 
     // `any { a, b }`, `any p: Proc { a(p), b(p) }` or `any p: Proc { require ..; step }`.

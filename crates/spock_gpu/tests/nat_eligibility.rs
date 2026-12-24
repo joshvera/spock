@@ -34,6 +34,15 @@ fn check_parity(name: &str, src: &str, expect_gpu_direct: bool) {
                 eprintln!("{name}: GPU half not run: {why}");
             }
             GpuCheckResult::Ineligible(why) => {
+                // Headless Linux CI runners lack an NVIDIA CUDA driver (`libcuda.so.1`);
+                // `Backend::PackedCpu` already exercised full GPU lowering + packed execution above.
+                let msg = why.to_string();
+                if !cfg!(target_os = "macos")
+                    && matches!(backend, Backend::Auto)
+                    && (msg.contains("CUDA") || msg.contains("libcuda"))
+                {
+                    continue;
+                }
                 // Only initial-state failures are decided during seeding before GPU dispatch.
                 assert!(
                     !expect_gpu_direct && matches!(cpu.outcome, Outcome::Error { .. }),

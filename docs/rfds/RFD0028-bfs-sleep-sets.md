@@ -1,4 +1,4 @@
-# RFD0027 - Per-slot footprints and exact BFS sleep sets
+# RFD0028 - Per-slot footprints and exact BFS sleep sets
 
 - Feature Name: `bfs-sleep-sets`
 - Status: Draft, for cross-model review. Phases 1 to 3 are implemented: the analysis in

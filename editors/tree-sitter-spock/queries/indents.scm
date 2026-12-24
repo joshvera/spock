@@ -27,6 +27,7 @@
   (type_arguments)
   (tuple_type)
   (refines_entry)
+  (hiding_clause)
 ] @indent.begin
 
 ; Variants after `type T =`, and values that continue on the next line.

@@ -42,17 +42,20 @@ enum DaemonCmd {
         /// Path to a `.spock` file or directory.
         path: PathBuf,
     },
-    /// Run the daemon in the foreground (on Unix domain socket + P2P mesh, or `--stdio`).
+    /// Run the daemon in the foreground (on Unix domain socket or `--stdio`).
     Serve {
         /// Serve JSON-RPC 2.0 over stdin/stdout instead of a Unix domain socket.
         #[arg(long)]
         stdio: bool,
+        /// Enable the experimental P2P gossip mesh HTTP listener (also enabled by `SPOCK_MESH=1`).
+        #[arg(long, hide = true)]
+        mesh: bool,
         /// Disable the built-in P2P gossip mesh HTTP listener.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_mesh: bool,
         /// Bind address for the built-in P2P gossip mesh HTTP listener (default `127.0.0.1:7420`;
         /// pass `--mesh-bind 0.0.0.0:7420` to opt into LAN/WAN listening).
-        #[arg(long, value_name = "ADDR")]
+        #[arg(long, hide = true, value_name = "ADDR")]
         mesh_bind: Option<String>,
         /// Auto-exit after N seconds of inactivity (0 = run until stopped).
         #[arg(long, default_value_t = 0)]
@@ -238,7 +241,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        DaemonCmd::Serve { stdio, no_mesh, mesh_bind, idle_secs, watch, max_memory } => {
+        DaemonCmd::Serve { stdio, mesh, no_mesh, mesh_bind, idle_secs, watch, max_memory } => {
             let max_memory_bytes = match max_memory.as_deref() {
                 Some(raw) => match spock_engine::memory::parse_size(raw) {
                     Ok(bytes) => Some(bytes),
@@ -253,7 +256,11 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                 std::env::var("SPOCK_NO_MESH").ok().as_deref(),
                 Some("1" | "true" | "TRUE" | "yes" | "YES")
             );
-            let _mesh_guard = if !stdio && !no_mesh && !env_disabled {
+            let env_enabled = matches!(
+                std::env::var("SPOCK_MESH").ok().as_deref(),
+                Some("1" | "true" | "TRUE" | "yes" | "YES")
+            );
+            let _mesh_guard = if !stdio && !no_mesh && !env_disabled && (mesh || env_enabled) {
                 let cfg = mesh::load_or_init_mesh_config();
                 let listen_addr = mesh_bind
                     .or_else(|| cfg.listen.clone())

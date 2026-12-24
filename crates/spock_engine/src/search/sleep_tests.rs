@@ -1,4 +1,4 @@
-//! Sleep sets change nothing that a search says (RFD0027): each check here runs with and without
+//! Sleep sets change nothing that a search says (RFD0028): each check here runs with and without
 //! them, on both backends, with 1 and 4 workers, and compares the whole report and every state's
 //! mark. The marks matter: a wrong merge of masks changes only a state's parent, which no count
 //! shows. The negative controls break the search, and the same comparison must catch each.
@@ -8,7 +8,7 @@ use spock_ir::{Program, Value};
 use crate::{
     Backend, Options, Outcome, Report, check_on,
     code::SleepSets,
-    footprint::{ValueBounds, sleep_plan},
+    footprint::{Decline, ValueBounds, sleep_plan},
     search::{Fault, Probe},
 };
 
@@ -374,7 +374,7 @@ fn a_guard_that_is_not_read_loses_states() {
     assert!(broken.distinct < plain.distinct, "states are lost");
 }
 
-/// The systems of Boolean slots that RFD0027's model found: which slots each action writes, and
+/// The systems of Boolean slots that RFD0028's model found: which slots each action writes, and
 /// which values it needs.
 fn system(acts: &[(&str, &str)]) -> Program {
     let actions: Vec<String> = acts
@@ -531,6 +531,42 @@ fn what_needs_every_step_turns_sleep_sets_off() {
     for rest in ["step_constraints = [State::grows];", "view = State::just_b;"] {
         assert_eq!(skips(&square(rest), &on), None, "{rest}");
     }
+    // The checks of RFD0027 walk the whole graph, whether or not the formula is a safety one.
+    for formula in [
+        "guarantees(always(fn(s: State) { !s.b || s.b }), always(fn(s: State) { !s.a || s.a }))",
+        "exists_var h: Bool { always(fn(s: State, n: State) { h == h && after(h) == after(h) }) }",
+        "forall_var h: Bool { always(fn(s: State) { h || !h }) }",
+    ] {
+        let p = load(&format!(
+            "{SQUARE}
+            fn ext() -> Temporal {{ {formula} }}
+            model m {{
+                init = State::init; next = State::next; deadlock = false;
+                properties = [ext];
+            }}"
+        ));
+        let (seen, skipped) = run(&p, Backend::default(), &on, Probe::default());
+        assert_eq!((seen.outcome, skipped), (Outcome::Ok, None), "{formula}");
+        // Nor does the planner make sleep sets for them, if a search were to ask.
+        let declined = sleep_plan(&p, ValueBounds::FixedPoint).err();
+        assert_eq!(declined, Some(Decline::Liveness), "{formula}");
+    }
+    let hiding = load(&format!(
+        "struct Abs {{ a: Bool, h: Bool }}
+        impl Abs {{
+            action init() -> Abs {{ any h: Bool {{ Abs {{ a: false, h: h }} }} }}
+            action next(self) -> Abs {{ Self {{ ..self, a: true }} }}
+        }}
+        spec abs {{ init = Abs::init; next = Abs::next; }}
+        {SQUARE}
+        impl State {{ fn as_abs(self, h: Bool) -> Abs {{ Abs {{ a: self.a, h: h }} }} }}
+        model m {{
+            init = State::init; next = State::next; deadlock = false;
+            refines = [abs via State::as_abs hiding h: Bool];
+        }}"
+    ));
+    let (seen, skipped) = run(&hiding, Backend::default(), &on, Probe::default());
+    assert_eq!((seen.outcome, skipped), (Outcome::Ok, None));
 
     // The unrolled `next` doesn't note which arms it takes.
     let branches = load(
