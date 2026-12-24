@@ -9,6 +9,11 @@
 //! order. A problem cuts the level: what lies after it in that order doesn't count, and the
 //! counts are the ones a one-worker search reports when it stops there.
 //!
+//! Two instances of actions that touch different slots reach the same state in either order. Sleep
+//! sets (RFD0027) skip the one found second, and count it as if it had run, so every count, mark
+//! and trace stays what it was. The states of each new frontier get their masks at the level's
+//! barrier, from their final marks.
+//!
 //! Under a symmetry the seen set compares keys, each state's least renaming (RFD0007), and
 //! keeps for each key the state found at its least position: a worker that finds a key
 //! again at a lower position in the same level records its state, and the search puts it in
@@ -18,7 +23,7 @@
 use std::{
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Barrier, Condvar, Mutex,
+        Arc, Barrier, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::Scope,
@@ -28,12 +33,19 @@ use std::{
 use spock_ir::{ActionId, Program};
 
 mod probability_check;
+mod sleep;
+#[cfg(test)]
+mod sleep_tests;
+
+use sleep::Sleeping;
+#[cfg(test)]
+pub(crate) use sleep::{Fault, Probe};
 
 use crate::{
     Backend, branch,
     clock::Instant,
-    code::{Arg, Compiled, Fields, Predicate, Src},
-    compile::{CompileOptions, compile_with_options},
+    code::{Arg, Compiled, Fields, Predicate, SleepSets, Src},
+    compile::{CompileOptions, compile_with_options, sleep_sets},
     hash, live,
     pack::StatePacker,
     past,
@@ -94,8 +106,19 @@ struct Level {
     claim: AtomicUsize,
     /// The frontier index of the first problem found yet: later states don't matter.
     cut: AtomicUsize,
-    /// Each frontier state's successors.
+    /// Each frontier state's successors: how many, or with sleep sets, the action instances that
+    /// have one, as bits.
     counts: Vec<AtomicU64>,
+    /// With sleep sets, the action instances to skip in each frontier state, as bits.
+    asleep: Option<Vec<u64>>,
+}
+
+impl Level {
+    /// How many successors the frontier's state `p` has, once it is expanded.
+    fn successors(&self, p: usize) -> u64 {
+        let count = self.counts[p].load(Ordering::Relaxed);
+        if self.asleep.is_some() { u64::from(count.count_ones()) } else { count }
+    }
 }
 
 #[derive(Default)]
@@ -114,6 +137,18 @@ struct Found {
     /// Under a symmetry, states whose key was found before in this level, at a higher
     /// position: the key's id, the position, and the state.
     kept: Vec<(StateId, u64, Vec<Word>)>,
+    /// Every position a state new in this level was found at.
+    #[cfg(test)]
+    arrivals: Vec<(StateId, u64)>,
+}
+
+impl Found {
+    /// Notes that `id`, a state new in this level, was found at `pos`, for the tests.
+    #[inline]
+    fn arrived(&mut self, _id: StateId, _pos: u64) {
+        #[cfg(test)]
+        self.arrivals.push((_id, _pos));
+    }
 }
 
 /// A worker's way to a state's seen-set entry: the state itself, or under a symmetry the
@@ -274,6 +309,11 @@ struct Shared<'a> {
     max_generated: Option<u64>,
     /// Running count of generated states so far (used only when `max_generated` is set).
     generated_count: AtomicU64,
+    /// The model's sleep sets, once the search has gone on for long enough to make them.
+    sleep: OnceLock<SleepSets>,
+    /// How a test breaks the search.
+    #[cfg(test)]
+    fault: Option<Fault>,
 }
 
 impl<'s> Shared<'s> {
@@ -1345,6 +1385,9 @@ fn seed_here<R: Send>(
         distinct_count: AtomicU64::new(0),
         max_generated: options.max_generated,
         generated_count: AtomicU64::new(0),
+        sleep: OnceLock::new(),
+        #[cfg(test)]
+        fault: options.probe.and_then(|p| p.fault),
     };
     std::thread::scope(|s| {
         let mut search = Search {
@@ -1361,6 +1404,9 @@ fn seed_here<R: Send>(
             last_progress: started,
             options,
             budget_spent: false,
+            sleep_after: None,
+            backend,
+            sleeping: None,
         };
         let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
             if let Some((outcome, depth)) = search.initial() {
@@ -1480,6 +1526,7 @@ fn run(
     let mut fns = live.fns.clone();
     fns.extend(probability.iter().map(|&(_, _, f)| (f, 1, 0)));
     fns.extend(branch.predicates.iter().chain(&past.predicates).map(|&(f, _)| (f, 1, 0)));
+    let arming = arms.is_some();
     // POR preserves unbounded safety & deadlock reachability (TypedTLA/POR.lean),
     // not bounded exploration budgets because delaying an independent action can lengthen paths.
     let mut compiled = match compile_with_options(
@@ -1570,6 +1617,19 @@ fn run(
     }
     let vars = compiled.vars;
     let record = !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some();
+    // A limit stops partway through a level, at a point counted in successors run. The rest need
+    // every step of the graph, or count instances as they run, or store other states than those
+    // the masks are for. Nobody has proved that ample sets and sleep sets work together.
+    let may_sleep = options.sleep
+        && !cover
+        && !arming
+        && options.max_distinct.is_none()
+        && options.max_generated.is_none()
+        && !options.auto_symmetry
+        && fns.is_empty()
+        && !record
+        && !compiled.keyed()
+        && compiled.por_candidates.is_empty();
     let packer = if !compiled.keyed() && !record {
         StatePacker::new(program, &compiled.code.layout, &store, &compiled.consts, workers + 1)
     } else {
@@ -1609,6 +1669,9 @@ fn run(
         distinct_count: AtomicU64::new(0),
         max_generated: options.max_generated,
         generated_count: AtomicU64::new(0),
+        sleep: OnceLock::new(),
+        #[cfg(test)]
+        fault: options.probe.and_then(|p| p.fault),
     };
     let por_active = !compiled.por_candidates.is_empty();
     let result = std::thread::scope(|s| {
@@ -1626,6 +1689,9 @@ fn run(
             last_progress: started,
             options,
             budget_spent: false,
+            sleep_after: may_sleep.then_some(options.sleep_after),
+            backend,
+            sleeping: None,
         };
         // The workers wait at the start of a task whenever this thread runs, so if it panics
         // they are released, and the check reports the bug.
@@ -1716,7 +1782,7 @@ struct Search<'a, 'm> {
     shared: &'a Shared<'m>,
     /// For finding the action that took each step of a trace, by running `next` again.
     heap: Heap<'m>,
-    walk: Vm<'m, 'm>,
+    walk: Vm<'a, 'm>,
     /// The one worker of a search with one, whose part of each task the coordinator does
     /// itself (see [`threads`]). `None` when the workers have threads of their own.
     crew: Option<Worker<'a, 'm>>,
@@ -1733,6 +1799,12 @@ struct Search<'a, 'm> {
     options: &'a Options,
     /// Only an explicit state-limit stop permits partial coverage; errors never do.
     budget_spent: bool,
+    /// How many successors to generate before using sleep sets (RFD0027), until the search does or
+    /// can't.
+    sleep_after: Option<u64>,
+    backend: Backend,
+    /// The last frontier's sleep sets, while the search uses them.
+    sleeping: Option<Sleeping>,
 }
 
 impl Search<'_, '_> {
@@ -1888,9 +1960,12 @@ impl Search<'_, '_> {
         let mut inline_writer = shared.seen.writer(shared.workers);
         let mut inline_checks = Vm::new(&shared.compiled.code, shared.compiled.vars);
         let mut inline_keys = Keys::default();
+        let mut inline_sleeper = None;
+        self.start_sleeping();
         loop {
             let frontier = self.frontiers.last().expect("a frontier").clone();
             if frontier.is_empty() {
+                self.sleep_summary();
                 return (Outcome::Ok, depth);
             }
             // Tier 0 (VM) -> Tier 1 (Cranelift JIT) promotion before a big frontier OR once
@@ -1920,6 +1995,7 @@ impl Search<'_, '_> {
                 claim: AtomicUsize::new(0),
                 cut: AtomicUsize::new(usize::MAX),
                 counts: (0..frontier.len()).map(|_| AtomicU64::new(0)).collect(),
+                asleep: self.sleeping.as_mut().map(|s| std::mem::take(&mut s.masks)),
                 frontier: frontier.clone(),
             });
             let level_start = Instant::now();
@@ -1935,6 +2011,7 @@ impl Search<'_, '_> {
                     &mut self.heap,
                     &mut inline_writer,
                     &mut self.walk,
+                    &mut inline_sleeper,
                     &mut inline_checks,
                     &mut inline_keys,
                     &mut one,
@@ -1964,9 +2041,16 @@ impl Search<'_, '_> {
             if let Some((outcome, deeper)) = self.problem(&level, &found) {
                 return (outcome, depth + u32::from(deeper));
             }
+            let sets = level.asleep.as_ref().and(shared.sleep.get());
+            let mut masks = Vec::new();
             let next_frontier: Arc<[StateId]> = if found.len() == 1 && !shared.compiled.keyed() {
                 // Single worker without symmetry inserts new states in strictly increasing mark order.
-                std::mem::take(&mut found[0].new).into()
+                let new = std::mem::take(&mut found[0].new);
+                if let Some(sets) = sets {
+                    let marks = new.iter().map(|id| shared.seen.mark(*id));
+                    masks = sleep::next_masks(sets, &level, marks);
+                }
+                new.into()
             } else {
                 let total_new: usize = found.iter().map(|f| f.new.len()).sum();
                 let mut new: Vec<(u64, StateId)> = Vec::with_capacity(total_new);
@@ -1976,17 +2060,31 @@ impl Search<'_, '_> {
                     }
                 }
                 new.sort_unstable();
+                if let Some(sets) = sets {
+                    masks = sleep::next_masks(sets, &level, new.iter().map(|(mark, _)| *mark));
+                }
                 new.into_iter().map(|(_, id)| id).collect()
             };
+            #[cfg(test)]
+            self.probe(&level, &found, &next_frontier, &mut masks);
             let level_gen: u64 = found.iter().map(|f| f.generated).sum();
             prev_generated = level_gen;
             prev_level_us = level_start.elapsed().as_micros();
             self.generated += level_gen;
             self.distinct += next_frontier.len();
+            if let (Some(sleeping), Some(asleep)) = (&mut self.sleeping, &level.asleep) {
+                sleeping.skipped += asleep.iter().map(|m| u64::from(m.count_ones())).sum::<u64>();
+                sleeping.masks = masks;
+                if !sleeping.pays(self.generated) {
+                    self.sleep_summary();
+                    self.sleeping = None;
+                }
+            }
             if !next_frontier.is_empty() {
                 depth += 1;
             }
             self.frontiers.push(next_frontier);
+            self.start_sleeping();
             if shared.record {
                 self.graph.number(self.frontiers.last().expect("a frontier"));
                 self.graph.add(&frontier, found.iter().flat_map(|f| f.steps.iter().copied()));
@@ -2359,6 +2457,71 @@ impl Search<'_, '_> {
         }
     }
 
+    /// Makes the sleep sets for the frontier about to be expanded, if the search has gone on for
+    /// long enough. Nothing sleeps in it: any subset of a mask is sound, so they may start late.
+    fn start_sleeping(&mut self) {
+        let frontier = self.frontiers.last().map_or(0, |f| f.len());
+        if frontier == 0 || self.sleep_after.is_none_or(|after| self.generated < after) {
+            return;
+        }
+        self.sleep_after = None;
+        let shared = self.shared;
+        let sets = sleep_sets(
+            shared.program,
+            shared.compiled,
+            &mut self.heap,
+            self.backend,
+            self.options.rewrites,
+        );
+        let Some(sets) = sets else { return };
+        #[cfg(test)]
+        let sets = match self.options.probe.and_then(|p| p.edit) {
+            Some(edit) => {
+                let mut sets = sets;
+                edit(&mut sets);
+                sets
+            }
+            None => sets,
+        };
+        if shared.sleep.set(sets).is_ok() {
+            let sleeping = Sleeping::new(frontier, self.generated);
+            #[cfg(test)]
+            let sleeping = Sleeping {
+                trial: self.options.probe.and_then(|p| p.trial).unwrap_or(sleeping.trial),
+                ..sleeping
+            };
+            self.sleeping = Some(sleeping);
+        }
+    }
+
+    /// With `SPOCK_SLEEP_STATS` set, says on stderr how many successors sleep sets skipped, before
+    /// the search ends or goes on without them.
+    fn sleep_summary(&self) {
+        if let Some(sleeping) = &self.sleeping
+            && std::env::var_os("SPOCK_SLEEP_STATS").is_some()
+        {
+            eprintln!("sleep sets: skipped {} of {}", sleeping.skipped, self.generated);
+        }
+    }
+
+    /// Notes what a test wants to know of `level`, and breaks `masks`, the next frontier's, as it
+    /// asks.
+    #[cfg(test)]
+    fn probe(&self, level: &Level, found: &[Found], next: &[StateId], masks: &mut Vec<u64>) {
+        let Some(probe) = self.options.probe else { return };
+        let marks = next.iter().map(|id| self.shared.seen.mark(*id)).collect();
+        probe.marks.lock().expect("the marks").push(marks);
+        let Some(asleep) = &level.asleep else { return };
+        let slept: u64 = asleep.iter().map(|m| u64::from(m.count_ones())).sum();
+        *probe.skipped.lock().expect("the count").get_or_insert(0) += slept;
+        if probe.fault == Some(Fault::FirstArrival)
+            && let Some(sets) = self.shared.sleep.get()
+        {
+            let last = sleep::last_arrivals(found.iter().flat_map(|f| f.arrivals.iter().copied()));
+            *masks = sleep::next_masks(sets, level, next.iter().map(|id| last[id]));
+        }
+    }
+
     /// For each action a step of `next` can be named by, the step of least position that takes
     /// it, and a shortest behavior through it; and the actions no reachable state takes. It
     /// runs `next` again on each level's states in TLC's order, stopping once every action has
@@ -2612,7 +2775,7 @@ impl Search<'_, '_> {
         marks.sort_unstable();
         let before = |pos: u64| -> u64 {
             let parent = (pos >> SUCC_BITS) as usize;
-            level.counts[..parent].iter().map(|c| c.load(Ordering::Relaxed)).sum()
+            (0..parent).map(|p| level.successors(p)).sum()
         };
         let depth = self.frontiers.len() - 1;
         let parent_of = |pos: u64| level.frontier[(pos >> SUCC_BITS) as usize];
@@ -2679,6 +2842,8 @@ struct Worker<'c, 's> {
     heap: Heap<'s>,
     writer: crate::seen::Writer<'s>,
     walk: Vm<'c, 's>,
+    /// Runs the sleep sets' own code, once the search has them.
+    sleeper: Option<Vm<'c, 's>>,
     checks: Vm<'c, 's>,
     keys: Keys,
 }
@@ -2689,6 +2854,7 @@ impl<'c, 's> Worker<'c, 's> {
             heap: Heap::new(shared.store.writer(w + 1)),
             writer: shared.seen.writer(w),
             walk: Vm::new(&shared.compiled.code, shared.compiled.vars),
+            sleeper: None,
             checks: Vm::new(&shared.compiled.code, shared.compiled.vars),
             keys: Keys::default(),
         }
@@ -2698,11 +2864,11 @@ impl<'c, 's> Worker<'c, 's> {
     /// the others, and its panic is the task's first problem.
     fn perform(&mut self, shared: &'c Shared<'s>, task: &Task) -> Found {
         let mut found = Found::default();
-        let Worker { heap, writer, walk, checks, keys } = self;
+        let Worker { heap, writer, walk, sleeper, checks, keys } = self;
         let done = std::panic::catch_unwind(AssertUnwindSafe(|| match task {
             Task::Init => find_initial(shared, heap, writer, walk, checks, keys, &mut found),
             Task::Level(level) => {
-                expand_level(shared, level, heap, writer, walk, checks, keys, &mut found)
+                expand_level(shared, level, heap, writer, walk, sleeper, checks, keys, &mut found)
             }
             Task::Live(task) => evaluate_live(shared, task, heap, checks),
         }));
@@ -3071,6 +3237,7 @@ impl<'s> Look<'_, '_, '_, 's> {
             match self.writer.insert(as_u32(packed_entry), hash, pos) {
                 Inserted::New(id) => {
                     self.found.new.push(id);
+                    self.found.arrived(id, pos);
                     packer.unpack(heap.store, packed_entry, self.unpack_buf);
                     let succ: &[Word] = self.unpack_buf;
                     let changed = changes(compiled, succ, Some(cur));
@@ -3089,6 +3256,7 @@ impl<'s> Look<'_, '_, '_, 's> {
                 Inserted::Seen(id) => {
                     if id.index() >= level.watermarks[id.worker()] {
                         seen.lower_mark(id, pos);
+                        self.found.arrived(id, pos);
                     }
                 }
             }
@@ -3156,6 +3324,7 @@ impl<'s> Look<'_, '_, '_, 's> {
             match inserted {
                 Inserted::New(id) => {
                     self.found.new.push(id);
+                    self.found.arrived(id, pos);
                     let checked = violated(checks, heap, compiled, succ, Some(cur), get_changed());
                     if !matches!(checked, Ok(None)) {
                         self.found.violations.push((id, checked.map(|v| v.expect("a violation"))));
@@ -3171,6 +3340,7 @@ impl<'s> Look<'_, '_, '_, 's> {
                 Inserted::Seen(id) => {
                     if id.index() >= level.watermarks[id.worker()] {
                         seen.lower_mark(id, pos);
+                        self.found.arrived(id, pos);
                     }
                 }
             }
@@ -3256,6 +3426,7 @@ impl<'s> Look<'_, '_, '_, 's> {
             match inserted {
                 Inserted::New(id) => {
                     found.new.push(id);
+                    found.arrived(id, pos);
                     // A stutter isn't a step of the graph.
                     if shared.record && level.frontier[p] != id {
                         found.steps.push((level.frontier[p], id));
@@ -3278,11 +3449,11 @@ impl<'s> Look<'_, '_, '_, 's> {
                     }
                 }
                 Inserted::Seen(id) => {
-                    if id.index() >= level.watermarks[id.worker()]
-                        && seen.lower_mark(id, pos)
-                        && compiled.keyed()
-                    {
-                        found.kept.push((id, pos, succ.to_vec()));
+                    if id.index() >= level.watermarks[id.worker()] {
+                        found.arrived(id, pos);
+                        if seen.lower_mark(id, pos) && compiled.keyed() {
+                            found.kept.push((id, pos, succ.to_vec()));
+                        }
                     }
                     // A stutter isn't a step of the graph.
                     if shared.record && level.frontier[p] != id {
@@ -3319,12 +3490,13 @@ impl<'s> Look<'_, '_, '_, 's> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn expand_level<'s>(
-    shared: &Shared<'s>,
+fn expand_level<'c, 's>(
+    shared: &'c Shared<'s>,
     level: &Level,
     heap: &mut Heap<'s>,
     writer: &mut crate::seen::Writer,
-    walk: &mut Vm<'_, 's>,
+    walk: &mut Vm<'c, 's>,
+    sleeper: &mut Option<Vm<'c, 's>>,
     checks: &mut Vm<'_, 's>,
     keys: &mut Keys,
     found: &mut Found,
@@ -3332,6 +3504,10 @@ fn expand_level<'s>(
     let (compiled, seen) = (shared.compiled, shared.seen);
     let vars = compiled.vars;
     let n = level.frontier.len();
+    let (walk, entry) = match level.asleep.as_ref().and(shared.sleep.get()) {
+        Some(sets) => (sleeper.get_or_insert_with(|| Vm::new(&sets.code, vars)), &sets.entry),
+        None => (walk, &compiled.next),
+    };
     // Under a symmetry or view, an entry is the state and then its key (RFD0007).
     let batch_width = shared.packer.as_ref().map_or(compiled.entry_words(), |p| p.packed_words);
     let batch = &mut Batch::new(batch_width);
@@ -3341,6 +3517,8 @@ fn expand_level<'s>(
     let mut por_succs: Vec<Vec<Word>> = Vec::new();
     let claim = (n / (shared.workers * 8)).clamp(1, CLAIM);
     let mut claims_done = 0u32;
+    #[cfg(test)]
+    let fault = shared.fault;
     loop {
         if shared.oom.load(Ordering::Acquire) || crate::memory::is_oom_tripped() {
             shared.oom.store(true, Ordering::Release);
@@ -3389,6 +3567,11 @@ fn expand_level<'s>(
             };
             let mut k = 0u64;
             let mut stop = None;
+            // With sleep sets, the instances to skip, and those that have a successor: a sleeper
+            // does, though it isn't run.
+            let sleep = level.asleep.as_ref().map(|asleep| asleep[p]);
+            let mut enabled = sleep.unwrap_or(0);
+            walk.sleep = enabled;
             let result = if !compiled.por_candidates.is_empty()
                 && try_por_ample(shared, cur, heap, walk, &mut look, &mut por_succs)
             {
@@ -3421,8 +3604,20 @@ fn expand_level<'s>(
                 }
                 Ok(true)
             } else {
-                walk.run(heap, &compiled.next, cur, &mut |heap, succ, emitted| {
-                    let Ok(at) = u32::try_from(k) else {
+                walk.run(heap, entry, cur, &mut |heap, succ, emitted| {
+                    let at = if sleep.is_some() {
+                        // The instances before this one, and itself. It counts from here on, whatever
+                        // the constraints then say of its successor.
+                        let (before, own) =
+                            (emitted.gates >> 1, emitted.gates & !(emitted.gates >> 1));
+                        debug_assert_eq!(enabled & own, 0, "an instance yields twice");
+                        #[cfg(test)]
+                        let own = if fault == Some(Fault::EnabledLate) { 0 } else { own };
+                        enabled |= own;
+                        (enabled & before).count_ones()
+                    } else if let Ok(at) = u32::try_from(k) {
+                        at
+                    } else {
                         return Err(Error::new(format!(
                             "a state produced more than {} successors",
                             u32::MAX
@@ -3489,14 +3684,33 @@ fn expand_level<'s>(
                             }
                         }
                     }
+                    #[cfg(test)]
+                    if fault == Some(Fault::EnabledLate) {
+                        enabled |= emitted.gates & !(emitted.gates >> 1);
+                    }
                     Ok(stop.is_none())
                 })
             };
+            // An error's index: the successors before it, and that of the instance that failed if it
+            // had one. The sleepers after it don't count.
+            let mut failed_at = k;
+            if sleep.is_some() {
+                failed_at = u64::from((enabled & walk.gates).count_ones());
+                k = u64::from(enabled.count_ones());
+                #[cfg(test)]
+                match fault {
+                    Some(Fault::LaterSleepersCounted) => failed_at = k,
+                    Some(Fault::SleepersUncounted) => {
+                        k = u64::from((enabled & !sleep.unwrap_or(0)).count_ones())
+                    }
+                    _ => {}
+                }
+            }
             let stop = match (stop, result) {
                 (Some(stop), _) => Some(stop),
                 // The successors found before the error come first.
                 (None, Err(err)) => look.flush(heap, batch).or(Some(Stop {
-                    event: Some((k.min(u64::from(u32::MAX)) as u32, successor_error(err))),
+                    event: Some((failed_at.min(u64::from(u32::MAX)) as u32, successor_error(err))),
                 })),
                 (None, Ok(_)) => look.flush(heap, batch).or_else(|| {
                     if k != 0 || !compiled.deadlock {
@@ -3518,7 +3732,8 @@ fn expand_level<'s>(
             };
             // The successors found, some maybe after a stop: a report counts those of the
             // state it stops at by the stop's position, and only sums the states' before.
-            level.counts[p].store(k, Ordering::Relaxed);
+            let count = if sleep.is_some() { enabled } else { k };
+            level.counts[p].store(count, Ordering::Relaxed);
             found.generated += k;
             let event = stop.and_then(|stop| stop.event);
             if let Some((at, problem)) = event {

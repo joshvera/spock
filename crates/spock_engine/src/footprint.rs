@@ -1,9 +1,10 @@
-//! Per-slot read and write footprints of action instances (RFD0027, phase 1).
+//! Per-slot read and write footprints of action instances (RFD0027).
 //!
 //! [`analyze`] unrolls `next` into **instances**, one for each path through its choices with the
 //! binders fixed, and finds which slots of the state (RFD0004) each may read and may write.
 //! [`sleep_plan`] says which of them are independent, and which may sleep in a breadth-first search.
-//! Nothing in the search uses either yet.
+//! In a long search, the compiler gives each instance a gate by that plan, and `search/sleep.rs`
+//! picks the masks.
 //!
 //! Two instances are independent if neither writes a slot the other reads or writes. That has to
 //! hold only in reachable states, so footprints may use a proven bound on what each slot holds:
@@ -19,7 +20,7 @@ mod unroll;
 mod value;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::fmt;
 

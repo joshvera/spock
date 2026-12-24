@@ -42,6 +42,15 @@ pub struct Options {
     /// comprehension fusion, hoisting, memoization, constant folding, etc.).
     /// Defaults to `true`, or `false` when `SPOCK_NO_REWRITES` is set to a non-zero value.
     pub rewrites: bool,
+    /// Skip successors that a search is known to find elsewhere (sleep sets, RFD0027). The report
+    /// is the same but for its time. Defaults to `true`, or `false` when `SPOCK_NO_SLEEP` is set
+    /// to a non-zero value.
+    pub sleep: bool,
+    /// How many successors a search generates before it uses sleep sets, which take a few
+    /// milliseconds to make. Defaults to `SPOCK_SLEEP_AFTER` if it is set to a number.
+    pub sleep_after: u64,
+    #[cfg(test)]
+    pub(crate) probe: Option<&'static crate::search::Probe>,
 }
 
 impl Default for Options {
@@ -57,6 +66,10 @@ impl Default for Options {
             por: true,
             auto_symmetry: false,
             rewrites: crate::compile::CompileOptions::default_rewrites(),
+            sleep: crate::compile::CompileOptions::default_sleep(),
+            sleep_after: crate::compile::CompileOptions::default_sleep_after(),
+            #[cfg(test)]
+            probe: None,
         }
     }
 }

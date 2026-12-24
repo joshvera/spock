@@ -1,8 +1,9 @@
 # RFD0027 - Per-slot footprints and exact BFS sleep sets
 
 - Feature Name: `bfs-sleep-sets`
-- Status: Draft, for cross-model review. Phase 1's analysis is in `spock_engine::footprint`, value
-  bounds included; the search doesn't use it yet.
+- Status: Draft, for cross-model review. Phases 1 to 3 are implemented: the analysis in
+  `spock_engine::footprint`, value bounds included, and the search in `search/sleep.rs`. The search
+  uses them by default, ahead of phase 4's Lean obligations (see the plan).
 - Author: Josh Vera
 - Start Date: 2026-12-23
 - Crates affected: `spock_engine`; `formal/TypedTLA`
@@ -321,13 +322,20 @@ case, so there is one code path.
 `seen.rs` doesn't change. In `compile.rs` and `code.rs`:
 
 ```rust
-struct SleepPlan {
+struct SleepSets {
+    code: Code,                 // its own, made at a barrier once the search is long enough
     entry: Entry,               // `next`, unrolled, with a gate before each instance
     dep: Box<[u64]>,            // dep[a] has bit b if a and b are dependent, and bit a
     can_sleep: u64,             // the instances that write nothing a constraint reads
 }
 
 Inst::SleepGate { bit: u8, to: Label }   // records `bit` as current; jumps if it is asleep
+
+struct Vm {
+    // ..
+    sleep: u64,                 // the instances to skip
+    gates: u64,                 // the bits up to and including the current gate, or none
+}
 ```
 
 In `search.rs`:
@@ -335,8 +343,9 @@ In `search.rs`:
 ```rust
 struct Level {
     // ..
-    sleep: Vec<u64>,            // by place in the frontier; read-only during the level
-    enabled: Vec<AtomicU64>,    // written once, by the worker that expands the state
+    asleep: Option<Vec<u64>>,   // by place in the frontier; read-only during the level
+    counts: Vec<AtomicU64>,     // with sleep sets, `enabled`: written once, by the worker that
+                                // expands the state
 }
 ```
 
@@ -399,12 +408,22 @@ The prototype uses one count for all of these: emissions so far plus every sleep
 those after the failing instance. So it would report too high a `generated`. Philosophers7 has no
 errors, and its parity run couldn't show this.
 
+### Turning it on late
+
+The analysis takes a few milliseconds, and machine code for the unrolled entry some tens more, which
+a short search never earns back. So a search starts without sleep sets, and makes them at the first
+barrier after 2^19 successors. No state of the frontier sleeps then: the empty mask is sound, and the
+masks after it are subsets of the ones it would have had. `SPOCK_SLEEP_AFTER=0` starts with them, for
+differential tests.
+
 ### Turning it off at run time
 
 Any subset of a mask is sound, and the empty mask is a subset. So if few successors are being
 skipped after the first million or so, the search can clear the masks at a barrier and return to
 `next`, with the same answer. The decision must use only counts from finished levels, so that it
-doesn't depend on timing.
+doesn't depend on timing. It is made at every barrier once 2^20 successors are generated with
+sleep sets: they go on while they have skipped at least one in 16. `SPOCK_SLEEP_STATS=1` prints what
+they skipped.
 
 ## Patching packed states (follow-on)
 
@@ -489,8 +508,10 @@ the barrier computes this search's masks with several workers is 7, and isn't pr
 9. **`patch_eq_pack`** (follow-on). Patching the parent's words over `writes a` equals packing the
    child, given in-range values. It builds on `packBitFields_roundtrip`.
 
-Obligations 4 to 7 come before the feature is on by default. Obligations 2 and 3 come before
-value bounds are.
+The plan was for obligations 4 to 7 to come before the feature is on by default, and 2 and 3 before
+value bounds are. The implementation went ahead of both: it is on by default, with value bounds, on
+the evidence of the differential tests and the negative controls. Obligations 1, 2, 3 and 7,
+and the first-arrival half of 8, are still to be proved in Lean.
 
 ## Implementation plan
 
@@ -504,7 +525,9 @@ Each phase is separate, and off by default until its gate passes.
    barrier pass, the opt-outs and `SPOCK_NO_SLEEP`. *Gate:* parity and speed, below.
 3. **Value bounds.** *Gate:* Philosophers7 skips about 81.7%, and the bounds hold on every
    state of every port.
-4. **On by default**, with the run-time cutoff, once Lean obligations 4 to 7 are proved.
+4. **On by default**, with the run-time cutoff, once Lean obligations 4 to 7 are proved. It is on
+   already, with the cutoff, and obligation 7 is open, as is 1, which its footprints rest on. To wait for the proof, change the default in
+   `CompileOptions::default_sleep`.
 5. **Packed-word patching.** *Gate:* the debug comparison, and MCbtree no slower than unpacked.
 
 ### Correctness gates
@@ -634,8 +657,10 @@ concurrency tester (`pkg/verify/conc.blood`) uses them over schedules and prompt
 
 ### During implementation
 
-- The limit on values per slot, and on the size of the unrolled entry.
-- The threshold for the run-time cutoff.
+- The limit on values per slot. The unrolled entry's is 8,192 instructions. If it is too large
+  for machine code and the model's own code isn't, the search goes on without sleep sets.
+- When to start using them: after 2^19 successors, for now.
+- Whether the run-time cutoff's threshold, one successor in 16, is the right one.
 - Whether guards shared by several instances should be evaluated once, before their gates.
 
 ## Future possibilities

@@ -1,0 +1,109 @@
+// The dining philosophers of RFD0027's benchmark, for `sleep_tests.rs`: `finish` lets go of every
+// fork a philosopher holds, and only the bounds on what is reachable say which those can be.
+
+const COUNT: Int;
+// How often each may eat. A third time breaks the type of `meals`.
+const ROUNDS: Int;
+
+type Seats = 0..COUNT;
+
+type Phase =
+    | Thinking
+    | Hungry
+    | Eating
+
+fn left(seat: Seats) -> Seats {
+    seat
+}
+
+fn right(seat: Int) -> Int {
+    (seat + 1) % COUNT
+}
+
+struct State {
+    phase: Map<Seats, Phase>,
+    owner: Map<Seats, 0..=COUNT>,
+    meals: Map<Seats, 0..=2>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: {seat -> Thinking for seat: Seats},
+            owner: {fork -> COUNT for fork: Seats},
+            meals: {seat -> 0 for seat: Seats},
+        }
+    }
+
+    action hunger(self, seat: Seats) -> State {
+        require self.phase[seat] == Thinking;
+        require self.meals[seat] < ROUNDS;
+        Self {
+            ..self,
+            phase: self.phase.update(seat, Hungry),
+        }
+    }
+
+    action pick(self, seat: Seats, fork: Seats) -> State {
+        require self.phase[seat] == Hungry;
+        require self.owner[fork] == COUNT;
+        Self {
+            ..self,
+            owner: self.owner.update(fork, seat),
+        }
+    }
+
+    action eat(self, seat: Seats) -> State {
+        require self.phase[seat] == Hungry;
+        require self.owner[left(seat)] == seat;
+        require self.owner[right(seat)] == seat;
+        Self {
+            ..self,
+            phase: self.phase.update(seat, Eating),
+            meals: self.meals.update(seat, self.meals[seat] + 1),
+        }
+    }
+
+    action finish(self, seat: Seats) -> State {
+        require self.phase[seat] == Eating;
+        Self {
+            ..self,
+            phase: self.phase.update(seat, Thinking),
+            owner:
+                {
+                    fork -> if self.owner[fork] == seat {
+                        COUNT
+                    } else {
+                        self.owner[fork]
+                    } for fork: Seats
+                },
+        }
+    }
+
+    action next(self) -> State {
+        any seat: Seats {
+            self.hunger(seat),
+            any fork in {left(seat), right(seat)} {
+                self.pick(seat, fork)
+            },
+            self.eat(seat),
+            self.finish(seat),
+        }
+    }
+
+    fn no_shared_fork(self) -> Bool {
+        all seat: Seats {
+            self.phase[seat] == Eating
+            ==> self.owner[left(seat)] == seat && self.owner[right(seat)] == seat
+        }
+    }
+}
+
+model m {
+    const COUNT = 3;
+    const ROUNDS = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_shared_fork];
+    deadlock = false;
+}

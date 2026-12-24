@@ -96,6 +96,9 @@ pub(crate) struct Emitted<'o> {
     /// The registers, which hold the arguments of the action that emitted it
     /// (`code.sites[site].args`).
     pub regs: &'o [Word],
+    /// The bits of the action instances up to the one that emitted it, in an unrolled `next`
+    /// ([`Vm::gates`]).
+    pub gates: u64,
 }
 
 /// How deep recursive calls may go before it is an error (RFD0001).
@@ -304,6 +307,11 @@ pub(crate) struct Vm<'c, 's> {
     pub split: Option<Splitter<'c>>,
     /// Optional loop/call budget for bounded compile-time constant folding (`usize::MAX` = unlimited).
     step_budget: usize,
+    /// The action instances `Inst::SleepGate` skips, as bits.
+    pub sleep: u64,
+    /// The bits of the instances up to the last whose gate the run reached, skipped or not: none
+    /// before the first gate, and in code without gates.
+    pub gates: u64,
 }
 
 impl<'c, 's> Vm<'c, 's> {
@@ -332,6 +340,8 @@ impl<'c, 's> Vm<'c, 's> {
             cur_overflow: Overflow::new(code.layout.fields.len()),
             split: None,
             step_budget: usize::MAX,
+            sleep: 0,
+            gates: 0,
         }
     }
 
@@ -369,6 +379,7 @@ impl<'c, 's> Vm<'c, 's> {
     ) -> Result<bool> {
         let base = self.stack.len();
         let code = self.code;
+        self.gates = 0;
         let pc = code.pos(entry.at);
         let r = match code.native.get() {
             Some(native) => native.run(self, heap, pc, cur, emit, base),
@@ -499,7 +510,7 @@ impl<'c, 's> Vm<'c, 's> {
             }
         }
         let overflow = self.next_overflow.fields();
-        emit(heap, &self.next, Emitted { site, pos, overflow, regs: &self.regs })
+        emit(heap, &self.next, Emitted { site, pos, overflow, regs: &self.regs, gates: self.gates })
     }
 
     /// `IterRange`: loop `it` goes over `lo..=hi` (`inclusive`) or `lo..hi`, as small
@@ -1137,6 +1148,12 @@ impl<'c, 's> Vm<'c, 's> {
                 Inst::StackMark { dst } => self.regs[dst as usize] = self.stack_mark(),
                 Inst::StackReset { src } => self.stack_reset(self.regs[src as usize]),
                 Inst::Hit { arm } => self.hit(arm),
+                Inst::SleepGate { bit, to } => {
+                    self.gates = gates_through(bit);
+                    if self.sleep >> bit & 1 != 0 {
+                        pc = to.0 as usize;
+                    }
+                }
             }
         }
     }

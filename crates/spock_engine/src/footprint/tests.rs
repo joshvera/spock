@@ -24,7 +24,7 @@ use crate::{
 
 const MODES: [ValueBounds; 2] = [ValueBounds::Unbounded, ValueBounds::FixedPoint];
 
-fn ports() -> Vec<(String, String, String)> {
+pub(crate) fn ports() -> Vec<(String, String, String)> {
     let dir = format!("{}/../../specs", env!("CARGO_MANIFEST_DIR"));
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
