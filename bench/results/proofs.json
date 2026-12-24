@@ -1,15 +1,15 @@
 {
-  "date": "2026-12-17",
+  "date": "2026-12-23",
   "machine": "Apple M4 Pro (12 workers, built-in pure-Rust native SMT)",
-  "notes": "Unbounded inductive invariant proofs via `spock prove` (spock 0.18.0 (5cf0e38), built-in pure-Rust EPR + native SMT solver, zero external solver required).",
+  "notes": "Unbounded inductive invariant proofs via `spock prove` (spock 0.19.0 (01407e5), built-in pure-Rust EPR + native SMT solver, zero external solver required).",
   "proofs": [
     {
       "slug": "proof-tcommit",
       "rubric": "TCommit",
       "detail": "any N",
       "vcs": 5,
-      "coldSecs": 0.008,
-      "cachedLabel": "10 ms cached",
+      "coldSecs": 0.309,
+      "cachedLabel": "20 ms cached",
       "specPath": "specs/tcommit.spock",
       "reproduceCmd": "spock prove specs/tcommit.spock --no-cache",
       "summary": "Unbounded inductive safety proof for Transaction Commit over any number of resource managers (5 verification conditions)."
@@ -19,8 +19,8 @@
       "rubric": "Simple",
       "detail": "any N",
       "vcs": 48,
-      "coldSecs": 0.089,
-      "cachedLabel": "24 ms cached",
+      "coldSecs": 0.144,
+      "cachedLabel": "49 ms cached",
       "specPath": "specs/simple.spock",
       "reproduceCmd": "spock prove specs/simple.spock --no-cache",
       "summary": "Unbounded inductive invariant proof (48 VCs) discharged automatically in 110 ms cold / 30 ms cached."
@@ -30,8 +30,8 @@
       "rubric": "LockHS",
       "detail": "any N",
       "vcs": 115,
-      "coldSecs": 0.149,
-      "cachedLabel": "27 ms cached",
+      "coldSecs": 0.292,
+      "cachedLabel": "63 ms cached",
       "specPath": "specs/lock_hs.spock",
       "reproduceCmd": "spock prove specs/lock_hs.spock --no-cache",
       "summary": "Mutual exclusion proof with auxiliary variables (115 VCs) proved in 130 ms."
@@ -41,8 +41,8 @@
       "rubric": "CRDT",
       "detail": "any N",
       "vcs": 116,
-      "coldSecs": 0.063,
-      "cachedLabel": "26 ms cached",
+      "coldSecs": 0.106,
+      "cachedLabel": "50 ms cached",
       "specPath": "specs/crdt.spock",
       "reproduceCmd": "spock prove specs/crdt.spock --no-cache",
       "summary": "Unbounded CRDT monotonicity & convergence proof (116 VCs) proved in 370 ms."
@@ -52,8 +52,8 @@
       "rubric": "Bakery",
       "detail": "any N",
       "vcs": 777,
-      "coldSecs": 0.196,
-      "cachedLabel": "45 ms cached",
+      "coldSecs": 0.354,
+      "cachedLabel": "86 ms cached",
       "specPath": "specs/bakery.spock",
       "reproduceCmd": "spock prove specs/bakery.spock --no-cache",
       "summary": "Full unbounded mutual exclusion proof for Lamport Bakery (777 VCs) discharged automatically in 330 ms."

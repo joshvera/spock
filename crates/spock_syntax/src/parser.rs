@@ -544,7 +544,7 @@ impl Parser {
         Ok(SpecItem { name, entries, span: start.to(self.prev_span()) })
     }
 
-    /// `consensus::main via State::as_consensus`.
+    /// `consensus::main via State::as_consensus [hiding x: T | hiding (h1: T1, h2: T2)]`.
     fn refinement(&mut self) -> Result<Refinement> {
         let spec = self.path("a spec")?;
         // `via` is a keyword only here, so that it stays a name elsewhere.
@@ -559,8 +559,26 @@ impl Parser {
             }
         }
         let map = self.path("a function")?;
-        let span = spec.span.to(map.span);
-        Ok(Refinement { spec, map, span })
+        let hiding = match self.peek() {
+            Tok::Ident(word) if word == "hiding" => {
+                let hiding_span = self.bump().span;
+                if self.eat(Punct::LParen) {
+                    let binders = self.list(Punct::Comma, Punct::RParen, |p| p.binder())?;
+                    if binders.is_empty() {
+                        return Err(Diagnostic::new(
+                            hiding_span.to(self.prev_span()),
+                            "`hiding` needs at least one hidden variable binder",
+                        ));
+                    }
+                    binders
+                } else {
+                    vec![self.binder()?]
+                }
+            }
+            _ => Vec::new(),
+        };
+        let span = spec.span.to(self.prev_span());
+        Ok(Refinement { spec, map, hiding, span })
     }
 
     fn const_item(&mut self) -> Result<ConstItem> {
@@ -1649,6 +1667,18 @@ impl Parser {
             {
                 self.bump();
                 self.random(start)
+            }
+            Tok::Ident(ref name)
+                if (name == "exists_var" || name == "forall_var")
+                    && matches!(self.peek_at(1), Tok::Ident(_))
+                    && matches!(
+                        self.peek_at(2),
+                        Tok::Punct(Punct::Colon) | Tok::Keyword(Keyword::In)
+                    ) =>
+            {
+                let quant = if name == "exists_var" { Quant::ExistsVar } else { Quant::ForallVar };
+                self.bump();
+                self.quant(quant, start)
             }
             Tok::Ident(_) => {
                 let path = self.path("a name")?;

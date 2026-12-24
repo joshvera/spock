@@ -647,6 +647,38 @@ fn subst_ho_expr(
                 sp,
             )
         }
+        ExprKind::UnboundedQuant { kind, vars, body } => {
+            let mut inner_vals = val_map.clone();
+            let mut inner_fns = fn_map.clone();
+            for v in vars {
+                inner_vals.remove(v);
+                inner_fns.remove(v);
+            }
+            Expr::new(
+                ExprKind::UnboundedQuant {
+                    kind: *kind,
+                    vars: vars.clone(),
+                    body: Box::new(subst_ho_expr(body, &inner_vals, &inner_fns, depth)),
+                },
+                sp,
+            )
+        }
+        ExprKind::TemporalQuant { kind, vars, body } => {
+            let mut inner_vals = val_map.clone();
+            let mut inner_fns = fn_map.clone();
+            for v in vars {
+                inner_vals.remove(v);
+                inner_fns.remove(v);
+            }
+            Expr::new(
+                ExprKind::TemporalQuant {
+                    kind: *kind,
+                    vars: vars.clone(),
+                    body: Box::new(subst_ho_expr(body, &inner_vals, &inner_fns, depth)),
+                },
+                sp,
+            )
+        }
         ExprKind::Choose { pat, domain, body } => {
             let dom = domain.as_ref().map(|d| Box::new(subst_ho_expr(d, val_map, fn_map, depth)));
             let mut inner_vals = val_map.clone();
@@ -1077,7 +1109,9 @@ fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
             bounds.iter().any(|b| expr_mentions_ident(&b.domain, target))
                 || expr_mentions_ident(body, target)
         }
-        ExprKind::UnboundedQuant { body, .. } => expr_mentions_ident(body, target),
+        ExprKind::UnboundedQuant { body, .. } | ExprKind::TemporalQuant { body, .. } => {
+            expr_mentions_ident(body, target)
+        }
         ExprKind::Choose { domain, body, .. } => {
             domain.as_ref().is_some_and(|d| expr_mentions_ident(d, target))
                 || expr_mentions_ident(body, target)
@@ -1240,6 +1274,9 @@ pub(crate) fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mu
         },
         ExprKind::UnboundedQuant { kind, vars, body } => {
             ExprKind::UnboundedQuant { kind: *kind, vars: vars.clone(), body: Box::new(f(body)) }
+        }
+        ExprKind::TemporalQuant { kind, vars, body } => {
+            ExprKind::TemporalQuant { kind: *kind, vars: vars.clone(), body: Box::new(f(body)) }
         }
         ExprKind::Choose { pat, domain, body } => ExprKind::Choose {
             pat: pat.clone(),
@@ -2076,6 +2113,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 "circ" => InfixOp::Concat,
                 "times" => InfixOp::CartProd,
                 "leads_to" => InfixOp::LeadsTo,
+                "plus_arrow" => InfixOp::Guarantees,
                 "map_to" => InfixOp::MapTo,
                 "compose" => InfixOp::FuncOverride,
                 "cdot" => InfixOp::Compose,
@@ -2175,9 +2213,12 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
         }
 
         "unbounded_quantification" => {
-            let kind = match node.child_by_field_name("quantifier").map(|n| n.kind()) {
-                Some("exists" | "temporal_exists") => QuantKind::Exists,
-                _ => QuantKind::Forall,
+            let (is_temporal, kind) = match node.child_by_field_name("quantifier").map(|n| n.kind())
+            {
+                Some("temporal_exists") => (true, QuantKind::Exists),
+                Some("temporal_forall") => (true, QuantKind::Forall),
+                Some("exists") => (false, QuantKind::Exists),
+                _ => (false, QuantKind::Forall),
             };
             let mut vars = Vec::new();
             let mut c = node.walk();
@@ -2190,7 +2231,11 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 node.child_by_field_name("expression").map(|n| lower_expr(n, src)).unwrap_or_else(
                     || Expr::new(ExprKind::Unsupported("missing quant body".into()), sp),
                 );
-            Expr::new(ExprKind::UnboundedQuant { kind, vars, body: Box::new(body) }, sp)
+            if is_temporal {
+                Expr::new(ExprKind::TemporalQuant { kind, vars, body: Box::new(body) }, sp)
+            } else {
+                Expr::new(ExprKind::UnboundedQuant { kind, vars, body: Box::new(body) }, sp)
+            }
         }
 
         "choose" => {

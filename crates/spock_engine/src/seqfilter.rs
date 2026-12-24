@@ -511,11 +511,14 @@ impl<'p> Pass<'p> {
                     self.rewrite_temporal(x);
                 }
             }
-            Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) => {
+            Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) | Temporal::Guarantees(a, b) => {
                 self.rewrite_temporal(a);
                 self.rewrite_temporal(b);
             }
-            Temporal::All(_, dom, body) | Temporal::Any(_, dom, body) => {
+            Temporal::All(_, dom, body)
+            | Temporal::Any(_, dom, body)
+            | Temporal::ExistsVar { domain: dom, body, .. }
+            | Temporal::ForallVar { domain: dom, body, .. } => {
                 if let Domain::Set(s) = dom {
                     self.rewrite_expr(s);
                 }

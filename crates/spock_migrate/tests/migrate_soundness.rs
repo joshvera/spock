@@ -1,0 +1,273 @@
+//! End-to-end soundness regression tests for `spock_migrate` (GitHub issues #87, #88, #89).
+
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, migrate_str};
+
+fn check_migrated(name: &str, code: &str) -> spock_engine::Report {
+    let program = spock_types::load(name, code, None).unwrap_or_else(|err| {
+        panic!("spock_types::load failed for {name}:\n{code}\nerror: {err:?}")
+    });
+    check(&program, &Options::exact())
+}
+
+#[test]
+fn issue_87_range_cup_singleton_does_not_drop_extra_value() {
+    // Reproducer #87 (Fork.tla): `Seats == 0..(Count - 1)`, `owner \in Seats \cup {Count}`,
+    // `Init == owner = Count`. Typing `owner: Seats` drops `{Count}` and triggers a spurious
+    // `State.owner` range violation in the initial state.
+    let tla = r#"
+---- MODULE Fork ----
+EXTENDS Integers
+CONSTANT Count
+VARIABLE owner
+
+Seats == 0..(Count - 1)
+TypeOK == owner \in Seats \cup {Count}
+Init == owner = Count
+Next == \E s \in Seats : owner' = s
+Spec == Init /\ [][Next]_owner
+====
+"#;
+    let cfg = r#"
+CONSTANT Count = 3
+SPECIFICATION Spec
+INVARIANT TypeOK
+"#;
+
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..MigrateOptions::default() };
+        let res = migrate_str(tla, Some(cfg), &opts).expect("Fork.tla must migrate");
+        assert!(
+            res.typecheck_errors.is_empty(),
+            "optimize={optimize}: typecheck errors: {:?}\n{}",
+            res.typecheck_errors,
+            res.code
+        );
+        assert!(
+            !res.code.contains("owner: Seats"),
+            "optimize={optimize}: `owner` must not be narrowed to `Seats`:\n{}",
+            res.code
+        );
+        let report = check_migrated("fork.spock", &res.code);
+        assert_eq!(
+            report.outcome,
+            Outcome::Ok,
+            "optimize={optimize}: expected Outcome::Ok, got {:?}\n{}",
+            report.outcome,
+            res.code
+        );
+        assert_eq!(report.distinct, 4, "optimize={optimize}: expected 4 distinct states (0..=3)");
+    }
+
+    // Non-contiguous singleton extension (`Seats \cup {Count + 10}`) cannot form a single range
+    // and must widen to `Int` while keeping `TypeOK` intact.
+    let gapped_tla = tla
+        .replace("Seats \\cup {Count}", "Seats \\cup {Count + 10}")
+        .replace("Init == owner = Count", "Init == owner = Count + 10");
+    let res = migrate_str(&gapped_tla, Some(cfg), &MigrateOptions::default())
+        .expect("gapped Fork.tla must migrate");
+    assert!(
+        res.typecheck_errors.is_empty(),
+        "gapped typecheck errors: {:?}\n{}",
+        res.typecheck_errors,
+        res.code
+    );
+    assert!(
+        !res.code.contains("owner: Seats"),
+        "gapped `owner` must not be narrowed to `Seats`:\n{}",
+        res.code
+    );
+    let report = check_migrated("fork_gapped.spock", &res.code);
+    assert_eq!(
+        report.outcome,
+        Outcome::Ok,
+        "gapped expected Outcome::Ok, got {:?}\n{}",
+        report.outcome,
+        res.code
+    );
+    assert_eq!(report.distinct, 4, "gapped expected 4 distinct states (0, 1, 2, 13)");
+}
+
+#[test]
+fn issue_88_init_also_listed_as_invariant_is_checked() {
+    // Reproducer #88 (Inductive.tla): `ISpec == Inv /\ [][Next]_x` with `INVARIANT Inv`
+    // and `Next == x' = x + 1` must emit `Inv` in `invariants = [...]` and fail with
+    // `Outcome::InvariantViolated` on `Inv`.
+    let tla = r#"
+---- MODULE Inductive ----
+EXTENDS Integers
+VARIABLE x
+
+Inv == x \in 0..2 /\ x <= 1
+Next == x' = x + 1
+ISpec == Inv /\ [][Next]_x
+====
+"#;
+    let cfg = r#"
+SPECIFICATION ISpec
+INVARIANT Inv
+"#;
+
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..MigrateOptions::default() };
+        let res = migrate_str(tla, Some(cfg), &opts).expect("Inductive.tla must migrate");
+        assert!(
+            res.typecheck_errors.is_empty(),
+            "optimize={optimize}: typecheck errors: {:?}\n{}",
+            res.typecheck_errors,
+            res.code
+        );
+        assert!(
+            res.code.contains("invariants = [State::inv]"),
+            "optimize={optimize}: `Inv` must be emitted in `invariants = [...]`:\n{}",
+            res.code
+        );
+        let report = check_migrated("inductive.spock", &res.code);
+        match &report.outcome {
+            Outcome::InvariantViolated { name, .. } => {
+                assert_eq!(
+                    name, "State::inv",
+                    "optimize={optimize}: expected violation of State::inv, got {name}\n{}",
+                    res.code
+                );
+            }
+            other => panic!(
+                "optimize={optimize}: expected InvariantViolated on State::inv, got {other:?}\n{}",
+                res.code
+            ),
+        }
+    }
+
+    // Even when `Inv` is a pure range membership (`Inv == x \in 0..2`) and also `Init`
+    // (`ISpec == Inv /\ [][Next]_x`, `INVARIANT Inv`), `Inv` must still be emitted in
+    // `invariants = [...]` and fail with `Outcome::InvariantViolated`.
+    let pure_range_tla = r#"
+---- MODULE InductiveRange ----
+EXTENDS Integers
+VARIABLE x
+
+Inv == x \in 0..2
+Next == x' = x + 1
+ISpec == Inv /\ [][Next]_x
+====
+"#;
+    let res = migrate_str(pure_range_tla, Some(cfg), &MigrateOptions::default())
+        .expect("InductiveRange.tla must migrate");
+    assert!(
+        res.typecheck_errors.is_empty(),
+        "InductiveRange typecheck errors: {:?}\n{}",
+        res.typecheck_errors,
+        res.code
+    );
+    assert!(
+        res.code.contains("invariants = [State::inv]"),
+        "InductiveRange: `Inv` must still be emitted in `invariants = [...]`:\n{}",
+        res.code
+    );
+    let report = check_migrated("inductive_range.spock", &res.code);
+    assert!(
+        matches!(report.outcome, Outcome::InvariantViolated { .. }),
+        "InductiveRange: expected InvariantViolated, got {:?}\n{}",
+        report.outcome,
+        res.code
+    );
+}
+
+#[test]
+fn issue_89_typeok_kept_when_state_types_are_wider() {
+    // Reproducer #89 (Gap.tla): `CONSTANT Ballot = {0, 1}`, `TypeOK == bal \in Ballot \cup {-1}`,
+    // `Init == bal = -5`. Because `bal` is typed as `Int` (strictly wider than `Ballot \cup {-1}`),
+    // `TypeOK` must NOT be dropped and must catch `bal = -5` in the initial state.
+    let tla = r#"
+---- MODULE Gap ----
+EXTENDS Integers
+CONSTANT Ballot
+VARIABLE bal
+
+TypeOK == bal \in Ballot \cup {-1}
+Init == bal = -5
+Next == bal' = bal
+Spec == Init /\ [][Next]_bal
+====
+"#;
+    let cfg = r#"
+CONSTANT Ballot = {0, 1}
+SPECIFICATION Spec
+INVARIANT TypeOK
+"#;
+
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..MigrateOptions::default() };
+        let res = migrate_str(tla, Some(cfg), &opts).expect("Gap.tla must migrate");
+        assert!(
+            res.typecheck_errors.is_empty(),
+            "optimize={optimize}: typecheck errors: {:?}\n{}",
+            res.typecheck_errors,
+            res.code
+        );
+        assert!(
+            res.code.contains("invariants = [State::type_ok]"),
+            "optimize={optimize}: `TypeOK` must be kept in `invariants` when State types are wider:\n{}",
+            res.code
+        );
+        let report = check_migrated("gap.spock", &res.code);
+        match &report.outcome {
+            Outcome::InvariantViolated { name, trace } => {
+                assert_eq!(
+                    name, "State::type_ok",
+                    "optimize={optimize}: expected violation of State::type_ok, got {name}\n{}",
+                    res.code
+                );
+                assert_eq!(
+                    trace.len(),
+                    1,
+                    "optimize={optimize}: expected violation in initial state (trace len 1), got {}\n{}",
+                    trace.len(),
+                    res.code
+                );
+            }
+            other => panic!(
+                "optimize={optimize}: expected InvariantViolated in initial state, got {other:?}\n{}",
+                res.code
+            ),
+        }
+    }
+}
+
+#[test]
+fn typeok_still_elided_when_state_types_strictly_enforce_every_conjunct() {
+    // When `State`'s declared field types strictly enforce every conjunct of `TypeOK`
+    // (e.g. `x \in 0..2` typed as `x: 0..=2`), `TypeOK` is still cleanly elided.
+    let tla = r#"
+---- MODULE ExactTypeOK ----
+EXTENDS Integers
+VARIABLE x
+
+TypeOK == x \in 0..2
+Init == x = 0
+Next == x' = (x + 1) % 3
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let cfg = r#"
+SPECIFICATION Spec
+INVARIANT TypeOK
+"#;
+    let res = migrate_str(tla, Some(cfg), &MigrateOptions::default())
+        .expect("ExactTypeOK.tla must migrate");
+    assert!(
+        res.typecheck_errors.is_empty(),
+        "ExactTypeOK typecheck errors: {:?}\n{}",
+        res.typecheck_errors,
+        res.code
+    );
+    assert!(res.code.contains("x: 0..=2"), "expected `x: 0..=2`:\n{}", res.code);
+    assert!(
+        !res.code.contains("State::type_ok"),
+        "TypeOK should be elided when strictly covered by State types:\n{}",
+        res.code
+    );
+    let report = check_migrated("exact_typeok.spock", &res.code);
+    assert_eq!(report.outcome, Outcome::Ok, "unexpected outcome: {:?}", report.outcome);
+    assert_eq!(report.distinct, 3);
+}

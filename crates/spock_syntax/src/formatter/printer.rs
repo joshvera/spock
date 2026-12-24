@@ -345,6 +345,9 @@ impl<'a> Printer<'a> {
         if matches!(b, Tok::Punct(Question)) || matches!(a, Tok::Punct(Hash)) {
             return Gap::Tight;
         }
+        if a_layout.space_right {
+            return Gap::Space;
+        }
         if matches!(b, Tok::Punct(LParen)) {
             return if matches!(
                 a,

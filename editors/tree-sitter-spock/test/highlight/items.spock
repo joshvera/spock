@@ -100,3 +100,30 @@ actor Worker(State) {
         }
     }
 }
+
+fn ag() -> Temporal { guarantees(State::env, State::sys) }
+//                    ^ function.builtin
+fn hidden() -> Temporal {
+    exists_var guess: Visitor {
+//  ^ keyword.operator
+//             ^ variable
+//                    ^ type
+        forall_var b in {false, true} {
+//      ^ keyword.operator
+//                 ^ variable
+//                   ^ keyword.operator
+            always(|s: State, next: State| after(guess) == guess && after(b) == b)
+//          ^ function.builtin
+//                                         ^ function.builtin
+//                                               ^ variable
+        }
+    }
+}
+model hiding_demo {
+    refines = [abs::main via State::as_abs hiding guess: Visitor];
+//  ^ keyword
+//                       ^ keyword
+//                                         ^ keyword
+//                                                ^ variable
+//                                                       ^ type
+}

@@ -1,4 +1,4 @@
-//! Unrolls `next` into action instances (RFD0027): one body for each path through its choices,
+//! Unrolls `next` into action instances (RFD0028): one body for each path through its choices,
 //! with the binders fixed, in the order `next` takes them.
 
 use std::collections::BTreeMap;

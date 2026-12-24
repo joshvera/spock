@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sleep sets (RFD0027): spock check --json must be identical (timings aside) with them and with
+"""Sleep sets (RFD0028): spock check --json must be identical (timings aside) with them and with
 SPOCK_NO_SLEEP=1, on machine code and on the VM's loop, for each number of workers, including the
 first problem found and its trace.
 

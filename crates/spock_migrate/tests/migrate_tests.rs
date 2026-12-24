@@ -1501,6 +1501,35 @@ Spec == Init /\ [][Next]_x
 }
 
 #[test]
+fn migrate_named_record_of_extreme_integers_does_not_overflow() {
+    let tla = r#"
+---- MODULE ExtremeRecord ----
+EXTENDS Integers
+VARIABLE x
+Msg == [q : {0, 9223372036854775807}]
+Inv == x \in Msg
+Init == x = [q |-> 0]
+Next == x' = [q |-> 9223372036854775807]
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 2, "{code}");
+
+    // The set has only its two ends, so a value between them breaks `Inv`.
+    let (code, report) =
+        migrate_and_check(&tla.replace("x' = [q |-> 9223372036854775807]", "x' = [q |-> 5]"), cfg);
+    assert!(
+        matches!(&report.outcome, spock_engine::Outcome::InvariantViolated { name, trace }
+            if name == "State::inv" && trace.len() == 2),
+        "{:?}\n{code}",
+        report.outcome
+    );
+}
+
+#[test]
 fn migrate_range_preserves_parentheses_and_structured_bound_equality() {
     let tla = r#"
 ---- MODULE RangeParens ----

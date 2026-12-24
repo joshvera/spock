@@ -227,12 +227,15 @@ fn temporal_roots<'a>(formula: &'a Temporal, fns: &mut Vec<FnId>, exprs: &mut Ve
                 exprs.extend(args.iter());
             }
             Temporal::Not(p) | Temporal::Always(p) | Temporal::Eventually(p) => todo.push(p),
-            Temporal::Implies(p, q) | Temporal::LeadsTo(p, q) => {
+            Temporal::Implies(p, q) | Temporal::LeadsTo(p, q) | Temporal::Guarantees(p, q) => {
                 todo.push(p);
                 todo.push(q);
             }
             Temporal::And(ps) | Temporal::Or(ps) => todo.extend(ps.iter()),
-            Temporal::All(_, d, p) | Temporal::Any(_, d, p) => {
+            Temporal::All(_, d, p)
+            | Temporal::Any(_, d, p)
+            | Temporal::ExistsVar { domain: d, body: p, .. }
+            | Temporal::ForallVar { domain: d, body: p, .. } => {
                 if let ir::Domain::Set(set) = d {
                     exprs.push(set);
                 }

@@ -40,7 +40,7 @@ const MAX_INSTS: usize = 1 << 23;
 const MAX_NATIVE_INSTS: usize = 16_384;
 const MAX_NATIVE_REGS: u32 = 8_192;
 const MAX_NATIVE_FNS: usize = 128;
-/// The most instructions `next` may take once unrolled for sleep sets (RFD0027).
+/// The most instructions `next` may take once unrolled for sleep sets (RFD0028).
 const MAX_SLEEP_INSTS: usize = 8_192;
 /// The most calls inlined inside one another before emitting a subroutine call (`CallFn`)
 /// instead. Keeps non-recursive call chains from exhausting the compiler's call stack —
@@ -805,7 +805,7 @@ fn compile_with_options_extra(
     })
 }
 
-/// The sleep sets of `program` (RFD0027), which `compiled` is the code of, with its `next` unrolled
+/// The sleep sets of `program` (RFD0028), which `compiled` is the code of, with its `next` unrolled
 /// into action instances. `None` if no instance can sleep, or the unrolled code would be too large
 /// or slower than `compiled`'s: the search then goes on without them.
 ///

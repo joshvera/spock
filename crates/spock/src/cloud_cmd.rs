@@ -18,10 +18,10 @@ use crate::{SPEC_ERROR, specs};
 #[derive(clap::Args, Clone, Copy, Debug, Default)]
 pub(crate) struct CloudTargetArgs {
     /// Run remotely on the connected `spock cloud` endpoint.
-    #[arg(long, conflicts_with = "local")]
+    #[arg(long, hide = true, conflicts_with = "local")]
     pub(crate) cloud: bool,
     /// Force local execution even when `spock cloud` is enabled by default.
-    #[arg(long, conflicts_with = "cloud")]
+    #[arg(long, hide = true, conflicts_with = "cloud")]
     pub(crate) local: bool,
 }
 

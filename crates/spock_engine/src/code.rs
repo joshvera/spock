@@ -456,7 +456,7 @@ pub(crate) enum Inst {
     Hit {
         arm: u32,
     },
-    /// Starts action instance `bit` of an unrolled `next` (RFD0027): records it as the current
+    /// Starts action instance `bit` of an unrolled `next` (RFD0028): records it as the current
     /// one, and jumps to `to`, past it, if `Vm::sleep` has its bit.
     SleepGate {
         bit: u8,
@@ -753,7 +753,7 @@ pub(crate) struct PorCandidate {
 }
 
 /// What a breadth-first search needs to skip the successors it is known to find elsewhere
-/// (RFD0027).
+/// (RFD0028).
 pub(crate) struct SleepSets {
     /// The code of `entry` alone, with the layout and constants of the search's own.
     pub code: Code,

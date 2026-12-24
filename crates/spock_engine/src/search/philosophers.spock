@@ -1,4 +1,4 @@
-// The dining philosophers of RFD0027's benchmark, for `sleep_tests.rs`: `finish` lets go of every
+// The dining philosophers of RFD0028's benchmark, for `sleep_tests.rs`: `finish` lets go of every
 // fork a philosopher holds, and only the bounds on what is reachable say which those can be.
 
 const COUNT: Int;

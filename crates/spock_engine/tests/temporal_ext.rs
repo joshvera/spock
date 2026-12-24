@@ -1,0 +1,1281 @@
+//! Comprehensive CPU/VM/JIT engine tests for RFD0027:
+//! - Phase 1 safety `guarantees(F, G)` (1-bit `env_ok` monitor)
+//! - Phase 2 general LTL `guarantees(F, G)` (safety-closure powerset DFA)
+//! - Phase 1 safety `exists_var` (belief-set tracking: history, prophecy, stuttering, `refines .. hiding`)
+//! - Phase 2 liveness `exists_var` (NBA projection + weak Miyano–Hayashi & general rank-based complementation)
+//! - `forall_var` safety & liveness (`S x T` product graph with hidden stutter transitions & fairness)
+//! - Full backend parity: Cranelift JIT (`Backend::MachineCode`) == VM loop (`Backend::Vm`), 1 & 4 workers.
+
+mod common;
+
+use common::load;
+use spock_engine::{Backend, Ending, Options, Outcome, Report, check_on};
+
+fn run_both_backends(src: &str, model: &str) -> Report {
+    let program = load(src, model);
+    program.validate().expect("program must validate");
+
+    let mut last: Option<Report> = None;
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        for workers in [1, 4] {
+            let options = Options { workers, ..Options::default() };
+            let report = check_on(&program, &options, backend);
+            if let Some(prev) = &last {
+                assert_eq!(
+                    prev.outcome, report.outcome,
+                    "backend/worker mismatch on model `{model}` ({backend:?}, workers={workers})"
+                );
+                assert_eq!(
+                    prev.unchecked, report.unchecked,
+                    "unchecked mismatch on model `{model}` ({backend:?}, workers={workers})"
+                );
+            }
+            last = Some(report);
+        }
+    }
+    last.expect("ran at least once")
+}
+
+// ============================================================================================
+// 1. Phase 1: Safety `guarantees(F, G)`
+// ============================================================================================
+
+#[test]
+fn guarantees_safety_pass_and_env_breaks_first_and_fail_while_env_holds() {
+    let src = r#"
+        struct State { step: Int, env_ok: Bool, sys_ok: Bool }
+
+        impl State {
+            action init() -> State {
+                State { step: 0, env_ok: true, sys_ok: true }
+            }
+
+            // Both env and sys always hold.
+            action next_both_ok(self) -> State {
+                require self.step < 3;
+                State { step: self.step + 1, env_ok: true, sys_ok: true }
+            }
+
+            // Env breaks at step 1 while sys still holds; sys breaks at step 2.
+            action next_env_breaks_first(self) -> State {
+                require self.step < 2;
+                if self.step == 0 {
+                    State { step: 1, env_ok: false, sys_ok: true }
+                } else {
+                    State { step: 2, env_ok: false, sys_ok: false }
+                }
+            }
+
+            // Env holds through step 1, then sys breaks on step 1 -> 2 while env holds.
+            action next_sys_breaks_while_env_holds(self) -> State {
+                require self.step < 2;
+                if self.step == 0 {
+                    State { step: 1, env_ok: true, sys_ok: true }
+                } else {
+                    State { step: 2, env_ok: true, sys_ok: false }
+                }
+            }
+        }
+
+        fn env_spec() -> Temporal {
+            (fn(s: State) { s.env_ok })
+                && always(fn(s: State, next: State) { next.env_ok })
+        }
+
+        fn sys_spec() -> Temporal {
+            (fn(s: State) { s.sys_ok })
+                && always(fn(s: State, next: State) { next.sys_ok })
+        }
+
+        fn prop() -> Temporal {
+            guarantees(env_spec(), sys_spec())
+        }
+
+        model both_ok {
+            init = State::init;
+            next = State::next_both_ok;
+            deadlock = false;
+            properties = [prop];
+        }
+
+        model env_breaks_first {
+            init = State::init;
+            next = State::next_env_breaks_first;
+            deadlock = false;
+            properties = [prop];
+        }
+
+        model sys_breaks {
+            init = State::init;
+            next = State::next_sys_breaks_while_env_holds;
+            deadlock = false;
+            properties = [prop];
+        }
+    "#;
+
+    let r1 = run_both_backends(src, "both_ok");
+    assert_eq!(r1.outcome, Outcome::Ok);
+
+    let r2 = run_both_backends(src, "env_breaks_first");
+    assert_eq!(r2.outcome, Outcome::Ok);
+
+    let r3 = run_both_backends(src, "sys_breaks");
+    match r3.outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "prop");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 3, "shortest trace should be step 0 -> 1 -> 2");
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+}
+
+#[test]
+fn guarantees_safety_simultaneous_break_strictly_stronger_than_implies() {
+    // Exact litmus from `guarantees_strict_vs_imp_witness` in `TemporalOps.lean`:
+    // On step 0 -> 1, BOTH env and sys break simultaneously.
+    // `env ==> sys` holds vacuously, while `guarantees(env, sys)` MUST FAIL!
+    let src = r#"
+        struct State { b: Bool }
+
+        impl State {
+            action init() -> State { State { b: false } }
+            action next(self) -> State { State { b: true } }
+        }
+
+        fn env_spec() -> Temporal {
+            (fn(s: State) { !s.b }) && always(fn(s: State, next: State) { false })
+        }
+
+        fn sys_spec() -> Temporal {
+            (fn(s: State) { !s.b }) && always(fn(s: State, next: State) { false })
+        }
+
+        fn imp_prop() -> Temporal {
+            env_spec() ==> sys_spec()
+        }
+
+        fn guar_prop() -> Temporal {
+            guarantees(env_spec(), sys_spec())
+        }
+
+        model imp_only {
+            init = State::init;
+            next = State::next;
+            properties = [imp_prop];
+        }
+
+        model guar_only {
+            init = State::init;
+            next = State::next;
+            properties = [guar_prop];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "imp_only").outcome, Outcome::Ok);
+    match run_both_backends(src, "guar_only").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "guar_prop");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 2, "must fail on step 0 -> 1");
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+}
+
+#[test]
+fn guarantees_safety_initial_edge_cases_and_vacuous_unsat_env() {
+    let src = r#"
+        struct State { b: Bool }
+
+        impl State {
+            action init() -> State { State { b: false } }
+            action next(self) -> State { self }
+        }
+
+        // InitE is satisfiable (`s.b == true`), even though model starts at `s.b == false`.
+        // Since PrefExt E sigma 0 holds, PrefExt M sigma 1 (`InitM(s0)`) MUST hold -> FAIL at depth 0!
+        fn fail_at_init() -> Temporal {
+            guarantees(
+                fn(s: State) { s.b },
+                fn(s: State) { s.b }
+            )
+        }
+
+        // InitE is constant `false` -> unsatisfiable -> vacuous PASS!
+        fn vacuous_const_false() -> Temporal {
+            guarantees(
+                fn(s: State) { false },
+                fn(s: State) { s.b }
+            )
+        }
+
+        // InitE is unsatisfiable on finite `State { b: Bool }` (`s.b && !s.b`) -> vacuous PASS!
+        fn vacuous_finite_unsat() -> Temporal {
+            guarantees(
+                fn(s: State) { s.b && !s.b },
+                fn(s: State) { false }
+            )
+        }
+
+        model m_fail_init {
+            init = State::init;
+            next = State::next;
+            properties = [fail_at_init];
+        }
+
+        model m_vacuous_const {
+            init = State::init;
+            next = State::next;
+            properties = [vacuous_const_false];
+        }
+
+        model m_vacuous_finite {
+            init = State::init;
+            next = State::next;
+            properties = [vacuous_finite_unsat];
+        }
+    "#;
+
+    match run_both_backends(src, "m_fail_init").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "fail_at_init");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 1, "depth-0 violation trace");
+        }
+        other => panic!("expected depth-0 violation, got {other:?}"),
+    }
+    assert_eq!(run_both_backends(src, "m_vacuous_const").outcome, Outcome::Ok);
+    assert_eq!(run_both_backends(src, "m_vacuous_finite").outcome, Outcome::Ok);
+}
+
+#[test]
+fn guarantees_safety_state_invariants_stuttering_and_mutual_composition() {
+    let src = r#"
+        struct State { req: Bool, ack: Bool }
+
+        impl State {
+            action init() -> State { State { req: false, ack: false } }
+            action next(self) -> State {
+                any {
+                    // Stutter explicitly.
+                    self,
+                    // Env raises req when ack is false.
+                    { require !self.req && !self.ack; State { req: true, ack: false } },
+                    // Sys raises ack when req is true.
+                    { require self.req && !self.ack; State { req: true, ack: true } },
+                    // Env lowers req when ack is true.
+                    { require self.req && self.ack; State { req: false, ack: true } },
+                    // Sys lowers ack when req is false.
+                    { require !self.req && self.ack; State { req: false, ack: false } },
+                }
+            }
+        }
+
+        fn env_c() -> Temporal {
+            (fn(s: State) { !s.req })
+                && always(fn(s: State, next: State) {
+                    (next.req && !s.req ==> !s.ack) && (!next.req && s.req ==> s.ack)
+                })
+        }
+
+        fn sys_c() -> Temporal {
+            (fn(s: State) { !s.ack })
+                && always(fn(s: State, next: State) {
+                    (next.ack && !s.ack ==> s.req) && (!next.ack && s.ack ==> !s.req)
+                })
+        }
+
+        fn mutual() -> Temporal {
+            guarantees(env_c(), sys_c()) && guarantees(sys_c(), env_c())
+        }
+
+        model handshake {
+            init = State::init;
+            next = State::next;
+            properties = [mutual];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "handshake").outcome, Outcome::Ok);
+}
+
+#[test]
+fn guarantees_safety_state_invariants_only_simultaneous_vs_delayed() {
+    let src = r#"
+        struct State { a: Bool, b: Bool }
+
+        impl State {
+            action init() -> State { State { a: true, b: true } }
+            // Step 0 -> 1 breaks `a` only; step 1 -> 2 breaks `b`.
+            action next_delayed(self) -> State {
+                if self.a && self.b {
+                    State { a: false, b: true }
+                } else {
+                    State { a: false, b: false }
+                }
+            }
+            // Step 0 -> 1 breaks BOTH `a` and `b`.
+            action next_simul(self) -> State {
+                State { a: false, b: false }
+            }
+        }
+
+        fn p() -> Temporal {
+            guarantees(always(fn(s: State) { s.a }), always(fn(s: State) { s.b }))
+        }
+
+        model delayed {
+            init = State::init;
+            next = State::next_delayed;
+            properties = [p];
+        }
+
+        model simul {
+            init = State::init;
+            next = State::next_simul;
+            properties = [p];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "delayed").outcome, Outcome::Ok);
+    match run_both_backends(src, "simul").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "p");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 2);
+        }
+        other => panic!("expected simultaneous state-invariant violation, got {other:?}"),
+    }
+}
+
+// ============================================================================================
+// 2. Phase 2: General LTL `guarantees(F, G)`
+// ============================================================================================
+
+#[test]
+fn guarantees_ltl_liveness_in_lhs_and_rhs_and_combined_contract() {
+    let src = r#"
+        struct State { x: Int, env_ok: Bool, sys_ok: Bool, done: Bool }
+
+        impl State {
+            action init() -> State { State { x: 0, env_ok: true, sys_ok: true, done: false } }
+
+            // `env_ok` breaks at step 1, `sys_ok` breaks at step 2; `done` never happens.
+            action next_delayed(self) -> State {
+                if self.x == 0 {
+                    State { x: 1, env_ok: false, sys_ok: true, done: false }
+                } else if self.x == 1 {
+                    State { x: 2, env_ok: false, sys_ok: false, done: false }
+                } else {
+                    self
+                }
+            }
+
+            // `env_ok` and `sys_ok` break together at step 1.
+            action next_simul(self) -> State {
+                if self.x == 0 {
+                    State { x: 1, env_ok: false, sys_ok: false, done: false }
+                } else {
+                    self
+                }
+            }
+
+            // Both safety hold forever, `done` holds at step 1.
+            action next_live_ok(self) -> State {
+                if self.x == 0 {
+                    State { x: 1, env_ok: true, sys_ok: true, done: true }
+                } else {
+                    self
+                }
+            }
+
+            // Safety holds forever, `done` never becomes true (breaks liveness `F ==> G`!).
+            action next_live_bad(self) -> State {
+                self
+            }
+        }
+
+        // Liveness assumption in F (`leads_to`), safety + liveness in G (`eventually`):
+        // By `guarantees_eq_closures`, C(F) = always(env_ok) and C(G) = always(sys_ok).
+        fn f_ltl() -> Temporal {
+            always(fn(s: State) { s.env_ok })
+                && leads_to(fn(s: State) { s.x == 0 }, fn(s: State) { s.x == 1 })
+        }
+
+        fn g_ltl() -> Temporal {
+            always(fn(s: State) { s.sys_ok }) && eventually(fn(s: State) { s.done })
+        }
+
+        fn guar_only() -> Temporal {
+            guarantees(f_ltl(), g_ltl())
+        }
+
+        // Full Abadi-Lamport assume-guarantee contract with liveness:
+        // `guarantees(F, G) && (F ==> G)`
+        fn full_ag() -> Temporal {
+            guarantees(f_ltl(), g_ltl()) && (f_ltl() ==> g_ltl())
+        }
+
+        // Fair-liveness assumption only (`C(always(eventually(P))) = true`).
+        fn fair_assume_guar() -> Temporal {
+            guarantees(
+                always(eventually(fn(s: State) { s.x == 1 })),
+                always(fn(s: State) { s.sys_ok })
+            )
+        }
+
+        model m_delayed {
+            init = State::init;
+            next = State::next_delayed;
+            properties = [guar_only];
+        }
+
+        model m_simul {
+            init = State::init;
+            next = State::next_simul;
+            properties = [guar_only];
+        }
+
+        model m_full_ok {
+            init = State::init;
+            next = State::next_live_ok;
+            fairness = [weakly_fair(State::next_live_ok)];
+            properties = [full_ag];
+        }
+
+        model m_full_bad {
+            init = State::init;
+            next = State::next_live_bad;
+            properties = [guar_only];
+        }
+
+        model m_fair_assume_fail {
+            init = State::init;
+            next = State::next_simul;
+            properties = [fair_assume_guar];
+        }
+    "#;
+
+    // C(F) fails before C(G) -> PASS (even though `done` never holds!).
+    assert_eq!(run_both_backends(src, "m_delayed").outcome, Outcome::Ok);
+    // C(F) and C(G) fail simultaneously -> FAIL!
+    assert!(matches!(
+        run_both_backends(src, "m_simul").outcome,
+        Outcome::TemporalViolated { ref name, ending: Ending::Prefix, .. } if name == "guar_only"
+    ));
+    // Full AG with fairness -> PASS!
+    assert_eq!(run_both_backends(src, "m_full_ok").outcome, Outcome::Ok);
+    // `guarantees` alone passes when `sys_ok` holds forever even if `done` never happens!
+    assert_eq!(run_both_backends(src, "m_full_bad").outcome, Outcome::Ok);
+    // `C(always(eventually(P))) = true`, so `sys_ok` breaking MUST FAIL!
+    assert!(matches!(
+        run_both_backends(src, "m_fair_assume_fail").outcome,
+        Outcome::TemporalViolated { ref name, ending: Ending::Prefix, .. } if name == "fair_assume_guar"
+    ));
+}
+
+#[test]
+fn guarantees_ltl_disjunction_of_always_in_rhs() {
+    // `always(x >= 0) || always(x <= 0)` is NOT a single SafetySpec; tests Phase 2 DFA subset tracking!
+    let src = r#"
+        struct State { x: Int }
+
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next_ok(self) -> State {
+                if self.x == 0 {
+                    any { State { x: 1 }, State { x: -1 } }
+                } else {
+                    self
+                }
+            }
+            action next_bad(self) -> State {
+                if self.x == 0 {
+                    State { x: 1 }
+                } else if self.x == 1 {
+                    State { x: -1 }
+                } else {
+                    self
+                }
+            }
+        }
+
+        fn p() -> Temporal {
+            guarantees(
+                always(fn(s: State) { true }),
+                always(fn(s: State) { s.x >= 0 }) || always(fn(s: State) { s.x <= 0 })
+            )
+        }
+
+        model ok {
+            init = State::init;
+            next = State::next_ok;
+            properties = [p];
+        }
+
+        model bad {
+            init = State::init;
+            next = State::next_bad;
+            properties = [p];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "ok").outcome, Outcome::Ok);
+    match run_both_backends(src, "bad").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "p");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 3, "0 -> 1 -> -1 kills both disjuncts");
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+}
+
+// ============================================================================================
+// 3. Phase 1 & Phase 2: `exists_var` (History, Prophecy, Stuttering, Refines Hiding, Liveness)
+// ============================================================================================
+
+#[test]
+fn exists_var_history_variable_refinement() {
+    // Concrete state only tracks `x: 0..=2` cycling 0 -> 1 -> 2 -> 0 -> 2 (wait: 0 -> 1 -> 2 -> 2).
+    // Hidden history variable `seen_one: Bool` records whether `x == 1` was ever visited,
+    // required to allow reaching `x == 2`.
+    let src = r#"
+        struct State { x: Int }
+
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next_ok(self) -> State {
+                if self.x == 0 {
+                    State { x: 1 }
+                } else if self.x == 1 {
+                    State { x: 2 }
+                } else {
+                    self
+                }
+            }
+            // Jumps directly 0 -> 2 without visiting 1!
+            action next_bad(self) -> State {
+                if self.x == 0 {
+                    State { x: 2 }
+                } else {
+                    self
+                }
+            }
+        }
+
+        fn history_prop() -> Temporal {
+            exists_var seen_one: Bool {
+                (fn(s: State) { s.x == 0 && !seen_one })
+                    && always(fn(s: State) { s.x == 2 ==> seen_one })
+                    && always(fn(s: State, next: State) {
+                        after(seen_one) == (seen_one || next.x == 1)
+                    })
+            }
+        }
+
+        model ok {
+            init = State::init;
+            next = State::next_ok;
+            properties = [history_prop];
+        }
+
+        model bad {
+            init = State::init;
+            next = State::next_bad;
+            properties = [history_prop];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "ok").outcome, Outcome::Ok);
+    match run_both_backends(src, "bad").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "history_prop");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 2, "0 -> 2 violates history requirement at step 1");
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+}
+
+#[test]
+fn exists_var_prophecy_variable_refinement() {
+    // Exact Abadi-Lamport prophecy witness (`prophecy_existsVar_witness` in `TemporalOps.lean`):
+    // Visible `out` starts at `None`, nondeterministically picks `Some(false)` or `Some(true)`.
+    // Hidden prophecy variable `guess: Bool` MUST be constant from step 0 and match `out` when chosen!
+    let src = r#"
+        struct State { out: Option<Bool> }
+
+        impl State {
+            action init() -> State { State { out: None } }
+
+            // Valid prophecy spec: once chosen, `out` stays fixed.
+            action next_ok(self) -> State {
+                if self.out == None {
+                    any b: Bool { State { out: Some(b) } }
+                } else {
+                    self
+                }
+            }
+
+            // Broken: after picking `Some(false)`, flips to `Some(true)` -> NO single prophecy works!
+            action next_bad(self) -> State {
+                if self.out == None {
+                    State { out: Some(false) }
+                } else if self.out == Some(false) {
+                    State { out: Some(true) }
+                } else {
+                    self
+                }
+            }
+        }
+
+        fn prophecy_prop() -> Temporal {
+            exists_var guess: Bool {
+                (fn(s: State) { s.out == None })
+                    && always(fn(s: State, next: State) {
+                        (s.out == None && next.out == Some(guess) && after(guess) == guess)
+                            || (next.out == s.out && after(guess) == guess)
+                    })
+            }
+        }
+
+        model ok {
+            init = State::init;
+            next = State::next_ok;
+            properties = [prophecy_prop];
+        }
+
+        model bad {
+            init = State::init;
+            next = State::next_bad;
+            properties = [prophecy_prop];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "ok").outcome, Outcome::Ok);
+    match run_both_backends(src, "bad").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "prophecy_prop");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 3, "None -> Some(false) -> Some(true) empties belief set");
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+}
+
+#[test]
+fn exists_var_stuttering_variable_closure() {
+    // Concrete jumps `v: 0 -> 2` in ONE step.
+    // Abstract requires TWO hidden transitions: `(v=0, h=0) -> (v=0, h=1) -> (v=2, h=1)`.
+    // Tests `StutterReach` hidden-step closure in Phase 1 belief-set tracking!
+    let src = r#"
+        struct State { v: Int }
+
+        impl State {
+            action init() -> State { State { v: 0 } }
+            action next_ok(self) -> State {
+                if self.v == 0 { State { v: 2 } } else { self }
+            }
+            action next_bad(self) -> State {
+                if self.v == 0 { State { v: 3 } } else { self }
+            }
+        }
+
+        fn stutter_prop() -> Temporal {
+            exists_var h in {0, 1} {
+                (fn(s: State) { s.v == 0 && h == 0 })
+                    && always(fn(s: State, next: State) {
+                        (s.v == 0 && next.v == 0 && h == 0 && after(h) == 1)
+                            || (s.v == 0 && next.v == 2 && h == 1 && after(h) == 1)
+                            || (next.v == s.v && after(h) == h)
+                    })
+            }
+        }
+
+        model ok {
+            init = State::init;
+            next = State::next_ok;
+            properties = [stutter_prop];
+        }
+
+        model bad {
+            init = State::init;
+            next = State::next_bad;
+            properties = [stutter_prop];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "ok").outcome, Outcome::Ok);
+    match run_both_backends(src, "bad").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "stutter_prop");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 2);
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+}
+
+#[test]
+fn exists_var_refines_hiding_sugar_pass_and_fail() {
+    let src = r#"
+        type Val;
+
+        struct AbsState { out: Option<Val>, prophecy: Val }
+        impl AbsState {
+            action init() -> AbsState {
+                any g: Val { AbsState { out: None, prophecy: g } }
+            }
+            action next(self) -> AbsState {
+                require self.out == None;
+                AbsState { out: Some(self.prophecy), prophecy: self.prophecy }
+            }
+        }
+        spec abs_choice {
+            init = AbsState::init;
+            next = AbsState::next;
+        }
+
+        struct State { out: Option<Val> }
+        impl State {
+            action init() -> State { State { out: None } }
+            action next_ok(self) -> State {
+                if self.out == None {
+                    any v: Val { State { out: Some(v) } }
+                } else {
+                    self
+                }
+            }
+            // Changes `out` to a different Val after already choosing one!
+            action next_bad(self) -> State {
+                any v: Val { State { out: Some(v) } }
+            }
+            fn as_abs(self, guess: Val) -> AbsState {
+                AbsState { out: self.out, prophecy: guess }
+            }
+        }
+
+        model refine_ok {
+            type Val = {v1, v2, v3};
+            init = State::init;
+            next = State::next_ok;
+            refines = [abs_choice via State::as_abs hiding guess: Val];
+        }
+
+        model refine_bad {
+            type Val = {v1, v2};
+            init = State::init;
+            next = State::next_bad;
+            refines = [abs_choice via State::as_abs hiding guess: Val];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "refine_ok").outcome, Outcome::Ok);
+    match run_both_backends(src, "refine_bad").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert!(name.contains("refines abs_choice via State::as_abs hiding guess"), "{name}");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 3, "None -> Some(v1) -> Some(v2) breaks prophecy refinement");
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+}
+
+#[test]
+fn exists_var_nested_and_multi_binder() {
+    let src = r#"
+        struct State { x: Int }
+
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State {
+                if self.x < 3 { State { x: self.x + 1 } } else { self }
+            }
+        }
+
+        // Explicitly nested `exists_var a { exists_var b { ... } }` encoding `x == 2*a + b`.
+        fn nested_ok() -> Temporal {
+            exists_var a: Bool {
+                exists_var b: Bool {
+                    always(fn(s: State) {
+                        s.x == (if a { 2 } else { 0 }) + (if b { 1 } else { 0 })
+                    })
+                }
+            }
+        }
+
+        // Impossible: `x` reaches 3, which cannot equal `a + b` when both are in `{0, 1}`!
+        fn nested_bad() -> Temporal {
+            exists_var a in {0, 1}, b in {0, 1} {
+                always(fn(s: State) { s.x == a + b })
+            }
+        }
+
+        model m_ok {
+            init = State::init;
+            next = State::next;
+            properties = [nested_ok];
+        }
+
+        model m_bad {
+            init = State::init;
+            next = State::next;
+            properties = [nested_bad];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "m_ok").outcome, Outcome::Ok);
+    match run_both_backends(src, "m_bad").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "nested_bad");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 4, "x = 0 -> 1 -> 2 -> 3 fails when x reaches 3");
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+}
+
+#[test]
+fn exists_var_liveness_weak_eventually_phase2() {
+    // Phase 2 weak NBA path (Miyano-Hayashi breakpoint complementation):
+    // Hidden prophecy `target: Bool` is constant and must eventually match `s.out == Some(target)`.
+    let src = r#"
+        struct State { out: Option<Bool> }
+
+        impl State {
+            action init() -> State { State { out: None } }
+            action pick(self) -> State {
+                require self.out == None;
+                any b: Bool { State { out: Some(b) } }
+            }
+            action next(self) -> State { self.pick() }
+        }
+
+        fn prophecy_live() -> Temporal {
+            exists_var target: Bool {
+                always(fn(s: State, next: State) { after(target) == target })
+                    && eventually(fn(s: State) { s.out == Some(target) })
+            }
+        }
+
+        // With weak fairness of `pick`, every fair run eventually picks `Some(b)` -> PASS!
+        model fair_ok {
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            fairness = [weakly_fair(State::pick)];
+            properties = [prophecy_live];
+        }
+
+        // Without fairness, the run can stutter at `None` forever -> FAIL with lasso!
+        model unfair_bad {
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            properties = [prophecy_live];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "fair_ok").outcome, Outcome::Ok);
+    match run_both_backends(src, "unfair_bad").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "prophecy_live");
+            assert_eq!(trace.len(), 1);
+            assert_eq!(ending, Ending::Stutters);
+        }
+        other => panic!("expected stuttering lasso violation, got {other:?}"),
+    }
+}
+
+#[test]
+fn exists_var_liveness_non_weak_recurrence_phase2() {
+    // Phase 2 general (non-weak!) Büchi complementation via rank-based KV/Schewe construction:
+    // Concrete toggles `flag: false <-> true` under fairness; hidden `h: Bool` stays constant
+    // and must match `s.flag` infinitely often (`always(eventually(s.flag == h))`).
+    let src = r#"
+        struct State { flag: Bool }
+
+        impl State {
+            action init() -> State { State { flag: false } }
+            action toggle(self) -> State { State { flag: !self.flag } }
+            action next_toggle(self) -> State { self.toggle() }
+            action next_stuck_false(self) -> State { State { flag: false } }
+        }
+
+        // Constant `h` must equal `true` AND match `flag` infinitely often!
+        fn recur_true() -> Temporal {
+            exists_var h: Bool {
+                (fn(s: State) { h })
+                    && always(fn(s: State, next: State) { after(h) == h })
+                    && always(eventually(fn(s: State) { s.flag == h }))
+            }
+        }
+
+        // Fair toggling visits `flag == true` infinitely often -> PASS!
+        model fair_toggle_ok {
+            init = State::init;
+            next = State::next_toggle;
+            fairness = [weakly_fair(State::toggle)];
+            properties = [recur_true];
+        }
+
+        // Stuck at `flag == false` -> NEVER visits `flag == true` -> FAIL!
+        model stuck_bad {
+            init = State::init;
+            next = State::next_stuck_false;
+            properties = [recur_true];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "fair_toggle_ok").outcome, Outcome::Ok);
+    match run_both_backends(src, "stuck_bad").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "recur_true");
+            assert_eq!(trace.len(), 1);
+            assert_eq!(ending, Ending::Stutters);
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+}
+
+#[test]
+fn exists_var_refines_hiding_with_abstract_fairness_phase2() {
+    // End-to-end Phase 2 test: `refines ... hiding` where the abstract spec has `weakly_fair`!
+    let src = r#"
+        struct AbsState { done: Bool, hidden: Bool }
+        impl AbsState {
+            action init() -> AbsState {
+                any h: Bool { AbsState { done: false, hidden: h } }
+            }
+            action finish(self) -> AbsState {
+                require !self.done;
+                AbsState { done: true, hidden: self.hidden }
+            }
+            action next(self) -> AbsState { self.finish() }
+        }
+        spec abs_live {
+            init = AbsState::init;
+            next = AbsState::next;
+            fairness = [weakly_fair(AbsState::finish)];
+        }
+
+        struct State { done: Bool }
+        impl State {
+            action init() -> State { State { done: false } }
+            action finish(self) -> State {
+                require !self.done;
+                State { done: true }
+            }
+            action next(self) -> State { self.finish() }
+            fn as_abs(self, h: Bool) -> AbsState {
+                AbsState { done: self.done, hidden: h }
+            }
+        }
+
+        model ok_fair {
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            fairness = [weakly_fair(State::finish)];
+            refines = [abs_live via State::as_abs hiding h: Bool];
+        }
+
+        model bad_unfair {
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            refines = [abs_live via State::as_abs hiding h: Bool];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "ok_fair").outcome, Outcome::Ok);
+    match run_both_backends(src, "bad_unfair").outcome {
+        Outcome::TemporalViolated { name, ending, .. } => {
+            assert!(name.contains("refines abs_live via State::as_abs hiding h"), "{name}");
+            assert_eq!(ending, Ending::Stutters);
+        }
+        other => panic!("expected unfair refinement violation, got {other:?}"),
+    }
+}
+
+#[test]
+fn exists_var_liveness_multi_recurrence_counter_degen_phase2() {
+    // Exercises per-SCC multi-acceptance counter degeneralization (`k >= 2` active sets in one SCC)
+    // AND general non-weak rank-based complementation with nontrivial hidden prophecy choice:
+    // constant `h in {0, 1}` must satisfy BOTH `always(eventually(x == h))` AND
+    // `always(eventually(x == 2))`.
+    let src = r#"
+        struct State { x: Int }
+
+        impl State {
+            action init() -> State { State { x: 0 } }
+            // Cycles 0 -> 1 -> 2 -> 0 -> ... (visits 0, 1, and 2 infinitely often under fairness).
+            action step_cycle(self) -> State {
+                State { x: (self.x + 1) % 3 }
+            }
+            // Oscillates 0 <-> 1, never reaching 2!
+            action step_no_two(self) -> State {
+                State { x: 1 - self.x }
+            }
+            // Jumps 0 -> 2 and stays at 2 forever (never revisits 0 or 1!).
+            action step_only_two(self) -> State {
+                State { x: 2 }
+            }
+        }
+
+        fn both_recur() -> Temporal {
+            exists_var h in {0, 1} {
+                always(fn(s: State, next: State) { after(h) == h })
+                    && always(eventually(fn(s: State) { s.x == h }))
+                    && always(eventually(fn(s: State) { s.x == 2 }))
+            }
+        }
+
+        model ok_cycle {
+            init = State::init;
+            next = State::step_cycle;
+            fairness = [weakly_fair(State::step_cycle)];
+            properties = [both_recur];
+        }
+
+        model bad_no_two {
+            init = State::init;
+            next = State::step_no_two;
+            fairness = [weakly_fair(State::step_no_two)];
+            properties = [both_recur];
+        }
+
+        model bad_only_two {
+            init = State::init;
+            next = State::step_only_two;
+            fairness = [weakly_fair(State::step_only_two)];
+            properties = [both_recur];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "ok_cycle").outcome, Outcome::Ok);
+    assert!(matches!(
+        run_both_backends(src, "bad_no_two").outcome,
+        Outcome::TemporalViolated { ref name, .. } if name == "both_recur"
+    ));
+    assert!(matches!(
+        run_both_backends(src, "bad_only_two").outcome,
+        Outcome::TemporalViolated { ref name, .. } if name == "both_recur"
+    ));
+}
+
+// ============================================================================================
+// 4. `forall_var` (Safety, Stuttering Adversarial Choice, Liveness, Nesting, De Morgan)
+// ============================================================================================
+
+#[test]
+fn forall_var_safety_pass_fail_and_adversarial_stutter() {
+    let src = r#"
+        struct State { x: Int }
+
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next_const(self) -> State { self }
+            action next_inc(self) -> State {
+                if self.x < 2 { State { x: self.x + 1 } } else { self }
+            }
+        }
+
+        // Always holds for every hidden `h: Bool` and every step.
+        fn safe_ok() -> Temporal {
+            forall_var h: Bool {
+                always(fn(s: State) { s.x >= 0 && (h || !h) })
+            }
+        }
+
+        // Fails because adversarial `h` can be `false` while `s.x == 1`.
+        fn safe_bad() -> Temporal {
+            forall_var h: Bool {
+                always(fn(s: State) { s.x == 1 ==> h })
+            }
+        }
+
+        // Adversarial hidden change during a visible stutter!
+        // Visible state `s` never changes (`x == 0`), yet `(s, false) -> (s, true)` MUST violate
+        // `always(after(h) == h)`!
+        fn stutter_adversary() -> Temporal {
+            forall_var h: Bool {
+                always(fn(s: State, next: State) { after(h) == h })
+            }
+        }
+
+        model m_ok {
+            init = State::init;
+            next = State::next_inc;
+            properties = [safe_ok];
+        }
+
+        model m_bad {
+            init = State::init;
+            next = State::next_inc;
+            properties = [safe_bad];
+        }
+
+        model m_stutter {
+            init = State::init;
+            next = State::next_const;
+            properties = [stutter_adversary];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "m_ok").outcome, Outcome::Ok);
+    match run_both_backends(src, "m_bad").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "safe_bad");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 2, "0 -> 1 fails with adversarial h = false");
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+    match run_both_backends(src, "m_stutter").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "stutter_adversary");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 2, "visible stutter (x=0, false) -> (x=0, true) caught");
+        }
+        other => panic!("expected stutter adversary violation, got {other:?}"),
+    }
+}
+
+#[test]
+fn forall_var_liveness_pass_and_fail_with_model_fairness() {
+    let src = r#"
+        struct State { x: Int }
+
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action step(self) -> State {
+                require self.x < 2;
+                State { x: self.x + 1 }
+            }
+            action next(self) -> State { self.step() }
+        }
+
+        // Under model weak fairness, `s.x` MUST eventually reach 2 regardless of hidden `h`.
+        fn live_ok() -> Temporal {
+            forall_var h: Bool {
+                eventually(fn(s: State) { s.x == 2 && (h || !h) })
+            }
+        }
+
+        // Adversarial `h` can stay `false` forever, so `eventually(s.x == 2 && h)` MUST FAIL!
+        fn live_bad() -> Temporal {
+            forall_var h: Bool {
+                eventually(fn(s: State) { s.x == 2 && h })
+            }
+        }
+
+        // Conditional liveness: if `h` eventually becomes true, then `s.x == 2` is reached.
+        fn leads_to_ok() -> Temporal {
+            forall_var h: Bool {
+                always(fn(s: State) { h }) ==> eventually(fn(s: State) { s.x == 2 && h })
+            }
+        }
+
+        model m_ok {
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            fairness = [weakly_fair(State::step)];
+            properties = [live_ok, leads_to_ok];
+        }
+
+        model m_bad {
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            fairness = [weakly_fair(State::step)];
+            properties = [live_bad];
+        }
+
+        model m_unfair {
+            init = State::init;
+            next = State::next;
+            deadlock = false;
+            properties = [live_ok];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "m_ok").outcome, Outcome::Ok);
+    assert!(matches!(
+        run_both_backends(src, "m_bad").outcome,
+        Outcome::TemporalViolated { ref name, .. } if name == "live_bad"
+    ));
+    assert!(matches!(
+        run_both_backends(src, "m_unfair").outcome,
+        Outcome::TemporalViolated { ref name, ending: Ending::Stutters, .. } if name == "live_ok"
+    ));
+}
+
+#[test]
+fn forall_var_nested_and_de_morgan_duality() {
+    let src = r#"
+        struct State { x: Int }
+
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State {
+                if self.x == 0 { State { x: 1 } } else { self }
+            }
+        }
+
+        fn nested_ok() -> Temporal {
+            forall_var a: Bool {
+                forall_var b in {0, 1} {
+                    always(fn(s: State) { (s.x == 0 || s.x == 1) && (b == 0 || b == 1) && (a || !a) })
+                }
+            }
+        }
+
+        fn nested_bad() -> Temporal {
+            forall_var a: Bool {
+                forall_var b in {0, 1} {
+                    always(fn(s: State) { !(a && b == 1 && s.x == 1) })
+                }
+            }
+        }
+
+        // De Morgan: `!exists_var h: Bool { always(s.x == 99 && h) }` == `forall_var h: Bool { !always(false) }` -> PASS!
+        fn neg_exists_ok() -> Temporal {
+            !exists_var h: Bool {
+                always(fn(s: State) { s.x == 99 && h })
+            }
+        }
+
+        // De Morgan: `!forall_var h: Bool { always(s.x == 0 && h) }` == `exists_var h: Bool { eventually(!(s.x == 0 && h)) }` -> PASS!
+        fn neg_forall_ok() -> Temporal {
+            !forall_var h: Bool {
+                always(fn(s: State) { s.x == 0 && h })
+            }
+        }
+
+        model m_ok {
+            init = State::init;
+            next = State::next;
+            properties = [nested_ok, neg_exists_ok, neg_forall_ok];
+        }
+
+        model m_bad {
+            init = State::init;
+            next = State::next;
+            properties = [nested_bad];
+        }
+    "#;
+
+    assert_eq!(run_both_backends(src, "m_ok").outcome, Outcome::Ok);
+    match run_both_backends(src, "m_bad").outcome {
+        Outcome::TemporalViolated { name, trace, ending } => {
+            assert_eq!(name, "nested_bad");
+            assert_eq!(ending, Ending::Prefix);
+            assert_eq!(trace.len(), 2);
+        }
+        other => panic!("expected TemporalViolated, got {other:?}"),
+    }
+}

@@ -348,3 +348,190 @@ actor ResourceManager(RMState) {
               (receive_arm
                 name: (identifier)
                 value: (self)))))))))
+
+================================================================================
+Temporal guarantees, exists_var, forall_var, after, and hiding
+================================================================================
+
+fn ag() -> Temporal {
+    guarantees(env(), sys())
+}
+
+fn prophecy() -> Temporal {
+    exists_var guess: Val {
+        always(|s: State, next: State| after(guess) == guess)
+    }
+}
+
+fn all_faults() -> Temporal {
+    forall_var a: Bool, b in {0, 1} {
+        always(|s: State, next: State| after(a) == a && after(b) == b)
+    }
+}
+
+fn contextual_names(exists_var: Int, forall_var: Int) -> Int {
+    let hiding = exists_var + forall_var;
+    let ok = exists_var in S;
+    let c = exists_var(1, 2);
+    guarantees(exists_var, forall_var) + after(hiding)
+}
+
+model refined {
+    refines = [
+        abs::main via State::as_abs hiding guess: Val,
+        other::main via State::as_other hiding (h1: Bool, h2 in {0, 1},),
+    ];
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (call_expression
+            function: (identifier)
+            arguments: (arguments))
+          (call_expression
+            function: (identifier)
+            arguments: (arguments))))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (quantifier_expression
+        binder: (binder
+          pattern: (identifier)
+          type: (type_identifier))
+        body: (block
+          value: (call_expression
+            function: (identifier)
+            arguments: (arguments
+              (closure_expression
+                parameters: (closure_parameters
+                  (parameter
+                    name: (identifier)
+                    type: (type_identifier))
+                  (parameter
+                    name: (identifier)
+                    type: (type_identifier)))
+                body: (binary_expression
+                  left: (call_expression
+                    function: (identifier)
+                    arguments: (arguments
+                      (identifier)))
+                  right: (identifier)))))))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (type_identifier)
+    body: (block
+      value: (quantifier_expression
+        binder: (binder
+          pattern: (identifier)
+          type: (type_identifier))
+        binder: (binder
+          pattern: (identifier)
+          domain: (set_expression
+            (integer_literal)
+            (integer_literal)))
+        body: (block
+          value: (call_expression
+            function: (identifier)
+            arguments: (arguments
+              (closure_expression
+                parameters: (closure_parameters
+                  (parameter
+                    name: (identifier)
+                    type: (type_identifier))
+                  (parameter
+                    name: (identifier)
+                    type: (type_identifier)))
+                body: (binary_expression
+                  left: (binary_expression
+                    left: (call_expression
+                      function: (identifier)
+                      arguments: (arguments
+                        (identifier)))
+                    right: (identifier))
+                  right: (binary_expression
+                    left: (call_expression
+                      function: (identifier)
+                      arguments: (arguments
+                        (identifier)))
+                    right: (identifier))))))))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (type_identifier))
+      (parameter
+        name: (identifier)
+        type: (type_identifier)))
+    return_type: (type_identifier)
+    body: (block
+      (let_statement
+        pattern: (identifier)
+        value: (binary_expression
+          left: (identifier)
+          right: (identifier)))
+      (let_statement
+        pattern: (identifier)
+        value: (binary_expression
+          left: (identifier)
+          right: (identifier)))
+      (let_statement
+        pattern: (identifier)
+        value: (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (integer_literal)
+            (integer_literal))))
+      value: (binary_expression
+        left: (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (identifier)
+            (identifier)))
+        right: (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (identifier))))))
+  (model_declaration
+    name: (identifier)
+    body: (model_body
+      (refines_entry
+        (refinement
+          spec: (scoped_identifier
+            path: (identifier)
+            name: (identifier))
+          map: (scoped_identifier
+            path: (identifier)
+            name: (identifier))
+          (hiding_clause
+            binder: (binder
+              pattern: (identifier)
+              type: (type_identifier))))
+        (refinement
+          spec: (scoped_identifier
+            path: (identifier)
+            name: (identifier))
+          map: (scoped_identifier
+            path: (identifier)
+            name: (identifier))
+          (hiding_clause
+            binder: (binder
+              pattern: (identifier)
+              type: (type_identifier))
+            binder: (binder
+              pattern: (identifier)
+              domain: (set_expression
+                (integer_literal)
+                (integer_literal)))))))))

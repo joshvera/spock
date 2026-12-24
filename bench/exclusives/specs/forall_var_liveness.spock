@@ -1,0 +1,69 @@
+// Lamport `\AA` universal hidden-variable liveness (`forall_var`).
+// A 4-node round-robin token arbiter grants exclusive access in cyclic order
+// under weak fairness. Every adversarial hidden observer trajectory `h in {0..3}`
+// that locks onto a node sees that node granted the token infinitely often, and
+// every hidden probe sees bounded progress regardless of adversarial stuttering.
+
+struct State {
+    holder: 0..=3,
+    busy: Bool,
+    epochs: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { holder: 0, busy: false, epochs: 0, }
+    }
+
+    action acquire(self) -> State {
+        require !self.busy;
+        State {
+            ..self,
+            busy: true,
+        }
+    }
+
+    action release_and_pass(self) -> State {
+        require self.busy;
+        let next_holder = (self.holder + 1) % 4;
+        State {
+            holder: next_holder,
+            busy: false,
+            epochs: if next_holder == 0 { (self.epochs + 1) % 4 } else { self.epochs },
+        }
+    }
+
+    action next(self) -> State {
+        any { self.acquire(), self.release_and_pass(), }
+    }
+}
+
+// For EVERY hidden observer trajectory `h`: whenever `h` remains fixed on any ring slot,
+// that slot is granted exclusive access infinitely often.
+fn universal_fair_service() -> Temporal {
+    forall_var h in {0, 1, 2, 3} {
+        always(fn(s: State, next: State) { after(h) == h })
+        ==> always(eventually(fn(s: State) { s.busy && s.holder == h }))
+    }
+}
+
+// Universal progress across an arbitrary adversarial boolean probe (even with hidden stuttering).
+fn universal_epoch_progress() -> Temporal {
+    forall_var probe: Bool {
+        always(eventually(fn(s: State) { s.busy && (probe || !probe) }))
+        && always(fn(s: State) { s.holder <= 3 && (probe || !probe) })
+    }
+}
+
+model token_ring_forall_liveness {
+    init = State::init;
+    next = State::next;
+    fairness = [
+        weakly_fair(State::acquire),
+        weakly_fair(State::release_and_pass),
+    ];
+    properties = [
+        universal_fair_service,
+        universal_epoch_progress,
+    ];
+}

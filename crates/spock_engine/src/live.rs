@@ -140,7 +140,7 @@ impl GraphBuilder {
 }
 
 /// A step of the graph: the index of a step in [`Graph::succ`], or a stutter.
-const STUTTER: u32 = u32::MAX;
+pub(crate) const STUTTER: u32 = u32::MAX;
 
 impl Graph {
     /// The graph of `states` states, numbered `0..states`, and `steps` between them, given
@@ -154,6 +154,11 @@ impl Graph {
 
     pub fn states(&self) -> usize {
         self.start.len() - 1
+    }
+
+    /// How many steps there are, without stutters.
+    pub fn step_count(&self) -> usize {
+        self.succ.len()
     }
 
     /// The non-stuttering successors, for the branching-time check.
@@ -182,13 +187,18 @@ impl Graph {
         Graph { start, succ }
     }
 
+    /// The target state of edge `e`.
+    pub fn succ_at(&self, e: u32) -> u32 {
+        self.succ[e as usize]
+    }
+
     /// The steps of `s`, as indices of `succ`.
-    fn edges(&self, s: u32) -> Range<usize> {
+    pub(crate) fn edges(&self, s: u32) -> Range<usize> {
         self.start[s as usize] as usize..self.start[s as usize + 1] as usize
     }
 
     /// The states `s` steps to, each with its step, the stutter included, in order.
-    fn steps(&self, s: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+    pub(crate) fn steps(&self, s: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
         let edges = self.edges(s);
         let at = edges.start + self.succ[edges.clone()].partition_point(|t| *t < s);
         let step = |e: usize| (self.succ[e], e as u32);
@@ -274,9 +284,9 @@ pub(crate) struct Pred {
 
 /// An atom of a formula: a predicate of a state, or of a step, by its index in [`Plan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Atom {
-    step: bool,
-    pred: u32,
+pub(crate) struct Atom {
+    pub step: bool,
+    pub pred: u32,
 }
 
 /// What planning needs from the search, to evaluate the domains of binders.
@@ -310,32 +320,36 @@ struct Part {
 
 /// A fairness, for one combination of its binders, by its predicates.
 #[derive(Clone)]
-struct FairInstance {
-    strong: bool,
+pub(crate) struct FairInstance {
+    pub strong: bool,
     /// The state predicate; holds when the action is enabled if `enabled_positive`, or when
     /// disabled if `!enabled_positive`.
-    enabled: u32,
-    enabled_positive: bool,
+    pub enabled: u32,
+    pub enabled_positive: bool,
     /// The step predicate: the step is such a step of the action.
-    taken: u32,
-    taken_positive: bool,
+    pub taken: u32,
+    pub taken_positive: bool,
 }
 
 /// Builds a [`Plan`]: the predicates found so far, and which property they are for.
 #[derive(Default)]
-struct Planner {
-    states: Vec<(Pred, String)>,
-    steps: Vec<(Pred, String)>,
+pub(crate) struct Planner {
+    pub states: Vec<(Pred, String)>,
+    pub steps: Vec<(Pred, String)>,
     ids: HashMap<(bool, Pred), u32>,
-    what: String,
+    pub what: String,
     /// Whether the atoms are of a part's formula, and those that are.
-    formula: bool,
-    formula_states: BTreeSet<u32>,
-    formula_steps: BTreeSet<u32>,
+    pub formula: bool,
+    pub formula_states: BTreeSet<u32>,
+    pub formula_steps: BTreeSet<u32>,
 }
 
 impl Planner {
-    fn atom(&mut self, f: FnId, step: bool, args: &[Word]) -> Atom {
+    pub(crate) fn for_formula(what: String) -> Self {
+        Self { what, formula: true, ..Self::default() }
+    }
+
+    pub(crate) fn atom(&mut self, f: FnId, step: bool, args: &[Word]) -> Atom {
         let pred = Pred { f, args: args.to_vec() };
         let list = if step { &mut self.steps } else { &mut self.states };
         let next = list.len() as u32;
@@ -351,7 +365,7 @@ impl Planner {
 }
 
 /// Instantiate the model clauses (including quantified actions) for either path logic.
-fn model_fairness(
+pub(crate) fn model_fairness(
     clauses: &[Fair],
     planner: &mut Planner,
     env: &mut Env,
@@ -414,6 +428,10 @@ impl Planner {
             formula_steps: formula_steps.into_iter().collect(),
         }
     }
+
+    pub(crate) fn finish_preds(self) -> Plan {
+        self.finish(Vec::new())
+    }
 }
 
 /// A predicate-only plan for CTL and past safety. The workers use the same
@@ -428,7 +446,7 @@ pub(crate) fn state_plan(predicates: &[(FnId, String)]) -> Plan {
 }
 
 /// The elements of the set `domain` gives with `args`.
-fn domain(env: &mut Env, f: FnId, args: &[Word]) -> Result<Vec<Word>, Error> {
+pub(crate) fn domain(env: &mut Env, f: FnId, args: &[Word]) -> Result<Vec<Word>, Error> {
     let param = env.params.get(&f).expect("every liveness function is compiled");
     let set = env.vm.value_with(env.heap, param, args, env.any, None)?;
     let mut buf = [Word::FALSE; 56];
@@ -436,7 +454,7 @@ fn domain(env: &mut Env, f: FnId, args: &[Word]) -> Result<Vec<Word>, Error> {
 }
 
 /// Every combination of the values of `binders`, each in `args`.
-fn combinations(
+pub(crate) fn combinations(
     binders: &[(spock_ir::LocalId, FnId)],
     args: &mut Vec<Word>,
     env: &mut Env,
@@ -479,7 +497,7 @@ fn split<'f>(
 
 /// A formula in negation normal form, with `always` and `eventually`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Ltl {
+pub(crate) enum Ltl {
     True,
     False,
     /// An atom, or its negation if not `positive`. A step atom under `always` or `eventually`
@@ -542,7 +560,7 @@ enum Under {
 
 /// `formula` with `args`, or its negation if `negated`, in negation normal form, with its
 /// binders expanded.
-fn negate(
+pub(crate) fn negate(
     formula: &Formula,
     args: &mut Vec<Word>,
     negated: bool,
@@ -631,19 +649,19 @@ fn nnf(
 }
 
 /// A generalized Büchi automaton: each state's literals hold where the behavior is in it.
-struct Automaton {
-    initial: Vec<u32>,
+pub(crate) struct Automaton {
+    pub initial: Vec<u32>,
     /// Each state's literals: an atom, and whether it holds.
-    labels: Vec<Vec<Literal>>,
+    pub labels: Vec<Vec<Literal>>,
     /// Each state's successors, in order.
-    next: Vec<Vec<u32>>,
+    pub next: Vec<Vec<u32>>,
     /// Each acceptance set, as a flag per state.
-    accepting: Vec<Vec<bool>>,
+    pub accepting: Vec<Vec<bool>>,
 }
 
 /// Splits top-level `weakly_fair` / `strongly_fair` conjuncts out of a negated property so
 /// they are checked on SCCs directly instead of expanding `2^k` tableau states.
-fn extract_fairness(formula: Ltl) -> (Ltl, Vec<FairInstance>) {
+pub(crate) fn extract_fairness(formula: Ltl) -> (Ltl, Vec<FairInstance>) {
     let mut extracted = Vec::new();
     let mut rest = Vec::new();
     let items = match formula {
@@ -716,7 +734,7 @@ fn as_fair_instance(formula: &Ltl) -> Option<FairInstance> {
 impl Automaton {
     /// The automaton of the behaviors that satisfy `formula`, by the tableau construction
     /// (Gerth, Peled, Vardi and Wolper, 1995).
-    fn new(formula: &Ltl) -> Automaton {
+    pub(crate) fn new(formula: &Ltl) -> Automaton {
         let mut t = Tableau::default();
         let root = t.id(formula);
         const INIT: u32 = u32::MAX;
@@ -839,10 +857,10 @@ impl Automaton {
 
 /// A literal of an automaton state: see [`Ltl::Lit`].
 #[derive(Clone, Copy)]
-struct Literal {
-    atom: Atom,
-    positive: bool,
-    stutter: Option<bool>,
+pub(crate) struct Literal {
+    pub atom: Atom,
+    pub positive: bool,
+    pub stutter: Option<bool>,
 }
 
 #[derive(Default)]
@@ -1123,8 +1141,12 @@ impl Values<'_> {
         self.states[predicate as usize].get(s as usize)
     }
 
+    pub fn step(&self, predicate: u32, e: u32) -> bool {
+        self.steps[predicate as usize].get(e as usize)
+    }
+
     /// Whether `atom` holds on state `s`, or on its step `e`, which isn't a stutter.
-    fn holds(&self, atom: Atom, s: u32, e: u32) -> bool {
+    pub(crate) fn holds(&self, atom: Atom, s: u32, e: u32) -> bool {
         match (atom.step, e) {
             (false, _) => self.states[atom.pred as usize].get(s as usize),
             (true, STUTTER) => unreachable!("a stutter's value is its literal's"),
@@ -1974,7 +1996,7 @@ impl Marks {
 
 /// The shortest lasso for the same behavior as `states` stepping back to `states[back_to]`:
 /// the loop without repeats, and as early as it can start.
-fn shortest(states: &mut Vec<u32>, mut back_to: usize) -> (Vec<u32>, usize) {
+pub(crate) fn shortest(states: &mut Vec<u32>, mut back_to: usize) -> (Vec<u32>, usize) {
     let cycle = &states[back_to..];
     let n = cycle.len();
     let period = (1..=n)

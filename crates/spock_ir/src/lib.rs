@@ -684,15 +684,17 @@ pub struct Model {
     pub span: Span,
 }
 
-/// A temporal property: `always(..)`, `eventually(..)` and `leads_to(..)` of state and step
-/// predicates, which must hold on every behavior that satisfies the model's fairness. A step
-/// predicate has `always`, `eventually` or `leads_to` around it, through any `!`, `&&`, `||`,
-/// `==>` and quantifiers: it is TLA+'s `[A]_state` under `always` and `<<A>>_state` under
-/// `eventually`, as the nearest one says once negations are pushed to the predicates.
+/// A temporal property: `always(..)`, `eventually(..)`, `leads_to(..)`, `guarantees(..)`,
+/// `exists_var`, and `forall_var` of state and step predicates, which must hold on every behavior
+/// that satisfies the model's fairness. A step predicate has `always`, `eventually` or `leads_to`
+/// around it, through any `!`, `&&`, `||`, `==>` and quantifiers: it is TLA+'s `[A]_state` under
+/// `always` and `<<A>>_state` under `eventually`, as the nearest one says once negations are
+/// pushed to the predicates.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Property {
     pub name: String,
-    /// The binders of [`Temporal::All`] and [`Temporal::Any`].
+    /// The binders of [`Temporal::All`], [`Temporal::Any`], [`Temporal::ExistsVar`], and
+    /// [`Temporal::ForallVar`].
     pub locals: Vec<Local>,
     pub formula: Temporal,
     pub span: Span,
@@ -713,9 +715,28 @@ pub enum Temporal {
     Eventually(Box<Temporal>),
     /// `leads_to(p, q)`: TLA+'s `p ~> q`.
     LeadsTo(Box<Temporal>, Box<Temporal>),
+    /// Abadi–Lamport while-plus `F -+-> G`: `rhs` holds at least one step longer than
+    /// `lhs` along every finite prefix.
+    Guarantees(Box<Temporal>, Box<Temporal>),
     /// For every element of a constant domain.
     All(LocalId, Domain, Box<Temporal>),
     Any(LocalId, Domain, Box<Temporal>),
+    /// TLA+ `\EE x : T . F` (stuttering-closed behavioral existential).
+    /// `pre` holds `x` at the current state; `post` holds `x'` at the next state
+    /// (permitted only inside `Temporal::Step` arguments).
+    ExistsVar {
+        pre: LocalId,
+        post: LocalId,
+        domain: Domain,
+        body: Box<Temporal>,
+    },
+    /// TLA+ `\AA x : T . F` (stuttering-closed behavioral universal).
+    ForallVar {
+        pre: LocalId,
+        post: LocalId,
+        domain: Domain,
+        body: Box<Temporal>,
+    },
     /// A state formula of branching time, checked at every initial state. Only at the root:
     /// its path quantifiers do not range over the enclosing path of an LTL formula.
     Branch(Box<BranchFormula>),
@@ -1878,14 +1899,17 @@ fn drain(mut work: Vec<DropItem>) {
                 Temporal::Not(p) | Temporal::Always(p) | Temporal::Eventually(p) => {
                     work.push(DropItem::Temporal(*p));
                 }
-                Temporal::Implies(p, q) | Temporal::LeadsTo(p, q) => {
+                Temporal::Implies(p, q) | Temporal::LeadsTo(p, q) | Temporal::Guarantees(p, q) => {
                     work.push(DropItem::Temporal(*p));
                     work.push(DropItem::Temporal(*q));
                 }
                 Temporal::And(ps) | Temporal::Or(ps) => {
                     work.extend(ps.into_iter().map(DropItem::Temporal));
                 }
-                Temporal::All(_, d, p) | Temporal::Any(_, d, p) => {
+                Temporal::All(_, d, p)
+                | Temporal::Any(_, d, p)
+                | Temporal::ExistsVar { domain: d, body: p, .. }
+                | Temporal::ForallVar { domain: d, body: p, .. } => {
                     push_domain(&mut work, d);
                     work.push(DropItem::Temporal(*p));
                 }

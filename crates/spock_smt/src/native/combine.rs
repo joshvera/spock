@@ -1297,6 +1297,16 @@ impl CombinedTheory {
                 if let Term::IntConst(n) = self.arena.term(arg).clone() {
                     let u = crate::native::bv::mask_bv(&n, width);
                     BvBlaster::const_bits(&u, width, self.true_lit)
+                } else if let Term::BvToNat(inner) = self.arena.term(arg).clone() {
+                    // Exact bit-level identity: `int2bv_w(bv2nat(x))` is `x mod 2^w`, i.e., the
+                    // low `w` bits of `x` zero-extended with `false_lit` when `w > width(x)`.
+                    let inner_bits = self.blast_bv(inner, sink);
+                    let false_lit = self.true_lit.not();
+                    let out: Vec<Lit> = (0..width as usize)
+                        .map(|i| inner_bits.get(i).copied().unwrap_or(false_lit))
+                        .collect();
+                    self.bv.bits.insert(term, out.clone());
+                    return out;
                 } else {
                     let mut out = Vec::with_capacity(width as usize);
                     for _ in 0..width {

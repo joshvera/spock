@@ -26,8 +26,10 @@ impl Temporal {
                 | Self::Eventually(p)
                 | Self::Not(p)
                 | Self::Any(_, _, p)
-                | Self::All(_, _, p) => todo.push(p),
-                Self::Implies(p, q) | Self::LeadsTo(p, q) => {
+                | Self::All(_, _, p)
+                | Self::ExistsVar { body: p, .. }
+                | Self::ForallVar { body: p, .. } => todo.push(p),
+                Self::Implies(p, q) | Self::LeadsTo(p, q) | Self::Guarantees(p, q) => {
                     todo.push(q);
                     todo.push(p);
                 }
@@ -40,6 +42,46 @@ impl Temporal {
             }
             Some(node)
         })
+    }
+
+    /// Whether this formula contains `guarantees`, `exists_var`, or `forall_var`.
+    pub fn contains_temporal_ext(&self) -> bool {
+        self.subformulas().any(|p| {
+            matches!(p, Self::Guarantees(..) | Self::ExistsVar { .. } | Self::ForallVar { .. })
+        })
+    }
+
+    /// Bounds the nesting depth of temporal operators without recursing on malformed input.
+    pub fn check_depth(&self) -> Result<(), &'static str> {
+        let limit = if cfg!(target_arch = "wasm32") { 32 } else { 128 };
+        let mut todo = vec![(self, 1usize)];
+        while let Some((node, depth)) = todo.pop() {
+            if depth > limit {
+                return Err("temporal formula is nested too deeply");
+            }
+            match node {
+                Self::Always(p)
+                | Self::Eventually(p)
+                | Self::Not(p)
+                | Self::Any(_, _, p)
+                | Self::All(_, _, p)
+                | Self::ExistsVar { body: p, .. }
+                | Self::ForallVar { body: p, .. } => todo.push((p, depth + 1)),
+                Self::Implies(p, q) | Self::LeadsTo(p, q) | Self::Guarantees(p, q) => {
+                    todo.push((q, depth + 1));
+                    todo.push((p, depth + 1));
+                }
+                Self::And(ps) | Self::Or(ps) => {
+                    todo.extend(ps.iter().rev().map(|p| (p, depth + 1)));
+                }
+                Self::State(..)
+                | Self::Step(..)
+                | Self::Branch(_)
+                | Self::Past(_)
+                | Self::Probability(..) => {}
+            }
+        }
+        Ok(())
     }
 }
 

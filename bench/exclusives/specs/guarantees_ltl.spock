@@ -1,0 +1,141 @@
+// General LTL assume-guarantee (`guarantees(F, G)` where both F and G combine
+// safety invariants with liveness obligations `leads_to` / `eventually`).
+// Evaluated via Spock's safety-closure NFA->DFA engine alongside the full
+// Abadi-Lamport assume-guarantee contract `guarantees(F, G) && (F ==> G)`.
+
+type Stage =
+    | Idle
+    | Sent
+    | Delivered
+    | Processing
+    | Committed
+
+struct State {
+    stage: Stage,
+    epoch: 0..=3,
+    retries: 0..=2,
+    env_valid: Bool,
+    sys_valid: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { stage: Idle, epoch: 0, retries: 0, env_valid: true, sys_valid: true, }
+    }
+
+    action client_submit(self) -> State {
+        require self.stage == Idle;
+        State {
+            ..self,
+            stage: Sent,
+            retries: 0,
+        }
+    }
+
+    action network_retry(self) -> State {
+        require self.stage == Sent && self.retries < 2;
+        State {
+            ..self,
+            retries: self.retries + 1,
+        }
+    }
+
+    action network_deliver(self) -> State {
+        require self.stage == Sent;
+        State {
+            ..self,
+            stage: Delivered,
+        }
+    }
+
+    action worker_process(self) -> State {
+        require self.stage == Delivered;
+        State {
+            ..self,
+            stage: Processing,
+        }
+    }
+
+    action worker_commit(self) -> State {
+        require self.stage == Processing;
+        State {
+            ..self,
+            stage: Committed,
+        }
+    }
+
+    action cycle_reset(self) -> State {
+        require self.stage == Committed;
+        State {
+            stage: Idle,
+            epoch: if self.epoch < 3 { self.epoch + 1 } else { 0 },
+            retries: 0,
+            env_valid: true,
+            sys_valid: true,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.client_submit(),
+            self.network_retry(),
+            self.network_deliver(),
+            self.worker_process(),
+            self.worker_commit(),
+            self.cycle_reset(),
+        }
+    }
+
+    fn env_ok(self) -> Bool {
+        self.env_valid && self.retries <= 2
+    }
+
+    fn sys_ok(self) -> Bool {
+        self.sys_valid && (self.stage == Committed ==> self.env_valid)
+    }
+
+    fn is_sent(self) -> Bool {
+        self.stage == Sent
+    }
+
+    fn is_delivered(self) -> Bool {
+        self.stage == Delivered
+    }
+
+    fn is_committed(self) -> Bool {
+        self.stage == Committed
+    }
+}
+
+fn env_ltl() -> Temporal {
+    always(State::env_ok) && leads_to(State::is_sent, State::is_delivered)
+}
+
+fn sys_ltl() -> Temporal {
+    always(State::sys_ok)
+    && leads_to(State::is_delivered, State::is_committed)
+    && eventually(State::is_committed)
+}
+
+fn ltl_guarantees() -> Temporal {
+    guarantees(env_ltl(), sys_ltl())
+}
+
+fn full_abadi_lamport_contract() -> Temporal {
+    guarantees(env_ltl(), sys_ltl()) && (env_ltl() ==> sys_ltl())
+}
+
+model rpc_pipeline_ltl_ag {
+    init = State::init;
+    next = State::next;
+    fairness = [
+        weakly_fair(State::client_submit),
+        weakly_fair(State::network_deliver),
+        weakly_fair(State::worker_process),
+        weakly_fair(State::worker_commit),
+    ];
+    properties = [
+        ltl_guarantees,
+        full_abadi_lamport_contract,
+    ];
+}

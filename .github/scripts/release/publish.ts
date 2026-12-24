@@ -6,13 +6,20 @@ export const providers: Providers = { read: readRemote, run, env: Bun.env, sleep
 const API = `https://api.github.com/repos/${REPO}`;
 
 export async function npmState(manifest: Manifest, root: string, name: string, io: Providers): Promise<Decision> {
-  const data = await jsonRemote(io.read, `https://registry.npmjs.org/${name}/${manifest.version}`, true);
-  if (data === null) return "publish";
-  const doc = object(data, "npm version"), dist = object(doc.dist, "npm dist");
+  return readNpmState(manifest, root, name, io, "reconcile");
+}
+async function readNpmState(manifest: Manifest, root: string, name: string, io: Providers,
+  phase: "reconcile" | "confirm-upload"): Promise<Decision> {
+  const data = await io.read(`https://registry.npmjs.org/${name}/${manifest.version}`, true);
+  if (data === null) return "publish"; // Transport HTTP404, not a JSON null document.
+  const doc = object(JSON.parse(new TextDecoder().decode(data)), "npm version"), dist = object(doc.dist, "npm dist");
   const url = `https://registry.npmjs.org/${name}/-/${name}-${manifest.version}.tgz`;
   requireThat(doc.name === name && doc.version === manifest.version && dist.tarball === url
     && dist.integrity === integrity(localFile(root, manifest.npm[name]!.path)), `npm metadata conflicts: ${name}`);
-  const bytes = await io.read(url);
+  // Only a successful upload may enter the tarball-visibility retry path.
+  // Pre-mutation checks still fail if metadata exists but its tarball is missing.
+  const bytes = await io.read(url, phase === "confirm-upload");
+  if (bytes === null && phase === "confirm-upload") return "publish";
   requireThat(bytes, "missing published npm tarball");
   return reconcileBytes(manifest.npm[name]!, { kind: "present", bytes }, hash);
 }
@@ -86,13 +93,27 @@ export async function reconcile(manifest: Manifest, root: string, io: Providers 
   const github = await githubState(manifest, io);
   return { crates, npm, githubAssets: github?.assets.map(a => a.name) ?? [] };
 }
-// Registries accept an upload before serving it; npm routinely takes minutes. Wait up to 15 minutes.
+// crates.io accepts an upload before serving it. Retain its existing polling policy.
 async function pollVerified(check: () => Promise<Decision>, io: Providers): Promise<void> {
   for (let attempt = 0; attempt < 180; attempt++) {
     if (await check() === "verified") return;
     await io.sleep(5_000);
   }
   throw new Error("registry still not serving the upload after 15 minutes; rerun the failed job to resume");
+}
+/** Only explicit metadata/tarball HTTP404 is pending; all other errors escape immediately. */
+async function confirmNpmUpload(manifest: Manifest, root: string, name: string, io: Providers): Promise<void> {
+  const attempts = 32;
+  let delay = 1_000;
+  // 31 waits: 1, 2, 4, 8, 16, then 26 x 30 seconds (811 seconds total).
+  // Reads retain the transport's own timeout; this is a retry budget, not a wall-clock deadline.
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (await readNpmState(manifest, root, name, io, "confirm-upload") === "verified") return;
+    if (attempt === attempts) break;
+    await io.sleep(delay);
+    delay = Math.min(delay * 2, 30_000);
+  }
+  throw new Error(`npm upload not visible: ${name}@${manifest.version} after ${attempts} verification attempts; rerun the failed job to resume`);
 }
 const noOtherCredentials = {
   GH_TOKEN: undefined, NODE_AUTH_TOKEN: undefined, NPM_TOKEN: undefined, CARGO_REGISTRY_TOKEN: undefined,
@@ -133,7 +154,7 @@ export async function publishNpm(manifest: Manifest, root: string, io: Providers
   for (const { name, state } of states) {
     if (state === "publish") {
       await io.run(["npm", "publish", manifest.npm[name]!.path, "--ignore-scripts", "--access", "public", "--provenance", "--registry=https://registry.npmjs.org/"], noOtherCredentials);
-      await pollVerified(() => npmState(manifest, root, name, io), io);
+      await confirmNpmUpload(manifest, root, name, io);
     }
     if (await npmLatest(manifest, name, io) === "advance") {
       await io.run(["npm", "dist-tag", "add", `${name}@${manifest.version}`, "latest", "--registry=https://registry.npmjs.org/"], noOtherCredentials);

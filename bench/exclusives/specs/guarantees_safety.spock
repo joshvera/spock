@@ -1,0 +1,119 @@
+// Abadi-Lamport assume-guarantee flow-control handshake (`-+->` / `guarantees`)
+// with circular mutual composition:
+//   - Client guarantees its protocol discipline while the Server obeys its contract.
+//   - Server guarantees its protocol discipline while the Client obeys its contract.
+// Checked by both explicit-state search (`spock check`) and inductive SMT proof (`spock prove`).
+
+struct State {
+    req: Bool,
+    ack: Bool,
+    credits: 0..=4,
+    inflight: 0..=4,
+    seq: 0..=7,
+}
+
+impl State {
+    action init() -> State {
+        State { req: false, ack: false, credits: 2, inflight: 0, seq: 0, }
+    }
+
+    action client_send(self) -> State {
+        require !self.req && !self.ack && self.inflight < self.credits && self.inflight < 4;
+        State {
+            ..self,
+            req: true,
+            inflight: self.inflight + 1,
+        }
+    }
+
+    action server_ack(self) -> State {
+        require self.req && !self.ack;
+        State {
+            ..self,
+            ack: true,
+        }
+    }
+
+    action client_complete(self) -> State {
+        require self.req && self.ack && self.inflight > 0;
+        State {
+            ..self,
+            req: false,
+            inflight: self.inflight - 1,
+            seq: if self.seq < 7 { self.seq + 1 } else { 0 },
+        }
+    }
+
+    action server_release(self) -> State {
+        require !self.req && self.ack;
+        any c in {1, 2, 3, 4} {
+            require c >= self.inflight;
+            State {
+                ..self,
+                ack: false,
+                credits: c,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self,
+            self.client_send(),
+            self.server_ack(),
+            self.client_complete(),
+            self.server_release(),
+        }
+    }
+
+    fn inv(self) -> Bool {
+        self.credits >= 1
+        && self.credits <= 4
+        && self.inflight <= self.credits
+        && (self.req ==> self.inflight >= 1)
+    }
+}
+
+fn client_contract() -> Temporal {
+    (fn(s: State) { !s.req && s.inflight == 0 })
+    && always(
+        fn(s: State, next: State) {
+            (
+                next.req && !s.req
+                ==> (!s.ack && s.inflight < s.credits && next.inflight == s.inflight + 1)
+            )
+            && (!next.req && s.req ==> (s.ack && next.inflight + 1 == s.inflight))
+            && (next.req == s.req ==> next.inflight == s.inflight)
+        }
+    )
+}
+
+fn server_contract() -> Temporal {
+    (fn(s: State) { !s.ack && s.credits >= 1 })
+    && always(
+        fn(s: State, next: State) {
+            (next.ack && !s.ack ==> s.req)
+            && (!next.ack && s.ack ==> (!s.req && next.credits >= s.inflight && next.credits >= 1))
+            && (next.ack == s.ack ==> next.credits == s.credits)
+        }
+    )
+}
+
+fn client_guarantees_server() -> Temporal {
+    guarantees(client_contract(), server_contract())
+}
+
+fn server_guarantees_client() -> Temporal {
+    guarantees(server_contract(), client_contract())
+}
+
+model handshake_ag {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    inductive = [State::inv];
+    properties = [
+        client_guarantees_server,
+        server_guarantees_client,
+    ];
+}

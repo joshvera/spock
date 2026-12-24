@@ -1,6 +1,6 @@
 {
-  "date": "2026-12-17",
-  "rev": "5cf0e38",
+  "date": "2026-12-23",
+  "rev": "01407e5",
   "core": [
     {
       "name": "Bakery (2 procs)",
@@ -26,21 +26,21 @@
       "label": "3-Bucket Rational (5/3, 7/4, 3/5)",
       "distinct": 4913,
       "generated": 27745,
-      "cpu1wMs": 12,
-      "cpu12wMs": 12,
-      "metalWallMs": 70,
-      "metalBfsMs": 25.1,
-      "speedupVs1w": 0.17
+      "cpu1wMs": 273,
+      "cpu12wMs": 21,
+      "metalWallMs": 92,
+      "metalBfsMs": 29.1,
+      "speedupVs1w": 2.97
     },
     {
       "label": "3-Sensor IEEE f32 Grid (0.5° steps)",
       "distinct": 531441,
       "generated": 3149281,
-      "cpu1wMs": 248,
-      "cpu12wMs": 93,
-      "metalWallMs": 125,
-      "metalBfsMs": 78.1,
-      "speedupVs1w": 1.98
+      "cpu1wMs": 797,
+      "cpu12wMs": 252,
+      "metalWallMs": 180,
+      "metalBfsMs": 108.9,
+      "speedupVs1w": 4.43
     }
   ]
 }

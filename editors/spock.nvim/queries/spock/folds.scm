@@ -22,5 +22,6 @@
   (tuple_expression)
   (arguments)
   (parameters)
+  (hiding_clause)
   (block_comment)
 ] @fold

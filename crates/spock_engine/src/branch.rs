@@ -77,8 +77,10 @@ fn contains_branch(formula: &Temporal) -> bool {
             | Temporal::Always(p)
             | Temporal::Eventually(p)
             | Temporal::All(_, _, p)
-            | Temporal::Any(_, _, p) => nodes.push(p),
-            Temporal::Implies(p, q) | Temporal::LeadsTo(p, q) => {
+            | Temporal::Any(_, _, p)
+            | Temporal::ExistsVar { body: p, .. }
+            | Temporal::ForallVar { body: p, .. } => nodes.push(p),
+            Temporal::Implies(p, q) | Temporal::LeadsTo(p, q) | Temporal::Guarantees(p, q) => {
                 nodes.push(p);
                 nodes.push(q);
             }

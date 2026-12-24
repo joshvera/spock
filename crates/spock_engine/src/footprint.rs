@@ -1,4 +1,4 @@
-//! Per-slot read and write footprints of action instances (RFD0027).
+//! Per-slot read and write footprints of action instances (RFD0028).
 //!
 //! [`analyze`] unrolls `next` into **instances**, one for each path through its choices with the
 //! binders fixed, and finds which slots of the state (RFD0004) each may read and may write.

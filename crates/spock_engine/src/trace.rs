@@ -1184,6 +1184,12 @@ impl Session {
                 Some(program.model.span),
             ));
         }
+        if !lowered.temporal_ext.is_empty() {
+            return Err(error(
+                "trace checking does not check `guarantees`, `exists_var`, or `forall_var` properties; run `spock check` instead".into(),
+                Some(program.model.span),
+            ));
+        }
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
         let compiled = match compile(&program, &initial, &[], &mut heap, backend) {
