@@ -247,6 +247,8 @@ module Spock
 
         kind = outcome["kind"]
         expected_exit = EXIT_FOR_KIND[kind]
+        # A run past --max-states is an error with cause "budget", exit 20.
+        expected_exit = 20 if kind == "error" && outcome["cause"] == "budget"
         if expected_exit.nil?
           raise ProtocolError.new("unknown outcome kind #{kind.inspect}", exit_code: exit_code, stderr: stderr.strip)
         end

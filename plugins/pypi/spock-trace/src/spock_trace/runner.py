@@ -367,6 +367,9 @@ def _parse_report(
         raise SpockProtocolError("spock trace report missing outcome.kind", completed.returncode, stderr)
     kind = outcome["kind"]
     expected_exit = EXIT_FOR_KIND.get(kind)
+    # A run past --max-states is an error with cause "budget", exit 20.
+    if kind == "error" and outcome.get("cause") == "budget":
+        expected_exit = 20
     if expected_exit is None:
         raise SpockProtocolError(f"unknown outcome kind: {kind!r}", completed.returncode, stderr)
     if completed.returncode != expected_exit:

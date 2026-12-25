@@ -1346,3 +1346,98 @@ model deliver {
     assert_eq!(code, 0, "{check}");
     assert_eq!(check["ok"], serde_json::json!(true));
 }
+
+/// A counter of hidden ticks: after the first line the run could be in `ticks + 1` states.
+fn ticking(ticks: u32) -> tempfile::TempDir {
+    let spec = format!(
+        r#"
+struct State {{
+    h: Int,
+    x: Int,
+}}
+
+impl State {{
+    action init() -> State {{
+        State {{ h: 0, x: 0 }}
+    }}
+
+    action tick(self) -> State {{
+        require self.h < {ticks};
+        Self {{ ..self, h: self.h + 1 }}
+    }}
+
+    action set(self) -> State {{
+        Self {{ ..self, x: 1 }}
+    }}
+
+    action next(self) -> State {{
+        any {{ self.tick(), self.set() }}
+    }}
+}}
+
+model ticking {{
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    hidden = [State::tick];
+}}
+"#
+    );
+    let ok = "{\"state\":{\"x\":0}}\n{\"action\":\"set\",\"state\":{\"x\":1}}\n";
+    let bad = "{\"state\":{\"x\":0}}\n{\"action\":\"set\",\"state\":{\"x\":2}}\n";
+    dir(&[("ticking.spock", &spec), ("ok.jsonl", ok), ("bad.jsonl", bad)])
+}
+
+#[test]
+fn a_divergence_says_its_misses_are_a_sample() {
+    let args = ["trace", "ticking.spock", "bad.jsonl", "--no-daemon"];
+    for (ticks, states, misses, said) in [
+        (0, 1, 1, "differs"),
+        (1, 2, 2, "why, from each of the 2 states the run could be in before it:"),
+        (3, 4, 3, "why, from 3 of the 4 states the run could be in before it (a sample):"),
+    ] {
+        let dir = ticking(ticks);
+        let (code, report) = json(dir.path(), &args);
+        assert_eq!(code, 14, "{report}");
+        assert_eq!(report["outcome"]["states"], serde_json::json!(states), "{report}");
+        assert_eq!(report["outcome"]["misses"].as_array().unwrap().len(), misses, "{report}");
+        if states > 1 {
+            let run = spock(dir.path(), &args);
+            assert!(run.stdout.contains(said), "{}", run.stdout);
+        }
+    }
+}
+
+#[test]
+fn a_run_past_max_states_is_out_of_budget_not_an_error_in_it() {
+    let dir = ticking(3);
+    let args = ["trace", "ticking.spock", "ok.jsonl", "--no-daemon", "--max-states", "1"];
+    let (code, report) = json(dir.path(), &args);
+    assert_eq!(code, 20, "{report}");
+    assert_eq!(report["outcome"]["kind"], "error", "{report}");
+    assert_eq!(report["outcome"]["cause"], "budget", "{report}");
+    assert_eq!(spock(dir.path(), &args).code, 20);
+
+    // Any other error keeps its exit and has no cause.
+    std::fs::write(dir.path().join("empty.jsonl"), "").unwrap();
+    let (code, report) =
+        json(dir.path(), &["trace", "ticking.spock", "empty.jsonl", "--no-daemon"]);
+    assert_eq!(code, 150, "{report}");
+    assert!(report["outcome"].get("cause").is_none(), "{report}");
+}
+
+#[test]
+fn a_definite_failure_in_another_trace_outranks_a_spent_budget() {
+    // `bad.jsonl` diverges at its first line, before the run could be in two states.
+    let dir = ticking(3);
+    std::fs::write(dir.path().join("first.jsonl"), "{\"state\":{\"x\":7}}\n").unwrap();
+    let many = |other: &str| {
+        let args = ["trace", "ticking.spock", "ok.jsonl", other, "--no-daemon"];
+        json(dir.path(), &[&args[..], &["--max-states", "1"]].concat())
+    };
+    let (code, report) = many("ok.jsonl");
+    assert_eq!(code, 20, "{report}");
+    assert_eq!(report["ok"], false, "{report}");
+    let (code, report) = many("first.jsonl");
+    assert_eq!(code, 14, "{report}");
+}

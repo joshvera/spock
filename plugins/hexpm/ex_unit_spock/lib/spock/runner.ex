@@ -169,6 +169,10 @@ defmodule Spock.Runner do
     _ -> :ok
   end
 
+  # A run past --max-states is an error with cause "budget", exit 20.
+  defp exit_for_outcome("error", %{"cause" => "budget"}), do: {:ok, 20}
+  defp exit_for_outcome(kind, _), do: exit_for_kind(kind)
+
   defp exit_for_kind("matches"), do: {:ok, 0}
   defp exit_for_kind("invariant"), do: {:ok, 12}
   defp exit_for_kind("step_property"), do: {:ok, 13}
@@ -186,7 +190,7 @@ defmodule Spock.Runner do
       case JSON.decode(trimmed) do
         {:ok, %{"version" => 1, "outcome" => %{"kind" => kind} = outcome} = doc}
         when is_binary(kind) ->
-          case exit_for_kind(kind) do
+          case exit_for_outcome(kind, outcome) do
             :error ->
               {:error, {:protocol_error, {:unknown_outcome, kind}}}
 

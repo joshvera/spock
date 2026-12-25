@@ -496,3 +496,15 @@ class SpockTraceTest < Minitest::Test
     end
   end
 end
+
+class SpockTraceBudgetTest < Minitest::Test
+  def test_a_run_past_max_states_is_a_checker_report_not_a_protocol_error
+    require "tmpdir"
+    Dir.mktmpdir do |dir|
+      spec = File.join(dir, "ticking.spock")
+      File.write(spec, "struct State { h: Int }\nimpl State {\n    action init() -> State { State { h: 0 } }\n    action tick(self) -> State { require self.h < 3; State { h: self.h + 1 } }\n    action next(self) -> State { self.tick() }\n}\nmodel m { init = State::init; next = State::next; deadlock = false; hidden = [State::tick]; }\n")
+      report = Spock::Trace::Runner.check("{}\n{}\n", spec, max_states: 1)
+      assert_equal 20, report.exit_code
+    end
+  end
+end

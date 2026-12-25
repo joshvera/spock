@@ -382,3 +382,10 @@ def test_drive_stdio_and_drive_object() -> None:
         {"state": {"n": 0}},
         {"state": {"n": 5}},
     ]
+
+
+def test_a_run_past_max_states_is_a_checker_report_not_a_protocol_error(tmp_path: Path) -> None:
+    spec = tmp_path / "ticking.spock"
+    spec.write_text("struct State { h: Int }\nimpl State {\n    action init() -> State { State { h: 0 } }\n    action tick(self) -> State { require self.h < 3; State { h: self.h + 1 } }\n    action next(self) -> State { self.tick() }\n}\nmodel m { init = State::init; next = State::next; deadlock = false; hidden = [State::tick]; }\n")
+    report = check_trace("{}\n{}\n", spec, max_states=1)
+    assert (report.exit_code, report.outcome["kind"], report.outcome["cause"]) == (20, "error", "budget")

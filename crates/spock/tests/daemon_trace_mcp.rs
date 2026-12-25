@@ -1793,3 +1793,56 @@ test second_skipped {{
         .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
         .output();
 }
+
+#[cfg(unix)]
+#[test]
+fn spockd_trace_check_past_max_states_exits_20() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spec = tmp.path().join("ticking.spock");
+    fs::write(
+        &spec,
+        r#"
+struct State { h: Int }
+impl State {
+    action init() -> State { State { h: 0 } }
+    action tick(self) -> State { require self.h < 3; State { h: self.h + 1 } }
+    action next(self) -> State { self.tick() }
+}
+model m { init = State::init; next = State::next; deadlock = false; hidden = [State::tick]; }
+"#,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("budget.sock");
+    let start = Command::new(spock_bin())
+        .env("SPOCK_NO_MESH", "1")
+        .args(["daemon", "start", "--socket", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "stderr={}", String::from_utf8_lossy(&start.stderr));
+
+    let mut client = Client::connect(Some(&sock)).unwrap();
+    let params = TraceCheckParams {
+        spec: spec.to_str().unwrap().into(),
+        model: None,
+        root: None,
+        trace_path: None,
+        ndjson: "{}\n{}\n".into(),
+        require_all_actions: false,
+        require_actions: Vec::new(),
+        require_all_fields: false,
+        require_fields: Vec::new(),
+        max_stutters: None,
+        max_states: Some(1),
+        want_json_report: true,
+    };
+    let result: Result<TraceCheckResult, _> = client.call("trace.check", &params);
+    let _ = Command::new(spock_bin())
+        .args(["daemon", "stop", "--socket", sock.to_str().unwrap()])
+        .output();
+
+    let result = result.unwrap();
+    assert_eq!(result.exit_code, 20, "{result:?}");
+    let report: Value = serde_json::from_str(result.json_report.as_deref().unwrap()).unwrap();
+    assert_eq!(report["outcome"]["cause"], "budget", "{report}");
+}

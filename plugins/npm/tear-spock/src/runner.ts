@@ -20,6 +20,7 @@ const EXPECTED_OUTCOME_BY_EXIT: Readonly<Record<number, TraceOutcome["kind"]>> =
   14: "diverges",
   16: "coverage",
   2: "error",
+  20: "error",
   150: "error",
 };
 
@@ -137,6 +138,15 @@ function parseReport(
       spec,
       model,
       `unexpected spock trace exit code ${exitCode} with outcome "${kind}"`,
+    );
+  }
+  // Exit 20 is a run past --max-states, an error of cause "budget": each needs the other.
+  const budget = kind === "error" && (outcome as { cause?: unknown }).cause === "budget";
+  if (budget !== (exitCode === 20)) {
+    return makeErrorReport(
+      spec,
+      model,
+      `spock trace exit code ${exitCode} disagreed with outcome "${kind}"${budget ? " of cause budget" : ""}`,
     );
   }
   return parsed as TraceReport;

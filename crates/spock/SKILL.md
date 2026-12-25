@@ -515,7 +515,10 @@ For raw check/prove exits, pass `--ignore-expect`: 0/actual success, 10/false as
 11/deadlock (check), 12/invariant or inductive obligation, 13/property, 15/unknown and
 150/error. A raw success exit alone is not a complete proof when scope is unchecked.
 `trace` retains 0/match, 12/invariant, 13/step property, 14/divergence, 16/matched but failed
-coverage gates, and 150/error. It never grades the model's `expect`.
+coverage gates, and 150/error. It exits 20 when the run could be in more states than
+`--max-states` at one line: `outcome.kind` is `error` with `cause: "budget"`, and it is not an
+answer. It never grades the model's `expect`. A divergence's `misses` are a sample: they say
+why the line fails from a few of the `outcome.states` states the run could be in before it.
 
 - `spock check --gpu` JIT-compiles bit-packed exact-state kernels to Apple Silicon Metal
   (macOS) or zero-SDK NVIDIA CUDA/PTX (Linux) with zero lossy fingerprints, replaying

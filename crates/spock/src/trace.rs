@@ -20,8 +20,8 @@ use spock_cli::daemon::{
     protocol::{TraceCheckParams, TraceCheckResult, TraceGenParams, TraceGenResult},
 };
 use spock_engine::trace::{
-    GenerateOptions, GenerateStrategy, Options, Outcome, Session, TerminalStatus, WitnessOptions,
-    collect_witnesses,
+    Cause, GenerateOptions, GenerateStrategy, Options, Outcome, Session, TerminalStatus,
+    WitnessOptions, collect_witnesses,
 };
 use spock_report::{Sources, TraceFile, json as report_json, json::TraceCoverage};
 
@@ -31,6 +31,9 @@ use crate::{SPEC_ERROR, in_color, load_with_root, location};
 const DIVERGES: u8 = 14;
 /// Exit code for a trace that conforms to the model but fails a coverage gate.
 const COVERAGE: u8 = 16;
+/// Exit code for a run that could be in more states than `--max-states` allows: the check
+/// gave no answer.
+const BUDGET: u8 = 20;
 
 #[derive(clap::Args)]
 #[command(
@@ -71,8 +74,8 @@ pub struct TraceCheckArgs {
     /// Resolve every `use` from DIR instead of the entry's inferred source root.
     #[arg(long, value_name = "DIR")]
     root: Option<PathBuf>,
-    /// Stop with an error when the run could be in more than N states at one of the trace's
-    /// [default: 1000000].
+    /// Stop when the run could be in more than N states at one of the trace's (exit 20: out
+    /// of budget, no answer) [default: 1000000].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     max_states: Option<u64>,
     /// Allow at most N hidden steps between consecutive trace events (default: unbounded).
@@ -429,6 +432,7 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
         Outcome::InvariantViolated { .. } => 12,
         Outcome::PropertyViolated { .. } => 13,
         Outcome::Diverges { .. } => DIVERGES,
+        Outcome::Error { cause: Some(Cause::Budget), .. } => BUDGET,
         Outcome::Error { .. } => SPEC_ERROR,
     })
 }
@@ -492,11 +496,13 @@ fn run_check_many(args: TraceCheckArgs) -> ExitCode {
     let mut worst_non_cov_exit: Option<u8> = None;
 
     let bump_exit = |worst: &mut Option<u8>, code: u8| {
+        // A spent budget is no answer, so any failure found in another trace outranks it.
         let rank = |c: u8| match c {
-            SPEC_ERROR => 4,
-            12 => 3,
-            13 => 2,
-            DIVERGES => 1,
+            SPEC_ERROR => 5,
+            12 => 4,
+            13 => 3,
+            DIVERGES => 2,
+            BUDGET => 1,
             _ => 0,
         };
         if worst.is_none_or(|cur| rank(code) > rank(cur)) {
@@ -602,6 +608,9 @@ fn run_check_many(args: TraceCheckArgs) -> ExitCode {
             Outcome::InvariantViolated { .. } => bump_exit(&mut worst_non_cov_exit, 12),
             Outcome::PropertyViolated { .. } => bump_exit(&mut worst_non_cov_exit, 13),
             Outcome::Diverges { .. } => bump_exit(&mut worst_non_cov_exit, DIVERGES),
+            Outcome::Error { cause: Some(Cause::Budget), .. } => {
+                bump_exit(&mut worst_non_cov_exit, BUDGET)
+            }
             Outcome::Error { .. } => bump_exit(&mut worst_non_cov_exit, SPEC_ERROR),
         }
 

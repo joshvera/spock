@@ -97,15 +97,15 @@ impl Run<'_> {
                 );
                 self.error_at(*at, message) + &self.violating_behavior(behavior)
             }
-            Outcome::Diverges { at, behavior, misses } => {
+            Outcome::Diverges { at, behavior, misses, states } => {
                 let line = self.line(*at);
                 let message =
                     format!("no behavior of {model} matches line {line} of {}", self.file.path);
                 self.error_at(*at, message)
-                    + &self.misses(*at, behavior, misses)
+                    + &self.misses(*at, behavior, misses, *states)
                     + &self.behavior(behavior)
             }
-            Outcome::Error { message, span, at, behavior } => {
+            Outcome::Error { message, span, at, behavior, .. } => {
                 let error = match (span, at) {
                     (Some(_), Some(at)) => {
                         let line = self.line(*at);
@@ -228,16 +228,27 @@ impl Run<'_> {
     }
 
     /// Why the state `at` of the trace fails from the states the run could be in before it.
-    fn misses(&self, at: usize, behavior: &[Matched], misses: &[Miss]) -> String {
+    fn misses(&self, at: usize, behavior: &[Matched], misses: &[Miss], states: usize) -> String {
         let mut out = String::new();
-        if let [miss] = misses {
+        if let ([miss], 1) = (misses, states) {
             for line in self.why(at, miss) {
                 out += &format!("{line}\n");
             }
             return out;
         }
-        out +=
-            &format!("why, from {} of the states the run could be in before it:\n", misses.len());
+        out += &match states == misses.len() {
+            true => {
+                format!(
+                    "why, from each of the {states} states the run could be in before it:
+"
+                )
+            }
+            false => format!(
+                "why, from {} of the {states} states the run could be in before it (a sample):
+",
+                misses.len()
+            ),
+        };
         let last = behavior.last().map(|m| &m.state.fields);
         for miss in misses {
             let from = match &miss.from {

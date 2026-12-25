@@ -25,6 +25,7 @@ const (
 	ExitDiverges     = 14
 	ExitCoverage     = 16
 	ExitCheckerError = 150
+	ExitBudget       = 20
 )
 
 const (
@@ -121,6 +122,9 @@ type Outcome struct {
 	Misses   []Miss    `json:"misses,omitempty"`
 	Message  string    `json:"message,omitempty"`
 	Location *Location `json:"location,omitempty"`
+	// Cause is "budget" on an error when the run could be in more states than
+	// --max-states allows.
+	Cause string `json:"cause,omitempty"`
 }
 
 // CoverageSummary is the per-trace coverage reported by `spock trace --json`.
@@ -540,6 +544,10 @@ func parseReport(stdout []byte, exit int, expectedModel string) (*Report, error)
 	expectedExit, ok := exitForKind(report.Outcome.Kind)
 	if !ok {
 		return nil, fmt.Errorf("unknown outcome kind %q", report.Outcome.Kind)
+	}
+	// A run past --max-states is an error with cause "budget", exit 20.
+	if report.Outcome.Kind == "error" && report.Outcome.Cause == "budget" {
+		expectedExit = ExitBudget
 	}
 	if exit != expectedExit {
 		return nil, fmt.Errorf("exit %d disagrees with outcome %q (expected %d)", exit, report.Outcome.Kind, expectedExit)

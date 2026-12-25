@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import diagnosticsChannel from "node:diagnostics_channel";
 import { EventEmitter } from "node:events";
-import { resolve } from "node:path";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -541,4 +543,28 @@ describe("spock-trace", () => {
     const response = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     assert.ok(Object.is(response.state.x, -0));
   });
+});
+
+test("a run past maxStates is a checker report, not a protocol error", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "spock-budget-"));
+  const spec = join(dir, "ticking.spock");
+  await writeFile(spec, "struct State { h: Int }\nimpl State {\n    action init() -> State { State { h: 0 } }\n    action tick(self) -> State { require self.h < 3; State { h: self.h + 1 } }\n    action next(self) -> State { self.tick() }\n}\nmodel m { init = State::init; next = State::next; deadlock = false; hidden = [State::tick]; }\n");
+  const { report, exitCode } = await checkTrace("{}\n{}\n", spec, { maxStates: 1 });
+  assert.equal(exitCode, 20);
+  assert.equal(report.outcome.kind, "error");
+  assert.equal(report.outcome.cause, "budget");
+});
+
+test("a divergence reads with or without the count of states before it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "spock-wire-"));
+  for (const outcome of [
+    { kind: "diverges", line: 2, misses: [] },
+    { kind: "diverges", line: 2, misses: [], states: 4 },
+  ]) {
+    const spockBin = join(dir, `spock-${outcome.states ?? "older"}`);
+    const report = JSON.stringify({ version: 1, model: "m", outcome });
+    await writeFile(spockBin, `#!/bin/sh\ncat >/dev/null\necho '${report}'\nexit 14\n`, { mode: 0o755 });
+    const { report: read } = await checkTrace("{}\n", SPEC, { spockBin });
+    assert.deepEqual(read.outcome, outcome);
+  }
 });

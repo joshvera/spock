@@ -59,6 +59,7 @@ public static class SpockChecker
     public const int ExitDiverges = 14;
     public const int ExitCoverage = 16;
     public const int ExitCheckerError = 150;
+    public const int ExitBudget = 20;
 
     private static readonly Dictionary<string, int> ExitForKind = new(StringComparer.Ordinal)
     {
@@ -279,6 +280,13 @@ public static class SpockChecker
             {
                 throw new SpockProtocolException($"unknown outcome kind \"{kind}\"", exitCode, errText);
             }
+            // A run past --max-states is an error with cause "budget", exit 20.
+            if (kind == "error" && outEl.TryGetProperty("cause", out var causeEl)
+                && causeEl.ValueKind == JsonValueKind.String && causeEl.GetString() == "budget")
+            {
+                expectedExit = ExitBudget;
+            }
+
             if (exitCode != expectedExit)
             {
                 throw new SpockProtocolException(

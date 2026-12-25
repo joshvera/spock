@@ -1155,10 +1155,17 @@ enum TraceKind<'a> {
     Diverges {
         line: u32,
         misses: Vec<MissJson<'a>>,
+        /// How many states the run could be in before `line`: `misses` is a sample of them
+        /// when it has fewer.
+        states: usize,
     },
     Error {
         message: &'a str,
         location: Option<Location>,
+        /// `budget` when the run could be in more states than `--max-states` allows
+        /// (exit 20).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<&'static str>,
         /// The line of the trace the check had got to.
         line: Option<u32>,
     },
@@ -1188,12 +1195,15 @@ pub fn trace_report(
         trace::Outcome::PropertyViolated { name, at, behavior } => {
             (TraceKind::StepProperty { name, line: line(*at) }, behavior)
         }
-        trace::Outcome::Diverges { at, behavior, misses } => {
+        trace::Outcome::Diverges { at, behavior, misses, states } => {
             let misses = misses.iter().map(|miss| MissJson { program, miss }).collect();
-            (TraceKind::Diverges { line: line(*at), misses }, behavior)
+            (TraceKind::Diverges { line: line(*at), misses, states: *states }, behavior)
         }
-        trace::Outcome::Error { message, at, behavior, .. } => {
-            (TraceKind::Error { message, location, line: at.map(line) }, behavior)
+        trace::Outcome::Error { message, at, behavior, cause, .. } => {
+            let cause = cause.map(|cause| match cause {
+                trace::Cause::Budget => "budget",
+            });
+            (TraceKind::Error { message, location, cause, line: at.map(line) }, behavior)
         }
     };
     let json = TraceJson {
@@ -1229,7 +1239,7 @@ pub fn trace_error(
         spec,
         model,
         trace: path,
-        outcome: TraceKind::Error { message, location, line: None },
+        outcome: TraceKind::Error { message, location, cause: None, line: None },
         states: 0,
         matched: 0,
         most: 0,
