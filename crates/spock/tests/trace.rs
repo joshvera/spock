@@ -1427,6 +1427,28 @@ fn a_run_past_max_states_is_out_of_budget_not_an_error_in_it() {
 }
 
 #[test]
+fn a_stutter_past_max_states_exits_20_not_0() {
+    // Line 1 leaves `x` 0 or 1. Line 2 leaves 3 states: the last by a stutter from 1, from
+    // which the spec takes no step.
+    let spec = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { any x in 0..=1 { State { x } } }
+    action leave(self) -> State { require self.x == 0; State { x: 2 } }
+    action next(self) -> State { self.leave() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+    let dir = dir(&[("leave.spock", spec), ("run.jsonl", "{\"state\":{}}\n{\"state\":{}}\n")]);
+    let args = ["trace", "leave.spock", "run.jsonl", "--no-daemon", "--max-states"];
+    let (code, report) = json(dir.path(), &[&args[..], &["2"]].concat());
+    assert_eq!(code, 20, "{report}");
+    assert_eq!(report["outcome"]["cause"], "budget", "{report}");
+    let (code, report) = json(dir.path(), &[&args[..], &["3"]].concat());
+    assert_eq!(code, 0, "{report}");
+}
+
+#[test]
 fn a_definite_failure_in_another_trace_outranks_a_spent_budget() {
     // `bad.jsonl` diverges at its first line, before the run could be in two states.
     let dir = ticking(3);

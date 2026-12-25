@@ -1323,7 +1323,8 @@ impl Session {
 
     /// Reopens a compiled session directly from a previously saved `frontier` (obtained from
     /// [`Session::frontier`]) and `matched` event count, resuming incremental [`Session::push`]
-    /// validation in O(|frontier|) time without replaying the prior history (issue #28).
+    /// validation in O(|frontier|) time without replaying the prior history (issue #28). A
+    /// frontier of more than [`Options::max_states`] states is out of budget.
     pub fn open_from_frontier(
         program: &Program,
         options: &Options,
@@ -1363,6 +1364,7 @@ impl Session {
             steps: &model.steps,
         };
         let mut slots = vec![Word::ABSENT; vars];
+        let mut seen = FxHashSet::<Box<[Word]>>::default();
         for (idx, state) in frontier.iter().enumerate() {
             if state.fields.len() != fields.len() {
                 return Err(err_outcome(format!(
@@ -1393,6 +1395,18 @@ impl Session {
                             .copy_from_slice(&want);
                     }
                 }
+            }
+            if !seen.insert(Box::from(&slots[..])) {
+                continue;
+            }
+            if seen.len() > model.max_states {
+                return Err(Outcome::Error {
+                    cause: Some(Cause::Budget),
+                    message: format!("the frontier has more than {} states", model.max_states),
+                    span: None,
+                    at: None,
+                    behavior: Vec::new(),
+                });
             }
             let node_id = progress.nodes.push(&slots, ROOT, Step::Frontier, &[]);
             progress.states.push(node_id);
@@ -3083,6 +3097,10 @@ impl<'s> Check<'_, 's> {
             {
                 in_after.insert(Box::from(&cur[..]));
                 after.push(self.nodes.push(&cur, from, Step::Stutter { event }, &[]));
+                // No step need follow from `from`, or from any state after it.
+                if after.len() > m.max_states {
+                    return Err(Stop::TooMany { from: Some(from) });
+                }
             }
             let (nodes, generated) = (&mut self.nodes, &mut self.generated);
             let mut stop = None;
