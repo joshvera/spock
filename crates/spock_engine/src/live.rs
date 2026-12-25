@@ -31,6 +31,7 @@
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     ops::Range,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -228,7 +229,7 @@ impl Graph {
 
 #[cfg(test)]
 mod tests {
-    use super::{Atom, Automaton, Graph, Ltl, always, and, eventually, or};
+    use super::{Atom, Automaton, Budget, Graph, Ltl, Tableau, always, and, eventually, or};
 
     /// The graph `Graph::new` should build: every state's successors sorted and unique,
     /// without the state itself.
@@ -246,20 +247,57 @@ mod tests {
         (start, succ)
     }
 
+    fn holds(pred: u32) -> Ltl {
+        Ltl::Lit { atom: Atom { step: false, pred }, positive: true, stutter: None }
+    }
+
+    fn within(formula: &Ltl, t: &mut Tableau, budget: &mut Budget) -> Option<String> {
+        Automaton::within(formula, t, budget).err().map(|error| error.message)
+    }
+
     #[test]
     fn the_tableau_stops_at_its_limit_of_work() {
         // `eventually(always(p_i))` for six cases, which all have to hold: 52,065 nodes expanded.
-        let case = |pred| {
-            let atom = Atom { step: false, pred };
-            eventually(always(Ltl::Lit { atom, positive: true, stutter: None }))
-        };
+        let case = |pred| eventually(always(holds(pred)));
         let formula = and((0..6).map(case).collect());
-        let error = Automaton::within(&formula, 10_000).err().expect("over the limit");
-        assert!(error.message.contains("too large to build (more than 10000 units"), "{error}");
+        let error = within(&formula, &mut Tableau::default(), &mut Budget::new(10_000));
+        let error = error.expect("over the limit");
+        assert!(error.contains("too large to build (more than 10000 units"), "{error}");
         assert!(Automaton::new(&formula).is_ok());
-        // Disjuncts are counted before each gets its copy of the node.
-        let wide = or((0..100).map(case).collect());
-        assert!(Automaton::within(&wide, 50).is_err());
+    }
+
+    #[test]
+    fn nodes_waiting_to_be_expanded_count_toward_the_limit() {
+        // `all i in 0..10 { exists j in 0..100 { p(i, j) } }`: each disjunction leaves 99 copies
+        // waiting while the next is expanded, far more than has been expanded by then.
+        let cases = |i: u32| or((0..100).map(|j| holds(100 * i + j)).collect());
+        let formula = and((0..10).map(cases).collect());
+        let mut budget = Budget::new(5_000);
+        assert!(within(&formula, &mut Tableau::default(), &mut budget).is_some());
+        let Budget { spent, waiting, .. } = budget;
+        assert!(spent + waiting <= 5_000, "{spent} expanded and {waiting} waiting");
+    }
+
+    #[test]
+    fn a_junction_too_wide_for_the_limit_is_not_taken_in() {
+        let operands = || (0..1_000).map(holds).collect();
+        // The formula itself, and for a conjunction the operands that had room.
+        for (formula, most) in [(or(operands()), 1), (and(operands()), 50)] {
+            let mut t = Tableau::default();
+            assert!(within(&formula, &mut t, &mut Budget::new(50)).is_some());
+            assert!(t.forms.len() <= most, "{} formulas taken in", t.forms.len());
+        }
+    }
+
+    #[test]
+    fn the_acceptance_flags_have_the_same_limit() {
+        // `eventually(exists i in 0..100 { eventually(p_i) })`: little work, but 101
+        // `eventually`s by hundreds of states.
+        let formula = eventually(or((0..100).map(|i| eventually(holds(i))).collect()));
+        let mut budget = Budget::new(20_000);
+        let error = within(&formula, &mut Tableau::default(), &mut budget).expect("too many");
+        assert!(error.contains("acceptance flags: 402 states by 101"), "{error}");
+        assert!(Automaton::new(&formula).is_ok());
     }
 
     #[test]
@@ -748,49 +786,89 @@ fn as_fair_instance(formula: &Ltl) -> Option<FairInstance> {
 }
 
 /// The most work the tableau construction does for one part of a property before it gives up:
-/// the formulas in the sets of every node it expands, added up, which bounds both its time and
-/// what it keeps. It is exponential in the number of `eventually`s that have to hold together:
-/// `exists n in 1..=k { always(eventually(..)) }` multiplies it about 4.8 times per `k`, to
-/// 4.1 million units at 7, 99 million at 9 (1 s and 90 MB on an idle M4) and 477 million at 10.
-/// The most any model in `specs/` takes is 4.1 million (`replicated_log`), 33 times under this.
+/// the formulas in the sets of every node it expands, added up. A node's sets are counted before
+/// it is made to wait, so this bounds the time, and the entries in the sets of all the nodes held
+/// to a few times it. It is not a bound in bytes, and leaves out the property's own formulas and
+/// the finished automaton's acceptance flags, one for each state and `eventually`, of which there
+/// may be no more than this either. The work is exponential in the number of `eventually`s that
+/// have to hold together: `exists n in 1..=k { always(eventually(..)) }` multiplies it about
+/// 4.8 times per `k`, to 4.1 million units at 7, 99 million at 9 (1 s and 90 MB on an idle M4)
+/// and 477 million at 10. The most any model in `specs/` takes is 4.1 million
+/// (`replicated_log`), 33 times under this.
 const MAX_TABLEAU_WORK: u64 = 1 << 27;
 
-fn too_large(limit: u64) -> Error {
+fn too_large(over: String) -> Error {
     Error::new(format!(
-        "the automaton of this temporal property is too large to build (more than {limit} units \
-         of tableau work). The work is exponential in the cases that must hold together, such as \
-         those of an `exists` over `always(eventually(..))`: use fewer cases, or check them as \
-         separate properties"
+        "the automaton of this temporal property is too large to build ({over}). It is \
+         exponential in the cases that must hold together, such as those of an `exists` over \
+         `always(eventually(..))`: use fewer cases"
     ))
+}
+
+/// The work a tableau construction may do: the sizes of the nodes it has expanded, and of those
+/// waiting, each of which it will expand unless it gives up. Together they stay within `limit`,
+/// so it gives up as soon as it is certain to pass it.
+struct Budget {
+    limit: u64,
+    spent: u64,
+    waiting: u64,
+}
+
+impl Budget {
+    fn new(limit: u64) -> Self {
+        Budget { limit, spent: 0, waiting: 0 }
+    }
+
+    /// An error unless `more` units of nodes may still be made.
+    fn room(&self, more: u64) -> Result<(), Error> {
+        if more > self.limit.saturating_sub(self.spent + self.waiting) {
+            return Err(too_large(format!("more than {} units of tableau work", self.limit)));
+        }
+        Ok(())
+    }
+
+    /// Puts `node` on `work`, to be expanded.
+    fn push(&mut self, work: &mut Vec<Pending>, node: Pending) -> Result<(), Error> {
+        let size = node.size();
+        self.room(size)?;
+        self.waiting += size;
+        work.push(node);
+        Ok(())
+    }
+
+    /// Takes the next node off `work` to expand it, with its size.
+    fn pop(&mut self, work: &mut Vec<Pending>) -> Option<(Pending, u64)> {
+        let node = work.pop()?;
+        let size = node.size();
+        self.waiting -= size;
+        self.spent += size;
+        Some((node, size))
+    }
 }
 
 impl Automaton {
     /// The automaton of the behaviors that satisfy `formula`, by the tableau construction
-    /// (Gerth, Peled, Vardi and Wolper, 1995), or an error if that takes over
-    /// [`MAX_TABLEAU_WORK`].
+    /// (Gerth, Peled, Vardi and Wolper, 1995), or an error if it is larger than
+    /// [`MAX_TABLEAU_WORK`] allows.
     pub(crate) fn new(formula: &Ltl) -> Result<Automaton, Error> {
-        Automaton::within(formula, MAX_TABLEAU_WORK)
+        let mut budget = Budget::new(MAX_TABLEAU_WORK);
+        Automaton::within(formula, &mut Tableau::default(), &mut budget)
     }
 
-    fn within(formula: &Ltl, limit: u64) -> Result<Automaton, Error> {
-        let mut t = Tableau::default();
+    fn within(formula: &Ltl, t: &mut Tableau, budget: &mut Budget) -> Result<Automaton, Error> {
         let root = t.id(formula);
         const INIT: u32 = u32::MAX;
-        let mut work = vec![Pending {
+        let mut work = Vec::new();
+        let first = Pending {
             incoming: BTreeSet::from([INIT]),
             new: BTreeSet::from([root]),
             old: BTreeSet::new(),
             next: BTreeSet::new(),
-        }];
+        };
+        budget.push(&mut work, first)?;
         let mut nodes: Vec<Pending> = Vec::new();
         let mut index: HashMap<(BTreeSet<u32>, BTreeSet<u32>), u32> = HashMap::new();
-        let mut spent = 0u64;
-        while let Some(mut node) = work.pop() {
-            let size = (node.old.len() + node.new.len() + node.next.len()) as u64;
-            spent += size;
-            if spent > limit {
-                return Err(too_large(limit));
-            }
+        while let Some((mut node, size)) = budget.pop(&mut work) {
             let Some(&f) = node.new.iter().next() else {
                 let key = (node.old.clone(), node.next.clone());
                 if let Some(&same) = index.get(&key) {
@@ -800,18 +878,19 @@ impl Automaton {
                     let next = node.next.clone();
                     index.insert(key, k);
                     nodes.push(node);
-                    work.push(Pending {
+                    let after = Pending {
                         incoming: BTreeSet::from([k]),
                         new: next,
                         old: BTreeSet::new(),
                         next: BTreeSet::new(),
-                    });
+                    };
+                    budget.push(&mut work, after)?;
                 }
                 continue;
             };
             node.new.remove(&f);
             if node.old.contains(&f) {
-                work.push(node);
+                budget.push(&mut work, node)?;
                 continue;
             }
             let with = |node: &Pending, new: &[u32], next: &[u32]| {
@@ -821,10 +900,10 @@ impl Automaton {
                 n.next.extend(next);
                 n
             };
-            match t.forms[f as usize].clone() {
+            match &*Rc::clone(&t.forms[f as usize]) {
                 Ltl::False => {}
-                Ltl::True => work.push(with(&node, &[], &[])),
-                Ltl::Lit { atom, positive, stutter } => {
+                Ltl::True => budget.push(&mut work, with(&node, &[], &[]))?,
+                &Ltl::Lit { atom, positive, stutter } => {
                     // A literal and its opposite can't both hold, except two of a step under
                     // `always`, on a stutter.
                     let clashes = |other: Option<bool>| {
@@ -833,34 +912,41 @@ impl Automaton {
                             && t.ids.get(&opposite).is_some_and(|o| node.old.contains(o))
                     };
                     if ![None, Some(false), Some(true)].into_iter().any(clashes) {
-                        work.push(with(&node, &[], &[]));
+                        budget.push(&mut work, with(&node, &[], &[]))?;
                     }
                 }
                 Ltl::And(ps) => {
-                    let ps: Vec<u32> = ps.iter().map(|p| t.id(p)).collect();
-                    work.push(with(&node, &ps, &[]));
+                    // An operand at a time, so that a conjunction too wide for the budget stops
+                    // before all of it is taken in.
+                    let mut all = with(&node, &[], &[]);
+                    for p in ps {
+                        let p = t.id(p);
+                        if !node.old.contains(&p) && all.new.insert(p) {
+                            budget.room(all.size())?;
+                        }
+                    }
+                    budget.push(&mut work, all)?;
                 }
                 Ltl::Or(ps) => {
+                    // Each disjunct gets a copy of the node, no smaller than it, so look for room
+                    // for them all before taking any in.
+                    budget.room(size.saturating_mul(ps.len() as u64))?;
                     let ps: Vec<u32> = ps.iter().map(|p| t.id(p)).collect();
-                    // Each disjunct gets a copy of the node, so count them before making them.
-                    if spent.saturating_add(size.saturating_mul(ps.len() as u64)) > limit {
-                        return Err(too_large(limit));
-                    }
                     // Reversed, so the first disjunct is expanded first.
                     for p in ps.iter().rev() {
-                        work.push(with(&node, &[*p], &[]));
+                        budget.push(&mut work, with(&node, &[*p], &[]))?;
                     }
                 }
                 // `eventually(p)`: `p` now, or `eventually(p)` next.
                 Ltl::Eventually(p) => {
-                    let p = t.id(&p);
-                    work.push(with(&node, &[p], &[]));
-                    work.push(with(&node, &[], &[f]));
+                    let p = t.id(p);
+                    budget.push(&mut work, with(&node, &[p], &[]))?;
+                    budget.push(&mut work, with(&node, &[], &[f]))?;
                 }
                 // `always(p)`: `p` now, and `always(p)` next.
                 Ltl::Always(p) => {
-                    let p = t.id(&p);
-                    work.push(with(&node, &[p], &[f]));
+                    let p = t.id(p);
+                    budget.push(&mut work, with(&node, &[p], &[f]))?;
                 }
             }
         }
@@ -870,7 +956,7 @@ impl Automaton {
         let labels = nodes
             .iter()
             .map(|n| {
-                let literal = |f: &u32| match &t.forms[*f as usize] {
+                let literal = |f: &u32| match &*t.forms[*f as usize] {
                     Ltl::Lit { atom, positive, stutter } => {
                         Some(Literal { atom: *atom, positive: *positive, stutter: *stutter })
                     }
@@ -890,11 +976,20 @@ impl Automaton {
         next.iter_mut().for_each(|n| n.sort_unstable());
         // A set for each `eventually(q)`: the states where it isn't promised, or `q` holds.
         let promises: Vec<(u32, u32)> = (0..t.forms.len() as u32)
-            .filter_map(|f| match &t.forms[f as usize] {
+            .filter_map(|f| match &*t.forms[f as usize] {
                 Ltl::Eventually(q) => Some((f, t.ids[&**q])),
                 _ => None,
             })
             .collect();
+        // A flag for each state and promise, which can be far more than the work that found them.
+        if (nodes.len() as u64).saturating_mul(promises.len() as u64) > budget.limit {
+            return Err(too_large(format!(
+                "more than {} acceptance flags: {} states by {} `eventually`s",
+                budget.limit,
+                nodes.len(),
+                promises.len()
+            )));
+        }
         let accepting = promises
             .iter()
             .map(|(u, q)| nodes.iter().map(|n| !n.old.contains(u) || n.old.contains(q)).collect())
@@ -913,8 +1008,9 @@ pub(crate) struct Literal {
 
 #[derive(Default)]
 struct Tableau {
-    forms: Vec<Ltl>,
-    ids: HashMap<Ltl, u32>,
+    /// Shared, so that expanding a formula doesn't copy it.
+    forms: Vec<Rc<Ltl>>,
+    ids: HashMap<Rc<Ltl>, u32>,
 }
 
 impl Tableau {
@@ -923,8 +1019,9 @@ impl Tableau {
             return *id;
         }
         let id = self.forms.len() as u32;
-        self.forms.push(f.clone());
-        self.ids.insert(f.clone(), id);
+        let form = Rc::new(f.clone());
+        self.forms.push(Rc::clone(&form));
+        self.ids.insert(form, id);
         id
     }
 }
@@ -935,6 +1032,13 @@ struct Pending {
     new: BTreeSet<u32>,
     old: BTreeSet<u32>,
     next: BTreeSet<u32>,
+}
+
+impl Pending {
+    /// The formulas in its sets: the work of expanding it.
+    fn size(&self) -> u64 {
+        (self.old.len() + self.new.len() + self.next.len()) as u64
+    }
 }
 
 /// A bit for each state or step.
