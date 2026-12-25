@@ -1,0 +1,102 @@
+name: repro-upstream-bugs
+on:
+  push:
+    branches: [repro/upstream-bugs]
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+      - run: bun .github/scripts/release-ci.ts bootstrap-gc
+      - name: Build upstream spock, release
+        run: |
+          git diff --quiet 11cc5f36 HEAD -- crates Cargo.toml Cargo.lock 2>/dev/null || echo "shallow clone: source diff not checked here"
+          cargo gc build --release --locked -p spock-cli
+          sudo apt-get install -y time >/dev/null
+          echo "SPOCK=$PWD/target/release/spock" >> "$GITHUB_ENV"
+      - name: Machine
+        run: |
+          nproc; free -h; uname -a; "$SPOCK" --version
+      - name: "Bug 1: max_states and stutters"
+        run: |
+          mkdir "$RUNNER_TEMP/b1" && cd "$RUNNER_TEMP/b1"
+          cat > leave.spock <<'EOF'
+          struct State { x: Int }
+          impl State {
+              action init() -> State { any x in 0..=1 { State { x } } }
+              action leave(self) -> State { require self.x == 0; State { x: 2 } }
+              action next(self) -> State { self.leave() }
+          }
+          model m { init = State::init; next = State::next; deadlock = false; }
+          EOF
+          printf '{"state":{}}\n{"state":{}}\n' > run.jsonl
+          printf '{"state":{}}\n{"state":{}}\n{"state":{"x":9}}\n' > then_unmatched.jsonl
+          for trace in run.jsonl then_unmatched.jsonl; do
+            for cap in 1 2 3; do
+              for json in "" --json; do
+                echo "===== spock trace leave.spock $trace --no-daemon --max-states $cap $json"
+                /usr/bin/time -v -o time.txt "$SPOCK" trace leave.spock "$trace" --no-daemon --max-states "$cap" $json
+                echo "exit=$?"
+                grep -E 'Elapsed|Maximum resident' time.txt
+              done
+            done
+          done
+        shell: bash {0}
+      - name: "Bug 2: automaton construction"
+        run: |
+          mkdir "$RUNNER_TEMP/b2" && cd "$RUNNER_TEMP/b2"
+          spec() { # quantifier, cases
+          cat > "clock_$1_$2.spock" <<EOF
+          struct State {
+              hr: 1..=12,
+          }
+
+          impl State {
+              action init() -> State {
+                  any hr in 1..=12 {
+                      State { hr }
+                  }
+              }
+
+              action next(self) -> State {
+                  State { hr: if self.hr != 12 { self.hr + 1 } else { 1 } }
+              }
+
+              fn some_times() -> Temporal {
+                  $1 n in 1..=$2 {
+                      always(eventually(fn(s: State) { s.hr == n }))
+                  }
+              }
+          }
+
+          model live {
+              init = State::init;
+              next = State::next;
+              fairness = [weakly_fair(State::next)];
+              properties = [State::some_times];
+          }
+          EOF
+          }
+          for case in "all 12" "exists 9" "exists 10" "exists 11" "exists 12"; do
+            set -- $case
+            spec "$1" "$2"
+            echo "===== $1 n in 1..=$2: spock check clock_$1_$2.spock --model live --no-cache"
+            /usr/bin/time -v -o time.txt timeout 900 "$SPOCK" check "clock_$1_$2.spock" --model live --no-cache
+            echo "exit=$?"
+            grep -E 'Elapsed|Maximum resident' time.txt
+          done
+          cat clock_exists_12.spock
+        shell: bash {0}
