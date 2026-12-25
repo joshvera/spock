@@ -1348,6 +1348,9 @@ fn check_program_differentially(
         }
     }
 
+    // Neither solver oracle records coverage. A solver may answer in time on one run and not on
+    // the next, and coverage chooses the inputs, which the seed alone must decide.
+
     // 7. Optional bounded SMT vs exact CPU
     if args.smt {
         if !program.model.properties.is_empty()
@@ -1377,7 +1380,6 @@ fn check_program_differentially(
                     }
                     _ => {
                         summary.smt_checks += 1;
-                        trace.record_feature(23, 1);
                         if let Some(bug) =
                             compare_cpu_vs_smt(&jit_1w, &smt_report.outcome, args.smt_depth)
                         {
@@ -1426,7 +1428,6 @@ fn check_program_differentially(
                 Ok(rep) => match rep.outcome {
                     ProveOutcome::Proved => {
                         summary.prove_checks += 1;
-                        trace.record_feature(24, 1);
                         if matches!(
                             jit_1w.outcome,
                             Outcome::InvariantViolated { .. } | Outcome::PropertyViolated { .. }
@@ -1449,7 +1450,6 @@ fn check_program_differentially(
                     }
                     ProveOutcome::Failed { .. } => {
                         summary.prove_checks += 1;
-                        trace.record_feature(24, 2);
                     }
                     ProveOutcome::Unknown { .. } | ProveOutcome::Error { .. } => {
                         summary.prove_skipped += 1;

@@ -47,13 +47,9 @@ fn fuzz_covers_all_archetypes_and_core_oracles_cleanly() {
     assert!(sem_pct >= 98.0, "expected >=98% semantic coverage, got {sem_pct}%: {v}");
 }
 
-/// The inputs a run names, each before it runs it.
-fn inputs(corpus: &str, workers: &str) -> Vec<String> {
-    let out = Command::new(spock_bin())
-        .args(["x", "fuzz", corpus, "--count", "40", "--seed", "0x59EC5"])
-        .args(["--max-distinct", "300", "--workers", workers])
-        .output()
-        .unwrap();
+/// The inputs `spock x fuzz` with `args` names, each before it runs it.
+fn inputs(args: &[&str]) -> Vec<String> {
+    let out = Command::new(spock_bin()).args(["x", "fuzz"]).args(args).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "spock x fuzz failed:\n{stderr}");
     stderr
@@ -75,12 +71,26 @@ fn fuzz_names_each_input_and_the_seed_decides_them() {
         std::fs::copy(&spec, dir.path().join(format!("{name}.spock"))).unwrap();
     }
     let dir = dir.path().to_str().unwrap();
-    let first = inputs(dir, "2");
+    let run = |workers| {
+        let args = [dir, "--count", "40", "--seed", "0x59EC5", "--max-distinct", "300"];
+        inputs(&[&args[..], &["--workers", workers]].concat())
+    };
+    let first = run("2");
     // 8 from the corpus and 40 more.
     assert_eq!(first.len(), 48, "{first:#?}");
     assert!(first[0].starts_with("spock x fuzz: input 1: ") && first[0].ends_with("a.spock"));
     // Different timing: more workers, and a second run.
     for workers in ["2", "4"] {
-        assert_eq!(inputs(dir, workers), first);
+        assert_eq!(run(workers), first);
     }
+}
+
+/// A solver may answer in time on one run and not on the next, so what it answers doesn't
+/// choose inputs: asking changes nothing about what is fuzzed.
+#[test]
+fn fuzz_inputs_do_not_depend_on_what_a_solver_answers() {
+    // By input 19 of this seed, counting answers as coverage picks another spec.
+    let args = ["--count", "25", "--seed", "0x5177", "--max-distinct", "500"];
+    let asking = [&args[..], &["--smt", "--prove", "--solver", "native"]].concat();
+    assert_eq!(inputs(&asking), inputs(&args));
 }
