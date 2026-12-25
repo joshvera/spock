@@ -170,8 +170,8 @@ pub(crate) fn check_ltl(
     let ltl_f = fold_const_atoms(&ltl_f, &const_state_vals);
     let ltl_g = fold_const_atoms(&ltl_g, &const_state_vals);
 
-    let aut_f = Automaton::new(&ltl_f);
-    let aut_g = Automaton::new(&ltl_g);
+    let aut_f = Automaton::new(&ltl_f)?;
+    let aut_g = Automaton::new(&ltl_g)?;
     let live_f = automata::live_states(&aut_f);
     let live_g = automata::live_states(&aut_g);
 

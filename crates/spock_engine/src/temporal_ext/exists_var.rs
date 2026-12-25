@@ -321,7 +321,7 @@ pub(crate) fn check_ltl(
         let mut env = ctx.env(any);
         live::negate(body, args, false, &mut env, &mut planner)?
     };
-    let gba = Automaton::new(&ltl_body);
+    let gba = Automaton::new(&ltl_body)?;
     let nba = Nba::from_gba(&gba);
     if nba.initial.is_empty() || nba.labels.is_empty() {
         return check_any_fair_behavior(view, ctx);

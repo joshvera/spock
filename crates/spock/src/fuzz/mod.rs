@@ -327,11 +327,11 @@ pub fn run(args: FuzzArgs) -> ExitCode {
                 // Keep seed in queue without checking unmodified first.
                 trace.clear();
                 trace.record_feature(99, origin.len() as u64);
-                queue.ingest(origin, source.clone(), &mut trace, 1, 0, true);
+                queue.ingest(origin, source.clone(), &mut trace, 0, true);
                 continue;
             }
             summary.iterations += 1;
-            let t0 = Instant::now();
+            log_input(&args, summary.iterations, &origin);
             trace.clear();
             let valid = fuzz_one_source(
                 &origin,
@@ -345,13 +345,11 @@ pub fn run(args: FuzzArgs) -> ExitCode {
                 &mut summary,
                 &mut findings,
             );
-            let exec_us = t0.elapsed().as_micros() as u64;
             if valid {
                 let nov = queue.ingest(
                     origin.clone(),
                     source.clone(),
                     &mut trace,
-                    exec_us,
                     summary.iterations,
                     true,
                 );
@@ -407,8 +405,10 @@ pub fn run(args: FuzzArgs) -> ExitCode {
             summary.parser_havoc_checks += 1;
             let base_idx = irng.usize(queue.entries.len());
             let havoc_src = parser_havoc(&queue.entries[base_idx].source, &mut irng);
+            let havoc_origin = format!("havoc:seed-{iter_seed:016x}");
+            log_input(&args, summary.iterations + 1, &havoc_origin);
             fuzz_parser_havoc(
-                &format!("havoc:seed-{iter_seed:016x}"),
+                &havoc_origin,
                 &havoc_src,
                 summary.iterations + 1,
                 iter_seed,
@@ -460,7 +460,7 @@ pub fn run(args: FuzzArgs) -> ExitCode {
         };
 
         summary.iterations += 1;
-        let t0 = Instant::now();
+        log_input(&args, summary.iterations, &origin);
         trace.clear();
         let valid = fuzz_one_source(
             &origin,
@@ -474,17 +474,10 @@ pub fn run(args: FuzzArgs) -> ExitCode {
             &mut summary,
             &mut findings,
         );
-        let exec_us = t0.elapsed().as_micros() as u64;
 
         if valid {
-            let nov = queue.ingest(
-                origin.clone(),
-                source.clone(),
-                &mut trace,
-                exec_us,
-                summary.iterations,
-                false,
-            );
+            let nov =
+                queue.ingest(origin.clone(), source.clone(), &mut trace, summary.iterations, false);
             if nov.is_interesting()
                 && let Some(dir) = &args.save_corpus
             {
@@ -613,6 +606,13 @@ pub fn run(args: FuzzArgs) -> ExitCode {
     }
 
     if findings.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// Says which input is about to run, so that a run that stalls or dies has named it.
+fn log_input(args: &FuzzArgs, iteration: usize, origin: &str) {
+    if !args.json && !args.quiet {
+        eprintln!("spock x fuzz: input {iteration}: {origin}");
+    }
 }
 
 fn print_missing_coverage(sc: &SemanticReport) {
@@ -1348,6 +1348,9 @@ fn check_program_differentially(
         }
     }
 
+    // Neither solver oracle records coverage. A solver may answer in time on one run and not on
+    // the next, and coverage chooses the inputs, which the seed alone must decide.
+
     // 7. Optional bounded SMT vs exact CPU
     if args.smt {
         if !program.model.properties.is_empty()
@@ -1377,7 +1380,6 @@ fn check_program_differentially(
                     }
                     _ => {
                         summary.smt_checks += 1;
-                        trace.record_feature(23, 1);
                         if let Some(bug) =
                             compare_cpu_vs_smt(&jit_1w, &smt_report.outcome, args.smt_depth)
                         {
@@ -1426,7 +1428,6 @@ fn check_program_differentially(
                 Ok(rep) => match rep.outcome {
                     ProveOutcome::Proved => {
                         summary.prove_checks += 1;
-                        trace.record_feature(24, 1);
                         if matches!(
                             jit_1w.outcome,
                             Outcome::InvariantViolated { .. } | Outcome::PropertyViolated { .. }
@@ -1449,7 +1450,6 @@ fn check_program_differentially(
                     }
                     ProveOutcome::Failed { .. } => {
                         summary.prove_checks += 1;
-                        trace.record_feature(24, 2);
                     }
                     ProveOutcome::Unknown { .. } | ProveOutcome::Error { .. } => {
                         summary.prove_skipped += 1;
@@ -2418,7 +2418,6 @@ mod tests {
                     format!("arch-{archetype}-{trial}"),
                     src,
                     &mut trace,
-                    100,
                     archetype * 2 + trial,
                     false,
                 );
