@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use spock_engine::{
     Backend, State, Value,
-    trace::{Difference, Matched, Miss, Options, Outcome, Report, Select, Session, Why},
+    trace::{Cause, Difference, Matched, Miss, Options, Outcome, Report, Select, Session, Why},
     validate, validate_on,
 };
 use spock_ir::{ActionId, Event, Program, Seen, Trace};
@@ -553,6 +553,81 @@ fn a_trace_that_says_too_little_stops_with_an_error() {
     let report = validate(&program, &trace, &options);
     let Outcome::Error { message, at: Some(1), .. } = &report.outcome else { panic!("{report:?}") };
     assert!(message.contains("more than 3 states at line 2"), "{message}");
+}
+
+/// Line 1 leaves 2 states, `x` 0 or 1. An unnamed line 2 leaves 3: each of those by a stutter,
+/// and `x` 2 by `leave` from 0. The third is the stutter from 1, which takes no step, so no
+/// step comes after it.
+const LEAVE: &str = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { any x in 0..=1 { State { x } } }
+    action leave(self) -> State { require self.x == 0; State { x: 2 } }
+    action next(self) -> State { self.leave() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+
+/// What a run past `max_states` says, at the event `at`.
+fn assert_too_many(outcome: &Outcome, max_states: usize, at: Option<usize>) {
+    let Outcome::Error { message, cause: Some(Cause::Budget), at: found, .. } = outcome else {
+        panic!("max_states {max_states}: {outcome:?}")
+    };
+    assert_eq!(*found, at, "{message}");
+    assert!(message.contains(&format!("more than {max_states} states")), "{message}");
+}
+
+#[test]
+fn a_stutter_past_max_states_is_out_of_budget() {
+    let program = load(LEAVE, "m");
+    // Line 2 is the last, or one no behavior matches comes after it.
+    let last = read(&program, "{\"state\": {}}\n{\"state\": {}}\n");
+    let then_unmatched =
+        read(&program, "{\"state\": {}}\n{\"state\": {}}\n{\"state\": {\"x\": 9}}\n");
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let run = |trace: &Trace, max_states| {
+            let options = Options { max_states, ..Options::default() };
+            validate_on(&program, trace, &options, backend)
+        };
+        let at_cap = run(&last, 3);
+        assert!(matches!(at_cap.outcome, Outcome::Matches { .. }), "{at_cap:?}");
+        assert_eq!((at_cap.matched, at_cap.most), (2, 3));
+        let at_cap = run(&then_unmatched, 3);
+        assert!(matches!(at_cap.outcome, Outcome::Diverges { at: 2, states: 3, .. }), "{at_cap:?}");
+        for trace in [&last, &then_unmatched] {
+            let over = run(trace, 2);
+            assert_too_many(&over.outcome, 2, Some(1));
+            assert_eq!(over.matched, 1);
+        }
+    }
+}
+
+#[test]
+fn a_session_holds_no_more_than_max_states() {
+    let program = load(LEAVE, "m");
+    let tight = Options { max_states: 2, ..Options::default() };
+    let mut session = Session::open(&program, &tight).expect("it compiles");
+    assert_eq!(session.push(&open(1)), Ok(2));
+    let before = session.frontier();
+    let report = session.push(&open(2)).expect_err("3 states");
+    assert_too_many(&report.outcome, 2, Some(1));
+    assert_eq!((session.matched(), session.frontier()), (1, before));
+    // A frontier saved under a larger cap is past a smaller one.
+    let loose = Options { max_states: 3, ..Options::default() };
+    let mut session = Session::open(&program, &loose).expect("it compiles");
+    session.push(&open(1)).expect("2 states");
+    assert_eq!(session.push(&open(2)), Ok(3));
+    let frontier = session.frontier();
+    let Err(refused) = Session::open_from_frontier(&program, &tight, &frontier, 2) else {
+        panic!("a frontier of 3 states")
+    };
+    assert_too_many(&refused, 2, None);
+    let resumed = Session::open_from_frontier(&program, &loose, &frontier, 2).expect("3 states");
+    assert_eq!(resumed.frontier(), frontier);
+    // A state listed twice is one state the run could be in.
+    let twice = [frontier.clone(), frontier.clone()].concat();
+    let resumed = Session::open_from_frontier(&program, &loose, &twice, 2).expect("3 states");
+    assert_eq!(resumed.frontier(), frontier);
 }
 
 #[test]
