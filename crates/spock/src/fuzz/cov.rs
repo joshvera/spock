@@ -471,8 +471,6 @@ impl Novelty {
 pub struct CorpusEntry {
     pub origin: String,
     pub source: String,
-    /// Execution duration in microseconds (AFL prefers faster inputs for `top_rated`).
-    pub exec_us: u64,
     /// Number of times this entry has been selected for fuzzing.
     pub fuzz_count: u32,
     /// Minimum global hit frequency among edges covered by this entry (AFLFast rarity).
@@ -489,7 +487,8 @@ pub struct AflQueue {
     virgin_bits: Box<[u8; MAP_SIZE]>,
     /// Number of corpus executions that hit each edge (for AFLFast energy scaling).
     edge_freq: Box<[u32; MAP_SIZE]>,
-    /// Best (smallest `source.len() * exec_us`) corpus index covering each edge.
+    /// Best (shortest source) corpus index covering each edge. AFL also weighs how long an input
+    /// takes to run; that is left out so that the seed alone decides what is fuzzed.
     top_rated: Vec<Option<usize>>,
     /// All interesting inputs kept in the queue.
     pub entries: Vec<CorpusEntry>,
@@ -524,7 +523,6 @@ impl AflQueue {
         origin: String,
         source: String,
         trace: &mut TraceBits,
-        exec_us: u64,
         iter: usize,
         force_keep: bool,
     ) -> Novelty {
@@ -560,7 +558,6 @@ impl AflQueue {
 
         if novelty.is_interesting() || force_keep {
             let new_idx = self.entries.len();
-            let score_new = (source.len() as u64).saturating_mul(exec_us.max(1));
             let mut became_favored = false;
 
             for (idx, &cls) in trace.bits.iter().enumerate() {
@@ -569,12 +566,7 @@ impl AflQueue {
                 }
                 let replace = match self.top_rated[idx] {
                     None => true,
-                    Some(old_idx) => {
-                        let old = &self.entries[old_idx];
-                        let score_old =
-                            (old.source.len() as u64).saturating_mul(old.exec_us.max(1));
-                        score_new < score_old
-                    }
+                    Some(old_idx) => source.len() < self.entries[old_idx].source.len(),
                 };
                 if replace {
                     self.top_rated[idx] = Some(new_idx);
@@ -585,7 +577,6 @@ impl AflQueue {
             self.entries.push(CorpusEntry {
                 origin,
                 source,
-                exec_us: exec_us.max(1),
                 fuzz_count: 0,
                 rarest_edge_freq: if rarest == u32::MAX { 1 } else { rarest },
                 edge_count,

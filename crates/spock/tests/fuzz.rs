@@ -1,5 +1,6 @@
 //! Integration test for `spock x fuzz` (AFL coverage-guided differential fuzzer).
 
+use std::path::Path;
 use std::process::Command;
 
 fn spock_bin() -> &'static str {
@@ -44,4 +45,42 @@ fn fuzz_covers_all_archetypes_and_core_oracles_cleanly() {
     assert!(v["migrate_checks"].as_u64().unwrap_or(0) >= 17, "summary: {v}");
     let sem_pct = v["semantic_coverage"]["pct"].as_f64().unwrap_or(0.0);
     assert!(sem_pct >= 98.0, "expected >=98% semantic coverage, got {sem_pct}%: {v}");
+}
+
+/// The inputs a run names, each before it runs it.
+fn inputs(corpus: &str, workers: &str) -> Vec<String> {
+    let out = Command::new(spock_bin())
+        .args(["x", "fuzz", corpus, "--count", "40", "--seed", "0x59EC5"])
+        .args(["--max-distinct", "300", "--workers", workers])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "spock x fuzz failed:\n{stderr}");
+    stderr
+        .lines()
+        .filter(|line| line.starts_with("spock x fuzz: input "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What is fuzzed depends on the seed and the corpus, not on how long anything took, so a run
+/// that stalls can be run again. Each input is named before it runs.
+#[test]
+fn fuzz_names_each_input_and_the_seed_decides_them() {
+    // Copies of one spec cover the same edges with sources of one length, so anything else
+    // that says which is preferred for an edge changes what is picked.
+    let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/tcommit.spock");
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        std::fs::copy(&spec, dir.path().join(format!("{name}.spock"))).unwrap();
+    }
+    let dir = dir.path().to_str().unwrap();
+    let first = inputs(dir, "2");
+    // 8 from the corpus and 40 more.
+    assert_eq!(first.len(), 48, "{first:#?}");
+    assert!(first[0].starts_with("spock x fuzz: input 1: ") && first[0].ends_with("a.spock"));
+    // Different timing: more workers, and a second run.
+    for workers in ["2", "4"] {
+        assert_eq!(inputs(dir, workers), first);
+    }
 }
