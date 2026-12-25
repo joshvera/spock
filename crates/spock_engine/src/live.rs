@@ -228,7 +228,7 @@ impl Graph {
 
 #[cfg(test)]
 mod tests {
-    use super::Graph;
+    use super::{Atom, Automaton, Graph, Ltl, always, and, eventually, or};
 
     /// The graph `Graph::new` should build: every state's successors sorted and unique,
     /// without the state itself.
@@ -244,6 +244,22 @@ mod tests {
             start.push(succ.len() as u32);
         }
         (start, succ)
+    }
+
+    #[test]
+    fn the_tableau_stops_at_its_limit_of_work() {
+        // `eventually(always(p_i))` for six cases, which all have to hold: 52,065 nodes expanded.
+        let case = |pred| {
+            let atom = Atom { step: false, pred };
+            eventually(always(Ltl::Lit { atom, positive: true, stutter: None }))
+        };
+        let formula = and((0..6).map(case).collect());
+        let error = Automaton::within(&formula, 10_000).err().expect("over the limit");
+        assert!(error.message.contains("too large to build (more than 10000 units"), "{error}");
+        assert!(Automaton::new(&formula).is_ok());
+        // Disjuncts are counted before each gets its copy of the node.
+        let wide = or((0..100).map(case).collect());
+        assert!(Automaton::within(&wide, 50).is_err());
     }
 
     #[test]
@@ -410,7 +426,7 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
             let (body, extracted) = extract_fairness(negated);
             let mut part_fair = fair.clone();
             part_fair.extend(extracted);
-            let automaton = Automaton::new(&body);
+            let automaton = Automaton::new(&body).map_err(context)?;
             parts.push(Part { name: property.name.clone(), automaton, fair: part_fair });
         }
     }
@@ -731,10 +747,32 @@ fn as_fair_instance(formula: &Ltl) -> Option<FairInstance> {
     None
 }
 
+/// The most work the tableau construction does for one part of a property before it gives up:
+/// the formulas in the sets of every node it expands, added up, which bounds both its time and
+/// what it keeps. It is exponential in the number of `eventually`s that have to hold together:
+/// `exists n in 1..=k { always(eventually(..)) }` multiplies it about 4.8 times per `k`, to
+/// 4.1 million units at 7, 99 million at 9 (1 s and 90 MB on an idle M4) and 477 million at 10.
+/// The most any model in `specs/` takes is 4.1 million (`replicated_log`), 33 times under this.
+const MAX_TABLEAU_WORK: u64 = 1 << 27;
+
+fn too_large(limit: u64) -> Error {
+    Error::new(format!(
+        "the automaton of this temporal property is too large to build (more than {limit} units \
+         of tableau work). The work is exponential in the cases that must hold together, such as \
+         those of an `exists` over `always(eventually(..))`: use fewer cases, or check them as \
+         separate properties"
+    ))
+}
+
 impl Automaton {
     /// The automaton of the behaviors that satisfy `formula`, by the tableau construction
-    /// (Gerth, Peled, Vardi and Wolper, 1995).
-    pub(crate) fn new(formula: &Ltl) -> Automaton {
+    /// (Gerth, Peled, Vardi and Wolper, 1995), or an error if that takes over
+    /// [`MAX_TABLEAU_WORK`].
+    pub(crate) fn new(formula: &Ltl) -> Result<Automaton, Error> {
+        Automaton::within(formula, MAX_TABLEAU_WORK)
+    }
+
+    fn within(formula: &Ltl, limit: u64) -> Result<Automaton, Error> {
         let mut t = Tableau::default();
         let root = t.id(formula);
         const INIT: u32 = u32::MAX;
@@ -746,7 +784,13 @@ impl Automaton {
         }];
         let mut nodes: Vec<Pending> = Vec::new();
         let mut index: HashMap<(BTreeSet<u32>, BTreeSet<u32>), u32> = HashMap::new();
+        let mut spent = 0u64;
         while let Some(mut node) = work.pop() {
+            let size = (node.old.len() + node.new.len() + node.next.len()) as u64;
+            spent += size;
+            if spent > limit {
+                return Err(too_large(limit));
+            }
             let Some(&f) = node.new.iter().next() else {
                 let key = (node.old.clone(), node.next.clone());
                 if let Some(&same) = index.get(&key) {
@@ -798,6 +842,10 @@ impl Automaton {
                 }
                 Ltl::Or(ps) => {
                     let ps: Vec<u32> = ps.iter().map(|p| t.id(p)).collect();
+                    // Each disjunct gets a copy of the node, so count them before making them.
+                    if spent.saturating_add(size.saturating_mul(ps.len() as u64)) > limit {
+                        return Err(too_large(limit));
+                    }
                     // Reversed, so the first disjunct is expanded first.
                     for p in ps.iter().rev() {
                         work.push(with(&node, &[*p], &[]));
@@ -851,7 +899,7 @@ impl Automaton {
             .iter()
             .map(|(u, q)| nodes.iter().map(|n| !n.old.contains(u) || n.old.contains(q)).collect())
             .collect();
-        Automaton { initial, labels, next, accepting }
+        Ok(Automaton { initial, labels, next, accepting })
     }
 }
 

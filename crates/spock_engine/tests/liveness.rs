@@ -374,6 +374,37 @@ fn a_strongly_fair_action_may_wait_on_a_loop_where_it_is_never_enabled() {
     );
 }
 
+/// The tableau construction is exponential in the `eventually`s that have to hold together, and
+/// ran for hours on `exists n in 1..=12`, which no limit on states stops, so it has a limit of
+/// its own. This property is true; ten cases are over the limit, and few enough that the check
+/// ends without one.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "builds the automaton up to the limit: slow in a debug build"
+)]
+fn a_property_whose_automaton_is_too_large_is_an_error() {
+    let source = "struct State { hr: Int }
+        impl State {
+            action init() -> State { State { hr: 1 } }
+            action next(self) -> State { State { hr: self.hr % 3 + 1 } }
+            fn some_hour() -> Temporal {
+                exists h in 1..=10 { always(eventually(fn(s: State) { s.hr == h })) }
+            }
+        }
+        model m { init = State::init; next = State::next; properties = [State::some_hour]; }";
+    let report = check_both(&load(source, "m"));
+    let Outcome::Error { message, .. } = &report.outcome else {
+        panic!("not an error: {:?}", report.outcome);
+    };
+    assert!(
+        message.starts_with(
+            "evaluating State::some_hour: the automaton of this temporal property is too large"
+        ),
+        "{message}"
+    );
+}
+
 #[test]
 fn many_fairness_conjuncts_inside_a_property_avoid_tableau_blowup() {
     let spec = r#"
