@@ -95,7 +95,8 @@ models, Cone-of-Influence dead-field projection (COI, with concrete trace replay
 ample-set partial-order reduction (POR, C0/C1/C2/C3-BFS)—both proved sound in
 [`formal/TypedTLA`](formal/TypedTLA/)—are enabled by default (pass `--exact` for unreduced 1:1
 TLC state counts). Automatic host memory protection (configurable via `--max-memory`) stops
-runaway checks cleanly with `Out of available memory` before exhausting host RAM. See the
+runaway checks cleanly with `Out of available memory` before exhausting host RAM (how, and its
+limits, in [`memory.rs`](crates/spock_engine/src/memory.rs)). See the
 [benchmarks](bench/README.md) for named
 commits, workloads and measurement limits; those numbers are not a new-release speed claim.
 An unchanged check answers from the cache.

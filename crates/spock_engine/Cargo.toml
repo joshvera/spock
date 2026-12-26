@@ -26,7 +26,8 @@ cranelift-native = { workspace = true }
 # where a thread for each push took 25 µs (P3). In wasm they run on the caller's stack.
 corosensei = { workspace = true }
 
-# Anonymous mmap/munmap for large seen-set tables so freed tables return to the OS immediately.
+# Anonymous mmap/munmap for large seen-set tables so freed tables return to the OS immediately,
+# and the host's memory counters on macOS.
 [target.'cfg(all(unix, not(target_family = "wasm")))'.dependencies]
 libc = { workspace = true }
 
