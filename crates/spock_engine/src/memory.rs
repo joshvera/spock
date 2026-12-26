@@ -18,20 +18,26 @@
 //! above the reserve while the check pushes the host into the compressor and then swap. So a
 //! check also stops:
 //!
-//! - when its own footprint, which counts what has been compressed or swapped out, has grown
-//!   by more than was available when it started, less the reserve;
+//! - when the process's footprint, which counts what has been compressed or swapped out, would
+//!   pass what it was when the check started by more than was then available, less the reserve;
 //! - at critical memory pressure (`kern.memorystatus_vm_pressure_level`);
-//! - at warning pressure, once it has grown by more than 512 MiB. XNU raises the warning when
-//!   the compressor holds about half of the unwired memory, before it starts to swap the
-//!   compressor out. A smaller check still runs on a busy Mac.
+//! - at warning pressure, once that footprint would pass its start by more than 512 MiB. XNU
+//!   raises the warning when the compressor holds about half of the unwired memory, before it
+//!   starts to swap the compressor out.
+//!
+//! The footprint is the whole process's, on purpose: it is the host that is being protected.
+//! Checks that run at once (the cases of a suite) each count what the others allocate, and
+//! share the 512 MiB, so a small case can be stopped by a large one's growth on a busy Mac.
+//! Memory one of them gives back can likewise hide another's growth. A check that starts after
+//! another has finished is measured from the footprint that one left.
 //!
 //! Swap in use is not looked at: macOS leaves pages in swap long after the pressure that put
 //! them there has passed.
 //!
-//! The limits: this is checked between steps of a search, not at every allocation, and not at
-//! all while a liveness check works on the finished graph. The growth bound counts the whole file
-//! cache, so on the way to it the kernel may compress some of other programs' memory.
-//! Memory freed by others after a check starts does not raise that check's bound.
+//! The limits: this is checked between batches of a search's work, not at every allocation, and
+//! not at all while a liveness check works on the finished graph. The growth bound counts the
+//! whole file cache, so on the way to it the kernel may compress some of other programs' memory.
+//! Memory that other programs free after a check starts does not raise that check's bound.
 
 use std::sync::{
     Arc,
@@ -46,7 +52,8 @@ pub const OUT_OF_MEMORY: &str = "Out of available memory";
 const MIN_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum default safety reserve kept free for the host OS (4 GiB).
 const MAX_RESERVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// How far a check may grow while the host reports warning pressure (512 MiB).
+/// How far the process may grow past a check's start while the host reports warning pressure
+/// (512 MiB).
 const PRESSURE_GRACE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Process-wide OOM cancellation latch, tripped by a watchdog (e.g. `spockd`) or an engine check.
@@ -276,6 +283,10 @@ impl Budget {
         {
             return Err(OUT_OF_MEMORY);
         }
+        // Needs no first sample, so it holds even when that probe failed and left no reserve.
+        if snap.pressure == Pressure::Critical {
+            return Err(OUT_OF_MEMORY);
+        }
         if self.min_free_bytes > 0 {
             if pending_bytes > snap.total_bytes.saturating_sub(self.min_free_bytes) {
                 return Err(OUT_OF_MEMORY);
@@ -283,14 +294,13 @@ impl Budget {
             if snap.available_bytes < self.min_free_bytes.saturating_add(pending_bytes) {
                 return Err(OUT_OF_MEMORY);
             }
-            if snap.pressure == Pressure::Critical {
-                return Err(OUT_OF_MEMORY);
-            }
             if let Some(start) = self.start {
+                // How far past its start the process would be: what it has given back since
+                // makes room for what it asks now.
                 let growth = snap
                     .process_bytes
-                    .saturating_sub(start.process_bytes)
-                    .saturating_add(pending_bytes);
+                    .saturating_add(pending_bytes)
+                    .saturating_sub(start.process_bytes);
                 if growth > start.available_bytes.saturating_sub(self.min_free_bytes) {
                     return Err(OUT_OF_MEMORY);
                 }
@@ -313,8 +323,8 @@ impl Budget {
 
     /// What [`Budget::check_host_available`] decides when the host looks like `snap`.
     fn judge_host(&self, snap: &Snapshot) -> Result<(), &'static str> {
-        if self.min_free_bytes > 0
-            && (snap.available_bytes < self.min_free_bytes || snap.pressure == Pressure::Critical)
+        if snap.pressure == Pressure::Critical
+            || (self.min_free_bytes > 0 && snap.available_bytes < self.min_free_bytes)
         {
             return Err(OUT_OF_MEMORY);
         }
@@ -352,6 +362,31 @@ mod platform {
 
     unsafe extern "C" {
         fn host_page_size(host: u32, page_size: *mut usize) -> i32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    }
+
+    /// A send right to the host port. `mach_host_self` adds a reference to it at every call,
+    /// which stays until it is given back: a daemon that probes often would pile them up.
+    struct HostPort(libc::mach_port_t);
+
+    impl HostPort {
+        fn acquire() -> Self {
+            // libc points to the `mach2` crate for this, which is not worth a dependency.
+            #[allow(deprecated)]
+            // SAFETY: takes no arguments.
+            Self(unsafe { libc::mach_host_self() })
+        }
+    }
+
+    impl Drop for HostPort {
+        fn drop(&mut self) {
+            #[allow(deprecated)]
+            // SAFETY: gives back the one reference that `acquire` took. There is nothing to do
+            // if it fails.
+            unsafe {
+                mach_port_deallocate(libc::mach_task_self(), self.0);
+            }
+        }
     }
 
     /// Reads a fixed-size sysctl value, or `None` if the kernel does not give all of it.
@@ -374,13 +409,10 @@ mod platform {
     pub fn snapshot() -> Option<Snapshot> {
         let total_bytes = sysctl::<u64>(c"hw.memsize").filter(|&bytes| bytes > 0)?;
 
-        // libc points to the `mach2` crate for this one call, which is not worth a dependency.
-        #[allow(deprecated)]
-        // SAFETY: takes no arguments.
-        let host = unsafe { libc::mach_host_self() };
+        let host = HostPort::acquire();
         let mut page_size: usize = 0;
         // SAFETY: `page_size` is writable.
-        if unsafe { host_page_size(host, &mut page_size) } != 0 || page_size == 0 {
+        if unsafe { host_page_size(host.0, &mut page_size) } != 0 || page_size == 0 {
             return None;
         }
         // SAFETY: a struct of integers, for which all zeroes is a value.
@@ -390,7 +422,7 @@ mod platform {
         // fields fills fewer, and the rest stay zero.
         let rc = unsafe {
             libc::host_statistics64(
-                host,
+                host.0,
                 libc::HOST_VM_INFO64,
                 (&raw mut vm).cast::<libc::integer_t>(),
                 &mut count,
@@ -575,8 +607,6 @@ mod tests {
     #[test]
     fn memory_pressure_stops_a_growing_check() {
         let budget = Budget::starting_at(None, Some(host(30, 1)));
-        let warning = |snap: Snapshot| Snapshot { pressure: Pressure::Warning, ..snap };
-        let critical = |snap: Snapshot| Snapshot { pressure: Pressure::Critical, ..snap };
         // A warning does not refuse a small check, but stops one that grows.
         assert_eq!(budget.judge(&warning(host(30, 1)), GIB / 4), Ok(()));
         assert_eq!(budget.judge(&warning(host(30, 2)), 0), Err(OUT_OF_MEMORY));
@@ -591,6 +621,99 @@ mod tests {
         let budget = Budget::starting_at(None, Some(host(30, 1))).without_start();
         assert_eq!(budget.judge(&host(29, 40), 0), Ok(()));
         assert_eq!(budget.judge(&host(3, 40), 0), Err(OUT_OF_MEMORY));
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn warning(snap: Snapshot) -> Snapshot {
+        Snapshot { pressure: Pressure::Warning, ..snap }
+    }
+
+    fn critical(snap: Snapshot) -> Snapshot {
+        Snapshot { pressure: Pressure::Critical, ..snap }
+    }
+
+    #[test]
+    fn critical_pressure_stops_even_when_the_first_probe_failed() {
+        // No first sample: no reserve and nothing to measure growth from.
+        let budget = Budget::starting_at(None, None);
+        assert_eq!(budget.judge(&host(8, 1), 0), Ok(()));
+        assert_eq!(budget.judge_host(&host(8, 1)), Ok(()));
+        assert_eq!(budget.judge(&critical(host(8, 1)), 0), Err(OUT_OF_MEMORY));
+        assert_eq!(budget.judge_host(&critical(host(8, 1))), Err(OUT_OF_MEMORY));
+    }
+
+    #[test]
+    fn a_process_that_shrank_has_room_for_what_it_asks() {
+        // 128 MiB above the reserve at the start, with a 2 GiB process.
+        let start = Snapshot { available_bytes: 4 * GIB + 128 * MIB, ..host(0, 2) };
+        let budget = Budget::starting_at(None, Some(start));
+        // Another case gave 1 GiB back, so 256 MiB more still ends below the start.
+        let shrunk = Snapshot { available_bytes: 5 * GIB + 128 * MIB, ..host(0, 1) };
+        assert_eq!(budget.judge(&shrunk, 256 * MIB), Ok(()));
+        assert_eq!(budget.judge(&warning(shrunk), 256 * MIB), Ok(()));
+        // Past the start, the bound is the one it was: 128 MiB, or 512 MiB at a warning.
+        let roomy = Snapshot { available_bytes: 30 * GIB, ..shrunk };
+        assert_eq!(budget.judge(&roomy, GIB + 128 * MIB), Ok(()));
+        assert_eq!(budget.judge(&roomy, GIB + 128 * MIB + 1), Err(OUT_OF_MEMORY));
+        let wide = Budget::starting_at(None, Some(host(30, 2)));
+        assert_eq!(wide.judge(&warning(roomy), GIB + 512 * MIB), Ok(()));
+        assert_eq!(wide.judge(&warning(roomy), GIB + 512 * MIB + 1), Err(OUT_OF_MEMORY));
+        // The reserve and the explicit limit still hold.
+        assert_eq!(budget.judge(&start, 256 * MIB), Err(OUT_OF_MEMORY));
+        let limited = Budget::starting_at(Some(GIB), Some(start));
+        assert_eq!(limited.judge(&shrunk, 1), Err(OUT_OF_MEMORY));
+    }
+
+    #[test]
+    fn checks_that_overlap_share_the_processs_growth() {
+        let start = host(30, 2);
+        let first = Budget::starting_at(None, Some(start));
+        let second = Budget::starting_at(None, Some(start));
+        // 599 MiB by one and 1 MiB by the other: each sees 600 MiB.
+        let both = warning(Snapshot { process_bytes: 2 * GIB + 600 * MIB, ..start });
+        assert_eq!(first.judge(&both, 0), Err(OUT_OF_MEMORY));
+        assert_eq!(second.judge(&both, 0), Err(OUT_OF_MEMORY));
+        // One gives 1 GiB back as the other takes 600 MiB: the process has shrunk.
+        let net = warning(Snapshot { process_bytes: GIB + 600 * MIB, ..start });
+        assert_eq!(first.judge(&net, 0), Ok(()));
+        assert_eq!(second.judge(&net, 0), Ok(()));
+    }
+
+    #[test]
+    fn a_later_check_is_not_charged_for_an_earlier_ones_memory() {
+        let first = Budget::starting_at(None, Some(host(30, 1)));
+        // The first check is done and the allocator has kept 2 GiB of it.
+        let after = warning(host(29, 3));
+        assert_eq!(first.judge(&after, 0), Err(OUT_OF_MEMORY));
+        let second = Budget::starting_at(None, Some(after));
+        assert_eq!(second.judge(&after, 512 * MIB), Ok(()));
+        assert_eq!(second.judge(&after, 512 * MIB + 1), Err(OUT_OF_MEMORY));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_snapshot_keeps_no_reference_to_the_host_port() {
+        unsafe extern "C" {
+            fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *mut u32) -> i32;
+            fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        }
+        const SEND: u32 = 0;
+        #[allow(deprecated)]
+        let refs = || unsafe {
+            let (task, host) = (libc::mach_task_self(), libc::mach_host_self());
+            let mut refs = 0;
+            assert_eq!(mach_port_get_refs(task, host, SEND, &mut refs), 0);
+            assert_eq!(mach_port_deallocate(task, host), 0);
+            refs
+        };
+        let before = refs();
+        for _ in 0..1000 {
+            assert!(Snapshot::current().is_some());
+        }
+        // Tests running beside this one hold a reference each while they probe.
+        let after = refs();
+        assert!(after < before + 500, "host port references went from {before} to {after}");
     }
 
     #[test]
