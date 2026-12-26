@@ -6,6 +6,9 @@
 //! Equal words are equal values, so only words that differ are looked into. A word's bits
 //! never decide the order of two compound values: the store's ids depend on which worker
 //! interned a value first, and the order must not.
+//!
+//! Sets and maps are sorted and searched by [`cmp`] alone. An immediate word's raw bits are
+//! in its value's order only for some tags, so nothing else may order words by their bits.
 
 use std::cmp::Ordering;
 
@@ -81,10 +84,19 @@ pub(crate) fn cmp(store: &Store, a: Word, b: Word) -> Ordering {
     let (ta, tb) = (a.tag(), b.tag());
     if ta == tb {
         match ta {
-            Tag::Bool | Tag::Atom | Tag::Ctor => return a.raw().cmp(&b.raw()),
+            Tag::Bool | Tag::Atom | Tag::Ctor | Tag::Char => return a.raw().cmp(&b.raw()),
             Tag::Int => {
                 // Both are immediate small ints (signed 56-bit in low 56 bits; tag in high 8 bits).
                 return ((a.raw() << 8) as i64).cmp(&((b.raw() << 8) as i64));
+            }
+            Tag::SmallCtor1 => return a.small_ctor1_order().cmp(&b.small_ctor1_order()),
+            Tag::SmallRat => {
+                if let (Some((na, da)), Some((nb, db))) =
+                    (a.as_small_rational(), b.as_small_rational())
+                {
+                    // Both denominators are positive, and each product has at most 55 bits.
+                    return (na * db).cmp(&(nb * da));
+                }
             }
             _ => {}
         }
@@ -133,7 +145,6 @@ fn cmp_slow(store: &Store, a: Word, b: Word, ta: Tag, tb: Tag) -> Ordering {
         (Tag::Rational | Tag::SmallRat, Tag::Rational | Tag::SmallRat) => {
             crate::rational::read(store, a).cmp(&crate::rational::read(store, b))
         }
-        (Tag::Char, Tag::Char) => a.as_char().cmp(&b.as_char()),
         (Tag::String, Tag::String) => crate::text::cmp_str(store, a, b),
         (Tag::Tuple, Tag::Tuple) => {
             let (xa, xb) = (store.words(a), store.words(b));

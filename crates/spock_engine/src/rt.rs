@@ -134,7 +134,8 @@ fn scan<T>(items: &[T], key: Word, key_of: impl Fn(&T) -> Word) -> Option<usize>
 }
 
 /// Where the immediate `key` is among `items`, sorted by key, or where it would go: by its
-/// word among a few, and otherwise by a binary search that compares immediates inline.
+/// word among a few, and otherwise by a binary search in [`cmp`]'s order, which inlines the
+/// immediates' comparisons.
 #[inline]
 fn search_immediate<T>(
     store: &Store,
@@ -146,24 +147,7 @@ fn search_immediate<T>(
     if items.len() <= SCAN_IMMEDIATE && position == Position::Found {
         return scan(items, key, key_of).ok_or(0);
     }
-    items.binary_search_by(|item| {
-        let item = key_of(item);
-        match (item.as_small(), key.as_small()) {
-            (Some(a), Some(b)) => a.cmp(&b),
-            _ => match (item.as_small_rational(), key.as_small_rational()) {
-                (Some((na, da)), Some((nb, db))) => (na * db).cmp(&(nb * da)),
-                _ if item.tag() == key.tag()
-                    && !item.is_compound()
-                    && item.tag() != Tag::Int
-                    && item.tag() != Tag::SmallRat
-                    && !item.is_small_set() =>
-                {
-                    item.raw().cmp(&key.raw())
-                }
-                _ => cmp(store, item, key),
-            },
-        }
-    })
+    items.binary_search_by(|item| cmp(store, key_of(item), key))
 }
 
 /// Where the compound `key` is among `items`, sorted by key, or where it would go. Among a
@@ -1754,6 +1738,42 @@ mod tests {
             assert_eq!(heap.get(replaced, last).unwrap(), int(-1));
             let removed = heap.remove(replaced, new);
             assert!(!heap.has_key(removed, new) && heap.has_key(removed, last));
+        }
+    }
+
+    #[test]
+    fn constructors_with_negative_payloads_are_found_where_their_order_puts_them() {
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let (k, lo, hi) = (Word::ctor(3, 0), -(1i64 << 33), (1i64 << 33) - 1);
+        // Sets scanned and searched, with a negative payload, the least and the greatest a
+        // word holds, and one past each, which the store holds.
+        for n in [1, SCAN_IMMEDIATE as i64 + 1, SCAN_MAX as i64 + 1] {
+            let mut payloads = vec![lo - 1, lo, hi, hi + 1];
+            payloads.extend(-n..n);
+            payloads.sort_unstable();
+            let element = |heap: &mut Heap, i: i64| {
+                let payload = heap.int(i);
+                heap.data_words(&[k, payload])
+            };
+            let elements: Vec<Word> = payloads.iter().map(|&i| element(&mut heap, i)).collect();
+            let s = heap.set(&mut elements.clone());
+            assert_eq!(store.words(s), elements, "sorted as the payloads are");
+            let pairs: Vec<(Word, Word)> = elements.iter().map(|&e| (e, int(1))).collect();
+            let m = heap.map(&mut pairs.clone()).unwrap();
+            for &x in &elements {
+                assert!(heap.contains(s, x), "{x:?} of {n}");
+                assert_eq!(heap.with_element(s, x), s, "{x:?} of {n}");
+                let without = heap.without_element(s, x);
+                assert!(!heap.contains(without, x), "{x:?} of {n}");
+                assert_eq!(heap.with_element(without, x), s, "{x:?} of {n}");
+                let replaced = heap.put(m, x, int(2));
+                assert_eq!(heap.get(replaced, x).unwrap(), int(2), "{x:?} of {n}");
+                assert_eq!(store.words(replaced).len(), store.words(m).len(), "{x:?} of {n}");
+                let removed = heap.remove(m, x);
+                assert!(!heap.has_key(removed, x), "{x:?} of {n}");
+                assert_eq!(heap.put(removed, x, int(1)), m, "{x:?} of {n}");
+            }
         }
     }
 
