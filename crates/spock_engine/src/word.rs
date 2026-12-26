@@ -156,6 +156,15 @@ impl Word {
         ))
     }
 
+    /// A `Tag::SmallCtor1` word's bits with an integer payload's sign bit flipped, which are in
+    /// spock's order among such words. The raw bits hold the payload in two's complement, so
+    /// they put a negative integer after the others.
+    #[inline(always)]
+    pub(crate) const fn small_ctor1_order(self) -> u64 {
+        let int = (self.0 >> 34) & 3 == 1;
+        self.0 ^ ((int as u64) << 33)
+    }
+
     /// Extracts the `Tag::Ctor` word of a `Tag::SmallCtor1` value.
     #[inline(always)]
     pub const fn small_ctor1_ctor(self) -> Word {

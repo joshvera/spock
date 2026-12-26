@@ -546,7 +546,7 @@ fn cmp_renamed(
         return Some(Ordering::Equal);
     }
     if !a.is_compound() && !b.is_compound() {
-        return Some(fast_cmp(store, a, b));
+        return Some(order::cmp(store, a, b));
     }
     match (a.tag(), b.tag()) {
         (Tag::Ctor | Tag::SmallCtor1 | Tag::Data, Tag::Ctor | Tag::SmallCtor1 | Tag::Data) => {
@@ -703,23 +703,6 @@ pub(crate) struct Renamer {
     pairs: Vec<(Word, Word)>,
 }
 
-/// Fast inline compare for immediate words (Bool/Atom/Ctor/small Int), falling back to `order::cmp`.
-#[inline(always)]
-fn fast_cmp(store: &crate::store::Store, a: Word, b: Word) -> Ordering {
-    if !a.is_compound() && !b.is_compound() {
-        let (ta, tb) = (a.tag(), b.tag());
-        if ta == tb {
-            if matches!(ta, Tag::Bool | Tag::Atom | Tag::Ctor) {
-                return a.raw().cmp(&b.raw());
-            }
-            if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
-                return x.cmp(&y);
-            }
-        }
-    }
-    order::cmp(store, a, b)
-}
-
 /// Cached renamings a worker keeps before it starts over.
 const CACHE_MAX: usize = 1 << 20;
 
@@ -768,7 +751,7 @@ impl Renamer {
                     let w = if renamed { self.value(heap, perm, Some(k), w) } else { w };
                     let b = self.best[inv_len + j];
                     if order == Ordering::Equal && w != b {
-                        order = fast_cmp(heap.store, w, b);
+                        order = order::cmp(heap.store, w, b);
                         if order == Ordering::Greater {
                             break;
                         }
@@ -802,7 +785,7 @@ impl Renamer {
                 let wb = state[src_b[j] as usize];
                 if !sym.varying_renamed[j] {
                     if wk != wb {
-                        order = fast_cmp(heap.store, wk, wb);
+                        order = order::cmp(heap.store, wk, wb);
                         break;
                     }
                 } else {
@@ -878,7 +861,7 @@ impl Renamer {
                 let w = if sym.varying_renamed[j] { self.value(heap, perm, Some(k), w) } else { w };
                 let b = self.best[inv_len + j];
                 if order == Ordering::Equal && w != b {
-                    order = fast_cmp(heap.store, w, b);
+                    order = order::cmp(heap.store, w, b);
                     if order == Ordering::Greater {
                         break;
                     }
