@@ -2260,13 +2260,82 @@ impl<'a> Emitter<'a> {
         format!("({prefix} && {implication})")
     }
 
+    // Prove a constant result without executing user code. In particular,
+    // an empty existential never demands its body. A quantified FALSE
+    // still demands its domain, which may itself be partial.
+    fn temporal_constant(&self, expr: &Expr, scope: &Scope) -> Option<bool> {
+        match &expr.kind {
+            ExprKind::Bool(value) => Some(*value),
+            ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::Neq), a, b) => {
+                let equal = match (&a.kind, &b.kind) {
+                    (ExprKind::Int(x), ExprKind::Int(y)) => x == y,
+                    (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
+                    _ => return None,
+                };
+                Some(equal == matches!(op, InfixOp::Eq))
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                let branch = if self.temporal_constant(cond, scope)? { then_br } else { else_br };
+                self.temporal_constant(branch, scope)
+            }
+            ExprKind::Quant { kind, bounds, body } if bounds.len() == 1 => {
+                let domain = &bounds[0].domain;
+                let all = *kind == QuantKind::Forall;
+                if self.empty_temporal_domain(domain, scope) {
+                    return Some(all);
+                }
+                if matches!(domain.kind, ExprKind::SetLit(_) | ExprKind::BoolSet)
+                    && bounds[0].pats.iter().all(|p| matches!(p, BoundPat::Ident(_)))
+                    && self.known_empty_set(domain) == Some(false)
+                    && let ExprKind::Bool(value) = body.kind
+                {
+                    return Some(value);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn empty_temporal_domain(&self, domain: &Expr, scope: &Scope) -> bool {
+        let domain = match &domain.kind {
+            ExprKind::Ident(n)
+                if !scope.locals.contains_key(n)
+                    && !scope.temporal_vars.contains_key(n)
+                    && !self.env.cfg_overrides.contains_key(n)
+                    && !self.cfg.constants.iter().any(|c| c.name == *n)
+                    && let Some(def) = self.defs.get(n.as_str())
+                    && def.params.is_empty() =>
+            {
+                &def.body
+            }
+            _ => domain,
+        };
+        if let ExprKind::Infix(InfixOp::SetMinus, left, right) = &domain.kind
+            && let (ExprKind::SetLit(xs), ExprKind::SetLit(ys)) = (&left.kind, &right.kind)
+        {
+            // Structural equality alone would drop errors in expressions
+            // such as {1 \div x} \ {1 \div x}.
+            let Some(ys) = ys
+                .iter()
+                .map(|y| match y.kind {
+                    ExprKind::Int(n) => Some(n),
+                    _ => None,
+                })
+                .collect::<Option<HashSet<_>>>()
+            else {
+                return false;
+            };
+            return xs.iter().all(|x| matches!(x.kind, ExprKind::Int(n) if ys.contains(&n)));
+        }
+        self.known_empty_set(domain) == Some(true)
+    }
+
     fn emit_temporal_expr_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
         match &expr.kind {
             ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
                 // There is no pending obligation if the trigger is impossible.
-                if matches!(a.kind, ExprKind::Bool(false))
-                    || matches!(&a.kind, ExprKind::Quant { kind: QuantKind::Exists, bounds, .. } if self.empty_binder(bounds))
-                {
+                if self.temporal_constant(a, tscope) == Some(false) {
                     return "always(fn(st: State) { true })".into();
                 }
                 let lhs = self.emit_temporal_arg_in(a, tscope);
@@ -2306,8 +2375,8 @@ impl<'a> Emitter<'a> {
                 format!("!({})", self.emit_temporal_arg_in(inner, tscope))
             }
             ExprKind::Quant { kind, bounds, body } => {
-                if self.empty_binder(bounds) {
-                    return format!("fn(st: State) {{ {} }}", *kind == QuantKind::Forall);
+                if let Some(value) = self.temporal_constant(expr, tscope) {
+                    return format!("fn(st: State) {{ {value} }}");
                 }
                 let kw = match kind {
                     QuantKind::Forall => "all",
@@ -2333,6 +2402,16 @@ impl<'a> Emitter<'a> {
                 let t = self.emit_temporal_expr_in(then_br, tscope);
                 let e = self.emit_temporal_expr_in(else_br, tscope);
                 format!("({c_pos} ==> {t}) && ({c_neg} ==> {e})")
+            }
+            ExprKind::ConjList(cs)
+                if cs.first().and_then(|e| self.temporal_constant(e, tscope)) == Some(false) =>
+            {
+                "fn(st: State) { false }".into()
+            }
+            ExprKind::DisjList(ds)
+                if ds.first().and_then(|e| self.temporal_constant(e, tscope)) == Some(true) =>
+            {
+                "fn(st: State) { true }".into()
             }
             ExprKind::ConjList(cs) => cs
                 .iter()
@@ -2363,6 +2442,9 @@ impl<'a> Emitter<'a> {
                 .collect::<Vec<_>>()
                 .join(" || "),
             ExprKind::Infix(InfixOp::And, a, b) => {
+                if self.temporal_constant(a, tscope) == Some(false) {
+                    return "fn(st: State) { false }".into();
+                }
                 let la = self.emit_temporal_arg_in(a, tscope);
                 let lb = self.emit_temporal_arg_in(b, tscope);
                 let la = if matches!(
@@ -2386,6 +2468,9 @@ impl<'a> Emitter<'a> {
                 format!("{la} && {lb}")
             }
             ExprKind::Infix(InfixOp::Or, a, b) => {
+                if self.temporal_constant(a, tscope) == Some(true) {
+                    return "fn(st: State) { true }".into();
+                }
                 let la = self.emit_temporal_arg_in(a, tscope);
                 let lb = self.emit_temporal_arg_in(b, tscope);
                 let la = if matches!(a.kind, ExprKind::Infix(InfixOp::Implies | InfixOp::Iff, _, _))
@@ -2403,6 +2488,9 @@ impl<'a> Emitter<'a> {
                 format!("{la} || {lb}")
             }
             ExprKind::Infix(InfixOp::Implies, a, b) => {
+                if self.temporal_constant(a, tscope) == Some(false) {
+                    return "fn(st: State) { true }".into();
+                }
                 let la = self.emit_temporal_arg_in(a, tscope);
                 let lb = self.emit_temporal_arg_in(b, tscope);
                 let la = if matches!(a.kind, ExprKind::Infix(InfixOp::Implies, _, _)) {
@@ -6810,7 +6898,9 @@ impl<'a> Emitter<'a> {
                 let scalar = |x: &Expr| {
                     matches!(x.kind, ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_))
                 };
-                let Some(first) = xs.first() else { return Some(true) };
+                let Some(first) = xs.first() else {
+                    return Some(true);
+                };
                 let homogeneous = scalar(first)
                     && xs.iter().all(|x| {
                         std::mem::discriminant(&x.kind) == std::mem::discriminant(&first.kind)
@@ -10691,7 +10781,8 @@ impl<'a> Emitter<'a> {
                     if let Some(def) = self.defs.get(p.as_str())
                         && let ExprKind::Quant { kind: QuantKind::Forall, bounds, .. } =
                             &def.body.kind
-                        && self.empty_binder(bounds)
+                        && let [bound] = bounds.as_slice()
+                        && self.empty_temporal_domain(&bound.domain, &Scope::new(false))
                     {
                         self.diagnostics.push(Diagnostic {
                             message: format!(

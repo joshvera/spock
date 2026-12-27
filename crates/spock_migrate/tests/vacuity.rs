@@ -40,6 +40,7 @@ Prop == PRED
         };
         for pred in [
             r"\A q \in {} : x > 5",
+            r"\A q \in {1} \ {1} : x > 5",
             r"\A q \in {} : []FALSE",
             r"lbl :: (\A q \in {} : <>(x > 5))",
             r"\A q \in [Nat -> {}] : <>FALSE",
