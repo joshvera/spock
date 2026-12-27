@@ -122,15 +122,28 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                 });
             }
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
-                for fc in split_conjuncts(body) {
-                    if let ExprKind::Fairness { strong, action, .. } = &fc.kind {
-                        out.fairness.push(FairnessSpec {
-                            strong: *strong,
-                            action: (**action).clone(),
-                            binders: bounds.clone(),
-                        });
-                    }
-                }
+                collect_quantified_fairness(body, bounds.clone(), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Records fairness constraints below universal quantifiers. A fairness definition often names
+/// several constraints and can nest its quantifiers, such as `\A s \in Nodes: \A d \in Peers(s):
+/// SF_vars(DeliverOn(s, d))`. Every surrounding binder belongs to the emitted fairness clause.
+fn collect_quantified_fairness(expr: &Expr, binders: Vec<QuantBound>, out: &mut SpecStructure) {
+    for conjunct in split_conjuncts(expr) {
+        match &conjunct.kind {
+            ExprKind::Fairness { strong, action, .. } => out.fairness.push(FairnessSpec {
+                strong: *strong,
+                action: (**action).clone(),
+                binders: binders.clone(),
+            }),
+            ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
+                let mut nested = binders.clone();
+                nested.extend(bounds.clone());
+                collect_quantified_fairness(body, nested, out);
             }
             _ => {}
         }

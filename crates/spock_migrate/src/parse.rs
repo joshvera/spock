@@ -414,13 +414,27 @@ fn expand_primed_arg_calls(
     }
     if let ExprKind::Apply { callee, args } = &expr.kind
         && let ExprKind::Ident(fname) = &callee.kind
-        && args.iter().any(crate::action::expr_has_prime)
     {
         let resolved = overrides.get(fname).unwrap_or(fname);
         if let Some(def) = op_defs.get(resolved)
             && def.params.len() == args.len()
             && def.params.iter().all(|p| p.arity == 0)
         {
+            // A projection such as a <: b == a never evaluates its annotation.
+            // Keep the selected argument in its original scope, before inferring
+            // types or trying to materialize unused domains such as {STRING}.
+            if args.len() > 1
+                && let ExprKind::Ident(name) = &def.body.kind
+                && let Some((_, selected)) =
+                    def.params.iter().zip(args).find(|(param, _)| param.name == *name)
+            {
+                return expand_primed_arg_calls(selected, op_defs, overrides, depth + 1);
+            }
+            if !args.iter().any(crate::action::expr_has_prime) {
+                return map_expr_children(expr, &|c| {
+                    expand_primed_arg_calls(c, op_defs, overrides, depth)
+                });
+            }
             let mut val_map: HashMap<String, Expr> = HashMap::new();
             let fn_map: HashMap<String, Expr> = HashMap::new();
             for (p, a) in def.params.iter().zip(args.iter()) {

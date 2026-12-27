@@ -44,8 +44,28 @@ fn infer_and_emit(
     cfg: &TlcConfig,
     opts: &MigrateOptions,
 ) -> MigrateResult {
+    let nominal = try_inference(module, cfg, opts, false);
+    if nominal.typecheck_errors.is_empty() {
+        return nominal;
+    }
+    // A string in a finite set may also be stored alongside arbitrary strings.
+    // Retry with explicit domains instead of adding constructors to the set.
+    let literal = try_inference(module, cfg, opts, true);
+    if literal.typecheck_errors.is_empty() && !literal.code.contains("/* TODO") {
+        literal
+    } else {
+        nominal
+    }
+}
+
+fn try_inference(
+    module: &ast::TlaModule,
+    cfg: &TlcConfig,
+    opts: &MigrateOptions,
+    literal_strings: bool,
+) -> MigrateResult {
     let emit = |ignored: &BTreeSet<usize>| {
-        let env = infer::infer_module(module, cfg, ignored);
+        let env = infer::infer_with_strings(module, cfg, ignored, literal_strings);
         (emit::emit_spock(module, cfg, &env, opts), env.hints)
     };
     let (all, hints) = emit(&BTreeSet::new());

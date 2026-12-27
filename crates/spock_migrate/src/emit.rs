@@ -820,6 +820,9 @@ impl<'a> Emitter<'a> {
         let mut queue: Vec<String> = Vec::new();
         let enqueue = |name: &str, q: &mut Vec<String>, r: &mut HashSet<String>| {
             let allow_walk = !pre_skipped.contains(name)
+                // Explicit enumeration still calls the operators defining field domains,
+                // even when the record operator itself becomes a struct.
+                || self.record_needs_explicit_domain(name)
                 || self.spec.init_op.as_deref() == Some(name)
                 || name.contains('_')
                 || self.cfg.properties.iter().any(|p| p == name);
@@ -3151,6 +3154,21 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        // A deterministic assignment fixes the value. A simultaneous membership
+        // is a guard on that value, never a second nondeterministic binding.
+        let fixed: HashSet<_> = flat_conjs
+            .iter()
+            .filter_map(|c| {
+                if let ExprKind::Infix(InfixOp::Eq, lhs, _) = &c.kind
+                    && let ExprKind::Ident(name) = &lhs.kind
+                    && self.var_set.contains(name.as_str())
+                {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
         for c in flat_conjs {
             match &c.kind {
                 ExprKind::Infix(InfixOp::Eq, lhs, rhs) => {
@@ -3166,6 +3184,10 @@ impl<'a> Emitter<'a> {
                     if let ExprKind::Ident(v) = &lhs.kind
                         && self.var_set.contains(v.as_str())
                     {
+                        if fixed.contains(v) {
+                            guards.push(c);
+                            continue;
+                        }
                         if let ExprKind::SetLit(items) = &rhs.kind
                             && items.len() == 1
                         {
@@ -3352,7 +3374,9 @@ impl<'a> Emitter<'a> {
             let calls_state_method = ids.iter().any(|id| {
                 self.env.ops.get(id).is_some_and(|s| s.uses_state && !s.is_action && !s.is_temporal)
             });
-            if calls_state_method {
+            if calls_state_method
+                || ids.iter().any(|id| fixed.contains(id) && !hoisted_assigns.contains(id))
+            {
                 post_state_guards.push(g);
             } else {
                 let gs = self.emit_expr(g, &scope, Some(&Ty::Bool));
@@ -3885,6 +3909,9 @@ impl<'a> Emitter<'a> {
                     self.emit_set_value(codomain, scope)
                 };
                 Some(format!("maps({d}, {c})"))
+            }
+            ExprKind::Ident(name) if self.record_needs_explicit_domain(name) => {
+                Some(self.emit_set_value(dom, scope))
             }
             _ => self.try_set_expr_for_one_of(dom, scope),
         }
@@ -5534,6 +5561,11 @@ impl<'a> Emitter<'a> {
                     };
                     return format!("{{ {fq} {{ val: _v }} for _v in {base} }}");
                 }
+                // Conditional and nested set expressions can reach this path
+                // directly, bypassing the usual domain binder.
+                if !scope.locals.contains_key(name) && self.record_needs_explicit_domain(name) {
+                    return self.emit_set_value(expr, scope);
+                }
                 self.emit_ident(name, scope)
             }
             ExprKind::Postfix(PostfixOp::Prime, inner) => {
@@ -5834,8 +5866,14 @@ impl<'a> Emitter<'a> {
                 let inferred_exp = if expected.is_some() {
                     None
                 } else {
-                    let t1 = self.guess_expr_ty(then_br, scope);
-                    let t2 = self.guess_expr_ty(else_br, scope);
+                    let branch_ty = |branch: &Expr| match &branch.kind {
+                        ExprKind::Str(s) => {
+                            self.env.resolve_enum_lit(s, None).map(|(en, _)| Ty::Enum(en))
+                        }
+                        _ => self.guess_expr_ty(branch, scope),
+                    };
+                    let t1 = branch_ty(then_br);
+                    let t2 = branch_ty(else_br);
                     match (t1, t2) {
                         (Some(a @ (Ty::Option(_) | Ty::Enum(_) | Ty::Struct(_))), _) => Some(a),
                         (_, Some(b @ (Ty::Option(_) | Ty::Enum(_) | Ty::Struct(_)))) => Some(b),
@@ -6923,9 +6961,26 @@ impl<'a> Emitter<'a> {
         to_snake(name)
     }
 
-    /// Render a Spock set expression for a TLA+ domain/set expression (converting type names
-    /// like `RM` or `Node` into valid Spock set expressions `{ x for x: RM }` / `0..N`).
+    // A struct can represent more values than a named record set. In particular,
+    // two fields can share an enum but allow different subsets of its constructors.
+    fn record_needs_explicit_domain(&self, name: &str) -> bool {
+        matches!(
+            (self.defs.get(name), self.env.set_def_types.get(name)),
+            (Some(def), Some(ty @ Ty::Struct(_))) if def.params.is_empty() && !def.is_recursive && matches!(def.body.kind, ExprKind::RecordSet(_))
+                && !self.set_expr_exact_match_ty(&def.body, ty, None, 0)
+        )
+    }
+
+    /// Render a TLA+ domain, converting type names into set expressions.
     fn emit_set_value(&mut self, expr: &Expr, scope: &Scope) -> String {
+        if let ExprKind::Ident(name) = &expr.kind
+            && !scope.locals.contains_key(name)
+            && self.record_needs_explicit_domain(name)
+            && let Some(&def) = self.defs.get(name.as_str())
+            && let Some(ty) = self.env.set_def_types.get(name)
+        {
+            return self.emit_expr(&def.body, scope, Some(&Ty::Set(Box::new(ty.clone()))));
+        }
         if let Some(Ty::Option(inner)) = self.guess_expr_ty(expr, scope)
             && let Ty::Sum(sn) = inner.as_ref()
             && let Some(sd) = self.env.sums.get(sn)
@@ -7157,6 +7212,7 @@ impl<'a> Emitter<'a> {
         if matches!(op, InfixOp::Eq)
             && let ExprKind::Ident(tn) = &rhs.kind
             && let Some(ty) = self.env.set_def_types.get(tn)
+            && !self.record_needs_explicit_domain(tn)
             && ty.is_finite_type(self.env)
             && let Some(Ty::Set(_)) = self.guess_expr_ty(lhs, scope)
         {
@@ -7764,16 +7820,26 @@ impl<'a> Emitter<'a> {
                 set_exp.as_ref(),
                 Some(Ty::Set(el)) if matches!(el.as_ref(), Ty::Sum(_))
             );
-            let l = if (matches!(lhs.kind, ExprKind::SetLit(_) | ExprKind::SetMap { .. })
-                || is_sum_set)
+            let l = if (matches!(
+                lhs.kind,
+                ExprKind::SetLit(_)
+                    | ExprKind::SetMap { .. }
+                    | ExprKind::If { .. }
+                    | ExprKind::Case { .. }
+            ) || is_sum_set)
                 && set_exp.is_some()
             {
                 self.emit_expr(lhs, scope, set_exp.as_ref())
             } else {
                 self.emit_set_value(lhs, scope)
             };
-            let r = if (matches!(rhs.kind, ExprKind::SetLit(_) | ExprKind::SetMap { .. })
-                || is_sum_set)
+            let r = if (matches!(
+                rhs.kind,
+                ExprKind::SetLit(_)
+                    | ExprKind::SetMap { .. }
+                    | ExprKind::If { .. }
+                    | ExprKind::Case { .. }
+            ) || is_sum_set)
                 && set_exp.is_some()
             {
                 self.emit_expr(rhs, scope, set_exp.as_ref())
@@ -7788,9 +7854,8 @@ impl<'a> Emitter<'a> {
                 _ => unreachable!(),
             };
             let needs_set_parens = |e: &Expr, s: &str| -> bool {
-                if s.starts_with('(') {
-                    return false;
-                }
+                // A leading parenthesis may close after only the first operand,
+                // as in (a | b) | c. Group the whole expression under subtraction.
                 if s.contains("..") && !s.starts_with('{') {
                     return true;
                 }
@@ -8700,13 +8765,13 @@ impl<'a> Emitter<'a> {
                     let bv = fresh_local_name("_rnd", scope);
                     return format!("(choose {bv} in {s} {{ true }})");
                 }
-                "Max" if args.len() == 1 => {
+                "Max" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                     let s = self.emit_expr(&args[0], scope, None);
                     let m = fresh_local_name("_m", scope);
                     let x = fresh_local_name("_x", scope);
                     return format!("(choose {m} in {s} {{ all {x} in {s} {{ {x} <= {m} }} }})");
                 }
-                "Min" if args.len() == 1 => {
+                "Min" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                     let s = self.emit_expr(&args[0], scope, None);
                     let m = fresh_local_name("_m", scope);
                     let x = fresh_local_name("_x", scope);
@@ -9363,6 +9428,7 @@ impl<'a> Emitter<'a> {
             // If domain is a finite Spock type name (e.g. `rm \in RM`, `i \in Node`), emit `rm: RM`!
             if let ExprKind::Ident(dn) = &b.domain.kind
                 && let Some(ty) = self.env.set_def_types.get(dn)
+                && !self.record_needs_explicit_domain(dn)
                 && ty.is_finite_type(self.env)
             {
                 for p in &b.pats {
@@ -10336,6 +10402,12 @@ impl<'a> Emitter<'a> {
                     {
                         return Some(ts[(idx - 1) as usize].clone());
                     }
+                    if args.len() == 1
+                        && let Some(t) = ts.first()
+                        && ts.iter().all(|x| x == t)
+                    {
+                        return Some(t.clone());
+                    }
                     None
                 }
                 _ => None,
@@ -10378,6 +10450,10 @@ impl<'a> Emitter<'a> {
                 }
                 self.guess_expr_ty(e, &inner).map(|t| Ty::Set(Box::new(t)))
             }
+            ExprKind::Infix(InfixOp::Concat, a, b) => [a, b]
+                .iter()
+                .filter_map(|x| self.guess_expr_ty(x, scope))
+                .find(|t| matches!(t, Ty::Seq(_))),
             ExprKind::Infix(InfixOp::Cup, a, b) => {
                 let is_sent = |e: &Expr| -> bool {
                     matches!(&e.kind, ExprKind::SetLit(xs) if xs.len() == 1 && matches!(&xs[0].kind, ExprKind::Ident(n) if self.env.sentinels.contains_key(n)))
@@ -10842,7 +10918,18 @@ impl<'a> Emitter<'a> {
             format!("{kw}(fn(st: State) {{ {act} }})")
         } else {
             let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
-            let act = replace_standalone_self(&self.emit_action_expr(&f.action, &scope));
+            // Action helpers can introduce an existential binder with the same TLA+ name as a
+            // surrounding fairness binder. Expand first, then alpha-rename those inner binders
+            // before action lowering combines them with the fairness predicate. For example,
+            // BlockingQueue's `NotifyOther` binds `t` while the fairness formula also binds `t`.
+            let expanded = self.inline_step_action(&f.action, 8);
+            let outer_bindings: HashMap<String, Expr> = scope
+                .locals
+                .keys()
+                .map(|name| (name.clone(), Expr::new(ExprKind::Ident(name.clone()), f.action.span)))
+                .collect();
+            let action = subst_expr(&expanded, &outer_bindings);
+            let act = replace_standalone_self(&self.emit_action_expr(&action, &scope));
             format!("all {bs} {{ {kw}(fn(st: State) {{ {act} }}) }}")
         }
     }

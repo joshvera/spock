@@ -385,6 +385,8 @@ struct Solver {
     /// Whether a type being created comes from a membership nothing checks, so that its payloads
     /// can't have integer ranges (`unchecked_type_from_set_expr`).
     widen_payloads: bool,
+    // When string constants cross enum boundaries, keep literal sets as data.
+    literal_strings: bool,
 }
 
 impl Solver {
@@ -396,6 +398,7 @@ impl Solver {
             struct_clashes: Vec::new(),
             value_set_clashes: Vec::new(),
             widen_payloads: false,
+            literal_strings: false,
         }
     }
 
@@ -740,8 +743,18 @@ impl Solver {
 /// too, one hint for each membership, except those whose numbers, below `TypeEnv::hints`, are in
 /// `ignored`: such an invariant can be wrong without TLC noticing.
 pub fn infer_module(module: &TlaModule, cfg: &TlcConfig, ignored: &BTreeSet<usize>) -> TypeEnv {
+    infer_with_strings(module, cfg, ignored, false)
+}
+
+pub(crate) fn infer_with_strings(
+    module: &TlaModule,
+    cfg: &TlcConfig,
+    ignored: &BTreeSet<usize>,
+    literal_strings: bool,
+) -> TypeEnv {
     let mut env = TypeEnv::default();
     let mut solver = Solver::new();
+    solver.literal_strings = literal_strings;
 
     let defs_by_name: HashMap<String, &OpDef> =
         module.defs.iter().map(|d| (d.name.clone(), d)).collect();
@@ -931,6 +944,12 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig, ignored: &BTreeSet<usiz
     for def in type_inv_defs {
         extract_typeok_constraints(&def.body, None, &defs_by_name, &var_set, &mut env, &mut solver);
     }
+    let checked_domains: HashSet<_> = env
+        .vars
+        .iter()
+        .filter(|(_, t)| !matches!(solver.resolve(t), Ty::Var(_)))
+        .map(|(n, _)| n.clone())
+        .collect();
     // Then from the unchecked ones, such as a refined module's `Mapping!TypeOK` in `MCbtree`, which
     // is the only place that says `args` is a `<<key>>` or a `<<key, val>>`. Nothing checks them, so
     // they give a variable its shape and never a range.
@@ -1219,6 +1238,18 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig, ignored: &BTreeSet<usiz
             env.structs.insert(sn, sd);
         }
     }
+    preserve_state_domains(module, cfg, &defs_by_name, &checked_domains, &mut env);
+    if literal_strings {
+        // A record constructor can be reused outside its first literal set. Its
+        // field bounds belong in the set expression, not in every stored value.
+        for sd in env.structs.values_mut() {
+            for (_, field) in &mut sd.fields {
+                if matches!(field, Ty::Range { .. }) {
+                    *field = Ty::Int;
+                }
+            }
+        }
+    }
     let te_names: Vec<_> = env.tagged_enums.keys().cloned().collect();
     for tn in te_names {
         if let Some(mut te) = env.tagged_enums.remove(&tn) {
@@ -1487,7 +1518,9 @@ fn classify_constants(
         }
         match &a.kind {
             AssignKind::Value(CfgVal::Set(items))
-                if !items.is_empty() && items.iter().all(|x| matches!(x, CfgVal::Str(_))) =>
+                if !solver.literal_strings
+                    && !items.is_empty()
+                    && items.iter().all(|x| matches!(x, CfgVal::Str(_))) =>
             {
                 let strs: Vec<String> = items
                     .iter()
@@ -2329,7 +2362,9 @@ fn discover_named_types(
             continue;
         }
         if let Some(strs) = extract_string_set(&def.body, defs_by_name) {
-            string_set_defs.push((def.name.clone(), strs));
+            if !solver.literal_strings {
+                string_set_defs.push((def.name.clone(), strs));
+            }
             continue;
         }
         // Range expression: `0 .. N - 1` -> `type Node = 0..N;`, `1..2` -> `type ProcSet = 1..=2;`
@@ -2421,7 +2456,10 @@ fn discover_named_types(
         else {
             continue;
         };
-        if used_ext && !checked_inv_refs.contains(&def.name) {
+        // A record constructor can also produce values outside a particular
+        // input set. In literal mode keep those tags as data, so the set of
+        // observed constructor calls does not become an exhaustive enum.
+        if used_ext && (solver.literal_strings || !checked_inv_refs.contains(&def.name)) {
             continue;
         }
         let arm_refs: Vec<&Expr> = normalized.iter().collect();
@@ -2825,6 +2863,12 @@ fn type_from_set_expr(
     env: &mut TypeEnv,
     solver: &mut Solver,
 ) -> Ty {
+    if solver.literal_strings
+        && matches!(expr.kind, ExprKind::SetLit(_) | ExprKind::Infix(InfixOp::Cup, _, _))
+        && extract_string_set(expr, defs).is_some_and(|items| !items.is_empty())
+    {
+        return Ty::Str;
+    }
     match &expr.kind {
         ExprKind::BoolSet => Ty::Bool,
         ExprKind::NatSet => env.nat_override.clone().unwrap_or(Ty::Nat),
@@ -2983,7 +3027,14 @@ fn type_from_set_expr(
                 let (lt, rt) = (solver.payload(&lt, env), solver.payload(&rt, env));
                 return find_or_create_sum_type(&lt, &rt, hint_name, env);
             }
-            solver.unify(&lt, &rt)
+            let joined = solver.unify(&lt, &rt);
+            // In (Epochs \X Files) \cup {NoId}, the sentinel can have an
+            // epoch outside Epochs. Keep the union as an explicit check.
+            if matches!(joined, Ty::Tuple(_)) && lp != rp {
+                widen_ranges(&joined, env)
+            } else {
+                joined
+            }
         }
         ExprKind::FuncSet { domain, codomain } => {
             let kt = type_from_set_expr(domain, &format!("{hint_name}_key"), defs, env, solver);
@@ -3734,6 +3785,73 @@ fn extract_typeok_constraints(
 }
 
 type RawOpSigs = HashMap<String, (Vec<(String, Ty)>, Ty)>;
+
+/// A use as an index or in a membership test does not restrict the state
+/// variable to that integer range. Keep bounds established by checked invariants.
+fn preserve_state_domains(
+    module: &TlaModule,
+    cfg: &TlcConfig,
+    defs: &HashMap<String, &OpDef>,
+    checked: &HashSet<String>,
+    env: &mut TypeEnv,
+) {
+    for (name, ty) in &mut env.vars {
+        if !checked.contains(name)
+            && let Ty::Map(_, value) = ty
+            && let Ty::Set(element) = value.as_mut()
+            && matches!(element.as_ref(), Ty::Range { .. })
+        {
+            **element = Ty::Int;
+        }
+    }
+    let spec = crate::action::unpack_spec(module, cfg);
+    let init = spec
+        .init_op
+        .as_deref()
+        .map(|name| env.cfg_overrides.get(name).map(String::as_str).unwrap_or(name))
+        .and_then(|name| defs.get(name).copied());
+    let Some(init) = init else {
+        return;
+    };
+
+    for c in split_conjuncts(&init.body) {
+        match &c.kind {
+            ExprKind::Infix(InfixOp::In, lhs, rhs)
+                if matches!(rhs.kind, ExprKind::RecordSet(_)) =>
+            {
+                let ExprKind::Ident(var) = &lhs.kind else { continue };
+                if !checked.contains(var)
+                    && let Some(Ty::Struct(sn)) = env.vars.get(var).cloned()
+                    && let Some(mut sd) = env.structs.remove(&sn)
+                {
+                    // Initial record domains such as counter : {0} constrain only Init.
+                    // Keep the explicit membership test, including map keys.
+                    for (_, t) in &mut sd.fields {
+                        match t {
+                            Ty::Range { .. } => *t = Ty::Int,
+                            Ty::Map(_, value) if matches!(value.as_ref(), Ty::Range { .. }) => {
+                                **value = Ty::Int
+                            }
+                            _ => {}
+                        }
+                    }
+                    env.structs.insert(sn, sd);
+                }
+            }
+            ExprKind::Infix(InfixOp::Eq, lhs, rhs) => {
+                let ExprKind::Ident(var) = &lhs.kind else { continue };
+                if !checked.contains(var)
+                    && matches!(rhs.kind, ExprKind::FuncLit { .. })
+                    && let Some(Ty::Map(key, _)) = env.vars.get_mut(var)
+                    && matches!(key.as_ref(), Ty::Range { .. })
+                {
+                    **key = Ty::Int;
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 fn infer_expr(
     expr: &Expr,
@@ -6122,6 +6240,18 @@ fn merge_unioned_atom_types(module: &TlaModule, cfg: &TlcConfig, env: &mut TypeE
         return;
     }
     let mut pairs: Vec<(String, String)> = Vec::new();
+    // A TLC model value has the same identity in every configured set. Share
+    // its carrier type, keeping the members of each set as explicit constants.
+    let mut owners = HashMap::new();
+    for (name, domain) in &env.atom_types {
+        for atom in &domain.model_atoms {
+            if let Some(previous) = owners.insert(atom, name)
+                && previous != name
+            {
+                pairs.push((previous.clone(), name.clone()));
+            }
+        }
+    }
     for def in &module.defs {
         find_atom_unions(&def.body, env, &mut pairs);
     }
