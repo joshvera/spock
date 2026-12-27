@@ -6,10 +6,7 @@
 //! response into a concrete two-state counterexample to induction (CTI).
 
 use crate::source::Source;
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, time::Duration};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -17,6 +14,7 @@ use spock_ir::{ActionId, Program, Span};
 
 use crate::{
     cache::VcCache,
+    clock::Started,
     decode::{DecodedState, decode_state_with_card},
     encode::{
         Branch, EncodeMode, Encoded, ForallVarBinder, ForallVarProp, GuaranteesProp, NamedPred,
@@ -219,7 +217,7 @@ pub fn prove_with_progress(
 
 /// [`prove_with_progress`], on this thread's stack.
 fn prove_here(program: &Program, options: &ProveOptions, progress: &ProveProgress) -> ProveReport {
-    let started = Instant::now();
+    let started = Started::now();
 
     // 0. Fast path: pure-Rust in-process EPR + CDCL + RUP prover (microseconds, zero external
     //    solver). Falls back seamlessly to SMT-LIB2 for out-of-fragment specs or CTI decoding.
@@ -265,7 +263,7 @@ fn prove_smt_body(
     program: &Program,
     options: &ProveOptions,
     progress: &ProveProgress,
-    started: Instant,
+    started: Started,
 ) -> ProveReport {
     progress.phase(ProvePhase::Encoding);
     let enc = match encode_for_mode(program, options.solver, EncodeMode::Prove) {
@@ -558,46 +556,20 @@ fn solve_tasks(
     options: &ProveOptions,
     progress: &ProveProgress,
 ) -> Result<Vec<VcResult>, String> {
-    let run_all = || -> Vec<VcResult> {
-        progress.phase(ProvePhase::Solving);
-        if options.dump_smt {
-            tasks
-                .par_iter()
-                .enumerate()
-                .map(|(index, task)| {
-                    let scope = progress.start(ObligationId::new(index), task.kind, &task.label);
-                    let res = run_task_fresh(enc, assumptions, task, options, &scope);
-                    scope.finish(res.progress_outcome());
-                    res
-                })
-                .collect()
+    let solve = |slot: &mut Option<Session>, (index, task): (usize, &VcTask)| {
+        let scope = progress.start(ObligationId::new(index), task.kind, &task.label);
+        let res = if options.dump_smt {
+            run_task_fresh(enc, assumptions, task, options, &scope)
         } else {
-            tasks
-                .par_iter()
-                .enumerate()
-                .map_init(
-                    || Option::<Session>::None,
-                    |slot, (index, task)| {
-                        let scope =
-                            progress.start(ObligationId::new(index), task.kind, &task.label);
-                        let res = run_task_pooled(
-                            enc,
-                            assumptions,
-                            vc_cache,
-                            slot,
-                            task,
-                            options,
-                            &scope,
-                        );
-                        scope.finish(res.progress_outcome());
-                        res
-                    },
-                )
-                .collect()
-        }
+            run_task_pooled(enc, assumptions, vc_cache, slot, task, options, &scope)
+        };
+        scope.finish(res.progress_outcome());
+        res
     };
     if cfg!(target_family = "wasm") {
-        return Ok(run_all());
+        progress.phase(ProvePhase::Solving);
+        let mut slot = None;
+        return Ok(tasks.iter().enumerate().map(|item| solve(&mut slot, item)).collect());
     }
     // Every obligation is encoded and decoded on a worker, so the workers get the big stack
     // too (P1-AA); `num_threads(0)` is rayon's default count.
@@ -611,7 +583,10 @@ fn solve_tasks(
         .stack_size(crate::stack::STACK_BYTES)
         .build()
         .map_err(|e| e.to_string())?;
-    Ok(pool.install(run_all))
+    Ok(pool.install(|| {
+        progress.phase(ProvePhase::Solving);
+        tasks.par_iter().enumerate().map_init(|| None, solve).collect()
+    }))
 }
 
 /// Persists this run's cache hits and newly proved VCs, if the cache is open.

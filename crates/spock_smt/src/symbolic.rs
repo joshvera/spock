@@ -14,6 +14,7 @@ use spock_ir::{Program, Span, TypeDefKind};
 
 use crate::{
     cache::VcCache,
+    clock::Started,
     decode::{DecodedState, decode_int, decode_state_with_card},
     encode::{
         Branch, Encoded, ExistsVarProp, ForallVarProp, GuaranteesProp, NamedPred, encode_for,
@@ -153,7 +154,7 @@ fn check_symbolic_here(
     no_cache: bool,
     cache_dir: Option<&Path>,
 ) -> SymbolicReport {
-    let started = Instant::now();
+    let started = Started::now();
     let enc = match encode_for(program, options.solver) {
         Ok(e) => e,
         Err(err) => {
@@ -890,6 +891,7 @@ impl InductiveDischarges {
         vc_cache: Option<&VcCache>,
         lemma_timeout: Duration,
     ) {
+        #[cfg(not(target_family = "wasm"))]
         use rayon::prelude::*;
 
         if enc.total_map_candidates.is_empty() {
@@ -929,7 +931,11 @@ impl InductiveDischarges {
             // 2. Preserved by every `next` branch (in parallel per branch).
             let step_extra = format!("(assert ({dom_fn} s_0))\n(assert (not ({dom_fn} s_1)))\n");
             let failed = std::sync::atomic::AtomicBool::new(false);
-            let preserved = branch_scripts.par_iter().enumerate().all(|(bi, b_script)| {
+            #[cfg(target_family = "wasm")]
+            let branches = branch_scripts.iter();
+            #[cfg(not(target_family = "wasm"))]
+            let branches = branch_scripts.par_iter();
+            let preserved = branches.enumerate().all(|(bi, b_script)| {
                 if failed.load(std::sync::atomic::Ordering::Relaxed) {
                     return false;
                 }
@@ -1160,6 +1166,7 @@ impl InductiveDischarges {
         vc_cache: Option<&VcCache>,
         lemma_timeout: Duration,
     ) {
+        #[cfg(not(target_family = "wasm"))]
         use rayon::prelude::*;
 
         // Build shared pre-state script `s_0`: `typeok(s_0) /\ dom_f*(s_0) /\ state_constraints(s_0) /\ invs(s_0)`.
@@ -1200,7 +1207,11 @@ impl InductiveDischarges {
             // Run uncached branches in parallel with rayon, using an atomic abort flag so a
             // non-inductive invariant stops sibling branches promptly.
             let failed = std::sync::atomic::AtomicBool::new(false);
-            branch_scripts.par_iter().enumerate().all(|(bi, b_script)| {
+            #[cfg(target_family = "wasm")]
+            let branches = branch_scripts.iter();
+            #[cfg(not(target_family = "wasm"))]
+            let branches = branch_scripts.par_iter();
+            branches.enumerate().all(|(bi, b_script)| {
                 if failed.load(std::sync::atomic::Ordering::Relaxed) {
                     return false;
                 }
