@@ -72,6 +72,14 @@ Specs that `use` other files run in wasm when those modules are supplied via `op
 spec's `use`d files and compare the module's reports with the native build's on every model
 in `specs/`.
 
+## Distribution
+
+The [distribution decision](https://github.com/leostera/spock/issues/30) is to
+keep this package unpublished on npm and crates.io. The playground builds it
+from the matching Spock tag. For a Worker or a browser application, build the
+same tag as your CLI and copy the generated `pkg/` directory as a unit.
+The JavaScript loader, declarations and wasm binary are versioned together.
+
 ## Building
 
 `./build.sh` builds the module, its bindings and `spock.js` into `pkg/`. It needs the
