@@ -6125,6 +6125,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         }
     }
 
+    fn signed_bv_to_int(&mut self, bits: &str, width: u32) -> String {
+        let modulus = 1u128 << width;
+        let sign = width - 1;
+        let v = self.enc.fresh("bvi");
+        format!(
+            "(let (({v} {bits})) (ite (= ((_ extract {sign} {sign}) {v}) (_ bv1 1)) (- (bv2nat {v}) {modulus}) (bv2nat {v})))"
+        )
+    }
+
     fn encode_bitvec_op(
         &mut self,
         op: spock_ir::bitvec::BvOp,
@@ -6193,15 +6202,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         }
                         Ok(format!("(bv2nat {a})"))
                     }
-                    Signedness::Signed => {
-                        let two_w: u128 = 1u128 << w;
-                        let v = self.enc.fresh("bvi");
-                        Ok(format!(
-                            "(let (({v} {a})) (ite (= ((_ extract {} {}) {v}) (_ bv1 1)) (- (bv2nat {v}) {two_w}) (bv2nat {v})))",
-                            w - 1,
-                            w - 1,
-                        ))
-                    }
+                    Signedness::Signed => Ok(self.signed_bv_to_int(&a, w)),
                 }
             }
             BvOp::Not => Ok(format!("(bvnot {})", self.expr(&args[0])?)),
@@ -6812,8 +6813,29 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let (eb, sb) = fp_dims(ft)?;
                 Ok(format!("(_ -oo {eb} {sb})"))
             }
-            F::ToBits | F::FromBits(_) | F::ToInt => Err(EncodeError::new(
-                "SMT does not support float bit-reinterpretation or float-to-Int truncation yet",
+            F::ToInt => {
+                let Type::Float(ft) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
+                let a = self.expr(&args[0])?;
+                let v = self.enc.fresh("f");
+                self.emit_eval_check(
+                    "cannot convert non-finite float to Int",
+                    format!("(let (({v} {a})) (not (or (fp.isNaN {v}) (fp.isInfinite {v}))))"),
+                );
+                // Every finite f16 fits. At either endpoint f32 and f64 have no
+                // fractional bits, so testing [-2^63, 2^63) before RTZ is exact.
+                if ft != FT::F16 {
+                    let min = smt_float(spock_ir::float::FloatVal::from_i64(ft, i64::MIN));
+                    self.emit_eval_check(
+                        "float does not fit in Int",
+                        format!(
+                            "(let (({v} {a})) (and (fp.geq {v} {min}) (fp.lt {v} (fp.neg {min}))))"
+                        ),
+                    );
+                }
+                Ok(self.signed_bv_to_int(&format!("((_ fp.to_sbv 64) RTZ {a})"), 64))
+            }
+            F::ToBits | F::FromBits(_) => Err(EncodeError::new(
+                "SMT does not support float bit-reinterpretation yet",
                 Some(span),
             )),
         }

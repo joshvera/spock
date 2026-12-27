@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::cdcl::{Lit, Var};
 use crate::native::adt::{AdtLemma, AdtTheory};
 use crate::native::arrays::{ArrayLemma, ArrayTheory};
-use crate::native::ast::{BvCmpOp, Sort, SortId, Term, TermArena, TermId};
+use crate::native::ast::{BvCmpOp, RoundingMode, Sort, SortId, Term, TermArena, TermId};
 use crate::native::bv::{BvBlaster, BvSink};
 use crate::native::euf::{EufSolver, FuncTag, NodeId};
 use crate::native::lia::{ArithCheck, ArithVar, LiaSolver};
@@ -500,6 +500,11 @@ impl CombinedTheory {
             }
             Term::BvConst { .. } | Term::FpConst { .. } | Term::RoundingModeConst(_) => {
                 self.euf.ensure_node(term, true)
+            }
+            Term::FpToBv { rm: RoundingMode::Rtz, signed: true, width: 64, arg } => {
+                // Even out of range the result is a function of the input.
+                let arg_node = self.register_term(arg, sink);
+                self.euf.ensure_app(term, FuncTag::Other(23), vec![arg_node])
             }
             Term::BvToNat(_) => {
                 let n = self.euf.ensure_node(term, false);
@@ -1530,6 +1535,29 @@ impl CombinedTheory {
                         out
                     }
                 }
+            }
+            Term::FpToBv { rm: RoundingMode::Rtz, signed: true, width: 64, arg }
+                if matches!(
+                    self.arena.sort(self.arena.term_sort(arg)),
+                    Sort::FloatingPoint { eb: 5, sb: 11 }
+                        | Sort::FloatingPoint { eb: 8, sb: 24 }
+                        | Sort::FloatingPoint { eb: 11, sb: 53 }
+                ) =>
+            {
+                let Sort::FloatingPoint { eb, sb } = *self.arena.sort(self.arena.term_sort(arg))
+                else {
+                    unreachable!()
+                };
+                let bits = self.blast_bv(arg, sink);
+                let mut adapter = BvSinkAdapter { sink, max_var: 0 };
+                let out =
+                    crate::native::fp::blast_fp_to_i64(&bits, eb, sb, self.true_lit, &mut adapter);
+                if adapter.max_var > 0 {
+                    self.ensure_hook_slot(adapter.max_var);
+                }
+                self.bv.bits.insert(term, out.clone());
+                self.register_term(term, sink);
+                return out;
             }
             Term::FpToBv { .. } => {
                 self.note_unsupported("fp.to_bv");
