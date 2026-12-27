@@ -82,6 +82,51 @@ Inv == x = 0 \/ IsFiniteSet(ARG)
 }
 
 #[test]
+fn collection_operators_keep_their_tla_domains() {
+    // sTLA+ KeptFunction, KeptParts02, KeptSeen and KeptOrder_M6.
+    // Spock offers len() on all three containers. TLC distinguishes them.
+    let tla = r#"
+---- MODULE Domains ----
+EXTENDS Naturals, Sequences, FiniteSets
+VARIABLES x, f, s
+Size(arg) == IF arg = {1,2} THEN 2 ELSE 0
+Init == x = 0 /\ f = [i \in 1..2 |-> i] /\ s = {1,2}
+Next == x' = 1 - x /\ f' = f /\ s' = s
+Inv == x = 0 \/ (PRED)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrate = |pred: &str, cfg: &str| {
+            migrate_str(&tla.replace("PRED", pred), Some(cfg), &options).unwrap()
+        };
+        for pred in [
+            "IsFiniteSet(f)",
+            r"LET g == [i \in 1..3 |-> i] IN g[1] = 1 /\ IsFiniteSet(g)",
+            "Len(s) = 2",
+            "Cardinality(f) = 2",
+            r"Cardinality([i \in 1..2 |-> i]) = 2",
+        ] {
+            let m = migrate(pred, cfg);
+            assert!(!m.typecheck_errors.is_empty(), "{pred}: {}", m.code);
+        }
+        let check = |pred: &str, cfg: &str| {
+            let m = migrate(pred, cfg);
+            assert!(m.typecheck_errors.is_empty(), "{pred}: {:?}", m.typecheck_errors);
+            check_migrated("domains.spock", &m.code).outcome
+        };
+        assert_eq!(check("IsFiniteSet(s) /\\ Cardinality(s) = 2", cfg), Outcome::Ok);
+        assert_eq!(check(r"Len([i \in {1,2} |-> i]) = 2", cfg), Outcome::Ok);
+        assert!(matches!(check(r"Len([i \in {1,3} |-> i]) = 2", cfg), Outcome::Error { .. }));
+        assert_eq!(check(r"Len(<<>>) = 0 /\ Cardinality({}) = 0", cfg), Outcome::Ok);
+        assert_eq!(check(r"Cardinality([Nat -> {}]) = 0", cfg), Outcome::Ok);
+        let overridden = format!("{cfg}CONSTANT Len <- Size\n");
+        assert_eq!(check("Len(s) = 2", &overridden), Outcome::Ok);
+    }
+}
+
+#[test]
 fn fairness_projects_both_enabled_and_taken_steps() {
     // Next flips x but cannot change y. Fairness on y alone cannot
     // exclude the infinite initial stutter. Compare FuzzTLA irontla-038-v10.

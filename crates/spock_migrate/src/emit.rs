@@ -8209,6 +8209,11 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::BoolSet => Some(finite.to_string()),
             ExprKind::SetLit(xs) if xs.is_empty() => Some("true".into()),
+            // TLC can keep a function unevaluated. IsFiniteSet then raises
+            // an error even when the materialized map would have a length.
+            ExprKind::Ident(_) if !matches!(self.guess_expr_ty(set, scope), Some(Ty::Set(_))) => {
+                None
+            }
             // Evaluate the concrete operand even if its result must be
             // finite. For example, {1 \div x} can raise a demanded error.
             ExprKind::Ident(_) | ExprKind::SetLit(_) | ExprKind::Infix(InfixOp::Range, _, _) => {
@@ -8296,13 +8301,13 @@ impl<'a> Emitter<'a> {
                 return format!("({})", self.emit_expr(&inlined, scope, expected));
             }
             match fname.as_str() {
-                "IsFiniteSet" if args.len() == 1 => {
+                "IsFiniteSet" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                     if let Some(test) = self.emit_set_test(&args[0], scope, SetTest::Finite, 0) {
                         return test;
                     }
-                    self.unsupported_errors
-                        .push("cannot establish finiteness for this IsFiniteSet argument".into());
-                    return "false".into();
+                    return self.unresolved_expr(
+                        "cannot establish finiteness for this IsFiniteSet argument".into(),
+                    );
                 }
                 "\\intersect" | "\\cap" if args.len() == 2 => {
                     let a = self.emit_set_value(&args[0], scope);
@@ -8493,7 +8498,17 @@ impl<'a> Emitter<'a> {
                         .clone();
                     return format!("{helper}({r}.node, {r}.edge)");
                 }
-                "Cardinality" if args.len() == 1 => {
+                "Cardinality" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                    if self.known_empty_set(&args[0]) == Some(true) {
+                        return "0".into();
+                    }
+                    if matches!(
+                        self.guess_expr_ty(&args[0], scope),
+                        Some(Ty::Map(_, _) | Ty::Seq(_) | Ty::Tuple(_) | Ty::Str)
+                    ) || matches!(args[0].kind, ExprKind::FuncLit { .. } | ExprKind::Str(_))
+                    {
+                        return self.unresolved_expr("Cardinality requires a set".into());
+                    }
                     let s = self.emit_expr(&args[0], scope, None);
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
@@ -8775,7 +8790,25 @@ impl<'a> Emitter<'a> {
                         "{{{k} -> if {k} == {e} {{ {br}[{k}] - 1 }} else {{ {br}[{k}] }} for {k} in {{{k2} for {k2} in {br}.keys() if {k2} != {e} || {br}[{k2}] > 1}}}}"
                     );
                 }
-                "Len" if args.len() == 1 => {
+                "Len" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                    if matches!(&args[0].kind, ExprKind::TupleLit(xs) if xs.is_empty()) {
+                        return "0".into();
+                    }
+                    let ty = self.guess_expr_ty(&args[0], scope);
+                    if matches!(ty, Some(Ty::Set(_))) || matches!(args[0].kind, ExprKind::SetLit(_))
+                    {
+                        return self.unresolved_expr("Len requires a sequence".into());
+                    }
+                    // A TLA+ function is a sequence exactly on 1..n. Check
+                    // its actual keys once, only when this call is demanded.
+                    if matches!(ty, Some(Ty::Map(_, _)))
+                        || matches!(args[0].kind, ExprKind::FuncLit { .. })
+                    {
+                        let f = self.emit_expr(&args[0], scope, None);
+                        return format!(
+                            "({{ let _f = {f}; choose _n in {{_f.len()}} {{ _f.keys() == (1..=_n) }} }})"
+                        );
+                    }
                     let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
                     let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
                     let s = self.emit_expr(&args[0], scope, exp);
