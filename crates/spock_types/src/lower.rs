@@ -42,6 +42,7 @@ fn step_predicate(span: Span, around: Around) -> R<()> {
 
 mod bitvec;
 mod branching;
+mod clauses;
 mod defunc;
 mod generics;
 mod ghost;
@@ -1101,13 +1102,14 @@ impl<'a> Lowerer<'a> {
             });
             return Err(errors);
         }
+        let clauses = self.where_clauses().map_err(one)?;
         if self.model.is_some() {
-            self.in_unit(0, |this| this.lower_model()).map_err(one)?;
-            if !self.pending_mono_bodies.is_empty() {
-                let more = self.drain_pending_mono_bodies();
-                if !more.is_empty() {
-                    return Err(more);
-                }
+            self.in_unit(0, |this| this.lower_model(&clauses)).map_err(one)?;
+        }
+        if !self.pending_mono_bodies.is_empty() {
+            let more = self.drain_pending_mono_bodies();
+            if !more.is_empty() {
+                return Err(more);
             }
         }
         self.finalize_fn_types();
@@ -6735,7 +6737,7 @@ impl<'a> Lowerer<'a> {
         Ok(fairness)
     }
 
-    fn lower_model(&mut self) -> R<()> {
+    fn lower_model(&mut self, clauses: &[(TypeId, FnId)]) -> R<()> {
         let (model_name, model_span, entries) = {
             let model = self.require_model()?;
             (model.name, model.span, model.entries.clone())
@@ -6865,7 +6867,8 @@ impl<'a> Lowerer<'a> {
             }
             Ok(ids)
         };
-        m.invariants = predicates(self, "invariants", 1)?;
+        m.invariants = self.state_clauses(clauses)?;
+        m.invariants.extend(predicates(self, "invariants", 1)?);
         m.inductive = predicates(self, "inductive", 1)?;
         m.constraints = predicates(self, "constraints", 1)?;
         m.step_properties = predicates(self, "step_properties", 2)?;

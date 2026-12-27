@@ -28,9 +28,9 @@ building a proof assistant:
 
 Implementation status: step 2 is implemented: `spock prove`, `spock check --symbolic`,
 abstract types and constants in proof models, `inductive = [..]`, CTIs, vacuity checks and
-CTI triage. Steps 1 and 3 remain proposals: there is no `where`, `requires`, `ensures`,
-contract outcome or `spock export --lean`, and the sections below that describe them are
-not a description of the checker. Suite selection, `expect` grading, exit codes and proof
+CTI triage. Step 1 supports `where` on the model state and its fields as described below.
+General type refinements, function contracts, a dedicated contract outcome and step 3
+remain proposals. Suite selection, `expect` grading, exit codes and proof
 progress follow [RFD0021](RFD0021-unified-suites-and-proof-progress.md), and `Nat` follows
 [RFD0018](RFD0018-natural-numbers.md); both are on main and unreleased.
 
@@ -95,8 +95,32 @@ rewrites. The user writes only the inductive invariant.
 
 ### 1. Type refinements and function contracts
 
-Attach a predicate to a type or field with `where`, and preconditions/postconditions to
-pure functions with `requires` and `ensures`:
+#### Supported state predicates
+
+A state field can name its own value in a Boolean predicate. A predicate after the
+closing brace can refer to the entire state through `self`.
+
+```rust
+struct State {
+    balance: Int where balance >= 0,
+    limit: Int,
+} where self.balance <= self.limit
+```
+
+The front end adds named invariants `where State.balance` and `where State` before
+explicit invariants. The checker tests them on initial and successor states, including
+a state excluded by a constraint. A violation reports the offending state and exits
+with code 12. Both `spock check --symbolic` and `spock prove` check the same predicates.
+An explicit `inductive` list must imply these invariants too.
+
+For now only the selected model's non-generic state struct can declare these clauses.
+A refined state cannot appear inside a constant or one of its own fields. The front
+end rejects other placements. There are no checks on intermediate helper values.
+The word `where` remains available as an identifier outside these clauses.
+
+#### Proposed extensions
+
+The rest of this section proposes refinements on type aliases and contracts on functions.
 
 ```rust
 const N: Int;
