@@ -303,6 +303,15 @@ pub fn check_with_options(
             "a generated-state limit requires the CPU engine",
         )));
     }
+    // Only Metal samples the process budget after seeding. A successful
+    // seed alone cannot enforce the budget for the rest of the search.
+    let checks_memory =
+        cfg!(target_os = "macos") && matches!(backend, Backend::Auto | Backend::Metal);
+    if options.max_memory_bytes.is_some() && !checks_memory {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "a memory limit requires the CPU engine or Metal",
+        )));
+    }
     if let Err(why) = lower::bitvec_eligibility(program) {
         return Ok(GpuCheckResult::Ineligible(why));
     }

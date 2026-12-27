@@ -3569,3 +3569,16 @@ model budget { init = State::init; next = State::step; deadlock = false; }
         matches!(report.outcome, Outcome::Error {ref message,..} if message.contains("generated states"))
     );
 }
+
+#[test]
+fn explicit_memory_budget_requires_a_backend_that_enforces_it() {
+    let program = load_spec("hour_clock.spock", Some("hc"));
+    let options = Options { max_memory_bytes: Some(1), ..Options::exact() };
+    for backend in [Backend::PackedCpu, Backend::Cuda, Backend::Auto] {
+        if backend == Backend::Auto && cfg!(target_os = "macos") {
+            continue;
+        }
+        let result = gpu_check(&program, &options, backend).unwrap();
+        assert!(matches!(result, GpuCheckResult::Ineligible(_)), "{backend:?}");
+    }
+}
