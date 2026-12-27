@@ -14,8 +14,10 @@ use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     io::Write,
     mem,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
+    sync::OnceLock,
     time::Instant,
 };
 
@@ -486,34 +488,45 @@ impl Drop for CudaMod<'_> {
     }
 }
 
-fn find_clang() -> Option<&'static str> {
-    [
-        "clang++",
-        "/home/linuxbrew/.linuxbrew/bin/clang++",
-        "/usr/bin/clang++",
-        "/usr/local/bin/clang++",
-    ]
-    .into_iter()
-    .find(|&cand| {
-        Command::new(cand)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
+// Resolve the executable itself: metadata("clang++") inspects the working
+// directory, not the PATH entry that actually compiled a cached module.
+fn find_clang() -> Option<&'static Path> {
+    static CLANG: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CLANG
+        .get_or_init(|| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            std::env::split_paths(&path)
+                .chain(
+                    ["/home/linuxbrew/.linuxbrew/bin", "/usr/bin", "/usr/local/bin"]
+                        .map(PathBuf::from),
+                )
+                .filter_map(|dir| std::path::absolute(dir.join("clang++")).ok())
+                .find(|cand| {
+                    cand.is_file()
+                        && Command::new(cand)
+                            .arg("--version")
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success())
+                })
+        })
+        .as_deref()
 }
 
-fn ptx_cache_dir() -> Option<std::path::PathBuf> {
+fn ptx_cache_dir() -> Option<PathBuf> {
     if std::env::var_os("SPOCK_CUDA_NO_CACHE").is_some() {
         return None;
     }
+    if let Some(root) = std::env::var_os("SPOCK_CACHE_DIR").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(root).join("cuda-ptx"));
+    }
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
-        return Some(std::path::PathBuf::from(xdg).join("spock").join("cuda-ptx"));
+        return Some(PathBuf::from(xdg).join("spock").join("cuda-ptx"));
     }
     std::env::var_os("HOME")
         .filter(|s| !s.is_empty())
-        .map(|h| std::path::PathBuf::from(h).join(".cache").join("spock").join("cuda-ptx"))
+        .map(|h| PathBuf::from(h).join(".cache").join("spock").join("cuda-ptx"))
 }
 
 /// Minimal pure-Rust SHA-256 for collision-free PTX cache keys (zero extra crate deps).
@@ -620,13 +633,15 @@ fn compile_cuda_to_ptx(
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
+                    .map(|d| d.as_nanos())
                     .unwrap_or(0);
-                format!("{}:{}:{mt}", clang, m.len())
+                format!("{}:{mt}", m.len())
             })
-            .unwrap_or_else(|| clang.to_owned());
+            .unwrap_or_default();
         let key = sha256_hex(&[
-            b"spock-ptx-v1\0",
+            b"spock-ptx-v2\0",
+            clang.as_os_str().as_encoded_bytes(),
+            b"\0",
             arch.as_bytes(),
             b"\0",
             opt_flag.as_bytes(),
@@ -663,7 +678,7 @@ fn compile_cuda_to_ptx(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn {clang}: {e}"))?;
+        .map_err(|e| format!("failed to spawn {}: {e}", clang.display()))?;
 
     let src_owned = src.to_owned();
     if let Some(mut stdin) = child.stdin.take() {
@@ -703,7 +718,7 @@ fn compile_cuda_to_ptx(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("failed waiting on {clang}: {e}"));
+                return Err(format!("failed waiting on {}: {e}", clang.display()));
             }
         }
     };
@@ -740,38 +755,44 @@ fn compile_and_load<'a>(
     if budget.is_zero() {
         return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
     }
-    let t_clang = Instant::now();
+    let start = Instant::now();
+    let deadline = start + *budget;
     let (ptx, cache_path, from_cache) =
-        compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, t_clang + *budget, true)?;
-    let clang_dur = t_clang.elapsed();
-    let clang_ms = clang_dur.as_secs_f64() * 1000.0;
-    *budget = budget.saturating_sub(clang_dur);
-    if !from_cache && budget.is_zero() {
+        compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline, true)?;
+    let mut clang_dur = start.elapsed();
+    if Instant::now() >= deadline {
         return Err(format!(
             "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget before ptxas"
         ));
     }
-    let t_ptxas = Instant::now();
     let (module, ptx_len) = match ctx.load_ptx(&ptx) {
         Ok(m) => (m, ptx.len()),
         Err(_) if from_cache => {
             if let Some(ref path) = cache_path {
                 let _ = std::fs::remove_file(path);
             }
-            if budget.is_zero() {
+            let retry = Instant::now();
+            if retry >= deadline {
                 return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
             }
-            let t_retry = Instant::now();
             let (fresh_ptx, _, _) =
-                compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, t_retry + *budget, false)?;
-            *budget = budget.saturating_sub(t_retry.elapsed());
+                compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline, false)?;
+            clang_dur += retry.elapsed();
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget before ptxas"
+                ));
+            }
             (ctx.load_ptx(&fresh_ptx)?, fresh_ptx.len())
         }
         Err(e) => return Err(e),
     };
-    let ptxas_dur = t_ptxas.elapsed();
-    let ptxas_ms = ptxas_dur.as_secs_f64() * 1000.0;
-    *budget = budget.saturating_sub(ptxas_dur);
+    // A failed load and a fresh compile share one deadline. Debit the
+    // elapsed interval once, including the retry in the clang timing only.
+    let elapsed = start.elapsed();
+    *budget = budget.saturating_sub(elapsed);
+    let clang_ms = clang_dur.as_secs_f64() * 1000.0;
+    let ptxas_ms = elapsed.saturating_sub(clang_dur).as_secs_f64() * 1000.0;
     Ok((module, clang_ms, ptxas_ms, ptx_len))
 }
 
