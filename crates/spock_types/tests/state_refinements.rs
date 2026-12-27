@@ -119,3 +119,20 @@ fn an_imported_alias_keeps_its_module_and_guards_each_use() {
         p.model.invariants.iter().map(|f| p.fns[f.index()].name.as_str()).collect::<Vec<_>>();
     assert_eq!(names, ["where State.x (sizes::Small)", "where State.y (sizes::Small)"]);
 }
+
+#[test]
+fn assumptions_alone_cannot_check_state_refinements() {
+    let model = "fn yes() -> Bool { true }\nmodel m { assumptions = [yes]; }";
+    for (declaration, check) in [
+        ("struct State { x: Int } where false", "where State"),
+        ("struct State { x: Int where x > 0 }", "where State.x"),
+        ("type Small = Int where self <= 1;\nstruct State { x: Small }", "where State.x (Small)"),
+    ] {
+        rejects(&format!("{declaration}\n{model}"), &format!("`{check}` would check nothing"));
+    }
+
+    let source = format!("struct State {{ x: Int }}\n{model}");
+    let p = load("model.spock", &source, None).unwrap();
+    assert_eq!(p.model.assumptions.len(), 1);
+    assert!(p.model.invariants.is_empty());
+}

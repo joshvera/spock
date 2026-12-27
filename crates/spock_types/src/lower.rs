@@ -6937,6 +6937,16 @@ impl<'a> Lowerer<'a> {
             Ok(ids)
         };
         m.invariants = self.state_clauses(clauses)?;
+        if no_states && let Some(check) = m.invariants.first() {
+            return err(
+                model_name.span,
+                format!(
+                    "model {} has no states without init and next, so `{}` would check nothing",
+                    m.name,
+                    self.program.fns[check.index()].name
+                ),
+            );
+        }
         m.invariants.extend(predicates(self, "invariants", 1)?);
         m.inductive = predicates(self, "inductive", 1)?;
         m.constraints = predicates(self, "constraints", 1)?;
