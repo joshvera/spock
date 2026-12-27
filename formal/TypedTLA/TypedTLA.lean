@@ -31,6 +31,7 @@ import TypedTLA.GpuLowering
 import TypedTLA.TypeDirectedOpts
 import TypedTLA.TemporalOps
 import TypedTLA.TemporalContracts
+import TypedTLA.TemporalAdequacy
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -426,3 +427,7 @@ the dependencies of selected results. `Audit.lean` checks every declaration.
 #print axioms TypedTLA.whilePlus_progress_counterexample
 #print axioms TypedTLA.vacuity_requires_definedness
 #print axioms TypedTLA.projected_fairness_counterexample
+#print axioms TypedTLA.guarantees_model_agreement_insufficient
+#print axioms TypedTLA.hidden_step_required
+#print axioms TypedTLA.StepTNBA.mixed_cycle_counterexample
+#print axioms TypedTLA.projected_weak_initial_bits
