@@ -384,6 +384,34 @@ INVARIANT TypeOK
 }
 
 #[test]
+fn leads_to_accepts_temporal_formulas_on_either_side() {
+    // FuzzTLA irontla-005. Fair toggling always returns to zero,
+    // but there is no suffix on which it stays zero.
+    let tla = r#"
+---- MODULE Leads ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Return == <>(x = 1) ~> (x = 0)
+Settle == (x = 1) ~> [](x = 0)
+====
+"#;
+    for optimize in [true, false] {
+        let check = |property: &str| {
+            let cfg = format!("SPECIFICATION Spec\nPROPERTY {property}\n");
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(tla, Some(&cfg), &options).unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{:?}", migrated.typecheck_errors);
+            check_migrated("leads.spock", &migrated.code).outcome
+        };
+        assert_eq!(check("Return"), Outcome::Ok);
+        assert!(matches!(check("Settle"), Outcome::TemporalViolated { .. }));
+    }
+}
+
+#[test]
 fn while_plus_requires_progress_on_the_actual_behavior() {
     // Every finite false prefix can be extended to satisfy <>x, but Next
     // keeps x false. Specifying Systems §16.2.4 also requires E => M.

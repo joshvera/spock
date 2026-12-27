@@ -2287,8 +2287,8 @@ impl<'a> Emitter<'a> {
     fn emit_temporal_expr_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
         match &expr.kind {
             ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
-                let lhs = self.emit_state_pred_arg_in(a, tscope);
-                let rhs = self.emit_state_pred_arg_in(b, tscope);
+                let lhs = self.emit_temporal_arg_in(a, tscope);
+                let rhs = self.emit_temporal_arg_in(b, tscope);
                 format!("leads_to({lhs}, {rhs})")
             }
             ExprKind::Infix(InfixOp::Guarantees, a, b) => self.emit_while_plus(a, b, tscope, None),
