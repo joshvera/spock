@@ -11,6 +11,40 @@ fn check_migrated(name: &str, code: &str) -> spock_engine::Report {
 }
 
 #[test]
+fn prime_reaches_free_state_variables_inside_a_function_constructor() {
+    // FuzzTLA manyan-018. Reading the old x instead of x' creates a
+    // third reachable state and reverses both invariant verdicts.
+    let tla = r#"
+---- MODULE PrimeProbe ----
+EXTENDS Integers
+VARIABLES x, y
+G == [t \in {1} |-> x]
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ y' = G'[1]
+Spec == Init /\ [][Next]_<<x, y>>
+Together == y = x
+NeverBoth == x = 0 \/ y = 0
+====
+"#;
+    for optimize in [true, false] {
+        let check = |inv: &str| {
+            let cfg = format!("SPECIFICATION Spec\nINVARIANT {inv}\n");
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(tla, Some(&cfg), &options).unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{:?}", migrated.typecheck_errors);
+            check_migrated("prime_probe.spock", &migrated.code)
+        };
+        let together = check("Together");
+        assert_eq!(together.outcome, Outcome::Ok);
+        assert_eq!(together.distinct, 2);
+        assert!(matches!(
+            check("NeverBoth").outcome,
+            Outcome::InvariantViolated { trace, .. } if trace.len() == 2
+        ));
+    }
+}
+
+#[test]
 fn issue_87_range_cup_singleton_does_not_drop_extra_value() {
     // Reproducer #87 (Fork.tla): `Seats == 0..(Count - 1)`, `owner \in Seats \cup {Count}`,
     // `Init == owner = Count`. Typing `owner: Seats` drops `{Count}` and triggers a spurious

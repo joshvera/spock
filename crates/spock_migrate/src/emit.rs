@@ -10855,78 +10855,20 @@ fn safe_atom_name(name: &str) -> String {
     }
 }
 
+/// Read free state variables in a primed expression from the successor.
+/// Reuse the capture-avoiding traversal for inlining so nested function
+/// constructors and comprehensions retain their binders.
 fn prime_state_vars(expr: &Expr, var_set: &HashSet<&str>) -> Expr {
-    match &expr.kind {
-        ExprKind::Ident(n) if var_set.contains(n.as_str()) => {
-            Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(expr.clone())), expr.span)
-        }
-        ExprKind::Prefix(op, e) => {
-            Expr::new(ExprKind::Prefix(*op, Box::new(prime_state_vars(e, var_set))), expr.span)
-        }
-        ExprKind::Infix(op, a, b) => Expr::new(
-            ExprKind::Infix(
-                op.clone(),
-                Box::new(prime_state_vars(a, var_set)),
-                Box::new(prime_state_vars(b, var_set)),
-            ),
-            expr.span,
-        ),
-        ExprKind::ConjList(xs) => Expr::new(
-            ExprKind::ConjList(xs.iter().map(|x| prime_state_vars(x, var_set)).collect()),
-            expr.span,
-        ),
-        ExprKind::DisjList(xs) => Expr::new(
-            ExprKind::DisjList(xs.iter().map(|x| prime_state_vars(x, var_set)).collect()),
-            expr.span,
-        ),
-        ExprKind::SetLit(xs) => Expr::new(
-            ExprKind::SetLit(xs.iter().map(|x| prime_state_vars(x, var_set)).collect()),
-            expr.span,
-        ),
-        ExprKind::TupleLit(xs) => Expr::new(
-            ExprKind::TupleLit(xs.iter().map(|x| prime_state_vars(x, var_set)).collect()),
-            expr.span,
-        ),
-        ExprKind::Apply { callee, args } => Expr::new(
-            ExprKind::Apply {
-                callee: Box::new(prime_state_vars(callee, var_set)),
-                args: args.iter().map(|a| prime_state_vars(a, var_set)).collect(),
-            },
-            expr.span,
-        ),
-        ExprKind::FuncApply { base, args } => Expr::new(
-            ExprKind::FuncApply {
-                base: Box::new(prime_state_vars(base, var_set)),
-                args: args.iter().map(|a| prime_state_vars(a, var_set)).collect(),
-            },
-            expr.span,
-        ),
-        ExprKind::FieldAccess(base, f) => Expr::new(
-            ExprKind::FieldAccess(Box::new(prime_state_vars(base, var_set)), f.clone()),
-            expr.span,
-        ),
-        ExprKind::Quant { kind, bounds, body } => Expr::new(
-            ExprKind::Quant {
-                kind: *kind,
-                bounds: bounds
-                    .iter()
-                    .map(|b| QuantBound {
-                        pats: b.pats.clone(),
-                        domain: prime_state_vars(&b.domain, var_set),
-                    })
-                    .collect(),
-                body: Box::new(prime_state_vars(body, var_set)),
-            },
-            expr.span,
-        ),
-        ExprKind::If { cond, then_br, else_br } => Expr::new(
-            ExprKind::If {
-                cond: Box::new(prime_state_vars(cond, var_set)),
-                then_br: Box::new(prime_state_vars(then_br, var_set)),
-                else_br: Box::new(prime_state_vars(else_br, var_set)),
-            },
-            expr.span,
-        ),
-        _ => expr.clone(),
-    }
+    let mut free = HashSet::new();
+    free_idents(expr, &mut free);
+    let bindings = free
+        .into_iter()
+        .filter(|name| var_set.contains(name.as_str()))
+        .map(|name| {
+            let var = Expr::new(ExprKind::Ident(name.clone()), expr.span);
+            let prime = ExprKind::Postfix(PostfixOp::Prime, Box::new(var));
+            (name, Expr::new(prime, expr.span))
+        })
+        .collect();
+    subst_expr(expr, &bindings)
 }
