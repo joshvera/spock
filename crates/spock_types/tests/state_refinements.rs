@@ -64,3 +64,58 @@ fn an_imported_predicate_resolves_names_in_its_declaring_module() {
     assert_eq!(check.name, "where counter::State");
     assert_eq!(p.files[check.span.file as usize], "spec/counter.spock");
 }
+
+#[test]
+fn an_alias_checks_each_use_and_keeps_its_own_field_predicate() {
+    let source =
+        format!("type Pos = Int where self > 0;\n{}", MODEL.replace("where: Int", "where: Pos"));
+    let formatted = spock_syntax::format(&source).unwrap();
+    assert_eq!(spock_syntax::format(&formatted).unwrap(), formatted);
+    let p = load("model.spock", &formatted, None).unwrap();
+    let names =
+        p.model.invariants.iter().map(|f| p.fns[f.index()].name.as_str()).collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["where State.where (Pos)", "where State.where", "where State", "State::where"]
+    );
+}
+
+#[test]
+fn ordinary_type_expansion_cannot_erase_an_alias_predicate() {
+    let alias = "type Pos = Int where self > 0;";
+    for unsupported in [
+        "type Alias = Pos;",
+        "const ZERO: Pos = 0;",
+        "type Payload = | Value { x: Pos };",
+        "fn identity(x: Pos) -> Int { x }",
+        "type More = Map<Pos, Int>;",
+        "type More = Seq<Pos>;",
+        "type More = Option<Pos>;",
+        "type More = (Bool, Pos);",
+    ] {
+        rejects(&format!("{alias}\n{unsupported}\n{MODEL}"), "direct type of a state field");
+    }
+    rejects(&format!("type Bad = Int where self + 1;\n{MODEL}"), "Bool");
+    rejects(&format!("type All<T> = Set<T> where true;\n{MODEL}"), "generic aliases");
+}
+
+#[test]
+fn an_imported_alias_keeps_its_module_and_guards_each_use() {
+    struct Files;
+    impl spock_types::Files for Files {
+        fn read(&self, _: &str) -> Result<String, String> {
+            Ok("const LIMIT: Int = 3; type Small = Int where self < LIMIT;".into())
+        }
+    }
+    let source = "use sizes;
+        struct State { x: sizes::Small, y: sizes::Small }
+        impl State {
+            action init() -> State { State { x: 1, y: 2 } }
+            action next(self) -> State { self }
+        }
+        model m { init = State::init; next = State::next; }";
+    let p = spock_types::load_all_with("spec/main.spock", source, None, &Files).unwrap();
+    let names =
+        p.model.invariants.iter().map(|f| p.fns[f.index()].name.as_str()).collect::<Vec<_>>();
+    assert_eq!(names, ["where State.x (sizes::Small)", "where State.y (sizes::Small)"]);
+}

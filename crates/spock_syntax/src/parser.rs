@@ -611,6 +611,7 @@ impl Parser {
                 name,
                 type_params,
                 def: TypeDef::Atoms,
+                where_clause: None,
                 span: start.to(self.prev_span()),
             });
         }
@@ -632,12 +633,20 @@ impl Parser {
                 name,
                 type_params,
                 def: TypeDef::Variant(ctors),
+                where_clause: None,
                 span: start.to(self.prev_span()),
             });
         }
         let ty = self.type_expr()?;
+        let where_clause = self.where_clause()?;
         let end = self.expect(Punct::Semi)?;
-        Ok(TypeItem { name, type_params, def: TypeDef::Alias(ty), span: start.to(end) })
+        Ok(TypeItem {
+            name,
+            type_params,
+            def: TypeDef::Alias(ty),
+            where_clause,
+            span: start.to(end),
+        })
     }
 
     fn ctor_decl(&mut self) -> Result<CtorDecl> {

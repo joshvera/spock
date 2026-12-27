@@ -186,6 +186,8 @@ pub struct TypeItem {
     pub name: Ident,
     pub type_params: Vec<Ident>,
     pub def: TypeDef,
+    /// A refinement on a type alias, checked on each direct state field of this type.
+    pub where_clause: Option<Expr>,
     pub span: Span,
 }
 

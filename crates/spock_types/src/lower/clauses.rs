@@ -1,7 +1,10 @@
 //! State refinements from RFD0009. A state predicate is a checked invariant, never a
 //! constraint or assumption. In particular a bad initial state cannot disappear.
 
-use super::{Ctx, Lowerer, R, err, make::Make};
+use super::{
+    Ctx, Lowerer, R, err,
+    make::{Frame, Make},
+};
 use spock_ir::{self as ir, ExprKind as K, FnId, Ty, Type, TypeDefKind, TypeId};
 use spock_syntax::{Diagnostic, Span, ast};
 use std::collections::HashSet;
@@ -10,7 +13,7 @@ impl Lowerer<'_> {
     /// Typecheck every clause in its declaring unit, even when checking a library without
     /// a model. These functions are internal, so a user method called `where` stays legal.
     pub(super) fn where_clauses(&mut self) -> R<Vec<(TypeId, FnId)>> {
-        let mut clauses = Vec::new();
+        let mut clauses = self.alias_clauses()?;
         for unit in 0..self.units.len() {
             self.in_unit(unit, |this| {
                 for item in &this.unit().file.items {
@@ -27,7 +30,13 @@ impl Lowerer<'_> {
                         let Type::Def(id) = *this.program.ty(ty) else {
                             return err(clause.span, "`where` needs a struct");
                         };
-                        let check = this.where_clause(ty, id, field, clause)?;
+                        let name = format!("where {}", this.program.def(id).name);
+                        let check = this.where_clause(
+                            ty,
+                            name,
+                            field.map(|(i, name)| (id, i, name)),
+                            clause,
+                        )?;
                         clauses.push((id, check));
                     }
                 }
@@ -37,11 +46,48 @@ impl Lowerer<'_> {
         Ok(clauses)
     }
 
+    pub(super) fn refined_base(&mut self, key: &str, base: &ast::TypeExpr, unit: usize) -> R<Ty> {
+        if let Some(&ty) = self.alias_tys.get(key) {
+            return Ok(ty);
+        }
+        let ty = self.in_unit(unit, |this| this.ty(base))?;
+        self.alias_tys.insert(key.to_owned(), ty);
+        Ok(ty)
+    }
+
+    /// Typecheck each predicate once at its definition. A projection per use identifies
+    /// which field failed, even when several fields share the same refined alias.
+    fn alias_clauses(&mut self) -> R<Vec<(TypeId, FnId)>> {
+        let mut clauses = Vec::new();
+        for alias in std::mem::take(&mut self.refined_aliases) {
+            let key = alias.key;
+            let ty = self.alias_tys[&key];
+            let check = self.in_unit(alias.unit, |this| {
+                this.where_clause(ty, format!("where {key}"), None, alias.clause)
+            })?;
+            let make = Make { bool_ty: self.bool_ty(), at: self.program.fns[check.index()].span };
+            for (owner, index) in alias.fields {
+                let state_ty = self.intern(Type::Def(owner));
+                let def = self.program.def(owner);
+                let TypeDefKind::Struct(fields) = &def.kind else { unreachable!("struct field") };
+                let field = &fields[index];
+                let name = format!("where {}.{} ({key})", def.name, field.name);
+                let mut frame = Frame::new(make);
+                let state = frame.add("self", state_ty);
+                let value = make.expr(K::Field(Box::new(frame.get(state)), index as u32), ty);
+                let body = make.bool(K::Call(check, vec![value]));
+                let projection = self.add_fn(make, name, 1, frame, body);
+                clauses.push((owner, projection));
+            }
+        }
+        Ok(clauses)
+    }
+
     fn where_clause(
         &mut self,
         ty: Ty,
-        id: TypeId,
-        field: Option<(usize, &ast::Ident)>,
+        mut name: String,
+        field: Option<(TypeId, usize, &ast::Ident)>,
         clause: &ast::Expr,
     ) -> R<FnId> {
         let make = Make { bool_ty: self.bool_ty(), at: self.sp(clause.span) };
@@ -50,10 +96,8 @@ impl Lowerer<'_> {
         body.has_self = true;
         body.param_count = 1;
         let receiver = body.bind("self", ty, clause.span);
-        let def = self.program.def(id);
-        let mut name = format!("where {}", def.name);
-        let binding = if let Some((index, field)) = field {
-            let TypeDefKind::Struct(fields) = &def.kind else {
+        let binding = if let Some((id, index, field)) = field {
+            let TypeDefKind::Struct(fields) = &self.program.def(id).kind else {
                 return err(clause.span, "`where` needs a struct field");
             };
             let field_ty = fields[index].ty;

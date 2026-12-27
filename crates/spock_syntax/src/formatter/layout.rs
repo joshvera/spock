@@ -499,7 +499,10 @@ impl<'a> Annotator<'a> {
     fn type_definition(&mut self, item: &'a crate::ast::TypeItem) -> Result<(), Diagnostic> {
         match &item.def {
             TypeDef::Atoms => {}
-            TypeDef::Alias(ty) => self.work.push(Visit::Type(ty)),
+            TypeDef::Alias(ty) => {
+                self.work.push(Visit::Type(ty));
+                self.work.extend(item.where_clause.iter().map(Visit::Expr));
+            }
             TypeDef::Variant(ctors) => {
                 self.variant_breaks(item, ctors);
                 for ctor in ctors {

@@ -72,3 +72,18 @@ fn explicit_inductive_and_constraints_cannot_hide_a_bad_successor() {
         "{outcome:?}"
     );
 }
+
+#[test]
+fn refined_aliases_check_all_direct_uses() {
+    let source = r#"
+type Small = Int where self <= 1;
+struct State { x: Small, y: Small }
+impl State {
+    action init() -> State { State { x: 0, y: 1 } }
+    action next(self) -> State { Self { ..self, y: self.y + 1 } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+    violation(source, "where State.y (Small)", 1);
+    violation(&source.replace("x: 0", "x: 2"), "where State.x (Small)", 0);
+}

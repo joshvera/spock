@@ -28,7 +28,7 @@ building a proof assistant:
 
 Implementation status: step 2 is implemented: `spock prove`, `spock check --symbolic`,
 abstract types and constants in proof models, `inductive = [..]`, CTIs, vacuity checks and
-CTI triage. Step 1 supports `where` on the model state and its fields as described below.
+CTI triage. Step 1 supports `where` on the model state, its fields and their direct aliases.
 General type refinements, function contracts, a dedicated contract outcome and step 3
 remain proposals. Suite selection, `expect` grading, exit codes and proof
 progress follow [RFD0021](RFD0021-unified-suites-and-proof-progress.md), and `Nat` follows
@@ -113,14 +113,21 @@ a state excluded by a constraint. A violation reports the offending state and ex
 with code 12. Both `spock check --symbolic` and `spock prove` check the same predicates.
 An explicit `inductive` list must imply these invariants too.
 
-For now only the selected model's non-generic state struct can declare these clauses.
-A refined state cannot appear inside a constant or one of its own fields. The front
-end rejects other placements. There are no checks on intermediate helper values.
+To reuse a predicate, declare an alias such as `type Positive = Int where self > 0;`
+and give each relevant state field the type `Positive`. Here `self` means the value
+of that field. Each use has a separate check. For example, the field `limit: Positive`
+gets the invariant `where State.limit (Positive)`.
+
+Only the selected model's non-generic state struct can have these fields. A refined
+state cannot appear inside a constant or one of its own fields. A refined alias
+must be the direct type of a state field. The front end rejects other uses such as
+`Seq<Positive>`, alias chains, generic parameters and constants. There are no checks
+on intermediate helper values.
 The word `where` remains available as an identifier outside these clauses.
 
 #### Proposed extensions
 
-The rest of this section proposes refinements on type aliases and contracts on functions.
+The rest of this section proposes general type refinements and contracts on functions.
 
 ```rust
 const N: Int;

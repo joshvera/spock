@@ -175,6 +175,7 @@ pub(crate) fn desugar<'a>(
                 name: ident(enum_name, info.span),
                 type_params: Vec::new(),
                 def: TypeDef::Variant(ctors),
+                where_clause: None,
                 span: info.span,
             }));
         }
