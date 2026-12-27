@@ -6964,12 +6964,14 @@ impl<'a> Emitter<'a> {
         to_snake(name)
     }
 
-    // A struct can represent more values than a named record set. In particular,
-    // two fields can share an enum but allow different subsets of its constructors.
+    // A struct or tagged enum can represent more values than a named record set, or union of
+    // them. In particular, two fields can share an enum but allow different subsets of its
+    // constructors, and two unions can share a type but take different variants of it.
     fn record_needs_explicit_domain(&self, name: &str) -> bool {
         matches!(
             (self.defs.get(name), self.env.set_def_types.get(name)),
-            (Some(def), Some(ty @ Ty::Struct(_))) if def.params.is_empty() && !def.is_recursive && matches!(def.body.kind, ExprKind::RecordSet(_))
+            (Some(def), Some(ty @ (Ty::Struct(_) | Ty::TaggedEnum(_)))) if def.params.is_empty() && !def.is_recursive
+                && self.resolve_record_set_arms(&def.body).is_some()
                 && !self.set_expr_exact_match_ty(&def.body, ty, None, 0)
         )
     }
@@ -6982,7 +6984,12 @@ impl<'a> Emitter<'a> {
             && let Some(&def) = self.defs.get(name.as_str())
             && let Some(ty) = self.env.set_def_types.get(name)
         {
-            return self.emit_expr(&def.body, scope, Some(&Ty::Set(Box::new(ty.clone()))));
+            let set = self.emit_expr(&def.body, scope, Some(&Ty::Set(Box::new(ty.clone()))));
+            // `|` binds more loosely than a method call or `&`, which the caller may add.
+            return match def.body.kind {
+                ExprKind::Infix(..) => format!("({set})"),
+                _ => set,
+            };
         }
         if let Some(Ty::Option(inner)) = self.guess_expr_ty(expr, scope)
             && let Ty::Sum(sn) = inner.as_ref()

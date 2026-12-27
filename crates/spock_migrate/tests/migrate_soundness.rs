@@ -873,3 +873,38 @@ fn a_fairness_can_name_what_nothing_else_does() {
     let empty = r"\A s \in {} : WF_vars(Do(s, s))";
     assert_peers_end_as_tlc(empty, "One", Tlc::Liveness);
 }
+
+#[test]
+fn a_sentinel_does_not_join_the_sets_in_a_union_of_record_sets() {
+    let model = r#"
+---- MODULE T ----
+EXTENDS FiniteSets
+VARIABLES owner, msgs
+Workers == {"w1", "w2"}
+Msg == [type : {"a"}, o : Workers] \cup [type : {"b"}, n : {0, 1}]
+Init == owner = "none" /\ msgs = {}
+Next == {next}
+TypeOK == owner \in {"none"} \cup Workers
+Inv == {inv}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    let check = |name: &str, next: &str, inv: &str, tlc: Tlc| {
+        let tla = model.replace("{next}", next).replace("{inv}", inv);
+        assert_ends_as_tlc(name, &tla, cfg, tlc);
+    };
+    let stay = "UNCHANGED <<owner, msgs>>";
+    for dom in ["Msg", r#"{r \in Msg : r.type = "a"}"#] {
+        let next = format!(r#"\E m \in {dom} : m.type = "a" /\ m.o = owner /\ {stay}"#);
+        check(dom, &next, "TRUE", Tlc::Deadlock);
+    }
+    check("forall", stay, r#"\A m \in Msg : m.type = "a" => m.o # "none""#, Tlc::Ok(1));
+    let send = r#"msgs' = msgs \cup {[type |-> "a", o |-> owner]} /\ UNCHANGED owner"#;
+    check("membership", send, r"msgs \subseteq Msg", Tlc::Invariant);
+    // The union is emitted in place, so it must stay one operand.
+    check("size", stay, "Cardinality(Msg) = 4", Tlc::Ok(1));
+    check("cap", stay, r#"Cardinality(Msg \cap {[type |-> "b", n |-> 0]}) = 1"#, Tlc::Ok(1));
+    let pick =
+        format!(r#"\E s \in SUBSET Msg : (\E m \in s : m.type = "a" /\ m.o = owner) /\ {stay}"#);
+    check("subsets", &pick, "TRUE", Tlc::Deadlock);
+}
