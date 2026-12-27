@@ -2605,12 +2605,20 @@ impl<'a> Emitter<'a> {
                         guard_body = format!("({guard_body}) && false");
                     }
                     let guard_str = format!("fn(st: State) {{ {guard_body} }}");
-                    let step_str = self.emit_step_temporal_arg_in(action, vars, true, tscope);
                     if *strong {
+                        // Strong fairness has an independent recurring-action
+                        // obligation. TLC checks its projection on the edge
+                        // before evaluating the action (Liveness, LNAction).
+                        let (step, changed) = self.temporal_step_parts(action, vars, true, tscope);
+                        let step_str =
+                            format!("fn(_s: State, _t: State) {{ ({changed}) && {step} }}");
                         format!(
                             "(always(eventually({guard_str})) ==> always(eventually({step_str})))"
                         )
                     } else {
+                        // Weak fairness can discharge a disabled edge without
+                        // evaluating its (possibly partial) projection.
+                        let step_str = self.emit_step_temporal_arg_in(action, vars, true, tscope);
                         format!(
                             "(eventually(always({guard_str})) ==> always(eventually({step_str})))"
                         )
@@ -3218,6 +3226,31 @@ impl<'a> Emitter<'a> {
         non_stutter: bool,
         tscope: &Scope,
     ) -> String {
+        let (step_call, stutter_eq) = self.temporal_step_parts(action, vars, non_stutter, tscope);
+        // [A]_v and <A>_v evaluate A first. The view can be partial.
+        let join = if non_stutter { "&&" } else { "||" };
+        format!("fn(_s: State, _t: State) {{ {step_call} {join} ({stutter_eq}) }}")
+    }
+
+    fn emit_step_pred_arg_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
+        let expanded = self.inline_step_action(expr, 8);
+        let mut scope = tscope.clone();
+        scope.in_state_method = true;
+        scope.in_step_prop = true;
+        let body = self
+            .emit_expr(&expanded, &scope, Some(&Ty::Bool))
+            .replace("self.", "_s.")
+            .replace("next.", "_t.");
+        format!("fn(_s: State, _t: State) {{ {body} }}")
+    }
+
+    fn temporal_step_parts(
+        &mut self,
+        action: &Expr,
+        vars: &Expr,
+        non_stutter: bool,
+        tscope: &Scope,
+    ) -> (String, String) {
         let vars_expr = self.view_expr(vars, tscope);
         let stutter_eq = if self.full_state_view(vars_expr, tscope) {
             if non_stutter { "_t != _s".to_string() } else { "_t == _s".to_string() }
@@ -3257,21 +3290,7 @@ impl<'a> Emitter<'a> {
                 .replace("next.", "_t.");
             format!("({body})")
         };
-        // [A]_v and <A>_v evaluate A first. The view can be partial.
-        let join = if non_stutter { "&&" } else { "||" };
-        format!("fn(_s: State, _t: State) {{ {step_call} {join} ({stutter_eq}) }}")
-    }
-
-    fn emit_step_pred_arg_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
-        let expanded = self.inline_step_action(expr, 8);
-        let mut scope = tscope.clone();
-        scope.in_state_method = true;
-        scope.in_step_prop = true;
-        let body = self
-            .emit_expr(&expanded, &scope, Some(&Ty::Bool))
-            .replace("self.", "_s.")
-            .replace("next.", "_t.");
-        format!("fn(_s: State, _t: State) {{ {body} }}")
+        (step_call, stutter_eq)
     }
 
     fn emit_temporal_arg_in(&mut self, expr: &Expr, tscope: &Scope) -> String {

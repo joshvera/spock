@@ -127,3 +127,22 @@ fn a_deferred_trigger_can_wait_for_a_suffix_without_a_response() {
         }
     }
 }
+
+#[test]
+fn strong_fairness_checks_its_independent_step_projection() {
+    // FuzzTLA tla-rs-008-v7. Weak fairness can short-circuit on
+    // disabled actions. Strong fairness also checks the taken edges.
+    for opt in [true, false] {
+        for view in ["Head(<<>>)", "<<10, 20>>[x + 3]"] {
+            for action in ["FALSE", "x > 8"] {
+                let property = format!("_({view})({action})");
+                assert_eq!(outcome(&format!("WF{property}"), opt), Outcome::Ok, "{property}");
+                assert!(
+                    matches!(outcome(&format!("SF{property}"), opt), Outcome::Error { .. }),
+                    "{property}"
+                );
+            }
+        }
+        assert_eq!(outcome("SF_(x)(FALSE)", opt), Outcome::Ok);
+    }
+}
