@@ -17,6 +17,41 @@ checks its answers against TLC's.
 A hand-compiled MCLamportMutex shows the ceiling. It finds TLC's counts in 0.157 s on one
 core and 0.030 s on eight. TLC takes 12.9 s and 3.7 s.
 
+## Experimental packed CPU tier
+
+On Linux x86-64, `SPOCK_PACKED_CPU=auto spock check specs/two_phase.spock --exact --workers 1`
+runs the ordinary checker until a frontier reaches 256 states or the search has generated
+4,096 states. Small checks such as this three-manager example can finish on the ordinary
+path. Set the variable to `try` for an attempt immediately after initialization or to
+`require` to turn a declined attempt into a check error. Initialization may itself decide
+the result before any promotion. Unset the variable for the normal engine and result cache.
+The experimental modes bypass cache reads and writes. Standard error identifies the route
+and reports compilation and packed search time when the JIT runs.
+
+Promotion takes place once between complete BFS levels. The existing checker handles
+assumptions, initialization, initial invariants and discovery order. It keeps its prefix
+frozen, including the unexpanded frontier. A transfer is limited to 8,192 distinct states
+and requires a single exact worker with no active reductions, graph checks or state limits.
+Unsupported obligations and plans stay on the ordinary path in `auto` and `try`. An explicit
+GPU request takes precedence.
+
+CPU and GPU use the same finite layouts and action lowering in `spock_engine::packed`.
+The CPU validator accepts a subset of safety checks with at most 63 state bits, 128 flat
+actions and bounded total expressions. It checks every write for width and canonical
+encoding. The compiler round-trips each prefix state and inserts every visited key.
+Cranelift expands up to 64 parents into a separate buffer with a checked capacity and one
+end offset per parent. Stutters count toward enabledness and generated states. The Rust
+loop prefetches slots, compares full keys, and checks invariants at first discovery. A
+hash collision only affects probe time. Growth checks the memory budget with the old
+allocation still resident.
+
+On a possible invariant violation or deadlock, the packed storage is dropped. Ordinary
+search resumes from the frozen frontier to obtain the authoritative result, counters and
+shortest trace. An ordinary success after a packed failure is an engine error. Budget
+exhaustion stops the check. A failing model can therefore cost more time than an ordinary
+check. The VM differential tests in `spock_engine` exercise both successful transfer and
+late failure, including every reachable parent of the three-manager example.
+
 ## Motivation
 
 Leo set the direction on 2026-11-28: "we want spock to be stupid fast -- like i'm talking

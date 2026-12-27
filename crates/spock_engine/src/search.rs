@@ -143,6 +143,12 @@ struct Found {
 }
 
 impl Found {
+    /// `at` starts over on every parent. Count earlier parents in this worker's level too.
+    #[inline]
+    fn memory_sample_due(&self, at: u32) -> bool {
+        self.generated.wrapping_add(u64::from(at)) & 255 == 255
+    }
+
     /// Notes that `id`, a state new in this level, was found at `pos`, for the tests.
     #[inline]
     fn arrived(&mut self, _id: StateId, _pos: u64) {
@@ -575,12 +581,12 @@ fn overflowing(
 /// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
 /// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
-    checked(program, options, backend, false, None, false).0
+    checked(program, options, backend, false, None, &mut Tier::Eager).0
 }
 
 /// Like [`check`], using tiered execution (Tier 0 VM -> Tier 1 Cranelift JIT once hot).
 pub(crate) fn check_tiered(program: &Program, options: &Options, backend: Backend) -> Report {
-    checked(program, options, backend, false, None, true).0
+    checked(program, options, backend, false, None, &mut Tier::Adaptive).0
 }
 
 /// [`check`], then the coverage of `next`'s actions when nothing was violated
@@ -590,7 +596,7 @@ pub(crate) fn cover_actions(
     options: &Options,
     backend: Backend,
 ) -> (Report, Option<Coverage>) {
-    checked(program, options, backend, true, None, true)
+    checked(program, options, backend, true, None, &mut Tier::Adaptive)
 }
 
 /// [`check`], recording which arms of the model's decisions some reachable state's successors
@@ -601,8 +607,29 @@ pub(crate) fn check_arms(
     backend: Backend,
 ) -> (Report, Vec<(Arm, bool)>) {
     let mut arms = Vec::new();
-    let report = checked(program, options, backend, false, Some(&mut arms), true).0;
+    let report = checked(program, options, backend, false, Some(&mut arms), &mut Tier::Adaptive).0;
     (report, arms)
+}
+
+enum Tier {
+    Eager,
+    Adaptive,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Packed(crate::packed_cpu::Request),
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn check_packed(
+    program: &Program,
+    options: &Options,
+    request: crate::packed_cpu::Request,
+) -> Result<crate::packed_cpu::Run, String> {
+    let mut tier = Tier::Packed(request);
+    let report = checked(program, options, Backend::MachineCode, false, None, &mut tier).0;
+    match tier {
+        Tier::Packed(req) => req.finish(report),
+        _ => Err("packed CPU configuration lost".into()),
+    }
 }
 
 fn checked(
@@ -611,7 +638,7 @@ fn checked(
     backend: Backend,
     cover: bool,
     arms: Option<&mut Vec<(Arm, bool)>>,
-    tiered: bool,
+    tier: &mut Tier,
 ) -> (Report, Option<Coverage>) {
     let flat = spock_ir::sroa::flatten_opaque_fields(program);
     let active = flat.as_ref().map_or(program, |f| &f.program);
@@ -625,7 +652,7 @@ fn checked(
         if !cover && arms.is_none() { crate::seqfilter::rewrite(search_prog) } else { None };
     let search_prog = seq_opt.as_ref().unwrap_or(search_prog);
     let (mut report, mut coverage) =
-        checked_inner(search_prog, options, backend, cover, arms, tiered);
+        checked_inner(search_prog, options, backend, cover, arms, tier);
     if let Some(c) = &coi {
         replay_coi_trace(active, &c.live_fields, &mut report, backend, options.rewrites);
     }
@@ -860,7 +887,7 @@ fn checked_inner(
     backend: Backend,
     cover: bool,
     arms: Option<&mut Vec<(Arm, bool)>>,
-    tiered: bool,
+    tier: &mut Tier,
 ) -> (Report, Option<Coverage>) {
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
@@ -886,7 +913,7 @@ fn checked_inner(
             }
         };
         let (mut report, reached_graph_checks, coverage) =
-            run(&lowered, options, backend, cover, arms, tiered);
+            run(&lowered, options, backend, cover, arms, tier);
         if !reached_graph_checks {
             report.unchecked = lowered.unchecked;
         } else if lowered.past.plan.is_some() || !lowered.temporal_ext.is_empty() {
@@ -1506,7 +1533,7 @@ fn run(
     backend: Backend,
     cover: bool,
     arms: Option<&mut Vec<(Arm, bool)>>,
-    tiered: bool,
+    tier: &mut Tier,
 ) -> (Report, bool, Option<Coverage>) {
     let (program, initial, live, branch, past, temporal_ext) = (
         &*lowered.program,
@@ -1563,7 +1590,7 @@ fn run(
                 && options.max_distinct.is_none()
                 && options.max_generated.is_none(),
             arms: arms.is_some(),
-            tiered,
+            tiered: !matches!(tier, Tier::Eager),
         },
     ) {
         Ok(compiled) => compiled,
@@ -1725,7 +1752,7 @@ fn run(
         let levels = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let (mut outcome, depth) = match search.initial() {
                 Some(stopped) => stopped,
-                None => search.levels(),
+                None => search.levels(tier),
             };
             // Every level is still kept, so the coverage walks them again before the graph
             // checks; it is kept only if they pass too.
@@ -1777,7 +1804,7 @@ fn run(
         // and exact TLC counts, while passing models keep the full POR speedup.
         let exact = Options { por: false, ..*options };
         let (mut exact_report, exact_live, exact_cov) =
-            run(lowered, &exact, backend, cover, None, tiered);
+            run(lowered, &exact, backend, cover, None, tier);
         exact_report.elapsed = started.elapsed();
         return (exact_report, exact_live, exact_cov);
     }
@@ -1973,7 +2000,50 @@ impl Search<'_, '_> {
         Some((outcome, u32::from(self.distinct > 0)))
     }
 
-    fn levels(&mut self) -> (Outcome, u32) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn promote(&self, req: &mut crate::packed_cpu::Request) -> Option<Report> {
+        let shared = self.shared;
+        let frontier = self.frontiers.last()?.len();
+        if !req.ready(frontier, self.generated) {
+            return None;
+        }
+        // Only a complete, unreduced BFS prefix is transferable. Even after
+        // sleeping stops, skipped expansions cannot be reconstructed here.
+        if shared.record
+            || shared.compiled.keyed()
+            || shared.sleep.get().is_some()
+            || self.distinct > 8192
+        {
+            return req.decline("cannot transfer this search prefix".into());
+        }
+        if let Err(message) = shared.budget.check(0) {
+            return Some(crate::packed_cpu::failure(message.into()));
+        }
+        let consts: Vec<_> = shared
+            .compiled
+            .consts
+            .iter()
+            .zip(&shared.program.consts)
+            .map(|(w, c)| decode(shared.program, shared.store, *w, c.ty))
+            .collect();
+        let mut buf = Vec::new();
+        let states = self.frontiers.iter().flat_map(|level| level.iter()).map(|&id| {
+            // SAFETY: these IDs came from this search's seen set and all
+            // workers are parked at the boundary between complete levels.
+            let words = unsafe { shared.read_state(id, &mut buf) };
+            shared.fields(shared.store, words)
+        });
+        req.attempt(
+            shared.program,
+            &consts,
+            states,
+            &self.distinct_by_depth,
+            self.generated,
+            &shared.budget,
+        )
+    }
+
+    fn levels(&mut self, _tier: &mut Tier) -> (Outcome, u32) {
         const INLINE_FRONTIER_MAX: usize = 128;
         const INLINE_GEN_MAX: u64 = 4096;
         const INLINE_LEVEL_US_MAX: u128 = 200;
@@ -1987,13 +2057,27 @@ impl Search<'_, '_> {
         let mut inline_checks = Vm::new(&shared.compiled.code, shared.compiled.vars);
         let mut inline_keys = Keys::default();
         let mut inline_sleeper = None;
-        self.start_sleeping();
         loop {
             let frontier = self.frontiers.last().expect("a frontier").clone();
             if frontier.is_empty() {
                 self.sleep_summary();
                 return (Outcome::Ok, depth);
             }
+            // Keep the ordinary prefix intact until a packed search succeeds.
+            // A speculative violation resumes here for the authoritative trace.
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Tier::Packed(req) = _tier
+                && let Some(report) = self.promote(req)
+            {
+                if report.outcome == Outcome::Ok {
+                    self.distinct = report.distinct as usize;
+                    self.generated = report.generated;
+                    self.distinct_by_depth = report.distinct_by_depth;
+                    return (Outcome::Ok, report.depth);
+                }
+                return (report.outcome, depth);
+            }
+            self.start_sleeping();
             // Tier 0 (VM) -> Tier 1 (Cranelift JIT) promotion before a big frontier OR once
             // real wall time has been spent in Tier 0 VM, scaled by bytecode size so small
             // models never pay Cranelift compile cost while big levels never run in Tier 0.
@@ -2110,7 +2194,6 @@ impl Search<'_, '_> {
                 depth += 1;
             }
             self.frontiers.push(next_frontier);
-            self.start_sleeping();
             if shared.record {
                 self.graph.number(self.frontiers.last().expect("a frontier"));
                 self.graph.add(&frontier, found.iter().flat_map(|f| f.steps.iter().copied()));
@@ -3416,7 +3499,10 @@ impl<'s> Look<'_, '_, '_, 's> {
                 level.cut.fetch_min(p, Ordering::Relaxed);
                 return Ok(Flow::Stop);
             }
-            if shared.budget.max_bytes.is_some() && (at & 0xff) == 0 && !shared.check_memory(0) {
+            if shared.budget.max_bytes.is_some()
+                && self.found.memory_sample_due(at)
+                && !shared.check_memory(0)
+            {
                 level.cut.fetch_min(p, Ordering::Relaxed);
                 return Ok(Flow::Stop);
             }
@@ -3508,7 +3594,10 @@ impl<'s> Look<'_, '_, '_, 's> {
             level.cut.fetch_min(p, Ordering::Relaxed);
             return Ok(Flow::Stop);
         }
-        if shared.budget.max_bytes.is_some() && (at & 0xff) == 0 && !shared.check_memory(0) {
+        if shared.budget.max_bytes.is_some()
+            && self.found.memory_sample_due(at)
+            && !shared.check_memory(0)
+        {
             level.cut.fetch_min(p, Ordering::Relaxed);
             return Ok(Flow::Stop);
         }
@@ -3627,7 +3716,10 @@ impl<'s> Look<'_, '_, '_, 's> {
             level.cut.fetch_min(p, Ordering::Relaxed);
             return Ok(Flow::Stop);
         }
-        if shared.budget.max_bytes.is_some() && (at & 0xff) == 0 && !shared.check_memory(0) {
+        if shared.budget.max_bytes.is_some()
+            && self.found.memory_sample_due(at)
+            && !shared.check_memory(0)
+        {
             level.cut.fetch_min(p, Ordering::Relaxed);
             return Ok(Flow::Stop);
         }
@@ -3964,4 +4056,19 @@ fn try_por_ample<'s>(
         }
     }
     false
+}
+
+#[test]
+fn memory_sampling_counts_successors_across_parent_boundaries() {
+    let mut found = Found::default();
+    let mut samples = vec![];
+    for count in std::iter::repeat_n(1u32, 512).chain([0, 600, 1, 167]) {
+        for at in 0..count {
+            if found.memory_sample_due(at) {
+                samples.push(found.generated + u64::from(at) + 1);
+            }
+        }
+        found.generated += u64::from(count);
+    }
+    assert_eq!(samples, [256, 512, 768, 1024, 1280]);
 }

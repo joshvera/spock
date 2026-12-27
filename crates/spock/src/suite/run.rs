@@ -296,6 +296,35 @@ fn explicit(
 ) -> CaseRun {
     let mut notes = Vec::new();
     let gpu_report = if gpu { check_on_gpu(&loaded.program, options, &mut notes) } else { None };
+    // The experimental CPU path must neither consume nor populate the regular result cache.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let gpu_report = if !gpu && std::env::var_os("SPOCK_PACKED_CPU").is_some() {
+        use spock_engine::packed_cpu;
+        match std::env::var("SPOCK_PACKED_CPU").as_deref() {
+            Ok(mode @ ("auto" | "try" | "require")) => {
+                let policy = match mode {
+                    "auto" => packed_cpu::Mode::Auto,
+                    "try" => packed_cpu::Mode::Try,
+                    _ => packed_cpu::Mode::Require,
+                };
+                let result = packed_cpu::check(&loaded.program, options, policy);
+                Some(match result {
+                    Ok(run) => {
+                        eprintln!("spock: experimental packed CPU, {}", run.detail);
+                        run.report
+                    }
+                    Err(reason) if mode != "require" => {
+                        eprintln!("spock: packed CPU declined ({reason}), using ordinary CPU");
+                        spock_engine::check(&loaded.program, options)
+                    }
+                    Err(reason) => packed_cpu::failure(format!("packed CPU declined: {reason}")),
+                })
+            }
+            _ => gpu_report,
+        }
+    } else {
+        gpu_report
+    };
     let (report, cached) = match gpu_report {
         Some(report) => (report, false),
         None => {

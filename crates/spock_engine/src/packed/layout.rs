@@ -16,7 +16,7 @@ use spock_ir::{
 /// Maximum universe size for a finite `Set<T>` bitset or finite `Map<K, V>` key domain.
 pub const MAX_BITSET_ELEMS: usize = 512;
 
-/// Spock's canonical total order on `Value` (matches `spock_engine::order::cmp`, RFD0001):
+/// Spock's canonical total order on `Value` (matches `crate::order::cmp`, RFD0001):
 /// `false < true`; integers by value; atoms/ctors by index then fields; structs/tuples field by
 /// field; sets, seqs, and maps shorter-first then element-by-element.
 pub fn cmp_value(a: &Value, b: &Value) -> Ordering {
@@ -381,9 +381,9 @@ impl StateLayout {
         Ok(buf)
     }
 
-    /// Precomputes which state fields can be bit-packed straight from `spock_engine::RawSeed`
+    /// Precomputes which state fields can be bit-packed straight from `crate::RawSeed`
     /// slotted map words without decoding into `Value::Map`.
-    pub fn direct_total_map_fields(&self, raw: &spock_engine::RawSeed<'_>) -> Vec<bool> {
+    pub fn direct_total_map_fields(&self, raw: &crate::RawSeed<'_>) -> Vec<bool> {
         self.fields
             .iter()
             .enumerate()
@@ -403,7 +403,7 @@ impl StateLayout {
     /// avoiding `spock_ir::Value` / `BTreeMap` allocations for scalars and slotted total maps.
     pub fn pack_state_raw(
         &self,
-        raw: &spock_engine::RawSeed<'_>,
+        raw: &crate::RawSeed<'_>,
         state_idx: usize,
         direct_total_maps: &[bool],
     ) -> Result<Vec<u32>, PackError> {
@@ -425,7 +425,7 @@ impl StateLayout {
             }
             if is_direct_scalar_ty(&field.ty) {
                 let s = raw.scalar_field(state_idx, i);
-                if !matches!(s, spock_engine::RawScalar::Compound) {
+                if !matches!(s, crate::RawScalar::Compound) {
                     pack_scalar(&mut buf, field.bit_offset, &field.ty, s)?;
                     continue;
                 }
@@ -1029,9 +1029,9 @@ fn pack_scalar(
     buf: &mut [u32],
     offset: u32,
     ty: &PackedTy,
-    scalar: spock_engine::RawScalar,
+    scalar: crate::RawScalar,
 ) -> Result<(), PackError> {
-    use spock_engine::RawScalar;
+    use crate::RawScalar;
     match (ty, scalar) {
         (PackedTy::Bool, RawScalar::Bool(b)) => {
             write_bits(buf, offset, 1, u32::from(b));

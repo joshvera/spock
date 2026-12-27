@@ -6,8 +6,8 @@
 
 pub mod cuda;
 pub mod eval;
-pub mod layout;
-pub mod lower;
+// Keep the original GPU API while sharing the representation with the CPU compiler.
+pub use spock_engine::packed::{layout, lower};
 pub mod msl;
 mod source;
 

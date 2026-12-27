@@ -14,7 +14,7 @@ use spock_ir::{
     float::{FloatOp, FloatType, FloatVal},
 };
 
-use crate::layout::{
+use crate::packed::layout::{
     Ineligible, IntHint, MAX_BITSET_ELEMS, PackedField, PackedTy, StateLayout, canonical_map,
     canonical_set, const_int, finite_domain, is_canonical_set, pack_rational_u64, pack_value,
     plan_ty,
@@ -29,7 +29,8 @@ const MAX_CONST_RANGE_MATERIALIZE: i64 = 4096;
 /// Maximum constant integer range span lowered to an MSL QuantRange loop (avoids GPU watchdog).
 /// A `QuantRange` whose bounds are only known at runtime checks its span against this too and
 /// faults to the CPU when it is wider (P1-W).
-pub(crate) const MAX_QUANT_RANGE_SPAN: i64 = 65_536;
+#[doc(hidden)]
+pub const MAX_QUANT_RANGE_SPAN: i64 = 65_536;
 /// Maximum constant set size unrolled into a quantifier PExpr tree.
 const MAX_CONST_QUANT_UNROLL: usize = 512;
 /// Most `PExpr` nodes that unrolling quantifiers may produce while lowering one program. Each
@@ -452,7 +453,7 @@ pub struct PackedLiveness {
     /// Lowered `fn(self, next) -> Bool` expressions for each step atom (len <= 32).
     pub step_preds: Vec<PExpr>,
     /// Negated GBA automata and fairness instances for every liveness part.
-    pub parts: Vec<spock_engine::LivePart>,
+    pub parts: Vec<crate::LivePart>,
 }
 
 #[derive(Clone, Debug)]
@@ -471,7 +472,8 @@ pub struct PackedProgram {
 fn is_total_map_value(program: &Program, consts: &[Value], ty: Ty, val: &Value) -> bool {
     match (program.ty(ty), val) {
         (Type::Map(k, v), Value::Map(entries)) => {
-            let Ok(keys) = finite_domain(program, consts, *k, crate::layout::MAX_MAP_KEYS) else {
+            let Ok(keys) = finite_domain(program, consts, *k, crate::packed::layout::MAX_MAP_KEYS)
+            else {
                 return false;
             };
             entries.len() == keys.len()
@@ -513,12 +515,12 @@ pub fn infer_total_map_fields(
         .collect()
 }
 
-/// Like [`infer_total_map_fields`], scanning [`spock_engine::RawSeed`] slots directly without
+/// Like [`infer_total_map_fields`], scanning [`crate::RawSeed`] slots directly without
 /// decoding every initial state into `Vec<Value>`.
 pub fn infer_total_map_fields_raw(
     program: &Program,
     consts: &[Value],
-    raw: &spock_engine::RawSeed<'_>,
+    raw: &crate::RawSeed<'_>,
 ) -> Vec<bool> {
     let TypeDefKind::Struct(state_fields) = &program.def(program.state).kind else {
         return Vec::new();
@@ -539,7 +541,7 @@ pub fn infer_total_map_fields_raw(
             }
             if !matches!(program.ty(*v), Type::Map(..))
                 && let Ok(expected_keys) =
-                    finite_domain(program, consts, *k, crate::layout::MAX_MAP_KEYS)
+                    finite_domain(program, consts, *k, crate::packed::layout::MAX_MAP_KEYS)
                 && let Some(slot_keys) = raw.slotted_map_keys(i)
                 && slot_keys.len() == expected_keys.len()
             {
@@ -650,7 +652,8 @@ fn program_may_shrink_maps(program: &Program) -> bool {
 
 /// A branching-time check needs the full successor relation, not just the states the GPU has seen.
 /// Refuse even safety-only lowering: a partial check must not be mistaken for a CTL verdict.
-pub(crate) fn branching_eligibility(program: &Program) -> Result<(), Ineligible> {
+#[doc(hidden)]
+pub fn branching_eligibility(program: &Program) -> Result<(), Ineligible> {
     if program.model.properties.iter().any(|p| matches!(p.formula, spock_ir::Temporal::Branch(_))) {
         return Err(Ineligible::new("branching-time properties require the CPU reachable graph"));
     }
@@ -667,7 +670,8 @@ pub(crate) fn branching_eligibility(program: &Program) -> Result<(), Ineligible>
 
 const RANDOM_REQUIRES_CPU: &str = "random models require the CPU probability check";
 
-pub(crate) fn probability_eligibility(program: &Program) -> Result<(), Ineligible> {
+#[doc(hidden)]
+pub fn probability_eligibility(program: &Program) -> Result<(), Ineligible> {
     if program.probability_model().map_err(Ineligible::new)? {
         return Err(Ineligible::new(RANDOM_REQUIRES_CPU));
     }
@@ -676,7 +680,8 @@ pub(crate) fn probability_eligibility(program: &Program) -> Result<(), Ineligibl
 
 /// Fixed-width integers (`u8..u64`, `i8..i64`) are supported natively on GPU with exact
 /// checked/wrapping/saturating arithmetic and overflow/div-zero/shift-bound trapping.
-pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), Ineligible> {
+#[doc(hidden)]
+pub fn bitvec_eligibility(program: &Program) -> Result<(), Ineligible> {
     for &inv in &program.model.invariants {
         if !matches!(program.ty(program.fns[inv.index()].body.ty), Type::Bool) {
             return Err(Ineligible::new("invariant body does not have Bool type"));
@@ -687,7 +692,8 @@ pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), Ineligible> {
 
 /// `Nat` is supported natively on GPU with exact negative-boundary `EvalError` trapping
 /// and unsigned auto-widening (mechanized in `TypedTLA.natGpu_*`).
-pub(crate) fn nat_eligibility(_program: &Program) -> Result<(), Ineligible> {
+#[doc(hidden)]
+pub fn nat_eligibility(_program: &Program) -> Result<(), Ineligible> {
     Ok(())
 }
 
@@ -731,7 +737,7 @@ pub fn lower_with_total_maps_and_live(
     int_bits: u32,
     seq_cap: u32,
     skip_liveness: bool,
-    live_plan: Option<&spock_engine::LivePlan>,
+    live_plan: Option<&crate::LivePlan>,
 ) -> Result<PackedProgram, Ineligible> {
     bitvec_eligibility(program)?;
     nat_eligibility(program)?;
@@ -883,12 +889,14 @@ pub fn lower_with_total_maps_and_live(
 }
 
 /// Whether a `QuantRange` must check its span at runtime: its bounds are not both constants.
-pub(crate) fn quant_range_is_dynamic(lo: &PExpr, hi: &PExpr) -> bool {
+#[doc(hidden)]
+pub fn quant_range_is_dynamic(lo: &PExpr, hi: &PExpr) -> bool {
     !matches!((lo, hi), (PExpr::Int(_), PExpr::Int(_)))
 }
 
 /// Intervals of the loop and `Let` variables in scope, for `value_range`; `None` is unknown.
-pub(crate) type VarRanges = Vec<(u32, Option<(i64, i64)>)>;
+#[doc(hidden)]
+pub type VarRanges = Vec<(u32, Option<(i64, i64)>)>;
 
 /// A local's symbolic value in a lowering environment, shared: lowering copies the environment
 /// at every binder, and copies that cloned the values took memory cubic in the depth of a nested
@@ -925,7 +933,8 @@ fn kind_range(kind: ScalarKind) -> Option<(i64, i64)> {
 /// value it proves fits (P2-AV). Arithmetic that leaves `Val` faults at runtime, and a faulting
 /// expression never reaches a write, so exact interval arithmetic covers every value that
 /// evaluation can return.
-pub(crate) fn value_range(e: &PExpr, vars: &mut VarRanges) -> Option<(i64, i64)> {
+#[doc(hidden)]
+pub fn value_range(e: &PExpr, vars: &mut VarRanges) -> Option<(i64, i64)> {
     let mag = |(lo, hi): (i64, i64)| lo.checked_abs().map(|l| l.max(hi.saturating_abs()));
     let fit = |lo: i128, hi: i128| -> Option<(i64, i64)> {
         Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
@@ -1291,7 +1300,8 @@ pub(crate) fn count_writes_nodes(writes: &[FieldWrite]) -> usize {
 }
 
 /// Number of `PExpr` nodes in a flat action's guards, lets and writes.
-pub(crate) fn count_action_nodes(a: &FlatAction) -> usize {
+#[doc(hidden)]
+pub fn count_action_nodes(a: &FlatAction) -> usize {
     let pre_n: usize = a
         .pre
         .iter()
@@ -3373,7 +3383,7 @@ impl<'a> LowerCtx<'a> {
 
             ExprKind::Binary(op, lhs_e, rhs_e) => {
                 // Fast & general membership in integer ranges: `x in lo..=hi` / `x in lo..hi`
-                // (mirrors `spock_engine::compile::membership` — works for arbitrary runtime bounds!).
+                // (mirrors `crate::compile::membership` — works for arbitrary runtime bounds!).
                 if matches!(op, BinOp::In)
                     && let ExprKind::Builtin(b @ (Builtin::RangeSet | Builtin::RangeSetExcl), args) =
                         &rhs_e.kind
@@ -4953,7 +4963,7 @@ impl<'a> LowerCtx<'a> {
                     let hi = self.lower_expr(&rargs[1], env, depth)?;
                     // The engine builds the range to count it, and a range of more elements
                     // than it builds is an error there, so it is one here (P2-AX).
-                    let most = spock_engine::MAX_ELEMENTS as i64;
+                    let most = crate::MAX_ELEMENTS as i64;
                     if let (Sym::Const(Value::Int(a)), Sym::Const(Value::Int(c))) = (&lo, &hi) {
                         let len_i128 = if excl {
                             (i128::from(*c) - i128::from(*a)).max(0)
@@ -7017,10 +7027,16 @@ impl<'a> LowerCtx<'a> {
                         for (i, v) in dom.iter().enumerate() {
                             let ci = i / 64;
                             let bit = 1u64 << ((i % 64) as u32);
-                            if tv.binary_search_by(|x| crate::layout::cmp_value(x, v)).is_ok() {
+                            if tv
+                                .binary_search_by(|x| crate::packed::layout::cmp_value(x, v))
+                                .is_ok()
+                            {
                                 t_masks[ci] |= bit;
                             }
-                            if ov.binary_search_by(|x| crate::layout::cmp_value(x, v)).is_ok() {
+                            if ov
+                                .binary_search_by(|x| crate::packed::layout::cmp_value(x, v))
+                                .is_ok()
+                            {
                                 o_masks[ci] |= bit;
                             }
                         }
@@ -8851,7 +8867,7 @@ fn infer_field_int_bits(
                 if span <= 0 {
                     return default_hint;
                 }
-                let bits = crate::layout::bits_for_count(span as u64);
+                let bits = crate::packed::layout::bits_for_count(span as u64);
                 if bits <= 30 && bits < default_bits {
                     if lo == 0 && (1i64 << bits) - 1 == eff_hi {
                         IntHint::Unsigned(bits)
@@ -8989,9 +9005,9 @@ pub fn program_prefers_unsigned3(program: &Program, init_states: &[Vec<Value>]) 
         && !program.actions.iter().any(|a| step_has_neg_or_sub(&a.body))
 }
 
-/// Like [`program_prefers_unsigned3`], scanning [`spock_engine::RawSeed`] words directly
+/// Like [`program_prefers_unsigned3`], scanning [`crate::RawSeed`] words directly
 /// without decoding every initial state into `Vec<Value>`.
-pub fn program_prefers_unsigned3_raw(program: &Program, raw: &spock_engine::RawSeed<'_>) -> bool {
+pub fn program_prefers_unsigned3_raw(program: &Program, raw: &crate::RawSeed<'_>) -> bool {
     if raw.is_empty() || !raw.all_ints_in_range(0, 7) {
         return false;
     }

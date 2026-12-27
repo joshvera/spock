@@ -1,0 +1,268 @@
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use spock_engine::packed_cpu;
+use spock_engine::{Backend, Options, Outcome};
+use spock_ir::Program;
+
+fn load(source: &str) -> Program {
+    spock_types::load("test.spock", source, None).unwrap()
+}
+fn options() -> Options {
+    Options { workers: 1, sleep: false, rewrites: true, ..Options::exact() }
+}
+
+const HAND: &str = include_str!("../../../specs/two_phase.spock");
+const COMMIT: &str = include_str!("../../../specs/tcommit.spock");
+
+fn compare(p: &Program) -> spock_engine::Report {
+    let opts = options();
+    let reference = spock_engine::check_on(p, &opts, Backend::Vm);
+    let run = packed_cpu::check(p, &opts, packed_cpu::Mode::Require).expect("must be admitted");
+    assert!(run.detail.contains("jit"), "{}", run.detail);
+    let actual = run.report;
+    assert_eq!(actual.outcome, reference.outcome);
+    assert_eq!(actual.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!(
+        (actual.distinct, actual.generated, actual.depth),
+        (reference.distinct, reference.generated, reference.depth)
+    );
+    assert_eq!(actual.unchecked, reference.unchecked);
+    assert_eq!(actual.witnesses, reference.witnesses);
+    actual
+}
+
+#[test]
+fn frontier_growth_stutters_and_all_depths_match_vm() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    for source in [HAND, COMMIT] {
+        let p = load(source);
+        assert_eq!(compare(&p).outcome, Outcome::Ok);
+    }
+    let seven = HAND.replace("{r1, r2, r3}", "{r1,r2,r3,r4,r5,r6,r7}");
+    let report = compare(&load(&seven));
+    assert_eq!((report.distinct, report.generated, report.depth), (296448, 2744706, 23));
+}
+
+#[test]
+fn noninitial_invariant_failure_has_the_same_shortest_trace() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let mutant = HAND.replace(" && all rm: RM { rm in self.tm_prepared }", "");
+    let r = compare(&load(&mutant));
+    assert!(matches!(r.outcome,Outcome::InvariantViolated{trace,..} if trace.len()==4));
+}
+
+const ORDER: &str = r#"
+type Phase = | Start | Left | Right | Bad
+struct State { phase: Phase, }
+impl State {
+ action init() -> State { State { phase: Start } }
+ action left(self) -> State { require self.phase == Start; Self { ..self, phase: Left } }
+ action right(self) -> State { require self.phase == Start; Self { ..self, phase: Right } }
+ action fail(self) -> State { require self.phase == Left; Self { ..self, phase: Bad } }
+ action next(self) -> State { any { self.left(), self.right(), self.fail() } }
+ fn safe(self) -> Bool { self.phase != Bad }
+}
+model test {
+ init = State::init;
+ next = State::next;
+ invariants = [State::safe];
+}
+"#;
+
+#[test]
+fn pending_invariant_precedes_a_later_deadlock_and_deadlocks_replay() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    assert!(
+        matches!(compare(&load(ORDER)).outcome,Outcome::InvariantViolated{trace,..} if trace.len()==3)
+    );
+    let deadlock = ORDER.replace("invariants = [State::safe];", "");
+    assert!(matches!(compare(&load(&deadlock)).outcome,Outcome::Deadlock{trace} if trace.len()==2));
+}
+
+#[test]
+fn explicit_modes_limits_and_unsupported_models_decline_before_search() {
+    let p = load(HAND);
+    for opts in [
+        Options { workers: 2, ..options() },
+        Options { coi: true, ..options() },
+        Options { por: true, ..options() },
+        Options { max_generated: Some(2), ..options() },
+        Options { max_distinct: Some(3), ..options() },
+        Options { sleep: true, sleep_after: 0, ..options() },
+    ] {
+        assert!(packed_cpu::check(&p, &opts, packed_cpu::Mode::Require).is_err());
+    }
+    let lock = load(include_str!("../../../specs/lock.spock"));
+    assert!(packed_cpu::check(&lock, &options(), packed_cpu::Mode::Require).is_err());
+    if Backend::default() == Backend::Vm {
+        assert!(packed_cpu::check(&p, &options(), packed_cpu::Mode::Require).is_err());
+        return;
+    }
+    let tiny = Options { max_memory_bytes: Some(1), ..options() };
+    assert!(
+        packed_cpu::check(&p, &tiny, packed_cpu::Mode::Require)
+            .unwrap()
+            .report
+            .outcome
+            .is_out_of_memory()
+    );
+}
+
+#[test]
+fn stutters_are_enabled_edges_and_duplicate_actions_are_counted() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let stutter = ORDER
+        .replace("self.left(), self.right(), self.fail()", "self.left(), self.left()")
+        .replace("phase: Left", "phase: Start");
+    let r = compare(&load(&stutter));
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert_eq!((r.distinct, r.generated, r.depth), (1, 3, 1));
+}
+
+#[test]
+fn a_branching_witness_never_disappears_into_a_packed_success() {
+    let source = ORDER
+        .replace(
+            "fn safe(self)",
+            "fn reachable() -> Temporal { possibly(State::safe) } fn safe(self)",
+        )
+        .replace(
+            "invariants = [State::safe];",
+            "properties = [State::reachable]; deadlock = false;",
+        );
+    let p = load(&source);
+    let reference = spock_engine::check_on(&p, &options(), Backend::Vm);
+    assert_eq!(reference.outcome, Outcome::Ok);
+    assert_eq!(reference.witnesses.len(), 1);
+    assert!(packed_cpu::check(&p, &options(), packed_cpu::Mode::Require).is_err());
+}
+
+#[test]
+fn full_expansion_counts_sleeping_transitions() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let p = load(
+        r#"
+struct State { a: Bool, b: Bool }
+impl State {
+    action init() -> State { State { a: false, b: false } }
+    action a(self) -> State { require !self.a; Self { ..self, a: true } }
+    action b(self) -> State { require !self.b; Self { ..self, b: true } }
+    action next(self) -> State { any { self.a(), self.b() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+    );
+    let opts = Options { sleep: true, sleep_after: 1, ..options() };
+    let fast = packed_cpu::check(&p, &opts, packed_cpu::Mode::Require).unwrap().report;
+    let reference = spock_engine::check_on(&p, &Options { sleep_after: 0, ..opts }, Backend::Vm);
+    assert_eq!(fast.outcome, Outcome::Ok);
+    assert_eq!(fast.outcome, reference.outcome);
+    assert_eq!(fast.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!((fast.generated, reference.generated), (5, 5));
+}
+
+// A Boolean lattice reaches a wide frontier before the last bit can be set.
+// Duplicate paths across levels and an error beyond the handoff exercise both
+// completion and the ordinary engine's shortest-trace reconstruction.
+fn lattice(bits: usize, fail: bool) -> Program {
+    let join = |f: fn(usize) -> String, sep: &str| (0..bits).map(f).collect::<Vec<_>>().join(sep);
+    let fields = join(|i| format!("b{i}: Bool"), ", ");
+    let init = join(|i| format!("b{i}: false"), ", ");
+    let actions = join(
+        |i| {
+            format!(
+                "action set{i}(self) -> State {{ require !self.b{i}; Self {{ ..self, b{i}: true }} }}"
+            )
+        },
+        "\n",
+    );
+    let next = join(|i| format!("self.set{i}()"), ", ");
+    let invariant = if fail { join(|i| format!("!self.b{i}"), " || ") } else { "true".into() };
+    load(&format!("struct State {{ {fields} }}
+impl State {{
+ action init() -> State {{ State {{ {init} }} }}
+ {actions}
+ action next(self) -> State {{ any {{ {next} }} }}
+ fn safe(self) -> Bool {{ {invariant} }}
+}}
+model lattice {{ init = State::init; next = State::next; deadlock = false; invariants = [State::safe]; }}"))
+}
+
+#[test]
+fn auto_transfers_all_visited_levels_and_replays_a_late_failure() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    for fail in [false, true] {
+        let p = lattice(11, fail);
+        let opts = options();
+        let reference = spock_engine::check_on(&p, &opts, Backend::Vm);
+        let run = packed_cpu::check(&p, &opts, packed_cpu::Mode::Auto).unwrap();
+        assert!(run.detail.contains("jit"), "{}", run.detail);
+        let r = run.report;
+        assert_eq!(r.outcome, reference.outcome);
+        assert_eq!(
+            (r.distinct, r.generated, r.depth),
+            (reference.distinct, reference.generated, reference.depth)
+        );
+        assert_eq!(r.distinct_by_depth, reference.distinct_by_depth);
+        if fail {
+            assert!(matches!(r.outcome,Outcome::InvariantViolated{trace,..} if trace.len()==12));
+            assert!(run.detail.contains("replayed"));
+        } else {
+            assert_eq!(r.outcome, Outcome::Ok);
+            assert_eq!((r.distinct, r.generated, r.depth), (2048, 11265, 12));
+        }
+    }
+}
+
+#[test]
+fn auto_leaves_small_searches_on_the_ordinary_engine() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let run = packed_cpu::check(&lattice(3, false), &options(), packed_cpu::Mode::Auto).unwrap();
+    assert!(!run.detail.contains("jit"));
+    assert_eq!((run.report.distinct, run.report.generated, run.report.depth), (8, 13, 4));
+}
+
+#[test]
+fn multiple_initial_states_include_duplicate_emissions_and_prior_keys() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let source = ORDER
+        .replace(
+            "State { phase: Start }",
+            "any { State { phase: Start }, State { phase: Start }, State { phase: Left } }",
+        )
+        .replace("invariants = [State::safe];", "deadlock = false;");
+    let r = compare(&load(&source));
+    assert_eq!((r.distinct, r.generated, r.depth), (4, 6, 2));
+}
+
+#[test]
+fn guarded_updates_on_total_maps_compile_after_domain_expansion() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    // Migration preserves TLA+ EXCEPT's no-op on a missing key.
+    let mut source = HAND.to_owned();
+    for ctor in ["Prepared", "Aborted", "Committed"] {
+        source = source.replace(&format!("self.rm_state.update(rm, {ctor})"),
+            &format!("{{ let src = self.rm_state; let key = rm; if src.contains_key(key) {{ src.update(key, {ctor}) }} else {{ src }} }}"));
+    }
+    assert_ne!(source, HAND);
+    let r = compare(&load(&source));
+    assert_eq!((r.distinct, r.generated, r.depth), (288, 1146, 11));
+}
