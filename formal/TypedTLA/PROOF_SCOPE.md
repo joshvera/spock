@@ -163,6 +163,21 @@ They assume the same accepting controls and leave initial-state matching,
 partition construction and the reduction to ordinary Büchi acceptance to the
 caller.
 
+`StepNBA.row_live_iff` proves the smaller construction used for interval
+steps. An edge of `StepNBA.byRow` exists if some pair of concrete values
+in the two rows takes that edge. Provided step truth depends only on the
+two rows and the per-field equality pattern, `row_step_iff` shows that
+every source value in the row admits such a move. `lift_row_path` threads
+the chosen values through an infinite path. Erasing this hypothesis would
+be unsound. In `row_uniformity_counterexample` a single Boolean transition
+from false to true becomes an accepting loop when its field is erased.
+
+`StepNBA.row_nonstutter_iff` characterizes moves between inhabited rows of a
+product with some fields required equal and others required different.
+It includes the case where both endpoints share a row but a nonfixed field
+can change inside its class. The field domains are independent. No argument
+here establishes that a correlated subset has the same moves.
+
 For total comparisons of a single integer field against literals,
 `integer_guard_witness_iff` proves that it suffices to try the lower bound,
 each literal, and its successor, restricted to the declared interval.
@@ -181,7 +196,7 @@ to cover the full product of declared intervals. Individual field bounds
 alone would permit correlations that exclude some combinations.
 
 The implementation uses signed interval constraints for state guards and
-a product of representatives for supported step guards. The proofs do not
+a product of interval classes for supported step guards. The proofs do not
 verify the Rust lowering, order propagation, remainder analysis, finite
 evaluation, search budgets or the classification of individual predicates.
 A resource limit can stop the check. Unresolved prefix obligations produce

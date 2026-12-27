@@ -3169,6 +3169,160 @@ theorem grid_live_iff (A : StepNBA Q (∀ i, X i)) (B : StepNBA Q (∀ i, Y i))
       (fun _ _ _ _ _ _ a b e => (uniform _ _ _ _ _ _ (fun i => (a i).symm)
         (fun i => (b i).symm) (fun i => (e i).symm)).mpr) q y x (fun i => (start i).symm)
 
+/-! ## Quotient by tuples of classes
+
+Keep one row per tuple of field classes. An edge records existence of a
+concrete transition. In particular, a row can have a self-edge witnessed by
+two different values of the same class. Constant class maps represent unread
+fields, and identity maps retain hidden fields exactly. -/
+
+def row (x : ∀ i, X i) : ∀ i, C i := fun i => p i (x i)
+
+/-- Only the classes at both ends and the coordinate equality mask matter. -/
+def RowUniform (A : StepNBA Q (∀ i, X i)) : Prop :=
+  ∀ q x z t y w, Matches p p x y → Matches p p z w →
+    (∀ i, x i = z i ↔ y i = w i) → A.step q x z t → A.step q y w t
+
+def byRow (A : StepNBA Q (∀ i, X i)) : StepNBA Q (∀ i, C i) where
+  init q c := ∃ x, row p x = c ∧ A.init q x
+  step q c d t := ∃ x z, row p x = c ∧ row p z = d ∧ A.step q x z t
+  acc := A.acc
+
+/-- An existential row edge can be taken from *every* concrete source in
+its row. The target need not be the witness originally used by the edge. -/
+theorem row_step_iff (A : StepNBA Q (∀ i, X i)) (uniform : RowUniform p A)
+    (q : Q) (y : ∀ i, X i) (d : ∀ i, C i) (t : Q) :
+    (A.byRow p).step q (row p y) d t ↔ ∃ w, row p w = d ∧ A.step q y w t := by
+  constructor
+  · rintro ⟨x, z, hx, hz, step⟩
+    have cover : Covers p p :=
+      ⟨fun _ a => ⟨a, rfl⟩, fun _ a b h ne => ⟨a, b, rfl, h.symm, ne⟩⟩
+    have start : Matches p p x y := congrFun hx
+    obtain ⟨w, hw, mask⟩ := match_move p p cover x z y start
+    exact ⟨w, (funext hw).symm.trans hz, uniform q x z t y w start hw mask step⟩
+  · rintro ⟨w, hw, step⟩
+    exact ⟨y, w, rfl, hw, step⟩
+
+/-- Lift a row path starting from a prescribed valuation. Consecutive
+transitions must share the actual valuation at their common endpoint. -/
+theorem lift_row_path (A : StepNBA Q (∀ i, X i)) (uniform : RowUniform p A)
+    (ρ : Nat → Q) (cs : Behavior (∀ i, C i)) (x : ∀ i, X i)
+    (start : row p x = cs 0)
+    (edges : ∀ n, (A.byRow p).step (ρ n) (cs n) (cs (n + 1)) (ρ (n + 1))) :
+    ∃ σ : Behavior (∀ i, X i), σ 0 = x ∧ (∀ n, row p (σ n) = cs n) ∧
+      ∀ n, A.step (ρ n) (σ n) (σ (n + 1)) (ρ (n + 1)) := by
+  let Cell (n : Nat) := {v : ∀ i, X i // row p v = cs n}
+  have next : ∀ n (v : Cell n), ∃ w : Cell (n + 1),
+      A.step (ρ n) v.val w.val (ρ (n + 1)) := by
+    intro n v
+    have edge := edges n
+    rw [← v.property] at edge
+    obtain ⟨w, hw, step⟩ := (A.row_step_iff p uniform _ _ _ _).mp edge
+    exact ⟨⟨w, hw⟩, step⟩
+  let path : ∀ n, Cell n := Nat.rec (motive := Cell) ⟨x, start⟩
+    fun n v => Classical.choose (next n v)
+  exact ⟨fun n => (path n).val, rfl, fun n => (path n).property,
+    fun n => Classical.choose_spec (next n (path n))⟩
+
+/-- Collapsing each tuple of classes to one row preserves suffix liveness.
+The concrete domains need not be finite. Acceptance sees the same controls. -/
+theorem row_live_iff (A : StepNBA Q (∀ i, X i)) (uniform : RowUniform p A)
+    (q : Q) (x : ∀ i, X i) :
+    A.withValuation.IsLive (q, x) ↔ (A.byRow p).withValuation.IsLive (q, row p x) := by
+  constructor
+  · rintro ⟨_, ρ, h0, edges, acc⟩
+    let project (s : Q × (∀ i, X i)) := (s.1, row p s.2)
+    exact ⟨fun n => row p (ρ n).2, fun n => project (ρ n), congrArg project h0,
+      fun n => ⟨rfl, (ρ n).2, (ρ (n + 1)).2, rfl, rfl, (edges n).2⟩, acc⟩
+  · rintro ⟨_, ρ, h0, edges, acc⟩
+    obtain ⟨σ, start, _, steps⟩ := A.lift_row_path p uniform
+      (fun n => (ρ n).1) (fun n => (ρ n).2) x (congrArg Prod.snd h0).symm
+      (fun n => (edges n).2)
+    exact ⟨σ, fun n => ((ρ n).1, σ n), Prod.ext (congrArg (@Prod.fst Q (∀ i, C i)) h0) start,
+      fun n => ⟨rfl, steps n⟩, acc⟩
+
+/-- A field may change without leaving its class exactly when the class
+contains at least two values. -/
+def Multiple (i : I) (c : C i) : Prop :=
+  ∃ a b, p i a = c ∧ p i b = c ∧ a ≠ b
+
+/-- Exact feasibility of a nonstuttering edge between inhabited rows.
+A guard may require equality on some fields and disequality on others.
+For the same row we still need a nonfixed field that can actually move. -/
+theorem row_nonstutter_iff (fixed different : I → Prop) (c d : ∀ i, C i)
+    (hc : ∃ x, row p x = c) (hd : ∃ z, row p z = d) :
+    (∃ x z, row p x = c ∧ row p z = d ∧
+      (∀ i, fixed i → x i = z i) ∧ (∀ i, different i → x i ≠ z i) ∧ x ≠ z) ↔
+    (∀ i, different i → ¬ fixed i) ∧
+    (∀ i, fixed i → c i = d i) ∧
+    (∀ i, different i → c i ≠ d i ∨ Multiple p i (c i)) ∧
+    (c ≠ d ∨ ∃ i, ¬ fixed i ∧ Multiple p i (c i)) := by
+  obtain ⟨x, rfl⟩ := hc
+  obtain ⟨z, rfl⟩ := hd
+  constructor
+  · rintro ⟨a, b, ha, hb, same, diff, moved⟩
+    have many : ∀ i, a i ≠ b i → row p x i = row p z i → Multiple p i (row p x i) :=
+      fun i ne e => ⟨a i, b i, congrFun ha i, (congrFun hb i).trans e.symm, ne⟩
+    refine ⟨fun i h hf => diff i h (same i hf), ?_, ?_, ?_⟩
+    · intro i h
+      exact (congrFun ha i).symm.trans ((congrArg (p i) (same i h)).trans (congrFun hb i))
+    · intro i h
+      by_cases e : row p x i = row p z i
+      · exact .inr (many i (diff i h) e)
+      · exact .inl e
+    · by_cases e : row p x = row p z
+      · have change : ∃ i, a i ≠ b i := by
+          apply Classical.byContradiction
+          exact fun h => moved (funext fun i => Classical.byContradiction fun ne => h ⟨i, ne⟩)
+        obtain ⟨i, ne⟩ := change
+        exact .inr ⟨i, fun h => ne (same i h), many i ne (congrFun e i)⟩
+      · exact .inl e
+  · rintro ⟨disjoint, fixedClass, diffClass, move⟩
+    -- From this particular source, change every nonfixed field that can change.
+    have pick : ∀ i, ∃ b, p i b = p i (z i) ∧ (fixed i → x i = b) ∧
+        (¬ fixed i → (p i (x i) ≠ p i (z i) ∨ Multiple p i (p i (x i))) → x i ≠ b) := by
+      intro i
+      by_cases f : fixed i
+      · exact ⟨x i, fixedClass i f, fun _ => rfl, fun nf => False.elim (nf f)⟩
+      by_cases e : p i (x i) = p i (z i)
+      · by_cases m : Multiple p i (p i (x i))
+        · obtain ⟨u, v, hu, hv, ne⟩ := m
+          by_cases h : x i = u
+          · exact ⟨v, hv.trans e, fun hf => False.elim (f hf),
+              fun _ _ eq => ne (h.symm.trans eq)⟩
+          · exact ⟨u, hu.trans e, fun hf => False.elim (f hf), fun _ _ => h⟩
+        · exact ⟨x i, e, fun _ => rfl, fun _ h => False.elim (h.elim (· e) m)⟩
+      · exact ⟨z i, rfl, fun hf => False.elim (f hf),
+          fun _ _ h => e (congrArg (p i) h)⟩
+    let b := fun i => Classical.choose (pick i)
+    have hb : row p b = row p z := funext fun i => (Classical.choose_spec (pick i)).1
+    refine ⟨x, b, rfl, hb, fun i => (Classical.choose_spec (pick i)).2.1,
+      fun i h => (Classical.choose_spec (pick i)).2.2 (disjoint i h) (diffClass i h), ?_⟩
+    intro eq
+    rcases move with ne | ⟨i, nf, m⟩
+    · exact ne ((congrArg (row p) eq).trans hb)
+    · exact (Classical.choose_spec (pick i)).2.2 nf (.inr m) (congrFun eq i)
+
+/-- Without uniformity a lone false-to-true transition becomes an accepting
+self-loop after erasing the field, although no concrete run has two steps. -/
+theorem row_uniformity_counterexample :
+    let erase : ∀ _ : Unit, Bool → Unit := fun _ _ => ()
+    let A : StepNBA Unit (Unit → Bool) :=
+      { init := fun _ _ => True, acc := fun _ => True
+        step := fun _ x z _ => x () = false ∧ z () = true }
+    let x : Unit → Bool := fun _ => false
+    (A.byRow erase).withValuation.IsLive ((), row erase x) ∧
+      ¬ A.withValuation.IsLive ((), x) := by
+  intro erase A x
+  constructor
+  · exact ⟨fun _ => row erase x, fun _ => ((), row erase x), rfl,
+      fun _ => ⟨rfl, x, (fun _ => true), rfl, rfl, rfl, rfl⟩,
+      fun n => ⟨n, Nat.le_refl n, trivial⟩⟩
+  · rintro ⟨_, ρ, _, edges, _⟩
+    have h₀ : (ρ 1).2 () = true := (edges 0).2.2
+    have h₁ : (ρ 1).2 () = false := (edges 1).2.1
+    exact Bool.false_ne_true (h₁.symm.trans h₀)
+
 end StepNBA
 
 

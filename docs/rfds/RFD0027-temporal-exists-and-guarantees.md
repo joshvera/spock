@@ -583,16 +583,32 @@ The checker bounds the dense product at 2²² potential edges.
 
 For state-only guards, all literals on one letter must agree on a single
 valuation. Signed interval constraints handle integer comparisons, Boolean
-fields, exclusions and orders between fields. Isolated remainder comparisons
-with a positive literal divisor can use the attainable signed residues.
+fields, exclusions and orders between fields. A field can also be tested
+against literal bounds and exclusions on its signed remainder by one positive
+literal divisor. Search the negative and nonnegative parts separately, jumping
+to the next permitted remainder and skipping excluded dividends. A second
+divisor or an order relating that dividend to a different field can require
+a finite truth table. Feasibility of each test alone does not prove joint
+feasibility.
 
 For steps on larger scalar domains, partition each field using the cuts from
-both endpoints. Keep two representatives of every nonsingleton interval so
-that a field can change without leaving its interval. Unread fields that can
-vary contribute a single joint change bit. The construction requires that
-step truth depends only on these intervals and which fields changed. For
-example, it supports `x' != x`, while an arbitrary `x' > x` needs more
-information. The observed prefix still runs on concrete valuations.
+both endpoints. Store one row per tuple of intervals and hidden assignment.
+On an observed prefix, evaluate the original predicates on concrete states.
+For the unrestricted suffix, a self-edge can represent either stuttering or
+a genuine change. Check these two possibilities separately for the entire
+label.
+
+On a change, a fixed field must keep its interval. A field required to
+change must enter a different interval or have at least two choices in its
+current one. Conflicting requirements on one field are impossible. When
+the rows agree, some nonfixed field must have a second choice. An unread
+field that can vary also suffices. From any concrete source in the row,
+the next value of each field can be chosen independently. This preserves
+the shared endpoint of consecutive steps. It requires step truth to depend
+only on the endpoint intervals and on which fields changed. For example,
+it supports `x' != x`, while `x' > x` needs more information. See
+`StepNBA.row_nonstutter_iff` and `StepNBA.row_live_iff` in the
+[Lean development](../../formal/TypedTLA/TypedTLA/TemporalOps.lean).
 
 If a continuation remains unresolved, relaxed control liveness supplies
 only an upper bound. An accepting suffix that stutters at the last observed
