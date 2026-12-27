@@ -842,11 +842,13 @@ impl<'s> StoreWriter<'s> {
             let chunk = match self.chunk {
                 Some(chunk) if self.offset + need <= self.chunk_cap => chunk,
                 _ => {
+                    // checked_shl checks the shift count, not the result. On wasm32,
+                    // shifting a full 2^16-word chunk by 16 gave zero, exhausting
+                    // the arena with one chunk per entry from then on.
                     let cap = self
                         .store
                         .first_chunk
-                        .checked_shl(self.next_chunk.min(16) as u32)
-                        .unwrap_or(CHUNK)
+                        .saturating_mul(1usize << self.next_chunk.min(16))
                         .clamp(need, CHUNK);
                     let chunk = self.alloc_chunk(cap);
                     self.chunk = Some(chunk);
