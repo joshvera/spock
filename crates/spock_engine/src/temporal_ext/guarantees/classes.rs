@@ -1,11 +1,10 @@
 //! A finite quotient of unrestricted continuations for literal and equality guards.
 //!
 //! Partition each field at the union of its pre- and post-state cuts. Within
-//! an interval no predicate sees the value, only whether it changed. Two
-//! representatives suffice for a nonsingleton interval: from either one,
-//! both keeping and changing are possible. Unread fields need just one
-//! joint change bit. This works in both directions, edge by edge, even on
-//! infinite runs. Comparing different fields would break this symmetry.
+//! an interval predicates can see whether a field changed, but not its
+//! precise value. From *any* member of a nonsingleton interval we can
+//! choose a different member for the next step. Record that choice on
+//! the edge, without duplicating rows. See StepNBA.row_live_iff.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -13,30 +12,96 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 struct Column {
     values: Vec<i128>,
+    flexible: Vec<bool>,
     stride: usize,
 }
 
 impl Column {
+    fn index(&self, row: usize) -> usize {
+        row / self.stride % self.values.len()
+    }
+
     fn value(&self, row: usize) -> i128 {
-        self.values[row / self.stride % self.values.len()]
+        self.values[self.index(row)]
+    }
+
+    fn can_change(&self, x: usize, y: usize) -> bool {
+        self.index(x) != self.index(y) || self.flexible[self.index(x)]
     }
 
     fn partition(&mut self, lo: i128, hi: i128) {
-        let mut cuts = std::mem::take(&mut self.values);
-        cuts.push(lo);
-        cuts.sort_unstable();
-        cuts.dedup();
-        for (i, &start) in cuts.iter().enumerate() {
-            self.values.push(start);
-            let end = cuts.get(i + 1).map_or(hi, |&next| next - 1);
-            if start < end {
-                self.values.push(start + 1);
-            }
+        self.values.push(lo);
+        self.values.sort_unstable();
+        self.values.dedup();
+        for (i, &start) in self.values.iter().enumerate() {
+            let end = self.values.get(i + 1).map_or(hi, |&next| next - 1);
+            self.flexible.push(start < end);
         }
     }
 }
 
+/// Nonstuttering alternatives for one control label. An equality test
+/// constrains one coordinate. A signed literal may reverse that test.
+#[derive(Default)]
+struct Change<'a> {
+    fixed: Vec<&'a Column>,
+    different: Vec<&'a Column>,
+    free: Vec<&'a Column>,
+    guards: Vec<(&'a IntegerGuard, bool)>,
+}
+
+impl Change<'_> {
+    fn allows(&self, x: usize, y: usize, spare: bool, columns: &BTreeMap<&[u32], Column>) -> bool {
+        // Distinct rows differ on a visible interval or hidden assignment.
+        // Within one row there must still be a witness for a *real* change.
+        (x != y
+            || spare
+            || !self.different.is_empty()
+            || self.free.iter().any(|c| c.can_change(x, y)))
+            && self.fixed.iter().all(|c| c.index(x) == c.index(y))
+            && self.different.iter().all(|c| c.can_change(x, y))
+            && self.guards.iter().all(|(guard, sign)| {
+                guard.holds(|post, path| columns[path].value(if post { y } else { x })) == *sign
+            })
+    }
+}
+
 impl Classifier<'_> {
+    fn change<'a>(
+        &'a self,
+        label: &[Literal],
+        columns: &'a BTreeMap<&[u32], Column>,
+    ) -> Option<Change<'a>> {
+        let mut test = Change::default();
+        let mut fixed = BTreeMap::new();
+        for l in label.iter().filter(|l| l.atom.step) {
+            let i = l.atom.pred as usize;
+            if let StepTable::Uniform(v) = self.steps[i] {
+                if v != l.positive {
+                    return None;
+                }
+                continue;
+            }
+            let id = self.planner.steps[i].0.f;
+            if let Some((path, same)) = self.checks.equality.get(&id) {
+                let keep = *same == l.positive;
+                if fixed.insert(path.as_slice(), keep).is_some_and(|prev| prev != keep) {
+                    return None;
+                }
+            } else {
+                test.guards.push((&self.checks.steps[&id], l.positive));
+            }
+        }
+        for (&path, col) in columns {
+            match fixed.get(path) {
+                Some(true) => test.fixed.push(col),
+                Some(false) => test.different.push(col),
+                None => test.free.push(col),
+            }
+        }
+        Some(test)
+    }
+
     pub(super) fn partition(
         &self,
         aut: &Automaton,
@@ -86,9 +151,6 @@ impl Classifier<'_> {
         if columns.values().any(|col| col.stride == 0) {
             return Ok(None);
         }
-        if spare {
-            width = width.saturating_mul(2);
-        }
         check_size(aut, width)?;
         // The initial representative is arbitrary within its interval.
         // Never use equality of two projected graph rows as a step test:
@@ -115,17 +177,9 @@ impl Classifier<'_> {
             }
             self.checks.integer[&self.planner.states[i].0.f].holds(|_, path| columns[path].value(x))
         };
-        let step = |i: usize, x: usize, y: usize| {
-            if let StepTable::Uniform(v) = self.steps[i] {
-                return v;
-            }
-            let id = self.planner.steps[i].0.f;
-            if let Some((path, same)) = self.checks.equality.get(&id) {
-                let col = &columns[path.as_slice()];
-                return (col.value(x) == col.value(y)) == *same;
-            }
-            self.checks.steps[&id].holds(|post, path| columns[path].value(if post { y } else { x }))
-        };
-        Ok(Some(product(aut, width, rows, state, step)))
+        let changes: Vec<_> = aut.labels.iter().map(|label| self.change(label, &columns)).collect();
+        Ok(Some(product(aut, width, rows, state, |q, x, y| {
+            changes[q].as_ref().is_some_and(|change| change.allows(x, y, spare, &columns))
+        })))
     }
 }

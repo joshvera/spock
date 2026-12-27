@@ -3011,3 +3011,54 @@ fn guarantees_cannot_extend_a_prefix_beyond_checked_integer_limits() {
         );
     }
 }
+
+#[test]
+fn guarantees_changes_within_a_row_share_one_witness() {
+    // The old grid needed 4^6 rows and exhausted the edge limit. There
+    // are just 2^6 interval rows. Every nonnegative field can still vary.
+    let src = r#"
+        struct State { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int }
+        impl State {
+            action init() -> State { Self { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0 } }
+            action next(self) -> State { self }
+        }
+        fn env() -> Temporal { always(fn(s: State) { true }) }
+        fn frozen() -> Temporal {
+            always(fn(s: State, t: State) { s.a == t.a }) &&
+            always(fn(s: State, t: State) { s.b == t.b }) &&
+            always(fn(s: State, t: State) { s.c == t.c }) &&
+            always(fn(s: State, t: State) { s.d == t.d }) &&
+            always(fn(s: State, t: State) { s.e == t.e })
+        }
+        fn base() -> Temporal {
+            always(fn(s: State) {
+                s.a >= 0 && s.b >= 0 && s.c >= 0 && s.d >= 0 && s.e >= 0 && s.f >= 0
+            }) && frozen() && always(eventually(fn(s: State, t: State) { true }))
+        }
+        fn free() -> Temporal { guarantees(env(), base()) }
+        fn locked() -> Temporal {
+            guarantees(env(), base() && always(fn(s: State, t: State) { s.f == t.f }))
+        }
+        fn conflict() -> Temporal {
+            guarantees(env(), base() && eventually(fn(s: State, t: State) { s.a != t.a }))
+        }
+        fn singleton() -> Temporal {
+            guarantees(env(), base() && always(fn(s: State) { s.f == 0 }))
+        }
+        fn spare() -> Temporal {
+            guarantees(env(), frozen() && always(eventually(fn(s: State, t: State) { true })))
+        }
+        model allowed { init=State::init; next=State::next; properties=[free,spare]; }
+        model fixed { ..allowed; properties=[locked]; }
+        model both { ..allowed; properties=[conflict]; }
+        model point { ..allowed; properties=[singleton]; }
+    "#;
+    assert_eq!(run_both_backends(src, "allowed").outcome, Outcome::Ok);
+    for model in ["fixed", "both", "point"] {
+        assert!(
+            matches!(run_both_backends(src, model).outcome,
+                Outcome::TemporalViolated { ending: Ending::Prefix, ref trace, .. } if trace.len() == 1),
+            "{model}"
+        );
+    }
+}

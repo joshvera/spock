@@ -615,10 +615,16 @@ impl Classifier<'_> {
             width,
             rows,
             |i, x| state_tables[i].as_ref().expect("complete truth tables")[x],
-            |i, x, y| match &step_tables[i] {
-                StepTable::Uniform(v) => *v,
-                StepTable::Dense(table) => table[x * width + y],
-                StepTable::Partial => unreachable!("complete truth tables"),
+            |q, x, y| {
+                x != y
+                    && aut.labels[q].iter().filter(|l| l.atom.step).all(|l| {
+                        let value = match &step_tables[l.atom.pred as usize] {
+                            StepTable::Uniform(v) => *v,
+                            StepTable::Dense(table) => table[x * width + y],
+                            StepTable::Partial => unreachable!("complete truth tables"),
+                        };
+                        value == l.positive
+                    })
             },
         ))
     }
@@ -642,7 +648,8 @@ fn product(
     width: usize,
     rows: Vec<usize>,
     state: impl Fn(usize, usize) -> bool,
-    step: impl Fn(usize, usize, usize) -> bool,
+    // All step literals must hold on the very same nonstuttering move.
+    change: impl Fn(usize, usize, usize) -> bool,
 ) -> Continuations {
     let nodes = aut.labels.len() * width;
     let mut valid = vec![false; nodes];
@@ -657,21 +664,17 @@ fn product(
         if successors.is_empty() {
             continue;
         }
-        let label = &aut.labels[q];
+        let stay = aut.labels[q]
+            .iter()
+            .filter(|l| l.atom.step)
+            .all(|l| l.stutter.expect("signed step stutter"));
         for x in 0..width {
             let from = q * width + x;
             if !valid[from] {
                 continue;
             }
             for y in 0..width {
-                let allowed = label.iter().filter(|l| l.atom.step).all(|l| {
-                    if x == y {
-                        l.stutter.expect("signed step stutter")
-                    } else {
-                        step(l.atom.pred as usize, x, y) == l.positive
-                    }
-                });
-                if allowed {
+                if (x == y && stay) || change(q, x, y) {
                     for &q2 in successors {
                         let to = q2 as usize * width + y;
                         if valid[to] {
