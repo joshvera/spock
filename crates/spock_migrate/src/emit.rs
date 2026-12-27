@@ -6747,6 +6747,18 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    // The parser also tags user-defined names such as Nat as number sets.
+    // Only a standard module can justify folding those names as infinite.
+    fn builtin_domain(&self, name: &str) -> bool {
+        !self.defs.contains_key(name)
+            && !self.env.vars.contains_key(name)
+            && !self.env.consts.contains_key(name)
+            && (name == "STRING"
+                || self.module.extends.iter().any(|m| {
+                    matches!(m.as_str(), "Integers" | "Reals") || (name == "Nat" && m == "Naturals")
+                }))
+    }
+
     /// A known answer also means evaluating the domain cannot raise an
     /// error. Never discard a demanded factor such as {1 \div x}.
     fn known_empty_set(&self, set: &Expr) -> Option<bool> {
@@ -6774,7 +6786,8 @@ impl<'a> Emitter<'a> {
                     ExprKind::IntSet => "Int",
                     _ => "STRING",
                 };
-                (!self.cfg.constants.iter().any(|c| c.name == name)).then_some(false)
+                (self.builtin_domain(name) && !self.cfg.constants.iter().any(|c| c.name == name))
+                    .then_some(false)
             }
             ExprKind::Infix(InfixOp::CartProd, a, b) => {
                 let left = self.known_empty_set(a)?;
@@ -8184,7 +8197,7 @@ impl<'a> Emitter<'a> {
                     _ => "STRING",
                 };
                 let Some(binding) = self.cfg.constants.iter().find(|c| c.name == name) else {
-                    return Some("false".into());
+                    return self.builtin_domain(name).then(|| "false".into());
                 };
                 match &binding.kind {
                     crate::cfg::AssignKind::Value(crate::cfg::CfgVal::Set(xs)) => {
@@ -8211,7 +8224,10 @@ impl<'a> Emitter<'a> {
             {
                 // Seq({}) contains only the empty sequence. With any
                 // element there is a sequence of every length.
-                if self.env.cfg_overrides.contains_key("Seq") || !finite {
+                if self.env.cfg_overrides.contains_key("Seq")
+                    || self.defs.contains_key("Seq")
+                    || !finite
+                {
                     return None;
                 }
                 self.emit_set_test(&args[0], scope, SetTest::Empty, depth + 1)

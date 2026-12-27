@@ -840,3 +840,27 @@ Inv == PRED
     // sTLA+ InitialStateAsked compares against an interval of this size per state.
     assert_eq!(check("(0..(x * 400)) # (0..1600000)", true), Outcome::Ok);
 }
+
+#[test]
+fn user_defined_number_sets_do_not_fold_to_nonempty_infinite_domains() {
+    let tla = r#"
+---- MODULE Shadow ----
+VARIABLE x
+Nat == {1} \ {1}
+Init == x = 0
+Next == x' = x
+Inv == Nat # {}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        for name in ["Nat", "Int"] {
+            let m = migrate_str(&tla.replace("Nat", name), Some(cfg), &options).unwrap();
+            if m.typecheck_errors.is_empty() && !m.code.contains("TODO") {
+                let outcome = check_migrated("shadow.spock", &m.code).outcome;
+                assert!(matches!(outcome, Outcome::InvariantViolated { .. }), "{}", m.code);
+            }
+        }
+    }
+}
