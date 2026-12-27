@@ -8258,14 +8258,28 @@ impl<'a> Emitter<'a> {
     // The field type may not capture a finite set such as SUBSET {1} or
     // {"read", "write"}. Enumerate the domain in the original definition.
     fn record_domain(&self, name: &str) -> Option<&'a Expr> {
-        let Ty::Struct(_) = self.env.set_def_types.get(name)? else { return None };
+        let ty = self.env.set_def_types.get(name)?;
         let def = *self.defs.get(name)?;
-        matches!(def.body.kind, ExprKind::RecordSet(_)).then_some(&def.body)
+        match ty {
+            Ty::Struct(_) if matches!(def.body.kind, ExprKind::RecordSet(_)) => Some(&def.body),
+            // A tagged enum can include more values than the union. Use
+            // the actual record sets when the type cannot enumerate them.
+            Ty::TaggedEnum(_)
+                if def.params.is_empty()
+                    && !def.is_recursive
+                    && self.resolve_record_set_arms(&def.body).is_some()
+                    && !self.set_expr_exact_match_ty(&def.body, ty, None, 0) =>
+            {
+                Some(&def.body)
+            }
+            _ => None,
+        }
     }
 
     fn emit_named_domain(&mut self, name: &str, ty: &Ty, scope: &Scope) -> String {
         if let Some(expr) = self.record_domain(name) {
-            self.emit_expr(expr, scope, Some(&Ty::Set(Box::new(ty.clone()))))
+            let set = self.emit_expr(expr, scope, Some(&Ty::Set(Box::new(ty.clone()))));
+            if matches!(expr.kind, ExprKind::Infix(..)) { format!("({set})") } else { set }
         } else {
             self.set_expr_for_type(ty)
         }
