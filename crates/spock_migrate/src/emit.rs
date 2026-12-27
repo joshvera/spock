@@ -8399,8 +8399,20 @@ impl<'a> Emitter<'a> {
                         _ => {}
                     }
                 }
-                "Assert" if args.len() == 2 => {
-                    return self.emit_expr(&args[0], scope, None);
+                // TLC.tla defines TLCEval(v) == v. Preserve the argument's type.
+                "TLCEval" if args.len() == 1 && !self.defs.contains_key("TLCEval") => {
+                    return self.emit_expr(&args[0], scope, expected);
+                }
+                "Assert" if args.len() == 2 && !self.defs.contains_key("Assert") => {
+                    // TLC evaluates both arguments. The result is TRUE or a demanded error,
+                    // even when the caller negates it. A singleton choice preserves that
+                    // behavior in Spock, which has no primitive for TLC's error message.
+                    let cond = self.emit_expr(&args[0], scope, Some(&Ty::Bool));
+                    let msg = self.emit_expr(&args[1], scope, None);
+                    let pair = fresh_local_name("_assert_args", scope);
+                    return format!(
+                        "{{ let {pair} = ({cond}, {msg}); choose _ok in {{true}} {{ {pair}.0 }} }}"
+                    );
                 }
                 "IsUndirectedGraph" if args.len() == 1 => {
                     let g = self.emit_expr(&args[0], scope, None);

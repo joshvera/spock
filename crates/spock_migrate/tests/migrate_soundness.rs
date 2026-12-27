@@ -544,3 +544,42 @@ Inv == PRED
         ));
     }
 }
+
+#[test]
+fn a_demanded_tlc_assertion_cannot_be_negated_into_success() {
+    // ValidationTestSuite Not/TlcAssert. TLC errors on a failed assertion,
+    // so a surrounding negation must never turn it into a passing check.
+    let tla = r#"
+---- MODULE AssertProbe ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = TRUE
+Next == x' = 1 - x /\ y' = (PRED)
+Inv == y
+====
+"#;
+    for optimize in [true, false] {
+        let check = |expr: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(
+                &tla.replace("PRED", expr),
+                Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(
+                migrated.typecheck_errors.is_empty(),
+                "{:?}\n{}",
+                migrated.typecheck_errors,
+                migrated.code
+            );
+            check_migrated("assert_probe.spock", &migrated.code).outcome
+        };
+        assert!(matches!(check(r#"~Assert(FALSE, "failure")"#), Outcome::Error { .. }));
+        assert!(matches!(check(r"Assert(TRUE, 1 \div x)"), Outcome::Error { .. }));
+        assert_eq!(check(r#"TRUE \/ Assert(FALSE, "skipped")"#), Outcome::Ok);
+        assert_eq!(check(r#"Assert(x >= 0, "ok")"#), Outcome::Ok);
+        assert_eq!(check("TLCEval(x + 1) > 0"), Outcome::Ok);
+        assert!(matches!(check("TLCEval(x = 0)"), Outcome::InvariantViolated { .. }));
+    }
+}
