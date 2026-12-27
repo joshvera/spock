@@ -4015,8 +4015,32 @@ impl<'a> Emitter<'a> {
                 Expr::new(ExprKind::ConjList(rest_conjs.into_iter().cloned().collect()), body.span);
         }
 
-        // Bind quantifier variables into `inner`.
-        let bs = self.emit_binders_into(bounds, scope, &mut inner);
+        // In \E s \in SUBSET S : s = {} /\ A, only {} reaches A.
+        // Keep the guard and evaluate S once. Looking past any preceding
+        // predicate could skip an error on one of the nonempty subsets.
+        let first = match &body.kind {
+            ExprKind::Infix(InfixOp::And, first, _) => first.as_ref(),
+            ExprKind::ConjList(parts) if !parts.is_empty() => &parts[0],
+            _ => body,
+        };
+        let bs = if self.opts.optimize
+            && let [bound] = bounds
+            && let [pat @ BoundPat::Ident(name)] = bound.pats.as_slice()
+            && let ExprKind::Prefix(PrefixOp::Powerset, domain) = &bound.domain.kind
+            && let ExprKind::Infix(InfixOp::Eq, lhs, rhs) = &first.kind
+            && matches!(&lhs.kind, ExprKind::Ident(id) if id == name)
+            && matches!(&rhs.kind, ExprKind::SetLit(xs) if xs.is_empty())
+        {
+            let value = self.emit_set_value(domain, scope);
+            let local = fresh_local_name("_domain", scope);
+            let var = match self.guess_expr_ty(domain, scope) {
+                Some(ty @ Ty::Set(_)) => bind_pat_typed(pat, &ty, &mut inner),
+                _ => bind_pat_into(pat, &mut inner),
+            };
+            format!("{var} in {{({{ let {local} = {value}; {local} - {local} }})}}")
+        } else {
+            self.emit_binders_into(bounds, scope, &mut inner)
+        };
         let combined = if extra_conjs.is_empty() {
             body_to_emit
         } else {

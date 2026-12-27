@@ -909,3 +909,36 @@ Inv == Nat # {}
         }
     }
 }
+
+#[test]
+fn empty_subset_guard_preserves_domain_evaluation_and_later_uses() {
+    // FuzzTLA manyan-029. An unconstrained search here has 2^27 candidates.
+    let tla = r#"
+---- MODULE GuardedSubset ----
+EXTENDS Integers, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == \E s \in SUBSET S : GUARD /\ x' = 1 - x + Cardinality(s)
+Inv == x = 0
+====
+"#;
+    let run = |domain: &str, guard: &str, optimize| {
+        let src = tla.replace("SUBSET S", &format!("SUBSET ({domain})")).replace("GUARD", guard);
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let m = migrate_str(&src, Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"), &options).unwrap();
+        assert!(m.typecheck_errors.is_empty(), "{}", m.code);
+        if optimize && guard == "s = {}" {
+            assert!(!m.code.contains(".subsets()"), "{}", m.code);
+        }
+        check_migrated("subset.spock", &m.code).outcome
+    };
+    for optimize in [true, false] {
+        assert!(matches!(run("1..3", "s = {}", optimize), Outcome::InvariantViolated { .. }));
+        assert!(matches!(run(r"{1 \div x}", "s = {}", optimize), Outcome::Error { .. }));
+        assert!(matches!(run("1..2", "s # {}", optimize), Outcome::InvariantViolated { .. }));
+    }
+    assert!(matches!(
+        run("IF x = 0 THEN 1..27 ELSE {}", "s = {}", true),
+        Outcome::InvariantViolated { .. }
+    ));
+}
