@@ -247,11 +247,11 @@ fn run_case(
             Err(problem) => return CaseRun::not_run(problem, NotRunCause::Source),
         };
     match &config.engine {
-        Engine::Proof(settings) => prove(loaded, workers, settings, &config.cache, context),
+        Engine::Proof(settings) => prove(loaded, workers, settings, config, context),
         Engine::Symbolic(settings) => symbolic(loaded, settings, &config.cache),
         Engine::Explicit { proof, .. } if is_abstract(&loaded.program) => {
             if has_proof_obligations(&loaded.program) {
-                return prove(loaded, workers, proof, &config.cache, context);
+                return prove(loaded, workers, proof, config, context);
             }
             // Nothing to prove, and nothing to check finitely: the concrete loader says what
             // to bind.
@@ -387,17 +387,17 @@ fn prove(
     loaded: Loaded,
     workers: NonZeroUsize,
     settings: &ProofSettings,
-    cache: &CacheSettings,
+    config: &RunConfig,
     context: &Context<'_>,
 ) -> CaseRun {
     let options = ProveOptions {
         solver: settings.solver,
         timeout: settings.timeout,
-        workers: workers.get(),
+        workers: config.budget.proof_workers(workers, settings.solver, &loaded.program),
         check_vacuity: settings.check_vacuity,
         dump_smt: settings.dump_smt,
-        no_cache: !cache.enabled,
-        cache_dir: cache.dir.clone(),
+        no_cache: !config.cache.enabled,
+        cache_dir: config.cache.dir.clone(),
     };
     let progress = |event| context.observer.prove_event(context.index, context.case, event);
     let report = spock_smt::prove_with_progress(&loaded.program, &options, &progress);

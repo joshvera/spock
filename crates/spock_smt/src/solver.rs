@@ -38,6 +38,22 @@ impl Solver {
         }
     }
 
+    /// Worker count for an automatically sized proof, within the suite's
+    /// lane budget (zero delegates to Rayon's default). Explicit worker
+    /// requests bypass this policy.
+    pub fn default_proof_workers(self, program: &spock_ir::Program, budget: usize) -> usize {
+        // #92. Native floating-point proofs build large bit-level circuits
+        // per solver session. Reuse a warm session instead of duplicating it
+        // across cores and competing for the per-obligation time budget.
+        if self == Solver::Native
+            && program.tys.iter().any(|ty| matches!(ty, spock_ir::Type::Float(_)))
+        {
+            1
+        } else {
+            budget
+        }
+    }
+
     pub fn binary(self) -> &'static str {
         match self {
             Solver::Z3 => "z3",

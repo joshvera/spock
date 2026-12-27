@@ -37,7 +37,7 @@ pub struct ProveOptions {
     pub solver: Solver,
     /// Per-obligation solver timeout.
     pub timeout: Duration,
-    /// Maximum parallel solver workers (0 = rayon default).
+    /// Maximum parallel solver workers (0 = automatic, see [`Solver::default_proof_workers`]).
     pub workers: usize,
     /// Check that `assumptions` are satisfiable (catches vacuous proofs).
     pub check_vacuity: bool,
@@ -601,8 +601,13 @@ fn solve_tasks(
     }
     // Every obligation is encoded and decoded on a worker, so the workers get the big stack
     // too (P1-AA); `num_threads(0)` is rayon's default count.
+    let workers = if options.workers == 0 {
+        options.solver.default_proof_workers(enc.program, 0)
+    } else {
+        options.workers
+    };
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(options.workers)
+        .num_threads(workers)
         .stack_size(crate::stack::STACK_BYTES)
         .build()
         .map_err(|e| e.to_string())?;
