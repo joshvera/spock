@@ -1,0 +1,280 @@
+// tlaplus/Examples, KeyValueStore/MCKVsnap.cfg. Three one-shot snapshot
+// transactions on two keys. Each operation batch reads or writes each
+// selected key once. All reads precede all writes, so the order within
+// either batch does not affect the ClientCentric snapshot isolation test.
+
+type Key = 0..2;
+
+type Tx = 0..3;
+
+type Store = Map<Key, Option<Tx>>;
+
+type Order = Map<Tx, Tx>;
+
+const INITIAL: Store = {k -> None for k: Key};
+const ORDERS: Set<Order> = {p for p in maps(0..3, 0..3) if {p[t] for t: Tx}.len() == 3};
+
+type Pc =
+    | Start
+    | Read
+    | Update
+    | Commit
+    | Done
+
+struct Client {
+    pc: Pc,
+    open: Bool,
+    snapshot: Store,
+    missed: Set<Key>,
+    read_keys: Set<Key>,
+    write_keys: Set<Key>,
+    reads: Store,
+}
+
+struct State {
+    store: Store,
+    clients: Map<Tx, Client>,
+}
+
+fn rename(store: Store, p: Order) -> Store {
+    {
+        k -> match store[k] {
+            None => None,
+            Some(t) => Some(p[t]),
+        } for k in store.keys()
+    }
+}
+
+impl Client {
+    // A successful COMMIT logs a write of the transaction id for each
+    // write key. The abort arm in KVsnap leaves the transaction open.
+    fn writes(self) -> Set<Key> {
+        if self.pc == Done && !self.open { self.write_keys } else { {} }
+    }
+
+    fn apply(self, t: Tx, parent: Store) -> Store {
+        let writes = self.writes();
+        {k -> if k in writes { Some(t) } else { parent[k] } for k: Key}
+    }
+
+    // CT_SI requires one state, no later than the transaction's parent,
+    // that explains all reads and agrees with the parent on written keys.
+    fn commit_test(self, parent: Store, prior: Set<Store>) -> Bool {
+        exists s in prior {
+            all k in self.reads.keys() {
+                s[k] == self.reads[k]
+            }
+            && all k in self.writes() {
+                s[k] == parent[k]
+            }
+        }
+    }
+}
+
+impl State {
+    action init() -> State {
+        let empty = Client {
+            pc: Start,
+            open: false,
+            snapshot: INITIAL,
+            missed: {},
+            read_keys: {},
+            write_keys: {},
+            reads: {},
+        };
+        State { store: INITIAL, clients: {i -> empty for i: Tx} }
+    }
+
+    action step(self, t: Tx) -> State {
+        let c = self.clients[t];
+        require c.pc != Done;
+        match c.pc {
+            Start => {
+                any rk in (0..2).subsets(),
+                wk in (0..2).subsets() {
+                    require rk.len() > 0 && wk.len() > 0;
+                    let opened = Client {
+                        ..c,
+                        pc: Read,
+                        open: true,
+                        snapshot: self.store,
+                        read_keys: rk,
+                        write_keys: wk,
+                    };
+                    Self {
+                        ..self,
+                        clients: self.clients.update(t, opened),
+                    }
+                }
+            },
+            Read => {
+                let reads = {k -> c.snapshot[k] for k in c.read_keys};
+                Self {
+                    ..self,
+                    clients:
+                        self.clients.update(
+                            t,
+                            Client {
+                                ..c,
+                                pc: Update,
+                                reads,
+                            }
+                        ),
+                }
+            },
+            Update => {
+                let snapshot = {
+                    k -> if k in c.write_keys { Some(t) } else { c.snapshot[k] } for k: Key
+                };
+                Self {
+                    ..self,
+                    clients:
+                        self.clients.update(
+                            t,
+                            Client {
+                                ..c,
+                                pc: Commit,
+                                snapshot,
+                            }
+                        ),
+                }
+            },
+            Commit => {
+                if (c.missed & c.write_keys).len() == 0 {
+                    let committed = Client {
+                        ..c,
+                        pc: Done,
+                        open: false,
+                    };
+                    let after = self.clients.update(t, committed);
+                    Self {
+                        store:
+                            {
+                                k -> if k in c.write_keys {
+                                    c.snapshot[k]
+                                } else {
+                                    self.store[k]
+                                } for k: Key
+                            },
+                        clients:
+                            {
+                                i -> if after[i].open {
+                                    Client {
+                                        ..after[i],
+                                        missed: after[i].missed | c.write_keys,
+                                    }
+                                } else {
+                                    after[i]
+                                } for i: Tx
+                            },
+                    }
+                } else {
+                    Self {
+                        ..self,
+                        clients:
+                            self.clients.update(
+                                t,
+                                Client {
+                                    ..c,
+                                    pc: Done,
+                                }
+                            ),
+                    }
+                }
+            },
+            Done => self,
+        }
+    }
+
+    fn finished(self) -> Bool {
+        all t: Tx {
+            self.clients[t].pc == Done
+        }
+    }
+
+    action next(self) -> State {
+        if self.finished() {
+            self
+        } else {
+            any t: Tx {
+                self.step(t)
+            }
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        all k: Key {
+            k in self.store.keys()
+        }
+        && all t: Tx {
+            t in self.clients.keys()
+        }
+    }
+
+    fn snapshot_isolation(self) -> Bool {
+        // Enumerate the six execution orders. Repeated logs in Range(ops)
+        // can only be read-only or empty, since each writer writes its
+        // unique id. Repeating a read-only log changes no parent states.
+        exists order in ORDERS {
+            let a = self.clients[order[0]];
+            let b = self.clients[order[1]];
+            let c = self.clients[order[2]];
+            let second = a.apply(order[0], INITIAL);
+            let third = b.apply(order[1], second);
+            a.commit_test(INITIAL, {INITIAL})
+            && b.commit_test(second, {INITIAL, second})
+            && c.commit_test(third, {INITIAL, second, third})
+        }
+    }
+
+    fn renamed(self, p: Order) -> State {
+        Self {
+            store: rename(self.store, p),
+            clients:
+                {
+                    t -> {
+                        let c = self.clients[
+                            choose i: Tx {
+                                p[i] == t
+                            }
+                        ];
+                        Client {
+                            ..c,
+                            snapshot: rename(c.snapshot, p),
+                            reads: rename(c.reads, p),
+                        }
+                    } for t: Tx
+                },
+        }
+    }
+
+    // TxIdSymmetric. Each non-stuttering step strictly increases the
+    // sum of the program counters, which is invariant under a renaming.
+    // Thus every infinite execution eventually stutters. At any unfinished
+    // state some process stays enabled, ruling that suffix out by WF.
+    fn representative(self) -> State {
+        choose s in {self.renamed(p) for p in ORDERS} {
+            true
+        }
+    }
+
+    fn termination() -> Temporal {
+        eventually(State::finished)
+    }
+}
+
+model three {
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::snapshot_isolation,
+    ];
+    fairness = [
+        all t: Tx {
+            weakly_fair(fn(s: State) { s.step(t) })
+        },
+    ];
+    properties = [State::termination];
+    view = State::representative;
+}
