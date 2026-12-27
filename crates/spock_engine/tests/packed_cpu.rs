@@ -821,3 +821,115 @@ model m {init=State::init;next=State::next;assumptions=[allowed];invariants=[Sta
         );
     }
 }
+
+// A complete warm frontier of 260 states, followed by a level large
+// enough to grow the exact table. Two different edges and stutters
+// make generated counts sensitive to where the first failure occurs.
+const BLOCKS: &str = r#"
+struct State { phase:String, n:Int, }
+impl State {
+    action init() -> State { State { phase:"start", n:0 } }
+    action step(self, i:Int) -> State { State { phase:"end", n:self.n * 80 + i } }
+    action next(self) -> State {
+        any {
+            { require self.phase=="start"; any x in 0..=259 { State { phase:"run", n:x } } },
+            { require self.phase=="run"; any i in 0..=79 { any { self, self.step(i), self.step(i) } } },
+            { require self.phase=="end"; self },
+        }
+    }
+    fn valid(self) -> Bool { self.n < 100000 }
+}
+model m { init=State::init; next=State::next; invariants=[State::valid]; }
+"#;
+
+fn compare_auto(p: &Program) -> packed_cpu::Run {
+    let reference = spock_engine::check_on(p, &options(), Backend::Vm);
+    let run = packed_cpu::check(p, &options(), packed_cpu::Mode::Auto).unwrap();
+    let r = &run.report;
+    assert_eq!(r.outcome, reference.outcome, "{}", run.detail);
+    assert_eq!(
+        (r.distinct, r.generated, r.depth),
+        (reference.distinct, reference.generated, reference.depth),
+        "{}",
+        run.detail
+    );
+    assert_eq!(r.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!(r.unchecked, reference.unchecked);
+    assert_eq!(r.witnesses, reference.witnesses);
+    run
+}
+
+#[test]
+fn batched_emissions_count_duplicate_edges_stutters_and_the_first_problem() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let ok = compare_auto(&load(BLOCKS));
+    assert!(ok.detail.contains("block,"), "{}", ok.detail);
+    assert_eq!(ok.report.outcome, Outcome::Ok);
+    assert_eq!((ok.report.distinct, ok.report.generated, ok.report.depth), (21061, 83461, 3));
+    let bad = compare_auto(&load(&BLOCKS.replace("100000", "20217")));
+    assert!(bad.detail.contains("confirmed"), "{}", bad.detail);
+    assert!(matches!(bad.report.outcome, Outcome::InvariantViolated { .. }));
+    let dead = compare_auto(&load(
+        &BLOCKS
+            .replace("require self.phase==\"run\";", "require self.phase==\"run\" && self.n!=53;"),
+    ));
+    assert!(dead.detail.contains("confirmed"), "{}", dead.detail);
+    assert!(matches!(dead.report.outcome, Outcome::Deadlock { .. }));
+    assert_eq!((dead.report.distinct, dead.report.generated, dead.report.depth), (4501, 12981, 3));
+}
+
+#[test]
+fn block_capacity_limits_drop_all_provisional_counts_and_resume_the_prefix() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    // More than 65,536 different slot values, then more than 4,096
+    // emissions on a single parent, then a partial operation.
+    for case in [
+        BLOCKS.replace("* 80", "* 260").replace("0..=79", "0..=259"),
+        BLOCKS.replace("0..=79", "0..=1600").replace("100000", "1000"),
+        BLOCKS.replace("self.n * 80 + i", "i / (self.n - 31)"),
+    ] {
+        let run = compare_auto(&load(&case));
+        assert!(run.detail.contains("block declined"), "{}", run.detail);
+    }
+}
+
+#[test]
+fn a_declared_symmetry_keeps_the_first_concrete_state_and_action_arguments() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let source = r#"
+type Worker;
+struct State { phase:String, id:Int, active:Set<Worker>, }
+impl State {
+    action init()->State { State { phase:"init", id:0, active:{} } }
+    action start(self, w:Worker)->State {
+        require !(w in self.active);
+        Self { ..self, active:self.active | {w} }
+    }
+    action next(self)->State {
+        any {
+            { require self.phase=="init"; any i in 1..=300 { Self { ..self, phase:"run", id:i } } },
+            { require self.phase=="run"; any w:Worker { self.start(w) } },
+        }
+    }
+    fn safe(self)->Bool { self.id!=167 || self.active.len()<3 }
+}
+model m {
+    type Worker = {w1,w2,w3};
+    init=State::init;next=State::next;
+    invariants=[State::safe];symmetry=[Worker];
+}
+"#;
+    let run = compare_auto(&load(source));
+    assert!(run.detail.contains("block,") && run.detail.contains("confirmed"), "{}", run.detail);
+    assert!(matches!(run.report.outcome, Outcome::InvariantViolated { .. }));
+    let all = compare_auto(&load(&source.replace("self.id!=167", "true")));
+    assert!(matches!(all.report.outcome, Outcome::Deadlock { .. }));
+    assert_eq!(all.report.distinct, 1201);
+    assert!(all.detail.contains("confirmed"), "{}", all.detail);
+}

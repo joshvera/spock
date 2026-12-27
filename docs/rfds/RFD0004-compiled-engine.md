@@ -41,7 +41,8 @@ and counters. Exhausted memory stops the check.
 Promotion takes place once between complete BFS levels. The existing checker handles
 assumptions, initialization, initial invariants and discovery order. It keeps its prefix
 frozen, including the unexpanded frontier. A transfer is limited to 8,192 distinct states
-and requires a single exact worker with no active reductions, graph checks or state limits.
+and requires a single exact worker with no graph checks or state limits. Packed layouts
+require an unreduced search. The ordinary block path below admits declared symmetry.
 Unsupported obligations and plans stay on the ordinary path in `auto` and `try`. An explicit
 GPU request takes precedence. All CPU routes check the declared invariants first, followed
 by additional inductive predicates in declaration order. The packed compiler passes that
@@ -118,6 +119,27 @@ Compilation and search have independent bounds on expressions, cases, nodes, rec
 work and levels. An unsuccessful proof or a complexity cutoff discards the speculative
 counts and resumes from the untouched prefix. An allocation failure or exhausted
 memory budget stops the check.
+
+### Blocks of ordinary successors
+
+When a model lacks a packed layout, auto can still use the ordinary compiled
+actions and check predicates on a compact FIFO. This path also admits declared
+symmetry. It stores the concrete first arrival and the usual least renaming as
+separate values. A dictionary assigns each complete interned word a 16-bit code.
+A hash is only a hint. A match requires equality of every code in the key.
+
+The compiler emits successors into a bounded batch in parent and action order.
+The search prefetches the corresponding table entries and processes the batch in
+order. Each emission carries its original ordinal, even when earlier duplicates
+or stutters need no insertion. An invariant failure truncates the counters there.
+A deadlock waits for all prior emissions. The ordinary engine confirms the first
+failing path after releasing the table, just as for packed states.
+
+An unrepresentable word, large fanout, evaluation error or failed confirmation
+returns to ordinary BFS at the parked frontier. Its counters exclude the discarded
+work. Memory exhaustion stops the search. The Linux memory checks reread the
+current process and host usage from open procfs descriptors, with the ordinary
+snapshot as a fallback.
 
 ## Motivation
 

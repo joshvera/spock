@@ -84,7 +84,7 @@ pub fn check(program: &Program, options: &Options, mode: Mode) -> Result<Run, St
         && model.constraints.is_empty()
         && model.step_constraints.is_empty()
         && model.step_properties.is_empty()
-        && model.symmetry.is_empty()
+        && (model.symmetry.is_empty() || mode == Mode::Auto)
         && model.view.is_none()
         && model.terminal.is_none()
         && model.hidden.is_empty()
@@ -151,6 +151,27 @@ impl Request {
         Ok(Run { report, detail: self.detail })
     }
 
+    pub(crate) fn can_block(&self) -> bool {
+        self.automatic() && !self.replay
+    }
+    pub(crate) fn block_result(
+        &mut self,
+        width: usize,
+        n: usize,
+        transfer: Duration,
+        native: Duration,
+        total: Duration,
+    ) {
+        self.detail = format!(
+            "block, {width} slots, prefix {n} states, transfer {:.2} ms, native {:.2} ms, bfs {:.2} ms",
+            transfer.as_secs_f64() * 1000.,
+            native.as_secs_f64() * 1000.,
+            (total - transfer - native).as_secs_f64() * 1000.
+        );
+    }
+    pub(crate) fn block_declined(&mut self) {
+        self.detail.push_str(", block declined");
+    }
     pub(crate) fn confirmed(&mut self) {
         self.detail.push_str(", confirmed path on ordinary CPU");
     }
