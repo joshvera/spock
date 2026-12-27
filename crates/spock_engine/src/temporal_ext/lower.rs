@@ -473,7 +473,10 @@ fn collect_safety(
     out: &mut RawSafetySpec,
 ) -> Option<()> {
     match formula {
-        Temporal::And(ps) => {
+        // Preserve the order of evaluation inside each rigid assignment.
+        // Splitting all k { P(k) && Q(k) } would test P on later values
+        // before Q on the current one, changing which errors are demanded.
+        Temporal::And(ps) if properties::level_opt(formula)? == Level::Temporal => {
             for p in ps {
                 collect_safety(p, binders, out)?;
             }
@@ -502,10 +505,9 @@ fn collect_always(
     out: &mut RawSafetySpec,
 ) -> Option<()> {
     match formula {
-        // Like lower_ltl_rec, keep a mixed state/step predicate inside one
-        // stutter bracket. Splitting it would impose the state conjunct on
-        // stutters and could evaluate it despite a false step guard.
-        Temporal::And(ps) if properties::level_opt(formula)? != Level::Step => {
+        // Keep state predicates together under rigid binders as above.
+        // A mixed state/step predicate also needs one stutter bracket.
+        Temporal::And(ps) if properties::level_opt(formula)? == Level::Temporal => {
             for p in ps {
                 collect_always(p, binders, out)?;
             }

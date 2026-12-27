@@ -2002,6 +2002,52 @@ fn guarantees_skips_oversized_probes_and_discards_partial_hidden_rows() {
 }
 
 #[test]
+fn guarantees_keeps_rigid_conjunctions_inside_each_assignment() {
+    let src = r#"
+        struct State { b: Bool }
+        impl State {
+            action init() -> State { Self { b:false } }
+            action stay(self) -> State { self }
+        }
+        fn yes() -> Temporal { always(fn(s:State){true}) }
+        fn no() -> Temporal { always(fn(s:State){false}) }
+        fn required() -> Temporal {
+            all k: Bool { fn(s: State) { !k } && fn(s: State) { k || 1 / 0 == 0 } }
+        }
+        fn masked() -> Temporal {
+            all k: Bool { fn(s: State) { !k || 1 / 0 == 0 } && fn(s: State) { k } }
+        }
+        fn initial() -> Temporal { guarantees(yes(), required()) }
+        fn invariant() -> Temporal { guarantees(yes(), always(required())) }
+        fn premise() -> Temporal { guarantees(required(), no()) }
+        fn safe() -> Temporal { guarantees(masked(), no()) }
+        fn failure() -> Temporal { guarantees(yes(), always(masked())) }
+        model m_init { init = State::init; next = State::stay; properties = [initial]; }
+        model m_inv { ..m_init; properties = [invariant]; }
+        model m_env { ..m_init; properties = [premise]; }
+        model m_ok { ..m_init; properties = [safe]; }
+        model m_fail { ..m_init; properties = [failure]; }
+    "#;
+    // At k=false the left guard succeeds, so the division is required
+    // before the quantifier can inspect k=true.
+    for model in ["m_init", "m_inv", "m_env"] {
+        assert!(
+            matches!(
+                run_both_backends(src, model).outcome,
+                Outcome::Error { ref message, .. } if message.contains("division by zero")
+            ),
+            "{model}"
+        );
+    }
+    // In masked the first assignment is false. The k=true division is skipped.
+    assert_eq!(run_both_backends(src, "m_ok").outcome, Outcome::Ok);
+    assert!(matches!(
+        run_both_backends(src, "m_fail").outcome,
+        Outcome::TemporalViolated { ending: Ending::Prefix, ref trace, .. } if trace.len() == 1
+    ));
+}
+
+#[test]
 fn guarantees_only_evaluates_partial_predicates_on_demand() {
     let src = r#"
         struct State { b: Bool }
