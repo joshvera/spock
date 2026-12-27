@@ -582,6 +582,28 @@ Object couldn't validate its steps synchronously, inside its own transaction.
 - **RFD0004's VM.** The loop ran everything until 2026-11-30, and machine code was checked
   against it. Now the comparison goes both ways.
 
+## Deployed Worker measurements, 2026-12-27
+
+An isolated workers.dev deployment loaded the wasm-release build using
+`initSync`. It had no account bindings. The [raw measurements](data/0011-worker-depth.json)
+include the module digest and compatibility date. For each of the eight shapes
+in [the deep test](../../crates/spock_wasm/workerd/test/deep.test.mjs), binary
+search in Node located the largest accepted depth. The next larger input
+produced the frontend's nesting diagnostic. A fresh request to the deployed
+Worker then ran each accepted depth, starting with the nested conditionals.
+
+All eight checks completed with two distinct states, including 55 nested
+conditionals, 35 calls and a 492-term disjunction. This establishes headroom
+for those inputs. It does not measure the host's stack in bytes or justify
+reducing the wasm stack allocation.
+
+The Worker also ran 20 two-state checks in a single synchronous loop.
+`Date.now()` and `performance.now()` measured zero elapsed time across that
+loop. Each shape and the last loop iteration reported zero seconds. Treat zero
+as an unavailable CPU measurement in this environment. Use an external clock
+for request latency and separate that measurement from model-checking time.
+Both temporary deployments were removed.
+
 ## Unresolved questions
 
 ### Before acceptance (for Leo)
@@ -602,9 +624,6 @@ Object couldn't validate its steps synchronously, inside its own transaction.
   tuples reaches 1.9 GB before its error. A budget in bytes, counted by the module's
   allocator and checked where `max_distinct` is and as the product grows, would end a check
   with an error that names it before the check outgrows a Worker.
-- **A deployed Worker's stack.** workerd, as wrangler runs it, gives V8 984 KB, and the
-  deepest specs need less than 200 KB of it (Calls that don't return). A deployed Worker's
-  stack is to be measured, from an `exp/` worktree's deploy.
 - **A session's memory (for Leo).** A session keeps each event's line and states, so a
   Durable Object's session grows with its trace. Natively, `spock trace` on a counter's
   trace, which keeps the same and the trace too, peaks at 19.6 MiB at 10,000 events, 87.5
