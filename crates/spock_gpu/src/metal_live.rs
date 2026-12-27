@@ -105,18 +105,62 @@ unsafe impl Send for CachedSccPipelines {}
 unsafe impl Sync for CachedSccPipelines {}
 
 fn scc_pipelines() -> Result<&'static [ComputePipelineState], String> {
-    static SCC_CACHE: OnceLock<Result<CachedSccPipelines, String>> = OnceLock::new();
-    let res = SCC_CACHE.get_or_init(|| {
-        let (lib, pipes) = compile_library_with_deadline(
-            emit_msl_liveness_scc().to_owned(),
-            LIVE_SCC_KERNEL_NAMES,
-        )?;
-        Ok(CachedSccPipelines { _lib: lib, pipes })
-    });
-    match res {
-        Ok(cached) => Ok(cached.pipes.as_slice()),
-        Err(e) => Err(e.clone()),
+    // Compilation can fail because this model has already consumed its
+    // budget. Cache only a successful compile, so the next check can retry.
+    static SCC_CACHE: OnceLock<CachedSccPipelines> = OnceLock::new();
+    cached_scc_pipelines(&SCC_CACHE)
+}
+
+fn cached_scc_pipelines(
+    cache: &OnceLock<CachedSccPipelines>,
+) -> Result<&[ComputePipelineState], String> {
+    if let Some(cached) = cache.get() {
+        return Ok(&cached.pipes);
     }
+    let (lib, pipes) =
+        compile_library_with_deadline(emit_msl_liveness_scc().to_owned(), LIVE_SCC_KERNEL_NAMES)?;
+    let cached = cache.get_or_init(|| CachedSccPipelines { _lib: lib, pipes });
+    Ok(&cached.pipes)
+}
+
+#[test]
+fn exhausted_compilation_falls_back_and_next_check_retries() {
+    use crate::{Backend, GpuCheckResult, check_with_cache};
+    use spock_engine::{Options, Outcome};
+
+    if metal::Device::system_default().is_none() {
+        return;
+    }
+    let src = r#"
+        struct State { x: 0..=2 }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action step(self) -> State { require self.x < 2; Self { x: self.x + 1 } }
+            fn live() -> Temporal { eventually(fn(s: State) { s.x == 2 }) }
+        }
+        model example {
+            init = State::init; next = State::step; deadlock = false;
+            fairness = [weakly_fair(State::step)]; properties = [State::live];
+        }
+    "#;
+    let prog = spock_types::load("inline.spock", src, Some("example")).unwrap();
+    let run = || check_with_cache(&prog, &Options::exact(), Backend::Auto, None).unwrap();
+    let cache = OnceLock::new();
+    {
+        let _budget = crate::metal_rt::CompileBudget::with_limit(std::time::Duration::ZERO);
+        let GpuCheckResult::Ineligible(reason) = run() else {
+            panic!("an exhausted compiler must request CPU fallback");
+        };
+        assert!(reason.to_string().contains("compile budget"), "{reason}");
+        assert!(cached_scc_pipelines(&cache).is_err());
+        assert!(cache.get().is_none());
+    }
+    let GpuCheckResult::Checked { report, replayed_on_cpu, .. } = run() else {
+        panic!("the next check must be able to compile and run on Metal");
+    };
+    assert!(!replayed_on_cpu);
+    assert!(matches!(report.outcome, Outcome::Ok));
+    assert_eq!((report.distinct, report.generated, report.depth), (3, 3, 3));
 }
 
 #[inline]

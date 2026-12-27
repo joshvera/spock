@@ -527,6 +527,8 @@ pub fn check_with_options(
         Ok(v) => v,
         Err(inel) => return Ok(GpuCheckResult::Ineligible(inel)),
     };
+    #[cfg(target_os = "macos")]
+    let _compile_budget = metal_rt::CompileBudget::enter();
     let mut first_iter = true;
     loop {
         let int_bits = int_widths[int_idx];

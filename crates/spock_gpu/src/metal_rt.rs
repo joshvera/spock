@@ -17,7 +17,7 @@ use std::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use metal::{
@@ -367,8 +367,85 @@ pub(crate) fn decode_fault(
     }
 }
 
-/// Runs `prog` on the system's default Apple Silicon Metal GPU.
-const COMPILE_DEADLINE_SECS: u64 = 20;
+// A check shares one compilation allowance across widening, table cascades,
+// SCC code and lazy pipelines. Time spent searching the graph is free.
+const COMPILE_LIMIT: Duration = Duration::from_secs(20);
+thread_local! {
+    static COMPILE_LEFT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct CompileBudget {
+    owner: bool,
+}
+
+impl CompileBudget {
+    pub(crate) fn enter() -> Self {
+        Self::with_limit(COMPILE_LIMIT)
+    }
+
+    pub(super) fn with_limit(limit: Duration) -> Self {
+        let owner = COMPILE_LEFT.get().is_none();
+        if owner {
+            COMPILE_LEFT.set(Some(limit));
+        }
+        Self { owner }
+    }
+}
+
+impl Drop for CompileBudget {
+    fn drop(&mut self) {
+        if self.owner {
+            COMPILE_LEFT.set(None);
+        }
+    }
+}
+
+fn compile_with_deadline<T: Send + 'static>(
+    compile: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let _budget = CompileBudget::enter();
+    let left = COMPILE_LEFT.get().expect("active Metal compile budget");
+    let timeout = || format!("Metal JIT exceeded {}s compile budget", COMPILE_LIMIT.as_secs());
+    if left.is_zero() {
+        return Err(timeout());
+    }
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("spock-metal-compile".into())
+        .spawn(move || {
+            let _ = tx.send(compile());
+        })
+        .map_err(|e| format!("failed to spawn Metal compiler: {e}"))?;
+    let result = rx.recv_timeout(left.saturating_sub(started.elapsed()));
+    COMPILE_LEFT.set(Some(left.saturating_sub(started.elapsed())));
+    match result {
+        Ok(value) => value,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timeout()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Metal compiler thread exited without a result".to_owned())
+        }
+    }
+}
+
+#[test]
+fn compile_budget_is_shared_only_within_one_check() {
+    let _outer = CompileBudget::enter();
+    compile_with_deadline(|| Ok(())).unwrap();
+    let after = COMPILE_LEFT.get().unwrap();
+    assert!(after < COMPILE_LIMIT);
+    {
+        let _wider = CompileBudget::enter();
+        assert_eq!(COMPILE_LEFT.get(), Some(after));
+        COMPILE_LEFT.set(Some(Duration::ZERO));
+    }
+    let err =
+        compile_with_deadline(|| -> Result<(), String> { panic!("must not compile") }).unwrap_err();
+    assert!(err.contains("compile budget"));
+    drop(_outer);
+    let _next = CompileBudget::enter();
+    assert_eq!(COMPILE_LEFT.get(), Some(COMPILE_LIMIT));
+}
 
 pub(crate) fn compile_library_with_deadline(
     msl: String,
@@ -382,31 +459,18 @@ pub(crate) fn compile_library_with_deadline(
         ));
     }
     let archive_dir = metal_archive_dir();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(metal::Library, Vec<ComputePipelineState>), String> {
-            let device = Device::system_default()
-                .ok_or_else(|| "no Metal GPU device available".to_owned())?;
-            let opts = metal::CompileOptions::new();
-            opts.set_fast_math_enabled(false);
-            let lib = device
-                .new_library_with_source(&msl, &opts)
-                .map_err(|e| format!("Metal MSL compile failed: {e}"))?;
-            let pipes = compile_pipelines_cached(
-                &device,
-                &lib,
-                &msl,
-                kernel_names,
-                archive_dir.as_deref(),
-            )?;
-            Ok((lib, pipes))
-        })();
-        let _ = tx.send(res);
-    });
-    match rx.recv_timeout(std::time::Duration::from_secs(COMPILE_DEADLINE_SECS)) {
-        Ok(res) => res,
-        Err(_) => Err(format!("Metal MSL compile exceeded {COMPILE_DEADLINE_SECS}s deadline")),
-    }
+    compile_with_deadline(move || {
+        let device =
+            Device::system_default().ok_or_else(|| "no Metal GPU device available".to_owned())?;
+        let opts = metal::CompileOptions::new();
+        opts.set_fast_math_enabled(false);
+        let lib = device
+            .new_library_with_source(&msl, &opts)
+            .map_err(|e| format!("Metal MSL compile failed: {e}"))?;
+        let pipes =
+            compile_pipelines_cached(&device, &lib, &msl, kernel_names, archive_dir.as_deref())?;
+        Ok((lib, pipes))
+    })
 }
 
 /// Cached macOS SystemVersion.plist bytes so Metal binary archives automatically invalidate
@@ -572,20 +636,20 @@ fn lazy_pipeline<'a>(
     device: &Device,
     lib: &metal::Library,
     msl: &str,
-    name: &str,
+    name: &'static str,
     compile_ms: &mut f64,
 ) -> Result<&'a ComputePipelineState, String> {
     match slot {
         Some(p) => Ok(p),
         None => {
             let t = Instant::now();
-            let pipes = compile_pipelines_cached(
-                device,
-                lib,
-                msl,
-                &[name],
-                metal_archive_dir().as_deref(),
-            )?;
+            let device = device.to_owned();
+            let lib = lib.to_owned();
+            let msl = msl.to_owned();
+            let archive_dir = metal_archive_dir();
+            let pipes = compile_with_deadline(move || {
+                compile_pipelines_cached(&device, &lib, &msl, &[name], archive_dir.as_deref())
+            })?;
             let p = pipes.into_iter().next().expect("single pipeline");
             *compile_ms += t.elapsed().as_secs_f64() * 1000.0;
             Ok(slot.insert(p))
@@ -593,6 +657,7 @@ fn lazy_pipeline<'a>(
     }
 }
 
+/// Runs `prog` on the system's default Apple Silicon Metal GPU.
 pub fn run_metal(
     prog: &PackedProgram,
     init_packed: &[Vec<u32>],
@@ -603,6 +668,7 @@ pub fn run_metal(
     let budget = spock_engine::memory::Budget::from_max(max_memory_bytes);
     budget.check(0).map_err(|msg| msg.to_owned())?;
     let _budget_guard = MetalBudgetGuard::enter(budget);
+    let _compile_budget = CompileBudget::enter();
     let device =
         Device::system_default().ok_or_else(|| "no Metal GPU device available".to_owned())?;
     let queue = device.new_command_queue();
