@@ -5717,36 +5717,12 @@ impl<'a> Emitter<'a> {
                 format!("{{ {b} for {bs} }}")
             }
             ExprKind::FuncLit { bounds, body } => {
-                let (k_exp, v_exp) = match expected {
-                    Some(Ty::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
-                    _ => (None, None),
+                // Keep the declared domain. Replacing this comprehension with
+                // f.update(k, v) can insert k or retain keys that are outside it.
+                let v_exp = match expected {
+                    Some(Ty::Map(_, v)) => Some(v.as_ref()),
+                    _ => None,
                 };
-                let _ = k_exp;
-                // Optimization: `[x \in D |-> IF x = k THEN v ELSE f[x]]` -> `f.update(k, v)`!
-                if self.opts.optimize
-                    && bounds.len() == 1
-                    && bounds[0].pats.len() == 1
-                    && let BoundPat::Ident(x) = &bounds[0].pats[0]
-                    && let ExprKind::If { cond, then_br, else_br } = &body.kind
-                    && let ExprKind::Infix(InfixOp::Eq, a, b) = &cond.kind
-                    && let ExprKind::FuncApply { base: f, args } = &else_br.kind
-                    && args.len() == 1
-                    && matches!(&args[0].kind, ExprKind::Ident(ax) if ax == x)
-                {
-                    let key_expr = if matches!(&a.kind, ExprKind::Ident(n) if n == x) {
-                        Some(b.as_ref())
-                    } else if matches!(&b.kind, ExprKind::Ident(n) if n == x) {
-                        Some(a.as_ref())
-                    } else {
-                        None
-                    };
-                    if let Some(ke) = key_expr {
-                        let fs = self.emit_expr(f, scope, None);
-                        let ks = self.emit_expr(ke, scope, None);
-                        let vs = self.emit_expr(then_br, scope, v_exp);
-                        return format!("{fs}.update({ks}, {vs})");
-                    }
-                }
                 // If `Seq<T>` is expected for `[i \in 1..N |-> body(i)]` (e.g. CheckpointCoordination's
                 // `BlankLog`, `WriteLog`, `MergeLogs`), unroll small known constants `0..=8` directly
                 // into a flat sequence literal, otherwise lower to `_seq_from_k(N, fn(i: Int) { body(i) })`!

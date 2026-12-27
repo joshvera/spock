@@ -583,3 +583,28 @@ Inv == y
         assert!(matches!(check("TLCEval(x = 0)"), Outcome::InvariantViolated { .. }));
     }
 }
+
+#[test]
+fn a_conditional_function_preserves_its_declared_domain() {
+    let tla = r#"
+---- MODULE Domain ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+F == [i \in {1,2} |-> i]
+G == [i \in {1} |-> IF i = 3 THEN 7 ELSE F[i]]
+Inv == x = 0 \/ 3 \in DOMAIN G
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrated = migrate_str(tla, Some(cfg), &options).unwrap();
+        assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+        assert!(matches!(
+            check_migrated("domain.spock", &migrated.code).outcome,
+            Outcome::InvariantViolated { trace, .. } if trace.len() == 2
+        ));
+    }
+}
