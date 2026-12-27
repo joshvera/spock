@@ -43,6 +43,12 @@ pub struct EmitOutput {
     pub optimizations_applied: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+enum SetTest {
+    Finite,
+    Empty,
+}
+
 struct Emitter<'a> {
     module: &'a TlaModule,
     cfg: &'a TlcConfig,
@@ -8085,6 +8091,80 @@ impl<'a> Emitter<'a> {
         if needs_parens { format!("({s})") } else { s }
     }
 
+    /// Decide finiteness before materializing TLA+'s symbolic sets. The
+    /// one extra question needed for Seq(S) is whether S is empty.
+    fn emit_set_test(
+        &mut self,
+        set: &Expr,
+        scope: &Scope,
+        test: SetTest,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 32 {
+            return None;
+        }
+        let finite = matches!(test, SetTest::Finite);
+        match &set.kind {
+            ExprKind::NatSet | ExprKind::IntSet | ExprKind::StrSet => {
+                let name = match set.kind {
+                    ExprKind::NatSet => "Nat",
+                    ExprKind::IntSet => "Int",
+                    _ => "STRING",
+                };
+                let Some(binding) = self.cfg.constants.iter().find(|c| c.name == name) else {
+                    return Some("false".into());
+                };
+                match &binding.kind {
+                    crate::cfg::AssignKind::Value(crate::cfg::CfgVal::Set(xs)) => {
+                        Some((finite || xs.is_empty()).to_string())
+                    }
+                    crate::cfg::AssignKind::Override(target) => {
+                        let def = *self.defs.get(target.as_str())?;
+                        self.emit_set_test(&def.body, scope, test, depth + 1)
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::Prefix(PrefixOp::Powerset, inner) if finite => {
+                self.emit_set_test(inner, scope, test, depth + 1)
+            }
+            ExprKind::Ident(name)
+                if !scope.locals.contains_key(name) && self.defs.contains_key(name.as_str()) =>
+            {
+                let def = self.defs[name.as_str()];
+                self.emit_set_test(&def.body, scope, test, depth + 1)
+            }
+            ExprKind::Apply { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq") && args.len() == 1 =>
+            {
+                // Seq({}) contains only the empty sequence. With any
+                // element there is a sequence of every length.
+                if self.env.cfg_overrides.contains_key("Seq") || !finite {
+                    return None;
+                }
+                self.emit_set_test(&args[0], scope, SetTest::Empty, depth + 1)
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                let condition = self.emit_expr(cond, scope, Some(&Ty::Bool));
+                let yes = self.emit_set_test(then_br, scope, test, depth + 1)?;
+                let no = self.emit_set_test(else_br, scope, test, depth + 1)?;
+                Some(format!("(if {condition} {{ {yes} }} else {{ {no} }})"))
+            }
+            ExprKind::BoolSet => Some(finite.to_string()),
+            ExprKind::SetLit(xs) if xs.is_empty() => Some("true".into()),
+            // Evaluate the concrete operand even if its result must be
+            // finite. For example, {1 \div x} can raise a demanded error.
+            ExprKind::Ident(_) | ExprKind::SetLit(_) | ExprKind::Infix(InfixOp::Range, _, _) => {
+                let value = self.emit_set_value(set, scope);
+                Some(match test {
+                    SetTest::Finite => format!("(({value}).len() >= 0)"),
+                    SetTest::Empty => format!("({value}).is_empty()"),
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn emit_apply(
         &mut self,
         callee: &Expr,
@@ -8160,7 +8240,12 @@ impl<'a> Emitter<'a> {
             }
             match fname.as_str() {
                 "IsFiniteSet" if args.len() == 1 => {
-                    return "true".into();
+                    if let Some(test) = self.emit_set_test(&args[0], scope, SetTest::Finite, 0) {
+                        return test;
+                    }
+                    self.unsupported_errors
+                        .push("cannot establish finiteness for this IsFiniteSet argument".into());
+                    return "false".into();
                 }
                 "\\intersect" | "\\cap" if args.len() == 2 => {
                     let a = self.emit_set_value(&args[0], scope);

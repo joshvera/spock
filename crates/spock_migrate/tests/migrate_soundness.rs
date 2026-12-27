@@ -45,6 +45,43 @@ NeverBoth == x = 0 \/ y = 0
 }
 
 #[test]
+fn finite_set_respects_symbolic_domains_and_empty_alphabets() {
+    // FuzzTLA ttla-007. The state guard forces the checker to decide the
+    // invariant on a successor, even for a constant argument.
+    let tla = r#"
+---- MODULE FiniteProbe ----
+EXTENDS Integers, FiniteSets, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == x = 0 \/ IsFiniteSet(ARG)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for optimize in [true, false] {
+        let check = |arg: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(&tla.replace("ARG", arg), Some(cfg), &options).unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{arg}: {:?}", migrated.typecheck_errors);
+            check_migrated("finite_probe.spock", &migrated.code).outcome
+        };
+        for infinite in ["Nat", "Int", "STRING", "SUBSET Nat", "Seq({1})"] {
+            assert!(
+                matches!(
+                    check(infinite),
+                    Outcome::InvariantViolated { trace, .. } if trace.len() == 2
+                ),
+                "{infinite}"
+            );
+        }
+        assert!(matches!(check(r"{1 \div (1 - x)}"), Outcome::Error { .. }));
+        for finite in ["1..3", "SUBSET BOOLEAN", "Seq({})", "Seq(2..1)"] {
+            assert_eq!(check(finite), Outcome::Ok, "{finite}");
+        }
+    }
+}
+
+#[test]
 fn issue_87_range_cup_singleton_does_not_drop_extra_value() {
     // Reproducer #87 (Fork.tla): `Seats == 0..(Count - 1)`, `owner \in Seats \cup {Count}`,
     // `Init == owner = Count`. Typing `owner: Seats` drops `{Count}` and triggers a spurious
