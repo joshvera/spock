@@ -6853,6 +6853,21 @@ impl<'a> Emitter<'a> {
         // AND `{x \in S : P} # {}` -> `exists x in S { P }`!
         if self.opts.optimize && matches!(op, InfixOp::Eq | InfixOp::Neq) {
             let is_neq = matches!(op, InfixOp::Neq);
+            // Compare inclusive integer intervals without allocating either set.
+            // Reversed bounds all denote the same empty set. Bind the four
+            // endpoints together so even a late partial expression is demanded.
+            if let (ExprKind::Infix(InfixOp::Range, a, b), ExprKind::Infix(InfixOp::Range, c, d)) =
+                (&lhs.kind, &rhs.kind)
+            {
+                let [a, b, c, d] = [a, b, c, d].map(|e| self.emit_expr(e, scope, Some(&Ty::Int)));
+                let t = fresh_local_name("_bounds", scope);
+                let neg = if is_neq { "!" } else { "" };
+                return format!(
+                    "{neg}({{ let {t}: (Int, Int, Int, Int) = ({a}, {b}, {c}, {d}); \
+                     ({t}.0 == {t}.2 && {t}.1 == {t}.3) || ({t}.0 > {t}.1 && {t}.2 > {t}.3) }})"
+                );
+            }
+
             let is_empty_lit = |e: &Expr| matches!(&e.kind, ExprKind::SetLit(xs) | ExprKind::TupleLit(xs) if xs.is_empty());
             let empty_side = if is_empty_lit(rhs) {
                 Some(lhs)

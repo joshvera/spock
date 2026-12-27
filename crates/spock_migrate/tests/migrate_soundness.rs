@@ -799,3 +799,44 @@ Inv == PRED
         assert!(matches!(check(r"{1 \div x} = {}"), Outcome::Error { .. }));
     }
 }
+
+#[test]
+fn interval_equality_compares_endpoints_and_preserves_partial_bounds() {
+    let tla = r#"
+---- MODULE Intervals ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == PRED
+====
+"#;
+    let check = |pred: &str, optimize| {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrated = migrate_str(
+            &tla.replace("PRED", pred),
+            Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+            &options,
+        )
+        .unwrap();
+        assert!(migrated.typecheck_errors.is_empty(), "{pred}: {}", migrated.code);
+        check_migrated("intervals.spock", &migrated.code).outcome
+    };
+    for optimize in [true, false] {
+        for pred in [
+            "(x..2) = (x..2)",
+            "(2..x) = (5..3)",
+            "(2..x) # (x..x)",
+            "(0..x) # (0..2)",
+            "((-1)..x) # (0..x)",
+        ] {
+            assert_eq!(check(pred, optimize), Outcome::Ok, "{pred}");
+        }
+        for pred in ["(0..x) = (0..0)", "(3..x) # (4..1)"] {
+            assert!(matches!(check(pred, optimize), Outcome::InvariantViolated { .. }), "{pred}");
+        }
+        assert!(matches!(check(r"(0..x) = (2..(1 \div x))", optimize), Outcome::Error { .. }));
+    }
+    // sTLA+ InitialStateAsked compares against an interval of this size per state.
+    assert_eq!(check("(0..(x * 400)) # (0..1600000)", true), Outcome::Ok);
+}
