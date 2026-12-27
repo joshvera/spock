@@ -51,6 +51,20 @@ type CuDevicePtr = u64;
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+// Own the loader reference until these symbols win publication. Failed
+// lookups and racing initializers release their extra reference on return.
+struct DriverHandle(*mut c_void);
+
+impl Drop for DriverHandle {
+    fn drop(&mut self) {
+        // SAFETY: this handle comes from a successful dlopen, owned exactly once.
+        unsafe {
+            let _ = dlclose(self.0);
+        }
+    }
 }
 
 #[repr(C)]
@@ -131,7 +145,13 @@ struct CudaApi {
 }
 
 impl CudaApi {
-    fn load() -> Result<Self, String> {
+    fn load() -> Result<&'static Self, String> {
+        // Only immutable driver entry points are shared. Failed loads are
+        // retryable and every model gets its own context and allocations.
+        static DRIVER: OnceLock<CudaApi> = OnceLock::new();
+        if let Some(api) = DRIVER.get() {
+            return Ok(api);
+        }
         let mut handle = ptr::null_mut();
         for name in [c"libcuda.so.1", c"libcuda.so"] {
             // SAFETY: `name` is a valid NUL-terminated static C string passed to POSIX `dlopen`.
@@ -143,6 +163,7 @@ impl CudaApi {
         if handle.is_null() {
             return Err("libcuda.so.1 not found (no NVIDIA CUDA driver installed)".to_owned());
         }
+        let library = DriverHandle(handle);
         macro_rules! sym {
             ($name:literal) => {{
                 let cname = CString::new($name).map_err(|e| e.to_string())?;
@@ -158,7 +179,7 @@ impl CudaApi {
                 }
             }};
         }
-        Ok(Self {
+        let api = Self {
             cuInit: sym!("cuInit"),
             cuDeviceGet: sym!("cuDeviceGet"),
             cuDeviceGetAttribute: sym!("cuDeviceGetAttribute"),
@@ -178,7 +199,12 @@ impl CudaApi {
             cuLaunchKernel: sym!("cuLaunchKernel"),
             cuCtxSynchronize: sym!("cuCtxSynchronize"),
             cuGetErrorName: sym!("cuGetErrorName"),
-        })
+        };
+        Ok(DRIVER.get_or_init(|| {
+            // The process-wide function pointers require one live handle.
+            mem::forget(library);
+            api
+        }))
     }
 
     fn check(&self, code: CuResult, ctx: &str) -> Result<(), String> {
@@ -199,7 +225,7 @@ impl CudaApi {
 }
 
 struct CudaCtx {
-    api: CudaApi,
+    api: &'static CudaApi,
     ctx: CuContext,
     sm_major: i32,
     sm_minor: i32,
@@ -290,7 +316,7 @@ impl CudaCtx {
         let mut dptr: CuDevicePtr = 0;
         // SAFETY: `dptr` receives a newly allocated device buffer of `bytes` bytes.
         self.api.check(unsafe { (self.api.cuMemAlloc_v2)(&mut dptr, bytes) }, "cuMemAlloc")?;
-        Ok(CudaBuf { api: &self.api, ptr: dptr, len: bytes })
+        Ok(CudaBuf { api: self.api, ptr: dptr, len: bytes })
     }
 
     fn alloc_zeroed(&self, bytes: usize) -> Result<CudaBuf<'_>, String> {
@@ -318,7 +344,7 @@ impl CudaCtx {
             },
             "cuModuleLoadDataEx",
         )?;
-        Ok(CudaMod { api: &self.api, module })
+        Ok(CudaMod { api: self.api, module })
     }
 
     fn launch(
@@ -369,6 +395,18 @@ impl Drop for CudaCtx {
             self.ctx = ptr::null_mut();
         }
     }
+}
+
+#[test]
+fn cuda_bindings_outlive_individual_checks() {
+    let Ok(first) = CudaCtx::new() else { return };
+    let api = first.api;
+    first.alloc(4).unwrap().upload_pod(&37u32).unwrap();
+    drop(first);
+    let second = CudaCtx::new().unwrap();
+    assert!(ptr::eq(api, second.api));
+    let value = second.alloc_zeroed(4).unwrap().download_pod::<u32>().unwrap();
+    assert_eq!(value, 0);
 }
 
 struct CudaBuf<'a> {
