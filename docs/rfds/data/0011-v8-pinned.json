@@ -1,0 +1,521 @@
+{
+  "cpu": 15,
+  "model": "AMD Ryzen Threadripper 2990WX 32-Core Processor",
+  "threads": [
+    15,
+    47
+  ],
+  "node": "v26.13.1",
+  "load": [
+    27.78,
+    27.4,
+    28.41
+  ],
+  "hz": 100,
+  "sha256": "48edad04d9950b663a0d5cf9508f7759daa034a8ead613c0f9c2c0ad37daaec1",
+  "runs": [
+    {
+      "path": "specs/token_ring.spock",
+      "model": "six",
+      "distinct": 46656,
+      "generated": 248832,
+      "measurements": [
+        {
+          "mode": "jit",
+          "seconds": 0.196272814,
+          "wallMs": 208.52622599999995,
+          "cpuTicks": 21,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "vm",
+          "seconds": 0.322280304,
+          "wallMs": 334.0455579999998,
+          "cpuTicks": 34,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "v8",
+          "seconds": 0.416607886,
+          "wallMs": 421.6500409999999,
+          "cpuTicks": 42,
+          "siblingTicks": 1
+        },
+        {
+          "mode": "vm",
+          "seconds": 0.323888592,
+          "wallMs": 339.1351330000007,
+          "cpuTicks": 34,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "v8",
+          "seconds": 0.358327324,
+          "wallMs": 364.0102559999996,
+          "cpuTicks": 37,
+          "siblingTicks": 1
+        },
+        {
+          "mode": "jit",
+          "seconds": 0.197446766,
+          "wallMs": 209.19125900000017,
+          "cpuTicks": 21,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "v8",
+          "seconds": 0.3438894,
+          "wallMs": 348.5784429999994,
+          "cpuTicks": 35,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "jit",
+          "seconds": 0.200618455,
+          "wallMs": 212.81598999999915,
+          "cpuTicks": 23,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "vm",
+          "seconds": 0.332406913,
+          "wallMs": 344.2081249999992,
+          "cpuTicks": 34,
+          "siblingTicks": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/acp_sb.spock",
+      "model": "valid",
+      "distinct": 54944,
+      "generated": 218128,
+      "measurements": [
+        {
+          "mode": "jit",
+          "seconds": 0.213848362,
+          "wallMs": 227.96078800000032,
+          "cpuTicks": 23,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "vm",
+          "seconds": 0.326036664,
+          "wallMs": 338.44118399999934,
+          "cpuTicks": 34,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "v8",
+          "seconds": 0.459635716,
+          "wallMs": 462.73103900000024,
+          "cpuTicks": 47,
+          "siblingTicks": 1
+        },
+        {
+          "mode": "vm",
+          "seconds": 0.325603842,
+          "wallMs": 336.4048220000004,
+          "cpuTicks": 34,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "v8",
+          "seconds": 0.420868595,
+          "wallMs": 430.320631999999,
+          "cpuTicks": 43,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "jit",
+          "seconds": 0.201597475,
+          "wallMs": 213.1692609999991,
+          "cpuTicks": 21,
+          "siblingTicks": 1
+        },
+        {
+          "mode": "v8",
+          "seconds": 0.443948967,
+          "wallMs": 449.8636499999993,
+          "cpuTicks": 46,
+          "siblingTicks": 1
+        },
+        {
+          "mode": "jit",
+          "seconds": 0.189318114,
+          "wallMs": 200.89491999999882,
+          "cpuTicks": 20,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "vm",
+          "seconds": 0.368448052,
+          "wallMs": 380.0466489999999,
+          "cpuTicks": 39,
+          "siblingTicks": 11
+        }
+      ]
+    },
+    {
+      "path": "specs/dijkstra_mutex.spock",
+      "model": "three",
+      "distinct": 90882,
+      "generated": 282810,
+      "measurements": [
+        {
+          "mode": "jit",
+          "seconds": 1.651303739,
+          "wallMs": 1665.6439470000005,
+          "cpuTicks": 167,
+          "siblingTicks": 9
+        },
+        {
+          "mode": "vm",
+          "seconds": 2.137378651,
+          "wallMs": 2153.8826520000002,
+          "cpuTicks": 216,
+          "siblingTicks": 3
+        },
+        {
+          "mode": "v8",
+          "seconds": 3.009488674,
+          "wallMs": 3013.108274000002,
+          "cpuTicks": 302,
+          "siblingTicks": 2
+        },
+        {
+          "mode": "vm",
+          "seconds": 2.166157484,
+          "wallMs": 2183.0922140000002,
+          "cpuTicks": 219,
+          "siblingTicks": 1
+        },
+        {
+          "mode": "v8",
+          "seconds": 3.165789618,
+          "wallMs": 3173.5330369999974,
+          "cpuTicks": 317,
+          "siblingTicks": 17
+        },
+        {
+          "mode": "jit",
+          "seconds": 2.045395906,
+          "wallMs": 2068.8028380000032,
+          "cpuTicks": 207,
+          "siblingTicks": 35
+        },
+        {
+          "mode": "v8",
+          "seconds": 3.205698598,
+          "wallMs": 3212.3778940000047,
+          "cpuTicks": 322,
+          "siblingTicks": 9
+        },
+        {
+          "mode": "jit",
+          "seconds": 1.447611963,
+          "wallMs": 1464.4945129999978,
+          "cpuTicks": 146,
+          "siblingTicks": 3
+        },
+        {
+          "mode": "vm",
+          "seconds": 2.12293728,
+          "wallMs": 2136.4358680000005,
+          "cpuTicks": 213,
+          "siblingTicks": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/huang.spock",
+      "model": "five",
+      "distinct": 81256,
+      "generated": 1165101,
+      "measurements": [
+        {
+          "mode": "jit",
+          "seconds": 7.615269681,
+          "wallMs": 7690.449836,
+          "cpuTicks": 764,
+          "siblingTicks": 391
+        },
+        {
+          "mode": "vm",
+          "seconds": 14.235957356,
+          "wallMs": 14259.421969000003,
+          "cpuTicks": 1426,
+          "siblingTicks": 61
+        },
+        {
+          "mode": "v8",
+          "seconds": 18.404576465,
+          "wallMs": 18410.743558000002,
+          "cpuTicks": 1842,
+          "siblingTicks": 97
+        },
+        {
+          "mode": "vm",
+          "seconds": 13.853312673,
+          "wallMs": 13874.269017000013,
+          "cpuTicks": 1388,
+          "siblingTicks": 29
+        },
+        {
+          "mode": "v8",
+          "seconds": 20.750918139,
+          "wallMs": 20755.241345999995,
+          "cpuTicks": 2074,
+          "siblingTicks": 717
+        },
+        {
+          "mode": "jit",
+          "seconds": 6.082552091,
+          "wallMs": 6100.377275000006,
+          "cpuTicks": 611,
+          "siblingTicks": 69
+        },
+        {
+          "mode": "v8",
+          "seconds": 18.209581256,
+          "wallMs": 18214.778796,
+          "cpuTicks": 1822,
+          "siblingTicks": 144
+        },
+        {
+          "mode": "jit",
+          "seconds": 5.57837563,
+          "wallMs": 5594.438193000009,
+          "cpuTicks": 560,
+          "siblingTicks": 1
+        },
+        {
+          "mode": "vm",
+          "seconds": 14.556728081,
+          "wallMs": 14581.522702000017,
+          "cpuTicks": 1459,
+          "siblingTicks": 314
+        }
+      ]
+    },
+    {
+      "path": "specs/simple_regular.spock",
+      "model": "eight",
+      "distinct": 277726,
+      "generated": 1454776,
+      "measurements": [
+        {
+          "mode": "jit",
+          "seconds": 0.417821402,
+          "wallMs": 433.372411999997,
+          "cpuTicks": 43,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "vm",
+          "seconds": 1.95918122,
+          "wallMs": 1975.3752920000115,
+          "cpuTicks": 197,
+          "siblingTicks": 194
+        },
+        {
+          "mode": "v8",
+          "seconds": 2.092477996,
+          "wallMs": 2096.941279999999,
+          "cpuTicks": 210,
+          "siblingTicks": 145
+        },
+        {
+          "mode": "vm",
+          "seconds": 1.839384235,
+          "wallMs": 1852.8584869999904,
+          "cpuTicks": 186,
+          "siblingTicks": 179
+        },
+        {
+          "mode": "v8",
+          "seconds": 1.6125965880000002,
+          "wallMs": 1613.4105550000095,
+          "cpuTicks": 162,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "jit",
+          "seconds": 0.416782587,
+          "wallMs": 429.5204300000041,
+          "cpuTicks": 43,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "v8",
+          "seconds": 1.66742067,
+          "wallMs": 1671.796727000008,
+          "cpuTicks": 167,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "jit",
+          "seconds": 0.41918302,
+          "wallMs": 431.9260619999841,
+          "cpuTicks": 43,
+          "siblingTicks": 1
+        },
+        {
+          "mode": "vm",
+          "seconds": 1.279302038,
+          "wallMs": 1295.029502999998,
+          "cpuTicks": 130,
+          "siblingTicks": 0
+        }
+      ]
+    },
+    {
+      "path": "specs/multi_paxos.spock",
+      "model": "small",
+      "distinct": 343796,
+      "generated": 735918,
+      "measurements": [
+        {
+          "mode": "jit",
+          "seconds": 1.357865144,
+          "wallMs": 1380.0919339999964,
+          "cpuTicks": 138,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "vm",
+          "seconds": 2.670647373,
+          "wallMs": 2692.1967839999998,
+          "cpuTicks": 270,
+          "siblingTicks": 2
+        },
+        {
+          "mode": "v8",
+          "seconds": 3.493887499,
+          "wallMs": 3509.811878999986,
+          "cpuTicks": 352,
+          "siblingTicks": 7
+        },
+        {
+          "mode": "vm",
+          "seconds": 2.815192109,
+          "wallMs": 2835.0973449999874,
+          "cpuTicks": 284,
+          "siblingTicks": 21
+        },
+        {
+          "mode": "v8",
+          "seconds": 3.532849871,
+          "wallMs": 3539.475625000021,
+          "cpuTicks": 354,
+          "siblingTicks": 13
+        },
+        {
+          "mode": "jit",
+          "seconds": 1.304925204,
+          "wallMs": 1325.1637939999928,
+          "cpuTicks": 133,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "v8",
+          "seconds": 3.738959772,
+          "wallMs": 3745.8488470000157,
+          "cpuTicks": 376,
+          "siblingTicks": 26
+        },
+        {
+          "mode": "jit",
+          "seconds": 1.477894941,
+          "wallMs": 1500.9596230000025,
+          "cpuTicks": 151,
+          "siblingTicks": 8
+        },
+        {
+          "mode": "vm",
+          "seconds": 2.713175732,
+          "wallMs": 2734.377593000012,
+          "cpuTicks": 273,
+          "siblingTicks": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/btree.spock",
+      "model": "mc",
+      "distinct": 374727,
+      "generated": 2820091,
+      "measurements": [
+        {
+          "mode": "jit",
+          "seconds": 2.66975208,
+          "wallMs": 2714.4961599999806,
+          "cpuTicks": 271,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "vm",
+          "seconds": 4.8315338180000005,
+          "wallMs": 4880.188843999989,
+          "cpuTicks": 488,
+          "siblingTicks": 15
+        },
+        {
+          "mode": "v8",
+          "seconds": 8.39344589,
+          "wallMs": 8401.726720999985,
+          "cpuTicks": 840,
+          "siblingTicks": 103
+        },
+        {
+          "mode": "vm",
+          "seconds": 5.176257823,
+          "wallMs": 5235.526504000009,
+          "cpuTicks": 524,
+          "siblingTicks": 63
+        },
+        {
+          "mode": "v8",
+          "seconds": 9.025004315,
+          "wallMs": 9032.690432999982,
+          "cpuTicks": 903,
+          "siblingTicks": 166
+        },
+        {
+          "mode": "jit",
+          "seconds": 2.729507701,
+          "wallMs": 2774.9191410000203,
+          "cpuTicks": 277,
+          "siblingTicks": 12
+        },
+        {
+          "mode": "v8",
+          "seconds": 7.203471099,
+          "wallMs": 7211.13263300003,
+          "cpuTicks": 721,
+          "siblingTicks": 5
+        },
+        {
+          "mode": "jit",
+          "seconds": 2.512337196,
+          "wallMs": 2560.5250750000123,
+          "cpuTicks": 257,
+          "siblingTicks": 0
+        },
+        {
+          "mode": "vm",
+          "seconds": 4.589163913,
+          "wallMs": 4640.589746000012,
+          "cpuTicks": 464,
+          "siblingTicks": 2
+        }
+      ]
+    }
+  ],
+  "loadEnd": [
+    21.79,
+    24.67,
+    27.05
+  ],
+  "nativeSha256": "1a5f89bd2cf09f02cda4ef8c05f16ee11ce98044529417c3a2139299c866a941"
+}

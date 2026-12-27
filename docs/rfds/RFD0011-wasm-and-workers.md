@@ -78,7 +78,7 @@ Three facts constrain the design.
 
 - Threads in wasm. Workers have none.
 - Proofs and symbolic checking (RFD0009) in wasm, in this RFD's first phase. `spock_smt`'s
-  own prover is pure Rust and could follow. z3 and cvc5 run as subprocesses and can't.
+  pure Rust prover followed in phase two. Z3 and cvc5 require subprocesses.
 - The GPU (RFD0010), the cache (RFD0002), and the oracle (RFD0003) in wasm.
 - Reading TLA+. spock reads only `.spock` files, in wasm too.
 
@@ -615,6 +615,50 @@ as an unavailable CPU measurement in this environment. Use an external clock
 for request latency and separate that measurement from model-checking time.
 Both temporary deployments were removed.
 
+## Local solver build and seven searches, 2026-12-27
+
+The [private package](../../crates/spock_wasm/README.md) now exposes `prove` and
+`check` with `symbolic: true` in addition to explicit search. Its in-process Rust
+solver uses a single worker without a filesystem cache. A host that needs a hard
+deadline can terminate the worker running a synchronous call.
+
+Repeating `node js/stack.mjs` on this [wasm-release build](data/0011-stack-release.json)
+touched 196,880 bytes at the deepest accepted conditional. This reruns the same
+eight shapes. It gives no bound for the solver's own stack use.
+
+The [search measurements](data/0011-v8-pinned.json) compare the native JIT, the
+native VM and the Wasm VM on Node. The two VMs and the JIT agreed on all seven
+explicit search reports after removing elapsed time and expectation metadata.
+The Huang run exposed a wasm32 allocation bug. At chunk 16 a left shift wrapped
+the next allocation size to zero. The corrected build completes all 1,165,101
+generated states at depth 21.
+
+| Spec | Model | Distinct | JIT (s) | VM (s) | V8 (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| token_ring | six | 46,656 | 0.197 | 0.324 | 0.358 |
+| acp_sb | valid | 54,944 | 0.202 | 0.326 | 0.444 |
+| dijkstra_mutex | three | 90,882 | 1.651 | 2.137 | 3.166 |
+| huang | five | 81,256 | 6.083 | 14.236 | 18.405 |
+| simple_regular | eight | 277,726 | 0.418 | 1.839 | 1.667 |
+| multi_paxos | small | 343,796 | 1.358 | 2.713 | 3.533 |
+| btree | mc | 374,727 | 2.670 | 4.832 | 8.393 |
+
+Each cell is the median checker time of three runs after one warm-up per mode.
+Rotate the order of the modes by one position each round. For the CLI set
+`SPOCK_VM=0` or `1` and run
+`spock check PATH --model MODEL --workers 1 --json --no-cache --no-config --ignore-expect`.
+For V8 load the package once with `initSync` and call `check(source, {model, path})`.
+The CLI starts a new process each time, so the raw `wallMs` values include
+different startup costs. The native release used 16 codegen units with LTO off.
+The Wasm package was built later in the same development pass. The data file
+identifies both artifacts by digest.
+
+The Linux host ran other jobs. Its one-minute load average went from 27.78 to
+21.79. The harness pinned Node and the child processes to logical CPU 15.
+`cpuTicks` and `siblingTicks` count busy ticks from /proc/stat on CPUs 15 and 47,
+including other work. The sibling had substantial activity during Huang. Repeat
+on an idle machine with matched revisions before drawing speed conclusions.
+
 ## Unresolved questions
 
 ### Before acceptance (for Leo)
@@ -647,7 +691,7 @@ Both temporary deployments were removed.
 ### Out of scope
 
 - Splitting a check across Durable Objects.
-- `spock_smt` in wasm: its prover without rayon or subprocesses, in a phase of its own.
+- External prover subprocesses in wasm.
 
 ## Future possibilities
 
