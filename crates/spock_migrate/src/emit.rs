@@ -2171,36 +2171,12 @@ impl<'a> Emitter<'a> {
         // `[A]_v` means `A \/ (v' = v)` (crucial when `v` is a subset of state vars like
         // `[][decision = none]_<<decision>>` in SimplifiedFastPaxos!); `<A>_v` means `A /\ (v' # v)`!
         if let Some(vars_e) = stutter_vars {
-            let is_full_vars = matches!(&vars_e.kind, ExprKind::Ident(vn) if vn == "vars");
-            if !is_full_vars {
-                let mut vs = Vec::new();
-                match &vars_e.kind {
-                    ExprKind::TupleLit(items) => {
-                        for it in items {
-                            vs.push(it.clone());
-                        }
-                    }
-                    _ => vs.push(vars_e.clone()),
-                }
-                let eq_parts: Vec<String> = vs
-                    .iter()
-                    .map(|ve| {
-                        let s_e = self.emit_expr(ve, &Scope::new(true), None);
-                        let n_e = s_e.replace("self.", "next.");
-                        if no_stutter {
-                            format!("{n_e} != {s_e}")
-                        } else {
-                            format!("{n_e} == {s_e}")
-                        }
-                    })
-                    .collect();
-                if !eq_parts.is_empty() {
-                    if no_stutter {
-                        body = format!("({body}) && ({})", eq_parts.join(" || "));
-                    } else {
-                        body = format!("({body}) || ({})", eq_parts.join(" && "));
-                    }
-                }
+            let view = self.view_expr(vars_e, &scope);
+            if !self.full_state_view(view, &scope) {
+                let current = self.emit_view(view, &Scope::new(true));
+                let next = current.replace("self.", "next.");
+                let (join, cmp) = if no_stutter { ("&&", "!=") } else { ("||", "==") };
+                body = format!("({body}) {join} ({next} {cmp} {current})");
             }
         }
         out.push_str(&format!(
@@ -3075,35 +3051,19 @@ impl<'a> Emitter<'a> {
         non_stutter: bool,
         tscope: &Scope,
     ) -> String {
-        // Compute stuttering equality on `vars` (`t == s` ONLY if `vars` actually covers ALL
-        // state variables of the spec and doesn't mention hidden temporal variables, otherwise
-        // compare the mapped `vars` expression in `(_t, after(x))` vs `(_s, x)`!).
-        let vars_expr = if let ExprKind::Ident(vn) = &vars.kind
-            && let Some(&vd) = self.defs.get(vn.as_str())
-            && vd.params.is_empty()
-        {
-            &vd.body
-        } else {
-            vars
-        };
-        let mut vrefs = HashSet::new();
-        free_idents(vars_expr, &mut vrefs);
-        let vars_has_temporal = vrefs.iter().any(|v| tscope.temporal_vars.contains_key(v));
-        let covers_all_vars = !vars_has_temporal
-            && matches!(&vars.kind, ExprKind::Ident(vn) if self.defs.get(vn.as_str()).is_some_and(|vd| vd.params.is_empty()))
-            && self.module.variables.iter().all(|v| vrefs.contains(v));
-        let stutter_eq = if covers_all_vars {
+        let vars_expr = self.view_expr(vars, tscope);
+        let stutter_eq = if self.full_state_view(vars_expr, tscope) {
             if non_stutter { "_t != _s".to_string() } else { "_t == _s".to_string() }
         } else {
             let mut cur_scope = tscope.clone();
             cur_scope.in_state_method = true;
             cur_scope.in_step_prop = false;
-            let s_v = self.emit_expr(vars_expr, &cur_scope, None).replace("self.", "_s.");
+            let s_v = self.emit_view(vars_expr, &cur_scope).replace("self.", "_s.");
             let mut prime_scope = cur_scope.clone();
             for (tla_v, sp_v) in &tscope.temporal_vars {
                 prime_scope.locals.insert(tla_v.clone(), format!("after({sp_v})"));
             }
-            let t_v = self.emit_expr(vars_expr, &prime_scope, None).replace("self.", "_t.");
+            let t_v = self.emit_view(vars_expr, &prime_scope).replace("self.", "_t.");
             if non_stutter { format!("{t_v} != {s_v}") } else { format!("{t_v} == {s_v}") }
         };
 
@@ -3130,11 +3090,9 @@ impl<'a> Emitter<'a> {
                 .replace("next.", "_t.");
             format!("({body})")
         };
-        if non_stutter {
-            format!("fn(_s: State, _t: State) {{ {stutter_eq} && {step_call} }}")
-        } else {
-            format!("fn(_s: State, _t: State) {{ {stutter_eq} || {step_call} }}")
-        }
+        // [A]_v and <A>_v evaluate A first. The view can be partial.
+        let join = if non_stutter { "&&" } else { "||" };
+        format!("fn(_s: State, _t: State) {{ {step_call} {join} ({stutter_eq}) }}")
     }
 
     fn emit_step_pred_arg_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
@@ -10577,39 +10535,78 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Use the same view for enabledness and for taken steps. The default
-    /// is safe for a tuple of all the state variables, but an expression
-    /// merely referring to all of them can lose information.
-    fn fairness_changes(&mut self, vars: &Expr, scope: &Scope) -> String {
-        let view = if let ExprKind::Ident(n) = &vars.kind
+    fn view_expr<'e>(&self, vars: &'e Expr, scope: &Scope) -> &'e Expr
+    where
+        'a: 'e,
+    {
+        if let ExprKind::Ident(n) = &vars.kind
             && !scope.locals.contains_key(n)
+            && !scope.temporal_vars.contains_key(n)
             && let Some(&def) = self.defs.get(n.as_str())
             && def.params.is_empty()
         {
             &def.body
         } else {
             vars
-        };
+        }
+    }
+
+    // A projection can mention every variable and still discard information.
+    fn full_state_view(&self, view: &Expr, scope: &Scope) -> bool {
         let items = match &view.kind {
-            ExprKind::TupleLit(xs) if xs.is_empty() => {
-                return ", changes: fn(st: State) { false }".into();
-            }
             ExprKind::TupleLit(xs) => xs.as_slice(),
             _ => std::slice::from_ref(view),
         };
-        if items.len() == self.var_set.len()
+        items.len() == self.var_set.len()
             && self.var_set.iter().all(|v| {
-                items
-                    .iter()
-                    .any(|item| matches!(&item.kind, ExprKind::Ident(n) if n.as_str() == *v))
+                !scope.temporal_vars.contains_key(*v)
+                    && !scope.locals.contains_key(*v)
+                    && items
+                        .iter()
+                        .any(|item| matches!(&item.kind, ExprKind::Ident(n) if n.as_str() == *v))
             })
+    }
+
+    fn emit_view(&mut self, view: &Expr, scope: &Scope) -> String {
+        // The empty tuple is a constant view. For other views both operands
+        // come from the same expression, so neither supplies an element type.
+        if matches!(&view.kind, ExprKind::TupleLit(xs) if xs.is_empty()) {
+            return "false".into();
+        }
+        // A projection of an empty sequence has no possible result. Supply
+        // the inferred view type, but leave the operation itself in place:
+        // if the action needs the view, evaluating it must still fail.
+        fn projects_empty(expr: &Expr) -> bool {
+            match &expr.kind {
+                ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if n == "Head") => {
+                    matches!(args.as_slice(), [arg] if matches!(&arg.kind, ExprKind::TupleLit(xs) if xs.is_empty()))
+                }
+                ExprKind::FuncApply { base, .. } => {
+                    matches!(&base.kind, ExprKind::TupleLit(xs) if xs.is_empty())
+                }
+                ExprKind::TupleLit(items) => items.iter().any(projects_empty),
+                _ => false,
+            }
+        }
+        let value = self.emit_expr(view, scope, None);
+        if projects_empty(view)
+            && let Some(ty) = self.guess_expr_ty(view, scope)
         {
+            let name = fresh_local_name("_view", scope);
+            return format!("{{ let {name}: {} = {value}; {name} }}", ty.render());
+        }
+        value
+    }
+
+    fn fairness_changes(&mut self, vars: &Expr, scope: &Scope) -> String {
+        let view = self.view_expr(vars, scope);
+        if self.full_state_view(view, scope) {
             return String::new();
         }
         let mut current = scope.clone();
         current.in_state_method = true;
         current.in_step_prop = false;
-        let value = replace_standalone_self(&self.emit_expr(view, &current, None));
+        let value = replace_standalone_self(&self.emit_view(view, &current));
         format!(", changes: fn(st: State) {{ {value} }}")
     }
 

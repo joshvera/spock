@@ -670,3 +670,42 @@ Prop == PRED
     }
     assert!(matches!(check(&nested, true), Outcome::TemporalViolated { .. }));
 }
+
+#[test]
+fn temporal_actions_short_circuit_before_evaluating_their_view() {
+    let tla = r#"
+---- MODULE PartialView ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x
+vars == x % 1
+Prop == PRED
+====
+"#;
+    for optimize in [true, false] {
+        let check = |pred: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(
+                &tla.replace("PRED", pred),
+                Some("SPECIFICATION Spec\nPROPERTY Prop\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+            check_migrated("partial_view.spock", &migrated.code).outcome
+        };
+        for pred in [
+            "<>[][x >= 0]_(Head(<<>>))",
+            "[][x >= 0]_(Head(<<>>))",
+            "<>[][x >= 0]_(<<x, Head(<<>>)>>)",
+            "WF_(Head(<<>>))(FALSE)",
+            "[][FALSE]_vars",
+            "<>[][FALSE]_vars",
+        ] {
+            assert_eq!(check(pred), Outcome::Ok, "{pred}");
+        }
+        assert!(matches!(check("<>[][FALSE]_(Head(<<>>))"), Outcome::Error { .. }));
+    }
+}
