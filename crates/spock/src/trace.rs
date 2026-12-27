@@ -78,6 +78,9 @@ pub struct TraceCheckArgs {
     /// Allow at most N hidden steps between consecutive trace events (default: unbounded).
     #[arg(long, value_name = "N")]
     max_hidden: Option<usize>,
+    /// Allow finite random draws, checking possible outcomes without estimating probabilities.
+    #[arg(long)]
+    support_only: bool,
     /// Fail unless every leaf action reachable from `next` is exercised by the trace.
     #[arg(long)]
     require_all_actions: bool,
@@ -211,6 +214,21 @@ pub struct TraceGenArgs {
     json: bool,
 }
 
+impl TraceCheckArgs {
+    fn validate(
+        &self,
+        program: &spock_ir::Program,
+        trace: &spock_ir::Trace,
+        options: &Options,
+    ) -> spock_engine::trace::Report {
+        if self.support_only {
+            spock_engine::trace::validate_support(program, trace, options)
+        } else {
+            spock_engine::validate(program, trace, options)
+        }
+    }
+}
+
 pub fn run(args: TraceArgs) -> ExitCode {
     match args.cmd {
         Some(TraceCmd::Check(check_args)) => run_check(check_args),
@@ -260,6 +278,7 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
     // Use `spock daemon` automatically if already running (or auto-start if `--daemon`), unless
     // `--no-daemon` or using local-only options not yet forwarded by the daemon RPC.
     let local_only = args.max_hidden.is_some()
+        || args.support_only
         || args.require_terminal
         || args.complete
         || args.require_all_fields_every_state
@@ -351,7 +370,7 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
         max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
         max_hidden: args.max_hidden,
     };
-    let report = spock_engine::validate(&program, &trace, &options);
+    let report = args.validate(&program, &trace, &options);
     let behavior = match &report.outcome {
         Outcome::Matches { behavior }
         | Outcome::InvariantViolated { behavior, .. }
@@ -560,7 +579,7 @@ fn run_check_many(args: TraceCheckArgs) -> ExitCode {
         if !args.observe_fields.is_empty() {
             let _ = report_json::project_trace_fields(&program, &mut trace, &args.observe_fields);
         }
-        let report = spock_engine::validate(&program, &trace, &options);
+        let report = args.validate(&program, &trace, &options);
         let behavior = match &report.outcome {
             Outcome::Matches { behavior }
             | Outcome::InvariantViolated { behavior, .. }

@@ -729,6 +729,67 @@ model many { init = State::init; next = State::choose_result; terminal = State::
 }
 
 #[test]
+fn finite_draws_match_only_their_support_when_requested() {
+    let model = r#"
+struct State { pick: Int }
+impl State {
+    action init() -> State { State { pick: 0 } }
+    action next(self) -> State {
+        any {
+            { require self.pick == 0; random n in {10, 20} { State { pick: n } } },
+            { require self.pick == 99; State { pick: 30 } },
+        }
+    }
+    fn ten(self) -> Bool { self.pick == 10 }
+    fn reaches_ten() -> Temporal { almost_surely(eventually(State::ten)) }
+}
+model app {
+    init = State::init;
+    next = State::next;
+    properties = [State::reaches_ten];
+    deadlock = false;
+}
+"#;
+    let d = dir(&[("sample.spock", model)]);
+    for pick in [10, 20, 30] {
+        std::fs::write(
+            d.path().join(format!("{pick}.jsonl")),
+            format!("{{\"state\":{{\"pick\":0}}}}\n{{\"state\":{{\"pick\":{pick}}}}}\n"),
+        )
+        .unwrap();
+    }
+    let (code, _) = json(d.path(), &["trace", "--no-daemon", "sample.spock", "10.jsonl"]);
+    assert_eq!(code, 150);
+    // The probability-one property is false. Both finite draws are still possible.
+    let args = [
+        "trace",
+        "--support-only",
+        "--max-stutters",
+        "0",
+        "--require-fields",
+        "pick",
+        "--max-states",
+        "6",
+        "sample.spock",
+    ];
+    for (file, expected) in [("10.jsonl", 0), ("20.jsonl", 0), ("30.jsonl", 14)] {
+        let (code, report) = json(d.path(), &[&args[..], &[file]].concat());
+        assert_eq!(code, expected, "{report}");
+    }
+    let (code, report) = json(d.path(), &[&args[..], &["10.jsonl", "20.jsonl"]].concat());
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["traces"].as_array().unwrap().len(), 2);
+
+    // Support checking must not drop ordinary invariant checks on the observed branch.
+    let unsafe_model = model
+        .replace("properties =", "invariants = [State::safe]; properties =")
+        .replace("fn ten", "fn safe(self) -> Bool { self.pick != 20 } fn ten");
+    std::fs::write(d.path().join("sample.spock"), unsafe_model).unwrap();
+    let (code, report) = json(d.path(), &[&args[..], &["20.jsonl"]].concat());
+    assert_eq!(code, 12, "{report}");
+}
+
+#[test]
 fn max_hidden_bounds_hidden_steps_per_invocation() {
     let trace = "State::init\nState::send(0)\nState::send(1)\nState::send(2)\n  inbox = {0, 1, 2}\n\
                  State::recv(2)\n  inbox = {}\n";

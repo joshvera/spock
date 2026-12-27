@@ -521,10 +521,34 @@ pub(crate) fn validate(
     options: &Options,
     backend: Backend,
 ) -> Report {
+    validate_with(program, trace, options, backend, Draws::Reject)
+}
+
+/// Match finite random draws against their support. An observation may follow any
+/// enabled outcome. This checks the same state and step safety conditions as
+/// [`crate::validate`] without making any probability or fairness claim.
+pub fn validate_support(program: &Program, trace: &Trace, options: &Options) -> Report {
+    validate_with(program, trace, options, Backend::default(), Draws::Support)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Draws {
+    Reject,
+    Support,
+}
+
+fn validate_with(
+    program: &Program,
+    trace: &Trace,
+    options: &Options,
+    backend: Backend,
+    draws: Draws,
+) -> Report {
     let started = Instant::now();
     // As the search does: deep recursion in a spec needs a big stack, and a panic is a bug
     // in the engine, reported as an error.
-    let joined = crate::threads::on_big_stack(|| run(program, trace, options, started, backend));
+    let joined =
+        crate::threads::on_big_stack(|| run(program, trace, options, started, backend, draws));
     joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
         failure(started, Outcome::Error { message, span: None, at: None, behavior: Vec::new() })
@@ -548,6 +572,7 @@ fn run(
     options: &Options,
     started: Instant,
     backend: Backend,
+    draws: Draws,
 ) -> Report {
     let error = |message: String, at: Option<usize>| {
         failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
@@ -556,7 +581,7 @@ fn run(
         return error("the trace has no events".into(), None);
     }
     // `validate` runs this on a big stack already.
-    let (model, progress) = &mut match Session::open_here(program, options, backend) {
+    let (model, progress) = &mut match Session::open_here(program, options, backend, draws) {
         Ok(opened) => opened,
         Err(outcome) => return failure(started, outcome),
     };
@@ -1140,7 +1165,9 @@ impl Session {
         options: &Options,
         backend: Backend,
     ) -> Result<Session, Outcome> {
-        let opened = threads::on_session_stack(|| Session::open_here(program, options, backend));
+        let opened = threads::on_session_stack(|| {
+            Session::open_here(program, options, backend, Draws::Reject)
+        });
         let (model, progress) = opened.unwrap_or_else(|no| Err(no_stack(no, None)))?;
         let model = Arc::new(model);
         // SAFETY: `model` lives at a stable address behind `Arc<Model>` (no `Unique` retag on
@@ -1156,6 +1183,7 @@ impl Session {
         program: &Program,
         options: &Options,
         backend: Backend,
+        draws: Draws,
     ) -> Result<(Model, Progress), Outcome> {
         let error = |message: String, span: Option<Span>| Outcome::Error {
             message,
@@ -1163,12 +1191,17 @@ impl Session {
             at: None,
             behavior: Vec::new(),
         };
-        if program
+        // Validate the probabilistic fragment even in support mode. The compiled
+        // Random step enumerates every outcome of each enabled arm, and lowering
+        // separates probability questions from the safety checks below.
+        let random = program
             .probability_model()
-            .map_err(|message| error(message, Some(program.model.span)))?
-        {
+            .map_err(|message| error(message, Some(program.model.span)))?;
+        if random && draws == Draws::Reject {
             return Err(error(
-                "trace checking does not support random models; run `spock check` instead".into(),
+                "for random models, use `spock trace --support-only` to match possible draws or \
+                 `spock check` to verify probability properties"
+                    .into(),
                 Some(program.model.span),
             ));
         }

@@ -282,6 +282,21 @@ spec steps, such as CCF's term update piggybacked on AppendEntries, is the logge
 the other one hidden. A hidden action, too, must name steps of `next`: listing one that
 `next` calls only outside tail position is an error.
 
+### Observing finite random draws
+
+For a model with finite `random` draws (RFD0012), opt into support checking.
+
+```sh
+spock trace sample.spock observed.jsonl --support-only --require-fields pick --max-stutters 0
+```
+
+A draw from `{10, 20}` can explain an observation of 10 or 20. It cannot explain
+a draw of 30. The checker enumerates outcomes of enabled arms, preserving guards,
+partial observations, stutters, state limits and ordinary safety checks. A match
+says only that the observed prefix is possible. It makes no claim about likelihood,
+eventual outcomes or fairness. The same mode is available to Rust callers through
+`spock_engine::trace::validate_support`. The CLI runs it locally.
+
 ## Reference-level explanation
 
 ### The contract
