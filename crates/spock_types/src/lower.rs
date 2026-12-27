@@ -2882,7 +2882,7 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Call { callee, args } => self.call_expr(b, callee, args, want, span),
             ExprKind::Method { receiver, method, args } => {
-                self.method_expr(b, receiver, method, args, span)
+                self.method_expr(b, receiver, method, args, want, span)
             }
             ExprKind::Field { base, field } => {
                 let base = self.expr(b, base, None)?;
@@ -2918,7 +2918,11 @@ impl<'a> Lowerer<'a> {
                 Ok(self.mk(K::Component(Box::new(base), *index), ty, span))
             }
             ExprKind::Index { base, index } => {
-                let base = self.expr(b, base, None)?;
+                // An empty sequence has no element from which to learn the result type.
+                // An empty map would also need a key type, which the result cannot supply.
+                let base_want =
+                    if empty_seq(base) { want.map(|t| self.intern(Type::Seq(t))) } else { None };
+                let base = self.expr(b, base, base_want)?;
                 match self.program.ty(base.ty).clone() {
                     Type::Map(k, v) => {
                         let index = self.expr(b, index, Some(k))?;
@@ -3199,7 +3203,16 @@ impl<'a> Lowerer<'a> {
                 }
                 b.enter();
                 let result = (|| {
-                    let Bound { binders: lowered, parts } = self.binders(b, binders)?;
+                    let choice = if *quant == Quant::Choose
+                        && matches!(binders.as_slice(),
+                        [ast::Binder {domain: ast::Domain::In(set), ..}] if empty_set(set))
+                    {
+                        want
+                    } else {
+                        None
+                    };
+                    let Bound { binders: lowered, parts } =
+                        self.binders_with_hint(b, binders, choice)?;
                     let bool_ty = self.bool_ty();
                     let body = with_lets(parts, self.block(b, body, Some(bool_ty))?);
                     match quant {
@@ -3928,8 +3941,23 @@ impl<'a> Lowerer<'a> {
                 let [keys, values] = args else {
                     return err(span, "maps takes a set of keys and a set of values");
                 };
-                let keys = self.expr(b, &keys.value, None)?;
-                let values = self.expr(b, &values.value, None)?;
+                // maps(K, V) returns Set<Map<K, V>>. Pass context only to an
+                // ambiguous domain. A typed domain keeps its own range and Nat checks.
+                let domains = want.and_then(|t| match self.program.ty(t) {
+                    Type::Set(map) => match *self.program.ty(*map) {
+                        Type::Map(k, v) => Some((k, v)),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let keys_want = domains
+                    .filter(|_| empty_set(&keys.value))
+                    .map(|(k, _)| self.intern(Type::Set(k)));
+                let values_want = domains
+                    .filter(|_| empty_set(&values.value))
+                    .map(|(_, v)| self.intern(Type::Set(v)));
+                let keys = self.expr(b, &keys.value, keys_want)?;
+                let values = self.expr(b, &values.value, values_want)?;
                 let (Type::Set(k), Type::Set(v)) =
                     (self.program.ty(keys.ty).clone(), self.program.ty(values.ty).clone())
                 else {
@@ -4121,11 +4149,32 @@ impl<'a> Lowerer<'a> {
         receiver: &Expr,
         method: &ast::Ident,
         args: &[ast::Arg],
+        want: Option<Ty>,
         span: Span,
     ) -> R<ir::Expr> {
         use ir::{Builtin as B, ExprKind as K};
-        let recv = self.expr(b, receiver, None)?;
         let name = method.text.as_str();
+        if empty_seq(receiver)
+            && name == "push"
+            && want.is_none()
+            && let [arg] = args
+        {
+            self.positional(args)?;
+            let item = self.expr(b, &arg.value, None)?;
+            let ty = self.intern(Type::Seq(item.ty));
+            let recv = self.expr(b, receiver, Some(ty))?;
+            return Ok(self.mk(K::Builtin(B::Push, vec![recv, item]), ty, span));
+        }
+        let recv_want = if empty_seq(receiver) {
+            match name {
+                "head" => want.map(|t| self.intern(Type::Seq(t))),
+                "tail" | "slice" | "push" | "update" => want,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let recv = self.expr(b, receiver, recv_want)?;
         // Opaque `any Trait` receiver: dispatch strictly through the trait's declared methods.
         if let Opaque::Trait(trait_key) = self.expr_opaque(b, &recv) {
             let Some(sig) =
@@ -4968,7 +5017,17 @@ impl<'a> Lowerer<'a> {
             ExprKind::Set(items) | ExprKind::Seq(items) => {
                 items.iter().all(|item| self.needs_context(b, item))
             }
+            ExprKind::Index { base, .. } => empty_seq(base),
+            ExprKind::Method { receiver, method, .. } => {
+                matches!(method.text.as_str(), "head" | "tail" | "slice" | "push" | "update")
+                    && empty_seq(receiver)
+            }
+            ExprKind::Quant { quant: Quant::Choose, binders, .. } => matches!(binders.as_slice(),
+                [ast::Binder {domain: ast::Domain::In(set), ..}] if empty_set(set)),
             ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Path(p) if p.text() == "maps" => {
+                    args.iter().any(|arg| empty_set(&arg.value))
+                }
                 ExprKind::Path(p) if p.text() == "Some" => {
                     matches!(args.as_slice(), [arg] if self.needs_context(b, &arg.value))
                 }
@@ -5308,6 +5367,15 @@ impl<'a> Lowerer<'a> {
     /// takes a tuple apart, `(a, b) in s`, binds the whole tuple, and the `let`s of its parts
     /// go around what the binders scope.
     fn binders(&mut self, b: &mut Body, binders: &[ast::Binder]) -> R<Bound> {
+        self.binders_with_hint(b, binders, None)
+    }
+
+    fn binders_with_hint(
+        &mut self,
+        b: &mut Body,
+        binders: &[ast::Binder],
+        choice: Option<Ty>,
+    ) -> R<Bound> {
         if self.depth + binders.len() > MAX_EXPR_DEPTH
             && let Some(first) = binders.first()
         {
@@ -5315,7 +5383,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut out = Bound { binders: Vec::new(), parts: Vec::new() };
         for binder in binders {
-            let (domain, ty) = self.domain(b, &binder.domain)?;
+            let (domain, ty) = self.domain_want(b, &binder.domain, choice)?;
             if let ir::Domain::Set(set) = &domain
                 && out.parts.iter().any(|(part, _)| mentions(set, *part))
             {
@@ -7976,6 +8044,16 @@ fn mentions(e: &ir::Expr, local: LocalId) -> bool {
     let mut found = false;
     e.visit(&mut |e| found |= matches!(e.kind, ir::ExprKind::Local(l) if l == local));
     found
+}
+
+// A literal without elements has no independent type. Do not treat a
+// nonempty literal of unsuffixed floats this way: it can still supply F64.
+fn empty_seq(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Seq(items) if items.is_empty())
+}
+
+fn empty_set(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Set(items) if items.is_empty())
 }
 
 fn reaches_itself(edges: &[Vec<usize>]) -> Vec<bool> {
