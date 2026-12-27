@@ -10686,6 +10686,21 @@ impl<'a> Emitter<'a> {
                 if self.env.ops.get(p).is_some_and(|s| s.is_step_prop) {
                     step_props.push(format!("State::{sp}"));
                 } else {
+                    // A nested empty universal can be just one part of a useful
+                    // assertion. Warn only when it is the entire selected property.
+                    if let Some(def) = self.defs.get(p.as_str())
+                        && let ExprKind::Quant { kind: QuantKind::Forall, bounds, .. } =
+                            &def.body.kind
+                        && self.empty_binder(bounds)
+                    {
+                        self.diagnostics.push(Diagnostic {
+                            message: format!(
+                                "property `{p}` is vacuously true over an empty domain. \
+                                 Use a nonempty domain to check the quantified body."
+                            ),
+                            span: Some(def.body.span),
+                        });
+                    }
                     props.push(format!("State::{sp}"));
                 }
             }
