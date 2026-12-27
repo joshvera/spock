@@ -168,6 +168,10 @@ struct Cli {
     /// (skips explicit `spock check`).
     #[arg(long)]
     smt_only: bool,
+    /// Compare native SMT reports with the built wasm package via Node.
+    /// Requires --smt or --smt-only and the native solver.
+    #[arg(long, value_name = "PKG_DIR", conflicts_with_all = ["tlc_only", "baseline"])]
+    smt_wasm: Option<PathBuf>,
     /// SMT solver for `--smt` / `--smt-only` (`native`, `z3`, or `cvc5`).
     #[arg(long, value_name = "SOLVER", default_value = "native")]
     smt_solver: String,
@@ -249,6 +253,7 @@ fn against_tla(
     let (mut stood_in, mut disagreed) = (0, 0);
     let mut prove_tally = [0usize; 3]; // [pass, fail, skip]
     let mut sym_tally = [0usize; 3]; // [pass, fail, skip]
+    let mut wasm_tally = [0usize; 2];
     let smt_only = options.smt.as_ref().is_some_and(|s| s.only);
     for pair in selected {
         let label = format!("{} {}", pair.spock, pair.model);
@@ -305,8 +310,14 @@ fn against_tla(
             }
         }
         if let Some(smt_cfg) = &options.smt {
-            let prove_out = smt::run_prove(&options.spock, options.workers, smt_cfg, pair);
-            let pv = smt::compare_prove(&prove_out, reference, &pair.unported);
+            let prove_out = match smt::run_prove(&options.spock, options.workers, smt_cfg, pair) {
+                Ok(report) => report,
+                Err(why) => {
+                    eprintln!("PRV  FAIL {label}: {why}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let pv = smt::compare_prove(&prove_out.outcome, reference, &pair.unported);
             let (pi, pw) = match pv {
                 Verdict::Pass(_) | Verdict::Partial(_) => (0, "PASS"),
                 Verdict::Fail(_) => (1, "FAIL"),
@@ -315,7 +326,7 @@ fn against_tla(
             prove_tally[pi] += 1;
             println!("PRV  {pw} {label}: {}", pv.why());
             if pi == 1 {
-                println!("       prove:      {}", prove_out.describe());
+                println!("       prove:      {}", prove_out.outcome.describe());
                 println!("       {}: {}", reference.checker, reference.answer.describe());
             }
 
@@ -330,8 +341,33 @@ fn against_tla(
                     .unwrap_or(smt_cfg.depth),
                 _ => smt_cfg.depth,
             };
-            let sym_out = smt::run_symbolic(&options.spock, smt_cfg, sym_depth, pair);
-            let sv = smt::compare_symbolic(&sym_out, reference, sym_depth, &pair.unported);
+            let sym_out = match smt::run_symbolic(&options.spock, smt_cfg, sym_depth, pair) {
+                Ok(report) => report,
+                Err(why) => {
+                    eprintln!("SYM  FAIL {label}: {why}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(pkg) = &smt_cfg.wasm {
+                match smt::compare_wasm(
+                    pkg,
+                    smt_cfg.wall_timeout,
+                    pair,
+                    sym_depth,
+                    &prove_out,
+                    &sym_out,
+                ) {
+                    Ok(()) => {
+                        wasm_tally[0] += 1;
+                        println!("WASM PASS {label}: proof and symbolic outcomes agree");
+                    }
+                    Err(why) => {
+                        wasm_tally[1] += 1;
+                        println!("WASM FAIL {label}: {why}");
+                    }
+                }
+            }
+            let sv = smt::compare_symbolic(&sym_out.outcome, reference, sym_depth, &pair.unported);
             let (si, sw) = match sv {
                 Verdict::Pass(_) | Verdict::Partial(_) => (0, "PASS"),
                 Verdict::Fail(_) => (1, "FAIL"),
@@ -340,7 +376,7 @@ fn against_tla(
             sym_tally[si] += 1;
             println!("SYM  {sw} {label}: {}", sv.why());
             if si == 1 {
-                println!("       symbolic:   {}", sym_out.describe());
+                println!("       symbolic:   {}", sym_out.outcome.describe());
                 println!("       {}: {}", reference.checker, reference.answer.describe());
             }
             let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -375,7 +411,10 @@ fn against_tla(
             );
         }
     }
-    if tally[2] > 0 || prove_tally[1] > 0 || sym_tally[1] > 0 {
+    if options.smt.as_ref().is_some_and(|s| s.wasm.is_some()) {
+        println!("SMT wasm:     {} pass, {} fail", wasm_tally[0], wasm_tally[1]);
+    }
+    if tally[2] > 0 || prove_tally[1] > 0 || sym_tally[1] > 0 || wasm_tally[1] > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -412,7 +451,11 @@ fn against_baseline(options: &Options, selected: &[&Pair], baseline: &Path) -> E
 fn options(cli: Cli) -> Result<Options, String> {
     let Cli { pairs, spock, filter, .. } = cli;
     let workers = cli.workers as usize;
+    if cli.smt_wasm.is_some() && (!(cli.smt || cli.smt_only) || cli.smt_solver != "native") {
+        return Err("--smt-wasm requires --smt or --smt-only with --smt-solver native".into());
+    }
     let smt = (cli.smt || cli.smt_only).then_some(smt::SmtConfig {
+        wasm: cli.smt_wasm,
         solver: cli.smt_solver,
         depth: cli.smt_depth,
         timeout: cli.smt_timeout,
