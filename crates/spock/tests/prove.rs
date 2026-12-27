@@ -581,3 +581,40 @@ model early { ..both; properties = [violated, hidden]; }
         assert_eq!(partial["passed"], false, "{partial}");
     }
 }
+
+#[test]
+fn symbolic_lemma_cache_respects_cli_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_spec(
+        &dir,
+        "lemmas.spock",
+        r#"
+struct State { x: 0..=4 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { State { x: (self.x + 1) % 5 } }
+    fn ok(self) -> Bool { self.x >= 0 }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#,
+    );
+    let fallback = dir.path().join("fallback");
+    let selected = dir.path().join("selected");
+    let run = |args: &[&str]| {
+        let out = spock()
+            .env_remove("SPOCK_NO_CACHE")
+            .env("SPOCK_CACHE_DIR", &fallback)
+            .args(["check", "--no-config", "--symbolic", "--solver", "native", "--depth", "2"])
+            .args(args)
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!fallback.join("smt").exists());
+    };
+    run(&["--no-cache"]);
+    run(&["--no-cache", "--cache-dir", selected.to_str().unwrap()]);
+    assert!(!selected.join("smt").exists());
+    run(&["--cache-dir", selected.to_str().unwrap()]);
+    assert!(selected.join("smt/v1/store").is_file());
+}

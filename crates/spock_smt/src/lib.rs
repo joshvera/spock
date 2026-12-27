@@ -39,7 +39,8 @@ pub use prove::{
 pub use solver::Solver;
 pub use symbolic::{
     SymbolicOptions, SymbolicOutcome, SymbolicReport, TriageOptions, check_symbolic,
-    triage_cti_reachability, triage_failure_ctis, triage_failure_ctis_with_progress,
+    check_symbolic_with_cache, triage_cti_reachability, triage_failure_ctis,
+    triage_failure_ctis_with_progress,
 };
 
 /// Executes a raw SMT-LIB2 script on `solver`, returning one `"sat"` / `"unsat"` / `"unknown:..."`

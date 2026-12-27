@@ -5,6 +5,7 @@
 //! depth `0..=depth` so any violation found is guaranteed to be a shortest counterexample.
 
 use crate::source::Source;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashSet;
@@ -106,10 +107,22 @@ fn temporal_prefix_outcome(
 
 /// Runs bounded symbolic model checking on `program` up to `options.depth` steps.
 pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicReport {
+    check_symbolic_with_cache(program, options, false, None)
+}
+
+/// Like [`check_symbolic`], with explicit controls for the inductive lemma cache.
+/// `cache_dir` overrides the base directory. `no_cache` disables both reads and
+/// writes even when a directory is provided. A transcript always bypasses caching.
+pub fn check_symbolic_with_cache(
+    program: &Program,
+    options: &SymbolicOptions,
+    no_cache: bool,
+    cache_dir: Option<&Path>,
+) -> SymbolicReport {
     crate::stack::on_big_stack(|| {
         let flat = spock_ir::sroa::flatten_opaque_fields(program);
         let active = flat.as_ref().map_or(program, |f| &f.program);
-        let mut report = check_symbolic_here(active, options);
+        let mut report = check_symbolic_here(active, options, no_cache, cache_dir);
         if let Some(f) = &flat {
             match &mut report.outcome {
                 SymbolicOutcome::InvariantViolated { name, trace } => {
@@ -134,7 +147,12 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
 }
 
 /// [`check_symbolic`], on this thread's stack.
-fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> SymbolicReport {
+fn check_symbolic_here(
+    program: &Program,
+    options: &SymbolicOptions,
+    no_cache: bool,
+    cache_dir: Option<&Path>,
+) -> SymbolicReport {
     let started = Instant::now();
     let enc = match encode_for(program, options.solver) {
         Ok(e) => e,
@@ -263,8 +281,8 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
     // Snapshot the validated preamble + assumptions for depth-independent 1-step lemma proofs.
     let preamble_with_assumptions: String = base_script.as_str().to_owned();
     let vc_cache = VcCache::open_with(
-        options.dump_smt,
-        None,
+        no_cache || options.dump_smt,
+        cache_dir,
         options.solver,
         !enc.abstract_sorts.is_empty(),
         &preamble_with_assumptions,

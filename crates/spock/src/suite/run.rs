@@ -248,7 +248,7 @@ fn run_case(
         };
     match &config.engine {
         Engine::Proof(settings) => prove(loaded, workers, settings, &config.cache, context),
-        Engine::Symbolic(settings) => symbolic(loaded, settings),
+        Engine::Symbolic(settings) => symbolic(loaded, settings, &config.cache),
         Engine::Explicit { proof, .. } if is_abstract(&loaded.program) => {
             if has_proof_obligations(&loaded.program) {
                 return prove(loaded, workers, proof, &config.cache, context);
@@ -361,14 +361,19 @@ fn check_on_gpu(
     }
 }
 
-fn symbolic(loaded: Loaded, settings: &SymbolicSettings) -> CaseRun {
+fn symbolic(loaded: Loaded, settings: &SymbolicSettings, cache: &CacheSettings) -> CaseRun {
     let options = SymbolicOptions {
         solver: settings.solver,
         depth: settings.depth,
         timeout: settings.timeout,
         dump_smt: settings.dump_smt,
     };
-    let report = spock_smt::check_symbolic(&loaded.program, &options);
+    let report = spock_smt::check_symbolic_with_cache(
+        &loaded.program,
+        &options,
+        !cache.enabled,
+        cache.dir.as_deref(),
+    );
     let unchecked = spock_report::symbolic_unchecked(&loaded.program, &report);
     let Loaded { program, expect } = loaded;
     let answer = Answer::Symbolic { report, unchecked };
