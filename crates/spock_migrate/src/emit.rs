@@ -8536,8 +8536,17 @@ impl<'a> Emitter<'a> {
                     if matches!(
                         self.guess_expr_ty(&args[0], scope),
                         Some(Ty::Map(_, _) | Ty::Seq(_) | Ty::Tuple(_) | Ty::Str)
-                    ) || matches!(args[0].kind, ExprKind::FuncLit { .. } | ExprKind::Str(_))
-                    {
+                    ) || matches!(
+                        args[0].kind,
+                        ExprKind::FuncLit { .. }
+                            | ExprKind::Str(_)
+                            | ExprKind::TupleLit(_)
+                            | ExprKind::Infix(
+                                InfixOp::MapTo | InfixOp::FuncOverride | InfixOp::Concat,
+                                _,
+                                _
+                            )
+                    ) {
                         return self.unresolved_expr("Cardinality requires a set".into());
                     }
                     let s = self.emit_expr(&args[0], scope, None);
@@ -8826,14 +8835,32 @@ impl<'a> Emitter<'a> {
                         return "0".into();
                     }
                     let ty = self.guess_expr_ty(&args[0], scope);
-                    if matches!(ty, Some(Ty::Set(_))) || matches!(args[0].kind, ExprKind::SetLit(_))
+                    if matches!(ty, Some(Ty::Set(_)))
+                        || matches!(
+                            args[0].kind,
+                            ExprKind::SetLit(_)
+                                | ExprKind::SetFilter { .. }
+                                | ExprKind::SetMap { .. }
+                                | ExprKind::Infix(
+                                    InfixOp::Range
+                                        | InfixOp::Cup
+                                        | InfixOp::Cap
+                                        | InfixOp::SetMinus,
+                                    _,
+                                    _
+                                )
+                        )
                     {
                         return self.unresolved_expr("Len requires a sequence".into());
                     }
                     // A TLA+ function is a sequence exactly on 1..n. Check
                     // its actual keys once, only when this call is demanded.
                     if matches!(ty, Some(Ty::Map(_, _)))
-                        || matches!(args[0].kind, ExprKind::FuncLit { .. })
+                        || matches!(
+                            args[0].kind,
+                            ExprKind::FuncLit { .. }
+                                | ExprKind::Infix(InfixOp::MapTo | InfixOp::FuncOverride, _, _)
+                        )
                     {
                         let f = self.emit_expr(&args[0], scope, None);
                         // An empty function is the empty sequence even when

@@ -87,7 +87,7 @@ fn collection_operators_keep_their_tla_domains() {
     // Spock offers len() on all three containers. TLC distinguishes them.
     let tla = r#"
 ---- MODULE Domains ----
-EXTENDS Naturals, Sequences, FiniteSets
+EXTENDS Naturals, Sequences, FiniteSets, TLC
 VARIABLES x, f, s
 Size(arg) == IF arg = {1,2} THEN 2 ELSE 0
 Init == x = 0 /\ f = [i \in 1..2 |-> i] /\ s = {1,2}
@@ -105,7 +105,11 @@ Inv == x = 0 \/ (PRED)
             "IsFiniteSet(f)",
             r"LET g == [i \in 1..3 |-> i] IN g[1] = 1 /\ IsFiniteSet(g)",
             "Len(s) = 2",
+            "Len(1..2) = 2",
             "Cardinality(f) = 2",
+            "Cardinality(3 :> 3) = 1",
+            "Cardinality((3 :> 3) @@ (1 :> 1)) = 2",
+            r"Cardinality(<<1,2>> \o <<3>>) = 3",
             r"Cardinality([i \in 1..2 |-> i]) = 2",
         ] {
             let m = migrate(pred, cfg);
@@ -139,6 +143,9 @@ Inv == Len(v) = 0
             }
         }
         assert!(matches!(check(r"Len([i \in {1,3} |-> i]) = 2", cfg), Outcome::Error { .. }));
+        assert!(matches!(check("Len(3 :> 3) = 1", cfg), Outcome::Error { .. }));
+        assert!(matches!(check("Len((3 :> 3) @@ (1 :> 1)) = 2", cfg), Outcome::Error { .. }));
+        assert_eq!(check("Len(1 :> 3) = 1", cfg), Outcome::Ok);
         assert_eq!(check(r"Len(<<>>) = 0 /\ Cardinality({}) = 0", cfg), Outcome::Ok);
         assert_eq!(check(r"Cardinality([Nat -> {}]) = 0", cfg), Outcome::Ok);
         let overridden = format!("{cfg}CONSTANT Len <- Size\n");
