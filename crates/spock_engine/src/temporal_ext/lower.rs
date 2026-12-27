@@ -38,6 +38,8 @@ pub(crate) struct SafetySpecFns {
     pub init_reads_state: bool,
     /// Satisfiability of the entire initial environment when known statically.
     pub initial_witness: Option<bool>,
+    /// A static contradiction may follow an expression that must still run.
+    pub check_vacuous_init: bool,
     /// Optional 0-state `exists s: State { init(s) && inv(s) }` check for small finite `State`.
     pub init_sat: Option<FnId>,
 }
@@ -578,7 +580,19 @@ fn compile_safety_spec(
         None
     };
 
-    SafetySpecFns { init, inv, step, init_reads_state, initial_witness, init_sat }
+    let check_vacuous_init = initial_witness == Some(false) && {
+        let mut hoist = Hoist::new(program);
+        init.into_iter().chain(inv).any(|f| hoist.function_fails(f))
+    };
+    SafetySpecFns {
+        init,
+        inv,
+        step,
+        init_reads_state,
+        initial_witness,
+        check_vacuous_init,
+        init_sat,
+    }
 }
 
 /// Synthesizes `fn(locals..) -> Bool { exists s: State { init(s, locals..) && inv(s, locals..) } }`

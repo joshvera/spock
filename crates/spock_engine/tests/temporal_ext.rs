@@ -2604,6 +2604,50 @@ fn integer_guards_intersect_more_than_4096_joint_profiles() {
 }
 
 #[test]
+fn guarantees_preserves_initial_evaluation_order_before_vacuity() {
+    let src = r#"
+        struct State { b: Bool }
+        impl State {
+            action init() -> State { Self { b: false } }
+            action stay(self) -> State { self }
+            action flip(self) -> State { Self { b: !self.b } }
+        }
+        fn no() -> Temporal { fn(s: State) { false } }
+        fn partial() -> Temporal { fn(s: State) { s.b || 1 / 0 == 0 } }
+        fn single() -> Temporal {
+            guarantees(fn(s: State) { (s.b || 1 / 0 == 0) && false }, no())
+        }
+        fn split() -> Temporal { guarantees(partial() && no(), no()) }
+        fn masked() -> Temporal { guarantees(no() && partial(), no()) }
+        fn unreachable() -> Temporal {
+            guarantees(fn(s: State) { !s.b || 1 / 0 == 0 } && no(), no())
+        }
+        fn hidden() -> Temporal {
+            forall_var h: Bool {
+                guarantees(fn(s: State) { !h || 1 / 0 == 0 } && no(), no())
+            }
+        }
+        model ok { init = State::init; next = State::stay; properties = [masked, unreachable]; }
+        model direct { ..ok; properties = [single]; }
+        model separate { ..ok; properties = [split]; }
+        model second { ..ok; properties = [hidden]; }
+        model unfair { ..ok; fairness = [weakly_fair(State::flip)]; properties = [split]; }
+    "#;
+    for model in ["ok", "unfair"] {
+        assert_eq!(run_both_backends(src, model).outcome, Outcome::Ok, "{model}");
+    }
+    for model in ["direct", "separate", "second"] {
+        assert!(
+            matches!(
+                run_both_backends(src, model).outcome,
+                Outcome::Error { ref message, .. } if message.contains("division by zero")
+            ),
+            "{model}"
+        );
+    }
+}
+
+#[test]
 fn guarantees_only_requires_an_initial_witness_when_it_matters() {
     let src = r#"
         struct State { x: Int }

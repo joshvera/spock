@@ -33,6 +33,15 @@ pub(crate) fn check_safety(
     ctx: &mut EvalCtx<'_, '_, '_>,
 ) -> Result<Option<ExtFailure>, Error> {
     if lhs.initial_witness == Some(false) {
+        // The witness check ignores conjunct order. Preserve short-circuit
+        // evaluation on actual fair roots without probing off-graph states.
+        if lhs.check_vacuous_init {
+            for &u in view.initial {
+                if ctx.fair.admits_suffix(view, u) {
+                    ctx.eval_spec_init(view, lhs, u, args)?;
+                }
+            }
+        }
         return Ok(None);
     }
 
