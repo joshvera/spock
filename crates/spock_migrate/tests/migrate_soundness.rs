@@ -807,6 +807,7 @@ Inv == PRED
         };
         for pred in [
             r"{} \X Int = {}",
+            r"{} \subseteq Nat",
             r"{} \X Int \subseteq {<<1, 1>>}",
             "[a : {}, b : Int] = {}",
             r"\A f \in [Nat -> {}] : FALSE",
@@ -819,6 +820,23 @@ Inv == PRED
             "<<>> = <<>>",
         ] {
             assert_eq!(check(pred), Outcome::Ok, "{pred}");
+        }
+        for pred in [
+            r"Nat # {}",
+            r"{} # Int",
+            r"STRING # {}",
+            r"Nat \X Nat # {}",
+            "[a : Nat] # {}",
+            "[Nat -> {1}] # {}",
+        ] {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let m = migrate_str(
+                &tla.replace("PRED", pred),
+                Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(!m.typecheck_errors.is_empty(), "{pred}: {}", m.code);
         }
         for pred in [r"\E f \in [{1} -> {}] : TRUE", "[{} -> {1}] = {}"] {
             assert!(matches!(check(pred), Outcome::InvariantViolated { .. }), "{pred}");

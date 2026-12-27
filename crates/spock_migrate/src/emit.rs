@@ -6759,6 +6759,23 @@ impl<'a> Emitter<'a> {
                 }))
     }
 
+    // TLC can decide a product is empty using one empty factor. Comparing
+    // a *nonempty* product to {} can still force an infinite factor.
+    fn comparable_to_empty(&self, set: &Expr) -> bool {
+        match &set.kind {
+            ExprKind::SetLit(_) | ExprKind::BoolSet => true,
+            ExprKind::Infix(InfixOp::CartProd, a, b) => {
+                self.comparable_to_empty(a) && self.comparable_to_empty(b)
+            }
+            ExprKind::RecordSet(fields) => fields.iter().all(|(_, v)| self.comparable_to_empty(v)),
+            ExprKind::FuncSet { domain, codomain } => {
+                self.known_empty_set(domain) == Some(true)
+                    || (self.comparable_to_empty(domain) && self.comparable_to_empty(codomain))
+            }
+            _ => false,
+        }
+    }
+
     /// A known answer also means evaluating the domain cannot raise an
     /// error. Never discard a demanded factor such as {1 \div x}.
     fn known_empty_set(&self, set: &Expr) -> Option<bool> {
@@ -6833,6 +6850,13 @@ impl<'a> Emitter<'a> {
                     (self.known_empty_set(lhs), self.known_empty_set(rhs))
                     && (left || right)
                 {
+                    if (!left && !self.comparable_to_empty(lhs))
+                        || (!right && !self.comparable_to_empty(rhs))
+                    {
+                        return self.unresolved_expr(
+                            "TLC cannot compare this symbolic set with {}".into(),
+                        );
+                    }
                     return ((left == right) == matches!(op, InfixOp::Eq)).to_string();
                 }
                 if matches!((&lhs.kind, &rhs.kind),
