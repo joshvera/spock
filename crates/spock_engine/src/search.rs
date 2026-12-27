@@ -1841,7 +1841,7 @@ fn assumptions<'s>(compiled: &Compiled, heap: &mut Heap<'s>) -> Option<Outcome> 
     None
 }
 
-fn native_due(code: &crate::code::Code, frontier: usize, started: std::time::Instant) -> bool {
+fn native_due(code: &crate::code::Code, frontier: usize, started: Instant) -> bool {
     let (minimum, millis) = match code.insts.len() {
         0..=1500 => (256, 12),
         1501..=3500 => (1024, 30),
