@@ -2368,13 +2368,11 @@ impl<'a> Emitter<'a> {
                 {
                     return self.emit_temporal_expr_in(&sub.body, tscope);
                 }
-                let pred = self.emit_state_pred_arg_in(expr, tscope);
-                format!("always({pred})")
+                self.emit_state_pred_arg_in(expr, tscope)
             }
-            _ => {
-                let pred = self.emit_state_pred_arg_in(expr, tscope);
-                format!("always({pred})")
-            }
+            // PROPERTY starts at the initial instant. Only an explicit
+            // box extends the predicate to every later state.
+            _ => self.emit_state_pred_arg_in(expr, tscope),
         }
     }
 
@@ -6005,36 +6003,12 @@ impl<'a> Emitter<'a> {
                 format!("{{ {b} for {bs} }}")
             }
             ExprKind::FuncLit { bounds, body } => {
-                let (k_exp, v_exp) = match expected {
-                    Some(Ty::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
-                    _ => (None, None),
+                // Keep the declared domain. Replacing this comprehension with
+                // f.update(k, v) can insert k or retain keys that are outside it.
+                let v_exp = match expected {
+                    Some(Ty::Map(_, v)) => Some(v.as_ref()),
+                    _ => None,
                 };
-                let _ = k_exp;
-                // Optimization: `[x \in D |-> IF x = k THEN v ELSE f[x]]` -> `f.update(k, v)`!
-                if self.opts.optimize
-                    && bounds.len() == 1
-                    && bounds[0].pats.len() == 1
-                    && let BoundPat::Ident(x) = &bounds[0].pats[0]
-                    && let ExprKind::If { cond, then_br, else_br } = &body.kind
-                    && let ExprKind::Infix(InfixOp::Eq, a, b) = &cond.kind
-                    && let ExprKind::FuncApply { base: f, args } = &else_br.kind
-                    && args.len() == 1
-                    && matches!(&args[0].kind, ExprKind::Ident(ax) if ax == x)
-                {
-                    let key_expr = if matches!(&a.kind, ExprKind::Ident(n) if n == x) {
-                        Some(b.as_ref())
-                    } else if matches!(&b.kind, ExprKind::Ident(n) if n == x) {
-                        Some(a.as_ref())
-                    } else {
-                        None
-                    };
-                    if let Some(ke) = key_expr {
-                        let fs = self.emit_expr(f, scope, None);
-                        let ks = self.emit_expr(ke, scope, None);
-                        let vs = self.emit_expr(then_br, scope, v_exp);
-                        return format!("{fs}.update({ks}, {vs})");
-                    }
-                }
                 // If `Seq<T>` is expected for `[i \in 1..N |-> body(i)]` (e.g. CheckpointCoordination's
                 // `BlankLog`, `WriteLog`, `MergeLogs`), unroll small known constants `0..=8` directly
                 // into a flat sequence literal, otherwise lower to `_seq_from_k(N, fn(i: Int) { body(i) })`!
@@ -6863,11 +6837,27 @@ impl<'a> Emitter<'a> {
                 if let Some(sub) = crate::infer::resolve_subexpr_ref(prefix, op, &defs_owned) {
                     return self.emit_expr(sub, scope, expected);
                 }
-                format!("/* TODO(migrate): {}! */ false", prefix.join("!"))
+                let name = match &op.kind {
+                    ExprKind::Ident(name) => name.as_str(),
+                    _ => "<expression>",
+                };
+                self.unresolved_expr(format!(
+                    "unresolved module reference {}!{name}",
+                    prefix.join("!")
+                ))
             }
-            ExprKind::Unsupported(txt) => format!("/* TODO(migrate): {txt} */ false"),
-            _ => "/* TODO(migrate): expr */ false".into(),
+            ExprKind::Unsupported(txt) => {
+                self.unresolved_expr(format!("unsupported TLA+ expression {txt}"))
+            }
+            _ => self.unresolved_expr("unsupported TLA+ expression".into()),
         }
+    }
+
+    // The CLI can write a partial translation even when migration fails.
+    // Leave a hole in that file so checking it cannot prove a placeholder.
+    fn unresolved_expr(&mut self, message: String) -> String {
+        self.unsupported_errors.push(message);
+        "/* TODO(migrate) */ _unresolved_tla_expression()".into()
     }
 
     fn emit_ident(&self, name: &str, scope: &Scope) -> String {
@@ -7073,6 +7063,27 @@ impl<'a> Emitter<'a> {
                 }
             }
             other => format!("/* TODO: set of {} */ {{}}", other.render()),
+        }
+    }
+
+    // Only a direct, unambiguous configuration binding is evidence for
+    // folding membership. A local or an inferred String can still be an atom.
+    fn configured_value(&self, expr: &Expr, scope: &Scope) -> Option<&crate::cfg::CfgVal> {
+        let ExprKind::Ident(name) = &expr.kind else { return None };
+        if scope.locals.contains_key(name)
+            || scope.state_var_locals.contains_key(name)
+            || scope.temporal_vars.contains_key(name)
+        {
+            return None;
+        }
+        let mut bindings = self.cfg.constants.iter().filter(|a| a.name == *name);
+        let binding = bindings.next()?;
+        if binding.module.is_some() || bindings.next().is_some() {
+            return None;
+        }
+        match &binding.kind {
+            crate::cfg::AssignKind::Value(value) => Some(value),
+            crate::cfg::AssignKind::Override(_) => None,
         }
     }
 
@@ -7288,6 +7299,13 @@ impl<'a> Emitter<'a> {
             // types disagree (e.g. a string sentinel in a record field vs `Set<Users>`), so the
             // Spock typechecker surfaces the mismatch instead of rewriting guards to `false`/`true`.
             if let (Some(lt), Some(Ty::Set(rt))) = (&lty, &rty) {
+                use crate::cfg::CfgVal;
+                // Quoted strings and model values are distinct even when their
+                // spellings match. Require evidence for both sides from the cfg.
+                let configured_disjoint = matches!((lt, rt.as_ref()), (Ty::Str, Ty::Atom(_)))
+                    && matches!(self.configured_value(lhs, scope), Some(CfgVal::Str(_)))
+                    && matches!(self.configured_value(rhs, scope), Some(CfgVal::Set(items))
+                        if !items.is_empty() && items.iter().all(|v| matches!(v, CfgVal::ModelValue(_))));
                 let disjoint = matches!(
                     (lt, rt.as_ref()),
                     (Ty::Atom(a), Ty::Atom(b)) if a != b && matches!(&lhs.kind, ExprKind::Ident(_))
@@ -7302,7 +7320,7 @@ impl<'a> Emitter<'a> {
                     (lt, rt.as_ref()),
                     (Ty::Option(_), Ty::Atom(_)) if matches!(&lhs.kind, ExprKind::Ident(n) if self.env.sentinels.contains_key(n))
                 );
-                if disjoint {
+                if configured_disjoint || disjoint {
                     return if matches!(op, InfixOp::NotIn) {
                         "true".into()
                     } else {
@@ -9714,6 +9732,26 @@ impl<'a> Emitter<'a> {
                 };
                 format!("{sn} {{ ..{base_str}, {sp_f}: {new_val} }}")
             }
+            // Spock represents fixed-length TLA+ tuples by positional fields.
+            ExceptStep::Index(args)
+                if let Some(Ty::Tuple(fields)) = base_ty
+                    && let [arg] = args.as_slice()
+                    && let ExprKind::Int(pos) = arg.kind =>
+            {
+                if pos < 1 || pos as u64 > fields.len() as u64 {
+                    return base_str.to_owned();
+                }
+                let i = pos as usize - 1;
+                let src = fresh_local_name("_ex_tuple", scope);
+                let mut values: Vec<_> = (0..fields.len()).map(|j| format!("{src}.{j}")).collect();
+                let mut inner = scope.clone();
+                inner.locals.insert(src.clone(), src.clone());
+                inner.at_expr = Some(values[i].clone());
+                inner.at_ty = Some(fields[i].clone());
+                values[i] =
+                    self.apply_except_path(&values[i], Some(&fields[i]), rest, val_expr, &inner);
+                format!("{{ let {src} = {base_str}; ({}) }}", values.join(", "))
+            }
             ExceptStep::Index(args) => {
                 let is_seq = matches!(base_ty, Some(Ty::Seq(_)));
                 let elem_ty = match base_ty {
@@ -9725,9 +9763,7 @@ impl<'a> Emitter<'a> {
                     Some(Ty::Map(k, _)) => Some(k.as_ref()),
                     _ => None,
                 };
-                let key_str = if is_seq && args.len() == 1 {
-                    self.emit_seq_index(&args[0], scope)
-                } else if args.len() == 1 {
+                let key_str = if args.len() == 1 {
                     self.emit_expr(&args[0], scope, key_ty)
                 } else {
                     let ps: Vec<String> = args
@@ -9743,8 +9779,20 @@ impl<'a> Emitter<'a> {
                         .collect();
                     format!("({})", ps.join(", "))
                 };
-                let indexed = format!("{base_str}[{key_str}]");
+                // Unlike Map::update, TLA+ EXCEPT never inserts a key. A missing
+                // path also skips its RHS, including any reference to @.
                 let mut inner_scope = scope.clone();
+                let src = fresh_local_name("_ex_src", scope);
+                let key = fresh_local_name("_ex_key", scope);
+                inner_scope.locals.insert(src.clone(), src.clone());
+                inner_scope.locals.insert(key.clone(), key.clone());
+                let (valid, index) = if is_seq {
+                    // Check the original one-based index before subtracting.
+                    (format!("1 <= {key} && {key} <= {src}.len()"), format!("{key} - 1"))
+                } else {
+                    (format!("{src}.contains_key({key})"), key.clone())
+                };
+                let indexed = format!("{src}[{index}]");
                 inner_scope.at_expr = Some(indexed.clone());
                 inner_scope.at_ty = elem_ty.cloned();
                 let new_val = if rest.is_empty() {
@@ -9752,7 +9800,9 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.apply_except_path(&indexed, elem_ty, rest, val_expr, &inner_scope)
                 };
-                format!("{base_str}.update({key_str}, {new_val})")
+                format!(
+                    "{{ let {src} = {base_str}; let {key} = {key_str}; if {valid} {{ {src}.update({index}, {new_val}) }} else {{ {src} }} }}"
+                )
             }
             ExceptStep::Field(f) => {
                 let sp_f = to_snake(f);
@@ -10825,7 +10875,7 @@ fn replace_standalone_self(src: &str) -> String {
 fn fresh_local_name(raw: &str, scope: &Scope) -> String {
     let base = to_snake(raw);
     let collides = |cand: &str| {
-        scope.locals.iter().any(|(k, v)| k != raw && v == cand)
+        scope.locals.values().any(|v| v == cand)
             || scope.state_var_locals.values().any(|v| v == cand)
     };
     if !collides(&base) {

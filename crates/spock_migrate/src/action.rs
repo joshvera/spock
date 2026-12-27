@@ -203,7 +203,7 @@ pub fn detect_inline_subactions(
             && !sig.is_temporal
         {
             let mut mentioned = HashSet::new();
-            collect_primed_or_unchanged(&def.body, &var_set, &mut mentioned);
+            collect_primed_or_unchanged(&def.body, module, &var_set, &mut mentioned);
             // Also detect partial sub-actions that READ a primed variable `v'` they never assign
             // or UNCHANGED (e.g. `bcastByz`'s `UponNonFaulty` reading `rcvd'[p]` assigned by
             // `ReceiveFromAnySender` in `Step`).
@@ -236,7 +236,12 @@ fn expr_has_unchanged(expr: &Expr) -> bool {
     }
 }
 
-fn collect_primed_or_unchanged(expr: &Expr, vars: &HashSet<&str>, out: &mut HashSet<String>) {
+fn collect_primed_or_unchanged(
+    expr: &Expr,
+    module: &TlaModule,
+    vars: &HashSet<&str>,
+    out: &mut HashSet<String>,
+) {
     match &expr.kind {
         ExprKind::Postfix(PostfixOp::Prime, inner) => {
             if let ExprKind::Ident(v) = &inner.kind
@@ -250,12 +255,42 @@ fn collect_primed_or_unchanged(expr: &Expr, vars: &HashSet<&str>, out: &mut Hash
         }
         ExprKind::ConjList(xs) => {
             for x in xs {
-                collect_primed_or_unchanged(x, vars, out);
+                collect_primed_or_unchanged(x, module, vars, out);
             }
         }
         ExprKind::Infix(_, a, b) => {
-            collect_primed_or_unchanged(a, vars, out);
-            collect_primed_or_unchanged(b, vars, out);
+            collect_primed_or_unchanged(a, module, vars, out);
+            collect_primed_or_unchanged(b, module, vars, out);
+        }
+        ExprKind::If { then_br, else_br, .. } => {
+            // An IF can define a complete action, including one named by WF or SF.
+            // A guard reading x' or an assignment in only one arm is not enough.
+            let assigned = |branch: &Expr| {
+                let mut written = HashSet::new();
+                for conjunct in split_conjuncts(branch) {
+                    match &conjunct.kind {
+                        ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _)
+                            if matches!(lhs.kind, ExprKind::Postfix(PostfixOp::Prime, _)) =>
+                        {
+                            collect_primed_or_unchanged(lhs, module, vars, &mut written);
+                        }
+                        ExprKind::Prefix(PrefixOp::Unchanged, arg) => {
+                            let tuple = match &arg.kind {
+                                ExprKind::Ident(n) if !vars.contains(n.as_str()) => module
+                                    .defs
+                                    .iter()
+                                    .find(|d| d.name == *n && d.params.is_empty())
+                                    .map_or(arg.as_ref(), |d| &d.body),
+                                _ => arg.as_ref(),
+                            };
+                            collect_unchanged_vars(tuple, vars, &mut written);
+                        }
+                        _ => {}
+                    }
+                }
+                written
+            };
+            out.extend(assigned(then_br).intersection(&assigned(else_br)).cloned());
         }
         _ => {}
     }

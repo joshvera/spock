@@ -1332,7 +1332,7 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig, ignored: &BTreeSet<usiz
                 (n, ft)
             })
             .collect();
-        let ret = if class.is_step_prop {
+        let mut ret = if class.is_step_prop {
             Ty::Bool
         } else if class.is_temporal {
             Ty::Temporal
@@ -1345,6 +1345,22 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig, ignored: &BTreeSet<usiz
                 diag_sink,
             )
         };
+        // A tuple can acquire its signature before a later membership refines
+        // one of its state variables. Only direct references inherit the final
+        // enum: an arbitrary string expression can also produce other labels.
+        if def.params.is_empty()
+            && let (ExprKind::TupleLit(items), Ty::Tuple(fields)) = (&def.body.kind, &mut ret)
+            && items.len() == fields.len()
+        {
+            for (item, field) in items.iter().zip(fields) {
+                if matches!(field, Ty::Str)
+                    && let ExprKind::Ident(name) = &item.kind
+                    && let Some(ty @ Ty::Enum(_)) = env.vars.get(name)
+                {
+                    *field = ty.clone();
+                }
+            }
+        }
         if !widened_types.is_empty()
             && ty_mentions_any_named(&ret, &widened_types, &env, &mut HashSet::new())
         {
@@ -3906,8 +3922,21 @@ fn infer_expr(
                                             && matches!(&xs[0].kind, ExprKind::TupleLit(ys) if ys.is_empty())
                                 ) => {}
                         _ => {
-                            if matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, _)) {
-                                solver.unify(&lt, &rt);
+                            if let ExprKind::Postfix(PostfixOp::Prime, target) = &lhs.kind {
+                                let ty = solver.unify(&lt, &rt);
+                                // A copy from an enum state variable can follow a string
+                                // sentinel initializer. Keep the sentinel in the target type
+                                // without widening the source set (see enum expansion below).
+                                if matches!(op, InfixOp::Eq)
+                                    && matches!((&lr, &rr), (Ty::Str, Ty::Enum(_)))
+                                    && let (ExprKind::Ident(dst), ExprKind::Ident(src)) =
+                                        (&target.kind, &rhs.kind)
+                                    && [dst, src].iter().all(|v| {
+                                        var_set.contains(*v) && !locals.contains_key(*v)
+                                    })
+                                {
+                                    env.vars.insert(dst.clone(), ty);
+                                }
                             } else {
                                 solver.unify(&lr, &rr);
                             }
@@ -6904,14 +6933,45 @@ fn expand_enum_variants_from_struct_uses(module: &TlaModule, env: &mut TypeEnv) 
     for a in &module.assumes {
         walk(&a.expr, &combined_enum, &mut additions);
     }
+    let mut original_sizes = HashMap::new();
     for (en, raw) in additions {
         if let Some(ed) = env.enums.get_mut(&en)
             && !ed.variants.iter().any(|(r, _)| r == &raw)
         {
-            let vname = to_variant_name(&raw);
+            original_sizes.entry(en).or_insert(ed.variants.len());
+            let base = to_variant_name(&raw);
+            let mut vname = base.clone();
+            let mut suffix = 2;
+            while ed.variants.iter().any(|(_, name)| name == &vname) {
+                vname = format!("{base}{suffix}");
+                suffix += 1;
+            }
             ed.variants.push((raw, vname));
         }
     }
+
+    // An owner may also be "none", but that does not make "none" a worker.
+    // A widened enum still represents each element. Its original domain must
+    // now be a set value, just as when two domains share a merged enum.
+    env.set_def_types.retain(|name, ty| {
+        let Ty::Enum(en) = ty else { return true };
+        let Some(&size) = original_sizes.get(en) else { return true };
+        let members = env.enums[en].variants[..size]
+            .iter()
+            .map(|(_, ctor)| format!("{en}::{ctor}"))
+            .collect::<Vec<_>>();
+        env.consts.insert(
+            name.clone(),
+            ConstInfo {
+                tla_name: name.clone(),
+                spock_name: to_const_name(name),
+                ty: Ty::Set(Box::new(ty.clone())),
+                derived_expr: None,
+                model_value: Some(format!("{{{}}}", members.join(", "))),
+            },
+        );
+        false
+    });
 }
 
 type OpRawSigs = HashMap<String, (Vec<(String, Ty)>, Ty)>;

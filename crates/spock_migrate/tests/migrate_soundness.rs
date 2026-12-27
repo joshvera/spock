@@ -271,3 +271,326 @@ INVARIANT TypeOK
     assert_eq!(report.outcome, Outcome::Ok, "unexpected outcome: {:?}", report.outcome);
     assert_eq!(report.distinct, 3);
 }
+
+#[test]
+fn property_checks_a_state_predicate_at_the_initial_instant() {
+    // FuzzTLA irontla-002-v8 and manyan-008-v11.
+    let tla = r#"
+---- MODULE FirstState ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x
+Prop == PRED
+====
+"#;
+    for optimize in [true, false] {
+        let check = |pred: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(
+                &tla.replace("PRED", pred),
+                Some("SPECIFICATION Spec\nPROPERTY Prop\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+            let report = check_migrated("first_state.spock", &migrated.code);
+            assert!(report.unchecked.is_empty());
+            report.outcome
+        };
+        assert_eq!(check("x = 0"), Outcome::Ok);
+        assert!(matches!(check("x = 1"), Outcome::TemporalViolated { .. }));
+        assert!(matches!(check("[](x = 0)"), Outcome::InvariantViolated { .. }));
+    }
+}
+
+#[test]
+fn except_only_replaces_existing_entries() {
+    // FuzzTLA manyan-004-v3 and tla-rs-001. An out-of-domain EXCEPT
+    // neither extends the function nor evaluates the new value.
+    let tla = r#"
+---- MODULE ReplaceExisting ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == PRED
+====
+"#;
+    for optimize in [true, false] {
+        let check = |pred: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(
+                &tla.replace("PRED", pred),
+                Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+            check_migrated("replace_existing.spock", &migrated.code).outcome
+        };
+        for pred in [
+            r"[[i \in {1,2} |-> i] EXCEPT ![7] = 1 \div x] = [i \in {1,2} |-> i]",
+            r"[[i \in {1,2} |-> 0] EXCEPT ![1] = @ + 1, ![0] = 9] = [i \in {1,2} |-> 2-i]",
+            r#"[[s \in {"a"} |-> 1] EXCEPT !["b"] = 2] = [s \in {"a"} |-> 1]"#,
+            r"[<<1,2>> EXCEPT ![0] = @ + 1] = <<1,2>>",
+            r"[<<1,2>> EXCEPT ![3] = 10] = <<1,2>>",
+            r"[<<1,2>> EXCEPT ![2] = @ + 1] = <<1,3>>",
+        ] {
+            assert_eq!(check(pred), Outcome::Ok, "{pred}");
+        }
+        // Inserting the missing key would make this false claim pass.
+        assert!(matches!(
+            check(r"7 \in DOMAIN [[i \in {1,2} |-> i] EXCEPT ![7] = 1]"),
+            Outcome::InvariantViolated { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_conditional_function_preserves_its_declared_domain() {
+    let tla = r#"
+---- MODULE Domain ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+F == [i \in {1,2} |-> i]
+G == [i \in {1} |-> IF i = 3 THEN 7 ELSE F[i]]
+Inv == x = 0 \/ 3 \in DOMAIN G
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrated = migrate_str(tla, Some(cfg), &options).unwrap();
+        assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+        assert!(matches!(
+            check_migrated("domain.spock", &migrated.code).outcome,
+            Outcome::InvariantViolated { trace, .. } if trace.len() == 2
+        ));
+    }
+}
+
+#[test]
+fn a_state_tuple_tracks_an_enum_inferred_after_the_tuple() {
+    let tla = r#"
+---- MODULE Phases ----
+VARIABLES phase, done
+Init == phase = "idle" /\ done = FALSE
+Snapshot == <<phase, done>>
+Next == \/ phase = "idle" /\ phase' = "running" /\ UNCHANGED done
+        \/ phase \in {"running", "ready"} /\ phase' = "idle" /\ done' = TRUE
+Safe == Snapshot[2] = done
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Safe\n";
+    let result = migrate_str(tla, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(result.typecheck_errors.is_empty(), "{:?}\n{}", result.typecheck_errors, result.code);
+    let report = check_migrated("phases.spock", &result.code);
+    assert_eq!(report.outcome, Outcome::Ok);
+    assert_eq!(report.distinct, 4);
+}
+
+#[test]
+fn a_sentinel_in_the_owner_type_cannot_be_scheduled_as_a_worker() {
+    let tla = r#"
+---- MODULE Owners ----
+EXTENDS FiniteSets
+CONSTANT Workers
+VARIABLES owner, used
+Init == owner = "none" /\ used = [w \in Workers |-> FALSE]
+Next == \E w \in Workers : owner' = w /\ used' = [used EXCEPT ![w] = TRUE]
+TypeOK == owner \in {"none"} \cup Workers
+Safe == /\ Cardinality(DOMAIN used) = 2
+        /\ Cardinality(Workers) = 2
+        /\ \A w \in Workers : w /= "none"
+====
+"#;
+    let cfg = "CONSTANT Workers = {\"w1\", \"w2\"}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK Safe\n";
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let result = migrate_str(tla, Some(cfg), &opts).unwrap();
+        assert!(
+            result.typecheck_errors.is_empty(),
+            "{:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        let report = check_migrated("owners.spock", &result.code);
+        assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+        assert_eq!(report.distinct, 5, "{}", result.code);
+    }
+}
+
+#[test]
+fn a_missing_instance_cannot_turn_into_a_passing_negation() {
+    // ValidationTestSuite Not/InstanceNamedInFolder. A missing module
+    // must be reported, even when the placeholder would be negated.
+    let tla = r#"
+---- MODULE MissingInstance ----
+VARIABLE y
+M == INSTANCE MissingLibrary
+Init == y = TRUE
+Next == y' = ~M!Value
+Inv == y
+====
+"#;
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let result =
+            migrate_str(tla, Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"), &options).unwrap();
+        assert!(
+            result.typecheck_errors.iter().any(|e| e.contains("M!Value")),
+            "{:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        assert!(spock_types::load("unresolved.spock", &result.code, None).is_err());
+    }
+}
+
+#[test]
+fn nested_function_membership_uses_both_keys() {
+    let tla = r#"
+---- MODULE Nested ----
+CONSTANTS Rows, Columns
+VARIABLE table
+Init == table = [r \in Rows |-> [c \in Columns |-> TRUE]]
+Next == UNCHANGED table
+Inv == table \in [Rows -> [Columns -> {TRUE}]]
+====
+"#;
+    let cfg = "CONSTANTS Rows = {r1, r2} Columns = {c1, c2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (value, valid) in [("TRUE", true), ("FALSE", false)] {
+        let result = migrate_str(
+            &tla.replace("|-> TRUE", &format!("|-> {value}")),
+            Some(cfg),
+            &MigrateOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            result.typecheck_errors.is_empty(),
+            "{:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        let report = check_migrated("nested.spock", &result.code);
+        if valid {
+            assert_eq!(report.outcome, Outcome::Ok);
+        } else {
+            assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
+        }
+    }
+}
+
+#[test]
+fn a_new_sentinel_does_not_alias_a_similarly_named_member() {
+    let tla = r#"
+---- MODULE OwnerNames ----
+CONSTANT Workers
+VARIABLE owner
+Init == owner = "off_line"
+Next == \E w \in Workers : owner' = w
+TypeOK == owner \in {"off_line"} \cup Workers
+Safe == "off_line" \notin Workers
+====
+"#;
+    let cfg = "CONSTANT Workers = {\"off-line\", \"online\"}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK Safe\n";
+    let result = migrate_str(tla, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(result.typecheck_errors.is_empty(), "{:?}\n{}", result.typecheck_errors, result.code);
+    let report = check_migrated("owner_names.spock", &result.code);
+    assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+    assert_eq!(report.distinct, 3);
+}
+
+#[test]
+fn a_conditional_action_remains_available_to_fairness() {
+    let tla = r#"
+---- MODULE FairDelivery ----
+CONSTANT Blocked
+VARIABLES delivered, active
+vars == <<delivered, active>>
+Init == delivered = FALSE /\ active = TRUE
+Deliver == /\ active
+           /\ IF Blocked THEN UNCHANGED vars
+              ELSE delivered' = TRUE /\ UNCHANGED active
+Work == Deliver \/ UNCHANGED vars
+Next == Work \/ UNCHANGED vars
+Spec == Init /\ [][Next]_vars /\ WF_vars(Deliver)
+Progress == <>delivered
+====
+"#;
+    for blocked in ["FALSE", "TRUE"] {
+        let cfg = format!("CONSTANT Blocked = {blocked}\nSPECIFICATION Spec\nPROPERTY Progress\n");
+        let result = migrate_str(tla, Some(&cfg), &MigrateOptions::default()).unwrap();
+        assert!(
+            result.typecheck_errors.is_empty(),
+            "{:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        let report = check_migrated("fair_delivery.spock", &result.code);
+        assert!(report.unchecked.is_empty());
+        if blocked == "FALSE" {
+            assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+        } else {
+            assert!(matches!(report.outcome, Outcome::TemporalViolated { .. }), "{}", result.code);
+        }
+    }
+}
+
+#[test]
+fn a_configured_string_is_distinct_from_a_model_value_with_the_same_spelling() {
+    let tla = r#"
+---- MODULE ConfiguredMembership ----
+CONSTANTS Missing, Values
+VARIABLE x
+Init == x = FALSE
+Next == UNCHANGED x
+Absent == Missing \notin Values
+Present == Missing \in Values
+====
+"#;
+    for optimize in [true, false] {
+        for (inv, valid) in [("Absent", true), ("Present", false)] {
+            let cfg = format!(
+                "CONSTANTS Missing = \"X\" Values = {{X, Y}}\nINIT Init\nNEXT Next\nINVARIANT {inv}\n"
+            );
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let result = migrate_str(tla, Some(&cfg), &opts).unwrap();
+            assert!(
+                result.typecheck_errors.is_empty(),
+                "{:?}\n{}",
+                result.typecheck_errors,
+                result.code
+            );
+            let report = check_migrated("configured_membership.spock", &result.code);
+            if valid {
+                assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+            } else {
+                assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
+            }
+        }
+    }
+}
+
+#[test]
+fn copying_an_enum_to_an_initially_empty_slot_keeps_the_source_domain() {
+    let tla = r#"
+---- MODULE Observe ----
+Colors == {"red", "blue"}
+VARIABLES color, seen
+Init == color \in Colors /\ seen = "none"
+Next == seen' = color /\ UNCHANGED color
+Safe == color /= "none" /\ (seen = "none" \/ seen = color)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Safe\n";
+    let result = migrate_str(tla, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(result.typecheck_errors.is_empty(), "{:?}\n{}", result.typecheck_errors, result.code);
+    let report = check_migrated("observe.spock", &result.code);
+    assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+    assert_eq!(report.distinct, 4);
+}
