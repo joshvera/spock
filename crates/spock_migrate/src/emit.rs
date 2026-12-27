@@ -6551,11 +6551,27 @@ impl<'a> Emitter<'a> {
                 if let Some(sub) = crate::infer::resolve_subexpr_ref(prefix, op, &defs_owned) {
                     return self.emit_expr(sub, scope, expected);
                 }
-                format!("/* TODO(migrate): {}! */ false", prefix.join("!"))
+                let name = match &op.kind {
+                    ExprKind::Ident(name) => name.as_str(),
+                    _ => "<expression>",
+                };
+                self.unresolved_expr(format!(
+                    "unresolved module reference {}!{name}",
+                    prefix.join("!")
+                ))
             }
-            ExprKind::Unsupported(txt) => format!("/* TODO(migrate): {txt} */ false"),
-            _ => "/* TODO(migrate): expr */ false".into(),
+            ExprKind::Unsupported(txt) => {
+                self.unresolved_expr(format!("unsupported TLA+ expression {txt}"))
+            }
+            _ => self.unresolved_expr("unsupported TLA+ expression".into()),
         }
+    }
+
+    // The CLI can write a partial translation even when migration fails.
+    // Leave a hole in that file so checking it cannot prove a placeholder.
+    fn unresolved_expr(&mut self, message: String) -> String {
+        self.unsupported_errors.push(message);
+        "/* TODO(migrate) */ _unresolved_tla_expression()".into()
     }
 
     fn emit_ident(&self, name: &str, scope: &Scope) -> String {

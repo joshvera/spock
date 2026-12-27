@@ -608,3 +608,30 @@ Inv == x = 0 \/ 3 \in DOMAIN G
         ));
     }
 }
+
+#[test]
+fn a_missing_instance_cannot_turn_into_a_passing_negation() {
+    // ValidationTestSuite Not/InstanceNamedInFolder. A missing module
+    // must be reported, even when the placeholder would be negated.
+    let tla = r#"
+---- MODULE MissingInstance ----
+VARIABLE y
+M == INSTANCE MissingLibrary
+Init == y = TRUE
+Next == y' = ~M!Value
+Inv == y
+====
+"#;
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let result =
+            migrate_str(tla, Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"), &options).unwrap();
+        assert!(
+            result.typecheck_errors.iter().any(|e| e.contains("M!Value")),
+            "{:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        assert!(spock_types::load("unresolved.spock", &result.code, None).is_err());
+    }
+}
