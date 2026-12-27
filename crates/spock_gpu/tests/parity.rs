@@ -3442,3 +3442,57 @@ fn narrow_direct_batches_match_exact_bfs() {
         run(&widens, m, None, false);
     }
 }
+
+/// The oversized invariant must refuse GPU lowering before an initial state
+/// is evaluated. CPU fallback still has to report the first predicate error.
+#[test]
+fn reject_oversized_invariants_before_seeding() {
+    let src = r#"
+struct State { x: 0..=2 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { self }
+    fn bad(self) -> Bool { 1 / self.x == 0 }
+    fn large(self) -> Bool { all n in 0..=70000 { self.x <= n } }
+}
+model check_it {
+    init = State::init;
+    next = State::step;
+    invariants = [State::bad, State::large];
+}"#;
+    let program = load_src(src, "check_it");
+    let options = Options::default();
+    let result = gpu_check(&program, &options, Backend::PackedCpu).unwrap();
+    let GpuCheckResult::Ineligible(why) = result else {
+        panic!("oversized GPU check: {result:?}");
+    };
+    assert!(why.to_string().contains("range"), "{why}");
+    let report = cpu_check(&program, &options);
+    assert!(
+        matches!(report.outcome, Outcome::Error { ref message, .. } if message.contains("division by zero")),
+        "{:?}",
+        report.outcome
+    );
+
+    // A successful lowering cannot bypass a fault discovered by the seed.
+    let fits = src.replace("70000", "2");
+    let program = load_src(&fits, "check_it");
+    let result = gpu_check(&program, &options, Backend::PackedCpu).unwrap();
+    let GpuCheckResult::Ineligible(why) = result else {
+        panic!("missed the bad initial state");
+    };
+    assert!(why.to_string().contains("initial states"), "{why}");
+
+    let valid = fits
+        .replace("x: 0..=2", "x: 0..=12")
+        .replace("x: 0 }", "x: 12 }")
+        .replace("self.x <= n", "self.x >= n");
+    let program = load_src(&valid, "check_it");
+    let result = gpu_check(&program, &options, Backend::PackedCpu).unwrap();
+    let GpuCheckResult::Checked { report, replayed_on_cpu, .. } = result else {
+        panic!("expected a packed check");
+    };
+    assert!(!replayed_on_cpu);
+    assert!(matches!(report.outcome, Outcome::Ok));
+    assert_eq!((report.distinct, report.generated, report.depth), (1, 2, 1));
+}

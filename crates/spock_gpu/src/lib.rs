@@ -207,6 +207,74 @@ fn compiler_cache_settings_are_scoped_to_one_check() {
     assert_eq!(compiler_cache_dir("metal"), Some(root.join("metal")));
 }
 
+fn lower_on_stack(
+    program: &Program,
+    consts: &[spock_ir::Value],
+    total_maps: Vec<bool>,
+    int_bits: u32,
+    seq_cap: u32,
+    skip_liveness: bool,
+    live: Option<&spock_engine::LivePlan>,
+) -> Result<lower::PackedProgram, Ineligible> {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("spock-gpu-lower".into())
+            .stack_size(256 * 1024 * 1024)
+            .spawn_scoped(s, || {
+                lower::lower_with_total_maps_and_live(
+                    program,
+                    consts,
+                    total_maps,
+                    int_bits,
+                    seq_cap,
+                    skip_liveness,
+                    live,
+                )
+            })
+            .map_err(|e| Ineligible::new(format!("failed to spawn GPU lowering thread: {e}")))?
+            .join()
+            .map_err(|_| Ineligible::new("GPU lowering panicked"))?
+    })
+}
+
+/// A recursive or quantified invariant can dominate initialization even
+/// when it exceeds the GPU work budget. For literal bounds and fixed fields
+/// we can reject it before the CPU visits those states (q13 and tA2).
+/// A successful lowering still requires the ordinary seed and its checks.
+fn lower_before_seed(
+    program: &Program,
+    skip_liveness: bool,
+) -> Result<Option<(Vec<spock_ir::Value>, lower::PackedProgram)>, Ineligible> {
+    use spock_ir::{ExprKind, Type, TypeDefKind, Value};
+    if !program.model.properties.is_empty()
+        || program.model.invariants.is_empty()
+        || !program.fns.iter().any(|f| f.recursive || matches!(f.body.kind, ExprKind::Quant { .. }))
+    {
+        return Ok(None);
+    }
+    let TypeDefKind::Struct(fields) = &program.def(program.state).kind else {
+        return Ok(None);
+    };
+    let scalar = |ty| matches!(program.ty(ty), Type::Bool | Type::Range { .. });
+    if !fields
+        .iter()
+        .all(|f| scalar(f.ty) || matches!(program.ty(f.ty), Type::Set(t) if scalar(*t)))
+    {
+        return Ok(None);
+    }
+    let mut consts = Vec::with_capacity(program.consts.len());
+    for c in &program.consts {
+        match c.value.as_ref().map(|e| &e.kind) {
+            Some(ExprKind::Int(n)) => consts.push(Value::Int(*n)),
+            Some(ExprKind::Bool(b)) => consts.push(Value::Bool(*b)),
+            _ => return Ok(None),
+        }
+    }
+    let packed =
+        lower_on_stack(program, &consts, vec![false; fields.len()], 6, 3, skip_liveness, None)?;
+    Ok(Some((consts, packed)))
+}
+
 /// Runs model checking on `program` using the selected packed/GPU backend.
 ///
 /// Automatically seeds initial states via `spock_engine::seed` (guaranteeing 100% TLC parity on
@@ -266,6 +334,11 @@ pub fn check_with_options(
     const INT_WIDTHS_SIGNED: &[u32] = &[6, 8, 16, 32];
     const INT_WIDTHS_U3: &[u32] = &[3, 6, 8, 16, 32];
 
+    let mut early = match lower_before_seed(gpu_program, gpu_options.skip_liveness) {
+        Ok(early) => early,
+        Err(reason) => return Ok(GpuCheckResult::Ineligible(reason)),
+    };
+
     // Seed initial states and bit-pack straight from the engine's raw `Seen`/`Store` words
     // without allocating `Vec<Vec<spock_ir::Value>>` or per-state `BTreeMap`s. Returning
     // `(consts, total_maps, int_widths, prog, init_packed, init_generated)` drops the CPU
@@ -302,31 +375,25 @@ pub fn check_with_options(
         loop {
             let int_bits = int_widths[int_idx];
             let seq_cap = seq_caps[seq_idx];
-            let total_maps_clone = total_maps.clone();
-            let prog = std::thread::scope(|s| {
-                std::thread::Builder::new()
-                    .name("spock-gpu-lower".into())
-                    .stack_size(256 * 1024 * 1024)
-                    .spawn_scoped(s, || {
-                        lower::lower_with_total_maps_and_live(
-                            lower_program,
-                            &consts,
-                            total_maps_clone,
-                            int_bits,
-                            seq_cap,
-                            gpu_options.skip_liveness,
-                            gpu_live_plan,
-                        )
-                    })
-                    .map_err(|e| {
-                        Ineligible::new(format!("failed to spawn GPU lowering thread: {e}"))
-                    })
-                    .and_then(|h| {
-                        h.join()
-                            .map_err(|_| Ineligible::new("GPU lowering panicked"))
-                            .and_then(|r| r)
-                    })
-            })?;
+            let prog = match early.take() {
+                Some((literal, packed))
+                    if literal == consts
+                        && int_bits == 6
+                        && seq_cap == 3
+                        && gpu_live_plan.is_none() =>
+                {
+                    packed
+                }
+                _ => lower_on_stack(
+                    lower_program,
+                    &consts,
+                    total_maps.clone(),
+                    int_bits,
+                    seq_cap,
+                    gpu_options.skip_liveness,
+                    gpu_live_plan,
+                )?,
+            };
             let direct_maps = prog.layout.direct_total_map_fields(&raw);
             let n_states = raw.len();
             let pack_res: Result<Vec<Vec<u32>>, PackError> =
@@ -463,30 +530,15 @@ pub fn check_with_options(
                 };
                 let lower_program =
                     if gpu_live_plan.is_some() { raw.lowered_program() } else { gpu_program };
-                let prog = std::thread::scope(|s| {
-                    std::thread::Builder::new()
-                        .name("spock-gpu-lower".into())
-                        .stack_size(256 * 1024 * 1024)
-                        .spawn_scoped(s, || {
-                            lower::lower_with_total_maps_and_live(
-                                lower_program,
-                                &consts,
-                                total_maps_clone,
-                                int_bits,
-                                seq_cap,
-                                gpu_options.skip_liveness,
-                                gpu_live_plan,
-                            )
-                        })
-                        .map_err(|e| {
-                            Ineligible::new(format!("failed to spawn GPU lowering thread: {e}"))
-                        })
-                        .and_then(|h| {
-                            h.join()
-                                .map_err(|_| Ineligible::new("GPU lowering panicked"))
-                                .and_then(|r| r)
-                        })
-                })?;
+                let prog = lower_on_stack(
+                    lower_program,
+                    &consts,
+                    total_maps_clone,
+                    int_bits,
+                    seq_cap,
+                    gpu_options.skip_liveness,
+                    gpu_live_plan,
+                )?;
                 let direct_maps = prog.layout.direct_total_map_fields(&raw);
                 let mut out = Vec::with_capacity(raw.len());
                 for idx in 0..raw.len() {
