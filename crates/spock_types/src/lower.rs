@@ -7094,6 +7094,10 @@ impl<'a> Lowerer<'a> {
                     return err(e.span, "not a temporal formula");
                 };
                 let name = path.text();
+                // Fairness validates its own optional named `changes` argument.
+                if matches!(name.as_str(), "weakly_fair" | "strongly_fair") {
+                    return self.fair(b, e, state, depth);
+                }
                 self.positional(args)?;
                 let arg = |this: &mut Self, b: &mut Body, i: usize| {
                     this.temporal_in(b, &args[i].value, state, depth, Around::Operator, changes)
@@ -7216,7 +7220,6 @@ impl<'a> Lowerer<'a> {
                         err(e.span, format!("{name} takes one formula"))
                     }
                     ("leads_to", _) => err(e.span, "leads_to takes two formulas"),
-                    ("weakly_fair" | "strongly_fair", _) => self.fair(b, e, state, depth),
                     _ => match self.callables.get(&self.qualify(path)).cloned() {
                         Some(Callable::Formula { item, fairness: false, unit })
                             if args.is_empty() =>
