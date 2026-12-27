@@ -325,9 +325,13 @@ transitions**, one per leaf of `any { a, b }` (matching `spock_engine`'s step-na
 
 For `spock prove`, the obligations are:
 
-1. **Assumptions satisfiable (sanity check, optional `--check-vacuity`):**
-   `assumptions` is `sat` (catches contradictory axioms that would make everything vacuously
-   true!).
+1. **Vacuity checks** run by default. `--no-vacuity` disables them.
+   Assumptions must be satisfiable. When a state proof would otherwise succeed,
+   at least one initial branch must be enabled under those assumptions. This asks
+   for one witness across all parameter assignments. It does not establish
+   initialization for every allowed parameter value or reachability of every action.
+   Assumption-only models have no state obligations. An empty `init` never satisfies
+   an expected assumption failure.
 2. **Initiation:** for each branch `I` of `init` and each conjunct `C` of `TypeOK /\ Ind`
    (and `initial` parts of `properties` / `refines`):
    `assumptions /\ I(s) => C(s)`.
@@ -401,7 +405,7 @@ and oracles; it is not permission to call unknown/unchecked or empty proof scope
 | Code | Meaning |
 |---|---|
 | 0 | All obligations proved (`unsat`) |
-| 10 | Model assumptions are false or contradictory (vacuous proof) |
+| 10 | Contradictory assumptions or no enabled initial branch (vacuous proof) |
 | 12 | An invariant, inductive step, or contract failed (`sat` with concrete CTI) |
 | 13 | A step property or refinement safety obligation failed (`sat` with concrete CTI) |
 | 15 | One or more obligations returned `unknown` or timed out (none failed) |

@@ -37,7 +37,7 @@ pub struct ProveOptions {
     pub timeout: Duration,
     /// Maximum parallel solver workers (0 = automatic, see [`Solver::default_proof_workers`]).
     pub workers: usize,
-    /// Check that `assumptions` are satisfiable (catches vacuous proofs).
+    /// Check satisfiability of the assumptions and the existence of an initial state.
     pub check_vacuity: bool,
     /// Record SMT-LIB2 transcripts for debugging (`--dump-smt`).
     pub dump_smt: bool,
@@ -94,7 +94,7 @@ pub struct UnknownObligation {
 /// Summary outcome of [`prove`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProveOutcome {
-    /// Every obligation was proved (`unsat`), and assumptions (if checked) are satisfiable.
+    /// Every obligation was proved and the requested vacuity checks passed.
     Proved,
     /// One or more obligations failed (`sat`) with concrete counterexamples.
     Failed { failures: Vec<Failure> },
@@ -105,16 +105,21 @@ pub enum ProveOutcome {
 }
 
 impl ProveOutcome {
-    /// Exit code matching RFD0009 (0 proved, 10 false/contradictory assumptions, 12 invariant or
+    /// Exit code matching RFD0009 (0 proved, 10 vacuous proof, 12 invariant or
     /// inductive step failed, 13 step property failed, 15 unknown, 150 error).
     pub fn exit_code(&self) -> i32 {
         match self {
             ProveOutcome::Proved => 0,
             ProveOutcome::Failed { failures } => {
-                if failures.iter().any(|f| f.kind == ObligationKind::Vacuity) {
+                if failures.iter().all(|f| f.kind == ObligationKind::Vacuity) {
                     10
                 } else if failures.iter().all(|f| {
-                    matches!(f.kind, ObligationKind::StepProperty | ObligationKind::InitProperty)
+                    matches!(
+                        f.kind,
+                        ObligationKind::StepProperty
+                            | ObligationKind::InitProperty
+                            | ObligationKind::Vacuity
+                    )
                 }) {
                     13
                 } else {
@@ -230,6 +235,9 @@ fn prove_here(program: &Program, options: &ProveOptions, progress: &ProveProgres
     if !options.dump_smt
         && let crate::epr::EprStatus::Proved { obligations, proved_total_maps } =
             crate::epr::try_prove(epr_program, options.check_vacuity)
+        // Projection can drop the last type obligation. Check the original
+        // before concluding that there is nothing to prove.
+        && (obligations > 0 || coi_for_epr.is_none())
     {
         progress.epr_proved(obligations);
         return ProveReport {
@@ -251,7 +259,7 @@ fn prove_here(program: &Program, options: &ProveOptions, progress: &ProveProgres
     if let Some(coi) = &coi_for_epr {
         let silent = ProveProgress::new(&Silent);
         let projected_report = prove_smt_body(&coi.program, options, &silent, started);
-        if projected_report.outcome == ProveOutcome::Proved {
+        if projected_report.obligations > 0 && projected_report.outcome == ProveOutcome::Proved {
             return projected_report;
         }
     }
@@ -476,11 +484,18 @@ fn prove_smt_body(
     // 3. Build all proof obligations (with static frame/identity pruning).
     progress.phase(ProvePhase::Planning);
     let (tasks, statically_proved) = build_tasks(&enc, &proved_dom_fns, &guarantees_statuses);
-    let total = tasks.len() + statically_proved + pre_unknowns.len();
-    progress.planned(ObligationPlan { statically_proved, queued: tasks.len() });
+    // Guarded initializers need an existential witness in addition to the
+    // universal initiation VCs. An unconditional branch already witnesses
+    // existence. Never turn a model with no obligations into a proof.
+    let witness = options.check_vacuity
+        && (!tasks.is_empty() || statically_proved > 0)
+        && !enc.init_branches.iter().any(|b| b.guard == "true" && b.axioms.is_empty());
+    let queued = tasks.len() + usize::from(witness);
+    let total = queued + statically_proved + pre_unknowns.len();
+    progress.planned(ObligationPlan { statically_proved, queued });
 
     // 4. Execute remaining obligations in parallel.
-    let results =
+    let mut results =
         match solve_tasks(&enc, &assumptions, vc_cache.as_ref(), &tasks, options, progress) {
             Ok(results) => results,
             Err(message) => {
@@ -497,6 +512,33 @@ fn prove_smt_body(
             }
         };
 
+    if witness {
+        // Report this separately and after ordinary VCs so a disabled branch
+        // never hides an earlier well-definedness failure.
+        let kind = ObligationKind::Vacuity;
+        let label = "initial state satisfiability under the model assumptions";
+        let scope = progress.start(ObligationId::new(tasks.len()), kind, label);
+        let result = match check_init_sat(&enc, &assumptions, options) {
+            Ok(CheckSat::Sat) => VcResult::Proved(ProofSource::Solver),
+            Ok(CheckSat::Unsat) => VcResult::Failed(Failure {
+                kind,
+                label: label.to_owned(),
+                action: None,
+                target: "init".to_owned(),
+                cti: Cti { pre: None, post: None },
+                smt: None,
+            }),
+            Ok(CheckSat::Unknown(reason)) => VcResult::Unknown(UnknownObligation {
+                kind,
+                label: label.to_owned(),
+                reason,
+                smt: None,
+            }),
+            Err(message) => VcResult::Error(message),
+        };
+        scope.finish(result.progress_outcome());
+        results.push(result);
+    }
     commit_cache(vc_cache.as_ref(), progress);
 
     let mut proved = statically_proved;
@@ -612,6 +654,37 @@ fn check_assumptions_sat(enc: &Encoded<'_>, options: &ProveOptions) -> Result<Ch
         .and_then(|()| session.send(&assumptions_smt(enc)))
         .and_then(|()| session.check_sat());
     attach_transcript_on_err(res, &session)
+}
+
+/// Existential over branches and abstract parameters. The state is a total
+/// expression once its well-definedness obligations have been discharged.
+/// Do not assert the invariant here: it is a conclusion of initiation.
+fn check_init_sat(
+    enc: &Encoded<'_>,
+    assumptions: &str,
+    options: &ProveOptions,
+) -> Result<CheckSat, String> {
+    let mut session = Session::start(options.solver, options.timeout, options.dump_smt)?;
+    let mut result = CheckSat::Unsat;
+    for branch in &enc.init_branches {
+        if branch.guard == "false" {
+            continue;
+        }
+        let body = branch_guard(branch);
+        let sat = session
+            .reset()
+            .and_then(|()| session.send(&enc.preamble))
+            .and_then(|()| session.send(assumptions))
+            .and_then(|()| session.send(&body))
+            .and_then(|()| session.check_sat());
+        let checked = crosscheck_abstract_unsat(enc, &mut session, assumptions, &body, sat, false);
+        match attach_transcript_on_err(checked, &session)?.0 {
+            CheckSat::Sat => return Ok(CheckSat::Sat),
+            CheckSat::Unsat => {}
+            unknown @ CheckSat::Unknown(_) => result = unknown,
+        }
+    }
+    Ok(result)
 }
 
 /// Proves which `State` map fields are inductively total on their key type.
@@ -2656,7 +2729,7 @@ fn collect_reads(sexp: &Sexp, prefix: &str, num_fields: usize, mask: &mut u64) -
     }
 }
 
-fn branch_smt(enc: &Encoded<'_>, b: &Branch, _has_pre: bool) -> String {
+fn branch_guard(b: &Branch) -> Source {
     let mut out = Source::default();
     for sk in &b.skolems {
         sk.declare(&mut out);
@@ -2667,6 +2740,11 @@ fn branch_smt(enc: &Encoded<'_>, b: &Branch, _has_pre: bool) -> String {
     if b.guard != "true" {
         writeln!(out, "(assert {})", b.guard);
     }
+    out
+}
+
+fn branch_smt(enc: &Encoded<'_>, b: &Branch, _has_pre: bool) -> String {
+    let mut out = branch_guard(b);
     writeln!(out, "(declare-const s_next {})", enc.state_sort);
     writeln!(out, "(assert {})", enc.branch_state_eq("s_next", &b.next, b.next_fields.as_deref()));
     out.into_string()

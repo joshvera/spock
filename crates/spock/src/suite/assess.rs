@@ -316,9 +316,11 @@ fn is_cti_only(kind: ObligationKind) -> bool {
 fn matches_prove_expect(expect: &Expect, outcome: &ProveOutcome, unchecked: &[String]) -> bool {
     match (expect, outcome) {
         (Expect::Ok, ProveOutcome::Proved) => unchecked.is_empty(),
-        (Expect::Assumption(want), ProveOutcome::Failed { failures }) => failures
-            .iter()
-            .any(|f| f.kind == ObligationKind::Vacuity && named(want, base_target(&f.target))),
+        (Expect::Assumption(want), ProveOutcome::Failed { failures }) => failures.iter().any(|f| {
+            f.kind == ObligationKind::Vacuity
+                && f.target != "init"
+                && named(want, base_target(&f.target))
+        }),
         (Expect::Invariant(want), ProveOutcome::Failed { failures }) => {
             !failures.iter().any(is_evaluation_error)
                 && failures
@@ -418,6 +420,7 @@ fn describe_failures(report: &ProveReport, failures: &[Failure], expect: &Expect
     };
     let target = base_target(&f.target);
     match f.kind {
+        ObligationKind::Vacuity if f.target == "init" => "init has no enabled branch".into(),
         ObligationKind::Vacuity => "assumption".into(),
         ObligationKind::WellDefined => format!("well-definedness CTI ({target})"),
         kind if is_initiation(kind) => format!("invariant({target})"),
@@ -516,6 +519,10 @@ mod tests {
         );
         assert_eq!(proof_verdict(&Expect::Ok, &vacuity, &[], true), Verdict::Mismatch);
         assert_eq!(proof_verdict(&Expect::Assumption(None), &vacuity, &[], true), Verdict::Matched);
+        let mut empty_init = failure(ObligationKind::Vacuity, false);
+        empty_init.target = "init".into();
+        let disabled = ProveOutcome::Failed { failures: vec![empty_init] };
+        assert!(!matches_prove_expect(&Expect::Assumption(None), &disabled, &[]));
         let eval = proof(
             ProveOutcome::Failed { failures: vec![failure(ObligationKind::WellDefined, false)] },
             1,

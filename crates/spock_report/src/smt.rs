@@ -19,6 +19,10 @@ fn as_state(s: &DecodedState) -> State {
 /// as a clear failure message (`"A doesn't preserve B"`, `"A doesn't establish B"`, ...).
 fn failure_headline(f: &Failure) -> String {
     if f.kind == ObligationKind::Vacuity {
+        if f.target == "init" {
+            return "init has no enabled branch under the model assumptions (vacuous proof)"
+                .to_owned();
+        }
         return f.label.clone();
     }
     for (pos, neg) in [

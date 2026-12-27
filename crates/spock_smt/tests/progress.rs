@@ -477,3 +477,19 @@ fn triage_that_cannot_start_reports_nothing() {
     assert!(results.is_empty());
     assert!(events.into_inner().expect("recorder lock").is_empty());
 }
+
+#[test]
+fn guarded_init_witness_is_planned_and_reported() {
+    for (guard, code) in [("false", 10), ("2 > 1", 0)] {
+        let source = COUNTER.replace("State { x: 0,", &format!("require {guard}; State {{ x: 0,"));
+        let program = load_inline(&source, "m");
+        let (report, events) =
+            prove_recorded(&program, &ProveOptions { no_cache: true, ..Default::default() });
+        assert_eq!(report.outcome.exit_code(), code, "{report:#?}");
+        let stream = check_stream(&events);
+        check_against_report(&stream, &report);
+        if code == 10 {
+            assert!(stream.obligations.values().any(|o| o.kind == Some(ObligationKind::Vacuity)));
+        }
+    }
+}
