@@ -98,6 +98,14 @@ The GPU tools run every GPU job inside a shared slot (`gpu/slot.py`), so session
 | `smt/crosscheck.py LOG.. [--maxk 3] [--euf]` | Re-asks each logged query in a fresh z3. A query with `declare-sort` answered unsat is re-asked with each sort as a 1..maxk element enumeration; sat there is a LIE. `--euf` also re-asks every query with `sat.euf=true` and reports a DISAGREE, for lies on Int queries. | |
 | `smt/minimize.py Q`, `smt/reduce.py Q` | Delta-debug a lying query: first by top-level command, then subterm by subterm. `--oracle abstract` (the default) keeps "unsat, but sat at size k"; `--oracle euf` keeps "the two cores disagree". | `z3-bugs/m9.smt2` (10 lines), `z3-bugs/struct_stores.smt2` |
 
+### Release CLI regressions
+
+Run `python3 redteam/cli/reported.py --spock target/release/spock` to replay
+Josh Vera’s reports #81–89. It checks the raw CLI verdict, error or witness on
+both backends with and without automatic reductions. The three migration
+cases run twice, with and without the migration optimizer. The original fixes
+landed in b3092765, 07124de0 and 4250fcf6.
+
 ### FuzzTLA migration checks (Linux)
 
 Use a trusted [FuzzTLA](https://github.com/tlaplus/fuzztla) checkout at
