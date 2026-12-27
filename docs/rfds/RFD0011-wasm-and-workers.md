@@ -597,6 +597,17 @@ conditionals, 35 calls and a 492-term disjunction. This establishes headroom
 for those inputs. It does not measure the host's stack in bytes or justify
 reducing the wasm stack allocation.
 
+The [linear stack measurements](data/0011-linear-stack.json) use the same
+module under Node. Run `node js/stack.mjs` in `crates/spock_wasm` after
+building the package. The test fills the reserved stack with two alternating
+byte patterns between calls and records the lowest byte overwritten, including
+the refused input at the next depth. Nested conditionals touched the deepest
+location, 196,656 bytes below the initial stack pointer. This is a lower bound
+on the stack pointer's maximum displacement. A function can reserve space it
+never writes. Keep the 8 MiB allocation pending measurements of other paths,
+including symbolic solving and trace sessions. The WebAssembly linear stack
+and V8's host stack are separate limits.
+
 The Worker also ran 20 two-state checks in a single synchronous loop.
 `Date.now()` and `performance.now()` measured zero elapsed time across that
 loop. Each shape and the last loop iteration reported zero seconds. Treat zero
