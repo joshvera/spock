@@ -433,3 +433,46 @@ Prop == PRED
         assert!(matches!(check("[](x = 0)"), Outcome::InvariantViolated { .. }));
     }
 }
+
+#[test]
+fn except_only_replaces_existing_entries() {
+    // FuzzTLA manyan-004-v3 and tla-rs-001. An out-of-domain EXCEPT
+    // neither extends the function nor evaluates the new value.
+    let tla = r#"
+---- MODULE ReplaceExisting ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == PRED
+====
+"#;
+    for optimize in [true, false] {
+        let check = |pred: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(
+                &tla.replace("PRED", pred),
+                Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+            check_migrated("replace_existing.spock", &migrated.code).outcome
+        };
+        for pred in [
+            r"[[i \in {1,2} |-> i] EXCEPT ![7] = 1 \div x] = [i \in {1,2} |-> i]",
+            r"[[i \in {1,2} |-> 0] EXCEPT ![1] = @ + 1, ![0] = 9] = [i \in {1,2} |-> 2-i]",
+            r#"[[s \in {"a"} |-> 1] EXCEPT !["b"] = 2] = [s \in {"a"} |-> 1]"#,
+            r"[<<1,2>> EXCEPT ![0] = @ + 1] = <<1,2>>",
+            r"[<<1,2>> EXCEPT ![3] = 10] = <<1,2>>",
+            r"[<<1,2>> EXCEPT ![2] = @ + 1] = <<1,3>>",
+        ] {
+            assert_eq!(check(pred), Outcome::Ok, "{pred}");
+        }
+        // Inserting the missing key would make this false claim pass.
+        assert!(matches!(
+            check(r"7 \in DOMAIN [[i \in {1,2} |-> i] EXCEPT ![7] = 1]"),
+            Outcome::InvariantViolated { .. }
+        ));
+    }
+}

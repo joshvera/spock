@@ -9463,6 +9463,26 @@ impl<'a> Emitter<'a> {
                 };
                 format!("{sn} {{ ..{base_str}, {sp_f}: {new_val} }}")
             }
+            // Spock represents fixed-length TLA+ tuples by positional fields.
+            ExceptStep::Index(args)
+                if let Some(Ty::Tuple(fields)) = base_ty
+                    && let [arg] = args.as_slice()
+                    && let ExprKind::Int(pos) = arg.kind =>
+            {
+                if pos < 1 || pos as u64 > fields.len() as u64 {
+                    return base_str.to_owned();
+                }
+                let i = pos as usize - 1;
+                let src = fresh_local_name("_ex_tuple", scope);
+                let mut values: Vec<_> = (0..fields.len()).map(|j| format!("{src}.{j}")).collect();
+                let mut inner = scope.clone();
+                inner.locals.insert(src.clone(), src.clone());
+                inner.at_expr = Some(values[i].clone());
+                inner.at_ty = Some(fields[i].clone());
+                values[i] =
+                    self.apply_except_path(&values[i], Some(&fields[i]), rest, val_expr, &inner);
+                format!("{{ let {src} = {base_str}; ({}) }}", values.join(", "))
+            }
             ExceptStep::Index(args) => {
                 let is_seq = matches!(base_ty, Some(Ty::Seq(_)));
                 let elem_ty = match base_ty {
@@ -9474,9 +9494,7 @@ impl<'a> Emitter<'a> {
                     Some(Ty::Map(k, _)) => Some(k.as_ref()),
                     _ => None,
                 };
-                let key_str = if is_seq && args.len() == 1 {
-                    self.emit_seq_index(&args[0], scope)
-                } else if args.len() == 1 {
+                let key_str = if args.len() == 1 {
                     self.emit_expr(&args[0], scope, key_ty)
                 } else {
                     let ps: Vec<String> = args
@@ -9492,8 +9510,20 @@ impl<'a> Emitter<'a> {
                         .collect();
                     format!("({})", ps.join(", "))
                 };
-                let indexed = format!("{base_str}[{key_str}]");
+                // Unlike Map::update, TLA+ EXCEPT never inserts a key. A missing
+                // path also skips its RHS, including any reference to @.
                 let mut inner_scope = scope.clone();
+                let src = fresh_local_name("_ex_src", scope);
+                let key = fresh_local_name("_ex_key", scope);
+                inner_scope.locals.insert(src.clone(), src.clone());
+                inner_scope.locals.insert(key.clone(), key.clone());
+                let (valid, index) = if is_seq {
+                    // Check the original one-based index before subtracting.
+                    (format!("1 <= {key} && {key} <= {src}.len()"), format!("{key} - 1"))
+                } else {
+                    (format!("{src}.contains_key({key})"), key.clone())
+                };
+                let indexed = format!("{src}[{index}]");
                 inner_scope.at_expr = Some(indexed.clone());
                 inner_scope.at_ty = elem_ty.cloned();
                 let new_val = if rest.is_empty() {
@@ -9501,7 +9531,9 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.apply_except_path(&indexed, elem_ty, rest, val_expr, &inner_scope)
                 };
-                format!("{base_str}.update({key_str}, {new_val})")
+                format!(
+                    "{{ let {src} = {base_str}; let {key} = {key_str}; if {valid} {{ {src}.update({index}, {new_val}) }} else {{ {src} }} }}"
+                )
             }
             ExceptStep::Field(f) => {
                 let sp_f = to_snake(f);
