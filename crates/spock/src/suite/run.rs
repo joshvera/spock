@@ -273,7 +273,7 @@ fn run_case(
                 por: *por,
                 auto_symmetry: *auto_symmetry,
             };
-            explicit(loaded, &options, cache, *gpu)
+            explicit(loaded, &options, cache, gpu.then_some(&config.cache))
         }
     }
 }
@@ -291,10 +291,11 @@ fn explicit(
     loaded: Loaded,
     options: &Options,
     cache: Option<&spock_check::Session<'_>>,
-    gpu: bool,
+    gpu: Option<&CacheSettings>,
 ) -> CaseRun {
     let mut notes = Vec::new();
-    let gpu_report = if gpu { check_on_gpu(&loaded.program, options, &mut notes) } else { None };
+    let gpu_report =
+        gpu.and_then(|settings| check_on_gpu(&loaded.program, options, settings, &mut notes));
     let (report, cached) = match gpu_report {
         Some(report) => (report, false),
         None => {
@@ -329,10 +330,17 @@ fn gpu_label() -> &'static str {
 fn check_on_gpu(
     program: &Program,
     options: &Options,
+    cache: &CacheSettings,
     notes: &mut Vec<String>,
 ) -> Option<spock_engine::Report> {
     let label = gpu_label();
-    match spock_gpu::check(program, options, spock_gpu::Backend::Auto) {
+    let backend = spock_gpu::Backend::Auto;
+    let result = match (cache.enabled, cache.dir.as_deref()) {
+        (false, _) => spock_gpu::check_with_cache(program, options, backend, None),
+        (true, Some(dir)) => spock_gpu::check_with_cache(program, options, backend, Some(dir)),
+        (true, None) => spock_gpu::check(program, options, backend),
+    };
+    match result {
         Ok(spock_gpu::GpuCheckResult::Checked { report, stats, int_bits, replayed_on_cpu }) => {
             if !report.outcome.is_out_of_memory() {
                 let words = if stats.state_words == 1 { "word" } else { "words" };

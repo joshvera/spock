@@ -518,15 +518,7 @@ fn ptx_cache_dir() -> Option<PathBuf> {
     if std::env::var_os("SPOCK_CUDA_NO_CACHE").is_some() {
         return None;
     }
-    if let Some(root) = std::env::var_os("SPOCK_CACHE_DIR").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(root).join("cuda-ptx"));
-    }
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(xdg).join("spock").join("cuda-ptx"));
-    }
-    std::env::var_os("HOME")
-        .filter(|s| !s.is_empty())
-        .map(|h| PathBuf::from(h).join(".cache").join("spock").join("cuda-ptx"))
+    crate::compiler_cache_dir("cuda-ptx")
 }
 
 /// Minimal pure-Rust SHA-256 for collision-free PTX cache keys (zero extra crate deps).

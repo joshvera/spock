@@ -381,6 +381,7 @@ pub(crate) fn compile_library_with_deadline(
             crate::msl::MAX_SOURCE_BYTES
         ));
     }
+    let archive_dir = metal_archive_dir();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let res = (|| -> Result<(metal::Library, Vec<ComputePipelineState>), String> {
@@ -391,7 +392,13 @@ pub(crate) fn compile_library_with_deadline(
             let lib = device
                 .new_library_with_source(&msl, &opts)
                 .map_err(|e| format!("Metal MSL compile failed: {e}"))?;
-            let pipes = compile_pipelines_cached(&device, &lib, &msl, kernel_names)?;
+            let pipes = compile_pipelines_cached(
+                &device,
+                &lib,
+                &msl,
+                kernel_names,
+                archive_dir.as_deref(),
+            )?;
             Ok((lib, pipes))
         })();
         let _ = tx.send(res);
@@ -415,11 +422,7 @@ fn metal_archive_dir() -> Option<PathBuf> {
     if std::env::var_os("SPOCK_NO_METAL_CACHE").is_some() {
         return None;
     }
-    let root = std::env::var_os("SPOCK_CACHE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|d| PathBuf::from(d).join("spock")))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/spock")))?;
-    Some(root.join("metal"))
+    crate::compiler_cache_dir("metal")
 }
 
 fn archive_cache_key(device_name: &str, msl: &str, kernel_names: &[&str]) -> String {
@@ -469,8 +472,9 @@ fn compile_pipelines_cached(
     lib: &metal::Library,
     msl: &str,
     kernel_names: &[&str],
+    archive_dir: Option<&Path>,
 ) -> Result<Vec<ComputePipelineState>, String> {
-    let cache_path = metal_archive_dir().map(|dir| {
+    let cache_path = archive_dir.map(|dir| {
         dir.join(format!("{}.binarchive", archive_cache_key(device.name(), msl, kernel_names)))
     });
 
@@ -575,7 +579,13 @@ fn lazy_pipeline<'a>(
         Some(p) => Ok(p),
         None => {
             let t = Instant::now();
-            let pipes = compile_pipelines_cached(device, lib, msl, &[name])?;
+            let pipes = compile_pipelines_cached(
+                device,
+                lib,
+                msl,
+                &[name],
+                metal_archive_dir().as_deref(),
+            )?;
             let p = pipes.into_iter().next().expect("single pipeline");
             *compile_ms += t.elapsed().as_secs_f64() * 1000.0;
             Ok(slot.insert(p))

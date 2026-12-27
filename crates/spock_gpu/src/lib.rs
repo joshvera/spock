@@ -123,6 +123,90 @@ pub struct GpuOptions {
     pub skip_liveness: bool,
 }
 
+// A check can run beside another suite with different disk settings. Keep
+// the override on the calling thread and resolve it before spawning a JIT.
+#[derive(Default)]
+enum CompilerCache {
+    #[default]
+    Default,
+    Disabled,
+    Directory(std::path::PathBuf),
+}
+
+thread_local! {
+    static COMPILER_CACHE: std::cell::RefCell<CompilerCache> =
+        const { std::cell::RefCell::new(CompilerCache::Default) };
+}
+
+struct CacheScope(CompilerCache);
+
+impl CacheScope {
+    fn enter(root: Option<&std::path::Path>) -> Self {
+        let policy = match root {
+            Some(path) => CompilerCache::Directory(path.to_owned()),
+            None => CompilerCache::Disabled,
+        };
+        Self(COMPILER_CACHE.replace(policy))
+    }
+}
+
+impl Drop for CacheScope {
+    fn drop(&mut self) {
+        COMPILER_CACHE.set(std::mem::take(&mut self.0));
+    }
+}
+
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+fn compiler_cache_dir(name: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    COMPILER_CACHE.with_borrow(|cache| {
+        let root = match cache {
+            CompilerCache::Disabled => return None,
+            CompilerCache::Directory(root) => root.clone(),
+            CompilerCache::Default => {
+                let env_path =
+                    |key| std::env::var_os(key).filter(|s| !s.is_empty()).map(PathBuf::from);
+                env_path("SPOCK_CACHE_DIR")
+                    .or_else(|| env_path("XDG_CACHE_HOME").map(|p| p.join("spock")))
+                    .or_else(|| env_path("HOME").map(|p| p.join(".cache/spock")))?
+            }
+        };
+        Some(root.join(name))
+    })
+}
+
+/// Like [`check`], with an explicit compiler cache root. Passing `None`
+/// disables Spock's on-disk Metal binary archives and CUDA PTX cache.
+pub fn check_with_cache(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    root: Option<&std::path::Path>,
+) -> Result<GpuCheckResult, String> {
+    let _scope = CacheScope::enter(root);
+    check(program, options, backend)
+}
+
+#[test]
+fn compiler_cache_settings_are_scoped_to_one_check() {
+    use std::path::Path;
+    let root = Path::new("suite-a");
+    let other = Path::new("suite-b");
+    let _outer = CacheScope::enter(Some(root));
+    {
+        let _disabled = CacheScope::enter(None);
+        assert_eq!(compiler_cache_dir("metal"), None);
+    }
+    std::thread::scope(|scope| {
+        let child = scope.spawn(|| {
+            let _scope = CacheScope::enter(Some(other));
+            assert_eq!(compiler_cache_dir("cuda-ptx"), Some(other.join("cuda-ptx")));
+        });
+        child.join().unwrap();
+    });
+    assert_eq!(compiler_cache_dir("metal"), Some(root.join("metal")));
+}
+
 /// Runs model checking on `program` using the selected packed/GPU backend.
 ///
 /// Automatically seeds initial states via `spock_engine::seed` (guaranteeing 100% TLC parity on
