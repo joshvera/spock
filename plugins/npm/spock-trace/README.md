@@ -68,6 +68,20 @@ await expectConforms("spec/stock_ledger.spock", "conserved", (rec) => {
 });
 ```
 
+### Recording large floats
+
+Use `f64` on a finite float observation when its magnitude reaches 2^53. JavaScript
+treats those numbers as unsafe integers. Unwrapped observations still go through
+the integer safety check. The marker persists in `trace.lines()` and emits a JSON
+number with a decimal point or exponent in `trace.toNdjson()`.
+
+```ts
+import { createRecorder, createTrace, f64 } from "spock-trace";
+
+const trace = createTrace({ sample: f64(2 ** 53) });
+const recorder = createRecorder({ init: { sample: f64(Number.MAX_VALUE) } });
+```
+
 ### Options
 
 - `partial: true` — relax strict coverage defaults for intentional partial scenarios

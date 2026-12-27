@@ -17,9 +17,11 @@ import {
   createRecorder,
   createTrace,
   expectConforms,
+  f64,
   formatReportSummary,
   runDrive,
   sanitizeState,
+  toNdjson,
 } from "../dist/esm/index.js";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
@@ -365,6 +367,32 @@ describe("spock-trace", () => {
     assert.throws(() => {
       emitter.emit("step", { x: 1e20 });
     }, RangeError);
+  });
+
+  test("f64 preserves explicit float observations through each snapshot (#91)", () => {
+    for (const x of [2 ** 53, -(2 ** 53), Number.MAX_VALUE, -Number.MAX_VALUE, -0, 0.5]) {
+      const trace = createTrace({ value: f64(x) }).step("tick", {}, [f64(x)]);
+      const payload = toNdjson(trace.lines());
+      assert.equal(trace.toNdjson(), payload);
+      const [init, step] = payload.trim().split("\n").map((line) => JSON.parse(line));
+      assert.ok(Object.is(init.state.value, x));
+      assert.ok(Object.is(step.args[0], x));
+    }
+    // Retain fractional syntax so the CLI also rejects a float used for an Int.
+    assert.equal(createTrace({ x: f64(2 ** 53) }).toNdjson(), '{"state":{"x":9007199254740992.0}}\n');
+    for (const x of [Infinity, -Infinity, NaN]) assert.throws(() => f64(x), RangeError);
+    assert.throws(() => createTrace({ x: f64(2 ** 53), count: 2 ** 53 }), RangeError);
+  });
+
+  test("recorders keep explicit f64 annotations through event sanitization (#91)", () => {
+    const rec = createRecorder({ init: { value: f64(Number.MAX_VALUE) } });
+    const emitter = new EventEmitter();
+    rec.observeEmitter(emitter, ["step"]);
+    emitter.emit("step", { value: f64(2 ** 53) });
+    const states = rec.trace.toNdjson().trim().split("\n").map((line) => JSON.parse(line).state);
+    assert.deepEqual(states, [{ value: Number.MAX_VALUE }, { value: 2 ** 53 }]);
+    assert.throws(() => rec.observe({ value: 2 ** 53 }), RangeError);
+    rec.close();
   });
 
   test("createTrace validates strictly and snapshots immutably", () => {
