@@ -171,8 +171,37 @@ struct Key<'a> {
     build: BuildId,
     program: &'a Program,
     max_distinct: Option<u64>,
+    max_generated: Option<u64>,
+    max_memory_bytes: Option<u64>,
     coi: bool,
     por: bool,
+    auto_symmetry: bool,
+}
+
+fn report_key(build: BuildId, program: &Program, options: &Options) -> Option<Digest> {
+    // Name every option so a new limit or reduction cannot silently reuse
+    // an incompatible result. Both single checks and suites use this key.
+    let Options {
+        workers: _,
+        progress: _,
+        max_distinct,
+        max_generated,
+        max_memory_bytes,
+        coi,
+        por,
+        auto_symmetry,
+    } = *options;
+    Digest::try_of(&Key {
+        format: FORMAT,
+        build,
+        program,
+        max_distinct,
+        max_generated,
+        max_memory_bytes,
+        coi,
+        por,
+        auto_symmetry,
+    })
 }
 
 /// Checks `program` as `spock_engine::check` does, answered from `session`'s in-memory snapshot
@@ -181,14 +210,7 @@ pub fn check_in(program: &Program, options: &Options, session: Option<&Session<'
     let Some(session) = session else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
     };
-    let key = Digest::try_of(&Key {
-        format: FORMAT,
-        build: session.cache.build,
-        program,
-        max_distinct: options.max_distinct,
-        coi: options.coi,
-        por: options.por,
-    });
+    let key = report_key(session.cache.build, program, options);
     let Some(key) = key else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
     };
@@ -215,14 +237,7 @@ pub fn check(program: &Program, options: &Options, cache: Option<&Cache>) -> Che
     let Some(cache) = cache else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
     };
-    let key = Digest::try_of(&Key {
-        format: FORMAT,
-        build: cache.build,
-        program,
-        max_distinct: options.max_distinct,
-        coi: options.coi,
-        por: options.por,
-    });
+    let key = report_key(cache.build, program, options);
     // A program that doesn't serialize can't be keyed: it is checked without the cache.
     let Some(key) = key else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
