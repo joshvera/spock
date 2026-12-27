@@ -63,6 +63,11 @@ jobs:
           SPOCK_VM: "1"
       - name: Build release spock binary for differential and integration checks
         run: cargo gc build --release -p spock-cli --locked
+      - name: Check temporal verdicts and traces against independent finite models
+        run: |
+          python3 redteam/engine/fairness_oracle.py --vm
+          python3 redteam/engine/quantifier_oracle.py --vm
+          python3 redteam/engine/guarantees_oracle.py --vm
       - name: Differential COI / POR / exact soundness sweep
         run: python3 -u redteam/engine/reduce_diff.py --spock target/release/spock --timeout 5 --jobs 4
       - name: Differential greybox fuzz sweep (100% IR semantic coverage + all oracles)
