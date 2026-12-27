@@ -2096,11 +2096,22 @@ impl Search<'_, '_> {
             )
             .ok()?
             {
-                return (i + 1 == path.suffix.len()).then(|| violation.outcome(trace));
+                return (!path.deadlock && i + 1 == path.suffix.len())
+                    .then(|| violation.outcome(trace));
             }
             cur = succ;
         }
-        None
+        if !path.deadlock || !shared.compiled.deadlock || shared.compiled.terminal.is_some() {
+            return None;
+        }
+        let mut enabled = false;
+        self.walk
+            .run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, _, _| {
+                enabled = true;
+                Ok(false)
+            })
+            .ok()?;
+        (!enabled).then_some(Outcome::Deadlock { trace })
     }
 
     fn levels(&mut self, _tier: &mut Tier) -> (Outcome, u32) {
@@ -2128,7 +2139,10 @@ impl Search<'_, '_> {
             if let Tier::Packed(req) = _tier
                 && let Some(report) = self.promote(req)
             {
-                if matches!(report.outcome, Outcome::Ok | Outcome::InvariantViolated { .. }) {
+                if matches!(
+                    report.outcome,
+                    Outcome::Ok | Outcome::InvariantViolated { .. } | Outcome::Deadlock { .. }
+                ) {
                     self.distinct = report.distinct as usize;
                     self.generated = report.generated;
                     self.distinct_by_depth = report.distinct_by_depth;

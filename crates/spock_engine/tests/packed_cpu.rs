@@ -18,7 +18,7 @@ fn compare(p: &Program) -> spock_engine::Report {
     let opts = options();
     let reference = spock_engine::check_on(p, &opts, Backend::Vm);
     let run = packed_cpu::check(p, &opts, packed_cpu::Mode::Require).expect("must be admitted");
-    assert!(run.detail.contains("jit"), "{}", run.detail);
+    assert!(run.detail.contains("jit") || run.detail.contains("diagram"), "{}", run.detail);
     let actual = run.report;
     assert_eq!(actual.outcome, reference.outcome);
     assert_eq!(actual.distinct_by_depth, reference.distinct_by_depth);
@@ -398,4 +398,259 @@ model test { init = State::init; next = State::next; deadlock = false; }
     assert_eq!(r.outcome, Outcome::Ok);
     // Each element is missing from half of the possible sets.
     assert_eq!((r.distinct, r.generated, r.depth), (65536, 1 + 16 * 32768, 17));
+}
+
+const COUNTERS: &str = r#"
+type Port = | West | East | North | South
+struct State { n: Map<Port, Int> }
+impl State {
+    action init() -> State { State { n: {k -> 0 for k: Port} } }
+    action next(self) -> State {
+        any k: Port {
+            Self { ..self, n: self.n.update(k, if self.n[k] < 5 { self.n[k] + 1 } else { 0 }) },
+            Self { ..self, n: self.n.update(k, 0) }
+        }
+    }
+    fn safe(self) -> Bool { exists k: Port { self.n[k] != 6 } }
+}
+model test { init = State::init; next = State::next; invariants = [State::safe]; }
+"#;
+
+#[test]
+fn cyclic_counter_success_and_last_level_failure_match_vm() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let report = compare(&load(COUNTERS));
+    assert_eq!((report.distinct, report.generated, report.depth), (1296, 10369, 21));
+    let mutant = COUNTERS.replace("!= 6", "!= 5");
+    assert!(matches!(compare(&load(&mutant)).outcome, Outcome::InvariantViolated { .. }));
+}
+
+#[test]
+fn narrowing_must_not_hide_a_violation_beyond_the_packed_word() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let source = COUNTERS
+        .replace("Port = | West | East | North | South", "Port = | West")
+        .replace("< 5", "< 140")
+        .replace("!= 6", "!= 133");
+    let p = load(&source);
+    let reference = spock_engine::check_on(&p, &options(), Backend::Vm);
+    assert!(matches!(reference.outcome, Outcome::InvariantViolated { .. }));
+    let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Try).unwrap();
+    assert_eq!(run.report.outcome, reference.outcome);
+    assert_eq!(run.report.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!(
+        (run.report.distinct, run.report.generated),
+        (reference.distinct, reference.generated)
+    );
+}
+
+const COMPETING: &str = r#"
+type Slot = | X | Y
+struct State { n: Map<Slot, Int> }
+impl State {
+    action init() -> State {
+        any {
+            State { n: {k -> 0 for k: Slot} },
+            State { n: {k -> 0 for k: Slot} },
+            State { n: {k -> 1 for k: Slot} },
+        }
+    }
+    action put(self, x: Int) -> State { Self { ..self, n: self.n.update(X, x) } }
+    action next(self) -> State {
+        any {
+            { require self.n[X] == 0; any { self.put(2), self.put(3), self.put(4) } },
+            { require self.n[X] == 1; self },
+            { require self.n[X] == 2; any { self, self.put(5), self.put(5) } },
+            { require self.n[X] == 4; any { self.put(5), self.put(6), self.put(7) } },
+        }
+    }
+    fn safe(self) -> Bool { self.n[X] != 6 }
+}
+model test { init = State::init; next = State::next; invariants = [State::safe]; }
+"#;
+
+#[test]
+fn competing_failures_count_the_earliest_partial_level_in_parent_order() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    for (source, dead, distinct, generated) in [
+        (COMPETING.to_owned(), true, 6, 10),
+        (COMPETING.replace("self.put(3), self.put(4)", "self.put(4), self.put(3)"), false, 7, 12),
+        (COMPETING.replace("invariants =", "deadlock = false; invariants ="), false, 7, 12),
+    ] {
+        let model = load(&source);
+        let run = packed_cpu::check(&model, &options(), packed_cpu::Mode::Require).unwrap();
+        assert!(
+            run.detail.contains("diagram") && run.detail.contains("confirmed"),
+            "{}",
+            run.detail
+        );
+        let report = compare(&model);
+        assert_eq!((report.depth, report.distinct, report.generated), (3, distinct, generated));
+        assert_eq!(report.distinct_by_depth, [2, 5]);
+        if dead {
+            assert!(matches!(report.outcome, Outcome::Deadlock { trace } if trace.len() == 2));
+        } else {
+            assert!(
+                matches!(report.outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 3)
+            );
+        }
+    }
+}
+
+#[test]
+fn cold_and_warm_handoffs_preserve_fairness_free_safety_and_signed_values() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let negative = COUNTERS
+        .replace("k -> 0", "k -> -3")
+        .replace("< 5", "< 3")
+        .replace("else { 0 }", "else { -3 }")
+        .replace("!= 6", "!= 3")
+        .replace("invariants =", "fairness = [weakly_fair(State::next)]; invariants =");
+    let p = load(&negative);
+    let reference = compare(&p);
+    assert!(matches!(reference.outcome, Outcome::InvariantViolated { .. }));
+    let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Auto).unwrap();
+    assert!(run.detail.contains("diagram") && run.detail.contains("confirmed"), "{}", run.detail);
+    assert_eq!(run.report.outcome, reference.outcome);
+    assert_eq!(run.report.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!(
+        (run.report.distinct, run.report.generated, run.report.depth),
+        (reference.distinct, reference.generated, reference.depth)
+    );
+}
+
+#[test]
+fn complexity_cutoff_discards_provisional_counts_before_ordinary_search() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let p = load(
+        r#"
+type Slot = | Lo | Hi
+struct State { n: Map<Slot, Int> }
+impl State {
+    action init() -> State { State { n: {k -> 0 for k: Slot} } }
+    action next(self) -> State {
+        any {
+            { require self.n[Lo] < 24; Self { ..self, n: self.n.update(Lo, self.n[Lo] + 1) } },
+            { require self.n[Lo] == 24 && self.n[Hi] < 24;
+              Self { ..self, n: self.n.update(Lo, 0).update(Hi, self.n[Hi] + 1) } },
+        }
+    }
+}
+model m { init = State::init; next = State::next; }
+"#,
+    );
+    let reference = spock_engine::check_on(&p, &options(), Backend::Vm);
+    let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Try).unwrap();
+    assert!(run.detail.contains("declined"), "{}", run.detail);
+    assert_eq!(run.report.outcome, reference.outcome);
+    assert_eq!(run.report.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!((run.report.distinct, run.report.generated, run.report.depth), (625, 625, 625));
+}
+
+#[test]
+fn deadlocked_initial_state_after_a_sibling_with_children_counts_the_partial_level() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let p =
+        load(&COMPETING.replace("require self.n[X] == 1; self", "require self.n[X] == 9; self"));
+    let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Require).unwrap();
+    assert!(run.detail.contains("confirmed"), "{}", run.detail);
+    let r = compare(&p);
+    assert_eq!((r.distinct, r.generated, r.depth), (5, 6, 2));
+    assert_eq!(r.distinct_by_depth, [2]);
+    assert!(matches!(r.outcome, Outcome::Deadlock {trace} if trace.len() == 1));
+}
+
+#[test]
+fn a_non_power_of_two_range_must_fit_even_on_unreachable_encodings() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let source = COUNTERS
+        .replace("Map<Port, Int>", "Map<Port, 0..=2>")
+        .replace("< 5", "< 2")
+        .replace("!= 6", "!= 2");
+    assert!(matches!(compare(&load(&source)).outcome, Outcome::InvariantViolated { .. }));
+    // The unused code 3 also satisfies != 2. The compiler cannot prove
+    // that adding one there will stay in range, so it must decline.
+    let p = load(&source.replace("self.n[k] < 2", "self.n[k] != 2"));
+    let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Try).unwrap();
+    let reference = spock_engine::check_on(&p, &options(), Backend::Vm);
+    assert!(run.detail.contains("declined"), "{}", run.detail);
+    assert_eq!(run.report.outcome, reference.outcome);
+    assert_eq!(run.report.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!(
+        (run.report.distinct, run.report.generated),
+        (reference.distinct, reference.generated)
+    );
+}
+
+#[test]
+fn inductive_predicates_are_checked_after_promotion_in_declaration_order() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let mut late = lattice(11, true);
+    late.model.inductive = std::mem::take(&mut late.model.invariants);
+    let tied = load(
+        &ORDER
+            .replace("fn safe(self)", "fn other(self) -> Bool { self.phase != Bad } fn safe(self)")
+            .replace(
+                "invariants = [State::safe];",
+                "invariants = [State::safe]; inductive = [State::safe, State::other];",
+            ),
+    );
+    let mut two = tied.clone();
+    two.model.invariants.clear();
+    let only = load(&ORDER.replace("invariants =", "inductive ="));
+    let counter = load(&COUNTERS.replace("invariants =", "inductive =").replace("!= 6", "!= 5"));
+    for p in [&late, &tied, &two, &only, &counter] {
+        let reference = spock_engine::check_on(p, &options(), Backend::Vm);
+        assert!(
+            matches!(&reference.outcome, Outcome::InvariantViolated {name,..} if name=="State::safe")
+        );
+        for mode in [packed_cpu::Mode::Auto, packed_cpu::Mode::Require] {
+            let run = packed_cpu::check(p, &options(), mode).expect("supported predicate");
+            let actual = run.report;
+            assert_eq!(actual.outcome, reference.outcome, "{}", run.detail);
+            assert_eq!(actual.distinct_by_depth, reference.distinct_by_depth);
+            assert_eq!(
+                (actual.distinct, actual.generated, actual.depth),
+                (reference.distinct, reference.generated, reference.depth)
+            );
+            assert_eq!(actual.unchecked, reference.unchecked);
+            assert_eq!(actual.witnesses, reference.witnesses);
+        }
+    }
+}
+
+#[test]
+fn an_unsupported_inductive_predicate_cannot_be_lost_on_promotion() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let p = load(&SETS.replace("invariants =", "inductive =").replace("<= 12", "/ 2 < 5"));
+    let reference = spock_engine::check_on(&p, &options(), Backend::Vm);
+    assert!(matches!(&reference.outcome, Outcome::InvariantViolated { .. }));
+    assert!(packed_cpu::check(&p, &options(), packed_cpu::Mode::Require).is_err());
+    for mode in [packed_cpu::Mode::Auto, packed_cpu::Mode::Try] {
+        let actual = packed_cpu::check(&p, &options(), mode).unwrap().report;
+        assert_eq!(actual.outcome, reference.outcome);
+        assert_eq!(actual.distinct_by_depth, reference.distinct_by_depth);
+        assert_eq!(
+            (actual.distinct, actual.generated, actual.depth),
+            (reference.distinct, reference.generated, reference.depth)
+        );
+    }
 }

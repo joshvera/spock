@@ -1,4 +1,5 @@
 //! Experimental one-worker CPU tier for closed, single-word safety models.
+mod diagram;
 mod native;
 mod search;
 #[cfg(test)]
@@ -46,6 +47,7 @@ pub enum Mode {
 pub(crate) struct Path {
     pub(crate) anchor: usize,
     pub(crate) suffix: Vec<u64>,
+    pub(crate) deadlock: bool,
     pub(crate) layout: crate::packed::layout::StateLayout,
 }
 
@@ -76,11 +78,12 @@ pub fn check(program: &Program, options: &Options, mode: Mode) -> Result<Run, St
     {
         return Err("requires one native exact worker without reductions or state limits".into());
     }
+    // Fairness constrains temporal paths only. No property (including
+    // branching and temporal extensions) may cross this boundary.
     if !(model.properties.is_empty()
         && model.constraints.is_empty()
         && model.step_constraints.is_empty()
         && model.step_properties.is_empty()
-        && model.fairness.is_empty()
         && model.symmetry.is_empty()
         && model.view.is_none()
         && model.terminal.is_none()
@@ -161,6 +164,16 @@ impl Request {
         report.distinct_by_depth = depths.to_vec();
         report.depth = depths.len() as u32;
         let result = (|| -> Result<_, String> {
+            // Packed lowering only consumes model.invariants. Give it the
+            // same ordered obligations as the ordinary CPU compiler.
+            let mut effective;
+            let program = if program.model.inductive.is_empty() {
+                program
+            } else {
+                effective = program.clone();
+                effective.model.invariants = crate::compile::invariant_ids(&program.model);
+                &effective
+            };
             let model = &program.model;
             let mut states = states;
             let init: Vec<_> =
@@ -177,7 +190,10 @@ impl Request {
                 return Err("lowering changed model obligations".into());
             }
             validate::fold_ground_writes(&mut p);
-            let plan = Plan::verify(&p).ok_or("unsupported packed plan")?;
+            let plan = Plan::verify(&p);
+            if !(1..=63).contains(&p.layout.total_bits) {
+                return Err("unsupported packed plan".into());
+            }
             let mut keys = Vec::new();
             for state in init.into_iter().chain(states) {
                 let words = p.layout.pack_state(&state).map_err(|e| format!("{e:?}"))?;
@@ -196,29 +212,64 @@ impl Request {
             if let Err(message) = budget.check(0) {
                 return Ok(Err(message));
             }
-            let jit = Instant::now();
-            let kernel = Kernel::compile(&plan)?;
-            let bfs = Instant::now();
-            let result = search::search(
-                &kernel,
-                &keys,
-                &p,
-                validate::ordered_sets(program, &p.layout),
-                budget,
-                &mut report,
-            );
-            self.detail = format!(
-                "{} bits, {} actions, prefix {} states, transfer+lower {:.2} ms, jit {:.2} ms, bfs {:.2} ms",
-                p.layout.total_bits,
-                p.actions.len(),
-                keys.len(),
-                (jit - start).as_secs_f64() * 1000.,
-                (bfs - jit).as_secs_f64() * 1000.,
-                bfs.elapsed().as_secs_f64() * 1000.
-            );
+            let build = Instant::now();
+            let result = if plan.is_none() || self.mode == Mode::Auto {
+                match diagram::attempt(
+                    &p,
+                    &keys,
+                    &report,
+                    validate::ordered_choices(program),
+                    budget,
+                ) {
+                    Err(message) => return Ok(Err(message)),
+                    Ok(Some(done)) => {
+                        self.detail = format!(
+                            "{} bits, {} actions, prefix {} states, transfer+lower {:.2} ms, diagram {} nodes, compile {:.2} ms, bfs {:.2} ms",
+                            p.layout.total_bits,
+                            p.actions.len(),
+                            keys.len(),
+                            (build - start).as_secs_f64() * 1000.,
+                            done.nodes,
+                            done.compiled.as_secs_f64() * 1000.,
+                            (build.elapsed() - done.compiled).as_secs_f64() * 1000.
+                        );
+                        report = done.report;
+                        Some(done.finish)
+                    }
+                    Ok(None) => None,
+                }
+            } else {
+                None
+            };
+            let result = if let Some(finish) = result {
+                Ok(finish)
+            } else {
+                let plan = plan.ok_or("unsupported packed plan")?;
+                let jit = Instant::now();
+                let kernel = Kernel::compile(&plan)?;
+                let bfs = Instant::now();
+                let result = search::search(
+                    &kernel,
+                    &keys,
+                    &p,
+                    validate::ordered_sets(program, &p.layout),
+                    budget,
+                    &mut report,
+                );
+                self.detail = format!(
+                    "{} bits, {} actions, prefix {} states, transfer+lower {:.2} ms, jit {:.2} ms, bfs {:.2} ms",
+                    p.layout.total_bits,
+                    p.actions.len(),
+                    keys.len(),
+                    (jit - start).as_secs_f64() * 1000.,
+                    (bfs - jit).as_secs_f64() * 1000.,
+                    bfs.elapsed().as_secs_f64() * 1000.
+                );
+                result
+            };
             Ok(result.map(|finish| match finish {
-                Finish::Path { anchor, suffix } => {
-                    self.path = Some(Box::new(Path { anchor, suffix, layout: p.layout }));
+                Finish::Path { anchor, suffix, deadlock } => {
+                    self.path = Some(Box::new(Path { anchor, suffix, deadlock, layout: p.layout }));
                     Finish::Complete
                 }
                 other => other,

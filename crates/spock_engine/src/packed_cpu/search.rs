@@ -125,6 +125,7 @@ pub(super) enum Finish {
     Path {
         anchor: usize,
         suffix: Vec<u64>,
+        deadlock: bool,
     },
 }
 
@@ -150,7 +151,7 @@ fn recover(
         }
         if i == 0 {
             suffix.reverse();
-            return Ok(Finish::Path { anchor: parent - start, suffix });
+            return Ok(Finish::Path { anchor: parent - start, suffix, deadlock: false });
         }
         let target = queue[parent];
         suffix.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
