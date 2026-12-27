@@ -217,6 +217,29 @@ plus Linux NVIDIA GeForce RTX 2080 Ti (68 SMs, 11 GiB GDDR6, `sm_75`, 616 GB/s):
 
 The `spock_gpu` M4 Pro times are best of several runs on an idle machine; the `warpspec` times come from separate sessions on the same M4 Pro, not alternating runs. An independent re-measurement of EWD998 under desktop load 4–6.5 gave `spock_gpu` 1.85–2.84 s BFS, which spans `warpspec`'s 1.873 s, so this table claims no speed-up over `warpspec` until both are re-measured back to back. The RTX 2080 Ti CUDA column is a separate discrete 616 GB/s GDDR6 host. *TLC's `EWD998.cfg` checks temporal properties `Liveness` and `TDSpec`; GPU runs check safety only (`skip_liveness = true`). CUDA cold wall-clock clears `~/.cache/spock/cuda-ptx` while `~/.nv/ComputeCache` retains driver SASS.
 
+### PaxosCommit follow-up, 2026-12-27
+
+The [individual runs](data/0010-paxos-two-rms.json) reproduce the state count
+in the paper for `paxos_commit::two_rms`. All 14 GPU runs returned success,
+1,321,761 distinct and 15,242,979 generated states, depth 28, and six 32-bit
+words per state. Each process ran `gpucheck specs/paxos_commit.spock --model
+two_rms --workers 1 --backends metal` or its `cuda` counterpart. The times
+below measure breadth-first search only. Compilation and setup are separate
+in the data.
+
+| Device | Runs | Median | Range |
+| --- | ---: | ---: | ---: |
+| Apple M1 Ultra, Metal | 7 | 86.5 ms | 84.1–92.2 ms |
+| NVIDIA RTX 2080 Ti, CUDA | 7 | 24.3 ms | 23.4–24.4 ms |
+
+Both machines carried other work during these runs. The Metal host differs
+from the paper's M4 Pro. A local build of WarpSpec v0.3.2 stopped while
+compiling its Metal pipeline for the supplied PaxosCommit configuration.
+Its configuration checks `PCTypeOK`, while the Spock port checks consistency.
+An attempt to match the consistency predicate was stopped after two minutes
+without a result. These runs establish the counts and device-specific timings.
+An alternating comparison still needs matching checks and an idle host.
+
 Corpus coverage: **100 / 184 (54.3%)** safety-eligible on Metal (0 parity failures; **41 / 41** `corpus_census` + 18-group strict adversarial regression verified with 0 mismatches on CUDA);
 **52 / 184** models run directly on GPU under default `spock check --gpu` on Metal (59 counting 7 init-decided models; temporal models fall back
 to CPU for Tarjan liveness; 0 JSON-output differences against CPU across all 179 models finishing within 30 s).
