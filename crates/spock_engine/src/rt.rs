@@ -154,11 +154,11 @@ fn search_immediate<T>(
             (Some(a), Some(b)) => a.cmp(&b),
             _ => match (item.as_small_rational(), key.as_small_rational()) {
                 (Some((na, da)), Some((nb, db))) => (na * db).cmp(&(nb * da)),
+                _ if item.tag() == Tag::SmallCtor1 && key.tag() == Tag::SmallCtor1 => {
+                    item.small_ctor1_order_key().cmp(&key.small_ctor1_order_key())
+                }
                 _ if item.tag() == key.tag()
-                    && !item.is_compound()
-                    && item.tag() != Tag::Int
-                    && item.tag() != Tag::SmallRat
-                    && !item.is_small_set() =>
+                    && matches!(item.tag(), Tag::Bool | Tag::Atom | Tag::Ctor | Tag::Char) =>
                 {
                     item.raw().cmp(&key.raw())
                 }
@@ -1576,6 +1576,53 @@ mod tests {
 
     fn int(n: i32) -> Word {
         Word::int(n)
+    }
+
+    #[test]
+    fn packed_constructor_search_agrees_with_sorted_set_and_map_order() {
+        // #90. Include the signed endpoints and their heap-backed neighbors.
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let bound = 1i64 << 33;
+        let key = |heap: &mut Heap, n| heap.data(Word::ctor(1, 0), &[Word::small(n).unwrap()]);
+        let minus_one = key(&mut heap, -1);
+        let zero = key(&mut heap, 0);
+        let pair = heap.set(&mut vec![minus_one, zero]);
+        let singleton = heap.set(&mut vec![minus_one]);
+        assert_eq!(heap.set_op(SetOp::Union, pair, singleton), pair);
+        let map = heap.map(&mut [(minus_one, int(1)), (zero, int(2))]).unwrap();
+        let updated = heap.put(map, minus_one, int(9));
+        assert_eq!(heap.get(updated, minus_one).unwrap(), int(9));
+        assert_eq!(heap.remove(updated, minus_one), heap.remove(map, minus_one));
+
+        let mut keys = (-32..=32)
+            .chain([-bound - 1, -bound, bound - 1, bound])
+            .map(|n| key(&mut heap, n))
+            .collect::<Vec<_>>();
+        let set = heap.set(&mut keys);
+        for &k in &keys {
+            assert!(heap.contains(set, k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn packed_constructor_sort_keys_preserve_constructor_and_unsigned_payload_order() {
+        let store = Store::new(8, 1);
+        for (a, b) in [
+            (Word::atom(0, 0), Word::atom(8192, 1)),
+            (Word::ctor(0, 0), Word::ctor(8192, 1)),
+            (int(-1), int(0)),
+            (int(0), int(-1)),
+        ] {
+            let pack =
+                |index, payload| Word::try_small_ctor1(Word::ctor(1, index), payload).unwrap();
+            for (x, y) in [(pack(0, a), pack(0, b)), (pack(0, b), pack(1, a))] {
+                assert_eq!(
+                    x.small_ctor1_order_key().cmp(&y.small_ctor1_order_key()),
+                    cmp(&store, x, y)
+                );
+            }
+        }
     }
 
     #[test]

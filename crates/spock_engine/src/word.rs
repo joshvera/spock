@@ -164,6 +164,16 @@ impl Word {
         Word::ctor(ty, idx)
     }
 
+    /// Order by constructor, then by its payload, as in order::cmp.
+    /// Only integer payloads use two's complement. Bias their signed
+    /// 34-bit field without changing the stored representation.
+    #[inline]
+    pub(crate) fn small_ctor1_order_key(self) -> u64 {
+        debug_assert_eq!(self.tag(), Tag::SmallCtor1);
+        let is_int = (self.0 >> 34) & 3 == 1;
+        self.0 ^ (u64::from(is_int) << 33)
+    }
+
     /// Extracts the payload `Word` of a `Tag::SmallCtor1` value.
     #[inline(always)]
     pub const fn small_ctor1_payload(self) -> Word {
