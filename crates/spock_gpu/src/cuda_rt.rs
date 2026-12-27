@@ -61,7 +61,7 @@ struct StatusWords {
     fault_kind: u32,
     fault_id: u32,
     batch_flen: u32,
-    _pad: u32,
+    batch_wins: u32,
 }
 
 #[repr(C)]
@@ -869,6 +869,71 @@ fn decode_fault(prog: &PackedProgram, st: StatusWords, depth: u32) -> Option<Pac
     }
 }
 
+// The narrow kernel uses one warp. Each flat action emits at most one
+// candidate per parent, so there can be at most WIDTH candidates and wins.
+// All five scratch buffers and both frontiers start with >= 65,536 slots.
+#[derive(Default)]
+struct NarrowBatch {
+    streak: usize,
+    kernel: Option<CuFunction>,
+    work_limit: Option<usize>,
+}
+
+impl NarrowBatch {
+    const WIDTH: usize = 32;
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &mut self,
+        ctx: &CudaCtx,
+        module: &CudaMod<'_>,
+        prog: &PackedProgram,
+        status: &CudaBuf<'_>,
+        mut pointers: [CuDevicePtr; 7],
+        mut params: ParamsWords,
+        limit: usize,
+        seen_count: usize,
+        frontier_len: usize,
+    ) -> Result<Option<StatusWords>, String> {
+        let mut max_frontier = (Self::WIDTH / prog.actions.len().max(1)) as u32;
+        if frontier_len > max_frontier as usize {
+            self.streak = 0;
+            return Ok(None);
+        }
+        self.streak += 1;
+        if self.streak < 8 {
+            return Ok(None);
+        }
+        let work = *self.work_limit.get_or_insert_with(|| crate::lower::batch_work_limit(prog));
+        let capacity = limit.saturating_sub(seen_count) / Self::WIDTH;
+        let mut steps = capacity.min(work).min(16 << (self.streak - 8).min(3)) as u32;
+        if steps < 2 {
+            return Ok(None);
+        }
+        let kernel = match self.kernel {
+            Some(f) => f,
+            None => *self.kernel.insert(module.func("narrow_levels")?),
+        };
+        params.frontier_len = frontier_len as u32;
+        params.seen_count = checked_u32(seen_count, "cuda narrow seen count")?;
+        params.cand_cap = Self::WIDTH as u32;
+        params.slice_cap = Self::WIDTH as u32;
+        status.upload_pod(&StatusWords::default())?;
+        let mut st = status.ptr;
+        let mut args = [ptr::null_mut(); 11];
+        for (arg, p) in args.iter_mut().zip(&mut pointers) {
+            *arg = ptr::from_mut(p).cast();
+        }
+        args[7] = ptr::from_mut(&mut st).cast();
+        args[8] = ptr::from_mut(&mut params).cast();
+        args[9] = ptr::from_mut(&mut steps).cast();
+        args[10] = ptr::from_mut(&mut max_frontier).cast();
+        ctx.launch(kernel, 1, Self::WIDTH as u32, &mut args)?;
+        ctx.sync()?;
+        Ok(Some(status.download_pod()?))
+    }
+}
+
 /// Runs `prog` on the default NVIDIA CUDA GPU via `libcuda.so.1`.
 pub fn run_cuda(
     prog: &PackedProgram,
@@ -1057,8 +1122,48 @@ fn run_quot32(
         )));
     }
 
+    let mut narrow = NarrowBatch::default();
     while frontier_len > 0 {
         stats.levels += 1;
+        if max_distinct.is_none()
+            && let Some(st) = narrow.run(
+                ctx,
+                module,
+                prog,
+                &status_buf,
+                [frontier_a.ptr, frontier_b.ptr, seen_table.ptr, 0, 0, 0, 0],
+                ParamsWords {
+                    table_mask: (table_cap - 1) as u32,
+                    part_mask,
+                    table_k,
+                    disp_bits,
+                    ..ParamsWords::default()
+                },
+                table_cap * 58 / 100,
+                seen_count,
+                frontier_len,
+            )?
+        {
+            // The kernel returns only completed levels, so a fault refers to
+            // the frontier at the same depth as in the one-level path.
+            depth += st.next_count;
+            if matches!(st.fault_kind, 6 | 7) {
+                return Ok(None);
+            }
+            if let Some(out) = decode_fault(prog, st, depth) {
+                stats.compile_ms += lazy_compile_ms;
+                stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                stats.table_cap = table_cap;
+                return Ok(Some((out, stats)));
+            }
+            if st.next_count % 2 != 0 {
+                mem::swap(&mut frontier_a, &mut frontier_b);
+            }
+            generated += (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+            seen_count += st.batch_wins as usize;
+            frontier_len = st.batch_flen as usize;
+            continue;
+        }
 
         let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
         let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
@@ -1503,8 +1608,46 @@ fn run_inline63(
         )));
     }
 
+    let mut narrow = NarrowBatch::default();
     while frontier_len > 0 {
         stats.levels += 1;
+        if max_distinct.is_none()
+            && let Some(st) = narrow.run(
+                ctx,
+                module,
+                prog,
+                &status_buf,
+                [frontier_a.ptr, frontier_b.ptr, seen_table.ptr, 0, 0, 0, 0],
+                ParamsWords {
+                    table_mask: (table_cap - 1) as u32,
+                    part_mask,
+                    ..ParamsWords::default()
+                },
+                table_cap * 58 / 100,
+                seen_count,
+                frontier_len,
+            )?
+        {
+            // The kernel returns only completed levels, so a fault refers to
+            // the frontier at the same depth as in the one-level path.
+            depth += st.next_count;
+            if matches!(st.fault_kind, 6 | 7) {
+                return Ok(None);
+            }
+            if let Some(out) = decode_fault(prog, st, depth) {
+                stats.compile_ms += lazy_compile_ms;
+                stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                stats.table_cap = table_cap;
+                return Ok(Some((out, stats)));
+            }
+            if st.next_count % 2 != 0 {
+                mem::swap(&mut frontier_a, &mut frontier_b);
+            }
+            generated += (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+            seen_count += st.batch_wins as usize;
+            frontier_len = st.batch_flen as usize;
+            continue;
+        }
 
         let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
         let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
@@ -1929,8 +2072,55 @@ fn run_slab(
         ));
     }
 
+    let mut narrow = NarrowBatch::default();
     while frontier_len > 0 {
         stats.levels += 1;
+        if max_distinct.is_none()
+            && let Some(st) = narrow.run(
+                ctx,
+                module,
+                prog,
+                &status_buf,
+                [
+                    frontier_a.ptr,
+                    frontier_b.ptr,
+                    seen_table.ptr,
+                    seen_slab.ptr,
+                    candidates.ptr,
+                    winner_slots.ptr,
+                    winner_sids.ptr,
+                ],
+                ParamsWords {
+                    table_mask: (table_cap - 1) as u32,
+                    new_k: checked_u32(slab_cap, "cuda narrow slab cap")?,
+                    ..ParamsWords::default()
+                },
+                (table_cap * 58 / 100).min(slab_cap),
+                seen_count,
+                frontier_len,
+            )?
+        {
+            // The kernel returns only completed levels, so a fault refers to
+            // the frontier at the same depth as in the one-level path.
+            depth += st.next_count;
+            if matches!(st.fault_kind, 6 | 7) {
+                return Err(format!("CUDA SLAB narrow overflow (fault {})", st.fault_kind));
+            }
+            if let Some(out) = decode_fault(prog, st, depth) {
+                stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+                stats.table_cap = table_cap;
+                stats.slab_cap = slab_cap;
+                return Ok((out, stats));
+            }
+            if st.next_count % 2 != 0 {
+                mem::swap(&mut frontier_a, &mut frontier_b);
+                mem::swap(&mut front_a_cap, &mut front_b_cap);
+            }
+            generated += (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+            seen_count += st.batch_wins as usize;
+            frontier_len = st.batch_flen as usize;
+            continue;
+        }
         let safe_cand = ((cand_cap as f64) * 0.72) as usize;
         let mut chunk_limit =
             ((safe_cand as f64) / avg_fanout.max(1.0)).floor().max(256.0) as usize;

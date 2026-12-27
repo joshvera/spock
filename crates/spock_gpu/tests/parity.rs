@@ -3392,3 +3392,53 @@ model m { init = State::init; next = State::next; invariants = [State::inv]; }
 "#;
     assert_parity("dense_sum_variant", &load_src(dense_sum, "m"));
 }
+
+/// Exercise the raw GPU, so CPU replay cannot conceal a missed or late error.
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+#[test]
+fn narrow_direct_batches_match_exact_bfs() {
+    use spock_gpu::{eval::run_packed_cpu, lower::lower, run_native_gpu};
+
+    let run = |src: &str, model: &str, limit, batched| {
+        let prog = load_src(src, model);
+        let spock_engine::Seed::Ready { consts, init_states, init_generated } =
+            spock_engine::seed(&prog, &Options::default())
+        else {
+            panic!("unexpected Seed::Done");
+        };
+        let pp = lower(&prog, &consts, &init_states, 8, 3, false).unwrap();
+        assert_eq!(
+            pp.layout.total_bits,
+            match model {
+                "q" => 16,
+                "i" => 56,
+                _ => 72,
+            }
+        );
+        let states: Vec<_> = init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
+        let expected = run_packed_cpu(&pp, &states, init_generated, limit);
+        let (got, stats) = run_native_gpu(&pp, &states, init_generated, limit).unwrap();
+        eprintln!(
+            "{model} ({} bits), {got:?}, {} batches, {} ms",
+            pp.layout.total_bits, stats.levels, stats.bfs_ms
+        );
+        assert_eq!(got, expected, "{model}");
+        if batched {
+            assert!(stats.levels < 1000, "{model} did not batch narrow levels: {stats:?}");
+        }
+    };
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../redteam/gpu/models/chain_tiers.spock");
+    let chains = std::fs::read_to_string(path).unwrap();
+    // Two parents each emit 33 candidates after an odd number of batched steps.
+    // Repeat just this level with the regular growth path and the right input buffer.
+    let widens = chains.replace("require self.c < 20000; any",
+        "require self.c < 100; if self.c == 30 { any v in 1..=33 { Self { ..self, c: self.c + v } } } else { any")
+        .replace("b: !self.b } } }", "b: !self.b } } } }");
+    for m in ["q", "i", "s"] {
+        run(&chains, m, None, true);
+        run(&chains, m, Some(35), false);
+        run(&chains.replace("self.c <= 20000", "self.c < 173"), m, None, false);
+        run(&widens, m, None, false);
+    }
+}

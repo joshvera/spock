@@ -93,8 +93,10 @@ pub fn emit_msl(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
         s.push_str(INLINE62_COMMON);
         s.push_str(INLINE62_DIRECT_KERNELS);
         s.push_str(INLINE62_AUX_KERNELS);
+        s.push_str(NARROW_ADVANCE);
     } else {
         s.push_str(SLAB_FLAT_KERNELS);
+        s.push_str(NARROW_ADVANCE);
     }
     within_cap(s, CodegenTarget::Msl)
 }
@@ -261,7 +263,7 @@ pub(crate) fn emit_body(
     };
     writeln!(
         s,
-        "struct Status {{\n    {atomic_u32} cand_count;\n    {atomic_u32} next_count;\n    {atomic_u32} gen_lo;\n    {atomic_u32} gen_hi;\n    {atomic_u32} fault_kind;\n    {atomic_u32} fault_id;\n    uint        batch_flen;\n    uint        _pad;\n}};\n"
+        "struct Status {{\n    {atomic_u32} cand_count;\n    {atomic_u32} next_count;\n    {atomic_u32} gen_lo;\n    {atomic_u32} gen_hi;\n    {atomic_u32} fault_kind;\n    {atomic_u32} fault_id;\n    uint        batch_flen;\n    uint        batch_wins;\n}};\n"
     );
     s.push_str(
         r#"struct Params {
@@ -1525,6 +1527,36 @@ kernel void quot32_prep_next(
 }
 "#;
 
+// The direct kernels use zero frontier_len and cand_count for device-side counts.
+// The host reserves room for every dispatched lane to win in every step.
+const NARROW_ADVANCE: &str = r#"
+kernel void narrow_advance(
+    device Status*   status [[buffer(0)]],
+    constant Params& params [[buffer(1)]],
+    device uint*     meta   [[buffer(2)]])
+{
+    if (status->batch_flen == 0u) return;
+    uint fk = atomic_load_explicit(&status->fault_kind, memory_order_relaxed);
+    uint n = atomic_load_explicit(&status->next_count, memory_order_relaxed);
+    uint count = atomic_load_explicit(&status->cand_count, memory_order_relaxed);
+    atomic_store_explicit(&status->cand_count, 0u, memory_order_relaxed);
+    atomic_store_explicit(&status->next_count, 0u, memory_order_relaxed);
+    if (fk != 0u) {
+        // A candidate overflow aborts before claim. Retry this frontier on
+        // the host, excluding its generation count and all later empty work.
+        if (fk == 6u && count > params.cand_cap) meta[3] = status->batch_flen;
+        status->batch_flen = 0u;
+        return;
+    }
+    if (n != 0u) meta[0] += 1u;
+    // The generation counter runs across the batch. Save the last committed value.
+    meta[1] = atomic_load_explicit(&status->gen_lo, memory_order_relaxed);
+    meta[2] = atomic_load_explicit(&status->gen_hi, memory_order_relaxed);
+    status->batch_wins += n;
+    status->batch_flen = n;
+}
+"#;
+
 const INLINE62_COMMON: &str = r#"inline uint hash_u2(uint2 s) {
     uint64_t x = uint64_t(s.x) | (uint64_t(s.y) << 32u);
     x ^= x >> 30u;
@@ -1613,7 +1645,8 @@ kernel void expand_frontier(
     sink.cand_cap   = params.cand_cap;
     sink.bn         = 0u;
 
-    if (gid < params.frontier_len) {
+    uint flen = params.frontier_len == 0u ? status->batch_flen : params.frontier_len;
+    if (gid < flen) {
         uint cur[STATE_WORDS];
         unpack_u2(frontier_in[gid], cur);
         run_actions(cur, status, local_gen, sink);
@@ -1658,7 +1691,13 @@ kernel void claim_candidates(
     uint won = 0u;
     uint win_slot = 0u;
     uint2 c = uint2(0u, 0u);
-    if (gid < params.cand_count) {
+    // In a narrow batch, a widening level must leave the table untouched.
+    uint count = params.cand_count;
+    if (count == 0u) {
+        count = atomic_load_explicit(&status->cand_count, memory_order_relaxed);
+        if (count > params.cand_cap) return;
+    }
+    if (gid < count) {
         c = candidates[gid];
         uint c_tag = c.y | 0x80000000u;
         uint claim_tag = 0x40000000u | gid;
@@ -1991,7 +2030,8 @@ kernel void expand_frontier_flat(
     uint               lane_id     [[thread_index_in_simdgroup]])
 {
     uint local_gen = 0u;
-    if (gid < params.frontier_len) {
+    uint flen = params.frontier_len == 0u ? status->batch_flen : params.frontier_len;
+    if (gid < flen) {
         uint sid = frontier_in[params.frontier_base + gid];
         size_t off = size_t(sid) * size_t(STATE_WORDS);
         uint cur[STATE_WORDS];
@@ -2030,7 +2070,13 @@ kernel void claim_candidates_flat(
     uint h2_shifted = 0u;
     uint c[STATE_WORDS];
 
-    if (gid < params.cand_count) {
+    // In a narrow batch, a widening level must leave the table untouched.
+    uint count = params.cand_count;
+    if (count == 0u) {
+        count = atomic_load_explicit(&status->cand_count, memory_order_relaxed);
+        if (count > params.cand_cap) return;
+    }
+    if (gid < count) {
         size_t coff = size_t(gid) * size_t(STATE_WORDS);
         for (uint w = 0u; w < STATE_WORDS; ++w) c[w] = candidates[coff + w];
 
@@ -2084,7 +2130,7 @@ kernel void claim_candidates_flat(
     wi_base = simd_broadcast_first(wi_base);
     if (won != 0u) {
         uint wi = wi_base + lane_off;
-        uint sid = params.seen_count + wi;
+        uint sid = params.seen_count + status->batch_wins + wi;
         uint out_i = params.front_out_base + wi;
         if (wi < params.slice_cap && out_i < params.cand_cap && sid < params.new_k) {
             size_t dst = size_t(sid) * size_t(STATE_WORDS);

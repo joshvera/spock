@@ -47,6 +47,13 @@ const MAX_PROGRAM_NODES: usize = 1 << 20;
 /// 10-15 ns per node on an M4 Pro and on a 2080 Ti, the limit is about 50 ms per state; the
 /// corpus peaks at about 1.8M (`paxos three_ballots`).
 const MAX_THREAD_WORK: u64 = 1 << 22;
+
+/// A thread that processes several levels must stay inside the same watchdog
+/// budget as a single state.
+pub(crate) fn batch_work_limit(prog: &PackedProgram) -> usize {
+    (MAX_THREAD_WORK / program_work(prog).max(1)) as usize
+}
+
 /// Most `lower_expr` calls while lowering one program. A body re-lowered once per element of
 /// its domain (unrolled `choose`, set comprehensions, quantifiers) grows with the product of
 /// the domains it is nested in; this stops the lowering itself before it runs out of memory,
