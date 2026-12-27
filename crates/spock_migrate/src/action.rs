@@ -20,6 +20,7 @@ pub struct SpecStructure {
 #[derive(Clone, Debug)]
 pub struct FairnessSpec {
     pub strong: bool,
+    pub vars: Expr,
     pub action: Expr,
     pub binders: Vec<QuantBound>,
 }
@@ -114,19 +115,21 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                     out.next_expr = Some((**action).clone());
                 }
             }
-            ExprKind::Fairness { strong, action, .. } => {
+            ExprKind::Fairness { strong, vars, action } => {
                 out.fairness.push(FairnessSpec {
                     strong: *strong,
                     action: (**action).clone(),
+                    vars: (**vars).clone(),
                     binders: vec![],
                 });
             }
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
                 for fc in split_conjuncts(body) {
-                    if let ExprKind::Fairness { strong, action, .. } = &fc.kind {
+                    if let ExprKind::Fairness { strong, vars, action } = &fc.kind {
                         out.fairness.push(FairnessSpec {
                             strong: *strong,
                             action: (**action).clone(),
+                            vars: (**vars).clone(),
                             binders: bounds.clone(),
                         });
                     }

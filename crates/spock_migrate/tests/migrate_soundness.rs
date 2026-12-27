@@ -82,6 +82,46 @@ Inv == x = 0 \/ IsFiniteSet(ARG)
 }
 
 #[test]
+fn fairness_projects_both_enabled_and_taken_steps() {
+    // Next flips x but cannot change y. Fairness on y alone cannot
+    // exclude the infinite initial stutter. Compare FuzzTLA irontla-038-v10.
+    let tla = r#"
+---- MODULE Project ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ UNCHANGED y
+Plain == Init /\ [][Next]_<<x, y>>
+Hidden == Plain /\ WF_y(Next)
+Visible == Plain /\ WF_x(Next)
+Wake == <>(x = 1)
+HiddenFair == WF_y(Next)
+VisibleFair == WF_x(Next)
+NoChange == WF_FALSE(x < 1)
+Fault == WF_FALSE(1 \div x = 0)
+====
+"#;
+    for optimize in [true, false] {
+        for fairness in ["WF_", "SF_"] {
+            let source = tla.replace("WF_", fairness);
+            let check = |spec: &str, prop: &str| {
+                let cfg = format!("SPECIFICATION {spec}\nPROPERTY {prop}\n");
+                let options = MigrateOptions { optimize, ..Default::default() };
+                let migrated = migrate_str(&source, Some(&cfg), &options).unwrap();
+                assert!(migrated.typecheck_errors.is_empty(), "{:?}", migrated.typecheck_errors);
+                check_migrated("project.spock", &migrated.code).outcome
+            };
+            assert!(matches!(check("Hidden", "Wake"), Outcome::TemporalViolated { .. }));
+            assert_eq!(check("Visible", "Wake"), Outcome::Ok);
+            assert_eq!(check("Plain", "HiddenFair"), Outcome::Ok);
+            assert!(matches!(check("Plain", "VisibleFair"), Outcome::TemporalViolated { .. }));
+            assert_eq!(check("Plain", "NoChange"), Outcome::Ok);
+            assert!(matches!(check("Plain", "Fault"), Outcome::Error { .. }));
+        }
+    }
+}
+
+#[test]
 fn issue_87_range_cup_singleton_does_not_drop_extra_value() {
     // Reproducer #87 (Fork.tla): `Seats == 0..(Count - 1)`, `owner \in Seats \cup {Count}`,
     // `Init == owner = Count`. Typing `owner: Seats` drops `{Count}` and triggers a spurious

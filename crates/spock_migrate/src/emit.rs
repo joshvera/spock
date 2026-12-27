@@ -870,6 +870,7 @@ impl<'a> Emitter<'a> {
         for f in &self.spec.fairness {
             let mut ids = HashSet::new();
             free_idents(&f.action, &mut ids);
+            free_idents(&f.vars, &mut ids);
             for b in &f.binders {
                 free_idents(&b.domain, &mut ids);
             }
@@ -2436,17 +2437,25 @@ impl<'a> Emitter<'a> {
                     && self.env.ops.get(n).is_some_and(|s| s.is_action)
                     && self.spec.next_op.as_deref() == Some(n.as_str())
                 {
-                    format!("{kw}(State::{sp})")
+                    let action = format!("State::{sp}");
+                    let changes = self.fairness_changes(vars, tscope);
+                    format!("{kw}({action}{changes})")
                 } else {
-                    // Exact TLA+ fairness expansion for abstract refinement actions (e.g. `EWD840`'s
+                    // Fairness expansion for abstract refinement actions (e.g. `EWD840`'s
                     // `TD!Spec` with `WF_vars(DetectTermination)`):
-                    //   WF_v(A) == ◇□(Enabled(A)) => □◇<<A>>_v
-                    //   SF_v(A) == □◇(Enabled(A)) => □◇<<A>>_v
+                    // Enabledness is for <<A>>_v. The generic guard
+                    // extraction still assumes a full-state subscript.
                     let expanded = self.inline_step_action(action, 8);
                     let mut scope = tscope.clone();
                     scope.in_state_method = true;
                     scope.in_step_prop = false;
-                    let guard_body = self.emit_enabled_body(&expanded, &scope, true);
+                    let mut guard_body = self.emit_enabled_body(&expanded, &scope, true);
+                    if matches!(vars.kind, ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_))
+                    {
+                        // No step changes a literal. Keep the original guard
+                        // on the left to preserve errors in a demanded action.
+                        guard_body = format!("({guard_body}) && false");
+                    }
                     let guard_str = format!("fn(st: State) {{ {guard_body} }}");
                     let step_str = self.emit_step_temporal_arg_in(action, vars, true, tscope);
                     if *strong {
@@ -10559,23 +10568,56 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Use the same view for enabledness and for taken steps. The default
+    /// is safe for a tuple of all the state variables, but an expression
+    /// merely referring to all of them can lose information.
+    fn fairness_changes(&mut self, vars: &Expr, scope: &Scope) -> String {
+        let view = if let ExprKind::Ident(n) = &vars.kind
+            && !scope.locals.contains_key(n)
+            && let Some(&def) = self.defs.get(n.as_str())
+            && def.params.is_empty()
+        {
+            &def.body
+        } else {
+            vars
+        };
+        let items = match &view.kind {
+            ExprKind::TupleLit(xs) if xs.is_empty() => {
+                return ", changes: fn(st: State) { false }".into();
+            }
+            ExprKind::TupleLit(xs) => xs.as_slice(),
+            _ => std::slice::from_ref(view),
+        };
+        if items.len() == self.var_set.len()
+            && self.var_set.iter().all(|v| {
+                items
+                    .iter()
+                    .any(|item| matches!(&item.kind, ExprKind::Ident(n) if n.as_str() == *v))
+            })
+        {
+            return String::new();
+        }
+        let mut current = scope.clone();
+        current.in_state_method = true;
+        current.in_step_prop = false;
+        let value = replace_standalone_self(&self.emit_expr(view, &current, None));
+        format!(", changes: fn(st: State) {{ {value} }}")
+    }
+
     fn emit_fairness(&mut self, f: &FairnessSpec) -> String {
         let kw = if f.strong { "strongly_fair" } else { "weakly_fair" };
+        let mut scope = Scope::new(true);
+        let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
+        let changes = self.fairness_changes(&f.vars, &scope);
         if f.binders.is_empty()
             && let ExprKind::Ident(n) = &f.action.kind
             && let Some(sp) = self.op_names.get(n)
         {
-            return format!("{kw}(State::{sp})");
+            return format!("{kw}(State::{sp}{changes})");
         }
-        let mut scope = Scope::new(true);
-        if f.binders.is_empty() {
-            let act = replace_standalone_self(&self.emit_action_expr(&f.action, &scope));
-            format!("{kw}(fn(st: State) {{ {act} }})")
-        } else {
-            let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
-            let act = replace_standalone_self(&self.emit_action_expr(&f.action, &scope));
-            format!("all {bs} {{ {kw}(fn(st: State) {{ {act} }}) }}")
-        }
+        let act = replace_standalone_self(&self.emit_action_expr(&f.action, &scope));
+        let clause = format!("{kw}(fn(st: State) {{ {act} }}{changes})");
+        if f.binders.is_empty() { clause } else { format!("all {bs} {{ {clause} }}") }
     }
 }
 
