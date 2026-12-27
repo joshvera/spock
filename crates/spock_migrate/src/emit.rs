@@ -893,6 +893,9 @@ impl<'a> Emitter<'a> {
             for b in &f.binders {
                 free_idents(&b.domain, &mut ids);
             }
+            for part in self.partial_subscript(&f.subscript).iter().flatten() {
+                free_idents(part, &mut ids);
+            }
             for id in ids {
                 if self.defs.contains_key(id.as_str()) {
                     enqueue(&id, &mut queue, &mut reachable);
@@ -10906,16 +10909,17 @@ impl<'a> Emitter<'a> {
 
     fn emit_fairness(&mut self, f: &FairnessSpec) -> String {
         let kw = if f.strong { "strongly_fair" } else { "weakly_fair" };
+        let changes = self.emit_fairness_changes(f);
         if f.binders.is_empty()
             && let ExprKind::Ident(n) = &f.action.kind
             && let Some(sp) = self.op_names.get(n)
         {
-            return format!("{kw}(State::{sp})");
+            return format!("{kw}(State::{sp}{changes})");
         }
         let mut scope = Scope::new(true);
         if f.binders.is_empty() {
             let act = replace_standalone_self(&self.emit_action_expr(&f.action, &scope));
-            format!("{kw}(fn(st: State) {{ {act} }})")
+            format!("{kw}(fn(st: State) {{ {act} }}{changes})")
         } else {
             let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
             // Action helpers can introduce an existential binder with the same TLA+ name as a
@@ -10930,8 +10934,79 @@ impl<'a> Emitter<'a> {
                 .collect();
             let action = subst_expr(&expanded, &outer_bindings);
             let act = replace_standalone_self(&self.emit_action_expr(&action, &scope));
-            format!("all {bs} {{ {kw}(fn(st: State) {{ {act} }}) }}")
+            format!("all {bs} {{ {kw}(fn(st: State) {{ {act} }}{changes}) }}")
         }
+    }
+
+    /// The values that make up a fairness subscript `v`, with tuples and the definitions that
+    /// name them opened up: `<<v, w>>` changes exactly when one of its parts does.
+    fn subscript_parts<'e>(&'e self, expr: &'e Expr, depth: usize, out: &mut Vec<&'e Expr>) {
+        match &expr.kind {
+            ExprKind::TupleLit(items) => {
+                for item in items {
+                    self.subscript_parts(item, depth, out);
+                }
+            }
+            ExprKind::Ident(n)
+                if depth > 0
+                    && !self.var_set.contains(n.as_str())
+                    && let Some(&d) = self.defs.get(n.as_str())
+                    && d.params.is_empty()
+                    && matches!(d.body.kind, ExprKind::TupleLit(_) | ExprKind::Ident(_)) =>
+            {
+                self.subscript_parts(&d.body, depth - 1, out);
+            }
+            _ => out.push(expr),
+        }
+    }
+
+    /// The parts of `v` when some variable isn't one of them, so that a step can change the state
+    /// and leave `v` as it was. `None` when every step that changes the state changes `v`.
+    fn partial_subscript(&self, subscript: &Expr) -> Option<Vec<Expr>> {
+        let mut parts = Vec::new();
+        self.subscript_parts(subscript, 32, &mut parts);
+        let covers_all = self
+            .module
+            .variables
+            .iter()
+            .all(|v| parts.iter().any(|p| matches!(&p.kind, ExprKind::Ident(n) if n == v)));
+        (!covers_all).then(|| parts.into_iter().cloned().collect())
+    }
+
+    /// The `changes:` argument that keeps a fairness to the steps that change its subscript.
+    fn emit_fairness_changes(&mut self, f: &FairnessSpec) -> String {
+        let Some(parts) = self.partial_subscript(&f.subscript) else {
+            return String::new();
+        };
+        // `changes` sees one state and nothing a quantifier binds.
+        let mut refs = HashSet::new();
+        for part in &parts {
+            free_idents(part, &mut refs);
+        }
+        let bound = f.binders.iter().flat_map(|b| &b.pats).flat_map(BoundPat::names);
+        if let Some(name) = bound.into_iter().find(|n| refs.contains(*n)) {
+            let message = format!("unsupported fairness subscript that depends on `{name}`");
+            return format!(", changes: fn(st: State) {{ {} }}", self.unresolved_expr(message));
+        }
+        let mut scope = Scope::new(false);
+        scope.in_state_method = true;
+        let mut values = Vec::new();
+        for part in &parts {
+            if let ExprKind::Ident(n) = &part.kind
+                && let Some(sv) = self.split_vars.get(n)
+            {
+                values.extend(sv.tags.values().map(|b| format!("st.{}", b.field_name)));
+            } else {
+                let value = self.emit_expr(part, &scope, None);
+                values.push(replace_standalone_self(&value));
+            }
+        }
+        let view = match values.as_slice() {
+            [] => "false".to_string(),
+            [value] => value.clone(),
+            _ => format!("({})", values.join(", ")),
+        };
+        format!(", changes: fn(st: State) {{ {view} }}")
     }
 }
 
