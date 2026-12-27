@@ -146,3 +146,26 @@ fn strong_fairness_checks_its_independent_step_projection() {
         assert_eq!(outcome("SF_(x)(FALSE)", opt), Outcome::Ok);
     }
 }
+
+#[test]
+fn constant_liveness_arms_and_state_dependent_arms_have_different_demand() {
+    for opt in [true, false] {
+        for pred in [
+            "<>(IF x > 5 THEN Head(<<>>) = 1 ELSE x = 0)",
+            r"<>(IF x >= 0 THEN x = 0 ELSE 1 \div 0 = 1)",
+            "<>(IF x = 1 THEN P ELSE x = 2)",
+        ] {
+            assert!(matches!(outcome(pred, opt), Outcome::Error { .. }), "{pred}");
+        }
+        for pred in [
+            "<>(IF x > 5 THEN Head(<<>>) = x ELSE x = 0)",
+            "<>(IF FALSE THEN Head(<<>>) = 1 ELSE x = 0)",
+            "IF 1 = 2 THEN []P ELSE <>Q",
+            r"<>(IF FALSE /\ x = 0 THEN Head(<<>>) = 1 ELSE x = 0)",
+            r"\A q \in {0} : <>(IF q = 1 THEN Head(<<>>) = 1 ELSE x = 0)",
+            "<>(IF x > 5 THEN 1 = 2 ELSE x = 0)",
+        ] {
+            assert_eq!(outcome(pred, opt), Outcome::Ok, "{pred}");
+        }
+    }
+}

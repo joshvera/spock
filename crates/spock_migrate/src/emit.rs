@@ -2286,6 +2286,14 @@ impl<'a> Emitter<'a> {
     fn temporal_constant(&self, expr: &Expr, scope: &Scope) -> Option<bool> {
         match &expr.kind {
             ExprKind::Bool(value) => Some(*value),
+            ExprKind::Infix(op @ (InfixOp::And | InfixOp::Or | InfixOp::Implies), left, right) => {
+                let value = self.temporal_constant(left, scope)?;
+                match (op, value) {
+                    (InfixOp::And, false) => Some(false),
+                    (InfixOp::Or, true) | (InfixOp::Implies, false) => Some(true),
+                    _ => self.temporal_constant(right, scope),
+                }
+            }
             ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::Neq), a, b) => {
                 let equal = match (&a.kind, &b.kind) {
                     (ExprKind::Int(x), ExprKind::Int(y)) => x == y,
@@ -2405,6 +2413,56 @@ impl<'a> Emitter<'a> {
         self.emit_temporal_arg_in(response, scope)
     }
 
+    // TLC translates both arms of a state-dependent IF when building
+    // a liveness obligation. Closed Boolean arms are evaluated at that
+    // point. A state-dependent arm must remain lazy (FuzzTLA tlc-025).
+    fn eventual_state_if(&mut self, expr: &Expr, scope: &Scope) -> Option<String> {
+        let ExprKind::If { cond, then_br, else_br } = &expr.kind else {
+            return None;
+        };
+        // A bound variable may already have a constant value in TLC.
+        // Leave that case to the normal short-circuiting translation.
+        if !scope.locals.is_empty()
+            || !scope.temporal_vars.is_empty()
+            || self.temporal_operand(expr)
+            || self.is_step_pred_expr(expr)
+        {
+            return None;
+        }
+        let depends_on_state = |e: &Expr| {
+            let mut names = HashSet::new();
+            free_idents(e, &mut names);
+            names.iter().any(|n| {
+                self.var_set.contains(n.as_str())
+                    || self.env.ops.get(n).is_some_and(|op| op.uses_state)
+            })
+        };
+        if !depends_on_state(cond) || self.temporal_constant(cond, scope).is_some() {
+            return None;
+        }
+        let lift = |arm: &Expr| !matches!(arm.kind, ExprKind::Bool(_)) && !depends_on_state(arm);
+        let (lift_then, lift_else) = (lift(then_br), lift(else_br));
+        if !lift_then && !lift_else {
+            return None;
+        }
+        let mut bindings = String::new();
+        let mut arm = |value: &Expr, name: &str, lift: bool| {
+            let body = self.state_pred_body(value, scope);
+            if !lift {
+                return body;
+            }
+            let local = fresh_local_name(name, scope);
+            bindings.push_str(&format!("let {local} = {body}; "));
+            local
+        };
+        let t = arm(then_br, "_then_value", lift_then);
+        let e = arm(else_br, "_else_value", lift_else);
+        let c = self.state_pred_body(cond, scope);
+        let body =
+            scope.guard_predicate(format!("{{ {bindings}if ({c}) {{ {t} }} else {{ {e} }} }}"));
+        Some(format!("fn(st: State) {{ {body} }}"))
+    }
+
     fn emit_temporal_expr_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
         match &expr.kind {
             ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
@@ -2436,7 +2494,9 @@ impl<'a> Emitter<'a> {
                 format!("always({arg})")
             }
             ExprKind::Prefix(PrefixOp::Eventually, inner) => {
-                let arg = if let ExprKind::Stutter { no_stutter, action, vars } = &inner.kind {
+                let arg = if let Some(arg) = self.eventual_state_if(inner, tscope) {
+                    arg
+                } else if let ExprKind::Stutter { no_stutter, action, vars } = &inner.kind {
                     self.emit_step_temporal_arg_in(action, vars, *no_stutter, tscope)
                 } else if !expr_has_temporal(inner) && self.is_step_pred_expr(inner) {
                     self.emit_step_pred_arg_in(inner, tscope)
@@ -2462,6 +2522,10 @@ impl<'a> Emitter<'a> {
                 format!("{kw} {bs} {{ {inner} }}")
             }
             ExprKind::If { cond, then_br, else_br } => {
+                if let Some(value) = self.temporal_constant(cond, tscope) {
+                    return self
+                        .emit_temporal_arg_in(if value { then_br } else { else_br }, tscope);
+                }
                 let c_pos = self.emit_state_pred_arg_in(cond, tscope);
                 let c_neg = if c_pos.starts_with("fn(st: State) {") {
                     let body = tscope.guard_predicate(self.state_pred_body(cond, tscope));
