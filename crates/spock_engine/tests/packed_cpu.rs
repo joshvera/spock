@@ -266,3 +266,136 @@ fn guarded_updates_on_total_maps_compile_after_domain_expansion() {
     let r = compare(&load(&source));
     assert_eq!((r.distinct, r.generated, r.depth), (288, 1146, 11));
 }
+
+// The choices cover the domain in two disjoint runs. The earlier stutter
+// and duplicate exercise first-discovery counters inside a batch.
+const SETS: &str = r#"
+type V = | Z | B | A | Q | C | R | D | S | E | T | F | U
+struct State { seen: Set<V>, }
+impl State {
+    action init() -> State { State { seen: {} } }
+    action put(self, v: V) -> State { Self { ..self, seen: self.seen | {v} } }
+    action next(self) -> State {
+        any {
+            self,
+            self.put(Z),
+            any x in {Z,B,A,Q,C,R,D,S,E,T,F,U} - self.seen { self.put(x) },
+            {
+                require self.seen.len() > 1;
+                any x in self.seen { Self { ..self, seen: self.seen - {x} } }
+            },
+        }
+    }
+    fn safe(self) -> Bool { self.seen.len() <= 12 && (self.seen.is_empty() || 1 <= self.seen.len()) }
+}
+model test {
+ init = State::init;
+ next = State::next;
+ invariants = [State::safe];
+}
+"#;
+
+#[test]
+fn cardinality_guards_and_ordered_set_failure_match_vm() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    assert_eq!(compare(&load(SETS)).distinct, 4096);
+    let p = load(&SETS.replace("<= 12", "< 10"));
+    let opts = options();
+    let reference = spock_engine::check_on(&p, &opts, Backend::Vm);
+    let run = packed_cpu::check(&p, &opts, packed_cpu::Mode::Auto).unwrap();
+    assert_eq!(run.report.outcome, reference.outcome);
+    assert_eq!(run.report.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!(
+        (run.report.distinct, run.report.generated, run.report.depth),
+        (reference.distinct, reference.generated, reference.depth)
+    );
+    assert!(matches!(run.report.outcome, Outcome::InvariantViolated {trace,..} if trace.len()==11));
+    assert!(run.detail.contains("confirmed"), "{}", run.detail);
+}
+
+#[test]
+fn literal_set_iteration_keeps_ordinary_replay() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let source =
+        SETS.replace(" - self.seen { self.put(x)", " { self.put(x)").replace("<= 12", "< 3");
+    let p = load(&source);
+    let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Require).unwrap();
+    assert!(run.detail.contains("replayed"), "{}", run.detail);
+    assert_eq!(run.report.outcome, spock_engine::check_on(&p, &options(), Backend::Vm).outcome);
+}
+
+#[test]
+fn set_difference_uses_canonical_order_through_a_non_tail_bind() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let source = SETS
+        .replace("{Z,B,A,Q,C,R,D,S,E,T,F,U}", "{U,F,C,Z,T,A,B,E,Q,D,R,S}")
+        .replace("self.put(x)", "let s = self.put(x); s.put(Z)")
+        .replace("<= 12", "< 4");
+    let p = load(&source);
+    let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Require).unwrap();
+    assert!(run.detail.contains("confirmed"), "{}", run.detail);
+    assert!(matches!(compare(&p).outcome, Outcome::InvariantViolated { .. }));
+}
+
+#[test]
+fn exact_sleep_sets_preserve_first_arrival_on_failure() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let p = load(
+        r#"
+type V = | X
+struct State { a: Set<V>, b: Set<V>, c: Set<V> }
+impl State {
+    action init() -> State { State { a: {}, b: {}, c: {} } }
+    action a(self) -> State { require self.a.is_empty(); Self { ..self, a: {X} } }
+    action b(self) -> State { require self.b.is_empty(); Self { ..self, b: {X} } }
+    action c(self) -> State { require self.c.is_empty(); Self { ..self, c: {X} } }
+    action next(self) -> State { any { self.a(), self.b(), self.c() } }
+    fn safe(self) -> Bool { self.a.is_empty() || self.b.is_empty() || self.c.is_empty() }
+}
+model m { init = State::init; next = State::next; invariants = [State::safe]; }
+"#,
+    );
+    let opts = Options { sleep: true, sleep_after: 1, ..options() };
+    let run = packed_cpu::check(&p, &opts, packed_cpu::Mode::Require).unwrap();
+    assert!(run.detail.contains("confirmed"), "{}", run.detail);
+    let reference = spock_engine::check_on(&p, &Options { sleep_after: 0, ..opts }, Backend::Vm);
+    assert_eq!(run.report.outcome, reference.outcome);
+    assert_eq!(run.report.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!(
+        (run.report.generated, run.report.distinct, run.report.depth),
+        (reference.generated, reference.distinct, reference.depth)
+    );
+    assert!(matches!(reference.outcome, Outcome::InvariantViolated { .. }));
+}
+
+#[test]
+fn direct_membership_survives_queue_growth_and_a_full_domain() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let p = load(
+        r#"
+type V = | A | B | C | D | E | F | G | H | I | J | K | L | M | N | O | P
+struct State { s: Set<V> }
+impl State {
+ action init() -> State { State { s: {} } }
+ action next(self) -> State {
+    any x in {A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P} - self.s { State { s: self.s | {x} } }
+ }
+}
+model test { init = State::init; next = State::next; deadlock = false; }
+"#,
+    );
+    let r = packed_cpu::check(&p, &options(), packed_cpu::Mode::Require).unwrap().report;
+    assert_eq!(r.outcome, Outcome::Ok);
+    // Each element is missing from half of the possible sets.
+    assert_eq!((r.distinct, r.generated, r.depth), (65536, 1 + 16 * 32768, 17));
+}

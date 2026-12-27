@@ -100,9 +100,10 @@ impl Kernel {
         let dst = out.get_mut(..parents.len().checked_mul(self.bound)?)?;
         let offsets = ends.get_mut(..parents.len())?;
         // SAFETY: the counted loop reads one parent and writes one offset per
-        // iteration. At most one store per action advances the output pointer.
-        // All three disjoint slices cover their maximum access. Model values
-        // never control an address, iteration count, or action bound.
+        // iteration. The validator bounds every guard to 0 or 1, so even
+        // predicated action i of parent p writes at most slot p * bound + i,
+        // strictly below parents.len() * bound. The three disjoint slices
+        // cover their maximum access.
         let n = unsafe {
             (self.expand)(parents.as_ptr(), parents.len(), dst.as_mut_ptr(), offsets.as_mut_ptr())
         };
@@ -152,6 +153,14 @@ fn successors(
     s: Value,
     base: Value,
 ) -> Result<Value, String> {
+    // Data-dependent set membership produces unpredictable branches.
+    // Every admitted write is total, even for a disabled action.
+    let predicate = plan
+        .program()
+        .layout
+        .fields
+        .iter()
+        .all(|f| matches!(f.ty, crate::packed::layout::PackedTy::BitSet { .. }));
     let mut dst = base;
     for a in &plan.program().actions {
         let mut enabled = b.ins().iconst(I64, 1);
@@ -160,11 +169,14 @@ fn successors(
             let test = expr(b, s, g)?;
             enabled = b.ins().band(enabled, test);
         }
-        let take = b.create_block();
-        let join = b.create_block();
-        let next = b.append_block_param(join, I64);
-        b.ins().brif(enabled, take, &[], join, &[BlockArg::Value(dst)]);
-        b.switch_to_block(take);
+        let branch = (!predicate).then(|| {
+            let take = b.create_block();
+            let join = b.create_block();
+            let next = b.append_block_param(join, I64);
+            b.ins().brif(enabled, take, &[], join, &[BlockArg::Value(dst)]);
+            b.switch_to_block(take);
+            (join, next)
+        });
         let mut child = s;
         for w in &a.writes {
             let FieldWrite::Scalar { bit_offset, kind, value, .. } = w else {
@@ -179,10 +191,17 @@ fn successors(
             child = b.ins().bor(rest, bits);
         }
         b.ins().store(MemFlagsData::trusted(), child, dst, 0);
-        let after = b.ins().iadd_imm_s(dst, 8);
-        b.ins().jump(join, &[BlockArg::Value(after)]);
-        b.switch_to_block(join);
-        dst = next;
+        if let Some((join, next)) = branch {
+            let after = b.ins().iadd_imm_s(dst, 8);
+            b.ins().jump(join, &[BlockArg::Value(after)]);
+            b.switch_to_block(join);
+            dst = next;
+        } else {
+            // Before action i at most i slots have been consumed, so even
+            // a disabled last store is in bounds. Only advance on a hit.
+            let advance = b.ins().ishl_imm_u(enabled, 3);
+            dst = b.ins().iadd(dst, advance);
+        }
     }
     Ok(dst)
 }
@@ -204,6 +223,10 @@ fn expr(b: &mut FunctionBuilder<'_>, s: Value, e: &PExpr) -> Result<Value, Strin
             let one = b.ins().iconst(I64, 1);
             b.ins().band(v, one)
         }
+        PExpr::BitLen(v) => {
+            let bits = expr(b, s, v)?;
+            b.ins().popcnt(bits)
+        }
         PExpr::Not(v) => {
             let v = expr(b, s, v)?;
             let one = b.ins().iconst(I64, 1);
@@ -216,12 +239,19 @@ fn expr(b: &mut FunctionBuilder<'_>, s: Value, e: &PExpr) -> Result<Value, Strin
                 PBinOp::And | PBinOp::BitAnd => b.ins().band(a, c),
                 PBinOp::Or | PBinOp::BitOr => b.ins().bor(a, c),
                 PBinOp::BitDiff => b.ins().band_not(a, c),
-                PBinOp::Eq | PBinOp::Ne => {
-                    let cc = if *op == PBinOp::Eq { IntCC::Equal } else { IntCC::NotEqual };
+                _ => {
+                    let cc = match op {
+                        PBinOp::Eq => IntCC::Equal,
+                        PBinOp::Ne => IntCC::NotEqual,
+                        PBinOp::Le => IntCC::SignedLessThanOrEqual,
+                        PBinOp::Lt => IntCC::SignedLessThan,
+                        PBinOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                        PBinOp::Gt => IntCC::SignedGreaterThan,
+                        _ => return Err("unsupported operator".into()),
+                    };
                     let test = b.ins().icmp(cc, a, c);
                     b.ins().uextend(I64, test)
                 }
-                _ => return Err("unsupported operator".into()),
             }
         }
         _ => return Err("unsupported expression".into()),

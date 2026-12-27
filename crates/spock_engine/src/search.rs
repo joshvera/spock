@@ -2001,7 +2001,7 @@ impl Search<'_, '_> {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn promote(&self, req: &mut crate::packed_cpu::Request) -> Option<Report> {
+    fn promote(&mut self, req: &mut crate::packed_cpu::Request) -> Option<Report> {
         let shared = self.shared;
         let frontier = self.frontiers.last()?.len();
         if !req.ready(frontier, self.generated) {
@@ -2033,14 +2033,74 @@ impl Search<'_, '_> {
             let words = unsafe { shared.read_state(id, &mut buf) };
             shared.fields(shared.store, words)
         });
-        req.attempt(
+        let mut report = req.attempt(
             shared.program,
             &consts,
             states,
             &self.distinct_by_depth,
             self.generated,
             &shared.budget,
-        )
+        )?;
+        if let Some(path) = req.path.take() {
+            let outcome = self.confirm_path(*path);
+            if let Err(message) = shared.budget.check(0) {
+                return Some(crate::packed_cpu::failure(message.into()));
+            }
+            let Some(outcome) = outcome else {
+                req.replay();
+                return None;
+            };
+            req.confirmed();
+            report.outcome = outcome;
+        }
+        Some(report)
+    }
+
+    // Re-execute the candidate path from a real prefix state. Obtain
+    // actions, arguments and the first failing invariant from the ordinary
+    // VM. Any discrepancy sends the entire suffix through ordinary BFS.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn confirm_path(&mut self, path: crate::packed_cpu::Path) -> Option<Outcome> {
+        let shared = self.shared;
+        let id = *self.frontiers.last()?.get(path.anchor)?;
+        let mut trace = self.trace(self.frontiers.len() - 1, id);
+        // SAFETY: id was taken from this search's frozen frontier.
+        let mut cur = unsafe { shared.read_state_vec(id) };
+        let mut checks = Vm::new(&shared.compiled.code, shared.compiled.vars);
+        for (i, &key) in path.suffix.iter().enumerate() {
+            shared.budget.check(0).ok()?;
+            let words = [key as u32, (key >> 32) as u32];
+            let target = path.layout.unpack_state(words.get(..path.layout.words)?);
+            let mut next = None;
+            let step = self.step_from(
+                &cur,
+                |_, succ| {
+                    if shared.fields(shared.store, succ) == target {
+                        next = Some(succ.to_vec());
+                        return true;
+                    }
+                    false
+                },
+                target.clone(),
+            );
+            let succ = next?;
+            step.action?;
+            trace.push(step);
+            if let Some(violation) = violated(
+                &mut checks,
+                &mut self.heap,
+                shared.compiled,
+                &succ,
+                Some(&cur),
+                Fields::ALL,
+            )
+            .ok()?
+            {
+                return (i + 1 == path.suffix.len()).then(|| violation.outcome(trace));
+            }
+            cur = succ;
+        }
+        None
     }
 
     fn levels(&mut self, _tier: &mut Tier) -> (Outcome, u32) {
@@ -2063,17 +2123,16 @@ impl Search<'_, '_> {
                 self.sleep_summary();
                 return (Outcome::Ok, depth);
             }
-            // Keep the ordinary prefix intact until a packed search succeeds.
-            // A speculative violation resumes here for the authoritative trace.
+            // Keep the prefix for path confirmation or ordinary replay.
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if let Tier::Packed(req) = _tier
                 && let Some(report) = self.promote(req)
             {
-                if report.outcome == Outcome::Ok {
+                if matches!(report.outcome, Outcome::Ok | Outcome::InvariantViolated { .. }) {
                     self.distinct = report.distinct as usize;
                     self.generated = report.generated;
                     self.distinct_by_depth = report.distinct_by_depth;
-                    return (Outcome::Ok, report.depth);
+                    return (report.outcome, report.depth);
                 }
                 return (report.outcome, depth);
             }
@@ -2901,16 +2960,25 @@ impl Search<'_, '_> {
     fn step_where(
         &mut self,
         parent: StateId,
+        is_it: impl FnMut(u64, &[Word]) -> bool,
+        fields: Vec<Value>,
+    ) -> State {
+        // SAFETY: every id here came from this set.
+        let cur = unsafe { self.shared.read_state_vec(parent) };
+        self.step_from(&cur, is_it, fields)
+    }
+
+    fn step_from(
+        &mut self,
+        cur: &[Word],
         mut is_it: impl FnMut(u64, &[Word]) -> bool,
         fields: Vec<Value>,
     ) -> State {
         let shared = self.shared;
         let (program, store) = (shared.program, shared.store);
-        // SAFETY: every id here came from this set.
-        let cur = unsafe { shared.read_state_vec(parent) };
         let (mut i, mut site) = (0, None);
         let _ =
-            self.walk.run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, succ, emitted| {
+            self.walk.run(&mut self.heap, &shared.compiled.next, cur, &mut |_, succ, emitted| {
                 if is_it(i, succ) {
                     site = Some(emitted.site);
                     return Ok(false);
@@ -2927,7 +2995,7 @@ impl Search<'_, '_> {
         let skip = usize::from(action.locals.first().is_some_and(|l| l.name == "self"));
         let params = &action.locals[skip..action.params as usize];
         let layout = &shared.compiled.code.layout;
-        let parent = Value::Struct(program.state, decode_fields(program, layout, store, &cur));
+        let parent = Value::Struct(program.state, decode_fields(program, layout, store, cur));
         let args = site.args.iter().zip(params).map(|(arg, param)| match arg {
             Arg::Reg(reg) => decode(program, store, self.walk.regs[*reg as usize], param.ty),
             Arg::Cur => parent.clone(),

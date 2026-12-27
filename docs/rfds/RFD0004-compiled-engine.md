@@ -40,17 +40,36 @@ The CPU validator accepts a subset of safety checks with at most 63 state bits, 
 actions and bounded total expressions. It checks every write for width and canonical
 encoding. The compiler round-trips each prefix state and inserts every visited key.
 Cranelift expands up to 64 parents into a separate buffer with a checked capacity and one
-end offset per parent. Stutters count toward enabledness and generated states. The Rust
-loop prefetches slots, compares full keys, and checks invariants at first discovery. A
-hash collision only affects probe time. Growth checks the memory budget with the old
-allocation still resident.
+end offset per parent. Stutters count toward enabledness and generated states. For
+set-only layouts it writes one candidate per action and advances the output cursor
+only when the guard holds. Disabled candidates are overwritten or discarded. Every
+expression is total, including the population count for set cardinality. Before action
+i, at most i slots have been consumed, so even the last disabled store fits.
 
-On a possible invariant violation or deadlock, the packed storage is dropped. Ordinary
-search resumes from the frozen frontier to obtain the authoritative result, counters and
-shortest trace. An ordinary success after a packed failure is an engine error. Budget
-exhaustion stops the check. A failing model can therefore cost more time than an ordinary
-check. The VM differential tests in `spock_engine` exercise both successful transfer and
-late failure, including every reachable parent of the three-manager example.
+The search compares complete keys in an open-addressed table. At a resize, if one bit
+per possible key fits in the planned slot allocation, the queue repopulates an exact
+bitmap instead. A bitmap index is the full packed state. Both representations keep the
+same ordered BFS queue. Growth checks the budget while the old allocation is still live.
+
+A deadlock or an invariant failure normally resumes ordinary search from the frozen
+frontier for the authoritative result, counters and shortest trace. An ordinary success
+after a packed failure is an engine error. Budget exhaustion stops the check.
+
+For set-only states with ordered choices, a failed invariant can avoid repeating BFS.
+Both engines enumerate alternatives in source order and dynamic enum sets in constructor
+order. The validator limits choices to set fields or differences over nullary variants.
+Direct set literals can be unrolled in source order instead of canonical order and keep
+full replay. RFD0028 preserves first arrivals and counts sleeping edges.
+
+For this subset, truncate generated counts at the first failing emission, including all
+earlier stutters and duplicates. Record the failing state in the distinct count and depth,
+leaving the histogram of complete levels unchanged. From that parent, scan each preceding
+level in queue order until its first edge to the path. This re-expands each earlier parent
+at most once and needs no per-state predecessor storage. Drop the packed queue and table.
+The ordinary engine reconstructs the prefix, re-executes each suffix step and checks the
+invariants to obtain the actual action, arguments and first failure. Missing edges, an
+earlier violation or a valid final state trigger full replay. VM differential tests cover
+these ordering rules and the three-manager example.
 
 ## Motivation
 

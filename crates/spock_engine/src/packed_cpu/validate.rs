@@ -183,12 +183,17 @@ fn mask(e: &PExpr, width: u32, nodes: &mut usize, depth: usize) -> Option<u64> {
             let b = child(rhs)?;
             match op {
                 PBinOp::And | PBinOp::Or if a <= 1 && b <= 1 => 1,
-                PBinOp::Eq | PBinOp::Ne => 1,
+                PBinOp::Eq | PBinOp::Ne | PBinOp::Gt | PBinOp::Ge | PBinOp::Le | PBinOp::Lt => 1,
                 PBinOp::BitOr => a | b,
                 PBinOp::BitAnd => a & b,
                 PBinOp::BitDiff => a,
                 _ => return None,
             }
+        }
+        PExpr::BitLen(v) => {
+            child(v)?;
+            // A population count is in 0..=64. Any of the low seven bits can be set.
+            0x7f
         }
         PExpr::Not(v) if child(v)? <= 1 => 1,
         PExpr::BitIn { idx, set, domain_len } => {
@@ -201,4 +206,42 @@ fn mask(e: &PExpr, width: u32, nodes: &mut usize, depth: usize) -> Option<u64> {
         }
         _ => return None,
     })
+}
+
+/// An invariant failure needs the exact first arrival, not just an equal edge set.
+/// Both engines visit Any arms in source order and dynamic enum sets in
+/// constructor order. Literal choices can be unrolled in source order by
+/// packed lowering even when the VM sorts them, so exclude those and all
+/// other choice domains. Inspect callees too, including non-tail binds.
+pub(super) fn ordered_sets(program: &spock_ir::Program, layout: &StateLayout) -> bool {
+    use spock_ir::{BinOp, Domain, ExprKind, Step, Type, TypeDefKind};
+    if !layout.fields.iter().all(|f| matches!(f.ty, PackedTy::BitSet { .. })) {
+        return false;
+    }
+    let mut todo: Vec<_> = program.actions.iter().map(|a| &a.body).collect();
+    while let Some(step) = todo.pop() {
+        match step {
+            Step::Yield(_) | Step::Stop => {}
+            Step::Any(arms) => todo.extend(arms),
+            Step::Let { then, .. } | Step::Bind { then, .. } => todo.push(then),
+            Step::If { then, otherwise, .. } => {
+                todo.push(then);
+                todo.push(otherwise);
+            }
+            Step::OneOf { domain: Domain::Set(e), then, .. } => {
+                if !matches!(e.kind, ExprKind::Field(..) | ExprKind::Binary(BinOp::Diff, ..)) {
+                    return false;
+                }
+                let Type::Set(elem) = program.ty(e.ty) else { return false };
+                let Type::Def(id) = program.ty(*elem) else { return false };
+                let TypeDefKind::Variant(ctors) = &program.def(*id).kind else { return false };
+                if !ctors.iter().all(|c| c.fields.is_empty()) {
+                    return false;
+                }
+                todo.push(then);
+            }
+            _ => return false,
+        }
+    }
+    true
 }

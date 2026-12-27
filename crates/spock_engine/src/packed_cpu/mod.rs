@@ -43,7 +43,14 @@ pub enum Mode {
     Require,
 }
 
+pub(crate) struct Path {
+    pub(crate) anchor: usize,
+    pub(crate) suffix: Vec<u64>,
+    pub(crate) layout: crate::packed::layout::StateLayout,
+}
+
 pub(crate) struct Request {
+    pub(crate) path: Option<Box<Path>>,
     mode: Mode,
     attempted: bool,
     replay: bool,
@@ -90,6 +97,7 @@ pub fn check(program: &Program, options: &Options, mode: Mode) -> Result<Run, St
         options,
         Request {
             mode,
+            path: None,
             attempted: false,
             replay: false,
             decline: None,
@@ -127,6 +135,15 @@ impl Request {
             });
         }
         Ok(Run { report, detail: self.detail })
+    }
+
+    pub(crate) fn confirmed(&mut self) {
+        self.detail.push_str(", confirmed path on ordinary CPU");
+    }
+
+    pub(crate) fn replay(&mut self) {
+        self.detail.push_str(", replayed on ordinary CPU");
+        self.replay = true;
     }
 
     pub(crate) fn attempt(
@@ -182,8 +199,14 @@ impl Request {
             let jit = Instant::now();
             let kernel = Kernel::compile(&plan)?;
             let bfs = Instant::now();
-            let result =
-                search::search(&kernel, &keys, p.actions.len(), p.deadlock, budget, &mut report);
+            let result = search::search(
+                &kernel,
+                &keys,
+                &p,
+                validate::ordered_sets(program, &p.layout),
+                budget,
+                &mut report,
+            );
             self.detail = format!(
                 "{} bits, {} actions, prefix {} states, transfer+lower {:.2} ms, jit {:.2} ms, bfs {:.2} ms",
                 p.layout.total_bits,
@@ -193,15 +216,20 @@ impl Request {
                 (bfs - jit).as_secs_f64() * 1000.,
                 bfs.elapsed().as_secs_f64() * 1000.
             );
-            Ok(result)
+            Ok(result.map(|finish| match finish {
+                Finish::Path { anchor, suffix } => {
+                    self.path = Some(Box::new(Path { anchor, suffix, layout: p.layout }));
+                    Finish::Complete
+                }
+                other => other,
+            }))
         })();
         match result {
             Err(reason) => self.decline(reason),
             Ok(Err(message)) => Some(failure(message.into())),
             Ok(Ok(Finish::Complete)) => Some(report),
-            Ok(Ok(Finish::Replay)) => {
-                self.detail.push_str(", replayed on ordinary CPU");
-                self.replay = true;
+            Ok(Ok(_)) => {
+                self.replay();
                 None
             }
         }
