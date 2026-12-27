@@ -3582,3 +3582,34 @@ fn explicit_memory_budget_requires_a_backend_that_enforces_it() {
         assert!(matches!(result, GpuCheckResult::Ineligible(_)), "{backend:?}");
     }
 }
+
+#[test]
+fn automatic_symmetry_uses_the_cpu_orbit_table() {
+    let program = load_src(
+        r#"
+        type Node;
+        struct State { active: Set<Node> }
+        impl State {
+            action init() -> State { State { active: {} } }
+            action next(self) -> State { any n: Node { State { active: self.active | {n} } } }
+            fn ok(self) -> Bool { self.active.len() <= 4 }
+        }
+        model m {
+            type Node = {n1, n2, n3, n4};
+            init = State::init; next = State::next;
+            invariants = [State::ok];
+        }
+    "#,
+        "m",
+    );
+    let options = Options { auto_symmetry: true, max_distinct: Some(5), ..Options::exact() };
+    let GpuCheckResult::Ineligible(reason) =
+        gpu_check(&program, &options, Backend::PackedCpu).unwrap()
+    else {
+        panic!("GPU must not count concrete states against an orbit limit");
+    };
+    assert!(reason.to_string().contains("automatic symmetry"));
+    let report = cpu_check(&program, &options);
+    assert!(matches!(report.outcome, Outcome::Ok));
+    assert_eq!(report.distinct, 5);
+}

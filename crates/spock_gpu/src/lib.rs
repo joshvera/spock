@@ -298,6 +298,13 @@ pub fn check_with_options(
     backend: Backend,
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
+    // GPU tables store concrete states. Without orbit canonicalization the
+    // same --max-distinct can stop a check that would finish on the CPU.
+    if options.auto_symmetry {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "automatic symmetry reduction requires the CPU engine",
+        )));
+    }
     if options.max_generated.is_some() {
         return Ok(GpuCheckResult::Ineligible(Ineligible::new(
             "a generated-state limit requires the CPU engine",
