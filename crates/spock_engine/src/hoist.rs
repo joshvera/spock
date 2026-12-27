@@ -230,7 +230,7 @@ impl<'p> Hoist<'p> {
 
     /// Whether evaluating `e` can be an error. False only when no operation in it can fail,
     /// whatever the values.
-    fn can_fail(&mut self, e: &Expr) -> bool {
+    pub(crate) fn can_fail(&mut self, e: &Expr) -> bool {
         let mut fails = false;
         let mut calls = Vec::new();
         e.visit(&mut |e| {
