@@ -98,6 +98,26 @@ The GPU tools run every GPU job inside a shared slot (`gpu/slot.py`), so session
 | `smt/crosscheck.py LOG.. [--maxk 3] [--euf]` | Re-asks each logged query in a fresh z3. A query with `declare-sort` answered unsat is re-asked with each sort as a 1..maxk element enumeration; sat there is a LIE. `--euf` also re-asks every query with `sat.euf=true` and reports a DISAGREE, for lies on Int queries. | |
 | `smt/minimize.py Q`, `smt/reduce.py Q` | Delta-debug a lying query: first by top-level command, then subterm by subterm. `--oracle abstract` (the default) keeps "unsat, but sat at size k"; `--oracle euf` keeps "the two cores disagree". | `z3-bugs/m9.smt2` (10 lines), `z3-bugs/struct_stores.smt2` |
 
+### FuzzTLA migration checks (Linux)
+
+Use a trusted [FuzzTLA](https://github.com/tlaplus/fuzztla) checkout at
+`cbbb3606c0a374b9a14850a7585b0513f6be1612` and a fresh output directory.
+
+```sh
+python3 redteam/engine/fuzztla.py --suite /path/to/fuzztla/regression-tests \
+  --spock target/release/spock --out target/redteam/fuzztla
+```
+
+The tool imports the cases and checks them against recorded TLC exits in
+`test.yaml` (TLC `7c00e6c`). Add `--vm` to use the interpreter or `--no-opt` to
+disable migration optimizations. Each command has 3 CPU seconds, 8 wall seconds
+and 768 MiB of address space. Exact checks use one worker, disabled deadlock
+detection and a 10,000-state limit. Inspect `results.jsonl` for every case.
+Only clean translations with matching named obligations and complete reports
+are scored. Opposite verdicts fail the run, as does scoring zero cases. Both
+tools can find violations but disagree on the class (TLC 12 or 13). These
+are reported separately. The screen does not establish trace equivalence.
+
 ### `differential.py` rules
 
 For every model of every spec, the check run is the truth. A model with `type T;` and no
