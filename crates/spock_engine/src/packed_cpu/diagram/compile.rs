@@ -6,7 +6,7 @@ use crate::packed::lower::{
     FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef,
 };
 use crate::packed_cpu::diagram::sets::{ALL, EMPTY, Result, Set, Sets, Stop::Decline};
-use crate::packed_cpu::validate::target;
+use crate::packed_cpu::validate::{Plan, target};
 
 pub(super) struct Rule {
     pub(super) guard: Set,
@@ -131,7 +131,8 @@ fn limits(kind: ScalarKind) -> Result<(i64, u64)> {
     }
     let max = (1u64 << bits) - 1;
     let (lo, last) = match kind {
-        ScalarKind::Bool | ScalarKind::BitSet64 { .. } => (0, max),
+        ScalarKind::Bool | ScalarKind::BitSet64 { .. } | ScalarKind::RawBits { .. } => (0, max),
+        ScalarKind::Enum { count, .. } if count != 0 => (0, u64::from(count - 1)),
         ScalarKind::SignedInt { .. } if bits <= 32 => (-(1i64 << (bits - 1)), max),
         ScalarKind::Range { lo, hi, .. } | ScalarKind::IntervalInt { lo, hi, .. }
             if i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok() && lo <= hi =>
@@ -174,7 +175,15 @@ impl Compiler<'_, '_> {
             PExpr::Bits(bits) if *bits <= i64::MAX as u64 => Ok(Word::constant(*bits as i64)),
             PExpr::Bool(b) => Ok(Word::constant(i64::from(*b))),
             PExpr::Read { which: StateRef::Cur, bit_offset, kind } => {
-                let (bias, _) = slot(self.layout, *bit_offset, *kind)?;
+                // An equality against a constructor first reads only its tag.
+                // A write still has to cover the complete variant.
+                let bias = match (target(self.layout, *bit_offset), kind) {
+                    (
+                        Some(PackedTy::Variant { tag_bits, ctors, dense_spans: None, .. }),
+                        ScalarKind::Enum { count, bits },
+                    ) if tag_bits == bits && *bits > 0 && *count as usize == ctors.len() => 0,
+                    _ => slot(self.layout, *bit_offset, *kind)?.0,
+                };
                 let mut word = Word([EMPTY; 64]);
                 for i in 0..kind.bits() {
                     let bit = 1 << (bit_offset + i);
@@ -301,8 +310,8 @@ pub(super) fn compile(p: &PackedProgram, sets: &mut Sets) -> Result<Program> {
     Compiler { sets, layout: &p.layout, fuel: 8192 }.compile(p)
 }
 
-/// Adjacent bits for the same element of different sets keep local
-/// correlations small. Scalar slots stay contiguous.
+/// Interleave sets and maps by element position, keeping each map
+/// value contiguous. The rank only affects graph size, never the key.
 pub(super) fn order(p: &PackedProgram) -> Result<Vec<u8>> {
     let layout = &p.layout;
     if !(1..=63).contains(&layout.total_bits)
@@ -312,6 +321,13 @@ pub(super) fn order(p: &PackedProgram) -> Result<Vec<u8>> {
         || !p.constraints.is_empty()
         || !p.step_properties.is_empty()
         || !p.step_constraints.is_empty()
+    {
+        return Err(Decline);
+    }
+    // Only validated scalar variants have canonical tags and inactive bits.
+    // The check also requires full, constant replacements on writes to them.
+    if layout.fields.iter().any(|f| matches!(f.ty, PackedTy::Variant { .. }))
+        && Plan::verify(p).is_none()
     {
         return Err(Decline);
     }
@@ -337,8 +353,21 @@ pub(super) fn order(p: &PackedProgram) -> Result<Vec<u8>> {
                 {
                     return Err(Decline);
                 }
-                limits(ScalarKind::from_packed(val).map_err(|_| Decline)?)?;
-                order.extend((f.bit_offset..f.bit_offset + bits).map(|n| n as u8));
+                // Raw bits alone do not prove canonical padding, variant
+                // tags or payloads. Only the top-level validated case above
+                // can enter this tier as an opaque scalar.
+                let kind = ScalarKind::from_packed(val).map_err(|_| Decline)?;
+                if matches!(kind, ScalarKind::RawBits { .. }) {
+                    return Err(Decline);
+                }
+                limits(kind)?;
+                for i in 0..*bits {
+                    columns.push((i / stride_bits, (f.bit_offset + i) as u8));
+                }
+            }
+            PackedTy::Enum { .. } | PackedTy::Variant { .. } => {
+                limits(ScalarKind::from_packed(&f.ty).map_err(|_| Decline)?)?;
+                order.extend((f.bit_offset..f.bit_offset + f.ty.bits()).map(|n| n as u8));
             }
             _ => return Err(Decline),
         }

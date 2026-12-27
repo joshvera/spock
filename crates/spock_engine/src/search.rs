@@ -33,6 +33,8 @@ use std::{
 use spock_ir::{ActionId, Program};
 
 mod probability_check;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod product;
 mod sleep;
 #[cfg(test)]
 mod sleep_tests;
@@ -1750,6 +1752,12 @@ fn run(
         let mut witnesses = Vec::new();
         let mut coverage = None;
         let levels = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Tier::Packed(req) = tier
+                && let Some((result, depth)) = search.product(req)
+            {
+                return (result, depth, false, Vec::new());
+            }
             let (mut outcome, depth) = match search.initial() {
                 Some(stopped) => stopped,
                 None => search.levels(tier),

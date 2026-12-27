@@ -110,6 +110,17 @@ pub fn check(program: &Program, options: &Options, mode: Mode) -> Result<Run, St
 }
 
 impl Request {
+    pub(crate) fn automatic(&self) -> bool {
+        self.mode == Mode::Auto
+    }
+    pub(crate) fn product(&mut self, n: u64, compile: Duration, total: Duration) {
+        self.detail = format!(
+            "streamed Init {n} states, compile {:.2} ms, stream {:.2} ms",
+            compile.as_secs_f64() * 1000.,
+            (total - compile).as_secs_f64() * 1000.
+        );
+    }
+
     pub(crate) fn ready(&mut self, frontier: usize, generated: u64) -> bool {
         if self.attempted || (self.mode == Mode::Auto && frontier < 256 && generated < 4096) {
             return false;

@@ -20,13 +20,23 @@ core and 0.030 s on eight. TLC takes 12.9 s and 3.7 s.
 ## Experimental packed CPU tier
 
 On Linux x86-64, `SPOCK_PACKED_CPU=auto spock check specs/two_phase.spock --exact --workers 1`
-runs the ordinary checker until a frontier reaches 256 states or the search has generated
+normally runs the ordinary checker until a frontier reaches 256 states or it has generated
 4,096 states. Small checks such as this three-manager example can finish on the ordinary
 path. Set the variable to `try` for an attempt immediately after initialization or to
 `require` to turn a declined attempt into a check error. Initialization may itself decide
 the result before any promotion. Unset the variable for the normal engine and result cache.
 The experimental modes bypass cache reads and writes. Standard error identifies the route
 and reports compilation and search time for each packed route.
+
+For an identity next action, auto can stream the initial states directly after the
+assumptions. Each distinct choice must appear verbatim in a different state field.
+Earlier choices can affect later domains. A trailing guard can discard combinations.
+Every new combination then produces a unique state. The ordinary VM runs Init and
+checks all types and invariants. For a large stream it can start over in native code,
+discarding the first 4,096 probe results. Each initial state has one successor, itself.
+Thus N states give 2N emissions and one level, without a visited table. An empty
+stream, error or failed check uses ordinary initialization for the exact diagnostics
+and counters. Exhausted memory stops the check.
 
 Promotion takes place once between complete BFS levels. The existing checker handles
 assumptions, initialization, initial invariants and discovery order. It keeps its prefix
@@ -78,7 +88,10 @@ these ordering rules and the three-manager example.
 
 In auto mode, sets and total maps can also admit an exact search over reduced ordered
 binary decision diagrams. Try and require prefer the block JIT when both are available.
-The compiler orders the bits of different sets by element. Map slots stay contiguous.
+The compiler interleaves sets and maps by element position and keeps each map value
+contiguous. Enum codes must be in range. A top-level variant uses the block compiler's
+validated layout. Tag tests read only the low tag bits, while an assignment replaces
+the whole variant with a canonical constant, including any inactive bits.
 Each path denotes complete keys, with both values allowed for every bit the path skips.
 A node stores the exact number of assignments below it. Hash tables compare full nodes.
 

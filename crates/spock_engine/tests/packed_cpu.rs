@@ -654,3 +654,170 @@ fn an_unsupported_inductive_predicate_cannot_be_lost_on_promotion() {
         );
     }
 }
+#[test]
+fn maps_of_votes_and_variant_payloads_preserve_counts_and_the_first_late_failure() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let source = HAND.replace("{r1, r2, r3}", "{r1,r2,r3,r4,r5}");
+    let fail=source.replace("all rm1: RM, rm2: RM { !(self.rm_state[rm1] == Aborted && self.rm_state[rm2] == Committed) }","!(all rm: RM { self.rm_state[rm] == Aborted })");
+    for (text, broken) in [(&source, false), (&fail, true)] {
+        let p = load(text);
+        let reference = spock_engine::check_on(&p, &options(), Backend::Vm);
+        assert_eq!(matches!(reference.outcome, Outcome::InvariantViolated { .. }), broken);
+        let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Auto).unwrap();
+        assert!(run.detail.contains("diagram"), "{}", run.detail);
+        let actual = run.report;
+        assert_eq!(actual.outcome, reference.outcome);
+        assert_eq!(actual.distinct_by_depth, reference.distinct_by_depth);
+        assert_eq!(
+            (actual.distinct, actual.generated, actual.depth),
+            (reference.distinct, reference.generated, reference.depth)
+        );
+    }
+}
+const PRODUCT: &str = r#"
+type Phase = | Open | Shut | Done
+struct State { a: Bool,b: Bool,c: Phase,d: Bool, }
+impl State {
+ action init() -> State {
+    any a:Bool,b:Bool,c:Phase {
+        let d:Bool=one_of({true,false,true});
+        State {a,b,c,d}
+    }
+ }
+ action next(self) -> State {self}
+ fn safe(self) -> Bool {self.d || !self.d}
+}
+model m {init=State::init;next=State::next;invariants=[State::safe];}
+"#;
+
+#[test]
+fn initial_choices_can_stream_only_when_all_decisions_are_in_the_identity_state() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    for (source, eligible, distinct, generated) in [
+        (PRODUCT.to_owned(), true, 24, 48),
+        (PRODUCT.replace("State {a,b,c,d}", "require a; State {a,b,c,d}"), true, 12, 24),
+        (
+            PRODUCT.replace("{true,false,true}", "if a { {true,false} } else { {false} }"),
+            true,
+            18,
+            36,
+        ),
+        (PRODUCT.replace("State {a,b,c,d}", "require false; State {a,b,c,d}"), false, 0, 0),
+        (PRODUCT.replace("State {a,b,c,d}", "State {a,b,c,d: b}"), false, 12, 36),
+        (PRODUCT.replace("State {self}", "State {Self {..self,a: !self.a}}"), false, 24, 48),
+        (PRODUCT.replace("State {a,b,c,d}", "State {a: b,b: a,c,d}"), true, 24, 48),
+    ] {
+        let p = load(&source);
+        let reference = spock_engine::check_on(&p, &options(), Backend::Vm);
+        assert_eq!((reference.distinct, reference.generated), (distinct, generated));
+        let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Auto).unwrap();
+        assert_eq!(run.detail.contains("streamed Init"), eligible, "{}", run.detail);
+        let actual = run.report;
+        assert_eq!(actual.outcome, reference.outcome);
+        assert_eq!(actual.distinct_by_depth, reference.distinct_by_depth);
+        assert_eq!(
+            (actual.distinct, actual.generated, actual.depth),
+            (reference.distinct, reference.generated, reference.depth)
+        );
+    }
+}
+#[test]
+fn an_invalid_initial_value_in_a_product_keeps_ordinary_first_failure_and_counts() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let p = load(
+        &PRODUCT.replace("self.d || !self.d", "!(self.a && self.b && self.c == Done && self.d)"),
+    );
+    let reference = spock_engine::check_on(&p, &options(), Backend::Vm);
+    assert!(matches!(reference.outcome, Outcome::InvariantViolated { .. }));
+    let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Auto).unwrap();
+    let actual = run.report;
+    assert_eq!(actual.outcome, reference.outcome);
+    assert_eq!(actual.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!(
+        (actual.distinct, actual.generated, actual.depth),
+        (reference.distinct, reference.generated, reference.depth)
+    );
+}
+
+#[test]
+fn injective_choices_of_subsets_and_strings_preserve_equal_values() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let case = r#"
+type Key = | First | Last
+struct State { selected:Set<Key>, who:String, enabled:Bool, }
+impl State {
+    action init() -> State {
+        let selected: Set<Key> = one_of({First,Last}.subsets());
+        let who: String = one_of({"one","two","one"});
+        any enabled: Bool { State {selected,who,enabled} }
+    }
+    action next(self) -> State { self }
+}
+model m {init=State::init;next=State::next;}
+"#;
+    let p = load(case);
+    let reference = spock_engine::check_on(&p, &options(), Backend::Vm);
+    assert_eq!((reference.distinct, reference.generated), (16, 32));
+    let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Auto).unwrap();
+    assert!(run.detail.contains("streamed Init"), "{}", run.detail);
+    assert_eq!(run.report.outcome, reference.outcome);
+    assert_eq!(run.report.distinct_by_depth, reference.distinct_by_depth);
+    assert_eq!(
+        (run.report.distinct, run.report.generated, run.report.depth),
+        (reference.distinct, reference.generated, reference.depth)
+    );
+}
+
+#[test]
+fn product_promotion_counts_each_initial_state_once_and_obeys_assumptions() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let case = r#"
+struct State { x:Int, y:Int, z:Int, }
+fn allowed() -> Bool { true }
+impl State {
+    action init() -> State {
+        let x: Int = one_of(1..=17);
+        let y: Int = one_of(1..=17);
+        let z: Int = one_of(1..=17);
+        State {x,y,z}
+    }
+    action next(self) -> State { self }
+    fn safe(self) -> Bool { self.x + self.y + self.z <= 51 }
+}
+model m {init=State::init;next=State::next;assumptions=[allowed];invariants=[State::safe];}
+"#;
+    for (text, ok) in [
+        (case.to_owned(), true),
+        (case.replace("<= 51", "< 51"), false),
+        (case.replace("{ true }", "{ false }"), false),
+    ] {
+        let p = load(&text);
+        let reference = spock_engine::check_on(&p, &options(), Backend::Vm);
+        if ok {
+            assert_eq!((reference.distinct, reference.generated), (4913, 9826));
+        } else if text.contains("{ false }") {
+            assert!(matches!(reference.outcome, Outcome::AssumptionViolated { .. }));
+        } else {
+            assert!(matches!(reference.outcome, Outcome::InvariantViolated { .. }));
+            assert_eq!(reference.generated, 4913);
+        }
+        let run = packed_cpu::check(&p, &options(), packed_cpu::Mode::Auto).unwrap();
+        assert_eq!(run.detail.contains("streamed Init"), ok, "{}", run.detail);
+        assert_eq!(run.report.outcome, reference.outcome);
+        assert_eq!(run.report.distinct_by_depth, reference.distinct_by_depth);
+        assert_eq!(
+            (run.report.distinct, run.report.generated, run.report.depth),
+            (reference.distinct, reference.generated, reference.depth)
+        );
+    }
+}
