@@ -6,8 +6,9 @@ import TypedTLA
 
 Run `lake build && lake env lean Audit.lean`. Scan the compiled project modules
 rather than a hand-maintained list of public theorem names. Private helper
-theorems and generated declarations are included. This checks the trust
-boundary only. Meaningful hypotheses and faithful models require separate review.
+theorems and generated declarations are included. The first pass audits the trust
+boundary. The second checks the form of selected temporal examples. Meaningful
+hypotheses and faithful models require separate review.
 -/
 
 open Lean
@@ -38,3 +39,26 @@ run_cmd do
       thms := thms + 1
   if thms == 0 || modules == 0 then throwError "No project theorems or modules found"
   logInfo m!"Checked {checked} declarations, including {thms} theorems in {modules} modules."
+
+/- Each row pairs a conditional reduction with a concrete distinguishing
+example in PROOF_SCOPE.md. A transfer theorem may have assumptions. Its
+witness must still prove the paired observations outright, even after
+unfolding the leading local definitions. This check cannot tell whether
+the observations capture every case in the source language. -/
+run_cmd do
+  let cases := [
+    (``TypedTLA.tlaWhilePlus_of_safety, ``TypedTLA.whilePlus_progress_counterexample),
+    (``TypedTLA.safety_guarantees_iff_monitor, ``TypedTLA.vacuity_requires_definedness),
+    (``TypedTLA.guarantees_general_ltl_bfs_iff, ``TypedTLA.guarantees_model_agreement_insufficient),
+    (``TypedTLA.StepNBA.row_live_iff, ``TypedTLA.StepNBA.row_uniformity_counterexample),
+    (``TypedTLA.enabled_on_view, ``TypedTLA.projected_fairness_counterexample),
+    (``TypedTLA.safety_existsVar_iff_belief_nonempty, ``TypedTLA.hidden_step_required),
+    (``TypedTLA.LiveProjection.fast_path_iff, ``TypedTLA.StepTNBA.mixed_cycle_counterexample)]
+  Elab.Command.liftTermElabM do
+    for (claim, witness) in cases do
+      let .thmInfo _ ← getConstInfo claim | throwError "{claim} is not a theorem"
+      let .thmInfo proof ← getConstInfo witness | throwError "{witness} is not a theorem"
+      let goal ← Meta.whnf proof.type
+      unless goal.isAppOfArity ``And 2 do
+        throwError "{claim}: {witness} must prove a conjunction without premises, got {goal}"
+    logInfo m!"Checked {cases.length} unconditional temporal witnesses."

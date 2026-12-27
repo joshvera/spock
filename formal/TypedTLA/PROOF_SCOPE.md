@@ -138,8 +138,8 @@ and [temporal quantification and guarantees](../../docs/rfds/RFD0027-temporal-ex
   stay or change decision. A change needs two distinct values in the typed domain.
   The proof assumes that the predicates meet this condition. It does not verify
   the Rust classifier or table builder. Projection requires a stutter-invariant language.
-  A proof connecting transition acceptance to the state-acceptance complementation
-  results and a proof of antichain pruning in the implementation remain open.
+  The edge-based weak complementation result is described below. General rank-based
+  complementation on projected accepting edges and executable antichain pruning remain open.
 
 `fair_prefix_iff` constructs a fair behavior from legal prefix steps and a fair suffix.
 `guarantees_on_fair_paths_iff` applies this to `guarantees(F, G)` under shift-invariant
@@ -201,6 +201,61 @@ verify the Rust lowering, order propagation, remainder analysis, finite
 evaluation, search budgets or the classification of individual predicates.
 A resource limit can stop the check. Unresolved prefix obligations produce
 an inconclusive error and leave the property unchecked.
+
+### Source contracts and separating examples
+
+[TemporalContracts](TypedTLA/TemporalContracts.lean) compares RFD0027 with
+[Specifying Systems §16.2.4, p. 316](https://lamport.azurewebsites.net/tla/book-21-07-04.pdf#page=334).
+For the same total predicates and continuation domains, `tlaWhilePlus_iff` decomposes
+TLA+ while-plus into the Spock prefix test and an implication on the infinite behavior.
+The implication follows from the prefix test when the consequent is safety. Translating
+untyped variables to bounded types can change the continuation domain even for a
+safety property. Verifying the migration pass and its safety classification remains open.
+
+The following examples in [TemporalContracts](TypedTLA/TemporalContracts.lean),
+[TemporalAdequacy](TypedTLA/TemporalAdequacy.lean) and [TemporalOps](TypedTLA/TemporalOps.lean)
+each establish both sides of a distinction on a concrete input. [Audit.lean](Audit.lean)
+checks that both names in each pair refer to theorems and that the witness proves
+a conjunction without premises. The meaning of the two sides still requires review.
+
+| Claim under review | Distinguishing example | Implementation obligation |
+| --- | --- | --- |
+| `tlaWhilePlus_of_safety` | `whilePlus_progress_counterexample` keeps a bit false forever while every prefix permits progress. | Preserve the implication on import when the safety shortcut cannot be justified. |
+| `safety_guarantees_iff_monitor` | `vacuity_requires_definedness` puts a division by zero on opposite sides of a false conjunct. | Preserve demanded errors and short-circuiting on fair roots before declaring vacuity. |
+| `guarantees_general_ltl_bfs_iff` | `guarantees_model_agreement_insufficient` replaces recognizers by ones that agree on all model behaviors. Either verdict can flip. | Prove recognition over all typed continuations, including the empty prefix. |
+| `StepNBA.row_live_iff` | `row_uniformity_counterexample` fabricates a loop by merging two endpoints. | Establish uniformity and independence for the actual guards and fields. |
+| `enabled_on_view` | `projected_fairness_counterexample` distinguishes weak from strong fairness on a two-state cycle. | Count the same projected changes for enabled and taken actions, including enabled actions outside Next. |
+| `safety_existsVar_iff_belief_nonempty` | `hidden_step_required` changes the hidden bit before the sole visible move. | Close beliefs under hidden moves. Compare quantifier duality on each behavior before quantifying over model paths. |
+| `LiveProjection.fast_path_iff` | `StepTNBA.mixed_cycle_counterexample` alternates accepting and rejecting edges in a single control loop. | Prove one of the two weakness checks before using the breakpoint update. |
+
+### Hiding and accepting edges
+
+`StepTNBA.breakpoint_iff` gives the meaning of the two-set update in
+[exists_var.rs](../../crates/spock_engine/src/temporal_ext/exists_var.rs).
+Without a weakness assumption it complements the existence of a run whose edges
+are **eventually all accepting**. Büchi acceptance needs only infinitely many
+accepting edges. For a weak input automaton, `projected_weak_persistence` bridges
+this gap by tracking visits inside hidden paths. `projected_weak_initial_bits`
+discharges the assumptions and exhibits both outcomes on one machine.
+
+[LiveProjection](TypedTLA/LiveProjection.lean) keeps the model vertex paired
+with the projected control. `live_satisfies_rule` and `mask_iff_live` characterize
+the unique solution of the SCC update by reachability of a cycle through an
+accepting edge. `masked_accepting_run_iff` preserves each accepting run on legal
+paths. `fast_path_iff` allows either weak input controls or homogeneous internal
+edges in each reachable product SCC. `split_loops` demonstrates why restriction
+to legal paths matters. The result assumes correct initial pairs, product edges,
+acceptance labels, the mask recurrence and stutter invariance of the input language.
+Verifying the generated graph, SCC traversal and packed sets remains open.
+
+The three [executable oracles](../../redteam/README.md) compare observable answers
+on finite fragments. Fairness checks enumerate recurrent subgraphs and replay
+reported loops. Quantifier checks enumerate hidden transitions over one visible
+jump and validate projected traces against possible lifts. Prefix checks compute
+reachability over concrete typed values, including states outside the observed
+graph. These tests do not establish arbitrary formula translation, general
+complementation, evaluation order for partial atoms or correctness under resource
+exhaustion.
 
 ## Optimizations and instrumentation
 
