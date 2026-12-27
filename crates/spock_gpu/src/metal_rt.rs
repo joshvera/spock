@@ -514,19 +514,29 @@ fn archive_cache_key(device_name: &str, msl: &str, kernel_names: &[&str]) -> Str
 }
 
 fn file_url_for_path(path: &Path) -> Option<URL> {
-    let raw = path.to_str()?;
-    let mut encoded = String::with_capacity(raw.len() + 8);
-    encoded.push_str("file://");
-    for b in raw.bytes() {
-        match b {
-            b' ' => encoded.push_str("%20"),
-            b'%' => encoded.push_str("%25"),
-            b'#' => encoded.push_str("%23"),
-            b'?' => encoded.push_str("%3F"),
-            _ => encoded.push(b as char),
+    use std::fmt::Write;
+
+    // A relative path would put its first component in the URL host. Encode
+    // all but unreserved bytes and slashes, including UTF-8 bytes and '%'.
+    let path = std::path::absolute(path).ok()?;
+    let mut encoded = String::from("file://");
+    for byte in path.to_str()?.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            write!(encoded, "%{byte:02X}").ok()?;
         }
     }
     Some(URL::new_with_string(&encoded))
+}
+
+#[test]
+fn metal_archive_url_encodes_relative_and_unicode_paths() {
+    let path = Path::new("cache/é #?%/kernel.binarchive");
+    // The NSURL returned by metal is autoreleased (see below).
+    let url = mem::ManuallyDrop::new(file_url_for_path(path).unwrap());
+    assert!(url.absolute_string().starts_with("file:///"));
+    assert!(url.absolute_string().ends_with("/cache/%C3%A9%20%23%3F%25/kernel.binarchive"));
 }
 
 /// Builds compute pipelines for `kernel_names`, using a persistent on-disk `MTLBinaryArchive`
