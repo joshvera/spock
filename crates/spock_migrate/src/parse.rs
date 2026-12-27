@@ -525,7 +525,7 @@ fn expand_local_op_calls(expr: &Expr, local_ops: &HashMap<String, OpDef>, depth:
 /// Inline calls to operators with higher-order parameters (`P(_)`, `Op(_, _)`) and beta-reduce
 /// `LAMBDA` / operator-reference arguments so Spock doesn't need higher-order function values.
 pub fn inline_higher_order_ops(module: &mut TlaModule) {
-    let ho_defs: HashMap<String, OpDef> = module
+    let mut ho_defs: HashMap<String, OpDef> = module
         .defs
         .iter()
         .filter(|d| d.params.iter().any(|p| p.arity > 0))
@@ -533,6 +533,11 @@ pub fn inline_higher_order_ops(module: &mut TlaModule) {
         .collect();
     if ho_defs.is_empty() {
         return;
+    }
+    // Local or synthesized operators can mention themselves without
+    // carrying a top-level RECURSIVE declaration. Check each body once.
+    for def in ho_defs.values_mut() {
+        def.is_recursive |= expr_mentions_ident(&def.body, &def.name);
     }
     for d in &mut module.defs {
         if ho_defs.contains_key(&d.name) {
@@ -555,6 +560,15 @@ fn rewrite_ho_calls(expr: &Expr, ho_defs: &HashMap<String, OpDef>, depth: usize)
         && let Some(def) = ho_defs.get(name)
         && def.params.len() == args.len()
     {
+        // Inlining cannot implement a recursive higher-order operator. Even
+        // a bounded unroll can duplicate arguments exponentially, and the
+        // residual call would refer to a definition we remove.
+        if def.is_recursive {
+            return Expr::new(
+                ExprKind::Unsupported(format!("recursive higher-order operator `{name}`")),
+                expr.span,
+            );
+        }
         let rew_args: Vec<Expr> =
             args.iter().map(|a| rewrite_ho_calls(a, ho_defs, depth + 1)).collect();
         let mut val_map: HashMap<String, Expr> = HashMap::new();
