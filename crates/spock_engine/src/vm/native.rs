@@ -2546,13 +2546,36 @@ impl Gen<'_, '_> {
             Op2::Ge => cmp(IntCC::SignedGreaterThanOrEqual),
             _ => None,
         };
-        match cc {
-            Some(cc) => {
+        let rem_mask = if op == Op2::Rem {
+            self.consts
+                .get(&b)
+                .and_then(|w| w.as_small())
+                .map(i64::unsigned_abs)
+                .filter(|d| d.is_power_of_two())
+                .map(|d| (d - 1) as i64)
+        } else {
+            None
+        };
+        match (cc, rem_mask) {
+            (_, Some(mask)) => {
+                // Truncating remainder has the dividend's sign. For negative
+                // x, ((x - 1) mod d) - (d - 1) gives a value in [1-d, 0].
+                // Adding d-1 before masking has the same low bits as x-1.
+                // Both inputs are small, so the bias cannot overflow i64.
+                let sign = self.b.ins().sshr_imm_u(nx, 63);
+                let bias = self.b.ins().band_imm_u(sign, mask);
+                let biased = self.b.ins().iadd(nx, bias);
+                let low = self.b.ins().band_imm_u(biased, mask);
+                let rem = self.b.ins().isub(low, bias);
+                let w = self.small_word(rem);
+                self.give(done, w);
+            }
+            (Some(cc), _) => {
                 let c = self.b.ins().icmp(cc, nx, ny);
                 let w = self.bool_word(c);
                 self.give(done, w);
             }
-            None if op == Op2::Mul => {
+            _ if op == Op2::Mul => {
                 let (n, overflow) = self.b.ins().smul_overflow(nx, ny);
                 let back = self.small(n);
                 let fits = self.b.ins().icmp(IntCC::Equal, back, n);
@@ -2564,7 +2587,7 @@ impl Gen<'_, '_> {
                 let w = self.small_word(n);
                 self.give(done, w);
             }
-            None if op == Op2::Div || op == Op2::Rem => {
+            _ if op == Op2::Div || op == Op2::Rem => {
                 let nz = self.b.ins().icmp_imm_s(IntCC::NotEqual, ny, 0);
                 let do_div = self.b.create_block();
                 self.b.ins().brif(nz, do_div, &[], slow, &[]);
@@ -2588,7 +2611,7 @@ impl Gen<'_, '_> {
                     self.give(done, w);
                 }
             }
-            None => {
+            _ => {
                 let n = if op == Op2::Add {
                     self.b.ins().iadd(nx, ny)
                 } else {
