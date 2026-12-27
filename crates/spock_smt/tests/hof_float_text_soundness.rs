@@ -611,8 +611,7 @@ fn float_to_int_nonconstant_input_agrees_with_z3() {
 "#;
     for solver in solvers() {
         let result =
-            spock_smt::run_smt2_check_sat(solver, script, std::time::Duration::from_secs(3))
-                .unwrap();
+            spock_smt::run_smt2_check_sat(solver, script, ProveOptions::default().timeout).unwrap();
         assert_eq!(result, ["unsat"], "{solver:?}");
     }
 }
