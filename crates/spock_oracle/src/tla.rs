@@ -173,24 +173,37 @@ fn key(checker: &dyn Checker, model: &Model) -> Option<String> {
     if let Some(properties) = &model.properties {
         ("with the properties", properties).hash(&mut hasher);
     }
-    let dir = model.tla.parent()?;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "tla" || e == "cfg"))
-        .collect();
-    files.sort();
-    for file in files {
-        file.hash(&mut hasher);
-        std::fs::read(&file).ok()?.hash(&mut hasher);
-    }
+    hash_modules(model.tla.parent()?, &mut hasher)?;
     for tool in checker.tools() {
         tool.hash(&mut hasher);
         let meta = std::fs::metadata(tool).ok()?;
-        meta.len().hash(&mut hasher);
-        meta.modified().ok()?.hash(&mut hasher);
+        if meta.is_dir() {
+            // A class path directory's timestamp misses edits to existing library modules.
+            hash_modules(tool, &mut hasher)?;
+        } else {
+            meta.len().hash(&mut hasher);
+            meta.modified().ok()?.hash(&mut hasher);
+        }
     }
     Some(format!("{:016x}", hasher.finish()))
+}
+
+/// Hash the modules, configs and Java overrides in a lookup directory. Never use a
+/// partial directory listing as a cache key.
+fn hash_modules(dir: &Path, hasher: &mut impl Hasher) -> Option<()> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        if path.extension().is_some_and(|ext| ext == "tla" || ext == "cfg" || ext == "class") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    for file in files {
+        file.hash(hasher);
+        std::fs::read(file).ok()?.hash(hasher);
+    }
+    Some(())
 }
 
 /// The words that start a statement of a TLC config.
@@ -323,6 +336,24 @@ mod tests {
         fn parse(&self, output: &str) -> Answer {
             crate::tlc::parse(output)
         }
+    }
+
+    #[test]
+    fn editing_a_class_path_module_invalidates_the_answer() {
+        let scratch = Scratch::new("class-path").unwrap();
+        let dir = scratch.path();
+        let library = dir.join("library");
+        std::fs::create_dir(&library).unwrap();
+        let checker = Absent { tool: library.clone() };
+        let model = Model { tla: dir.join("M.tla"), cfg: dir.join("M.cfg"), ..model(true) };
+        std::fs::write(&model.tla, "---- MODULE M ----\nEXTENDS Aux\n====\n").unwrap();
+        std::fs::write(&model.cfg, "SPECIFICATION Spec\n").unwrap();
+        let aux = library.join("Aux.tla");
+        std::fs::write(&aux, "---- MODULE Aux ----\nGood == TRUE \n====\n").unwrap();
+        let first = key(&checker, &model).unwrap();
+        // Overwriting a file leaves its containing directory's modification time unchanged.
+        std::fs::write(&aux, "---- MODULE Aux ----\nGood == FALSE\n====\n").unwrap();
+        assert_ne!(first, key(&checker, &model).unwrap());
     }
 
     #[test]
