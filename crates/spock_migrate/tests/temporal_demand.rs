@@ -95,3 +95,35 @@ fn a_boxed_trigger_guards_only_states_on_the_response_suffix() {
         assert!(matches!(outcome("[](x = 2) ~> (x = 0)", opt), Outcome::TemporalViolated { .. }));
     }
 }
+
+#[test]
+fn a_deferred_trigger_can_wait_for_a_suffix_without_a_response() {
+    // FuzzTLA tlx-028 and irontla-040. Check that the response is still
+    // evaluated in its original scope, including under a temporal binder.
+    for opt in [true, false] {
+        for pred in [
+            "<>P ~> Q",
+            "[]<>P ~> Q",
+            "((x = 1) ~> P) ~> Q",
+            "[](P => <>FALSE) ~> Q",
+            "(P ~> FALSE) ~> Q",
+            r"(\A q \in {1, 2} : <>P ~> Q) ~> Q",
+            r"\A q \in {0, 1} : <>P ~> (x >= q - 1)",
+        ] {
+            assert_eq!(outcome(pred, opt), Outcome::Ok, "{pred}");
+        }
+        for pred in [
+            "P ~> Q",
+            "[]P ~> Q",
+            "<>P ~> (x < 2)",
+            "([]Q /\\ P) ~> Q",
+            "(P ~> FALSE) ~> (x < 2)",
+            r"\A q \in {1, 2} : <>P ~> (x < q)",
+        ] {
+            assert!(matches!(outcome(pred, opt), Outcome::Error { .. }), "{pred}");
+        }
+        for pred in ["<>(x = 2) ~> (x < 2)", "(<>(x = 1) ~> (x = 2)) ~> (x < 2)"] {
+            assert!(matches!(outcome(pred, opt), Outcome::TemporalViolated { .. }), "{pred}");
+        }
+    }
+}

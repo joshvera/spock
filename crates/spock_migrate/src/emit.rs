@@ -2351,6 +2351,44 @@ impl<'a> Emitter<'a> {
         self.known_empty_set(domain) == Some(true)
     }
 
+    // TLC can postpone an eventuality while checking whether its
+    // response already holds. In contrast, it still evaluates P in
+    // P ~> Q and []P ~> Q even if Q holds everywhere.
+    fn deferred_trigger(&self, expr: &Expr, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::Prefix(PrefixOp::Eventually, _) | ExprKind::Infix(InfixOp::LeadsTo, _, _) => {
+                true
+            }
+            ExprKind::Prefix(PrefixOp::Always, body)
+            | ExprKind::Quant { body, .. }
+            | ExprKind::Infix(InfixOp::Implies, _, body) => self.deferred_trigger(body, depth + 1),
+            ExprKind::Ident(n) if self.env.ops.get(n).is_some_and(|op| op.is_temporal) => self
+                .defs
+                .get(n.as_str())
+                .is_some_and(|d| d.params.is_empty() && self.deferred_trigger(&d.body, depth + 1)),
+            _ => false,
+        }
+    }
+
+    // A witness against A ~> Q has A true at some time and Q false
+    // from then on. For state-only Q, every future state atom of A
+    // can be guarded by !Q without changing any such witness.
+    fn emit_trigger(&mut self, trigger: &Expr, response: &Expr, scope: &Scope) -> String {
+        if !matches!(response.kind, ExprKind::Bool(false))
+            && self.deferred_trigger(trigger, 0)
+            && !self.temporal_operand(response)
+            && !self.is_step_pred_expr(response)
+            && !expr_has_temporal_ext(trigger, &self.defs, 0)
+        {
+            let q = self.state_pred_body(response, scope);
+            return self.emit_temporal_arg_in(trigger, &scope.on_suffix(format!("!({q})")));
+        }
+        self.emit_temporal_arg_in(trigger, scope)
+    }
+
     // A counterexample to []G => B or []G ~> B requires G throughout
     // the suffix starting at the trigger. Every future state predicate
     // of B therefore keeps its value on that suffix. Outside it, avoid
@@ -2374,7 +2412,7 @@ impl<'a> Emitter<'a> {
                 if self.temporal_constant(a, tscope) == Some(false) {
                     return "always(fn(st: State) { true })".into();
                 }
-                let lhs = self.emit_temporal_arg_in(a, tscope);
+                let lhs = self.emit_trigger(a, b, tscope);
                 // P ~> FALSE is !<>P. This keeps the temporal verdict and
                 // avoids a new tableau branch for <>FALSE at every nesting.
                 if self.opts.optimize && matches!(b.kind, ExprKind::Bool(false)) {
