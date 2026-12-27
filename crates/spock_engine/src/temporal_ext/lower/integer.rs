@@ -21,6 +21,8 @@ struct Projection {
 #[derive(Debug)]
 struct Axis {
     projection: Projection,
+    /// A second axis on the same declared field can constrain its signed remainder.
+    divisor: Option<i128>,
     lo: i128,
     hi: i128,
     cuts: Vec<i128>,
@@ -33,14 +35,14 @@ pub(in crate::temporal_ext) struct IntegerGuard {
 }
 
 impl IntegerGuard {
-    /// A relation can change truth within a literal interval. Callers
-    /// enumerating independent projection profiles must exclude these.
-    pub(in crate::temporal_ext) fn has_relations(&self) -> bool {
-        self.condition.has_relations()
+    /// Orders between fields and periodic predicates can change truth
+    /// inside an interval with no literal cuts.
+    pub(in crate::temporal_ext) fn interval_partitionable(&self) -> bool {
+        self.axes.iter().all(|a| a.divisor.is_none()) && !self.condition.has_relations()
     }
 
-    /// For guards without relations the lower bound followed by the
-    /// interior cuts represents every profile. Booleans have domain 0..=1.
+    /// For interval predicates the lower bound followed by the cuts
+    /// represents every profile. Booleans have domain 0..=1.
     pub(in crate::temporal_ext) fn axes(
         &self,
     ) -> impl Iterator<Item = (bool, &[u32], i128, i128, &[i128])> {
@@ -51,15 +53,18 @@ impl IntegerGuard {
 
     pub(in crate::temporal_ext) fn holds(&self, value: impl Fn(bool, &[u32]) -> i128) -> bool {
         self.condition.holds(&|id| {
-            let p = &self.axes[id].projection;
-            value(p.post, &p.path)
+            let a = &self.axes[id];
+            let v = value(a.projection.post, &a.projection.path);
+            a.divisor.map_or(v, |d| v % d)
         })
     }
 
     /// All predicates on a letter share the same assignment. Use one
     /// interval per distinct projection, without forming a product.
-    pub(crate) fn compatible<'a>(tests: impl Iterator<Item = (&'a Self, bool)>) -> bool {
+    /// None means the joint constraints are outside this solver's fragment.
+    pub(crate) fn compatible<'a>(tests: impl Iterator<Item = (&'a Self, bool)>) -> Option<bool> {
         let mut fields = HashMap::new();
+        let mut residues = Residues::new();
         let mut domains = Vec::new();
         let mut code = vec![Instruction::Accept, Instruction::Reject];
         let mut start = ACCEPT;
@@ -68,20 +73,42 @@ impl IntegerGuard {
         let mut tests: Vec<_> = tests.collect();
         tests.sort_by_key(|(g, sign)| !g.condition.branches(*sign));
         for (guard, sign) in tests {
-            let axes: Vec<_> = guard
-                .axes
-                .iter()
-                .map(|a| {
-                    *fields.entry(&a.projection).or_insert_with(|| {
-                        let id = domains.len();
-                        domains.push(Domain { lo: a.lo, hi: a.hi, excluded: BTreeSet::new() });
-                        id
-                    })
-                })
-                .collect();
+            let mut axes = Vec::with_capacity(guard.axes.len());
+            for a in &guard.axes {
+                let field = *fields.entry(&a.projection).or_insert_with(|| {
+                    domains.push(Domain { lo: a.lo, hi: a.hi, excluded: BTreeSet::new() });
+                    domains.len() - 1
+                });
+                let Some(divisor) = a.divisor else {
+                    axes.push(field);
+                    continue;
+                };
+                let (d, axis) = *residues.entry(field).or_insert_with(|| {
+                    domains.push(Domain {
+                        lo: 1 - divisor,
+                        hi: divisor - 1,
+                        excluded: BTreeSet::new(),
+                    });
+                    (divisor, domains.len() - 1)
+                });
+                if divisor != d {
+                    return None;
+                }
+                axes.push(axis);
+            }
             start = guard.condition.emit(sign, &axes, start, &mut code);
         }
-        solve(&code, start, &mut domains)
+        // Propagating an order through periodic holes is not equivalent
+        // to ordinary interval propagation. Only disjoint orders are safe.
+        if !residues.is_empty()
+            && code.iter().any(|op| {
+                matches!(op, Instruction::Order { bound, .. } if
+                residues.contains_key(&bound.lower) || residues.contains_key(&bound.upper))
+            })
+        {
+            return None;
+        }
+        Some(solve(&code, start, &mut domains, &residues))
     }
 }
 
@@ -251,6 +278,9 @@ fn emit_relation(
     }
 }
 
+/// Dividend domain index -> (positive divisor, residue domain index).
+type Residues = std::collections::BTreeMap<usize, (i128, usize)>;
+
 struct Domain {
     lo: i128,
     hi: i128,
@@ -281,6 +311,37 @@ impl Domain {
         }
         inserted
     }
+
+    /// Signed remainders increase by one up to a wrap on each side of
+    /// zero. Jump directly to the next allowed residue, even if it lies
+    /// in the next period. Only explicit exclusions can require retries.
+    fn admits_remainder(&self, divisor: i128, residues: &Self) -> bool {
+        let half = |mut x: i128, end: i128, first, last| {
+            let hi = residues.hi.min(last);
+            let next = |from: i128| {
+                let mut r = from.max(residues.lo);
+                while r <= hi && residues.excluded.contains(&r) {
+                    r += 1;
+                }
+                (r <= hi).then_some(r)
+            };
+            let Some(start) = next(first) else { return false };
+            while x <= end {
+                let r = x % divisor;
+                x += next(r).unwrap_or(start + divisor) - r;
+                if x > end {
+                    return false;
+                }
+                if !self.excluded.contains(&x) {
+                    return true;
+                }
+                x += 1;
+            }
+            false
+        };
+        (self.lo < 0 && half(self.lo, self.hi.min(-1), 1 - divisor, 0))
+            || (self.hi >= 0 && half(self.lo.max(0), self.hi, 0, divisor - 1))
+    }
 }
 
 /// Increase each field to the least value allowed by every predecessor.
@@ -288,7 +349,12 @@ impl Domain {
 /// N successive improving rounds imply a cycle containing a strict edge.
 /// A non-strict cycle can still advance across holes in the domains. Reset
 /// the round count at such a jump. Each hole is crossed at most once.
-fn consistent(domains: &[Domain], bounds: &[Bound]) -> bool {
+fn consistent(domains: &[Domain], bounds: &[Bound], residues: &Residues) -> bool {
+    for (&field, &(divisor, axis)) in residues {
+        if !domains[field].admits_remainder(divisor, &domains[axis]) {
+            return false;
+        }
+    }
     if bounds.is_empty() {
         return true;
     }
@@ -328,13 +394,13 @@ fn consistent(domains: &[Domain], bounds: &[Bound]) -> bool {
 
 /// Each branch stores only its continuation and the length of the undo
 /// trail. A single path and its choices take space linear in the syntax.
-fn solve(code: &[Instruction], mut pc: usize, domains: &mut [Domain]) -> bool {
+fn solve(code: &[Instruction], mut pc: usize, domains: &mut [Domain], residues: &Residues) -> bool {
     let mut choices = Vec::new();
     let mut trail = Vec::new();
     let mut bounds = Vec::new();
     loop {
         match code[pc] {
-            Instruction::Accept if consistent(domains, &bounds) => return true,
+            Instruction::Accept if consistent(domains, &bounds, residues) => return true,
             Instruction::Accept | Instruction::Reject => {}
             Instruction::Order { bound, next } => {
                 bounds.push(bound);
@@ -343,7 +409,7 @@ fn solve(code: &[Instruction], mut pc: usize, domains: &mut [Domain]) -> bool {
             }
             // A strict cycle already rules out every continuation. Prune
             // it before trying any unrelated disjunctions.
-            Instruction::Either(..) if !consistent(domains, &bounds) => {}
+            Instruction::Either(..) if !consistent(domains, &bounds, residues) => {}
             Instruction::Either(first, second) => {
                 choices.push((second, trail.len(), bounds.len()));
                 pc = first;
@@ -704,13 +770,23 @@ pub(super) fn step_equality(program: &Program, atom: &Temporal) -> Option<(Vec<u
         .then_some((a.path, accepted & EQ != 0))
 }
 
-fn axis_id(program: &Program, axes: &mut Vec<Axis>, field: &Expr, step: bool) -> Option<usize> {
+fn axis_id(
+    program: &Program,
+    axes: &mut Vec<Axis>,
+    field: &Expr,
+    step: bool,
+    divisor: Option<i128>,
+) -> Option<usize> {
     let (lo, hi) = bounds(program, field)?;
     let projection = projection(field, step)?;
-    Some(axes.iter().position(|a| a.projection == projection).unwrap_or_else(|| {
-        axes.push(Axis { projection, lo, hi, cuts: Vec::new() });
-        axes.len() - 1
-    }))
+    Some(
+        axes.iter()
+            .position(|a| a.projection == projection && a.divisor == divisor)
+            .unwrap_or_else(|| {
+                axes.push(Axis { projection, divisor, lo, hi, cuts: Vec::new() });
+                axes.len() - 1
+            }),
+    )
 }
 
 /// On each side of zero, truncating remainder advances by one before
@@ -735,54 +811,8 @@ fn remainder_orders(lo: i128, hi: i128, divisor: i128, k: i128) -> u64 {
     orders
 }
 
-/// Admit a single total state comparison of a field remainder and a
-/// literal. A positive divisor rules out both division by zero and the
-/// signed overflow case MIN % -1.
-fn remainder_comparison(program: &Program, atom: &Temporal) -> Option<(u64, u64)> {
-    if properties::level_opt(atom) != Some(Level::State) {
-        return None;
-    }
-    let mut possible = None;
-    let accepted = formula::<u64>(program, atom, &mut |leaf| {
-        let Leaf::Comparison(op, x, y) = leaf else { return None };
-        if possible.is_some() {
-            return None;
-        }
-        let (field, d, k, mask) = match (&x.kind, &y.kind) {
-            (ExprKind::Binary(BinOp::Rem, field, d), _) => (field, d, y, (LT, EQ, GT)),
-            (_, ExprKind::Binary(BinOp::Rem, field, d)) => (field, d, x, (GT, EQ, LT)),
-            _ => return None,
-        };
-        projection(field, false)?;
-        let divisor = literal(program, d)?;
-        if divisor <= 0 {
-            return None;
-        }
-        let (lo, hi) = bounds(program, field)?;
-        possible = Some(remainder_orders(lo, hi, divisor, literal(program, k)?));
-        compare(op, mask)
-    })?;
-    Some((possible?, accepted))
-}
-
-/// Both polarities have witnesses. This only certifies an isolated
-/// atom; a second guard can constrain the very same dividend.
-pub(super) fn variable_remainder(program: &Program, atom: &Temporal) -> bool {
-    remainder_comparison(program, atom)
-        .is_some_and(|(possible, accepted)| possible & accepted != 0 && possible & !accepted != 0)
-}
-
 /// Analyze total projections and integer literals without enumerating State.
 pub(super) fn integer_comparison(program: &Program, atom: &Temporal) -> Option<IntegerComparison> {
-    projection_comparison(program, atom).or_else(|| {
-        let (possible, accepted) = remainder_comparison(program, atom)?;
-        let matching = possible & accepted;
-        (matching == 0 || matching == possible)
-            .then_some(IntegerComparison::Constant(matching != 0))
-    })
-}
-
-fn projection_comparison(program: &Program, atom: &Temporal) -> Option<IntegerComparison> {
     if let Some((x, y, accepted)) = pair_orders(program, atom) {
         let possible = orders(program, x, y).unwrap_or(LT | EQ | GT);
         let matching = accepted & possible;
@@ -830,13 +860,22 @@ fn projection_comparison(program: &Program, atom: &Temporal) -> Option<IntegerCo
                     if step {
                         return None;
                     }
-                    let left = axis_id(program, &mut axes, x, false)?;
-                    let right = axis_id(program, &mut axes, y, false)?;
+                    let left = axis_id(program, &mut axes, x, false, None)?;
+                    let right = axis_id(program, &mut axes, y, false, None)?;
                     return Some(Condition::Relation { left, right, orders });
                 }
             },
         };
-        let axis = axis_id(program, &mut axes, field, step)?;
+        if let ExprKind::Binary(BinOp::Rem, base, d) = &field.kind {
+            // Positive literals exclude both division by zero and MIN % -1.
+            let divisor = literal(program, d)?;
+            if step || divisor <= 0 {
+                return None;
+            }
+            let axis = axis_id(program, &mut axes, base, false, Some(divisor))?;
+            return Some(Condition::Test { axis, k, orders: accepted });
+        }
+        let axis = axis_id(program, &mut axes, field, step, None)?;
         let (lo, hi) = (axes[axis].lo, axes[axis].hi);
         // Emit only real changes in truth. Adjacent literals may share a cut.
         let cuts = &mut axes[axis].cuts;
@@ -859,7 +898,10 @@ fn projection_comparison(program: &Program, atom: &Temporal) -> Option<IntegerCo
         Condition::Constant(v) => return Some(IntegerComparison::Constant(*v)),
         Condition::Test { axis, k, orders } => {
             let a = &guard.axes[*axis];
-            let possible = possible_orders(a.lo, a.hi, *k, *k);
+            let possible = match a.divisor {
+                Some(d) => remainder_orders(a.lo, a.hi, d, *k),
+                None => possible_orders(a.lo, a.hi, *k, *k),
+            };
             if possible & orders == 0 {
                 return Some(IntegerComparison::Constant(false));
             }
@@ -871,7 +913,7 @@ fn projection_comparison(program: &Program, atom: &Temporal) -> Option<IntegerCo
             // A single guard may have no admissible valuation or no admissible
             // counterexample. Both must be classified before labels are joined.
             for sign in [true, false] {
-                if !IntegerGuard::compatible(std::iter::once((&guard, sign))) {
+                if !IntegerGuard::compatible(std::iter::once((&guard, sign)))? {
                     return Some(IntegerComparison::Constant(!sign));
                 }
             }

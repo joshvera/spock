@@ -337,10 +337,21 @@ pub(crate) fn check_ltl(
 
     let mut aut_f = Automaton::new(&ltl_f);
     let mut aut_g = Automaton::new(&ltl_g);
-    let integer: Vec<_> = planner.states.iter().map(|(p, _)| checks.integer.get(&p.f)).collect();
-    prune_infeasible_labels(&mut aut_f, &tables, &integer);
-    prune_infeasible_labels(&mut aut_g, &tables, &integer);
-    let classifier = Classifier { checks, planner: &planner, tables: &tables, steps: &step_tables };
+    // Exact finite tables already correlate all state predicates. Reserve
+    // the symbolic joint solver for guards with no such table.
+    let integer: Vec<_> = planner
+        .states
+        .iter()
+        .zip(&tables)
+        .map(|((p, _), table)| if table.is_none() { checks.integer.get(&p.f) } else { None })
+        .collect();
+    let classifier = Classifier {
+        checks,
+        planner: &planner,
+        tables: &tables,
+        steps: &step_tables,
+        integer: &integer,
+    };
     let live_f = classifier.continuations(&mut aut_f, &states, view, ctx)?;
     let live_g = classifier.continuations(&mut aut_g, &states, view, ctx)?;
 
@@ -511,6 +522,7 @@ struct Classifier<'a> {
     planner: &'a Planner,
     tables: &'a [Option<Vec<bool>>],
     steps: &'a [StepTable],
+    integer: &'a [Option<&'a IntegerGuard>],
 }
 
 impl Classifier<'_> {
@@ -523,26 +535,19 @@ impl Classifier<'_> {
     ) -> Result<Continuations, Error> {
         let state_tables = self.tables;
         let step_tables = self.steps;
+        let joint = prune_infeasible_labels(aut, state_tables, self.integer);
         if !aut.labels.iter().flatten().any(|l| l.atom.step) {
-            // A state-only suffix chooses an independent valuation on each
-            // letter. The tables and joint solver have already ruled out
-            // impossible rows. Hidden-only tables share no visible fields.
-            let complete = aut.labels.iter().zip(&aut.next).all(|(label, next)| {
-                if next.is_empty() {
-                    return true;
-                }
-                let mut visible = label.iter().filter_map(|l| {
-                    let i = l.atom.pred as usize;
-                    self.tables[i].is_none().then(|| self.planner.states[i].0.f)
+            // Each state-only letter can choose its own witness. Unsupported
+            // joint constraints keep the overapproximation, even when every
+            // guard in isolation has witnesses of both polarities.
+            let complete = joint
+                && aut.labels.iter().zip(&aut.next).all(|(label, next)| {
+                    next.is_empty()
+                        || label.iter().all(|l| {
+                            let i = l.atom.pred as usize;
+                            self.tables[i].is_some() || self.integer[i].is_some()
+                        })
                 });
-                let Some(first) = visible.next() else {
-                    return true;
-                };
-                if self.checks.remainder.contains(&first) {
-                    return visible.next().is_none();
-                }
-                std::iter::once(first).chain(visible).all(|f| self.checks.integer.contains_key(&f))
-            });
             let live = automata::live_states(aut);
             return Ok(if complete {
                 Continuations::Control(live)
@@ -692,32 +697,43 @@ fn product(
 /// Each label is a conjunction at one instant. All its state literals must
 /// admit the same (hidden assignment, State) row. A label with no witness
 /// cannot reach an accepting cycle, even via a successor with a witness.
+/// Return false if joint integer feasibility could not be decided.
 fn prune_infeasible_labels(
     aut: &mut Automaton,
     tables: &[Option<Vec<bool>>],
     integer: &[Option<&IntegerGuard>],
-) {
+) -> bool {
     let example = tables.iter().flatten().next();
+    let mut complete = true;
     for (label, next) in aut.labels.iter().zip(&mut aut.next) {
+        if next.is_empty() {
+            continue;
+        }
+        if let Some(example) = example {
+            let constraints = label.iter().filter(|l| !l.atom.step).filter_map(|l| {
+                tables[l.atom.pred as usize].as_ref().map(|values| (values, l.positive))
+            });
+            if constraints.clone().nth(1).is_some()
+                && !(0..example.len())
+                    .any(|i| constraints.clone().all(|(values, positive)| values[i] == positive))
+            {
+                next.clear();
+                continue;
+            }
+        }
         let guards = label
             .iter()
             .filter(|l| !l.atom.step)
             .filter_map(|l| integer[l.atom.pred as usize].map(|g| (g, l.positive)));
-        if guards.clone().nth(1).is_some() && !IntegerGuard::compatible(guards) {
-            next.clear();
-            continue;
-        }
-        let Some(example) = example else { continue };
-        let constraints = label.iter().filter(|l| !l.atom.step).filter_map(|l| {
-            tables[l.atom.pred as usize].as_ref().map(|values| (values, l.positive))
-        });
-        if constraints.clone().nth(1).is_some()
-            && !(0..example.len())
-                .any(|i| constraints.clone().all(|(values, positive)| values[i] == positive))
-        {
-            next.clear();
+        if guards.clone().nth(1).is_some() {
+            match IntegerGuard::compatible(guards) {
+                Some(false) => next.clear(),
+                Some(true) => {}
+                None => complete = false,
+            }
         }
     }
+    complete
 }
 
 fn fold_const_atoms(ltl: &Ltl, consts: &HashMap<Atom, bool>) -> Ltl {

@@ -129,7 +129,7 @@ impl Classifier<'_> {
                 self.checks.integer.get(&self.planner.states[i].0.f)
             };
             let Some(guard) = guard else { return Ok(None) };
-            if guard.has_relations() {
+            if !guard.interval_partitionable() {
                 return Ok(None);
             }
             for (_, path, _, _, cuts) in guard.axes() {

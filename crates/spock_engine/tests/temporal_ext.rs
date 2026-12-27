@@ -2954,7 +2954,9 @@ fn guarantees_requires_evidence_for_both_prefix_verdicts() {
     for model in ["ok", "unfair"] {
         assert_eq!(run_both_backends(src, model).outcome, Outcome::Ok);
     }
-    for model in ["need_f", "need_g", "joint"] {
+    assert!(matches!(run_both_backends(src, "joint").outcome,
+        Outcome::TemporalViolated { ending: Ending::Prefix, ref trace, .. } if trace.len() == 1));
+    for model in ["need_f", "need_g"] {
         assert!(
             matches!(run_both_backends(src, model).outcome, Outcome::Error { ref message, .. }
             if message.contains("inconclusive")),
@@ -2963,6 +2965,73 @@ fn guarantees_requires_evidence_for_both_prefix_verdicts() {
     }
     assert!(matches!(run_both_backends(src, "fail").outcome,
         Outcome::TemporalViolated { ending: Ending::Prefix, ref trace, .. } if trace.len() == 2));
+}
+
+#[test]
+fn remainder_guards_share_the_dividend_across_literals() {
+    // The only negative candidates for -4 are -9 and -4, both excluded.
+    // The witness for the signed interval and both holes is -6.
+    let src = r#"
+        struct State { x: Int, n: Nat, y: Int }
+        impl State {
+            action init() -> State { Self { x: 0, n: 0, y: 0 } }
+            action next(self) -> State { self }
+        }
+        fn env() -> Temporal { always(fn(s: State) { true }) }
+        fn negative() -> Temporal {
+            guarantees(env(), always(fn(s: State) { s.x > -12 && s.x != -9 }) &&
+                eventually(fn(s: State) { -4 == s.x % 5 && s.x != -4 }))
+        }
+        fn witness() -> Temporal {
+            guarantees(env(), always(fn(s: State) { s.x > -7 && s.x != -1 && s.x % 5 > -2 }) &&
+                eventually(fn(s: State) { s.x % 5 <= 0 && s.x % 5 != 0 }))
+        }
+        fn independent() -> Temporal {
+            guarantees(env(), eventually(fn(s: State) {
+                (s.x % 5 == 3 || s.x % 5 == -2) && s.x < 0 && s.n < s.y
+            }))
+        }
+        fn empty() -> Temporal {
+            guarantees(fn(s: State) { s.x > -2 && s.x < 2 } &&
+                fn(s: State) { s.x % 5 == 2 }, fn(s: State) { false })
+        }
+        fn high() -> Temporal {
+            guarantees(env(), eventually(fn(s: State) { s.n >= 9223372036854775806 && s.n % 5 == 3 }))
+        }
+        fn low() -> Temporal {
+            guarantees(env(), eventually(fn(s: State) { s.x < -9223372036854775807 && s.x % 5 == -3 }))
+        }
+        fn mixed() -> Temporal {
+            guarantees(env(), always(fn(s: State) { s.x % 2 == 0 }) &&
+                eventually(fn(s: State) { s.x % 4 == 1 }))
+        }
+        fn linked() -> Temporal {
+            guarantees(env(), always(fn(s: State) { s.x == s.y }) &&
+                eventually(fn(s: State) { s.x % 2 == 1 && s.y == 0 }))
+        }
+        model good { init=State::init; next=State::next; properties=[witness,independent,empty,low]; }
+        model holes { ..good; properties=[negative]; }
+        model capped { ..good; properties=[high]; }
+        model periods { ..good; properties=[mixed]; }
+        model relation { ..good; properties=[linked]; }
+    "#;
+    assert_eq!(run_both_backends(src, "good").outcome, Outcome::Ok);
+    for model in ["holes", "capped"] {
+        assert!(
+            matches!(
+                run_both_backends(src, model).outcome,
+                Outcome::TemporalViolated { ending: Ending::Prefix, .. }
+            ),
+            "{model}"
+        );
+    }
+    for model in ["periods", "relation"] {
+        assert!(
+            matches!(run_both_backends(src, model).outcome,
+            Outcome::Error { ref message, .. } if message.contains("inconclusive")),
+            "{model}"
+        );
+    }
 }
 
 #[test]
