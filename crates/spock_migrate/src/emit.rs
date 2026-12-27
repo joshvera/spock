@@ -8836,8 +8836,15 @@ impl<'a> Emitter<'a> {
                         || matches!(args[0].kind, ExprKind::FuncLit { .. })
                     {
                         let f = self.emit_expr(&args[0], scope, None);
+                        // An empty function is the empty sequence even when
+                        // its inferred keys are tuples. No nonempty function
+                        // with such keys can have the domain 1..n.
+                        let domain = match ty {
+                            Some(Ty::Map(key, _)) if matches!(*key, Ty::Tuple(_)) => "_n == 0",
+                            _ => "_f.keys() == (1..=_n)",
+                        };
                         return format!(
-                            "({{ let _f = {f}; choose _n in {{_f.len()}} {{ _f.keys() == (1..=_n) }} }})"
+                            "({{ let _f = {f}; choose _n in {{_f.len()}} {{ {domain} }} }})"
                         );
                     }
                     let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));

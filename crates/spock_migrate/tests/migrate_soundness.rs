@@ -118,6 +118,26 @@ Inv == x = 0 \/ (PRED)
         };
         assert_eq!(check("IsFiniteSet(s) /\\ Cardinality(s) = 2", cfg), Outcome::Ok);
         assert_eq!(check(r"Len([i \in {1,2} |-> i]) = 2", cfg), Outcome::Ok);
+        // sTLA+ KeptEmpty210 uses a state variable with an empty tuple domain.
+        for (lo, ok) in [(2, true), (1, false)] {
+            let src = format!(
+                r"---- MODULE TupleDomain ----
+EXTENDS Integers, Sequences
+VARIABLES n, v
+Init == n = 0 /\ v = <<>>
+Next == n' = 1 - n /\ v' = [a \in {lo}..1, b \in 1..2 |-> n]
+Inv == Len(v) = 0
+===="
+            );
+            let m = migrate_str(&src, Some(cfg), &options).unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{}", m.code);
+            let outcome = check_migrated("tuple_domain.spock", &m.code).outcome;
+            if ok {
+                assert_eq!(outcome, Outcome::Ok);
+            } else {
+                assert!(matches!(outcome, Outcome::Error { .. }));
+            }
+        }
         assert!(matches!(check(r"Len([i \in {1,3} |-> i]) = 2", cfg), Outcome::Error { .. }));
         assert_eq!(check(r"Len(<<>>) = 0 /\ Cardinality({}) = 0", cfg), Outcome::Ok);
         assert_eq!(check(r"Cardinality([Nat -> {}]) = 0", cfg), Outcome::Ok);
