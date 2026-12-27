@@ -109,6 +109,9 @@ struct Scope {
     /// Temporally-quantified variables (`exists_var` / `forall_var`) in scope:
     /// TLA+ name -> Spock local name. Inside step predicates (`in_step_prop`), `x'` -> `after(sp)`.
     temporal_vars: HashMap<String, String>,
+    /// A necessary condition on every state of the suffix being checked.
+    /// Used only for future temporal state predicates, never binder domains.
+    suffix_guard: Option<String>,
     /// Current `@` replacement inside `EXCEPT`.
     at_expr: Option<String>,
     /// Type of `@` inside `EXCEPT` (so `@[2]` on a Tuple emits `.1`!).
@@ -118,6 +121,22 @@ struct Scope {
 }
 
 impl Scope {
+    fn on_suffix(&self, condition: String) -> Self {
+        let mut inner = self.clone();
+        inner.suffix_guard = Some(match &self.suffix_guard {
+            Some(outer) if outer != &condition => format!("({outer}) && ({condition})"),
+            _ => condition,
+        });
+        inner
+    }
+
+    fn guard_predicate(&self, body: String) -> String {
+        match &self.suffix_guard {
+            Some(g) => format!("({g}) && ({body})"),
+            None => body,
+        }
+    }
+
     fn new(in_state_method: bool) -> Self {
         Self {
             in_state_method,
@@ -126,6 +145,7 @@ impl Scope {
             local_tys: HashMap::new(),
             primed_locals: HashMap::new(),
             temporal_vars: HashMap::new(),
+            suffix_guard: None,
             at_expr: None,
             at_ty: None,
             destructured_fields: HashMap::new(),
@@ -2331,6 +2351,22 @@ impl<'a> Emitter<'a> {
         self.known_empty_set(domain) == Some(true)
     }
 
+    // A counterexample to []G => B or []G ~> B requires G throughout
+    // the suffix starting at the trigger. Every future state predicate
+    // of B therefore keeps its value on that suffix. Outside it, avoid
+    // evaluating partial predicates. A plain G ~> B has no such guard.
+    fn emit_response(&mut self, trigger: &Expr, response: &Expr, scope: &Scope) -> String {
+        if let ExprKind::Prefix(PrefixOp::Always, g) = &trigger.kind
+            && !self.temporal_operand(g)
+            && !self.is_step_pred_expr(g)
+            && !expr_has_temporal_ext(response, &self.defs, 0)
+        {
+            let guard = self.state_pred_body(g, scope);
+            return self.emit_temporal_arg_in(response, &scope.on_suffix(guard));
+        }
+        self.emit_temporal_arg_in(response, scope)
+    }
+
     fn emit_temporal_expr_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
         match &expr.kind {
             ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
@@ -2344,7 +2380,7 @@ impl<'a> Emitter<'a> {
                 if self.opts.optimize && matches!(b.kind, ExprKind::Bool(false)) {
                     return format!("(!eventually({lhs}))");
                 }
-                let rhs = self.emit_temporal_arg_in(b, tscope);
+                let rhs = self.emit_response(a, b, tscope);
                 format!("leads_to({lhs}, {rhs})")
             }
             ExprKind::Infix(InfixOp::Guarantees, a, b) => self.emit_while_plus(a, b, tscope, None),
@@ -2390,11 +2426,7 @@ impl<'a> Emitter<'a> {
             ExprKind::If { cond, then_br, else_br } => {
                 let c_pos = self.emit_state_pred_arg_in(cond, tscope);
                 let c_neg = if c_pos.starts_with("fn(st: State) {") {
-                    let mut scope = tscope.clone();
-                    scope.in_state_method = true;
-                    scope.in_step_prop = false;
-                    let body =
-                        self.emit_expr(cond, &scope, Some(&Ty::Bool)).replace("self.", "st.");
+                    let body = tscope.guard_predicate(self.state_pred_body(cond, tscope));
                     format!("fn(st: State) {{ !({body}) }}")
                 } else {
                     format!("!{c_pos}")
@@ -2492,7 +2524,7 @@ impl<'a> Emitter<'a> {
                     return "fn(st: State) { true }".into();
                 }
                 let la = self.emit_temporal_arg_in(a, tscope);
-                let lb = self.emit_temporal_arg_in(b, tscope);
+                let lb = self.emit_response(a, b, tscope);
                 let la = if matches!(a.kind, ExprKind::Infix(InfixOp::Implies, _, _)) {
                     format!("({la})")
                 } else {
@@ -3224,7 +3256,8 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_state_pred_arg_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
-        if tscope.locals.is_empty()
+        if tscope.suffix_guard.is_none()
+            && tscope.locals.is_empty()
             && let ExprKind::Ident(n) = &expr.kind
             && self.spec.init_op.as_deref() != Some(n.as_str())
             && !n.ends_with("_Init")
@@ -3237,6 +3270,11 @@ impl<'a> Emitter<'a> {
         {
             return format!("State::{sp}");
         }
+        let body = tscope.guard_predicate(self.state_pred_body(expr, tscope));
+        format!("fn(st: State) {{ {body} }}")
+    }
+
+    fn state_pred_body(&mut self, expr: &Expr, tscope: &Scope) -> String {
         let target = if let ExprKind::Ident(n) = &expr.kind
             && (self.spec.init_op.as_deref() == Some(n.as_str()) || n.ends_with("_Init"))
             && let Some(&d) = self.defs.get(n.as_str())
@@ -3249,8 +3287,7 @@ impl<'a> Emitter<'a> {
         scope.in_state_method = true;
         scope.in_step_prop = false;
         let body = self.emit_expr(target, &scope, Some(&Ty::Bool));
-        let replaced = body.replace("self.", "st.");
-        format!("fn(st: State) {{ {replaced} }}")
+        body.replace("self.", "st.")
     }
 
     fn emit_init_action(&mut self, def: &OpDef, out: &mut String) {

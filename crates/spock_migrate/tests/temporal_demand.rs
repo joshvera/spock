@@ -66,3 +66,32 @@ fn constant_guards_short_circuit_only_the_unneeded_operand() {
         }
     }
 }
+
+#[test]
+fn a_boxed_trigger_guards_only_states_on_the_response_suffix() {
+    // FuzzTLA irontla-040 and manyan-017. In the third case, x = 2
+    // eventually holds forever. P would fail on the earlier states.
+    for opt in [true, false] {
+        for pred in [
+            "[](x > 5) ~> P",
+            "[](x > 5) => <>P",
+            r"[](x = 2) ~> [](x = 2 \/ P)",
+            "TRUE ~> ([](x > 5) ~> P)",
+            "[](x > 5) ~> (IF P THEN []P ELSE <>P)",
+            r"\A q \in {1, 2} : [](x = q) ~> [](x = q \/ P)",
+        ] {
+            assert_eq!(outcome(pred, opt), Outcome::Ok, "{pred}");
+        }
+        for pred in [
+            r"[](x = 0) ~> [](x = 2 \/ P)",
+            "[](x = 1) => <>P",
+            "[](x = 2) ~> P",
+            r"(x = 0) ~> (x = 1 /\ P)",
+            "(x > 5) ~> P",
+            "<>(x > 5) ~> P",
+        ] {
+            assert!(matches!(outcome(pred, opt), Outcome::Error { .. }), "{pred}");
+        }
+        assert!(matches!(outcome("[](x = 2) ~> (x = 0)", opt), Outcome::TemporalViolated { .. }));
+    }
+}
