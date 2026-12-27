@@ -1092,7 +1092,6 @@ fn op1(heap: &mut Heap, op: Op1, a: Word) -> Result<Word> {
 }
 
 fn op2(heap: &mut Heap, op: Op2, a: Word, b: Word) -> Result<Word> {
-    let arith = |heap: &mut Heap, op| heap.arith(op, a, b);
     Ok(match op {
         Op2::Eq => Word::bool(a == b),
         Op2::Ne => Word::bool(a != b),
@@ -1100,11 +1099,11 @@ fn op2(heap: &mut Heap, op: Op2, a: Word, b: Word) -> Result<Word> {
         Op2::Le => Word::bool(heap.as_int(a) <= heap.as_int(b)),
         Op2::Gt => Word::bool(heap.as_int(a) > heap.as_int(b)),
         Op2::Ge => Word::bool(heap.as_int(a) >= heap.as_int(b)),
-        Op2::Add => arith(heap, Arith::Add)?,
-        Op2::Sub => arith(heap, Arith::Sub)?,
-        Op2::Mul => arith(heap, Arith::Mul)?,
-        Op2::Div => arith(heap, Arith::Div)?,
-        Op2::Rem => arith(heap, Arith::Rem)?,
+        Op2::Add => heap.arith(Arith::Add, a, b)?,
+        Op2::Sub => heap.arith(Arith::Sub, a, b)?,
+        Op2::Mul => heap.arith(Arith::Mul, a, b)?,
+        Op2::Div => heap.arith(Arith::Div, a, b)?,
+        Op2::Rem => heap.arith(Arith::Rem, a, b)?,
         Op2::Union => heap.set_op(SetOp::Union, a, b),
         Op2::Intersect => heap.set_op(SetOp::Intersect, a, b),
         Op2::Diff => heap.set_op(SetOp::Diff, a, b),

@@ -267,6 +267,9 @@ impl<'s> Heap<'s> {
 
     /// `a op b`: overflow and division by zero are errors, and `/` and `%` round toward
     /// zero, as in Rust.
+    // Each VM opcode supplies a known operation. Specialize here so the
+    // interpreter does not dispatch a second time for every integer op.
+    #[inline(always)]
     pub fn arith(&mut self, op: Arith, a: Word, b: Word) -> Result<Word> {
         let (x, y) = (self.as_int(a), self.as_int(b));
         if matches!(op, Arith::Div | Arith::Rem) && y == 0 {
