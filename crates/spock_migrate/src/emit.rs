@@ -2211,6 +2211,72 @@ impl<'a> Emitter<'a> {
         self.emit_temporal_expr_in(expr, &Scope::new(false))
     }
 
+    /// A subformula can use a temporal operator indirectly, e.g. ~Waiting
+    /// where Waiting names a box. Treating it as a state predicate would
+    /// call an ordinary State method instead of expanding the formula.
+    fn temporal_operand(&self, expr: &Expr) -> bool {
+        if expr_has_temporal(expr) {
+            return true;
+        }
+        let mut refs = HashSet::new();
+        free_idents(expr, &mut refs);
+        refs.iter().any(|n| self.env.ops.get(n).is_some_and(|op| op.is_temporal || op.is_step_prop))
+    }
+
+    /// Recognize a conservative safety fragment, following named temporal
+    /// definitions. On uncertainty keep the implication, including for
+    /// negated boxes and for temporal names hidden inside other operators.
+    fn box_safety(&self, expr: &Expr, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        let safe = |e: &Expr| self.box_safety(e, depth + 1);
+        match &expr.kind {
+            ExprKind::Ident(n) if self.env.ops.get(n).is_some_and(|op| op.is_step_prop) => true,
+            ExprKind::Ident(n) if self.env.ops.get(n).is_some_and(|op| op.is_temporal) => {
+                self.defs.get(n.as_str()).is_some_and(|d| d.params.is_empty() && safe(&d.body))
+            }
+            ExprKind::Prefix(PrefixOp::Always, p) => safe(p),
+            ExprKind::ConjList(ps) => ps.iter().all(safe),
+            ExprKind::Infix(InfixOp::And, p, q) => safe(p) && safe(q),
+            ExprKind::Stutter { .. } => true,
+            _ => !self.temporal_operand(expr),
+        }
+    }
+
+    /// Specifying Systems §16.2.4 requires the prefix test and implication
+    /// on the actual behavior. A safety consequent makes the latter redundant
+    /// (tlaWhilePlus_of_safety). Each conjunct can be universally quantified
+    /// separately, keeping guarantees at the root of the quantified body.
+    fn emit_while_plus(
+        &mut self,
+        a: &Expr,
+        b: &Expr,
+        tscope: &Scope,
+        universal: Option<&str>,
+    ) -> String {
+        let bind = |body: String| match universal {
+            Some(vars) => format!("forall_var {vars} {{ {body} }}"),
+            None => body,
+        };
+        let lhs = self.emit_temporal_arg_in(a, tscope);
+        let rhs = self.emit_temporal_arg_in(b, tscope);
+        let prefix = bind(format!("guarantees({lhs}, {rhs})"));
+        if expr_has_temporal_ext(a, &self.defs, 0) || expr_has_temporal_ext(b, &self.defs, 0) {
+            // The checker rejects nested extended operators. Avoid
+            // duplicating both operands recursively during emission.
+            self.unsupported_errors.push(
+                "nested guarantees or temporal quantifiers inside -+-> are unsupported".into(),
+            );
+            return prefix;
+        }
+        if self.box_safety(b, 0) {
+            return prefix;
+        }
+        let implication = bind(format!("(({lhs}) ==> ({rhs}))"));
+        format!("({prefix} && {implication})")
+    }
+
     fn emit_temporal_expr_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
         match &expr.kind {
             ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
@@ -2218,11 +2284,7 @@ impl<'a> Emitter<'a> {
                 let rhs = self.emit_state_pred_arg_in(b, tscope);
                 format!("leads_to({lhs}, {rhs})")
             }
-            ExprKind::Infix(InfixOp::Guarantees, a, b) => {
-                let lhs = self.emit_temporal_arg_in(a, tscope);
-                let rhs = self.emit_temporal_arg_in(b, tscope);
-                format!("guarantees({lhs}, {rhs})")
-            }
+            ExprKind::Infix(InfixOp::Guarantees, a, b) => self.emit_while_plus(a, b, tscope, None),
             ExprKind::TemporalQuant { kind, vars, body } => {
                 self.emit_temporal_quant(*kind, vars, body, expr.span, tscope)
             }
@@ -2490,8 +2552,14 @@ impl<'a> Emitter<'a> {
         }
 
         let stripped = self.strip_redundant_temporal_guards(kind, body, &bound_domains);
+        let vars = binders.join(", ");
+        if kind == QuantKind::Forall
+            && let ExprKind::Infix(InfixOp::Guarantees, a, b) = &stripped.kind
+        {
+            return self.emit_while_plus(a, b, &inner_scope, Some(&vars));
+        }
         let inner = self.emit_temporal_arg_in(&stripped, &inner_scope);
-        format!("{kw} {} {{ {inner} }}", binders.join(", "))
+        format!("{kw} {vars} {{ {inner} }}")
     }
 
     /// Find an explicit constant finite set domain `v \in S` (or `v' \in S`) for temporal var `v`
@@ -3077,7 +3145,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Ident(n) if self.env.ops.get(n).is_some_and(|s| s.is_temporal) => {
                 self.emit_temporal_expr_in(expr, tscope)
             }
-            _ if expr_has_temporal(expr) => self.emit_temporal_expr_in(expr, tscope),
+            _ if self.temporal_operand(expr) => self.emit_temporal_expr_in(expr, tscope),
             _ => self.emit_state_pred_arg_in(expr, tscope),
         }
     }

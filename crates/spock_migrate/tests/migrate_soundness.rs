@@ -271,3 +271,61 @@ INVARIANT TypeOK
     assert_eq!(report.outcome, Outcome::Ok, "unexpected outcome: {:?}", report.outcome);
     assert_eq!(report.distinct, 3);
 }
+
+#[test]
+fn while_plus_requires_progress_on_the_actual_behavior() {
+    // Every finite false prefix can be extended to satisfy <>x, but Next
+    // keeps x false. Specifying Systems §16.2.4 also requires E => M.
+    let tla = r#"
+---- MODULE NoProgress ----
+VARIABLE x
+TypeOK == x \in BOOLEAN
+Init == x = FALSE
+Next == x' = x
+Spec == Init /\ [][Next]_x
+Waiting == [](x = FALSE)
+Progress == <>(x = TRUE)
+Contract == Waiting -+-> Progress
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nPROPERTY Contract\n";
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrated = migrate_str(tla, Some(cfg), &options).unwrap();
+        assert!(migrated.typecheck_errors.is_empty(), "{:?}", migrated.typecheck_errors);
+        let report = check_migrated("no_progress.spock", &migrated.code);
+        assert!(
+            matches!(report.outcome, Outcome::TemporalViolated { .. }),
+            "{:?}\n{}",
+            report.outcome,
+            migrated.code
+        );
+        let negated = tla.replace("Waiting -+-> Progress", "Waiting -+-> ~Waiting");
+        let migrated = migrate_str(&negated, Some(cfg), &options).unwrap();
+        assert!(
+            matches!(
+                check_migrated("negated.spock", &migrated.code).outcome,
+                Outcome::TemporalViolated { .. }
+            ),
+            "{}",
+            migrated.code
+        );
+        let quantified = tla.replace(
+            "Waiting -+-> Progress",
+            r"\AA h : (h \in BOOLEAN /\ [](h' \in BOOLEAN)) => ([](h = FALSE) -+-> Progress)",
+        );
+        let migrated = migrate_str(&quantified, Some(cfg), &options).unwrap();
+        let report = check_migrated("quantified.spock", &migrated.code);
+        assert!(
+            matches!(report.outcome, Outcome::TemporalViolated { .. }),
+            "{:?}\n{}",
+            report.outcome,
+            migrated.code
+        );
+        // If Waiting is false the implication is vacuous. Requiring
+        // Progress unconditionally would now give a false violation.
+        let absent = tla.replace("Waiting == [](x = FALSE)", "Waiting == [](x = TRUE)");
+        let migrated = migrate_str(&absent, Some(cfg), &options).unwrap();
+        assert_eq!(check_migrated("absent.spock", &migrated.code).outcome, Outcome::Ok);
+    }
+}
