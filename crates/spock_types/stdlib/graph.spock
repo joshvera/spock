@@ -1,0 +1,37 @@
+// Directed graphs. Paths in closure have positive length.
+fn reachable<T>(edges: Set<(T, T)>, from: T) -> Set<T> {
+    edges.reachable(from)
+}
+
+fn acyclic<T>(edges: Set<(T, T)>) -> Bool {
+    let paths = edges.closure();
+    all p in paths {
+        p.0 != p.1
+    }
+}
+
+fn connected<T>(nodes: Set<T>, edges: Set<(T, T)>) -> Bool {
+    let paths = edges.closure();
+    all x in nodes,
+    y in nodes {
+        x == y || (x, y) in paths
+    }
+}
+
+fn component<T>(nodes: Set<T>, edges: Set<(T, T)>, x: T) -> Set<T> {
+    let paths = edges.closure();
+    {y for y in nodes if y == x || ((x, y) in paths && (y, x) in paths)}
+}
+
+fn distance<T>(edges: Set<(T, T)>, seen: Set<T>, target: T, hops: Int) -> Option<Int> {
+    if target in seen {
+        Some(hops)
+    } else {
+        let next = seen | {p.1 for p in edges if p.0 in seen};
+        if next == seen { None } else { distance(edges, next, target, hops + 1) }
+    }
+}
+
+fn shortest_path<T>(edges: Set<(T, T)>, from: T, to: T) -> Option<Int> {
+    distance(edges, {from}, to, 0)
+}

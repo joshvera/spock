@@ -15,6 +15,13 @@ use crate::ast::ModulePath;
 pub trait Files {
     fn read(&self, path: &str) -> Result<String, String>;
 
+    /// Probe a module with an embedded fallback after resolving its identity.
+    /// In-memory readers can identify every path, even when the source is absent.
+    /// Readers whose identity already establishes existence propagate read errors.
+    fn read_optional(&self, path: &str) -> Result<Option<String>, String> {
+        Ok(self.read(path).ok())
+    }
+
     /// What makes the file at `path` one file among others: two paths with one identity are
     /// read once, and a `use` that reaches the identity of a file it is already in closes a
     /// cycle. The default is lexical, for logical in-memory readers without aliases, and
@@ -35,6 +42,10 @@ pub struct Disk;
 const NO_DISK: &str = "the wasm build checks only the file it is given";
 
 impl Files for Disk {
+    fn read_optional(&self, path: &str) -> Result<Option<String>, String> {
+        self.read(path).map(Some)
+    }
+
     fn read(&self, path: &str) -> Result<String, String> {
         #[cfg(not(target_arch = "wasm32"))]
         {

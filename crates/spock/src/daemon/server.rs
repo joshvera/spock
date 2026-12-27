@@ -2106,6 +2106,10 @@ impl RecordingFiles {
 }
 
 impl spock_syntax::Files for RecordingFiles {
+    fn read_optional(&self, path: &str) -> Result<Option<String>, String> {
+        self.read(path).map(Some)
+    }
+
     fn read(&self, path: &str) -> Result<String, String> {
         let text = spock_report::Disk.read(path)?;
         self.record(path);
