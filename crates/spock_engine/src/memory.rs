@@ -314,11 +314,18 @@ mod platform {
     }
 
     pub(super) fn host_memory() -> Option<HostMemory> {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        // procfs reports a zero file length. Buffer the header in one read instead
+        // of growing a string in small reads through the entire file on every poll.
+        let file = std::fs::File::open("/proc/meminfo").ok()?;
+        parse_meminfo(std::io::BufReader::with_capacity(512, file))
+    }
+
+    fn parse_meminfo(mut meminfo: impl std::io::BufRead) -> Option<HostMemory> {
+        let mut line = String::with_capacity(64);
         let mut total_kib = None;
         let mut avail_kib = None;
         let mut free_kib = None;
-        for line in meminfo.lines() {
+        while meminfo.read_line(&mut line).ok()? != 0 {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
                 total_kib = rest.split_whitespace().next()?.parse::<u64>().ok();
             } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
@@ -326,11 +333,25 @@ mod platform {
             } else if let Some(rest) = line.strip_prefix("MemFree:") {
                 free_kib = rest.split_whitespace().next()?.parse::<u64>().ok();
             }
+            if total_kib.is_some() && avail_kib.is_some() {
+                break;
+            }
+            line.clear();
         }
         let total_bytes = total_kib?.saturating_mul(1024);
         let available_bytes = avail_kib.or(free_kib)?.saturating_mul(1024).min(total_bytes);
 
         Some(HostMemory { total_bytes, available_bytes })
+    }
+
+    #[test]
+    fn meminfo_prefers_available_and_falls_back_to_free() {
+        let input = b"MemFree: 2 kB\nMemTotal: 8 kB\nBuffers: 1 kB\nMemAvailable: 5 kB\n";
+        let snap = parse_meminfo(std::io::BufReader::with_capacity(4, &input[..])).unwrap();
+        assert_eq!((snap.total_bytes, snap.available_bytes), (8192, 5120));
+        let legacy = parse_meminfo(&b"MemTotal: 8 kB\nMemFree: 2 kB"[..]).unwrap();
+        assert_eq!(legacy.available_bytes, 2048);
+        assert!(parse_meminfo(&b"MemTotal: 8 kB\n"[..]).is_none());
     }
 
     pub(super) fn process_bytes() -> u64 {
