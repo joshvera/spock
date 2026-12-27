@@ -2468,13 +2468,11 @@ impl<'a> Emitter<'a> {
                 {
                     return self.emit_temporal_expr_in(&sub.body, tscope);
                 }
-                let pred = self.emit_state_pred_arg_in(expr, tscope);
-                format!("always({pred})")
+                self.emit_state_pred_arg_in(expr, tscope)
             }
-            _ => {
-                let pred = self.emit_state_pred_arg_in(expr, tscope);
-                format!("always({pred})")
-            }
+            // PROPERTY starts at the initial instant. Only an explicit
+            // box extends the predicate to every later state.
+            _ => self.emit_state_pred_arg_in(expr, tscope),
         }
     }
 

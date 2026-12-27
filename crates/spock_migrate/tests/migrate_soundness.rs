@@ -400,3 +400,36 @@ Contract == Waiting -+-> Progress
         assert_eq!(check_migrated("absent.spock", &migrated.code).outcome, Outcome::Ok);
     }
 }
+
+#[test]
+fn property_checks_a_state_predicate_at_the_initial_instant() {
+    // FuzzTLA irontla-002-v8 and manyan-008-v11.
+    let tla = r#"
+---- MODULE FirstState ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x
+Prop == PRED
+====
+"#;
+    for optimize in [true, false] {
+        let check = |pred: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(
+                &tla.replace("PRED", pred),
+                Some("SPECIFICATION Spec\nPROPERTY Prop\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+            let report = check_migrated("first_state.spock", &migrated.code);
+            assert!(report.unchecked.is_empty());
+            report.outcome
+        };
+        assert_eq!(check("x = 0"), Outcome::Ok);
+        assert!(matches!(check("x = 1"), Outcome::TemporalViolated { .. }));
+        assert!(matches!(check("[](x = 0)"), Outcome::InvariantViolated { .. }));
+    }
+}
