@@ -3496,3 +3496,76 @@ model check_it {
     assert!(matches!(report.outcome, Outcome::Ok));
     assert_eq!((report.distinct, report.generated, report.depth), (1, 2, 1));
 }
+
+/// Skipping liveness still checks the safety conjuncts lowered by the seed.
+/// Exercise the packed API without requiring a device or a CLI fallback.
+#[test]
+fn safety_only_keeps_temporal_invariants_and_step_checks() {
+    let src = r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { require self.x < 3; Self { x: self.x + 1 } }
+    fn safe() -> Temporal { always(fn(s: State) { s.x != 2 }) }
+    fn step_limit() -> Temporal { always(fn(s: State, n: State) { n.x != 2 }) }
+    fn err() -> Temporal { always(fn(s: State) { 1 / (2 - s.x) >= 0 }) }
+    fn live() -> Temporal { eventually(fn(s: State) { s.x == 3 }) }
+    fn mixed() -> Temporal {
+        always(fn(s: State) { s.x <= 3 })
+        && eventually(fn(s: State) { s.x == 3 })
+        && eventually(fn(s: State) { s.x == 2 })
+    }
+}
+model violation { init = State::init; next = State::step; properties = [State::safe, State::live]; deadlock = false; }
+model step_bad { init = State::init; next = State::step; properties = [State::step_limit, State::live]; deadlock = false; }
+model error { init = State::init; next = State::step; properties = [State::err, State::live]; deadlock = false; }
+model passes { init = State::init; next = State::step; properties = [State::mixed]; deadlock = false; }
+"#;
+    for model in ["violation", "step_bad", "error", "passes"] {
+        let program = load_src(src, model);
+        let options = Options::exact();
+        let result = check_with_options(
+            &program,
+            &options,
+            GpuOptions { skip_liveness: true },
+            Backend::PackedCpu,
+        )
+        .unwrap();
+        let GpuCheckResult::Checked { report, replayed_on_cpu, .. } = result else {
+            panic!("{model}: {result:?}");
+        };
+        if model == "passes" {
+            assert!(matches!(report.outcome, Outcome::Ok));
+            assert!(!replayed_on_cpu);
+            assert_eq!(report.unchecked, ["State::mixed"]);
+        } else {
+            let cpu = cpu_check(&program, &options);
+            assert!(!matches!(cpu.outcome, Outcome::Ok));
+            assert!(replayed_on_cpu, "{model}");
+            assert_eq!(report.outcome, cpu.outcome, "{model}");
+            assert_eq!(report.unchecked, ["State::live"]);
+        }
+    }
+}
+
+#[test]
+fn generated_state_limit_requires_cpu_enforcement() {
+    let program = load_src(
+        r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { require self.x < 3; Self { x: self.x + 1 } }
+}
+model budget { init = State::init; next = State::step; deadlock = false; }
+"#,
+        "budget",
+    );
+    let options = Options { max_generated: Some(2), ..Options::exact() };
+    let result = gpu_check(&program, &options, Backend::PackedCpu).unwrap();
+    assert!(matches!(result, GpuCheckResult::Ineligible(_)));
+    let report = cpu_check(&program, &options);
+    assert!(
+        matches!(report.outcome, Outcome::Error {ref message,..} if message.contains("generated states"))
+    );
+}

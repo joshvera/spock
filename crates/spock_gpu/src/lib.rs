@@ -119,7 +119,8 @@ pub enum GpuCheckResult {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuOptions {
     /// If true, check safety invariants, step properties, constraints, and deadlock on GPU
-    /// even when the model also declares temporal liveness properties.
+    /// even when the model also declares temporal liveness properties. The
+    /// omitted liveness obligations are listed in `Report::unchecked`.
     pub skip_liveness: bool,
 }
 
@@ -297,6 +298,11 @@ pub fn check_with_options(
     backend: Backend,
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
+    if options.max_generated.is_some() {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "a generated-state limit requires the CPU engine",
+        )));
+    }
     if let Err(why) = lower::bitvec_eligibility(program) {
         return Ok(GpuCheckResult::Ineligible(why));
     }
@@ -368,8 +374,14 @@ pub fn check_with_options(
         } else {
             None
         };
-        let lower_program =
-            if gpu_live_plan.is_some() { raw.lowered_program() } else { gpu_program };
+        // The seed splits temporal conjunctions into initial, state, step and
+        // live parts. Even a safety-only run needs the synthesized predicates.
+        let lower_program = raw.lowered_program();
+        let mut unchecked = Vec::new();
+        if let Some(plan) = raw.live_plan() {
+            unchecked.extend(plan.parts.iter().map(|part| part.name.clone()));
+            unchecked.dedup();
+        }
         let mut int_idx = 0usize;
         let mut seq_idx = 0usize;
         loop {
@@ -463,6 +475,7 @@ pub fn check_with_options(
                         prog,
                         init_packed,
                         init_generated,
+                        unchecked,
                     ));
                 }
                 Err(PackError::IntOverflow { .. }) => {
@@ -500,6 +513,7 @@ pub fn check_with_options(
         mut prog,
         mut init_packed,
         init_generated,
+        unchecked,
     ) = match prepared {
         Ok(v) => v,
         Err(inel) => return Ok(GpuCheckResult::Ineligible(inel)),
@@ -528,8 +542,7 @@ pub fn check_with_options(
                 } else {
                     None
                 };
-                let lower_program =
-                    if gpu_live_plan.is_some() { raw.lowered_program() } else { gpu_program };
+                let lower_program = raw.lowered_program();
                 let prog = lower_on_stack(
                     lower_program,
                     &consts,
@@ -602,7 +615,7 @@ pub fn check_with_options(
                                 generated: init_generated,
                                 depth: 0,
                                 elapsed: t_total.elapsed(),
-                                unchecked: Vec::new(),
+                                unchecked,
                                 distinct_by_depth: Vec::new(),
                             },
                             stats: GpuStats::default(),
@@ -641,7 +654,7 @@ pub fn check_with_options(
                                     generated: init_generated,
                                     depth: 0,
                                     elapsed: t_total.elapsed(),
-                                    unchecked: Vec::new(),
+                                    unchecked,
                                     distinct_by_depth: Vec::new(),
                                 },
                                 stats: GpuStats::default(),
@@ -753,7 +766,7 @@ pub fn check_with_options(
                     generated,
                     depth,
                     elapsed: t_total.elapsed(),
-                    unchecked: Vec::new(),
+                    unchecked: if gpu_options.skip_liveness { unchecked } else { Vec::new() },
                     distinct_by_depth: Vec::new(),
                 };
                 return Ok(GpuCheckResult::Checked {
@@ -776,7 +789,7 @@ pub fn check_with_options(
                     generated,
                     depth,
                     elapsed: t_total.elapsed(),
-                    unchecked: Vec::new(),
+                    unchecked,
                     distinct_by_depth: Vec::new(),
                 };
                 return Ok(GpuCheckResult::Checked {
