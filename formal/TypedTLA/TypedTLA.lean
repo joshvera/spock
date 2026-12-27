@@ -30,6 +30,7 @@ import TypedTLA.CoverageTransforms
 import TypedTLA.GpuLowering
 import TypedTLA.TypeDirectedOpts
 import TypedTLA.TemporalOps
+import TypedTLA.TemporalContracts
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -342,7 +343,7 @@ the dependencies of selected results. `Audit.lean` checks every declaration.
 #print axioms TypedTLA.symmetry_reach_equivariant
 #print axioms TypedTLA.symmetry_quotient_safety_iff
 #print axioms TypedTLA.symmetry_breaking_counterexample
--- v0.20: Temporal Quantification (`\EE`, `\AA`) & While-Plus (`-+->` / `guarantees`, RFD0027)
+-- v0.20: Temporal Quantification (`\EE`, `\AA`) & prefix guarantees (RFD0027)
 #print axioms TypedTLA.stutterEquiv_iff_canon_eq
 #print axioms TypedTLA.safetyClosure_extensive
 #print axioms TypedTLA.safetyClosure_idempotent
@@ -418,3 +419,10 @@ the dependencies of selected results. `Audit.lean` checks every declaration.
 #print axioms TypedTLA.kv_ranking_complete_cyclic_scc
 #print axioms TypedTLA.kv_ranking_complete_nonAcc
 #print axioms TypedTLA.kv_ranking_complete
+
+-- Source contracts and witnesses that distinguish weaker semantics
+#print axioms TypedTLA.tlaWhilePlus_iff
+#print axioms TypedTLA.tlaWhilePlus_of_safety
+#print axioms TypedTLA.whilePlus_progress_counterexample
+#print axioms TypedTLA.vacuity_requires_definedness
+#print axioms TypedTLA.projected_fairness_counterexample

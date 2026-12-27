@@ -4,15 +4,15 @@ import TypedTLA.Refinement
 import TypedTLA.Branching
 
 /-!
-# Typed TLA: Temporal Quantification (`\EE`, `\AA`) and While-Plus (`-+->` / `guarantees`)
+# Typed TLA: Temporal Quantification (`\EE`, `\AA`) and Prefix Guarantees
 
 Formalizes the semantics and reductions for RFD0027 under the hypotheses below.
 
 1. **Stuttering-Equivalence Equivalence Relation (`stutterEquiv_iff_canon_eq`):**
    Constructs the canonical stutter-free behavior `canon σ` (`♮σ`), proving
    `StutterEquiv σ₁ σ₂ ↔ canon σ₁ = canon σ₂`, hence reflexivity, symmetry, and transitivity.
-2. **Finite Prefixes, Safety Closure, and `guarantees` (`-+->`, Abadi & Lamport 1995):**
-   - `PrefixAgree`, `PrefExt`, `SafetyClosure` (`C(P)`), `IsSafety`, and `Guarantees` (`F -+-> G`).
+2. **Finite Prefixes, Safety Closure, and `guarantees` (the prefix part of TLA+ `-+->`):**
+   - `PrefixAgree`, `PrefExt`, `SafetyClosure` (`C(P)`), `IsSafety`, and `Guarantees`.
    - Characterizes observed prefixes with a fair suffix, keeping contract witnesses unrestricted.
    - Proves `safetyClosure_idempotent`, `guarantees_isSafety`, `guarantees_eq_closures`,
      `guarantees_implies_closure_imp`, the **Abadi–Lamport Composition Theorem**
@@ -22,7 +22,7 @@ Formalizes the semantics and reductions for RFD0027 under the hypotheses below.
      proves `Guarantees (SafetySpec InitE StepE) (SafetySpec InitM StepM) σ ↔ MonitorHolds ... σ`.
    - Proves `safetySpec_with_inv_iff` (folding state invariants into `(Init, Step)`),
      `envOk_stutter_step` (stutter-idempotence of `env_ok`, so BFS needs no synthetic stutter
-     edges), and `guarantees_strict_vs_imp_witness` (`-+->` is strictly stronger than `⇒`).
+     edges), and `guarantees_strict_vs_imp_witness` (simultaneous safety violations).
 4. **Finite-Domain Temporal Quantification (`\EE x: T . F` and `\AA x: T . F`):**
    - `Fintype T` typeclass (zero external dependencies) with standard instances and bridge to
      `FiniteStates`.
@@ -340,14 +340,17 @@ theorem stutterRefines_to_equiv {S : Type} {σ₁ σ₂ : Behavior S}
     (h : StutterRefines σ₁ σ₂) : StutterEquiv σ₁ σ₂ :=
   (stutterEquiv_iff_canon_eq σ₁ σ₂).mpr (stutterRefines_canon_eq h)
 
-/-! ## Part 1: Finite Prefixes, Safety Closure `C(P)`, and `Guarantees` (`-+->`)
+/-! ## Part 1: Finite Prefixes, Safety Closure `C(P)`, and `Guarantees`
 
-Implements Abadi & Lamport (1995, *Conjoining Specifications*, TOPLAS 17(3)):
+RFD0027 uses the prefix condition from *Specifying Systems* §16.2.4.
+The book uses existential prefix satisfaction even at zero. By contrast,
+*Conjoining Specifications* §3.5 and Appendix A give the empty sequence
+special status, making it satisfy even an unsatisfiable formula.
 - `PrefixAgree σ τ n`: `σ` and `τ` agree on the `n`-state prefix `0, 1, ..., n-1`
   (empty prefix when `n = 0`).
 - `PrefExt P σ n`: the `n`-state prefix of `σ` extends to an infinite behavior in `P`.
 - `SafetyClosure P σ` (`C(P)`): every finite prefix of `σ` extends to a behavior in `P`.
-- `Guarantees F G σ` (`F -+-> G`): for every `n : Nat`, if the `n`-state prefix of `σ`
+- `Guarantees F G σ`: for every `n : Nat`, if the `n`-state prefix of `σ`
   extends to `F`, then the `(n + 1)`-state prefix of `σ` extends to `G`.
 -/
 
@@ -367,7 +370,8 @@ def SafetyClosure {S : Type} (P : Behavior S → Prop) (σ : Behavior S) : Prop 
 def IsSafety {S : Type} (P : Behavior S → Prop) : Prop :=
   ∀ σ, SafetyClosure P σ → P σ
 
-/-- Abadi–Lamport while-plus (`F -+-> G` / `guarantees(F, G)`):
+/-- RFD0027 prefix condition, the safety part of TLA+ while-plus.
+See `tlaWhilePlus_iff` for the additional implication.
 `G` holds at least one step longer than `F` along every finite prefix. -/
 def Guarantees {S : Type} (F G : Behavior S → Prop) (σ : Behavior S) : Prop :=
   ∀ n : Nat, PrefExt F σ n → PrefExt G σ (n + 1)
@@ -485,7 +489,7 @@ theorem safetyClosure_idempotent {S : Type} (P : Behavior S → Prop) (σ : Beha
   · intro h n; exact (prefExt_safetyClosure_iff P σ n).mp (h n)
   · exact safetyClosure_extensive
 
-/-- `F -+-> G` is always a safety property, even for arbitrary liveness properties `F` and `G`. -/
+/-- `Guarantees F G` is always a safety property, even for arbitrary liveness properties `F` and `G`. -/
 theorem guarantees_isSafety {S : Type} (F G : Behavior S → Prop) :
     IsSafety (Guarantees F G) := by
   intro σ hCl n hFn
@@ -496,12 +500,12 @@ theorem guarantees_isSafety {S : Type} (F G : Behavior S → Prop) :
   rcases hGuar n hFτ with ⟨ρ, hAgρ, hGρ⟩
   exact ⟨ρ, fun i hi => (hAg i hi).trans (hAgρ i hi), hGρ⟩
 
-/-- `F -+-> G` depends solely on the safety closures `C(F)` and `C(G)`. -/
+/-- `Guarantees F G` depends solely on the safety closures `C(F)` and `C(G)`. -/
 theorem guarantees_eq_closures {S : Type} (F G : Behavior S → Prop) (σ : Behavior S) :
     Guarantees F G σ ↔ Guarantees (SafetyClosure F) (SafetyClosure G) σ := by
   simp only [Guarantees, prefExt_safetyClosure_iff]
 
-/-- `F -+-> G` implies `C(F) ⇒ C(G)`. -/
+/-- `Guarantees F G` implies `C(F) ⇒ C(G)`. -/
 theorem guarantees_implies_closure_imp {S : Type} {F G : Behavior S → Prop} {σ : Behavior S}
     (h : Guarantees F G σ) (hF : SafetyClosure F σ) : SafetyClosure G σ := by
   intro n
@@ -510,8 +514,8 @@ theorem guarantees_implies_closure_imp {S : Type} {F G : Behavior S → Prop} {�
   | succ k => exact h k (hF k)
 
 /-- **Abadi–Lamport Composition Theorem (`guarantees_composition`):**
-Circular assume-guarantee reasoning with `-+->` is sound without circularity:
-if `F` and `G` are satisfiable and both `F -+-> G` and `G -+-> F` hold on `σ`,
+For the RFD0027 prefix condition,
+if `F` and `G` are satisfiable and both `Guarantees F G` and `Guarantees G F` hold on `σ`,
 then `σ` satisfies `C(F) ∧ C(G)`. -/
 theorem guarantees_composition {S : Type} {F G : Behavior S → Prop} {σ : Behavior S}
     (hFsat : ∃ τ, F τ) (hGsat : ∃ τ, G τ)
@@ -634,7 +638,7 @@ private theorem stutterRefines_guarantees {S : Type} {F G : Behavior S → Prop}
       exact hAgρ (f r) hfr
 
 /-- **Stuttering Invariance of `Guarantees` (`guarantees_stutter_invariant`):**
-Whenever `F` and `G` are stuttering-invariant, `F -+-> G` is stuttering-invariant. -/
+Whenever `F` and `G` are stuttering-invariant, `Guarantees F G` is stuttering-invariant. -/
 theorem guarantees_stutter_invariant {S : Type} {F G : Behavior S → Prop}
     (hF : StutterInv F) (hG : StutterInv G) : StutterInv (Guarantees F G) := by
   intro σ₁ σ₂ ⟨τ, h1, h2⟩
@@ -1010,7 +1014,7 @@ def MonitorHolds {S : Type} (InitE : S → Prop) (StepE : S → S → Prop)
   ∀ k : Nat, envOk InitE StepE σ k → StepOrStutter StepM (σ k) (σ (k + 1))
 
 /-- **Exactness of the 1-Bit `env_ok` Monitor (`safety_guarantees_iff_monitor`):**
-For safety specifications `(InitE, StepE)` and `(InitM, StepM)`, `guarantees` (`-+->`)
+For safety specifications `(InitE, StepE)` and `(InitM, StepM)`, `guarantees`
 holds on an infinite trace `σ` if and only if the 1-bit `env_ok` monitor holds at every step. -/
 theorem safety_guarantees_iff_monitor {S : Type}
     (InitE : S → Prop) (StepE : S → S → Prop)
@@ -1053,9 +1057,9 @@ theorem safety_guarantees_iff_monitor_nonempty {S : Type}
   simp only [MonitorHolds, hEsat, true_implies]
 
 /-- **Separation Witness (`guarantees_strict_vs_imp_witness`):**
-`F -+-> G` is strictly stronger than `F ⇒ G`: a behavior where both environment and system
+For safety operands, `Guarantees F G` is strictly stronger than `F ⇒ G`. A behavior where both environment and system
 break their step relations simultaneously on step `0 → 1` satisfies `F ⇒ G` vacuously,
-yet violates `F -+-> G` (because `F` held through state `0`, so `G` must still hold on `0 → 1`). -/
+yet violates `Guarantees F G` (because `F` held through state `0`, so `G` must still hold on `0 → 1`). -/
 theorem guarantees_strict_vs_imp_witness :
     ∃ (InitE InitM : Bool → Prop) (StepE StepM : Bool → Bool → Prop) (σ : Behavior Bool),
       (SafetySpec InitE StepE σ → SafetySpec InitM StepM σ) ∧
