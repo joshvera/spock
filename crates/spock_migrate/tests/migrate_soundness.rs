@@ -709,3 +709,48 @@ Prop == PRED
         assert!(matches!(check("<>[][FALSE]_(Head(<<>>))"), Outcome::Error { .. }));
     }
 }
+
+#[test]
+fn empty_function_spaces_and_products_do_not_enumerate_infinite_factors() {
+    let tla = r#"
+---- MODULE EmptySpaces ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == PRED
+====
+"#;
+    for optimize in [true, false] {
+        let check = |pred: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(
+                &tla.replace("PRED", pred),
+                Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{pred}: {}", migrated.code);
+            check_migrated("empty.spock", &migrated.code).outcome
+        };
+        for pred in [
+            r"{} \X Int = {}",
+            r"{} \X Int \subseteq {<<1, 1>>}",
+            "[a : {}, b : Int] = {}",
+            r"\A f \in [Nat -> {}] : FALSE",
+            r"{f[1] : f \in [Nat -> {}]} = {}",
+            r"{f \in [{1} -> {}] : TRUE} = {}",
+            r"\A a \in {} : \A b \in Int : FALSE",
+            "[{} -> {}] # {}",
+            "[{} -> Int] # {}",
+            "{} = {}",
+            "<<>> = <<>>",
+        ] {
+            assert_eq!(check(pred), Outcome::Ok, "{pred}");
+        }
+        for pred in [r"\E f \in [{1} -> {}] : TRUE", "[{} -> {1}] = {}"] {
+            assert!(matches!(check(pred), Outcome::InvariantViolated { .. }), "{pred}");
+        }
+        assert!(matches!(check(r"{1 \div x} = {}"), Outcome::Error { .. }));
+    }
+}

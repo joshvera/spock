@@ -2263,6 +2263,12 @@ impl<'a> Emitter<'a> {
     fn emit_temporal_expr_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
         match &expr.kind {
             ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
+                // There is no pending obligation if the trigger is impossible.
+                if matches!(a.kind, ExprKind::Bool(false))
+                    || matches!(&a.kind, ExprKind::Quant { kind: QuantKind::Exists, bounds, .. } if self.empty_binder(bounds))
+                {
+                    return "always(fn(st: State) { true })".into();
+                }
                 let lhs = self.emit_temporal_arg_in(a, tscope);
                 // P ~> FALSE is !<>P. This keeps the temporal verdict and
                 // avoids a new tableau branch for <>FALSE at every nesting.
@@ -2300,6 +2306,9 @@ impl<'a> Emitter<'a> {
                 format!("!({})", self.emit_temporal_arg_in(inner, tscope))
             }
             ExprKind::Quant { kind, bounds, body } => {
+                if self.empty_binder(bounds) {
+                    return format!("fn(st: State) {{ {} }}", *kind == QuantKind::Forall);
+                }
                 let kw = match kind {
                     QuantKind::Forall => "all",
                     QuantKind::Exists => "exists",
@@ -6738,6 +6747,63 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// A known answer also means evaluating the domain cannot raise an
+    /// error. Never discard a demanded factor such as {1 \div x}.
+    fn known_empty_set(&self, set: &Expr) -> Option<bool> {
+        match &set.kind {
+            ExprKind::SetLit(xs) => {
+                // Comparing unlike elements while normalizing a set can fail.
+                // A singleton tuple needs no cross-element comparison.
+                let scalar = |x: &Expr| {
+                    matches!(x.kind, ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_))
+                };
+                let Some(first) = xs.first() else { return Some(true) };
+                let homogeneous = scalar(first)
+                    && xs.iter().all(|x| {
+                        std::mem::discriminant(&x.kind) == std::mem::discriminant(&first.kind)
+                    });
+                let tuple = xs.len() == 1
+                    && matches!(&first.kind,
+                    ExprKind::TupleLit(items) if items.iter().all(scalar));
+                (homogeneous || tuple).then_some(false)
+            }
+            ExprKind::BoolSet => Some(false),
+            ExprKind::NatSet | ExprKind::IntSet | ExprKind::StrSet => {
+                let name = match set.kind {
+                    ExprKind::NatSet => "Nat",
+                    ExprKind::IntSet => "Int",
+                    _ => "STRING",
+                };
+                (!self.cfg.constants.iter().any(|c| c.name == name)).then_some(false)
+            }
+            ExprKind::Infix(InfixOp::CartProd, a, b) => {
+                let left = self.known_empty_set(a)?;
+                let right = self.known_empty_set(b)?;
+                Some(left || right)
+            }
+            ExprKind::RecordSet(fields) => {
+                let mut empty = false;
+                for (_, domain) in fields {
+                    empty |= self.known_empty_set(domain)?;
+                }
+                Some(empty)
+            }
+            ExprKind::FuncSet { domain, codomain } => {
+                // The empty function is the unique function on an empty domain.
+                let no_keys = self.known_empty_set(domain)?;
+                let no_values = self.known_empty_set(codomain)?;
+                Some(!no_keys && no_values)
+            }
+            ExprKind::SetFilter { bound, .. } if self.known_empty_set(&bound.domain)? => Some(true),
+            ExprKind::SetMap { bounds, .. } if self.empty_binder(bounds) => Some(true),
+            _ => None,
+        }
+    }
+
+    fn empty_binder(&self, bounds: &[QuantBound]) -> bool {
+        matches!(bounds, [b] if self.known_empty_set(&b.domain) == Some(true))
+    }
+
     fn emit_infix(
         &mut self,
         op: &InfixOp,
@@ -6746,6 +6812,43 @@ impl<'a> Emitter<'a> {
         scope: &Scope,
         expected: Option<&Ty>,
     ) -> String {
+        // Resolve empty products and function spaces before constructing
+        // their factors. A factor such as Int cannot be enumerated.
+        match op {
+            InfixOp::Eq | InfixOp::Neq => {
+                if let (Some(left), Some(right)) =
+                    (self.known_empty_set(lhs), self.known_empty_set(rhs))
+                    && (left || right)
+                {
+                    return ((left == right) == matches!(op, InfixOp::Eq)).to_string();
+                }
+                if matches!((&lhs.kind, &rhs.kind),
+                    (ExprKind::TupleLit(a), ExprKind::TupleLit(b)) if a.is_empty() && b.is_empty())
+                {
+                    return matches!(op, InfixOp::Eq).to_string();
+                }
+            }
+            InfixOp::SubsetEq
+                if self.known_empty_set(lhs) == Some(true)
+                    && self.known_empty_set(rhs).is_some() =>
+            {
+                return "true".into();
+            }
+            InfixOp::Cup
+                if self.known_empty_set(lhs) == Some(true)
+                    && self.known_empty_set(rhs).is_some() =>
+            {
+                return self.emit_expr(rhs, scope, expected);
+            }
+            InfixOp::Cup
+                if self.known_empty_set(rhs) == Some(true)
+                    && self.known_empty_set(lhs).is_some() =>
+            {
+                return self.emit_expr(lhs, scope, expected);
+            }
+            _ => {}
+        }
+
         // Optimization: `S = {}` / `s = <<>>` -> `S.is_empty()`, `S # {}` / `s # <<>>` -> `!S.is_empty()`
         // AND `{x \in S : P} # {}` -> `exists x in S { P }`!
         if self.opts.optimize && matches!(op, InfixOp::Eq | InfixOp::Neq) {
@@ -7176,14 +7279,6 @@ impl<'a> Emitter<'a> {
 
         // Equality / inequality: propagate enum, Str, or Option expected type across `=` / `#`!
         if matches!(op, InfixOp::Eq | InfixOp::Neq) {
-            // `<<>> = <<>>` / `{} = {}` has no element type in Spock; fold statically!
-            if (matches!(&lhs.kind, ExprKind::TupleLit(a) if a.is_empty())
-                && matches!(&rhs.kind, ExprKind::TupleLit(b) if b.is_empty()))
-                || (matches!(&lhs.kind, ExprKind::SetLit(a) if a.is_empty())
-                    && matches!(&rhs.kind, ExprKind::SetLit(b) if b.is_empty()))
-            {
-                return if matches!(op, InfixOp::Eq) { "true".into() } else { "false".into() };
-            }
             let lty = self.guess_expr_ty(lhs, scope);
             let rty = self.guess_expr_ty(rhs, scope);
             // `Set<Tuple>` == `Set<Tuple>` where some tuple slots differ only by `T` vs `Option<T>`:
@@ -8808,6 +8903,9 @@ impl<'a> Emitter<'a> {
         body: &Expr,
         scope: &Scope,
     ) -> String {
+        if self.empty_binder(bounds) {
+            return (kind == QuantKind::Forall).to_string();
+        }
         let kw = match kind {
             QuantKind::Forall => "all",
             QuantKind::Exists => "exists",
@@ -10578,7 +10676,8 @@ impl<'a> Emitter<'a> {
         // if the action needs the view, evaluating it must still fail.
         fn projects_empty(expr: &Expr) -> bool {
             match &expr.kind {
-                ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if n == "Head") => {
+                ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if n == "Head") =>
+                {
                     matches!(args.as_slice(), [arg] if matches!(&arg.kind, ExprKind::TupleLit(xs) if xs.is_empty()))
                 }
                 ExprKind::FuncApply { base, .. } => {
