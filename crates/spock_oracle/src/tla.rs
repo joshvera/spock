@@ -118,7 +118,7 @@ impl Cache {
 
     /// Writes the answers, with those another run saved since this one loaded, so that runs
     /// side by side keep each other's answers.
-    pub fn save(&self, path: &Path) {
+    fn save(&self, path: &Path) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -131,8 +131,9 @@ impl Cache {
 
     /// The checker's answer for the model, from what it printed before if the cache has that.
     /// A run without a verdict, which the checker didn't finish, isn't kept.
-    pub fn answer(&mut self, checker: &dyn Checker, model: &Model) -> Answer {
-        let key = key(checker, model);
+    pub fn answer(&mut self, checker: &dyn Checker, model: &Model, path: Option<&Path>) -> Answer {
+        // A disabled cache should neither read the model's dependencies nor reuse a run.
+        let key = path.and_then(|_| key(checker, model));
         if let Some(output) = key.as_ref().and_then(|k| self.runs.get(k)) {
             return checker.parse(output);
         }
@@ -141,10 +142,12 @@ impl Cache {
             Err(why) => return Answer::not_run(why),
         };
         let answer = checker.parse(&output);
-        if let Some(key) = key
+        // Merging and rewriting the entire cache on every hit is quadratic in the suite size.
+        if let (Some(path), Some(key)) = (path, key)
             && !matches!(answer.kind, Kind::NotRun)
         {
             self.runs.insert(key, output);
+            self.save(path);
         }
         answer
     }
@@ -332,11 +335,14 @@ mod tests {
         let checker = Absent { tool: dir.join("checker") };
         let model = Model { tla: dir.join("M.tla"), cfg: dir.join("M.cfg"), ..model(true) };
         let mut cache = Cache::default();
-        assert_eq!(cache.answer(&checker, &model).kind, Kind::NotRun);
+        let file = dir.join("answers.json");
+        assert_eq!(cache.answer(&checker, &model, Some(&file)).kind, Kind::NotRun);
         let printed =
             "Error: Action property line 3, col 1 to line 3, col 9 of module M is violated.";
         cache.runs.insert(key(&checker, &model).unwrap(), printed.into());
-        let answer = cache.answer(&checker, &model);
+        assert_eq!(cache.answer(&checker, &model, None).kind, Kind::NotRun);
+        let answer = cache.answer(&checker, &model, Some(&file));
+        assert!(!file.exists(), "a hit must not write the cache");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((answer.kind, answer.name), (Kind::StepProperty, None));
     }

@@ -262,11 +262,7 @@ fn against_tla(
         };
         let how = edits(pair);
         let tlc = if pair.tlc {
-            let answer = tlc_runs.answer(checkers.tlc, &model);
-            if let Some(path) = &tlc_cache {
-                tlc_runs.save(path);
-            }
-            answer
+            tlc_runs.answer(checkers.tlc, &model, tlc_cache.as_deref())
         } else {
             Answer::not_run("the pair runs no TLC, which takes too long on it".to_owned())
         };
@@ -275,11 +271,7 @@ fn against_tla(
             continue;
         }
         let everystate = checkers.everystate.map(|everystate| {
-            let answer = everystate_runs.answer(everystate, &model);
-            if let Some(path) = &everystate_cache {
-                everystate_runs.save(path);
-            }
-            answer
+            everystate_runs.answer(everystate, &model, everystate_cache.as_deref())
         });
         let reference = parity::reference(&tlc, everystate.as_ref());
         if !smt_only {
