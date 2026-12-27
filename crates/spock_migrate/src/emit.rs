@@ -10666,6 +10666,16 @@ impl<'a> Emitter<'a> {
         for a in &self.module.assumes {
             free_idents(&a.expr, &mut refs);
         }
+        // A constant may appear nowhere but in the fairness of the specification.
+        for f in &self.spec.fairness {
+            free_idents(&f.action, &mut refs);
+            for b in &f.binders {
+                free_idents(&b.domain, &mut refs);
+            }
+            for part in self.partial_subscript(&f.subscript).iter().flatten() {
+                free_idents(part, &mut refs);
+            }
+        }
         refs
     }
 

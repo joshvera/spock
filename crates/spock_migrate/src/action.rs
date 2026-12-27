@@ -136,6 +136,10 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
 /// several constraints and can nest its quantifiers, such as `\A s \in Nodes: \A d \in Peers(s):
 /// SF_vars(DeliverOn(s, d))`. Every surrounding binder belongs to the emitted fairness clause.
 fn collect_quantified_fairness(expr: &Expr, binders: Vec<QuantBound>, out: &mut SpecStructure) {
+    // Nothing is in `{}`, so this asks for nothing, and `{}` alone has no element type to emit.
+    if binders.iter().any(|b| matches!(&b.domain.kind, ExprKind::SetLit(xs) if xs.is_empty())) {
+        return;
+    }
     for conjunct in split_conjuncts(expr) {
         match &conjunct.kind {
             ExprKind::Fairness { strong, vars, action } => out.fairness.push(FairnessSpec {
