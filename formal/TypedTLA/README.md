@@ -28,6 +28,31 @@ the Rust parser, compiler, search engine, SMT encoder and device backends
 implement those definitions. In particular, uses of Lean's `Nat` do not establish
 the semantics of Spock's `Nat` type.
 
+## Does this verify the Rust implementation?
+
+No. The [proof scope](PROOF_SCOPE.md) lists the assumptions for each result.
+For example, a reachability theorem can assume an initial set and a step
+relation. If lowering drops a guard, the theorem can still hold for the wrong
+relation. Running a specification of an algorithm, as in
+[`ddmin`](../../specs/ddmin.spock) and its
+[conformance test](../../crates/spock/tests/ddmin_conformance.rs), provides
+evidence about the tested inputs.
+
+A useful implementation proof would connect a small Rust operation to its
+mathematical specification and state the representation invariant at its call
+sites. Another approach is to validate the output of each run. For a finite
+safety check a validator needs the original initial states, transitions and
+property. It can replay a failing trace or check that a proposed set contains
+every initial state, is closed under every enabled step, and implies the
+property. If the validator consumes only the checker's lowered program, the
+source-to-program translation remains a separate obligation. Liveness needs
+additional evidence about cycles, stuttering and fairness.
+
+These are possible approaches. This project makes no commitment to a Verus
+port or to replacing Rust code with extracted Lean. See
+[the implementation discussion](https://github.com/leostera/spock/issues/61)
+for related work.
+
 ## Selected results
 
 | Result | Source | Identifiers |
