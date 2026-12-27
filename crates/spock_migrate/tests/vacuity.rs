@@ -4,7 +4,7 @@ use spock_engine::{Options, Outcome, check};
 use spock_migrate::{MigrateOptions, migrate_str};
 
 #[test]
-fn only_a_whole_property_over_an_empty_universal_domain_warns() {
+fn an_empty_domain_must_decide_the_whole_property_to_warn() {
     let tla = r#"
 ---- MODULE Vacuous ----
 EXTENDS Integers
@@ -40,6 +40,8 @@ Prop == PRED
         };
         for pred in [
             r"\A q \in {} : x > 5",
+            // FuzzTLA everystate-019-v7. TLC reports a tautology.
+            r"(\E q \in {} : x = q) => <>FALSE",
             r"\A q \in {1} \ {1} : x > 5",
             r"\A q \in {} : []FALSE",
             r"lbl :: (\A q \in {} : <>(x > 5))",
@@ -50,6 +52,8 @@ Prop == PRED
         for pred in [
             r"\A q \in {1} : <>(x = 2)",
             r"\E q \in {} : []TRUE",
+            r"(\A q \in {} : x = q) => <>FALSE",
+            r"(\E q \in {0} : x = q) => <>FALSE",
             r"(\A q \in {} : []FALSE) /\ <>(x = 2)",
         ] {
             assert!(matches!(run(pred, false), Outcome::TemporalViolated { .. }), "{pred}");

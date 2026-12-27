@@ -10815,6 +10815,20 @@ impl<'a> Emitter<'a> {
                 || (matches!(ci.ty, Ty::Atom(_)) && ci.model_value.is_some()))
     }
 
+    // Only report vacuity when the empty domain decides the entire
+    // selected property. In particular, an empty existential antecedent
+    // makes an implication true regardless of its consequent.
+    fn vacuous_property(&self, property: &Expr) -> bool {
+        let (quantifier, expected) = match &property.kind {
+            ExprKind::Infix(InfixOp::Implies, lhs, _) => (lhs.as_ref(), QuantKind::Exists),
+            _ => (property, QuantKind::Forall),
+        };
+        matches!(&quantifier.kind, ExprKind::Quant { kind, bounds, .. }
+            if *kind == expected
+                && matches!(bounds.as_slice(), [bound]
+                    if self.empty_temporal_domain(&bound.domain, &Scope::new(false))))
+    }
+
     fn emit_model(&mut self, assumption_fns: &[String], out: &mut String) {
         let model_name =
             self.opts.model_name.clone().unwrap_or_else(|| to_snake(&self.module.name));
@@ -10934,18 +10948,13 @@ impl<'a> Emitter<'a> {
                 if self.env.ops.get(p).is_some_and(|s| s.is_step_prop) {
                     step_props.push(format!("State::{sp}"));
                 } else {
-                    // A nested empty universal can be just one part of a useful
-                    // assertion. Warn only when it is the entire selected property.
                     if let Some(def) = self.defs.get(p.as_str())
-                        && let ExprKind::Quant { kind: QuantKind::Forall, bounds, .. } =
-                            &def.body.kind
-                        && let [bound] = bounds.as_slice()
-                        && self.empty_temporal_domain(&bound.domain, &Scope::new(false))
+                        && self.vacuous_property(&def.body)
                     {
                         self.diagnostics.push(Diagnostic {
                             message: format!(
                                 "property `{p}` is vacuously true over an empty domain. \
-                                 Use a nonempty domain to check the quantified body."
+                                 Use a nonempty domain to exercise the property."
                             ),
                             span: Some(def.body.span),
                         });
