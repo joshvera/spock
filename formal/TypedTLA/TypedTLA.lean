@@ -32,6 +32,7 @@ import TypedTLA.TypeDirectedOpts
 import TypedTLA.TemporalOps
 import TypedTLA.TemporalContracts
 import TypedTLA.TemporalAdequacy
+import TypedTLA.LiveProjection
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -431,3 +432,5 @@ the dependencies of selected results. `Audit.lean` checks every declaration.
 #print axioms TypedTLA.hidden_step_required
 #print axioms TypedTLA.StepTNBA.mixed_cycle_counterexample
 #print axioms TypedTLA.projected_weak_initial_bits
+#print axioms TypedTLA.LiveProjection.fast_path_iff
+#print axioms TypedTLA.LiveProjection.split_loops
