@@ -2288,6 +2288,11 @@ impl<'a> Emitter<'a> {
         match &expr.kind {
             ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
                 let lhs = self.emit_temporal_arg_in(a, tscope);
+                // P ~> FALSE is !<>P. This keeps the temporal verdict and
+                // avoids a new tableau branch for <>FALSE at every nesting.
+                if self.opts.optimize && matches!(b.kind, ExprKind::Bool(false)) {
+                    return format!("(!eventually({lhs}))");
+                }
                 let rhs = self.emit_temporal_arg_in(b, tscope);
                 format!("leads_to({lhs}, {rhs})")
             }

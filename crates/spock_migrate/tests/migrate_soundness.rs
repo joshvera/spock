@@ -635,3 +635,38 @@ Inv == y
         assert!(spock_types::load("unresolved.spock", &result.code, None).is_err());
     }
 }
+
+#[test]
+fn leads_to_false_excludes_every_occurrence_of_the_antecedent() {
+    let tla = r#"
+---- MODULE Exclusion ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x
+Prop == PRED
+====
+"#;
+    let check = |pred: &str, optimize| {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrated = migrate_str(
+            &tla.replace("PRED", pred),
+            Some("SPECIFICATION Spec\nPROPERTY Prop\n"),
+            &options,
+        )
+        .unwrap();
+        assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+        check_migrated("exclusion.spock", &migrated.code).outcome
+    };
+    for optimize in [true, false] {
+        assert_eq!(check("(x = 2) ~> FALSE", optimize), Outcome::Ok);
+        assert!(matches!(check("(x = 1) ~> FALSE", optimize), Outcome::TemporalViolated { .. }));
+    }
+    // FuzzTLA manyan-014. The expanded tableau used to exhaust the CPU budget.
+    let mut nested = "(x = 1) ~> (x = 2)".to_string();
+    for _ in 0..7 {
+        nested = format!("({nested}) ~> FALSE");
+    }
+    assert!(matches!(check(&nested, true), Outcome::TemporalViolated { .. }));
+}
