@@ -70,3 +70,12 @@ test("unsupported options and load errors do not silently weaken the request", (
   assert.equal(check(counter, { ...options, symbolic: true, maxDistinct: 1 }).outcome.kind, "error");
   assert.equal(prove(counter, { model: "safe" }).outcome.kind, "proved");
 });
+
+test("a disabled initializer cannot prove a state predicate", () => {
+  const source = counter.replace("State { x: 0 }", "require false; State { x: 0 }");
+  const report = prove(source, { model: "safe", text: true });
+  assert.equal(report.outcome.kind, "failed");
+  assert.equal(report.failures[0].kind, "vacuity");
+  assert.equal(report.failed, 1);
+  assert.match(report.text, /init has no enabled branch/);
+});
