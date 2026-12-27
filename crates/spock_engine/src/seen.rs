@@ -32,7 +32,7 @@ use std::{
 
 use crate::{
     hash,
-    store::{REHASH_RUN, in_parallel, put_rehashed, zeroed_slots},
+    store::{REHASH_RUN, in_parallel, put_rehashed, try_zeroed_chunks, zeroed_slots},
 };
 
 /// States per arena chunk: fewer in wasm, where a chunk's memory is taken whole when it is
@@ -277,7 +277,8 @@ impl SeenSet {
         assert!(workers > 0 && workers <= 1 << WORKER_BITS, "1 to 256 workers");
         let arenas = (0..workers)
             .map(|_| Arena {
-                chunks: (0..CHUNKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+                // Leave unneeded pointer pages untouched, as in the value store.
+                chunks: try_zeroed_chunks(CHUNKS).unwrap_or_else(|no| panic!("{no}")),
                 claimed: AtomicBool::new(false),
                 published: AtomicUsize::new(0),
                 made: AtomicUsize::new(0),

@@ -217,6 +217,12 @@ unsafe fn zeroed<T>(len: usize, of: &'static str) -> Result<Box<[T]>, NoMemory> 
     Ok(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) })
 }
 
+pub(crate) fn try_zeroed_chunks<T>(len: usize) -> Result<Box<[AtomicPtr<T>]>, NoMemory> {
+    assert!(len > 0);
+    // SAFETY: zero is a null AtomicPtr, and both its size and len are nonzero.
+    unsafe { zeroed(len, "chunks") }
+}
+
 pub(crate) fn try_zeroed_slots(log2: u32) -> Result<Box<[AtomicU64]>, NoMemory> {
     // SAFETY: zero is a valid AtomicU64, which has 8 bytes, and 2^log2 isn't 0.
     unsafe { zeroed(1 << log2, "slots") }
@@ -255,9 +261,8 @@ impl Store {
         let slots = unsafe { zeroed(1 << log2, "slots") }?;
         let arena = || {
             Ok(Arena {
-                // SAFETY: zero is a null AtomicPtr and a 0 AtomicUsize, neither is zero-sized,
-                // and CHUNKS isn't 0.
-                chunks: unsafe { zeroed(CHUNKS, "chunks") }?,
+                chunks: try_zeroed_chunks(CHUNKS)?,
+                // SAFETY: zero is a valid AtomicUsize and neither its size nor CHUNKS is zero.
                 sizes: unsafe { zeroed(CHUNKS, "chunks' sizes") }?,
                 count: AtomicUsize::new(0),
                 claimed: AtomicBool::new(false),
