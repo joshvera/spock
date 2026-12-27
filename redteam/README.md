@@ -124,7 +124,10 @@ detection and a 10,000-state limit. Inspect `results.jsonl` for every case.
 Only clean translations with matching named obligations and complete reports
 are scored. Opposite verdicts fail the run, as does scoring zero cases. Both
 tools can find violations but disagree on the class (TLC 12 or 13). These
-are reported separately. The screen does not establish trace equivalence.
+are reported separately. A state safety property can produce an invariant
+counterexample under its original name. The row records that name in
+`lowered_property` when the declarations match and a witness is present.
+The screen does not establish trace equivalence.
 
 ### `differential.py` rules
 

@@ -78,13 +78,33 @@ def obligations(cfg, model):
     if not wanted:
         raise Unscored("no-obligation")
     found = Counter()
+    temporal = set()
     for key, names in re.findall(r"^\s*(invariants|properties|step_properties) = \[([^\]]*)\];", model, re.M):
         for name in names.split(","):
             if name.strip():
                 found["INVARIANT" if key == "invariants" else "PROPERTY", name.strip()] += 1
+                if key == "properties":
+                    temporal.add(name.strip())
     if found != wanted:
         raise Unscored("obligation-mismatch", f"{wanted} vs {found}")
-    return set(wanted)
+    return set(wanted), temporal
+
+
+def witness(required, temporal, outcome, trace, row):
+    name = outcome.get("name")
+    if not trace or not isinstance(name, str):
+        raise Unscored("missing-witness", name)
+    role = "INVARIANT" if outcome["kind"] == "invariant" else "PROPERTY"
+    if (role, name) in required:
+        return
+    # spock_engine::properties checks always(state predicate) as an
+    # invariant named after the configured property. The original roles
+    # must already match the emitted declarations exactly. A step-only
+    # declaration cannot account for an invariant counterexample.
+    if role == "INVARIANT" and name in temporal and ("PROPERTY", name) in required:
+        row["lowered_property"] = name
+        return
+    raise Unscored("missing-witness", name)
 
 
 def screen(args, case, work, row):
@@ -106,7 +126,7 @@ def screen(args, case, work, row):
         raise Unscored("migration-warning", migration.get("diagnostics") or "TODO")
     # FuzzTLA invokes TLC with -deadlock. Match that setting on the only model.
     model, body = field(r"^model (\w+) \{\n([\s\S]*?)^\}$", code)
-    required = obligations(config.read_text(), body)
+    required, temporal = obligations(config.read_text(), body)
     if "deadlock" not in body:
         code = code.replace(f"model {model} {{\n", f"model {model} {{\n    deadlock = false;\n")
     elif "deadlock = false;" not in body:
@@ -125,9 +145,8 @@ def screen(args, case, work, row):
         raise Unscored("state-limit" if "limit 10000)" in message else "check-error", message)
     if EXITS.get(kind) != rc or report.get("unchecked") != [] or not report.get("distinct"):
         raise Unscored("incomplete-report", rc)
-    role = "INVARIANT" if kind == "invariant" else "PROPERTY"
-    if rc and ((role, outcome.get("name")) not in required or not report.get("trace")):
-        raise Unscored("missing-witness", outcome.get("name"))
+    if rc:
+        witness(required, temporal, outcome, report.get("trace"), row)
     if tlc not in EXITS.values():
         raise Unscored("no-reference-verdict")
     if (tlc == 0) != (rc == 0):
