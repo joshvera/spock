@@ -539,6 +539,47 @@ fn a_map_with_a_slot_per_key_matches_by_key_or_whole() {
 }
 
 #[test]
+fn stutters_and_resumed_frontiers_obey_the_state_budget() {
+    // #96: the last candidate (1) only stutters. No successor checks the budget after it.
+    let program = load(
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { any x in 0..=1 { State { x } } }
+    action next(self) -> State { require self.x == 0; State { x: 2 } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+        "m",
+    );
+    let two = Options { max_states: 2, ..Options::default() };
+    let three = Options { max_states: 3, ..Options::default() };
+    let trace = read(&program, "{\"state\":{}}\n{\"state\":{}}\n{\"state\":{\"x\":9}}\n");
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let report = validate_on(&program, &trace, &two, backend);
+        let Outcome::Error { message, at: Some(1), .. } = report.outcome else {
+            panic!("{backend:?}: {report:?}");
+        };
+        assert!(message.contains("more than 2 states at line 2"), "{message}");
+
+        let mut session = Session::open_on(&program, &three, backend).unwrap();
+        assert_eq!(session.push(&open(1)), Ok(2));
+        let frontier = session.frontier();
+        let mut resumed = Session::open_from_frontier_on(&program, &two, &frontier, 1, backend)
+            .expect("a frontier at the cap fits");
+        assert!(resumed.push(&open(2)).is_err());
+        assert_eq!(resumed.frontier(), frontier);
+        assert_eq!(resumed.push_stutter(&open(2)), Ok(2));
+
+        assert_eq!(session.push(&open(2)), Ok(3));
+        let reopened =
+            Session::open_from_frontier_on(&program, &two, &session.frontier(), 2, backend);
+        assert!(matches!(reopened, Err(Outcome::Error { message, .. })
+            if message.contains("more than 2 states")));
+    }
+}
+
+#[test]
 fn a_trace_that_says_too_little_stops_with_an_error() {
     let program = load(CHANNEL, "lossy");
     let options = Options { max_states: 3, ..Options::default() };

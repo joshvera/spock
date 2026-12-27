@@ -1339,6 +1339,12 @@ impl Session {
             at: None,
             behavior: Vec::new(),
         };
+        if frontier.len() > options.max_states {
+            return Err(err_outcome(format!(
+                "saved frontier has more than {} states",
+                options.max_states
+            )));
+        }
         let (model, machines, progress) = session.parts();
         let fields = model.program.state_fields();
         let layout = &model.compiled.code.layout;
@@ -3064,6 +3070,10 @@ impl<'s> Check<'_, 's> {
                 && m.state_matches(&cur, None, &line.state)
                 && !in_after.contains(&cur[..])
             {
+                // This state may have no successors to trigger the budget check below.
+                if after.len() >= m.max_states {
+                    return Err(Stop::TooMany { from: Some(from) });
+                }
                 in_after.insert(Box::from(&cur[..]));
                 after.push(self.nodes.push(&cur, from, Step::Stutter { event }, &[]));
             }
