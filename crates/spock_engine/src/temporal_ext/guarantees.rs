@@ -335,8 +335,8 @@ pub(crate) fn check_ltl(
     let ltl_f = fold_const_atoms(&ltl_f, &constants);
     let ltl_g = fold_const_atoms(&ltl_g, &constants);
 
-    let mut aut_f = Automaton::new(&ltl_f);
-    let mut aut_g = Automaton::new(&ltl_g);
+    let mut aut_f = Automaton::new(&ltl_f)?;
+    let mut aut_g = Automaton::new(&ltl_g)?;
     // Exact finite tables already correlate all state predicates. Reserve
     // the symbolic joint solver for guards with no such table.
     let integer: Vec<_> = planner

@@ -177,6 +177,34 @@ mod tests {
     use super::Graph;
 
     #[test]
+    fn tableau_work_is_bounded_before_searching_the_graph() {
+        use super::{Atom, Automaton, Ltl, and, eventually};
+
+        let formula = and((0..4)
+            .map(|pred| {
+                eventually(Ltl::Lit {
+                    atom: Atom { pred, step: false },
+                    positive: true,
+                    stutter: None,
+                })
+            })
+            .collect());
+        let Err(e) = Automaton::build(&formula, 128) else { panic!("expected a work limit") };
+        assert!(e.message.contains("tableau"), "{e}");
+        assert_eq!(Automaton::new(&formula).unwrap().accepting.len(), 4);
+
+        // A single wide conjunction does not branch or copy its leaves.
+        let wide = and((0..1024)
+            .map(|pred| Ltl::Lit {
+                atom: Atom { pred, step: false },
+                positive: true,
+                stutter: None,
+            })
+            .collect());
+        assert!(Automaton::build(&wide, 2048).is_ok());
+    }
+
+    #[test]
     fn state_masks_match_individual_labels_across_word_boundaries() {
         use super::{Bits, Values};
 
@@ -376,7 +404,7 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
             let (body, extracted) = extract_fairness(negated);
             let mut part_fair = fair.clone();
             part_fair.extend(extracted);
-            let automaton = Automaton::new(&body);
+            let automaton = Automaton::new(&body).map_err(context)?;
             parts.push(Part { owner, name: property.name.clone(), automaton, fair: part_fair });
         }
     }
@@ -499,6 +527,22 @@ fn junction(parts: Vec<Ltl>, all: bool) -> Ltl {
     match out.len() {
         0 => unit,
         1 => out.pop().expect("one part"),
+        // The negation of "some i recurs" is a finite conjunction of
+        // eventually(always(!p_i)). Take the latest of the finitely many
+        // cutoffs. One promise suffices, instead of a tableau branch for
+        // each subset of promises. All atoms were already planned by nnf.
+        _ if all
+            && out
+                .iter()
+                .all(|p| matches!(p, Ltl::Eventually(q) if matches!(**q, Ltl::Always(_)))) =>
+        {
+            let bodies = out.into_iter().map(|p| {
+                let Ltl::Eventually(q) = p else { unreachable!() };
+                let Ltl::Always(body) = *q else { unreachable!() };
+                *body
+            });
+            eventually(always(and(bodies.collect())))
+        }
         _ if all => Ltl::And(out),
         _ => Ltl::Or(out),
     }
@@ -696,20 +740,27 @@ fn as_fair_instance(formula: &Ltl) -> Option<FairInstance> {
 impl Automaton {
     /// The automaton of the behaviors that satisfy `formula`, by the tableau construction
     /// (Gerth, Peled, Vardi and Wolper, 1995).
-    pub(crate) fn new(formula: &Ltl) -> Automaton {
-        let mut t = Tableau::default();
+    pub(crate) fn new(formula: &Ltl) -> Result<Automaton, Error> {
+        // State search limits cannot bound work on the formula alone.
+        // Allow 2^27 set entries per part, and less on the wasm heap.
+        let limit = if cfg!(target_arch = "wasm32") { 1 << 24 } else { 1 << 27 };
+        Self::build(formula, limit)
+    }
+
+    fn build(formula: &Ltl, limit: usize) -> Result<Automaton, Error> {
+        let mut t = Tableau { remaining: limit, ..Tableau::default() };
         let root = t.id(formula);
         const INIT: u32 = u32::MAX;
-        let mut work = vec![Pending {
+        t.queue(Pending {
             incoming: BTreeSet::from([INIT]),
             new: BTreeSet::from([root]),
             old: BTreeSet::new(),
             next: BTreeSet::new(),
-        }];
+        })?;
         let mut nodes: Vec<Pending> = Vec::new();
         let mut index: HashMap<(BTreeSet<u32>, BTreeSet<u32>), u32> = HashMap::new();
-        while let Some(mut node) = work.pop() {
-            let Some(&f) = node.new.iter().next() else {
+        while let Some(mut node) = t.work.pop() {
+            let Some(f) = node.new.pop_first() else {
                 let key = (node.old.clone(), node.next.clone());
                 if let Some(&same) = index.get(&key) {
                     nodes[same as usize].incoming.extend(node.incoming);
@@ -718,30 +769,30 @@ impl Automaton {
                     let next = node.next.clone();
                     index.insert(key, k);
                     nodes.push(node);
-                    work.push(Pending {
+                    t.queue(Pending {
                         incoming: BTreeSet::from([k]),
                         new: next,
                         old: BTreeSet::new(),
                         next: BTreeSet::new(),
-                    });
+                    })?;
                 }
                 continue;
             };
-            node.new.remove(&f);
-            if node.old.contains(&f) {
-                work.push(node);
+            // Consume literals in place. A wide conjunction should pay
+            // for each pending literal once, without cloning the set per leaf.
+            if !node.old.insert(f) {
+                t.work.push(node);
                 continue;
             }
             let with = |node: &Pending, new: &[u32], next: &[u32]| {
                 let mut n = node.clone();
-                n.old.insert(f);
                 n.new.extend(new.iter().filter(|g| !node.old.contains(g)));
                 n.next.extend(next);
                 n
             };
             match t.forms[f as usize].clone() {
                 Ltl::False => {}
-                Ltl::True => work.push(with(&node, &[], &[])),
+                Ltl::True => t.work.push(node),
                 Ltl::Lit { atom, positive, stutter } => {
                     // A literal and its opposite can't both hold, except two of a step under
                     // `always`, on a stutter.
@@ -751,30 +802,30 @@ impl Automaton {
                             && t.ids.get(&opposite).is_some_and(|o| node.old.contains(o))
                     };
                     if ![None, Some(false), Some(true)].into_iter().any(clashes) {
-                        work.push(with(&node, &[], &[]));
+                        t.work.push(node);
                     }
                 }
                 Ltl::And(ps) => {
                     let ps: Vec<u32> = ps.iter().map(|p| t.id(p)).collect();
-                    work.push(with(&node, &ps, &[]));
+                    t.queue(with(&node, &ps, &[]))?;
                 }
                 Ltl::Or(ps) => {
                     let ps: Vec<u32> = ps.iter().map(|p| t.id(p)).collect();
                     // Reversed, so the first disjunct is expanded first.
                     for p in ps.iter().rev() {
-                        work.push(with(&node, &[*p], &[]));
+                        t.queue(with(&node, &[*p], &[]))?;
                     }
                 }
                 // `eventually(p)`: `p` now, or `eventually(p)` next.
                 Ltl::Eventually(p) => {
                     let p = t.id(&p);
-                    work.push(with(&node, &[p], &[]));
-                    work.push(with(&node, &[], &[f]));
+                    t.queue(with(&node, &[p], &[]))?;
+                    t.queue(with(&node, &[], &[f]))?;
                 }
                 // `always(p)`: `p` now, and `always(p)` next.
                 Ltl::Always(p) => {
                     let p = t.id(&p);
-                    work.push(with(&node, &[p], &[f]));
+                    t.queue(with(&node, &[p], &[f]))?;
                 }
             }
         }
@@ -812,11 +863,13 @@ impl Automaton {
                 _ => None,
             })
             .collect();
+        // There is one acceptance flag per (promise, state).
+        t.spend(promises.len().saturating_mul(nodes.len()))?;
         let accepting = promises
             .iter()
             .map(|(u, q)| nodes.iter().map(|n| !n.old.contains(u) || n.old.contains(q)).collect())
             .collect();
-        Automaton { initial, labels, next, accepting }
+        Ok(Automaton { initial, labels, next, accepting })
     }
 }
 
@@ -832,9 +885,27 @@ pub(crate) struct Literal {
 struct Tableau {
     forms: Vec<Ltl>,
     ids: HashMap<Ltl, u32>,
+    work: Vec<Pending>,
+    remaining: usize,
 }
 
 impl Tableau {
+    // Charge every branch when it is created. Waiting until it is popped
+    // leaves a wide disjunction free to clone a large pending set first.
+    fn queue(&mut self, node: Pending) -> Result<(), Error> {
+        self.spend(node.incoming.len() + node.new.len() + node.old.len() + node.next.len())?;
+        self.work.push(node);
+        Ok(())
+    }
+
+    fn spend(&mut self, count: usize) -> Result<(), Error> {
+        self.remaining = self
+            .remaining
+            .checked_sub(count)
+            .ok_or_else(|| Error::new("liveness tableau exceeded its construction limit"))?;
+        Ok(())
+    }
+
     fn id(&mut self, f: &Ltl) -> u32 {
         if let Some(id) = self.ids.get(f) {
             return *id;

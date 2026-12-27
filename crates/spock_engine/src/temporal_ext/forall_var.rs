@@ -191,7 +191,7 @@ fn check_ltl(
         live::negate(formula, args, true, &mut env, &mut planner)?
     };
     let (ltl_body, extracted_fair) = live::extract_fairness(negated);
-    let aut = Automaton::new(&ltl_body);
+    let aut = Automaton::new(&ltl_body)?;
     let limit = ctx.product_limit();
 
     // Counterexample search is existential. Without step predicates,

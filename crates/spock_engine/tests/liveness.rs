@@ -121,6 +121,45 @@ fn with_weak_fairness_the_clock_goes_round() {
 }
 
 #[test]
+fn some_hour_recurs_without_a_tableau_state_for_every_subset() {
+    // #97. A fair clock moves forever and visits every hour. Without
+    // fairness, a stutter still shows an hour but does not tick.
+    let source = r#"
+        struct State { hr: 1..=12 }
+        impl State {
+            action init() -> State { any hr in 1..=12 { State { hr } } }
+            action next(self) -> State {
+                State { hr: if self.hr != 12 { self.hr + 1 } else { 1 } }
+            }
+            fn some_hour() -> Temporal {
+                exists n in 1..=12 { always(eventually(fn(s: State) { s.hr == n })) }
+            }
+            fn some_tick() -> Temporal {
+                exists n in 1..=12 { always(eventually(fn(s: State, t: State) { t.hr == n })) }
+            }
+            fn partial() -> Temporal {
+                exists n in 1..=12 { always(eventually(fn(s: State) { s.hr / (12 - n) == 1 })) }
+            }
+        }
+        model hour { init = State::init; next = State::next; properties = [State::some_hour]; }
+        model tick { ..hour; properties = [State::some_tick]; }
+        model fair { ..tick; fairness = [weakly_fair(State::next)]; }
+        model bad { ..hour; properties = [State::partial]; }
+    "#;
+    for model in ["hour", "fair"] {
+        let report = check_both(&load(source, model));
+        assert_eq!(report.outcome, Outcome::Ok);
+        assert_eq!(report.distinct, 12);
+        assert!(report.unchecked.is_empty());
+    }
+    assert_eq!(lasso(&check_both(&load(source, "tick"))), (vec![1], 0));
+    // A match at another binding must not mask the late atom's error.
+    let report = check_both(&load(source, "bad"));
+    let Outcome::Error { message, .. } = report.outcome else { panic!("{:?}", report.outcome) };
+    assert!(message.contains("division by zero"), "{message}");
+}
+
+#[test]
 fn a_loop_that_goes_round_violates_eventually_always() {
     let report = clock(&format!("{FAIR} properties = [State::stops_at_three];"));
     assert_eq!(lasso(&report), (vec![1, 2, 3], 0));
