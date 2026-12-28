@@ -947,4 +947,16 @@ Inv == {inv}
             check("size", "Cardinality(Msg) = 6", Tlc::Ok(5));
         }
     }
+    // Written inline, the set's elements are a struct, which holds every tag at once.
+    let inline = r#"
+---- MODULE T ----
+Msg == [type : {"a", "c"}, o : {"w1"}] \cup [type : {"b"}, n : {0, 1}]
+VARIABLES msgs
+Init == msgs = {}
+Next == \E m \in [type : {"a", "c"}, o : {"w1"}] : msgs' = msgs \cup {m}
+Inv == TRUE
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    assert_ends_as_tlc("inline", inline, cfg, Tlc::Ok(4));
 }

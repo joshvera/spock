@@ -6349,14 +6349,25 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::RecordLit(fields) => self.emit_record_lit(fields, scope, expected),
             ExprKind::RecordSet(fields) => {
-                if let Some(arms) = self.split_record_set_by_tag(expr, fields) {
+                let fkeys: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+                // Several tags: one variant's set for each, unless a struct with these fields can
+                // hold them all, which the struct case below writes as it is.
+                let as_enum = matches!(
+                    expected,
+                    Some(Ty::Set(inner)) if matches!(inner.as_ref(), Ty::TaggedEnum(_))
+                );
+                let has_struct = self.env.structs.values().any(|sd| {
+                    sd.fields.iter().map(|(k, _)| k.as_str()).collect::<BTreeSet<_>>() == fkeys
+                });
+                if (as_enum || !has_struct)
+                    && let Some(arms) = self.split_record_set_by_tag(expr, fields)
+                {
                     let sets: Vec<String> =
                         arms.iter().map(|arm| self.emit_expr_inner(arm, scope, expected)).collect();
                     return format!("({})", sets.join(" | "));
                 }
                 // Check if this RecordSet matches a single variant of a `TaggedEnum`
                 // (e.g. `TerminationMessage == [type : {TerminationMessageType}, pid : SlushLoopProcess]`).
-                let fkeys: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
                 for te in self.env.tagged_enums.values() {
                     if let Some((_, fdom)) = fields.iter().find(|(k, _)| k == &te.tag_field)
                         && let ExprKind::SetLit(items) = &fdom.kind
