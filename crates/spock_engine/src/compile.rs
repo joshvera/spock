@@ -2647,6 +2647,34 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(dst)
     }
 
+    /// In `x || (FLAG == "mode" && ...)`, the entire right operand is
+    /// false when its first guard is false. Dually, a leading true guard
+    /// decides a disjunction under `&&`. Never skip a demanded prefix.
+    fn short_identity(&mut self, mut right: &Expr, identity: bool) -> bool {
+        let chain = if identity { BinOp::Or } else { BinOp::And };
+        while let ExprKind::Binary(op, first, _) = &right.kind
+            && *op == chain
+        {
+            right = first;
+        }
+        let known = match &right.kind {
+            ExprKind::Bool(v) => Some(*v),
+            ExprKind::Const(id) => self.consts.get(id.index()).and_then(|w| w.as_bool()),
+            ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) => {
+                let (id, literal) = match (&a.kind, &b.kind) {
+                    (ExprKind::Const(id), ExprKind::Str(s))
+                    | (ExprKind::Str(s), ExprKind::Const(id)) => (id, s),
+                    _ => return false,
+                };
+                self.consts
+                    .get(id.index())
+                    .map(|w| (*w == self.heap.string(literal)) == (*op == BinOp::Eq))
+            }
+            _ => None,
+        };
+        known == Some(identity)
+    }
+
     fn binary(&mut self, op: BinOp, a: &Expr, b: &Expr, scope: &mut Scope) -> R<Reg> {
         // Fast path 1: tuple/struct literal equality `(a1..ak) == (b1..bk)` (e.g. TLA+'s
         // `UNCHANGED <<...>>`) or `e == (b1..bk)`: compare fields directly without building
@@ -2712,6 +2740,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             self.span = at;
             x = match then {
                 AfterLeft::Short { when, value, right } => {
+                    // Keep x, including its evaluation errors, in x || false and x && true.
+                    if when == value && self.short_identity(right, !when) {
+                        continue;
+                    }
                     // `x` decides it when `x == when`, and then the result is `value`.
                     let dst = self.fresh(Word::bool(value));
                     let end = self.label();
