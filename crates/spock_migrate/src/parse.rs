@@ -58,19 +58,6 @@ pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
     }
     let mut mods = Vec::new();
     collect_modules(root, source, &mut mods);
-    // Check direct imports before merging definitions from different modules.
-    for module in &mods {
-        if module.extends.iter().any(|name| name == "Sequences")
-            && let Some(def) = module.defs.iter().find(|d| {
-                matches!(
-                    d.name.as_str(),
-                    "Tail" | "Append" | "SubSeq" | "Head" | "Len" | "SelectSeq" | "Seq"
-                )
-            })
-        {
-            return Err(format!("{} is already defined by Sequences", def.name));
-        }
-    }
     if mods.is_empty() { Err("no TLA+ module found in source".to_string()) } else { Ok(mods) }
 }
 
@@ -104,6 +91,91 @@ pub(crate) fn resolve_source(source: &str) -> Result<TlaModule, String> {
     let root = modules.register(source, None)?;
     modules.discover(&root, None)?;
     modules.expanded(&root)
+}
+
+// Only the collection operators dispatched specially by the importer. An
+// unqualified declaration must not replace one already in scope through EXTENDS
+// or an unaliased INSTANCE. In particular TLC does not re-export Sequences.
+fn collection_owner(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Tail" | "Append" | "SubSeq" | "Head" | "Len" | "SelectSeq" | "Seq" => "Sequences",
+        "SetToBag" | "BagToSet" | "BagIn" | "CopiesIn" => "Bags",
+        "BagAdd" | "BagRemove" => "BagsExt",
+        "Cardinality" => "FiniteSets",
+        "ToSet" | "IsPrefix" | "IsStrictPrefix" | "BoundedSeq" | "LongestCommonPrefix" => {
+            "SequencesExt"
+        }
+        "Range" => "Functions",
+        "Transpose" | "IsTreeWithRoot" => "Graphs",
+        _ => return None,
+    })
+}
+
+fn check_collection_bindings(module: &TlaModule, imports: &HashSet<&str>) -> Result<(), String> {
+    fn check_name(name: &str, imports: &HashSet<&str>) -> Result<(), String> {
+        if let Some(owner) = collection_owner(name)
+            && imports.contains(owner)
+        {
+            return Err(format!("{name} is already defined by {owner}"));
+        }
+        Ok(())
+    }
+    fn check_def(def: &OpDef, imports: &HashSet<&str>) -> Result<(), String> {
+        check_name(&def.name, imports)?;
+        for param in &def.params {
+            check_name(&param.name, imports)?;
+        }
+        check_expr(&def.body, imports)
+    }
+    fn check_expr(expr: &Expr, imports: &HashSet<&str>) -> Result<(), String> {
+        if let ExprKind::Let { defs, body } = &expr.kind {
+            for def in defs {
+                check_def(def, imports)?;
+            }
+            return check_expr(body, imports);
+        }
+        let mut result = Ok(());
+        crate::emit::visit_expr_children(expr, &mut |child| {
+            if result.is_ok() {
+                result = check_expr(child, imports);
+            }
+        });
+        result
+    }
+    for def in &module.defs {
+        check_def(def, imports)?;
+    }
+    for assumption in &module.assumes {
+        check_expr(&assumption.expr, imports)?;
+    }
+    Ok(())
+}
+
+// LOCAL definitions still supply values to public helpers. Give them private
+// names and rewrite their uses before flattening, never in the importing module.
+fn qualify_private_collections(module: &mut TlaModule, index: usize) {
+    let mut bindings = HashMap::new();
+    for def in &mut module.defs {
+        if def.is_local && collection_owner(&def.name).is_some() {
+            let name = format!("Local-{index}-{}", def.name);
+            let old = std::mem::replace(&mut def.name, name.clone());
+            bindings.insert(old, Expr::new(ExprKind::Ident(name), def.span));
+        }
+    }
+    if bindings.is_empty() {
+        return;
+    }
+    for def in &mut module.defs {
+        def.body = crate::action::subst_expr(&def.body, &bindings);
+    }
+    for assumption in &mut module.assumes {
+        assumption.expr = crate::action::subst_expr(&assumption.expr, &bindings);
+    }
+    for inst in &mut module.instances {
+        for (_, value) in &mut inst.substitutions {
+            *value = crate::action::subst_expr(value, &bindings);
+        }
+    }
 }
 
 impl ModuleLoader {
@@ -201,7 +273,59 @@ impl ModuleLoader {
                 todo.push(dep);
             }
         }
+        for id in seen {
+            self.check_imports(&id)?;
+        }
         Ok(())
+    }
+
+    fn check_imports(&self, root: &str) -> Result<(), String> {
+        let mut imports = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut todo = vec![root];
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if is_stdlib_module(id) {
+                imports.insert(id);
+                continue;
+            }
+            let module = self.get(id)?;
+            todo.extend(module.extends.iter().map(String::as_str));
+            todo.extend(
+                module
+                    .instances
+                    .iter()
+                    .filter(|i| i.alias.is_none() && (!i.is_local || id == root))
+                    .map(|i| i.module.as_str()),
+            );
+        }
+        if imports.contains("Graphs") {
+            imports.insert("SequencesExt");
+        }
+        if imports.contains("SequencesExt") {
+            imports.extend(["Sequences", "Bags", "FiniteSetsExt"]);
+        }
+        if imports.contains("FiniteSetsExt") {
+            imports.extend(["FiniteSets", "Functions"]);
+        }
+        // SANY can warn and select one of two public exports. Flattening
+        // loses this precedence, so refuse rather than picking the user body.
+        for id in seen {
+            if id == root || is_stdlib_module(id) {
+                continue;
+            }
+            for def in &self.get(id)?.defs {
+                if !def.is_local
+                    && let Some(owner) = collection_owner(&def.name)
+                    && imports.contains(owner)
+                {
+                    return Err(format!("ambiguous import of {} from {id} and {owner}", def.name));
+                }
+            }
+        }
+        check_collection_bindings(self.get(root)?, &imports)
     }
 
     fn get(&self, name: &str) -> Result<&TlaModule, String> {
@@ -217,6 +341,10 @@ impl ModuleLoader {
     fn graph(&self, root: &str) -> Result<Vec<TlaModule>, String> {
         let mut ordered = Vec::new();
         self.visit(root, &mut HashSet::new(), &mut HashSet::new(), &mut ordered)?;
+        let dependencies = ordered.len().saturating_sub(1);
+        for (index, module) in ordered.iter_mut().take(dependencies).enumerate() {
+            qualify_private_collections(module, index);
+        }
         Ok(ordered)
     }
 

@@ -190,3 +190,62 @@ ASSUME X!Flag
     );
     files.rejects("A");
 }
+
+#[test]
+fn local_sequence_operator_stays_in_its_defining_module() {
+    let files = Modules::new("private_tail");
+    fs::write(
+        files.0.join("Wrapper.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    for (value, expected) in [("1", "1"), ("Tail(<<1,2>>)", "<<99>>")] {
+        files.write("Helper", &format!("---- MODULE Helper ----\nEXTENDS Integers\nLOCAL Tail(s) == <<99>>\nHelperVal == {value}\n===="));
+        files.write(
+            "Wrapper",
+            &format!(
+                r"---- MODULE Wrapper ----
+EXTENDS Integers, Sequences, Helper
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == HelperVal = {expected} /\ Tail(<<1,2>>) = <<2>>
+===="
+            ),
+        );
+        for optimize in [true, false] {
+            let result = migrate_file(
+                &files.0.join("Wrapper.tla"),
+                None,
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            let program = spock_types::load("wrapper.spock", &result.code, None).unwrap();
+            let report = check(
+                &program,
+                &Options { workers: 1, max_memory_bytes: Some(200000000), ..Options::exact() },
+            );
+            assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+            assert!(report.unchecked.is_empty());
+        }
+    }
+}
+
+#[test]
+fn transitive_sequence_import_prevents_redeclaration() {
+    let files = Modules::new("transitive_tail");
+    files.write("Helper", "---- MODULE Helper ----\nEXTENDS Sequences\n====");
+    files.write("Wrapper", "---- MODULE Wrapper ----\nEXTENDS Helper\nTail(s) == s\n====");
+    files.rejects("Tail");
+}
+
+#[test]
+fn conflicting_public_exports_cannot_silently_replace_the_builtin() {
+    let files = Modules::new("sibling_tail");
+    files.write("Helper", "---- MODULE Helper ----\nEXTENDS Integers\nTail(s) == <<99>>\n====");
+    files.write(
+        "Wrapper",
+        "---- MODULE Wrapper ----\nEXTENDS Sequences, Helper\nF(s) == Tail(s)\n====",
+    );
+    files.rejects("ambiguous import of Tail");
+}

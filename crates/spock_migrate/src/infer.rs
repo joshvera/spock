@@ -1306,7 +1306,7 @@ pub(crate) fn infer_with_strings(
                 return false;
             }
             !checked_invs.var_sets.get(v).is_some_and(|rhss| {
-                rhss.iter().any(|rhs| set_expr_constrains_to(rhs, def_name, &defs_by_name, 0))
+                rhss.iter().any(|rhs| set_expr_constrains_to(rhs, def_name, &defs_by_name, &env, 0))
             })
         });
         if leaked {
@@ -2209,6 +2209,7 @@ fn set_expr_constrains_to(
     rhs: &Expr,
     target_def: &str,
     defs: &HashMap<String, &OpDef>,
+    env: &TypeEnv,
     depth: usize,
 ) -> bool {
     if depth > 32 {
@@ -2219,17 +2220,18 @@ fn set_expr_constrains_to(
         ExprKind::Ident(n) => defs
             .get(n.as_str())
             .filter(|d| !d.is_recursive && d.params.is_empty())
-            .is_some_and(|d| set_expr_constrains_to(&d.body, target_def, defs, depth + 1)),
+            .is_some_and(|d| set_expr_constrains_to(&d.body, target_def, defs, env, depth + 1)),
         ExprKind::FuncSet { codomain, .. } => {
-            set_expr_constrains_to(codomain, target_def, defs, depth + 1)
+            set_expr_constrains_to(codomain, target_def, defs, env, depth + 1)
         }
         ExprKind::Prefix(PrefixOp::Powerset, inner) => {
-            set_expr_constrains_to(inner, target_def, defs, depth + 1)
+            set_expr_constrains_to(inner, target_def, defs, env, depth + 1)
         }
         ExprKind::Apply { callee, args }
-            if matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq") && args.len() == 1 =>
+            if matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq" && !defs.contains_key(n) && !env.cfg_overrides.contains_key(n))
+                && args.len() == 1 =>
         {
-            set_expr_constrains_to(&args[0], target_def, defs, depth + 1)
+            set_expr_constrains_to(&args[0], target_def, defs, env, depth + 1)
         }
         _ => false,
     }
@@ -3128,6 +3130,8 @@ fn type_from_set_expr(
         ExprKind::Apply { callee, args } => {
             if let ExprKind::Ident(f) = &callee.kind
                 && f == "Seq"
+                && !defs.contains_key(f)
+                && !env.cfg_overrides.contains_key(f)
                 && args.len() == 1
             {
                 let et = type_from_set_expr(&args[0], hint_name, defs, env, solver);
@@ -4282,7 +4286,7 @@ fn infer_expr(
             if let ExprKind::Ident(fname) = &callee.kind {
                 let builtin = !defs.contains_key(fname) && !env.cfg_overrides.contains_key(fname);
                 match fname.as_str() {
-                    "Len" | "Cardinality" => {
+                    "Len" | "Cardinality" if builtin => {
                         if fname == "Len" && arg_tys.len() == 1 {
                             let e = solver.fresh();
                             solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
@@ -4458,18 +4462,7 @@ fn infer_expr(
                         }
                         return seq_ty;
                     }
-                    "Seq" if arg_tys.len() == 1 => {
-                        if let Some(ov) = env.cfg_overrides.get("Seq")
-                            && let Some((params, ret)) = op_sigs.get(ov)
-                        {
-                            for ((_, pt), at) in params.iter().zip(&arg_tys) {
-                                solver.unify(pt, at);
-                            }
-                            let e = solver.fresh();
-                            solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
-                            let seq_set = Ty::Set(Box::new(Ty::Seq(Box::new(solver.resolve(&e)))));
-                            return solver.unify(ret, &seq_set);
-                        }
+                    "Seq" if builtin && arg_tys.len() == 1 => {
                         let e = solver.fresh();
                         solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
                         return Ty::Set(Box::new(Ty::Seq(Box::new(solver.resolve(&e)))));
@@ -4770,7 +4763,7 @@ fn infer_expr(
                         && matches!(
                             &hi.kind,
                             ExprKind::Apply { callee, .. }
-                                if matches!(&callee.kind, ExprKind::Ident(f) if f == "Cardinality" || f == "Len")
+                                if matches!(&callee.kind, ExprKind::Ident(f) if matches!(f.as_str(), "Cardinality" | "Len") && !defs.contains_key(f) && !env.cfg_overrides.contains_key(f))
                         )
             ) {
                 return Ty::Set(Box::new(Ty::Seq(Box::new(v))));

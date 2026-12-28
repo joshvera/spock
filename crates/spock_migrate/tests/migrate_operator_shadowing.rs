@@ -131,3 +131,58 @@ fn sequence_shortcuts_respect_the_selected_operator() {
         );
     }
 }
+
+#[test]
+fn seq_membership_uses_the_declared_set() {
+    for optimize in [true, false] {
+        assert!(matches!(
+            run("", "Seq(S) == {<<99>>}", r"<<1>> \in Seq({1})", CFG, optimize),
+            Outcome::InvariantViolated { .. }
+        ));
+        assert_eq!(run("", "Seq(S) == {99}", r"99 \in Seq({1})", CFG, optimize), Outcome::Ok);
+        assert_eq!(run(", Sequences", "", r"<<1>> \in Seq({1})", CFG, optimize), Outcome::Ok);
+        let cfg = format!("{CFG}CONSTANT Seq <- Custom\n");
+        assert_eq!(
+            run(", Sequences", "Custom(S) == {99}", r"99 \in Seq({1})", &cfg, optimize),
+            Outcome::Ok
+        );
+    }
+}
+
+#[test]
+fn length_names_can_return_sequences() {
+    for (name, imports, arg) in
+        [("Len", ", Sequences", "<<1,2>>"), ("Cardinality", ", FiniteSets", "{1,2}")]
+    {
+        let predicate = format!("{name}({arg}) = <<99>>");
+        let cfg = format!("{CFG}CONSTANT {name} <- Custom\n");
+        for optimize in [true, false] {
+            assert_eq!(
+                run("", &format!("{name}(s) == <<99>>"), &predicate, CFG, optimize),
+                Outcome::Ok
+            );
+            assert_eq!(
+                run(imports, "Custom(s) == <<99>>", &predicate, &cfg, optimize),
+                Outcome::Ok
+            );
+            assert_eq!(run(imports, "", &format!("{name}({arg}) = 2"), CFG, optimize), Outcome::Ok);
+        }
+    }
+}
+
+#[test]
+fn imported_names_are_reserved_only_when_visible() {
+    for (import, def, name) in [
+        ("INSTANCE Sequences", "Tail(s) == s", "Tail"),
+        ("EXTENDS Bags", "BagIn(e,b) == FALSE", "BagIn"),
+        ("EXTENDS SequencesExt", "ToSet(s) == {}", "ToSet"),
+        ("EXTENDS SequencesExt", "Tail(s) == s", "Tail"),
+        ("EXTENDS Sequences", "F(Tail(_)) == Tail(1)", "Tail"),
+        ("EXTENDS Sequences", "F == LET Tail(s) == s IN Tail(1)", "Tail"),
+    ] {
+        let src = format!("---- MODULE M ----\n{import}\n{def}\n====");
+        let err = migrate_str(&src, None, &MigrateOptions::default()).unwrap_err();
+        assert!(err.contains(name), "{err}");
+    }
+    assert_eq!(run(", TLC", "Tail(s) == <<99>>", "Tail(<<1,2>>) = <<99>>", CFG, true), Outcome::Ok);
+}

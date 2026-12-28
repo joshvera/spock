@@ -577,7 +577,7 @@ impl<'a> Emitter<'a> {
                     || matches!(&def.body.kind, ExprKind::RecordSet(fs)
                         if fs.iter().any(|(_, v)| matches!(&v.kind, ExprKind::Apply { callee, .. }
                             if matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
-                                && !self.env.cfg_overrides.contains_key("Seq")))))
+                                && self.is_builtin_call("Seq")))))
             {
                 continue;
             }
@@ -1385,7 +1385,7 @@ impl<'a> Emitter<'a> {
                 if let ExprKind::Ident(f) = &callee.kind
                     && f == "Seq"
                     && args.len() == 1
-                    && !self.env.cfg_overrides.contains_key("Seq")
+                    && self.is_builtin_call("Seq")
                     && let Ty::Seq(et) = eff_ty
                 {
                     return self.set_expr_exact_match_ty(&args[0], et, None, depth + 1);
@@ -1509,8 +1509,7 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(f) = &callee.kind {
-                    if f == "Seq" && args.len() == 1 && !self.env.cfg_overrides.contains_key("Seq")
-                    {
+                    if f == "Seq" && args.len() == 1 && self.is_builtin_call("Seq") {
                         return true;
                     }
                     let eff_f = self.env.cfg_overrides.get(f).map(String::as_str).unwrap_or(f);
@@ -1952,7 +1951,7 @@ impl<'a> Emitter<'a> {
         if let ExprKind::Apply { callee, args } = &rhs.kind
             && matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
             && args.len() == 1
-            && !self.env.cfg_overrides.contains_key("Seq")
+            && self.is_builtin_call("Seq")
         {
             if let Some(Ty::Map(kt, vt)) = eff_ty {
                 let kv = fresh_local_name("_k", scope);
@@ -8941,7 +8940,7 @@ impl<'a> Emitter<'a> {
                 && let ExprKind::Apply { callee, args } = &inner.kind
                 && matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
                 && args.len() == 1
-                && !self.env.cfg_overrides.contains_key("Seq")
+                && self.is_builtin_call("Seq")
             {
                 let l = self.emit_expr(lhs, scope, None);
                 let s_dom = self.emit_set_value(&args[0], scope);
@@ -8960,7 +8959,7 @@ impl<'a> Emitter<'a> {
                 && let (fk, Expr { kind: ExprKind::Apply { callee: sc, args: sa }, .. }) = &fs[0]
                 && matches!(&sc.kind, ExprKind::Ident(n) if n == "Seq")
                 && sa.len() == 1
-                && !self.env.cfg_overrides.contains_key("Seq")
+                && self.is_builtin_call("Seq")
             {
                 let mut smap = HashMap::new();
                 for (p, a) in def.params.iter().zip(args) {
@@ -8982,7 +8981,7 @@ impl<'a> Emitter<'a> {
                 && args.len() == 1
                 && let ExprKind::Ident(sn) = &callee.kind
                 && sn == "Seq"
-                && !self.env.cfg_overrides.contains_key("Seq")
+                && self.is_builtin_call("Seq")
             {
                 let l = self.emit_expr(lhs, scope, None);
                 let l_recv = wrap_recv(&l, lhs);
@@ -9039,7 +9038,7 @@ impl<'a> Emitter<'a> {
                         | ExprKind::FuncSet { .. }
                 ) || matches!(&dom.kind, ExprKind::Apply { callee, args } if {
                     if let ExprKind::Ident(f) = &callee.kind {
-                        if f == "Seq" && args.len() == 1 {
+                        if f == "Seq" && self.is_builtin_call(f) && args.len() == 1 {
                             true
                         } else {
                             let eff_f = self.env.cfg_overrides.get(f).map(String::as_str).unwrap_or(f);
@@ -9168,7 +9167,7 @@ impl<'a> Emitter<'a> {
                     } else if let ExprKind::Apply { callee: sc, args: sargs } = &codomain.kind
                         && sargs.len() == 1
                         && matches!(&sc.kind, ExprKind::Ident(sn) if sn == "Seq")
-                        && !self.env.cfg_overrides.contains_key("Seq")
+                        && self.is_builtin_call("Seq")
                     {
                         let elem_dom = self.emit_set_value(&sargs[0], scope);
                         format!("all _e in {l_recv}[_k].elements() {{ _e in {elem_dom} }}")
@@ -9192,7 +9191,7 @@ impl<'a> Emitter<'a> {
             if let ExprKind::Apply { callee, args } = &rhs.kind
                 && matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
                 && args.len() == 1
-                && !self.env.cfg_overrides.contains_key("Seq")
+                && self.is_builtin_call("Seq")
             {
                 let l = self.emit_expr(lhs, scope, None);
                 let recv = wrap_recv(&l, lhs);
@@ -9888,7 +9887,7 @@ impl<'a> Emitter<'a> {
             {
                 // Seq({}) contains only the empty sequence. With any
                 // element there is a sequence of every length.
-                if self.env.cfg_overrides.contains_key("Seq") || self.defs.contains_key("Seq") {
+                if !self.is_builtin_call("Seq") {
                     return None;
                 }
                 match test {
@@ -10341,7 +10340,7 @@ impl<'a> Emitter<'a> {
                         .clone();
                     return format!("{helper}({r}.node, {r}.edge)");
                 }
-                "Cardinality" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                "Cardinality" if builtin && args.len() == 1 => {
                     if self.known_empty_set(&args[0]) == Some(true) {
                         return "0".into();
                     }
@@ -10642,7 +10641,7 @@ impl<'a> Emitter<'a> {
                         "{{{k} -> if {k} == {e} {{ {br}[{k}] - 1 }} else {{ {br}[{k}] }} for {k} in {{{k2} for {k2} in {br}.keys() if {k2} != {e} || {br}[{k2}] > 1}}}}"
                     );
                 }
-                "Len" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                "Len" if builtin && args.len() == 1 => {
                     if matches!(&args[0].kind, ExprKind::TupleLit(xs) if xs.is_empty()) {
                         return "0".into();
                     }
@@ -11010,7 +11009,7 @@ impl<'a> Emitter<'a> {
                 || matches!(
                     &hi.kind,
                     ExprKind::Apply { callee, .. }
-                        if matches!(&callee.kind, ExprKind::Ident(f) if f == "Cardinality" || f == "Len")
+                        if matches!(&callee.kind, ExprKind::Ident(f) if matches!(f.as_str(), "Cardinality" | "Len") && self.is_builtin_call(f))
                 ))
         {
             let elem_ty = match expected {
@@ -13764,7 +13763,7 @@ fn needs_sequence(e: &Expr, name: &str, emitter: &Emitter<'_>) -> bool {
     found
 }
 
-fn visit_expr_children(expr: &Expr, f: &mut impl FnMut(&Expr)) {
+pub(crate) fn visit_expr_children(expr: &Expr, f: &mut impl FnMut(&Expr)) {
     match &expr.kind {
         ExprKind::Bool(_)
         | ExprKind::Int(_)
