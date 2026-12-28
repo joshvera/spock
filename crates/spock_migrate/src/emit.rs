@@ -4561,10 +4561,10 @@ impl<'a> Emitter<'a> {
                 } if is_action_expr(body, self.env)
             )
         }) {
-            let ex = flat.remove(ex_idx);
-            let ExprKind::Quant { bounds, body, .. } = ex.kind else { unreachable!() };
+            let mut ex = flat.remove(ex_idx);
+            let ExprKind::Quant { bounds, .. } = &ex.kind else { unreachable!() };
             let mut bound_names = HashSet::new();
-            for b in &bounds {
+            for b in bounds {
                 for p in &b.pats {
                     for n in p.names() {
                         bound_names.insert(n.to_string());
@@ -4592,6 +4592,18 @@ impl<'a> Emitter<'a> {
                 let gs = self.emit_expr(g, scope, Some(&Ty::Bool));
                 stmts.push(format!("require {gs};"));
             }
+            // Inlining can expose a helper's existential binder with the same
+            // name as a caller's parameter. Moving x' = t into that helper
+            // must keep the caller's t, including inside quantified fairness.
+            let mut reserved = HashSet::new();
+            for c in &inner_conjs {
+                free_idents(c, &mut reserved);
+            }
+            if !reserved.is_disjoint(&bound_names) {
+                reserved.extend(bound_names);
+                ex = crate::action::avoid_action_capture(&ex, reserved);
+            }
+            let ExprKind::Quant { bounds, body, .. } = ex.kind else { unreachable!() };
             let ex_str = self.emit_exists_action(&bounds, &body, &inner_conjs, scope);
             stmts.push(ex_str);
             return stmts.join("\n        ");

@@ -359,6 +359,13 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
     subst_expr_inner(expr, bindings, &rhs_frees)
 }
 
+/// Rename binders before moving sibling action conjuncts under them.
+/// Fresh names must also avoid free references in the original expression.
+pub(crate) fn avoid_action_capture(expr: &Expr, mut reserved: HashSet<String>) -> Expr {
+    free_idents(expr, &mut reserved);
+    subst_expr_inner(expr, &HashMap::new(), &reserved)
+}
+
 fn alpha_rename_pat(
     pat: &BoundPat,
     inner: &mut HashMap<String, Expr>,
