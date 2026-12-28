@@ -6914,6 +6914,21 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_expr_inner(&mut self, expr: &Expr, scope: &Scope, expected: Option<&Ty>) -> String {
+        // Only the deadlock flag follows directly from the imported
+        // model. Search mode and worker count are TLC runtime settings.
+        if let Some(field) = crate::infer::tlc_config_field(expr)
+            && self.module.extends.iter().any(|m| m == "TLC")
+            && self.is_builtin_call("TLCGet")
+            && !scope.locals.contains_key("TLCGet")
+        {
+            return match field {
+                "deadlock" => self.cfg.check_deadlock.unwrap_or(true).to_string(),
+                "worker" | "mode" => self.unresolved_expr(format!(
+                    "TLCGet(\"config\").{field} requires TLC runtime settings unavailable during migration"
+                )),
+                _ => self.unresolved_expr(format!("unsupported TLCGet config field {field}")),
+            };
+        }
         match &expr.kind {
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Int(n) => n.to_string(),

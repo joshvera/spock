@@ -3693,6 +3693,25 @@ fn extract_typeok_constraints(
 
 type RawOpSigs = HashMap<String, (Vec<(String, Ty)>, Ty)>;
 
+// The two spellings select the same field. Callers still check
+// whether this is TLC's operator or a user definition.
+pub(super) fn tlc_config_field(expr: &Expr) -> Option<&str> {
+    let (base, name) = match &expr.kind {
+        ExprKind::FieldAccess(base, name) => (base, name),
+        ExprKind::FuncApply { base, args } => {
+            let [key] = args.as_slice() else { return None };
+            let ExprKind::Str(name) = &key.kind else { return None };
+            (base, name)
+        }
+        _ => return None,
+    };
+    let ExprKind::Apply { callee, args } = &base.kind else { return None };
+    let [arg] = args.as_slice() else { return None };
+    (matches!(&callee.kind, ExprKind::Ident(n) if n == "TLCGet")
+        && matches!(&arg.kind, ExprKind::Str(s) if s == "config"))
+    .then_some(name)
+}
+
 fn infer_expr(
     expr: &Expr,
     locals: &mut HashMap<String, Ty>,
@@ -3702,6 +3721,15 @@ fn infer_expr(
     env: &mut TypeEnv,
     solver: &mut Solver,
 ) -> Ty {
+    if tlc_config_field(expr) == Some("deadlock")
+        && !defs.contains_key("TLCGet")
+        && !locals.contains_key("TLCGet")
+        && !env.cfg_overrides.contains_key("TLCGet")
+        && !env.consts.contains_key("TLCGet")
+        && !var_set.contains("TLCGet")
+    {
+        return Ty::Bool;
+    }
     match &expr.kind {
         ExprKind::Bool(_) => Ty::Bool,
         ExprKind::Int(_) => Ty::Int,

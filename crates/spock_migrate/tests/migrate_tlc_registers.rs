@@ -116,3 +116,44 @@ Inv == x <= 1
         true,
     );
 }
+
+#[test]
+fn deadlock_metadata_follows_the_model_configuration() {
+    let base = REGISTER.replace(r"TLCSet(1, 42) /\ x' = TLCGet(1)", "x' = x");
+    for (setting, enabled) in
+        [("", true), ("CHECK_DEADLOCK TRUE", true), ("CHECK_DEADLOCK FALSE", false)]
+    {
+        let cfg = CFG.replace("CHECK_DEADLOCK FALSE", setting);
+        for read in [r#"TLCGet("config").deadlock"#, r#"TLCGet("config")["deadlock"]"#] {
+            for optimize in [true, false] {
+                let src = base.replace("Inv == x = 0", &format!("Inv == {read}"));
+                let opts = MigrateOptions { optimize, ..Default::default() };
+                let r = migrate_str(&src, Some(&cfg), &opts).unwrap();
+                assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+                let p = spock_types::load("metadata.spock", &r.code, None).unwrap();
+                let report = check(&p, &Options { workers: 1, ..Options::exact() });
+                assert!(report.unchecked.is_empty());
+                if enabled {
+                    assert_eq!(report.outcome, Outcome::Ok);
+                } else {
+                    assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn deadlock_metadata_cannot_replace_a_user_definition() {
+    check_model(
+        r#"---- MODULE M ----
+EXTENDS Integers
+VARIABLE x
+TLCGet(k) == [deadlock |-> TRUE]
+Init == x = 0
+Next == x' = x
+Inv == TLCGet("config").deadlock
+===="#,
+        false,
+    );
+}
