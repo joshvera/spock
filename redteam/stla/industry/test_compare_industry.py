@@ -232,6 +232,53 @@ class WitnessTests(unittest.TestCase):
         row = self.compare(check=failure(trace=frames))
         self.assertEqual(row["witness_review"], "state-value")
 
+    def test_flat_records_use_every_declared_field_in_every_state(self):
+        decl = "struct View { display_name: String, done: Bool, delta: Int, }\n"
+        code = decl + SOURCE.replace("phase: String", "phase: View")
+        frames = json.loads(failure())["trace"]
+        ref = TRACE
+        for frame in frames:
+            s = frame["state"]
+            label = s["phase"] + ", done |-> FALSE]"
+            record = dict(display_name=label, done=s["wrote_once"], delta=s["delta"])
+            ref = ref.replace(
+                'phase = "' + s["phase"] + '"',
+                'phase = [ delta |-> %d,\n  displayName |-> "%s", done |-> %s ]'
+                % (record["delta"], label, str(record["done"]).upper()),
+            )
+            s["phase"] = record
+        check = failure(trace=frames)
+        self.assertEqual(self.compare(ref, check, code=code)["status"], "witness-match")
+        for old, new in (
+            ("delta |-> 0", "delta |-> 1"),
+            ("delta |-> 0", "delta |-> FALSE"),
+            ("delta |-> 0", "delta |-> 0, delta |-> 0"),
+            ("delta |-> 0", "hidden |-> 0"),
+            ("delta |-> 0,", ""),
+            ("displayName", "display_name"),
+            ("busy,", "busy ,"),
+            ("TRUE ]", "TRUE ] extra"),
+            ("TRUE ]", "TRUE, hidden |-> 0 ]"),
+            ("TRUE ]", "1 ]"),
+        ):
+            with self.subTest(change=new):
+                row = self.compare(ref.replace(old, new, 1), check, code=code)
+                self.assertEqual(row["status"], "same-failure-class-review", row)
+        for schema in (
+            code.replace(decl, ""),
+            decl + code,
+            code.replace("done: Bool", "done: Int"),
+            code.replace("done: Bool", "done: Bool, hidden: Bool"),
+            code.replace("done: Bool", "done: Bool, done: Bool"),
+        ):
+            row = self.compare(ref, check, code=schema)
+            self.assertEqual(row["status"], "same-failure-class-review", row)
+        original = frames[1]["state"]["phase"]
+        for bad in ({"delta": False}, {"done": 1}, {"hidden": 1}):
+            frames[1]["state"]["phase"] = original | bad
+            row = self.compare(ref, failure(trace=frames), code=code)
+            self.assertEqual(row["status"], "same-failure-class-review", row)
+
     def test_uncertain_or_unchecked_witnesses_remain_unconfirmed(self):
         for opts in (
             dict(config=""),

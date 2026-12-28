@@ -132,17 +132,52 @@ def _configured(target, config: str, code: str) -> bool:
     return entries.count("State::" + name) == 1
 
 
-def _compare_states(body, headers, trace, code) -> str | None:
-    declarations = re.findall(r"^struct State\s*\{([^{}]*)\}", code, re.MULTILINE)
+def _fields(code, ty):
+    declarations = re.findall(rf"^struct {re.escape(ty)}\s*\{{([^{{}}]*)\}}", code, re.MULTILINE)
     if len(declarations) != 1:
-        return "state-schema"
+        return None
     fields = {}
     for declaration in declarations[0].strip().removesuffix(",").split(","):
         name, _, ty = declaration.strip().partition(":")
         if not name or not ty or name in fields:
-            return "state-schema"
+            return None
         fields[name] = ty.strip()
+    return fields
 
+
+def _same_record(text, value, fields, names):
+    """Consume one complete TLC record, including all field names and scalar types."""
+    if not fields or value.keys() != fields.keys() or not text.startswith("["):
+        return False
+    rest = text[1:].lstrip()
+    seen = set()
+    for i in range(len(fields)):
+        label = re.match(r"([A-Za-z_]\w*) \|-> ", rest)
+        if not label:
+            return False
+        field = _snake(label[1])
+        if field not in fields or field in seen or names.setdefault(field, label[1]) != label[1]:
+            return False
+        seen.add(field)
+        # Consume the entire typed literal before looking for separators.
+        literal = _literal(value[field], fields[field])
+        rest = rest[label.end():]
+        if literal is None or not rest.startswith(literal):
+            return False
+        rest = rest[len(literal):].lstrip()
+        if i + 1 < len(fields):
+            if not rest.startswith(","):
+                return False
+            rest = rest[1:].lstrip()
+    return rest == "]"
+
+
+def _compare_states(body, headers, trace, code) -> str | None:
+    fields = _fields(code, "State")
+    if not fields:
+        return "state-schema"
+    records = {}
+    record_names = {}
     raw_names = None
     for i, (ref, frame) in enumerate(zip(headers, trace)):
         if ref[1] != str(i + 1) or (ref[2] == "Initial predicate") != (i == 0):
@@ -158,17 +193,26 @@ def _compare_states(body, headers, trace, code) -> str | None:
         ):
             return "state-schema"
         end = headers[i + 1].start() if i + 1 < len(headers) else len(body)
-        lines = body[ref.end():end].strip("\n").split("\n")
+        # TLC indents wrapped record fields. Keep them with the assignment.
+        lines = re.split(r"\n(?![ \t])", body[ref.end():end].strip("\n"))
         seen = {}
         for line in lines:
-            entry = re.fullmatch(r"(?:/\\ )?([A-Za-z_]\w*) = (.+)", line)
+            entry = re.fullmatch(r"(?:/\\ )?([A-Za-z_]\w*) = (.+)", line, re.DOTALL)
             if not entry:
                 return "state-format"
             field = _snake(entry[1])
             if field in seen or field not in fields:
                 return "state-schema"
             seen[field] = entry[1]
-            if not _same_value(entry[2], frame["state"][field], fields[field]):
+            value, ty = frame["state"][field], fields[field]
+            if isinstance(value, dict):
+                if not re.fullmatch(r"[A-Za-z_]\w*", ty):
+                    return "state-value"
+                if ty not in records:
+                    records[ty] = _fields(code, ty)
+                if not _same_record(entry[2], value, records[ty], record_names.setdefault(ty, {})):
+                    return "state-value"
+            elif not _same_value(entry[2], value, ty):
                 return "state-value"
         if seen.keys() != fields.keys() or (raw_names is not None and raw_names != seen):
             return "state-schema"

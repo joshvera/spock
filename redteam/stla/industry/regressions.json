@@ -136,6 +136,27 @@
       "status": "clean-match",
       "reference": 0
     },
+    "10ca143076db28db36d8": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessAzure.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "0ed4e34573fc18f70890": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessAzureChina.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "7367a41fac0c7faa319c": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessAzureUSGovernment.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
     "3aef508ea398b4e84b44": {
       "project": "github/gh-aw",
       "module": "specs/otel/WorkloadIdentity.tla",
@@ -409,10 +430,24 @@
       "status": "clean-match",
       "reference": 0
     },
+    "e960d6fbb6249944d066": {
+      "project": "microsoft/webui",
+      "module": "verification/tla/FrameworkHydrationCompletion.tla",
+      "config": "verification/tla/FrameworkHydrationCompletion.cfg",
+      "status": "witness-match",
+      "reference": 11
+    },
     "0acc250362eaff365889": {
       "project": "microsoft/webui",
       "module": "verification/tla/FrameworkLazyShareInFlight.tla",
       "config": "verification/tla/FrameworkLazyShareInFlight.cfg",
+      "status": "witness-match",
+      "reference": 11
+    },
+    "5469275bf0eb69f23567": {
+      "project": "microsoft/webui",
+      "module": "verification/tla/FrameworkStreamingSpans.tla",
+      "config": "verification/tla/FrameworkStreamingSpans.cfg",
       "status": "witness-match",
       "reference": 11
     },
@@ -667,6 +702,34 @@
       "config": "seaweed-block/docs/spec/cfg/S9_guard_G3.cfg",
       "status": "clean-match",
       "reference": 0
+    },
+    "cfdd4ee914f9c4c25bc1": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RetentionGCTiming.tla",
+      "config": "seaweed-block/docs/spec/cfg/S9_reach_delete.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "60e525de22e377fe6d31": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RetentionGCTiming.tla",
+      "config": "seaweed-block/docs/spec/cfg/S9_reach_publish.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "ffe5fb8ea490b9252961": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RetentionGCTiming.tla",
+      "config": "seaweed-block/docs/spec/cfg/S9_red_G1_D3.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "a054c408ff5e8f99b02f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RetentionGCTiming.tla",
+      "config": "seaweed-block/docs/spec/cfg/S9_red_G1_noguard.cfg",
+      "status": "witness-match",
+      "reference": 12
     },
     "b1dfbc95dac2c554877f": {
       "project": "seaweedfs/seaweedfs",
