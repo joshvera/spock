@@ -515,6 +515,9 @@ fn consider_item(item: &Item, offset: u32, found: &mut Option<Hit>) {
             if let ast::TypeDef::Alias(target) = &ty.def {
                 consider_type(target, offset, found);
             }
+            if let Some(clause) = &ty.where_clause {
+                consider_expr(clause, offset, found);
+            }
             if let ast::TypeDef::Variant(ctors) = &ty.def {
                 for ctor in ctors {
                     consider_payload(&ctor.payload, offset, found);
@@ -530,6 +533,12 @@ fn consider_item(item: &Item, offset: u32, found: &mut Option<Hit>) {
             }
             for field in &struct_.fields {
                 consider_type(&field.ty, offset, found);
+                if let Some(clause) = &field.where_clause {
+                    consider_expr(clause, offset, found);
+                }
+            }
+            if let Some(clause) = &struct_.where_clause {
+                consider_expr(clause, offset, found);
             }
         }
         Item::Trait(trait_) => {
@@ -1433,6 +1442,30 @@ model m {
     deadlock = false;
 }
 "#;
+
+    #[test]
+    fn refinements_resolve_names_without_repeating_field_annotations() {
+        let source = "
+const LIMIT: Int = 10;
+type Small = Int where self < LIMIT;
+struct State { x: Small where x < LIMIT } where self.x < LIMIT
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+}
+model m { init = State::init; next = State::next; }
+";
+        let checked = Checked::new("state.spock", source, &HashMap::new());
+        assert!(checked.inlays().is_empty(), "{:?}", checked.inlays());
+        let mut uses = source.match_indices("LIMIT");
+        let (declaration, _) = uses.next().unwrap();
+        for (offset, _) in uses {
+            let defs = checked.definitions_at(offset as u32);
+            assert_eq!(defs.len(), 1, "offset {offset}");
+            assert!(contains(defs[0].span, declaration as u32), "{defs:?}");
+            assert!(checked.hover_at(offset as u32).is_some());
+        }
+    }
 
     #[test]
     fn analysis_covers_symbols_inlays_hover_definitions_lints_and_errors() {

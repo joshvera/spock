@@ -1,0 +1,143 @@
+{
+  "date": "2026-12-27T16:50:25.376Z",
+  "wasmSHA": "c87bfbb52ee6977d127bc1d460cbb844ef9563315b9acf6c1888eb3a758f9438",
+  "cases": [
+    {
+      "name": "ifs in an expression",
+      "n": 55,
+      "distinct": 2,
+      "outcome": "ok",
+      "exceeds": "error"
+    },
+    {
+      "name": "calls",
+      "n": 35,
+      "distinct": 2,
+      "outcome": "ok",
+      "exceeds": "error"
+    },
+    {
+      "name": "anys in a step",
+      "n": 54,
+      "distinct": 2,
+      "outcome": "ok",
+      "exceeds": "error"
+    },
+    {
+      "name": "a chain of ||",
+      "n": 492,
+      "distinct": 2,
+      "outcome": "ok",
+      "exceeds": "error"
+    },
+    {
+      "name": "a chain of +",
+      "n": 483,
+      "distinct": 2,
+      "outcome": "ok",
+      "exceeds": "error"
+    },
+    {
+      "name": "requires",
+      "n": 487,
+      "distinct": 2,
+      "outcome": "ok",
+      "exceeds": "error"
+    },
+    {
+      "name": "else-ifs of steps with lets",
+      "n": 479,
+      "distinct": 2,
+      "outcome": "ok",
+      "exceeds": "error"
+    },
+    {
+      "name": "lets and requires after a choice",
+      "n": 248,
+      "distinct": 2,
+      "outcome": "ok",
+      "exceeds": "error"
+    }
+  ],
+  "results": [
+    {
+      "i": 0,
+      "kind": "ok",
+      "distinct": 2,
+      "seconds": 0,
+      "elapsed": 0,
+      "clock": 0
+    },
+    {
+      "i": 1,
+      "kind": "ok",
+      "distinct": 2,
+      "seconds": 0,
+      "elapsed": 0,
+      "clock": 0
+    },
+    {
+      "i": 2,
+      "kind": "ok",
+      "distinct": 2,
+      "seconds": 0,
+      "elapsed": 0,
+      "clock": 0
+    },
+    {
+      "i": 3,
+      "kind": "ok",
+      "distinct": 2,
+      "seconds": 0,
+      "elapsed": 0,
+      "clock": 0
+    },
+    {
+      "i": 4,
+      "kind": "ok",
+      "distinct": 2,
+      "seconds": 0,
+      "elapsed": 0,
+      "clock": 0
+    },
+    {
+      "i": 5,
+      "kind": "ok",
+      "distinct": 2,
+      "seconds": 0,
+      "elapsed": 0,
+      "clock": 0
+    },
+    {
+      "i": 6,
+      "kind": "ok",
+      "distinct": 2,
+      "seconds": 0,
+      "elapsed": 0,
+      "clock": 0
+    },
+    {
+      "i": 7,
+      "kind": "ok",
+      "distinct": 2,
+      "seconds": 0,
+      "elapsed": 0,
+      "clock": 0
+    },
+    {
+      "i": 8,
+      "kind": "ok",
+      "distinct": 2,
+      "seconds": 0,
+      "elapsed": 0,
+      "clock": 0
+    }
+  ],
+  "controls": {
+    "clockIterations": 20,
+    "cap": 16,
+    "compatibilityDate": "2026-12-01",
+    "scenario": "workerd/test/deep.test.mjs",
+    "workerBindings": 0
+  }
+}

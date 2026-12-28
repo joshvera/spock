@@ -2997,25 +2997,25 @@ fn parity_slush_small_and_boulanger_gpu_unlocked() {
     let opts = Options::default();
     let cpu = cpu_check(&slush, &opts);
     assert_eq!(cpu.distinct, 274_678);
-    let metal = match gpu_check(&slush, &opts, Backend::Metal).expect("slush metal") {
+    let gpu = match gpu_check(&slush, &opts, Backend::Auto).expect("slush gpu") {
         GpuCheckResult::Checked { report, .. } => report,
         GpuCheckResult::Ineligible(reason) => panic!("slush small ineligible: {reason}"),
     };
-    assert_eq!(outcome_tag(&cpu.outcome), outcome_tag(&metal.outcome));
-    assert_eq!(cpu.distinct, metal.distinct);
-    assert_eq!(cpu.generated, metal.generated);
-    assert_eq!(cpu.depth, metal.depth);
+    assert_eq!(outcome_tag(&cpu.outcome), outcome_tag(&gpu.outcome));
+    assert_eq!(cpu.distinct, gpu.distinct);
+    assert_eq!(cpu.generated, gpu.generated);
+    assert_eq!(cpu.depth, gpu.depth);
 
     // 2. Boulanger (three_procs): `WideSet` over `Set<Int>` const-set `if` & `- {i}` unlocks GPU.
     let boul = load_spec("boulanger.spock", Some("three_procs"));
-    let metal = match gpu_check(&boul, &opts, Backend::Metal).expect("boulanger metal") {
+    let gpu = match gpu_check(&boul, &opts, Backend::Auto).expect("boulanger gpu") {
         GpuCheckResult::Checked { report, .. } => report,
         GpuCheckResult::Ineligible(reason) => panic!("boulanger three_procs ineligible: {reason}"),
     };
-    assert_eq!(outcome_tag(&metal.outcome), "Ok");
-    assert_eq!(metal.distinct, 7_866_982);
-    assert_eq!(metal.generated, 63_482_135);
-    assert_eq!(metal.depth, 84);
+    assert_eq!(outcome_tag(&gpu.outcome), "Ok");
+    assert_eq!(gpu.distinct, 7_866_982);
+    assert_eq!(gpu.generated, 63_482_135);
+    assert_eq!(gpu.depth, 84);
 }
 
 #[test]
@@ -3086,7 +3086,7 @@ model m { init = State::init; next = State::next; }
         "CPU must report type-invariant violation on out-of-domain 99 in Set<1..=3>, got {:?}",
         cpu_taken.outcome
     );
-    match gpu_check(&prog_taken, &Options::default(), Backend::Metal).expect("gpu check") {
+    match gpu_check(&prog_taken, &Options::default(), Backend::Auto).expect("gpu check") {
         GpuCheckResult::Ineligible(_) => {}
         GpuCheckResult::Checked { report, .. } => assert!(
             matches!(report.outcome, Outcome::Error { .. }),
@@ -3391,4 +3391,250 @@ impl State {
 model m { init = State::init; next = State::next; invariants = [State::inv]; }
 "#;
     assert_parity("dense_sum_variant", &load_src(dense_sum, "m"));
+}
+
+/// Exercise the raw GPU, so CPU replay cannot conceal a missed or late error.
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+#[test]
+fn narrow_direct_batches_match_exact_bfs() {
+    use spock_gpu::{eval::run_packed_cpu, lower::lower, run_native_gpu};
+
+    let run = |src: &str, model: &str, limit, batched| {
+        let prog = load_src(src, model);
+        let spock_engine::Seed::Ready { consts, init_states, init_generated } =
+            spock_engine::seed(&prog, &Options::default())
+        else {
+            panic!("unexpected Seed::Done");
+        };
+        let pp = lower(&prog, &consts, &init_states, 8, 3, false).unwrap();
+        assert_eq!(
+            pp.layout.total_bits,
+            match model {
+                "q" => 16,
+                "i" => 56,
+                _ => 72,
+            }
+        );
+        let states: Vec<_> = init_states.iter().map(|s| pp.layout.pack_state(s).unwrap()).collect();
+        let expected = run_packed_cpu(&pp, &states, init_generated, limit);
+        let (got, stats) = run_native_gpu(&pp, &states, init_generated, limit).unwrap();
+        eprintln!(
+            "{model} ({} bits), {got:?}, {} batches, {} ms",
+            pp.layout.total_bits, stats.levels, stats.bfs_ms
+        );
+        assert_eq!(got, expected, "{model}");
+        if batched {
+            assert!(stats.levels < 1000, "{model} did not batch narrow levels: {stats:?}");
+        }
+    };
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../redteam/gpu/models/chain_tiers.spock");
+    let chains = std::fs::read_to_string(path).unwrap();
+    // Two parents each emit 33 candidates after an odd number of batched steps.
+    // Repeat just this level with the regular growth path and the right input buffer.
+    let widens = chains.replace("require self.c < 20000; any",
+        "require self.c < 100; if self.c == 30 { any v in 1..=33 { Self { ..self, c: self.c + v } } } else { any")
+        .replace("b: !self.b } } }", "b: !self.b } } } }");
+    for m in ["q", "i", "s"] {
+        run(&chains, m, None, true);
+        run(&chains, m, Some(35), false);
+        run(&chains.replace("self.c <= 20000", "self.c < 173"), m, None, false);
+        run(&widens, m, None, false);
+    }
+}
+
+/// The oversized invariant must refuse GPU lowering before an initial state
+/// is evaluated. CPU fallback still has to report the first predicate error.
+#[test]
+fn reject_oversized_invariants_before_seeding() {
+    let src = r#"
+struct State { x: 0..=2 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { self }
+    fn bad(self) -> Bool { 1 / self.x == 0 }
+    fn large(self) -> Bool { all n in 0..=70000 { self.x <= n } }
+}
+model check_it {
+    init = State::init;
+    next = State::step;
+    invariants = [State::bad, State::large];
+}"#;
+    let program = load_src(src, "check_it");
+    let options = Options::default();
+    let result = gpu_check(&program, &options, Backend::PackedCpu).unwrap();
+    let GpuCheckResult::Ineligible(why) = result else {
+        panic!("oversized GPU check: {result:?}");
+    };
+    assert!(why.to_string().contains("range"), "{why}");
+    let report = cpu_check(&program, &options);
+    assert!(
+        matches!(report.outcome, Outcome::Error { ref message, .. } if message.contains("division by zero")),
+        "{:?}",
+        report.outcome
+    );
+
+    // A successful lowering cannot bypass a fault discovered by the seed.
+    let fits = src.replace("70000", "2");
+    let program = load_src(&fits, "check_it");
+    let result = gpu_check(&program, &options, Backend::PackedCpu).unwrap();
+    let GpuCheckResult::Ineligible(why) = result else {
+        panic!("missed the bad initial state");
+    };
+    assert!(why.to_string().contains("initial states"), "{why}");
+
+    let valid = fits
+        .replace("x: 0..=2", "x: 0..=12")
+        .replace("x: 0 }", "x: 12 }")
+        .replace("self.x <= n", "self.x >= n");
+    let program = load_src(&valid, "check_it");
+    let result = gpu_check(&program, &options, Backend::PackedCpu).unwrap();
+    let GpuCheckResult::Checked { report, replayed_on_cpu, .. } = result else {
+        panic!("expected a packed check");
+    };
+    assert!(!replayed_on_cpu);
+    assert!(matches!(report.outcome, Outcome::Ok));
+    assert_eq!((report.distinct, report.generated, report.depth), (1, 2, 1));
+}
+
+/// Skipping liveness still checks the safety conjuncts lowered by the seed.
+/// Exercise the packed API without requiring a device or a CLI fallback.
+#[test]
+fn safety_only_keeps_temporal_invariants_and_step_checks() {
+    let src = r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { require self.x < 3; Self { x: self.x + 1 } }
+    fn safe() -> Temporal { always(fn(s: State) { s.x != 2 }) }
+    fn step_limit() -> Temporal { always(fn(s: State, n: State) { n.x != 2 }) }
+    fn err() -> Temporal { always(fn(s: State) { 1 / (2 - s.x) >= 0 }) }
+    fn live() -> Temporal { eventually(fn(s: State) { s.x == 3 }) }
+    fn mixed() -> Temporal {
+        always(fn(s: State) { s.x <= 3 })
+        && eventually(fn(s: State) { s.x == 3 })
+        && eventually(fn(s: State) { s.x == 2 })
+    }
+}
+model violation { init = State::init; next = State::step; properties = [State::safe, State::live]; deadlock = false; }
+model step_bad { init = State::init; next = State::step; properties = [State::step_limit, State::live]; deadlock = false; }
+model error { init = State::init; next = State::step; properties = [State::err, State::live]; deadlock = false; }
+model passes { init = State::init; next = State::step; properties = [State::mixed]; deadlock = false; }
+"#;
+    for model in ["violation", "step_bad", "error", "passes"] {
+        let program = load_src(src, model);
+        let options = Options::exact();
+        let result = check_with_options(
+            &program,
+            &options,
+            GpuOptions { skip_liveness: true },
+            Backend::PackedCpu,
+        )
+        .unwrap();
+        let GpuCheckResult::Checked { report, replayed_on_cpu, .. } = result else {
+            panic!("{model}: {result:?}");
+        };
+        if model == "passes" {
+            assert!(matches!(report.outcome, Outcome::Ok));
+            assert!(!replayed_on_cpu);
+            assert_eq!(report.unchecked, ["State::mixed"]);
+        } else {
+            let cpu = cpu_check(&program, &options);
+            assert!(!matches!(cpu.outcome, Outcome::Ok));
+            assert!(replayed_on_cpu, "{model}");
+            assert_eq!(report.outcome, cpu.outcome, "{model}");
+            assert_eq!(report.unchecked, ["State::live"]);
+        }
+    }
+}
+
+#[test]
+fn generated_state_limit_requires_cpu_enforcement() {
+    let program = load_src(
+        r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action step(self) -> State { require self.x < 3; Self { x: self.x + 1 } }
+}
+model budget { init = State::init; next = State::step; deadlock = false; }
+"#,
+        "budget",
+    );
+    let options = Options { max_generated: Some(2), ..Options::exact() };
+    let result = gpu_check(&program, &options, Backend::PackedCpu).unwrap();
+    assert!(matches!(result, GpuCheckResult::Ineligible(_)));
+    let report = cpu_check(&program, &options);
+    assert!(
+        matches!(report.outcome, Outcome::Error {ref message,..} if message.contains("generated states"))
+    );
+}
+
+#[test]
+fn explicit_memory_budget_requires_a_backend_that_enforces_it() {
+    let program = load_spec("hour_clock.spock", Some("hc"));
+    let options = Options { max_memory_bytes: Some(1), ..Options::exact() };
+    for backend in [Backend::PackedCpu, Backend::Cuda, Backend::Auto] {
+        if backend == Backend::Auto && cfg!(target_os = "macos") {
+            continue;
+        }
+        let result = gpu_check(&program, &options, backend).unwrap();
+        assert!(matches!(result, GpuCheckResult::Ineligible(_)), "{backend:?}");
+    }
+}
+
+#[test]
+fn automatic_symmetry_uses_the_cpu_orbit_table() {
+    let program = load_src(
+        r#"
+        type Node;
+        struct State { active: Set<Node> }
+        impl State {
+            action init() -> State { State { active: {} } }
+            action next(self) -> State { any n: Node { State { active: self.active | {n} } } }
+            fn ok(self) -> Bool { self.active.len() <= 4 }
+        }
+        model m {
+            type Node = {n1, n2, n3, n4};
+            init = State::init; next = State::next;
+            invariants = [State::ok];
+        }
+    "#,
+        "m",
+    );
+    let options = Options { auto_symmetry: true, max_distinct: Some(5), ..Options::exact() };
+    let GpuCheckResult::Ineligible(reason) =
+        gpu_check(&program, &options, Backend::PackedCpu).unwrap()
+    else {
+        panic!("GPU must not count concrete states against an orbit limit");
+    };
+    assert!(reason.to_string().contains("automatic symmetry"));
+    let report = cpu_check(&program, &options);
+    assert!(matches!(report.outcome, Outcome::Ok));
+    assert_eq!(report.distinct, 5);
+}
+
+#[test]
+fn parity_repeated_recursive_constant_calls() {
+    // A naive tree exceeds the lowering visit budget even though each
+    // function takes only twelve distinct argument lists.
+    let src = r#"
+fn leaves(n: Int) -> Int {
+    if n == 0 { 1 } else { leaves(n - 1) + leaves(n - 1) + leaves(n - 1) }
+}
+fn twice(n: Int) -> Int {
+    if n == 0 { 2 } else { twice(n - 1) + twice(n - 1) + twice(n - 1) }
+}
+struct State { done: Bool }
+impl State {
+    action init() -> State { State { done: false } }
+    action next(self) -> State { State { done: leaves(11) == 177147 && twice(11) == 354294 } }
+    fn valid(self) -> Bool { !self.done || leaves(2) == 9 }
+}
+model m { init = State::init; next = State::next; invariants = [State::valid]; }
+"#;
+    let (elapsed, reason) = lower_only(src, "m");
+    assert!(reason.is_none(), "{reason:?}");
+    eprintln!("constant tree lowered in {elapsed:?}");
+    assert_parity("recursive constant calls", &load_src(src, "m"));
 }

@@ -1217,3 +1217,116 @@ fn exists_var_set_literal_and_empty_domain_and_fair_refines_refusal() {
         );
     }
 }
+
+#[test]
+fn bounded_temporal_failures_need_fair_continuations() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action parked() -> State { Self { x: 1 } }
+            action next(self) -> State { Self { x: 1 } }
+            action ack(self) -> State { require self.x == 1; Self { x: 2 } }
+        }
+        fn contract() -> Temporal {
+            guarantees(fn(s: State) { true }, always(fn(s: State) { s.x != 1 }))
+        }
+        fn hide() -> Temporal {
+            exists_var h: Bool { always(fn(s: State) { s.x != 1 && (h || !h) }) }
+        }
+        fn universal() -> Temporal {
+            forall_var h: Bool { always(fn(s: State) { s.x != 1 || h }) }
+        }
+        model fair {
+            init = State::init; next = State::next;
+            fairness = [weakly_fair(State::ack)];
+            properties = [contract];
+        }
+        model root { ..fair; init = State::parked; }
+        model hidden { ..fair; properties = [hide]; }
+        model all_hidden { ..fair; properties = [universal]; }
+        model unrestricted { ..fair; fairness = []; }
+    "#;
+    for solver in solvers() {
+        for (model, expected_depth) in [("fair", 1), ("root", 0), ("hidden", 1), ("all_hidden", 1)]
+        {
+            let p = load_model(src, Some(model), false);
+            let report = check_symbolic(&p, &sym_opts(solver, 2));
+            assert!(
+                matches!(&report.outcome,
+                    SymbolicOutcome::Unknown { depth, reason } if *depth == expected_depth && reason.contains("fair continuation")
+                ),
+                "{solver:?} {model} {report:?}"
+            );
+        }
+        let p = load_model(src, Some("unrestricted"), false);
+        assert!(matches!(
+            check_symbolic(&p, &sym_opts(solver, 2)).outcome,
+            SymbolicOutcome::PropertyViolated { .. }
+        ));
+        let p = load_model(src, Some("fair"), false);
+        assert_eq!(check_symbolic(&p, &sym_opts(solver, 0)).outcome, SymbolicOutcome::Ok);
+    }
+}
+
+#[test]
+fn mixed_step_conjuncts_keep_the_same_stutter_bracket_in_smt() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action idle(self) -> State { self }
+            action advance(self) -> State { Self { x: 1 } }
+        }
+        fn guarded() -> Temporal {
+            exists_var h in 0..1 {
+                always(fn(s: State, t: State) { h != 0 } && fn(s: State) { 1 / h == 1 })
+            }
+        }
+        fn mixed() -> Temporal {
+            forall_var h in 0..1 {
+                always(fn(s: State) { h != 0 } && fn(s: State, t: State) { s.x != t.x })
+            }
+        }
+        fn separate() -> Temporal {
+            forall_var h in 0..1 {
+                always(fn(s: State) { h != 0 }) && always(fn(s: State, t: State) { s.x != t.x })
+            }
+        }
+        fn dual() -> Temporal {
+            forall_var h in 0..1 {
+                !eventually(fn(s: State) { h == 0 } || fn(s: State, t: State) { s.x == t.x })
+            }
+        }
+        model idle { init = State::init; next = State::idle; properties = [mixed]; }
+        model guard { ..idle; properties = [guarded]; }
+        model negative { ..idle; properties = [dual]; }
+        model progress { ..guard; next = State::advance; }
+        model invariant { ..idle; properties = [separate]; }
+    "#;
+    for solver in solvers() {
+        for model in ["idle", "negative", "guard"] {
+            let p = load_model(src, Some(model), false);
+            let report = check_symbolic(&p, &sym_opts(solver, 1));
+            assert_eq!(report.outcome, SymbolicOutcome::Ok, "{solver:?} {model}");
+            if model != "guard" {
+                assert_eq!(
+                    prove(&p, &prove_opts(solver)).outcome,
+                    ProveOutcome::Proved,
+                    "{solver:?} {model}"
+                );
+            }
+        }
+        // A visible step fails the false guard without dividing by zero.
+        // Separately bracketed invariants are still checked at depth zero.
+        for (model, len) in [("progress", 2), ("invariant", 1)] {
+            let p = load_model(src, Some(model), false);
+            let report = check_symbolic(&p, &sym_opts(solver, 1));
+            assert!(
+                matches!(&report.outcome, SymbolicOutcome::PropertyViolated { trace, .. }
+                if trace.len() == len),
+                "{solver:?} {model} {report:?}"
+            );
+        }
+    }
+}

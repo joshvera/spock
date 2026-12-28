@@ -5,19 +5,39 @@
 use std::collections::VecDeque;
 
 use rustc_hash::FxHashMap;
+use spock_ir::LocalId;
 
 use crate::{
     live::{self, Automaton, Literal, Planner, Pred, STUTTER},
-    properties::Formula,
     rt::Error,
     word::Word,
 };
 
 use super::{
-    BeliefSet, DomainProduct, EvalCtx, ExtEnding, ExtFailure, MAX_BELIEF_DOMAIN, SafetySpecFns,
-    StateView, TemporalBinder,
+    BeliefSet, DomainProduct, EvalCtx, ExtEnding, ExtFailure, MAX_BELIEF_DOMAIN, StateView,
+    TemporalBinder,
     automata::{self, FairSystem, Nba},
+    lower::{ExistsLtl, ExistsSafety},
 };
+
+impl DomainProduct {
+    /// Project the mixed-radix tuple before comparing an atom's endpoints.
+    /// The enclosing state (including any outer forall_var) is already equal.
+    fn same_in_scope(&self, mut x: usize, mut y: usize, scope: &[LocalId]) -> bool {
+        if x == y || scope.len() == self.binders.len() {
+            return x == y;
+        }
+        for (pre, _, elems) in self.binders.iter().rev() {
+            let n = elems.len();
+            if scope.contains(pre) && x % n != y % n {
+                return false;
+            }
+            x /= n;
+            y /= n;
+        }
+        true
+    }
+}
 
 /// Phase 1: exact belief-set tracking for safety `exists_var x: T { Init && always(Inv) && always(Step) }`.
 ///
@@ -29,7 +49,7 @@ use super::{
 pub(crate) fn check_safety(
     view: &StateView<'_>,
     binders: &[TemporalBinder],
-    spec: &SafetySpecFns,
+    spec: &ExistsSafety,
     args: &mut [Word],
     ctx: &mut EvalCtx<'_, '_, '_>,
 ) -> Result<Option<ExtFailure>, Error> {
@@ -39,9 +59,10 @@ pub(crate) fn check_safety(
         DomainProduct::build(binders, args, &mut env, MAX_BELIEF_DOMAIN)?
     };
     let k = dom.len;
+    // A finite failure is relevant exactly when the visible prefix can be
+    // continued fairly. This also applies to an empty hidden domain.
     if k == 0 {
-        // Empty hidden domain: `\EE x in {} . F` is false at every initial state.
-        if let Some(&u0) = view.initial.first() {
+        if let Some(&u0) = view.initial.iter().find(|&&u| ctx.fair.admits_suffix(view, u)) {
             return Ok(Some(ExtFailure {
                 states: vec![view.visible_state(u0)],
                 ending: ExtEnding::Prefix,
@@ -50,7 +71,7 @@ pub(crate) fn check_safety(
         return Ok(None);
     }
 
-    let n = view.graph.states();
+    let n = view.states();
     let limit = ctx.product_limit();
     let mut cache = SafetyCache::new(n, k, &dom, spec);
 
@@ -62,6 +83,9 @@ pub(crate) fn check_safety(
 
     // Initial states: `B_0 = close(u0, { x | Init(u0, x) && Inv(u0, x) })`.
     for &u0 in view.initial {
+        if !ctx.fair.admits_suffix(view, u0) {
+            continue;
+        }
         let b0_raw = cache.init_set(u0, view, args, ctx)?;
         let b0 = cache.close(u0, b0_raw, view, args, ctx)?;
         if b0.is_empty() {
@@ -83,7 +107,10 @@ pub(crate) fn check_safety(
     // BFS over `(u, B)`: by `beliefStep_stutter_idempotent`, once `B` is closed under
     // `StutterReach` at `u`, visible stutters `u -> u` leave `B` unchanged (no stutter edges needed).
     while let Some((p_idx, u, b)) = queue.pop_front() {
-        for &v in view.graph.successors(u) {
+        for v in view.successors(u) {
+            if !ctx.fair.admits_suffix(view, v) {
+                continue;
+            }
             let b_next_raw = cache.step_raw(u, v, &b, view, args, ctx)?;
             let b_next = cache.close(v, b_next_raw, view, args, ctx)?;
             if b_next.is_empty() {
@@ -113,13 +140,13 @@ pub(crate) fn check_safety(
 struct SafetyCache<'a> {
     k: usize,
     dom: &'a DomainProduct,
-    spec: &'a SafetySpecFns,
+    spec: &'a ExistsSafety,
     state_ok: Vec<Option<BeliefSet>>,
     hidden_adj: FxHashMap<(u32, usize), BeliefSet>,
 }
 
 impl<'a> SafetyCache<'a> {
-    fn new(n: usize, k: usize, dom: &'a DomainProduct, spec: &'a SafetySpecFns) -> Self {
+    fn new(n: usize, k: usize, dom: &'a DomainProduct, spec: &'a ExistsSafety) -> Self {
         Self { k, dom, spec, state_ok: vec![None; n], hidden_adj: FxHashMap::default() }
     }
 
@@ -134,14 +161,14 @@ impl<'a> SafetyCache<'a> {
             return Ok(cached.clone());
         }
         let mut set = BeliefSet::empty(self.k);
-        if self.spec.inv.is_none() {
+        if self.spec.state.inv.is_none() {
             for x in 0..self.k {
                 set.insert(x);
             }
         } else {
             for x in 0..self.k {
                 self.dom.write_pre(x, args);
-                if ctx.eval_spec_inv(view, self.spec, u, args)? {
+                if ctx.eval_spec_inv(view, &self.spec.state, u, args)? {
                     set.insert(x);
                 }
             }
@@ -158,7 +185,7 @@ impl<'a> SafetyCache<'a> {
         ctx: &mut EvalCtx<'_, '_, '_>,
     ) -> Result<BeliefSet, Error> {
         let ok = self.state_ok(u0, view, args, ctx)?;
-        let Some(init_fn) = self.spec.init else {
+        let Some(init_fn) = self.spec.state.init else {
             return Ok(ok);
         };
         let mut set = BeliefSet::empty(self.k);
@@ -181,16 +208,21 @@ impl<'a> SafetyCache<'a> {
         args: &mut [Word],
         ctx: &mut EvalCtx<'_, '_, '_>,
     ) -> Result<bool, Error> {
-        let Some(step_fn) = self.spec.step else {
-            return Ok(true);
-        };
         let (u, x) = from;
         let (v, x_next) = to;
         view.fill_pre(u, args);
         view.fill_post(v, args);
         self.dom.write_pre(x, args);
         self.dom.write_post(x_next, args);
-        ctx.eval_step_bool(step_fn, view.visible_state(u), view.visible_state(v), args)
+        for (f, scope) in &self.spec.steps {
+            if u == v && self.dom.same_in_scope(x, x_next, scope) {
+                continue;
+            }
+            if !ctx.eval_step_bool(*f, view.visible_state(u), view.visible_state(v), args)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn hidden_adj_of(
@@ -228,7 +260,7 @@ impl<'a> SafetyCache<'a> {
             return Ok(b);
         }
         let ok_u = self.state_ok(u, view, args, ctx)?;
-        if self.spec.step.is_none() {
+        if self.spec.steps.is_empty() {
             return Ok(ok_u);
         }
         let mut frontier = b.clone();
@@ -259,7 +291,7 @@ impl<'a> SafetyCache<'a> {
         ctx: &mut EvalCtx<'_, '_, '_>,
     ) -> Result<BeliefSet, Error> {
         let ok_v = self.state_ok(v, view, args, ctx)?;
-        if self.spec.step.is_none() {
+        if self.spec.steps.is_empty() {
             return Ok(ok_v);
         }
         let mut out = BeliefSet::empty(self.k);
@@ -301,7 +333,7 @@ pub(crate) fn check_ltl(
     view: &StateView<'_>,
     name: &str,
     binders: &[TemporalBinder],
-    body: &Formula,
+    body: &ExistsLtl,
     args: &mut Vec<Word>,
     ctx: &mut EvalCtx<'_, '_, '_>,
 ) -> Result<Option<ExtFailure>, Error> {
@@ -310,8 +342,7 @@ pub(crate) fn check_ltl(
         let mut env = ctx.env(any);
         DomainProduct::build(binders, args, &mut env, MAX_BELIEF_DOMAIN)?
     };
-    let k = dom.len;
-    if k == 0 {
+    if dom.len == 0 {
         return check_any_fair_behavior(view, ctx);
     }
 
@@ -319,7 +350,7 @@ pub(crate) fn check_ltl(
     let ltl_body = {
         let any = (ctx.words)(0);
         let mut env = ctx.env(any);
-        live::negate(body, args, false, &mut env, &mut planner)?
+        live::negate(&body.formula, args, false, &mut env, &mut planner)?
     };
     let gba = Automaton::new(&ltl_body)?;
     let nba = Nba::from_gba(&gba);
@@ -327,20 +358,9 @@ pub(crate) fn check_ltl(
         return check_any_fair_behavior(view, ctx);
     }
 
-    let proj_n = nba
-        .labels
-        .len()
-        .checked_mul(k)
-        .ok_or_else(|| Error::new("`exists_var` projected NBA state count overflowed"))?;
-    if proj_n > MAX_BELIEF_DOMAIN {
-        return Err(Error::new(format!(
-            "`exists_var` projected NBA has {proj_n} control states (exceeding {MAX_BELIEF_DOMAIN})"
-        )));
-    }
-
     let limit = ctx.product_limit();
     let is_nba_weak = nba.is_weak();
-    let mut proj = ProjAutomaton::new(view, &dom, &nba, &planner.states, &planner.steps, ctx);
+    let mut proj = ProjAutomaton::new(view, &dom, &nba, &planner, body, ctx)?;
     let live = proj.prune_live_graph()?;
     if !live.any_initial_live {
         return check_any_fair_behavior(view, proj.ctx);
@@ -396,7 +416,7 @@ fn check_any_fair_behavior(
             if !self.expanded[n as usize] {
                 let u = self.nodes[n as usize];
                 let mut edges = Vec::new();
-                for (v, _) in self.view.graph.steps(u) {
+                for (v, _) in self.view.steps(u) {
                     let m = self.intern(v);
                     edges.push((m, v));
                 }
@@ -462,6 +482,40 @@ struct LiveAnalysis {
     is_weak_live: bool,
 }
 
+/// A projected SCC is live if it contains an accepting edge or can reach
+/// a live successor SCC. Any SCC with mixed internal edges is itself live
+/// and requires general complementation. Edges leaving it do not affect weakness.
+fn live_projection(adj: &[Vec<u32>], accepting: &[Vec<bool>]) -> (Vec<bool>, bool) {
+    let mut live = vec![false; adj.len()];
+    let mut inside = vec![false; adj.len()];
+    let mut weak = true;
+    // Sink components come first, so a single pass suffices.
+    for scc in automata::tarjan_static(adj.len(), adj) {
+        for &x in &scc {
+            inside[x as usize] = true;
+        }
+        let mut has_acc = false;
+        let mut has_non_acc = false;
+        let mut reaches_live = false;
+        for &x in &scc {
+            for (&y, &acc) in adj[x as usize].iter().zip(&accepting[x as usize]) {
+                if inside[y as usize] {
+                    has_acc |= acc;
+                    has_non_acc |= !acc;
+                } else {
+                    reaches_live |= live[y as usize];
+                }
+            }
+        }
+        weak &= !(has_acc && has_non_acc);
+        for x in scc {
+            inside[x as usize] = false;
+            live[x as usize] = has_acc || reaches_live;
+        }
+    }
+    (live, weak)
+}
+
 /// Lazily evaluates the stuttering-closed projected transition-based Büchi automaton `B_proj`
 /// over control states `p = q * K + x` (`0..Q_B * K`).
 struct ProjAutomaton<'p, 'v, 'a, 'c, 's> {
@@ -470,10 +524,11 @@ struct ProjAutomaton<'p, 'v, 'a, 'c, 's> {
     nba: &'p Nba,
     state_preds: &'p [(Pred, String)],
     step_preds: &'p [(Pred, String)],
+    step_scopes: Vec<Option<&'p [LocalId]>>,
     ctx: &'p mut EvalCtx<'a, 'c, 's>,
     k: usize,
     n: usize,
-    state_val_cache: FxHashMap<(u32, u32, usize), bool>,
+    state_val_cache: FxHashMap<(u32, usize), bool>,
     step_val_cache: FxHashMap<(u32, u32, usize, u32, usize), bool>,
     valid_cache: FxHashMap<u32, Vec<bool>>,
     hidden_cache: FxHashMap<(u32, usize), (BeliefSet, BeliefSet)>,
@@ -489,18 +544,35 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         view: &'p StateView<'v>,
         dom: &'p DomainProduct,
         nba: &'p Nba,
-        state_preds: &'p [(Pred, String)],
-        step_preds: &'p [(Pred, String)],
+        planner: &'p Planner,
+        body: &'p ExistsLtl,
         ctx: &'p mut EvalCtx<'a, 'c, 's>,
-    ) -> Self {
-        let k = dom.len;
-        let n = nba.labels.len() * k;
-        Self {
+    ) -> Result<Self, Error> {
+        // Without step predicates, two valid tuples at the same (u, q)
+        // have identical outgoing transitions and acceptance. The next
+        // letter may choose its own tuple, even on a visible stutter.
+        let k = if planner.steps.is_empty() { 1 } else { dom.len };
+        let n = nba
+            .labels
+            .len()
+            .checked_mul(k)
+            .ok_or_else(|| Error::new("`exists_var` projected NBA state count overflowed"))?;
+        if n > MAX_BELIEF_DOMAIN {
+            return Err(Error::new(format!(
+                "`exists_var` projected NBA has {n} control states (exceeding {MAX_BELIEF_DOMAIN})"
+            )));
+        }
+        Ok(Self {
             view,
             dom,
             nba,
-            state_preds,
-            step_preds,
+            state_preds: &planner.states,
+            step_preds: &planner.steps,
+            step_scopes: planner
+                .steps
+                .iter()
+                .map(|(p, _)| body.scopes.get(&p.f).map(Vec::as_slice))
+                .collect(),
             ctx,
             k,
             n,
@@ -511,7 +583,7 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
             post_cache: FxHashMap::default(),
             live_mask: None,
             all_out_acc: None,
-        }
+        })
     }
 
     #[inline]
@@ -521,7 +593,7 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
     }
 
     fn eval_state_pred(&mut self, pred_id: u32, u: u32, x: usize) -> Result<bool, Error> {
-        if let Some(&v) = self.state_val_cache.get(&(pred_id, u, x)) {
+        if let Some(&v) = self.state_val_cache.get(&(pred_id, x)) {
             return Ok(v);
         }
         let pred = &self.state_preds[pred_id as usize].0;
@@ -529,7 +601,7 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         self.view.fill_pre(u, &mut args);
         self.dom.write_pre(x, &mut args);
         let v = self.ctx.eval_state_bool(pred.f, self.view.visible_state(u), &args)?;
-        self.state_val_cache.insert((pred_id, u, x), v);
+        self.state_val_cache.insert((pred_id, x), v);
         Ok(v)
     }
 
@@ -583,7 +655,11 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
             if !l.atom.step {
                 continue;
             }
-            let holds = if full_stutter {
+            let stutter = full_stutter
+                || (same_u
+                    && self.step_scopes[l.atom.pred as usize]
+                        .is_some_and(|scope| self.dom.same_in_scope(x, x2, scope)));
+            let holds = if stutter {
                 l.stutter.expect("step literal under temporal operator")
             } else {
                 self.eval_step_pred(l.atom.pred, u, x, v, x2)? == l.positive
@@ -601,12 +677,17 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         }
         let mut valid = vec![false; self.n];
         for q in 0..self.nba.labels.len() {
-            for x in 0..self.k {
+            // All literals in the label must share one witness. Evaluate
+            // all tuples in order so errors in partial predicates still surface.
+            for x in 0..self.dom.len {
                 if self.state_lits_hold(&self.nba.labels[q], u, x)? {
-                    valid[q * self.k + x] = true;
+                    let offset = if self.k == 1 { 0 } else { x };
+                    valid[q * self.k + offset] = true;
                 }
             }
         }
+        // Only the projected label mask is needed after leaving u.
+        self.state_val_cache.clear();
         self.valid_cache.insert(u, valid.clone());
         Ok(valid)
     }
@@ -750,7 +831,7 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
     /// live product graph is weak (exact for Miyano–Hayashi).
     fn prune_live_graph(&mut self) -> Result<LiveAnalysis, Error> {
         const MAX_LIVE_PRODUCT: usize = 250_000;
-        let model_states = self.view.graph.states();
+        let model_states = self.view.states();
         if model_states.checked_mul(self.n).is_none_or(|sz| sz > MAX_LIVE_PRODUCT) {
             return Ok(LiveAnalysis { any_initial_live: true, is_weak_live: false });
         }
@@ -783,7 +864,7 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         while let Some(vid) = queue.pop_front() {
             let (u, p_u16) = nodes[vid as usize];
             let p = p_u16 as usize;
-            let steps: Vec<(u32, u32)> = self.view.graph.steps(u).collect();
+            let steps = self.view.steps(u);
             let mut out = Vec::new();
             let mut out_acc = Vec::new();
             for (v, e) in steps {
@@ -812,41 +893,7 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         adj.resize(v_count, Vec::new());
         acc_edges.resize(v_count, Vec::new());
 
-        let sccs = automata::tarjan_static(v_count, &adj);
-        let mut live = vec![false; v_count];
-        let mut rev_q = VecDeque::new();
-        for scc in &sccs {
-            let has_acc_internal = scc.iter().any(|&x| {
-                adj[x as usize]
-                    .iter()
-                    .zip(&acc_edges[x as usize])
-                    .any(|(&y, &is_acc)| is_acc && scc.binary_search(&y).is_ok())
-            });
-            if has_acc_internal {
-                for &x in scc {
-                    if !live[x as usize] {
-                        live[x as usize] = true;
-                        rev_q.push_back(x);
-                    }
-                }
-            }
-        }
-
-        let mut rev: Vec<Vec<u32>> = vec![Vec::new(); v_count];
-        for (x, succs) in adj.iter().enumerate() {
-            for &y in succs {
-                rev[y as usize].push(x as u32);
-            }
-        }
-        while let Some(y) = rev_q.pop_front() {
-            for &x in &rev[y as usize] {
-                if !live[x as usize] {
-                    live[x as usize] = true;
-                    rev_q.push_back(x);
-                }
-            }
-        }
-
+        let (live, is_weak_live) = live_projection(&adj, &acc_edges);
         let any_initial_live = init_ids.iter().any(|&id| live[id as usize]);
         if !any_initial_live {
             return Ok(LiveAnalysis { any_initial_live: false, is_weak_live: true });
@@ -867,31 +914,6 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
                 .all(|(_, &is_acc)| is_acc);
             if every_live_out_acc {
                 all_out_acc[u as usize].insert(p);
-            }
-        }
-
-        // Weak iff no live SCC has both an accepting internal edge and a non-accepting internal edge.
-        let mut is_weak_live = true;
-        for scc in &sccs {
-            if !live[scc[0] as usize] {
-                continue;
-            }
-            let mut has_acc = false;
-            let mut has_non_acc = false;
-            for &x in scc {
-                for (&y, &is_acc) in adj[x as usize].iter().zip(&acc_edges[x as usize]) {
-                    if scc.binary_search(&y).is_ok() {
-                        if is_acc {
-                            has_acc = true;
-                        } else {
-                            has_non_acc = true;
-                        }
-                    }
-                }
-            }
-            if has_acc && has_non_acc {
-                is_weak_live = false;
-                break;
             }
         }
 
@@ -925,8 +947,8 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         let mut exceeded = false;
         while let Some(id) = queue.pop_front() {
             let (u, s_set) = nodes[id as usize].clone();
-            let steps: Vec<(u32, u32)> = self.view.graph.steps(u).collect();
-            let mut succs = Vec::with_capacity(steps.len());
+            let steps = self.view.steps(u);
+            let mut succs = Vec::with_capacity(self.view.step_count(u));
             for (v, e) in steps {
                 let same_u = e == STUTTER;
                 let mut s_next = BeliefSet::empty(self.n);
@@ -1056,8 +1078,8 @@ impl FairSystem for MiyanoHayashiSys<'_, '_, '_, '_, '_> {
         if !self.expanded[node as usize] {
             let (u, s_set, o_set) = self.nodes[node as usize].clone();
             let n = self.proj.n;
-            let steps: Vec<(u32, u32)> = self.proj.view.graph.steps(u).collect();
-            let mut edges = Vec::with_capacity(steps.len());
+            let steps = self.proj.view.steps(u);
+            let mut edges = Vec::with_capacity(self.proj.view.step_count(u));
             for (v, e) in steps {
                 let same_u = e == STUTTER;
                 let mut s_next = BeliefSet::empty(n);
@@ -1199,7 +1221,7 @@ impl FairSystem for RankComplementSys<'_, '_, '_, '_, '_> {
         if !self.expanded[node as usize] {
             let cur = self.nodes[node as usize].clone();
             let n = self.proj.n;
-            let steps: Vec<(u32, u32)> = self.proj.view.graph.steps(cur.u).collect();
+            let steps = self.proj.view.steps(cur.u);
             let mut edges = Vec::new();
 
             for (v, e) in steps {
@@ -1337,4 +1359,29 @@ fn enumerate_rankings(
     enumerate_rankings(active, idx + 1, chosen, emit)?;
     chosen.pop();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::live_projection;
+
+    #[test]
+    fn projected_acceptance_only_counts_internal_edges() {
+        // 0 reaches a mixed cycle. The accepting edge 3 -> 4 leaves
+        // its SCC and does not make 3 live. 6 reaches the loop at 5.
+        let adj = vec![vec![1], vec![2], vec![1], vec![4], vec![4], vec![5], vec![6, 5]];
+        let mut acc = vec![
+            vec![false],
+            vec![false],
+            vec![true],
+            vec![true],
+            vec![false],
+            vec![true],
+            vec![false, true],
+        ];
+        let live = vec![true, true, true, false, false, true, true];
+        assert_eq!(live_projection(&adj, &acc), (live.clone(), false));
+        acc[1][0] = true;
+        assert_eq!(live_projection(&adj, &acc), (live, true));
+    }
 }

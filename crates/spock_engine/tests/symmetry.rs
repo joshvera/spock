@@ -568,3 +568,54 @@ fn static_auto_symmetry_infers_equivariant_atoms_and_rejects_symmetry_breakers()
         "const LEADER: Node must disqualify auto-symmetry"
     );
 }
+
+#[test]
+fn auto_symmetry_preserves_errors_demanded_by_short_circuit_search() {
+    use spock_engine::{Backend, Options, check_on, infer_symmetric_atom_types};
+
+    // For p=a the first q witnesses success. For p=b the first q demands
+    // fault(). Merging these states used to turn division by zero into Ok.
+    let source = r#"
+        type Proc;
+        struct State { p: Proc, den: Int }
+        impl State {
+            action init() -> State { any p: Proc { State { p, den: 0 } } }
+            action next(self) -> State { self }
+            fn fault(self) -> Bool { 1 / self.den == 0 }
+            action pick(self) -> State {
+                any q: Proc {
+                    require self.p == q || self.fault();
+                    self
+                }
+            }
+            action probe(self) -> State { self.pick() }
+            fn safe(self) -> Bool { QUERY }
+        }
+        model m {
+            type Proc = {a, b};
+            init = State::init;
+            next = State::next;
+            invariants = [State::safe];
+        }
+    "#;
+    for query in [
+        "exists q: Proc { self.p == q || self.fault() }",
+        "!(all q: Proc { self.p != q && self.fault() })",
+        "enabled(self.probe())",
+    ] {
+        let source = source.replace("QUERY", query);
+        let p = load(&source, "m");
+        let total = load(&source.replace("1 / self.den == 0", "false"), "m");
+        assert_eq!(infer_symmetric_atom_types(&total).len(), 1, "{query}");
+        let exact = Options { workers: 1, ..Options::exact() };
+        let auto = Options { auto_symmetry: true, ..exact };
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let expected = check_on(&p, &exact, backend);
+            assert!(
+                matches!(&expected.outcome, Outcome::Error { message, .. } if message.contains("division by zero"))
+            );
+            assert_eq!(check_on(&p, &auto, backend).outcome, expected.outcome, "{query}");
+            assert_eq!(counts(&check_on(&total, &auto, backend)), (1, 1), "{query}");
+        }
+    }
+}

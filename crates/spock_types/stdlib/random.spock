@@ -1,0 +1,12 @@
+// Domains for random draws. Keep the draw visible in the caller's action.
+fn coin() -> Set<Bool> {
+    {true, false}
+}
+
+fn peers<T>(nodes: Set<T>, me: T) -> Set<T> {
+    {n for n in nodes if n != me}
+}
+
+fn backoff(ceiling: Int) -> Set<Int> {
+    {n for n in 0..=ceiling}
+}

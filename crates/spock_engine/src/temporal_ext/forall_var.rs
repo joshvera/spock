@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    live::{self, Automaton, FairInstance, Graph, GraphBuilder, Literal, Planner, Pred, STUTTER},
+    live::{self, Automaton, FairInstance, Graph, Literal, Planner, Pred, STUTTER},
     properties::Formula,
     rt::Error,
     word::Word,
@@ -46,40 +46,26 @@ pub(crate) fn check(
     }
 
     let n_vis = base_graph.states();
-    product_size(n_vis as u64, base_graph.step_count() as u64, k as u64, ctx.product_limit())?;
-
-    // Build exact `S x T` product graph (including hidden changes during visible stutters), a
-    // visible state's steps at a time.
-    let mut g_prod = GraphBuilder::new();
-    let mut prod_steps = Vec::new();
-    for s in 0..n_vis as u32 {
-        prod_steps.clear();
-        let s_base = s * k as u32;
-        let vis_succs = base_graph.successors(s);
-        for x in 0..k as u32 {
-            let u = s_base + x;
-            // Visible stutter with hidden variable change `(s, x) -> (s, x')`.
-            for x2 in 0..k as u32 {
-                if x2 != x {
-                    prod_steps.push((u, s_base + x2));
-                }
-            }
-            // Visible step `(s, x) -> (t, x')` for every `x' ∈ T`.
-            for &t in vis_succs {
-                let t_base = t * k as u32;
-                for x2 in 0..k as u32 {
-                    prod_steps.push((u, t_base + x2));
-                }
-            }
-        }
-        g_prod.add(k, &prod_steps);
+    let n_prod = n_vis
+        .checked_mul(k)
+        .ok_or_else(|| Error::new("`forall_var` product graph size overflowed"))?;
+    let limit = ctx.product_limit().min(u64::from(u32::MAX));
+    if n_prod as u64 > limit {
+        return Err(Error::new(format!(
+            "`forall_var` product graph has {n_prod} states, exceeding limit of {limit}"
+        )));
     }
-    drop(prod_steps);
-    let g_prod = g_prod
-        .finish()
-        .ok_or_else(|| Error::new("`forall_var` product graph has 2^32 - 1 steps or more"))?;
 
-    let mut prod_initial = Vec::with_capacity(base_initial.len() * k);
+    if let ForallBody::Safety(spec) = body {
+        return check_safety(base_graph, base_initial, &dom, spec, args, ctx);
+    }
+
+    // Only the roots are materialized. StateView streams successors lazily.
+    let initial_count = base_initial
+        .len()
+        .checked_mul(k)
+        .ok_or_else(|| Error::new("`forall_var` initial state count overflowed"))?;
+    let mut prod_initial = Vec::with_capacity(initial_count);
     for &s0 in base_initial {
         let base = s0 * k as u32;
         for x in 0..k as u32 {
@@ -87,16 +73,16 @@ pub(crate) fn check(
         }
     }
 
-    let view = StateView { graph: &g_prod, initial: &prod_initial, base_graph, prod: Some(&dom) };
+    let view = StateView { initial: &prod_initial, base_graph, prod: Some(&dom) };
 
     match body {
-        ForallBody::Safety(spec) => check_safety(&view, spec, args, ctx),
+        ForallBody::Safety(_) => unreachable!("safety uses the implicit product"),
         ForallBody::Ltl(formula) => check_ltl(&view, name, formula, args, ctx),
         ForallBody::GuaranteesSafety { lhs, rhs } => {
             guarantees::check_safety(&view, lhs, rhs, args, ctx)
         }
-        ForallBody::GuaranteesLtl { lhs, rhs, state_reads } => {
-            guarantees::check_ltl(&view, name, lhs, rhs, state_reads, args, ctx)
+        ForallBody::GuaranteesLtl { lhs, rhs, checks } => {
+            guarantees::check_ltl(&view, name, lhs, rhs, checks, args, ctx)
         }
         ForallBody::ExistsVarSafety { binders: inner, spec } => {
             exists_var::check_safety(&view, inner, spec, args, ctx)
@@ -107,84 +93,87 @@ pub(crate) fn check(
     }
 }
 
-/// Rejects a product of `states` visible states, with `steps` steps between them that aren't
-/// stutters, and `hidden` values, if it has more states than `limit` or than `u32` can number, or
-/// more steps than [`GraphBuilder`] can index. Both are known before any of it is built.
-fn product_size(states: u64, steps: u64, hidden: u64, limit: u64) -> Result<(), Error> {
-    const MAX: u128 = u32::MAX as u128;
-    let (states, steps, hidden) = (u128::from(states), u128::from(steps), u128::from(hidden));
-    let n = states * hidden;
-    let limit = u128::from(limit).min(MAX);
-    if n > limit {
-        return Err(Error::new(format!(
-            "`forall_var` product graph has {n} states, exceeding limit of {limit}"
-        )));
-    }
-    // Each visible step pairs any two hidden values, and each hidden value changes to any other.
-    let visible = steps.checked_mul(hidden * hidden);
-    let count = visible.and_then(|v| v.checked_add(n * (hidden - 1)));
-    match count {
-        Some(count) if count < MAX => Ok(()),
-        _ => Err(Error::new(format!(
-            "`forall_var` product graph of {states} states and {hidden} hidden values has 2^32 - 1 \
-             steps or more"
-        ))),
-    }
-}
-
-/// Fast path for pure safety inside `forall_var` when model fairness is absent.
+/// Every visible prefix admits *every* hidden sequence. Visit each visible state
+/// once in BFS order and check its hidden assignments together, without building
+/// the quadratic product edges or repeating invariants for each incoming edge.
 fn check_safety(
-    view: &StateView<'_>,
+    graph: &Graph,
+    initial: &[u32],
+    dom: &DomainProduct,
     spec: &SafetySpecFns,
     args: &mut [Word],
     ctx: &mut EvalCtx<'_, '_, '_>,
 ) -> Result<Option<ExtFailure>, Error> {
-    let n = view.graph.states();
+    let view = StateView::concrete(graph, initial);
+    let n = graph.states();
     let mut visited = vec![false; n];
     let mut parent = vec![u32::MAX; n];
     let mut queue = VecDeque::new();
 
-    // Check Init && Inv on every `(s0, x)`.
-    for &u0 in view.initial {
-        if !ctx.eval_spec_init(view, spec, u0, args)? {
-            return Ok(Some(ExtFailure {
-                states: vec![view.visible_state(u0)],
-                ending: ExtEnding::Prefix,
-            }));
-        }
-        if !visited[u0 as usize] {
-            visited[u0 as usize] = true;
-            queue.push_back(u0);
+    for &u in initial {
+        if !visited[u as usize] && ctx.fair.admits_suffix(&view, u) {
+            for x in 0..dom.len {
+                dom.write_pre(x, args);
+                if !ctx.eval_spec_init(&view, spec, u, args)? {
+                    return Ok(Some(ExtFailure { states: vec![u], ending: ExtEnding::Prefix }));
+                }
+            }
+            visited[u as usize] = true;
+            queue.push_back(u);
         }
     }
+    if spec.inv.is_none() && spec.step.is_none() {
+        return Ok(None);
+    }
 
-    // BFS over `G_prod` checking `Step(u, v) && Inv(v)` on every non-stuttering edge
-    // (including hidden changes `(s, x) -> (s, x')` during visible stutters!).
     while let Some(u) = queue.pop_front() {
-        for &v in view.graph.successors(u) {
-            if !ctx.eval_spec_step(view, spec, u, v, args)? {
-                let states = reconstruct_prefix(u, v, &parent, view);
-                return Ok(Some(ExtFailure { states, ending: ExtEnding::Prefix }));
-            }
-            if !visited[v as usize] {
-                visited[v as usize] = true;
-                parent[v as usize] = u;
-                queue.push_back(v);
+        // Without a step predicate, invariants depend only on the destination.
+        let sources = if spec.step.is_some() { dom.len } else { 1 };
+        for x in 0..sources {
+            for (v, _) in graph.steps(u) {
+                let new = !visited[v as usize];
+                if (!new && spec.step.is_none()) || !ctx.fair.admits_suffix(&view, v) {
+                    continue;
+                }
+                for y in 0..dom.len {
+                    // A visible stutter with a hidden change is still a real step.
+                    if u == v && x == y {
+                        continue;
+                    }
+                    if new && let Some(inv) = spec.inv {
+                        dom.write_pre(y, args);
+                        if !ctx.eval_state_bool(inv, v, args)? {
+                            return Ok(Some(violation(u, v, &parent)));
+                        }
+                    }
+                    if let Some(step) = spec.step {
+                        dom.write_pre(x, args);
+                        dom.write_post(y, args);
+                        if !ctx.eval_step_bool(step, u, v, args)? {
+                            return Ok(Some(violation(u, v, &parent)));
+                        }
+                    }
+                }
+                if new {
+                    visited[v as usize] = true;
+                    parent[v as usize] = u;
+                    queue.push_back(v);
+                }
             }
         }
     }
     Ok(None)
 }
 
-fn reconstruct_prefix(u: u32, v: u32, parent: &[u32], view: &StateView<'_>) -> Vec<u32> {
-    let mut rev = vec![view.visible_state(v), view.visible_state(u)];
+fn violation(u: u32, v: u32, parent: &[u32]) -> ExtFailure {
+    let mut rev = vec![v, u];
     let mut cur = parent[u as usize];
     while cur != u32::MAX {
-        rev.push(view.visible_state(cur));
+        rev.push(cur);
         cur = parent[cur as usize];
     }
     rev.reverse();
-    rev
+    ExtFailure { states: rev, ending: ExtEnding::Prefix }
 }
 
 /// General LTL checker on `G_prod` with GPVW Büchi automaton + Tarjan + Emerson–Lei fairness.
@@ -205,8 +194,16 @@ fn check_ltl(
     let aut = Automaton::new(&ltl_body)?;
     let limit = ctx.product_limit();
 
+    // Counterexample search is existential. Without step predicates,
+    // any hidden tuple satisfying the next whole label can follow this
+    // one, even on a visible stutter. Model fairness observes only visible
+    // states. Keep the full product if a hidden step can be observed.
+    let block =
+        if planner.steps.is_empty() && extracted_fair.is_empty() { view.width() } else { 1 };
     let mut sys = ForallLtlSys {
         view,
+        block,
+        projected: FxHashMap::default(),
         aut: &aut,
         state_preds: &planner.states,
         step_preds: &planner.steps,
@@ -235,6 +232,10 @@ struct ForallLtlSys<'p, 'v, 'a, 'c, 's> {
     extracted_fair: &'p [FairInstance],
     ctx: &'p mut EvalCtx<'a, 'c, 's>,
     limit: u64,
+    /// A block's first product ID represents all its hidden assignments.
+    block: usize,
+    /// Matching target nodes by (block, predecessor control). None means roots.
+    projected: FxHashMap<(u32, Option<u32>), Vec<u32>>,
     state_cache: FxHashMap<(u32, u32), bool>,
     step_cache: FxHashMap<(u32, u32, u32), bool>,
     nodes: Vec<(u32, u32)>,
@@ -243,7 +244,7 @@ struct ForallLtlSys<'p, 'v, 'a, 'c, 's> {
     expanded: Vec<bool>,
     /// Pre-evaluated `extracted_fair` enabled bits per expanded product node.
     ext_enabled: Vec<Vec<bool>>,
-    /// Pre-evaluated `extracted_fair` taken bits per non-stutter `(node, prod_edge)`.
+    /// Pre-evaluated `extracted_fair` taken bits per non-stutter `(node, destination)`.
     ext_taken: FxHashMap<(u32, u32), Vec<bool>>,
 }
 
@@ -304,6 +305,34 @@ impl ForallLtlSys<'_, '_, '_, '_, '_> {
         Ok(true)
     }
 
+    /// Preserve tuple-major discovery order and evaluate every candidate
+    /// even after a witness, so a later partial predicate still reports errors.
+    fn projected_targets(&mut self, first: u32, from: Option<u32>) -> Result<&[u32], Error> {
+        let key = (first, from);
+        if !self.projected.contains_key(&key) {
+            let controls = match from {
+                Some(q) => &self.aut.next[q as usize],
+                None => &self.aut.initial,
+            };
+            let mut emitted = vec![false; controls.len()];
+            let mut targets = Vec::new();
+            for x in 0..self.block as u32 {
+                for (index, &q) in controls.iter().enumerate() {
+                    if self.state_lits_hold(&self.aut.labels[q as usize], first + x)?
+                        && !emitted[index]
+                    {
+                        targets.push(self.intern(first, q)?);
+                        emitted[index] = true;
+                    }
+                }
+                // Only this tuple's predicates are shared between labels.
+                self.state_cache.clear();
+            }
+            self.projected.insert(key, targets);
+        }
+        Ok(&self.projected[&key])
+    }
+
     fn intern(&mut self, u: u32, q: u32) -> Result<u32, Error> {
         if let Some(&id) = self.node_of.get(&(u, q)) {
             return Ok(id);
@@ -327,7 +356,11 @@ impl ForallLtlSys<'_, '_, '_, '_, '_> {
 impl FairSystem for ForallLtlSys<'_, '_, '_, '_, '_> {
     fn roots(&mut self) -> Result<Vec<u32>, Error> {
         let mut roots = Vec::new();
-        for &u0 in self.view.initial {
+        for &u0 in self.view.initial.iter().step_by(self.block) {
+            if self.block > 1 {
+                roots.extend_from_slice(self.projected_targets(u0, None)?);
+                continue;
+            }
             for &q0 in &self.aut.initial {
                 if self.state_lits_hold(&self.aut.labels[q0 as usize], u0)? {
                     roots.push(self.intern(u0, q0)?);
@@ -349,9 +382,13 @@ impl FairSystem for ForallLtlSys<'_, '_, '_, '_, '_> {
                 self.ext_enabled[node as usize] = en;
             }
 
-            let steps: Vec<(u32, u32)> = self.view.graph.steps(u).collect();
+            let steps = self.view.steps(u).step_by(self.block);
             let mut edges = Vec::new();
             for (v, e) in steps {
+                if self.block > 1 {
+                    edges.extend(self.projected_targets(v, Some(q))?.iter().map(|&m| (m, e)));
+                    continue;
+                }
                 if !self.step_lits_hold(&self.aut.labels[q as usize], u, v, e)? {
                     continue;
                 }
@@ -415,7 +452,7 @@ impl FairSystem for ForallLtlSys<'_, '_, '_, '_, '_> {
         let m = self.ctx.fair.len();
         if idx < m {
             let u = self.nodes[from as usize].0;
-            let v = if edge_tag == STUTTER { u } else { self.view.graph.succ_at(edge_tag) };
+            let v = if edge_tag == STUTTER { u } else { edge_tag };
             let vis_s = self.view.visible_state(u);
             let vis_t = self.view.visible_state(v);
             self.ctx.fair.taken(idx, self.view.base_graph, vis_s, vis_t)
@@ -428,43 +465,5 @@ impl FairSystem for ForallLtlSys<'_, '_, '_, '_, '_> {
 
     fn visible_state(&self, n: u32) -> u32 {
         self.view.visible_state(self.nodes[n as usize].0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MAX: u64 = u32::MAX as u64;
-
-    fn error(states: u64, steps: u64, hidden: u64, limit: u64) -> String {
-        match product_size(states, steps, hidden, limit) {
-            Ok(()) => panic!("{states} states, {steps} steps, {hidden} hidden values are accepted"),
-            Err(err) => err.message,
-        }
-    }
-
-    #[test]
-    fn a_product_with_too_many_steps_is_rejected_by_its_count() {
-        // A complete graph of 17 states with 4096 hidden values: only 69,632 product states, and
-        // 4,848,545,792 steps.
-        assert!(error(17, 17 * 16, 4096, 1_000_000).contains("steps"));
-        // The last count that `u32` step indices can hold, with `u32::MAX` itself the stutter.
-        assert!(product_size(2, MAX - 1, 1, u64::MAX).is_ok());
-        assert!(error(2, MAX, 1, u64::MAX).contains("steps"));
-        // Hidden changes alone: 65,536 * 65,535 steps fit, and one visible step more doesn't.
-        assert!(product_size(1, 0, 1 << 16, u64::MAX).is_ok());
-        assert!(error(1, 1, 1 << 16, u64::MAX).contains("steps"));
-        // The count itself overflows `u64`.
-        assert!(error(1, u64::MAX, 2, u64::MAX).contains("steps"));
-    }
-
-    #[test]
-    fn a_product_with_too_many_states_is_rejected_before_they_are_numbered() {
-        assert!(error(11, 0, 10, 100).contains("limit of 100"));
-        // A limit the user raised doesn't raise what a `u32` can number.
-        assert!(product_size(MAX, 0, 1, u64::MAX).is_ok());
-        assert!(error(MAX + 1, 0, 1, u64::MAX).contains("states"));
-        assert!(error(u64::MAX, 0, 2, u64::MAX).contains("states"));
     }
 }

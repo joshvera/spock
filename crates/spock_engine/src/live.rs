@@ -157,11 +157,6 @@ impl Graph {
         self.start.len() - 1
     }
 
-    /// How many steps there are, without stutters.
-    pub fn step_count(&self) -> usize {
-        self.succ.len()
-    }
-
     /// The non-stuttering successors, for the branching-time check.
     pub fn successors(&self, s: u32) -> &[u32] {
         &self.succ[self.edges(s)]
@@ -186,11 +181,6 @@ impl Graph {
             }
         }
         Graph { start, succ }
-    }
-
-    /// The target state of edge `e`.
-    pub fn succ_at(&self, e: u32) -> u32 {
-        self.succ[e as usize]
     }
 
     /// The steps of `s`, as indices of `succ`.
@@ -229,7 +219,53 @@ impl Graph {
 
 #[cfg(test)]
 mod tests {
-    use super::{Atom, Automaton, Budget, Graph, Ltl, Tableau, always, and, eventually, or};
+    use super::{Atom, Automaton, Budget, Graph, Ltl, Tableau, and, eventually, or};
+
+    #[test]
+    fn tableau_work_is_bounded_before_searching_the_graph() {
+        use super::{Atom, Automaton, Ltl, and, eventually};
+
+        let formula = and((0..4)
+            .map(|pred| {
+                eventually(Ltl::Lit {
+                    atom: Atom { pred, step: false },
+                    positive: true,
+                    stutter: None,
+                })
+            })
+            .collect());
+        let Err(e) = Automaton::build(&formula, 128) else { panic!("expected a work limit") };
+        assert!(e.message.contains("tableau"), "{e}");
+        assert_eq!(Automaton::new(&formula).unwrap().accepting.len(), 4);
+
+        // A single wide conjunction does not branch or copy its leaves.
+        let wide = and((0..1024)
+            .map(|pred| Ltl::Lit {
+                atom: Atom { pred, step: false },
+                positive: true,
+                stutter: None,
+            })
+            .collect());
+        assert!(Automaton::build(&wide, 2048).is_ok());
+    }
+
+    #[test]
+    fn state_masks_match_individual_labels_across_word_boundaries() {
+        use super::{Bits, Values};
+
+        for n in [0, 1, 63, 64, 65, 127, 128, 129] {
+            let graph = Graph::new(n, &[]);
+            let states = [Bits::new(n), Bits::new(n)];
+            for i in 0..n.div_ceil(64) {
+                states[1].set_word(i, 0xa507_80fd_912d_f803u64.rotate_left(i as u32));
+            }
+            let values = Values { graph: &graph, states: &states, steps: &[] };
+            for pred in [0, 1] {
+                let expected: Vec<_> = (0..n as u32).map(|s| values.state(pred, s)).collect();
+                assert_eq!(values.state_mask(pred), expected);
+            }
+        }
+    }
 
     /// The graph `Graph::new` should build: every state's successors sorted and unique,
     /// without the state itself.
@@ -257,9 +293,10 @@ mod tests {
 
     #[test]
     fn the_tableau_stops_at_its_limit_of_work() {
-        // `eventually(always(p_i))` for six cases, which all have to hold: 52,065 nodes expanded.
-        let case = |pred| eventually(always(holds(pred)));
-        let formula = and((0..6).map(case).collect());
+        // `eventually(p_i)` for seven cases that must all hold at independent instants (unlike
+        // `eventually(always(p_i))`, which `junction` collapses to a single cutoff): ~24k units.
+        let case = |pred| eventually(holds(pred));
+        let formula = and((0..7).map(case).collect());
         let error = within(&formula, &mut Tableau::default(), &mut Budget::new(10_000));
         let error = error.expect("over the limit");
         assert!(error.contains("too large to build (more than 10000 units"), "{error}");
@@ -366,6 +403,8 @@ pub(crate) struct Plan {
 
 /// A part of a property, as the automaton of the behaviors that violate it.
 struct Part {
+    /// Original index in Live::properties, before splitting conjunctions and quantifiers.
+    owner: usize,
     name: String,
     automaton: Automaton,
     /// Model fairness plus any fairness conjuncts extracted from the negated property.
@@ -451,7 +490,7 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
     let fair = model_fairness(&live.fairness, &mut planner, env)?;
     let mut parts = Vec::new();
     planner.formula = true;
-    for property in &live.properties {
+    for (owner, property) in live.properties.iter().enumerate() {
         planner.what = property.name.clone();
         let mut instances = Vec::new();
         let mut args = vec![Word::FALSE; property.locals];
@@ -465,7 +504,7 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
             let mut part_fair = fair.clone();
             part_fair.extend(extracted);
             let automaton = Automaton::new(&body).map_err(context)?;
-            parts.push(Part { name: property.name.clone(), automaton, fair: part_fair });
+            parts.push(Part { owner, name: property.name.clone(), automaton, fair: part_fair });
         }
     }
     Ok(planner.finish(parts))
@@ -481,10 +520,6 @@ impl Planner {
             formula_states: formula_states.into_iter().collect(),
             formula_steps: formula_steps.into_iter().collect(),
         }
-    }
-
-    pub(crate) fn finish_preds(self) -> Plan {
-        self.finish(Vec::new())
     }
 }
 
@@ -591,6 +626,22 @@ fn junction(parts: Vec<Ltl>, all: bool) -> Ltl {
     match out.len() {
         0 => unit,
         1 => out.pop().expect("one part"),
+        // The negation of "some i recurs" is a finite conjunction of
+        // eventually(always(!p_i)). Take the latest of the finitely many
+        // cutoffs. One promise suffices, instead of a tableau branch for
+        // each subset of promises. All atoms were already planned by nnf.
+        _ if all
+            && out
+                .iter()
+                .all(|p| matches!(p, Ltl::Eventually(q) if matches!(**q, Ltl::Always(_)))) =>
+        {
+            let bodies = out.into_iter().map(|p| {
+                let Ltl::Eventually(q) = p else { unreachable!() };
+                let Ltl::Always(body) = *q else { unreachable!() };
+                *body
+            });
+            eventually(always(and(bodies.collect())))
+        }
         _ if all => Ltl::And(out),
         _ => Ltl::Or(out),
     }
@@ -849,9 +900,14 @@ impl Budget {
 impl Automaton {
     /// The automaton of the behaviors that satisfy `formula`, by the tableau construction
     /// (Gerth, Peled, Vardi and Wolper, 1995), or an error if it is larger than
-    /// [`MAX_TABLEAU_WORK`] allows.
+    /// [`MAX_TABLEAU_WORK`] allows (with a tighter ceiling on the wasm heap).
     pub(crate) fn new(formula: &Ltl) -> Result<Automaton, Error> {
-        let mut budget = Budget::new(MAX_TABLEAU_WORK);
+        let limit = if cfg!(target_arch = "wasm32") { 1 << 24 } else { MAX_TABLEAU_WORK };
+        Self::build(formula, limit)
+    }
+
+    fn build(formula: &Ltl, limit: u64) -> Result<Automaton, Error> {
+        let mut budget = Budget::new(limit);
         Automaton::within(formula, &mut Tableau::default(), &mut budget)
     }
 
@@ -868,85 +924,91 @@ impl Automaton {
         budget.push(&mut work, first)?;
         let mut nodes: Vec<Pending> = Vec::new();
         let mut index: HashMap<(BTreeSet<u32>, BTreeSet<u32>), u32> = HashMap::new();
-        while let Some((mut node, size)) = budget.pop(&mut work) {
-            let Some(&f) = node.new.iter().next() else {
-                let key = (node.old.clone(), node.next.clone());
-                if let Some(&same) = index.get(&key) {
-                    nodes[same as usize].incoming.extend(node.incoming);
-                } else {
-                    let k = nodes.len() as u32;
-                    let next = node.next.clone();
-                    index.insert(key, k);
-                    nodes.push(node);
-                    let after = Pending {
-                        incoming: BTreeSet::from([k]),
-                        new: next,
-                        old: BTreeSet::new(),
-                        next: BTreeSet::new(),
-                    };
-                    budget.push(&mut work, after)?;
-                }
-                continue;
-            };
-            node.new.remove(&f);
-            if node.old.contains(&f) {
-                budget.push(&mut work, node)?;
-                continue;
-            }
-            let with = |node: &Pending, new: &[u32], next: &[u32]| {
-                let mut n = node.clone();
-                n.old.insert(f);
-                n.new.extend(new.iter().filter(|g| !node.old.contains(g)));
-                n.next.extend(next);
-                n
-            };
-            match &*Rc::clone(&t.forms[f as usize]) {
-                Ltl::False => {}
-                Ltl::True => budget.push(&mut work, with(&node, &[], &[]))?,
-                &Ltl::Lit { atom, positive, stutter } => {
-                    // A literal and its opposite can't both hold, except two of a step under
-                    // `always`, on a stutter.
-                    let clashes = |other: Option<bool>| {
-                        let opposite = Ltl::Lit { atom, positive: !positive, stutter: other };
-                        !(stutter == Some(true) && other == Some(true))
-                            && t.ids.get(&opposite).is_some_and(|o| node.old.contains(o))
-                    };
-                    if ![None, Some(false), Some(true)].into_iter().any(clashes) {
-                        budget.push(&mut work, with(&node, &[], &[]))?;
+        while let Some((mut node, _)) = budget.pop(&mut work) {
+            loop {
+                let Some(f) = node.new.pop_first() else {
+                    let key = (node.old.clone(), node.next.clone());
+                    if let Some(&same) = index.get(&key) {
+                        nodes[same as usize].incoming.extend(node.incoming);
+                    } else {
+                        let k = nodes.len() as u32;
+                        let next = node.next.clone();
+                        index.insert(key, k);
+                        nodes.push(node);
+                        let after = Pending {
+                            incoming: BTreeSet::from([k]),
+                            new: next,
+                            old: BTreeSet::new(),
+                            next: BTreeSet::new(),
+                        };
+                        budget.push(&mut work, after)?;
                     }
+                    break;
+                };
+                // Consume literals in place. A wide conjunction should pay
+                // for each pending literal once, without cloning the set per leaf.
+                if !node.old.insert(f) {
+                    continue;
                 }
-                Ltl::And(ps) => {
-                    // An operand at a time, so that a conjunction too wide for the budget stops
-                    // before all of it is taken in.
-                    let mut all = with(&node, &[], &[]);
-                    for p in ps {
-                        let p = t.id(p);
-                        if !node.old.contains(&p) && all.new.insert(p) {
-                            budget.room(all.size())?;
+                let with = |node: &Pending, new: &[u32], next: &[u32]| {
+                    let mut n = node.clone();
+                    n.new.extend(new.iter().filter(|g| !node.old.contains(g)));
+                    n.next.extend(next);
+                    n
+                };
+                match &*Rc::clone(&t.forms[f as usize]) {
+                    Ltl::False => break,
+                    Ltl::True => continue,
+                    &Ltl::Lit { atom, positive, stutter } => {
+                        // A literal and its opposite can't both hold, except two of a step under
+                        // `always`, on a stutter.
+                        let clashes = |other: Option<bool>| {
+                            let opposite = Ltl::Lit { atom, positive: !positive, stutter: other };
+                            !(stutter == Some(true) && other == Some(true))
+                                && t.ids.get(&opposite).is_some_and(|o| node.old.contains(o))
+                        };
+                        if [None, Some(false), Some(true)].into_iter().any(clashes) {
+                            break;
                         }
+                        continue;
                     }
-                    budget.push(&mut work, all)?;
-                }
-                Ltl::Or(ps) => {
-                    // Each disjunct gets a copy of the node, no smaller than it, so look for room
-                    // for them all before taking any in.
-                    budget.room(size.saturating_mul(ps.len() as u64))?;
-                    let ps: Vec<u32> = ps.iter().map(|p| t.id(p)).collect();
-                    // Reversed, so the first disjunct is expanded first.
-                    for p in ps.iter().rev() {
-                        budget.push(&mut work, with(&node, &[*p], &[]))?;
+                    Ltl::And(ps) => {
+                        // An operand at a time, so that a conjunction too wide for the budget stops
+                        // before all of it is taken in.
+                        let mut all = with(&node, &[], &[]);
+                        for p in ps {
+                            let p = t.id(p);
+                            if !node.old.contains(&p) && all.new.insert(p) {
+                                budget.room(all.size())?;
+                            }
+                        }
+                        budget.push(&mut work, all)?;
+                        break;
                     }
-                }
-                // `eventually(p)`: `p` now, or `eventually(p)` next.
-                Ltl::Eventually(p) => {
-                    let p = t.id(p);
-                    budget.push(&mut work, with(&node, &[p], &[]))?;
-                    budget.push(&mut work, with(&node, &[], &[f]))?;
-                }
-                // `always(p)`: `p` now, and `always(p)` next.
-                Ltl::Always(p) => {
-                    let p = t.id(p);
-                    budget.push(&mut work, with(&node, &[p], &[f]))?;
+                    Ltl::Or(ps) => {
+                        // Each disjunct gets a copy of the node, no smaller than it, so look for
+                        // room for them all before taking any in.
+                        budget.room(node.size().saturating_mul(ps.len() as u64))?;
+                        let ps: Vec<u32> = ps.iter().map(|p| t.id(p)).collect();
+                        // Reversed, so the first disjunct is expanded first.
+                        for p in ps.iter().rev() {
+                            budget.push(&mut work, with(&node, &[*p], &[]))?;
+                        }
+                        break;
+                    }
+                    // `eventually(p)`: `p` now, or `eventually(p)` next.
+                    Ltl::Eventually(p) => {
+                        let p = t.id(p);
+                        budget.push(&mut work, with(&node, &[p], &[]))?;
+                        budget.push(&mut work, with(&node, &[], &[f]))?;
+                        break;
+                    }
+                    // `always(p)`: `p` now, and `always(p)` next.
+                    Ltl::Always(p) => {
+                        let p = t.id(p);
+                        budget.push(&mut work, with(&node, &[p], &[f]))?;
+                        break;
+                    }
                 }
             }
         }
@@ -977,7 +1039,10 @@ impl Automaton {
         // A set for each `eventually(q)`: the states where it isn't promised, or `q` holds.
         let promises: Vec<(u32, u32)> = (0..t.forms.len() as u32)
             .filter_map(|f| match &*t.forms[f as usize] {
-                Ltl::Eventually(q) => Some((f, t.ids[&**q])),
+                // A clash can discard every pending branch containing f before
+                // expanding it. An uninterned body means f was never expanded,
+                // so no completed node can have this promise in its old set.
+                Ltl::Eventually(q) => t.ids.get(&**q).map(|&body| (f, body)),
                 _ => None,
             })
             .collect();
@@ -1281,6 +1346,9 @@ impl Run<'_, '_, '_> {
     fn formulas(&mut self, s: u32, states: &[u32], steps: &[u32]) -> Result<(), (usize, Error)> {
         let eval = self.eval;
         self.states(s, states)?;
+        if steps.is_empty() {
+            return Ok(());
+        }
         for e in eval.graph.edges(s) {
             self.steps(s, e as u32, steps)?;
         }
@@ -1291,6 +1359,19 @@ impl Run<'_, '_, '_> {
 impl Values<'_> {
     pub fn state(&self, predicate: u32, s: u32) -> bool {
         self.states[predicate as usize].get(s as usize)
+    }
+
+    /// CTL needs a whole column. After workers flush their labels, load
+    /// each packed word once and ignore the unused bits of the last word.
+    pub fn state_mask(&self, predicate: u32) -> Vec<bool> {
+        let mut mask = vec![false; self.graph.states()];
+        for (chunk, word) in mask.chunks_mut(64).zip(&self.states[predicate as usize].0) {
+            let bits = word.load(Ordering::Relaxed);
+            for (bit, value) in chunk.iter_mut().enumerate() {
+                *value = bits & (1 << bit) != 0;
+            }
+        }
+        mask
     }
 
     pub fn step(&self, predicate: u32, e: u32) -> bool {
@@ -1337,36 +1418,72 @@ impl<'v> PartSearch<'v> {
             self.candidates.iter().flatten().map(|n| product.state(*n)).collect();
         states.sort_unstable();
         states.dedup();
-        let mut steps: Vec<(u32, u32)> = Vec::new();
-        for component in &self.candidates {
-            for &n in component {
-                for (m, e) in product.successors(n) {
-                    if e != STUTTER && component.binary_search(&m).is_ok() {
-                        steps.push((product.state(n), e));
-                    }
-                }
-            }
-        }
-        steps.sort_unstable();
-        steps.dedup();
+        let steps = self.internal_steps(&states);
         let enabled = fair.iter().map(|f| f.enabled).collect();
         let taken = fair.iter().map(|f| f.taken).collect();
         Some(Job::new(Work::Fairness { states, steps, enabled, taken }))
     }
 
+    /// Distinct non-stuttering graph edges internal to at least one accepting
+    /// product component. Mark base edges directly: many product edges can
+    /// represent a single step, especially when the tableau branches.
+    fn internal_steps(&self, states: &[u32]) -> Vec<(u32, u32)> {
+        // A singleton has only stutters as internal edges.
+        if self.candidates.iter().all(|component| component.len() == 1) {
+            return Vec::new();
+        }
+        let product = &self.product;
+        let mut edges = vec![0u64; product.graph.succ.len().div_ceil(64)];
+        let mut member = vec![false; product.nodes.len()];
+        for component in self.candidates.iter().filter(|c| c.len() > 1) {
+            for &n in component {
+                member[n as usize] = true;
+            }
+            for &n in component {
+                for (m, e) in product.successors(n) {
+                    if e != STUTTER && member[m as usize] {
+                        edges[e as usize / 64] |= 1 << (e % 64);
+                    }
+                }
+            }
+            for &n in component {
+                member[n as usize] = false;
+            }
+        }
+
+        // Keep worker units in (state, edge) order for deterministic errors.
+        let count = edges.iter().map(|word| word.count_ones() as usize).sum();
+        let mut steps = Vec::with_capacity(count);
+        for &s in states {
+            for e in product.graph.edges(s) {
+                if edges[e / 64] & (1 << (e % 64)) != 0 {
+                    steps.push((s, e as u32));
+                }
+            }
+        }
+        steps
+    }
+
     /// The shortest behavior that violates the part, once the fairness's predicates are known.
     pub fn finish(mut self) -> Option<Lasso> {
         let candidates = std::mem::take(&mut self.candidates);
-        let fair: Vec<FairCycle> =
-            candidates.into_iter().filter_map(|c| self.product.fair_component(c)).collect();
+        // Strong fairness can split one candidate into several fair components.
+        // DFS order among them says nothing about distance from the roots.
+        let mut fair = Vec::new();
+        for component in candidates {
+            self.product.visit_fair(component, &mut |cycle| {
+                fair.push(cycle);
+                false
+            });
+        }
         let (states, back_to) = self.product.nearest(&self.roots, &fair)?;
         Some(Lasso { name: self.name.to_owned(), states, back_to })
     }
 }
 
 impl Plan {
-    pub fn parts(&self) -> usize {
-        self.parts.len()
+    pub fn part_owners(&self) -> impl Iterator<Item = usize> + '_ {
+        self.parts.iter().map(|part| part.owner)
     }
 }
 
@@ -1745,9 +1862,12 @@ impl<'v> Product<'v> {
         if of.is_empty() {
             return None;
         }
-        let nearest = *self.path(roots, |n| of.contains_key(&n), None).last().expect("a node");
+        // The path to the first fair node is also a shortest path to its
+        // component. Keep it instead of running BFS again for that component.
+        let prefix = self.path(roots, |n| of.contains_key(&n));
+        let nearest = *prefix.last().expect("a node");
         let FairCycle { component } = &fair[of[&nearest]];
-        Some(self.lasso(roots, component))
+        Some(self.lasso(&prefix, component))
     }
 
     /// Tarjan's algorithm from `root`, within the sorted `within` if given, calling `emit` on
@@ -1815,36 +1935,37 @@ impl<'v> Product<'v> {
         false
     }
 
-    /// `component`, sorted, if it has a cycle that meets every acceptance set and satisfies
-    /// the fairness; or such a component inside it. Witness selection is deferred to
-    /// [`Product::lasso`] so the constructed cycle avoids unnecessary detours.
+    /// A single fair seed suffices for backward reachability. Each node in
+    /// the original SCC can reach every fair subcomponent of it.
     fn fair_component(&mut self, component: Vec<u32>) -> Option<FairCycle> {
-        // The component's steps, which each fairness may look through: gathered once while
-        // the product keeps its successors, and walked again each time once it doesn't, when
-        // one component can have more of them than fit.
-        let gathered: Option<Vec<(u32, u32, u32)>> = self.kept.as_ref().map(|kept| {
-            let mut steps = Vec::new();
-            for &n in &component {
-                let inside = kept.of(n).iter().filter(|(m, _)| component.binary_search(m).is_ok());
-                steps.extend(inside.map(|&(m, e)| (n, m, e)));
-            }
-            steps
+        let mut found = None;
+        self.visit_fair(component, &mut |cycle| {
+            found = Some(cycle);
+            true
         });
-        let gathered = gathered.as_deref();
-        self.step_inside(gathered, &component, |_, _| true)?;
-        for set in &self.automaton.accepting {
-            component.iter().find(|&&n| set[self.nodes[n as usize].1 as usize])?;
-        }
+        found
+    }
+
+    /// Visit fair subcomponents of an accepting SCC until the caller stops.
+    /// Every recursive SCC must still contain a cycle meeting all acceptance sets.
+    fn visit_fair(&mut self, component: Vec<u32>, emit: &mut dyn FnMut(FairCycle) -> bool) -> bool {
+        // Scan the component once. An internal step settles every clause
+        // it takes. Only clauses still missing a witness need enabledness
+        // checks or strong-fairness pruning, in their original order.
         let values = self.values;
-        for instance in self.fair {
-            let taken = self.step_inside(gathered, &component, |n, e| {
-                e != STUTTER
-                    && values.holds(Atom { step: true, pred: instance.taken }, self.state(n), e)
-                        == instance.taken_positive
-            });
-            if taken.is_some() {
-                continue;
+        let mut pending: Vec<_> = self.fair.iter().collect();
+        if !pending.is_empty() && component.len() > 1 {
+            for (_, _, e) in self.inside(&component) {
+                if e == STUTTER {
+                    continue;
+                }
+                pending.retain(|f| values.step(f.taken, e) != f.taken_positive);
+                if pending.is_empty() {
+                    break;
+                }
             }
+        }
+        for instance in pending {
             let enabled = |n: &u32| {
                 values.holds(Atom { step: false, pred: instance.enabled }, self.state(*n), STUTTER)
                     == instance.enabled_positive
@@ -1853,44 +1974,30 @@ impl<'v> Product<'v> {
                 continue;
             }
             if !instance.strong {
-                component.iter().find(|n| !enabled(n))?;
+                if component.iter().all(enabled) {
+                    return false;
+                }
                 continue;
             }
             // Strong fairness: a fair cycle must avoid every state where the action is enabled.
             let rest: Vec<u32> = component.iter().copied().filter(|n| !enabled(n)).collect();
             let mut marks = Marks::sparse();
-            let mut found = None;
             for &root in &rest {
                 if marks.get(root).is_none()
                     && self.tarjan(root, Some(&rest), &mut marks, &mut |this, inner| {
-                        found = this.fair_component(inner);
-                        found.is_some()
+                        this.accepting(&inner) && this.visit_fair(inner, emit)
                     })
                 {
-                    break;
+                    return true;
                 }
             }
-            return found;
+            return false;
         }
-        Some(FairCycle { component })
+        emit(FairCycle { component })
     }
 
     fn state(&self, n: u32) -> u32 {
         self.nodes[n as usize].0
-    }
-
-    /// The first step inside `component` whose source and graph step `holds` of: of those
-    /// `gathered`, if they were, and else of [`Product::inside`], which are the same.
-    fn step_inside(
-        &self,
-        gathered: Option<&[(u32, u32, u32)]>,
-        component: &[u32],
-        holds: impl Fn(u32, u32) -> bool,
-    ) -> Option<(u32, u32, u32)> {
-        match gathered {
-            Some(steps) => steps.iter().copied().find(|&(n, _, e)| holds(n, e)),
-            None => self.inside(component).find(|&(n, _, e)| holds(n, e)),
-        }
     }
 
     /// The steps inside `component`, sorted: from a node of it to a node of it, with the
@@ -1906,8 +2013,7 @@ impl<'v> Product<'v> {
     /// acceptance set and satisfies every fairness clause without forcing witnesses that the
     /// cycle already satisfies, as graph states without stutters, and the index the last steps
     /// back to.
-    fn lasso(&self, roots: &[u32], component: &[u32]) -> (Vec<u32>, usize) {
-        let prefix = self.path(roots, |n| component.binary_search(&n).is_ok(), None);
+    fn lasso(&self, prefix: &[u32], component: &[u32]) -> (Vec<u32>, usize) {
         let entry = *prefix.last().expect("a path to the component");
         let mut cycle_nodes = vec![entry];
         let mut cycle_edges: Vec<(u32, u32, u32)> = Vec::new();
@@ -1990,7 +2096,7 @@ impl<'v> Product<'v> {
         }
 
         let mut states: Vec<u32> = Vec::new();
-        for &n in &prefix {
+        for &n in prefix {
             if states.last() != Some(&self.state(n)) {
                 states.push(self.state(n));
             }
@@ -2044,9 +2150,8 @@ impl<'v> Product<'v> {
         unreachable!("the target edge is in the strongly connected component")
     }
 
-    /// A shortest path of expanded nodes from one of `from` to a node `to` accepts, within the
-    /// sorted `within` if given.
-    fn path(&self, from: &[u32], to: impl Fn(u32) -> bool, within: Option<&[u32]>) -> Vec<u32> {
+    /// A shortest path of expanded nodes from one of `from` to a node `to` accepts.
+    fn path(&self, from: &[u32], to: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut parent: HashMap<u32, u32> = HashMap::new();
         let mut queue = VecDeque::new();
         for &n in from {
@@ -2069,9 +2174,8 @@ impl<'v> Product<'v> {
                 continue;
             }
             for (m, _) in self.successors(n) {
-                let inside = within.is_none_or(|w| w.binary_search(&m).is_ok());
-                if inside && !parent.contains_key(&m) {
-                    parent.insert(m, n);
+                if let std::collections::hash_map::Entry::Vacant(slot) = parent.entry(m) {
+                    slot.insert(n);
                     queue.push_back(m);
                 }
             }

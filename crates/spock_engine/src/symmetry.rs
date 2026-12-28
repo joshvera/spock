@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use spock_ir::{BinOp, Builtin, Expr, ExprKind, Pattern, Program, Ty, Type, TypeDefKind, TypeId};
 
 use crate::{
+    hoist::Hoist,
     layout::Layout,
     order,
     rt::{Error, Heap},
@@ -32,11 +33,10 @@ const MAX_RENAMINGS: usize = 362_880;
 /// Cap on auto-inferred symmetry group size: 8! = 40,320.
 const MAX_AUTO_RENAMINGS: usize = 40_320;
 
-/// Type-driven static symmetry inference (mechanized in `TypedTLA.symmetry_quotient_safety_iff`
-/// and `TypedTLA.symmetry_breaking_counterexample`): returns all atom types of cardinality >= 2
-/// not already listed in `program.model.symmetry` that are provably equivariant across the
-/// safety model (no atom literals, no `choose`, no ordering comparisons `</<=/>/>=/min/max`,
-/// and no `const` declarations mentioning the atom type).
+/// Type-driven inference of candidate symmetries. The quotient theorem in
+/// `TypedTLA.symmetry_quotient_safety_iff` assumes equivariance. Here the order of
+/// evaluation matters too: renaming a binder must not hide a demanded error.
+/// Explicit symmetry declarations remain the model author's responsibility.
 ///
 /// Only activates on pure safety models (no liveness/branching/past properties, no fairness,
 /// no view, and not a probability model).
@@ -151,8 +151,10 @@ pub fn infer_symmetric_atom_types(program: &Program) -> Vec<TypeId> {
         }
     }
 
-    let scan_expr = |e: &Expr, locals: &[spock_ir::Local], broken: &mut HashSet<TypeId>| {
-        e.visit(&mut |node| match &node.kind {
+    let mut effects = Hoist::new(program);
+    let mut enabled = HashSet::new();
+    let mut scan_node = |node: &Expr, locals: &[spock_ir::Local], broken: &mut HashSet<TypeId>| {
+        match &node.kind {
             ExprKind::Atom(ty, _) => {
                 if cand_set.contains(ty) {
                     broken.insert(*ty);
@@ -162,6 +164,16 @@ pub fn infer_symmetric_atom_types(program: &Program) -> Vec<TypeId> {
                 for (pat, _) in arms {
                     scan_pat(pat, &cand_set, broken);
                 }
+            }
+            // Short-circuiting can demand a different prefix after renaming.
+            // Include later binder domains, which can depend on earlier binders.
+            ExprKind::Quant { binders, .. } if effects.can_fail(node) => {
+                for (id, _) in binders {
+                    mark_ty(locals[id.index()].ty, broken);
+                }
+            }
+            ExprKind::Enabled(action, _) => {
+                enabled.insert(*action);
             }
             ExprKind::Choose { local, .. } => {
                 if let Some(l) = locals.get(local.index()) {
@@ -178,14 +190,37 @@ pub fn infer_symmetric_atom_types(program: &Program) -> Vec<TypeId> {
                 }
             }
             _ => {}
-        });
+        }
     };
 
     for f in &program.fns {
-        scan_expr(&f.body, &f.locals, &mut broken);
+        f.body.visit(&mut |e| scan_node(e, &f.locals, &mut broken));
     }
     for a in &program.actions {
-        a.body.visit(&mut |e| scan_expr(e, &a.locals, &mut broken), &mut |_| {});
+        a.body.visit(&mut |e| scan_node(e, &a.locals, &mut broken), &mut |_| {});
+    }
+
+    // `enabled` stops at the first yield. A choice in a bound action can
+    // determine which successor reaches a partial guard in its caller.
+    let mut pending: Vec<_> = enabled
+        .into_iter()
+        .filter(|id| effects.step_can_fail(&program.actions[id.index()].body))
+        .collect();
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let action = &program.actions[id.index()];
+        for step in action.body.nodes() {
+            match step {
+                spock_ir::Step::OneOf { local, .. } => {
+                    mark_ty(action.locals[local.index()].ty, &mut broken);
+                }
+                spock_ir::Step::Bind { action, .. } => pending.push(*action),
+                _ => {}
+            }
+        }
     }
 
     // Keep surviving candidates in ascending cardinality order within `MAX_AUTO_RENAMINGS`.

@@ -197,14 +197,19 @@ impl State {
     }
 }
 
-model three {
-    const N = 3;
+// Spec, which ewd998_chan_id.spock refines.
+spec main {
     init = State::init;
     next = State::next;
+    fairness = [weakly_fair(State::system)];
+}
+
+model three {
+    const N = 3;
+    spec = main;
     assumptions = [n_assumption];
     invariants = [State::type_ok];
     constraints = [State::state_constraint];
-    fairness = [weakly_fair(State::system)];
     refines = [ewd998::main via State::as_ewd998];
     deadlock = false;
 }

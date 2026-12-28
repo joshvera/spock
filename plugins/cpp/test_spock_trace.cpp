@@ -37,6 +37,34 @@ int main() {
     em.step("State::inc", R"({"count":1})");
     assert(oss.str().find(R"({"state":{"count":0}})") != std::string::npos);
 
+    tr.observe(R"({"count":2})");
+    tr.end();
+    assert(tr.size() == 4);
+    assert(tr.to_ndjson() ==
+           "{\"state\":{\"count\":0}}\n"
+           "{\"action\":\"State::inc\",\"args\":[1],\"state\":{\"count\":1}}\n"
+           "{\"state\":{\"count\":2}}\n"
+           "{\"end\":true}\n");
+    em.observe(R"({"count":2})");
+    em.end();
+    assert(oss.str() ==
+           "{\"state\":{\"count\":0}}\n"
+           "{\"action\":\"State::inc\",\"args\":[],\"state\":{\"count\":1}}\n"
+           "{\"state\":{\"count\":2}}\n"
+           "{\"end\":true}\n");
+
+    struct SyncCounter : std::stringbuf {
+        int count = 0;
+        int sync() override { ++count; return 0; }
+    } buffer;
+    std::ostream counted(&buffer);
+    for (bool flush : {false, true}) {
+        spock::DstEmitter emitter(counted, flush);
+        emitter.observe("{}");
+        emitter.end();
+        assert(buffer.count == (flush ? 2 : 0));
+    }
+
     // 4. Control plane mock file roundtrip
     const std::string ctl_path = "/tmp/spock_cpp_ctl_test.jsonl";
     { std::ofstream create(ctl_path); }

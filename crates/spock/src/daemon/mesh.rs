@@ -1768,6 +1768,8 @@ struct ExecCmdRequest {
     #[serde(default)]
     max_distinct: Option<u64>,
     #[serde(default)]
+    max_seconds: Option<u64>,
+    #[serde(default)]
     max_memory: Option<String>,
     #[serde(default)]
     symbolic: bool,
@@ -2255,6 +2257,9 @@ fn validate_exec_cmd_request(req: &ExecCmdRequest) -> Result<(), String> {
     if req.command == "check" && req.symbolic && (req.exact || req.no_coi || req.no_por) {
         return Err("`symbolic` cannot be combined with `exact`, `no_coi`, or `no_por`".to_owned());
     }
+    if req.max_seconds.is_some() && (req.command != "check" || req.symbolic) {
+        return Err("max_seconds requires an explicit check".to_owned());
+    }
     if req.auto_symmetry && (req.exact || req.symbolic) {
         return Err("`auto_symmetry` cannot be combined with `exact` or `symbolic`".to_owned());
     }
@@ -2545,7 +2550,11 @@ fn execute_cmd_locally(
         args.push("--solver".to_owned());
         args.push(solver.trim().to_owned());
     }
-    if let Some(timeout) = req.timeout {
+    // Older clients always send the default solver timeout, including
+    // for explicit checks. Never pass it to an explicit search.
+    if (req.command == "prove" || req.symbolic)
+        && let Some(timeout) = req.timeout
+    {
         args.push("--timeout".to_owned());
         args.push(timeout.to_string());
     }
@@ -2554,6 +2563,10 @@ fn execute_cmd_locally(
     }
 
     if req.command == "check" {
+        if let Some(seconds) = req.max_seconds {
+            args.push("--max-seconds".to_owned());
+            args.push(seconds.to_string());
+        }
         if let Some(max_distinct) = req.max_distinct {
             args.push("--max-distinct".to_owned());
             args.push(max_distinct.to_string());

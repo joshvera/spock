@@ -107,7 +107,7 @@ pub fn check_vm_with_coverage(
 ) -> Report {
     // Sleep sets run code of their own, and leave out what they skip (RFD0028).
     let single_thread = Options { workers: 1, sleep: false, ..*options };
-    cov::with_coverage_map(bitmap, || search::check(program, &single_thread, Backend::Vm))
+    search::check_with_bitmap(program, &single_thread, bitmap)
 }
 
 /// [`check`], and then, if nothing was violated, the actions of `next` with a shortest

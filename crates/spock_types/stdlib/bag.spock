@@ -1,0 +1,7 @@
+fn count<T>(items: Map<T, Int>, x: T) -> Int {
+    if x in items.keys() { items[x] } else { 0 }
+}
+
+fn add<T>(items: Map<T, Int>, x: T) -> Map<T, Int> {
+    items.update(x, count(items, x) + 1)
+}

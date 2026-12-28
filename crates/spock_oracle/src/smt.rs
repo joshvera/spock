@@ -15,7 +15,7 @@
 
 use std::{
     io::Read as _,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -30,6 +30,7 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub struct SmtConfig {
+    pub wasm: Option<PathBuf>,
     pub solver: String,
     pub depth: usize,
     pub timeout: u64,
@@ -37,7 +38,7 @@ pub struct SmtConfig {
     pub only: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProveOutcome {
     Proved { obligations: usize },
     Failed { obligations: usize, failed: usize, vacuous: bool },
@@ -63,7 +64,7 @@ impl ProveOutcome {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SymOutcome {
     Ok { depth_checked: usize },
     Assumption { name: String },
@@ -90,8 +91,18 @@ impl SymOutcome {
     }
 }
 
+/// Keep what the solver did not check, even when the answer itself agrees.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Report<T> {
+    pub outcome: T,
+    unchecked: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct ProveJson {
+    version: u32,
+    unchecked: Vec<String>,
+    proved: usize,
     outcome: ProveOutcomeJson,
     obligations: usize,
     failed: usize,
@@ -116,8 +127,12 @@ struct ProveFailureJson {
 
 #[derive(Deserialize)]
 struct SymJson {
+    version: u32,
+    mode: Option<String>,
+    unchecked: Vec<String>,
     outcome: SymOutcomeJson,
-    depth_checked: usize,
+    // A diagnostic from loading the spec uses the ordinary check error schema.
+    depth_checked: Option<usize>,
     #[serde(default)]
     trace: Vec<serde_json::Value>,
 }
@@ -134,7 +149,7 @@ enum SymOutcomeJson {
 }
 
 enum RunOutput {
-    Finished { stdout: String, stderr: Vec<u8> },
+    Finished { success: bool, stdout: String, stderr: Vec<u8> },
     TimedOut,
     Failed(String),
 }
@@ -157,14 +172,15 @@ fn run_with_timeout(mut cmd: Command, limit: Duration) -> RunOutput {
         buf
     });
     let deadline = Instant::now() + limit;
-    let timed_out = loop {
+    let success = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break false,
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break true;
+                    // The external solver may still have the output pipe open.
+                    return RunOutput::TimedOut;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -175,102 +191,178 @@ fn run_with_timeout(mut cmd: Command, limit: Duration) -> RunOutput {
             }
         }
     };
-    if timed_out {
-        // Don't block on pipe EOF if a grandchild solver is still shutting down.
-        return RunOutput::TimedOut;
-    }
     let stdout = out_thread.join().unwrap_or_default();
     let stderr = err_thread.join().unwrap_or_default();
-    RunOutput::Finished { stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr }
+    RunOutput::Finished { success, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr }
 }
 
-pub fn run_prove(spock: &Path, workers: usize, smt: &SmtConfig, pair: &Pair) -> ProveOutcome {
+/// The oracle's explicit-state checks request exact state counts. Neither
+/// prove nor symbolic check accepts --exact, but both need raw outcomes.
+fn smt_args(spock: &Path) -> impl Iterator<Item = &'static str> {
+    crate::raw::args(spock).iter().copied().filter(|arg| *arg != "--exact")
+}
+
+pub fn run_prove(
+    spock: &Path,
+    workers: usize,
+    smt: &SmtConfig,
+    pair: &Pair,
+) -> Result<Report<ProveOutcome>, String> {
     let mut cmd = Command::new(spock);
+    if smt.wasm.is_some() {
+        // Compare two fresh solver runs. The wasm binding has no disk cache.
+        cmd.env("SPOCK_NO_CACHE", "1");
+    }
     cmd.arg("prove")
-        .args(crate::raw::args(spock))
+        .args(smt_args(spock))
         .arg(&pair.spock)
         .args(["--model", &pair.model, "--json", "--solver", &smt.solver, "--timeout"])
         .arg(smt.timeout.to_string())
         .arg("--workers")
         .arg(workers.to_string());
     match run_with_timeout(cmd, Duration::from_secs(smt.wall_timeout)) {
-        RunOutput::Failed(err) => {
-            ProveOutcome::Error(format!("running {} failed: {err}", spock.display()))
-        }
-        RunOutput::TimedOut => ProveOutcome::Unknown { obligations: 0, unknown: 1 },
-        RunOutput::Finished { stdout, stderr } => parse_prove_json(&stdout, &stderr),
+        RunOutput::Failed(err) => Err(format!("running {} failed: {err}", spock.display())),
+        RunOutput::TimedOut => Ok(Report {
+            outcome: ProveOutcome::Unknown { obligations: 0, unknown: 1 },
+            unchecked: Vec::new(),
+        }),
+        RunOutput::Finished { stdout, stderr, .. } => parse_prove_json(&stdout, &stderr),
     }
 }
 
-pub fn run_symbolic(spock: &Path, smt: &SmtConfig, depth: usize, pair: &Pair) -> SymOutcome {
+pub fn run_symbolic(
+    spock: &Path,
+    smt: &SmtConfig,
+    depth: usize,
+    pair: &Pair,
+) -> Result<Report<SymOutcome>, String> {
     let mut cmd = Command::new(spock);
+    if smt.wasm.is_some() {
+        // Compare two fresh solver runs. The wasm binding has no disk cache.
+        cmd.env("SPOCK_NO_CACHE", "1");
+    }
     cmd.arg("check")
-        .args(crate::raw::args(spock))
+        .args(smt_args(spock))
         .arg(&pair.spock)
         .args(["--model", &pair.model, "--symbolic", "--json", "--solver", &smt.solver, "--depth"])
         .arg(depth.to_string())
         .arg("--timeout")
         .arg(smt.timeout.to_string());
     match run_with_timeout(cmd, Duration::from_secs(smt.wall_timeout)) {
-        RunOutput::Failed(err) => {
-            SymOutcome::Error(format!("running {} failed: {err}", spock.display()))
-        }
-        RunOutput::TimedOut => SymOutcome::Unknown {
-            depth,
-            reason: format!("wall timeout after {}s", smt.wall_timeout),
-        },
-        RunOutput::Finished { stdout, stderr } => parse_sym_json(&stdout, &stderr),
+        RunOutput::Failed(err) => Err(format!("running {} failed: {err}", spock.display())),
+        RunOutput::TimedOut => Ok(Report {
+            outcome: SymOutcome::Unknown {
+                depth,
+                reason: format!("wall timeout after {}s", smt.wall_timeout),
+            },
+            unchecked: Vec::new(),
+        }),
+        RunOutput::Finished { stdout, stderr, .. } => parse_sym_json(&stdout, &stderr),
     }
 }
 
-fn parse_prove_json(stdout: &str, stderr: &[u8]) -> ProveOutcome {
-    match serde_json::from_str::<ProveJson>(stdout) {
-        Ok(r) => match r.outcome {
-            ProveOutcomeJson::Proved => ProveOutcome::Proved { obligations: r.obligations },
-            ProveOutcomeJson::Failed => {
-                let vacuous =
-                    !r.failures.is_empty() && r.failures.iter().all(|f| f.kind == "vacuity");
-                ProveOutcome::Failed { obligations: r.obligations, failed: r.failed, vacuous }
+/// Run the public JS bindings. Compare the same projections that the TLC oracle
+/// uses, ignoring host timing, optional CTI triage and the solver's choice of model.
+pub fn compare_wasm(
+    pkg: &Path,
+    wall_timeout: u64,
+    pair: &Pair,
+    depth: usize,
+    native_prove: &Report<ProveOutcome>,
+    native_check: &Report<SymOutcome>,
+) -> Result<(), String> {
+    let mut cmd = Command::new("node");
+    cmd.args(["--input-type=module", "--eval", include_str!("wasm.mjs"), "--"])
+        .arg(pkg)
+        .args([&pair.spock, &pair.model])
+        .arg(depth.to_string());
+    // The runner makes two calls, each with the same budget as its CLI counterpart.
+    match run_with_timeout(cmd, Duration::from_secs(wall_timeout.saturating_mul(2))) {
+        RunOutput::Failed(err) => Err(format!("running node failed: {err}")),
+        RunOutput::TimedOut => Err("wasm SMT checks timed out".into()),
+        RunOutput::Finished { success: false, stderr, .. } => {
+            Err(format!("wasm runner failed: {}", String::from_utf8_lossy(&stderr)))
+        }
+        RunOutput::Finished { stdout, stderr, .. } => {
+            let mut lines = stdout.lines();
+            let (Some(prove), Some(check), None) = (lines.next(), lines.next(), lines.next())
+            else {
+                return Err(format!(
+                    "expected two wasm reports: {}",
+                    String::from_utf8_lossy(&stderr)
+                ));
+            };
+            let proof = parse_prove_json(prove, &stderr)?;
+            let symbolic = parse_sym_json(check, &stderr)?;
+            if &proof != native_prove {
+                return Err(format!("prove: wasm {proof:?}, native {native_prove:?}"));
             }
-            ProveOutcomeJson::Unknown => {
-                ProveOutcome::Unknown { obligations: r.obligations, unknown: r.unknown }
+            if &symbolic != native_check {
+                return Err(format!("symbolic: wasm {symbolic:?}, native {native_check:?}"));
             }
-            ProveOutcomeJson::Error { message } => ProveOutcome::Error(message),
-        },
-        Err(why) => {
-            let err = String::from_utf8_lossy(stderr);
-            let last = err.lines().last().unwrap_or("").trim();
-            ProveOutcome::Error(format!(
-                "no JSON report ({why}){}",
-                if last.is_empty() { String::new() } else { format!(": {last}") }
-            ))
+            Ok(())
         }
     }
 }
 
-fn parse_sym_json(stdout: &str, stderr: &[u8]) -> SymOutcome {
-    match serde_json::from_str::<SymJson>(stdout) {
-        Ok(r) => match r.outcome {
-            SymOutcomeJson::Ok => SymOutcome::Ok { depth_checked: r.depth_checked },
-            SymOutcomeJson::Assumption { name } => SymOutcome::Assumption { name },
-            SymOutcomeJson::Invariant { name } => {
-                SymOutcome::Invariant { name, trace: r.trace.len() as u64 }
-            }
-            SymOutcomeJson::StepProperty { name } => {
-                SymOutcome::StepProperty { name, trace: r.trace.len() as u64 }
-            }
-            SymOutcomeJson::Unknown { depth, reason } => SymOutcome::Unknown { depth, reason },
-            SymOutcomeJson::Error { message } => SymOutcome::Error(message),
-        },
-        Err(why) => {
-            let err = String::from_utf8_lossy(stderr);
-            let last = err.lines().last().unwrap_or("").trim();
-            SymOutcome::Error(format!(
-                "no JSON report ({why}){}",
-                if last.is_empty() { String::new() } else { format!(": {last}") }
-            ))
-        }
+fn parse_report<T: serde::de::DeserializeOwned>(stdout: &str, stderr: &[u8]) -> Result<T, String> {
+    serde_json::from_str(stdout).map_err(|why| {
+        let err = String::from_utf8_lossy(stderr);
+        let last = err.lines().last().unwrap_or("").trim();
+        format!(
+            "no JSON report ({why}){}",
+            if last.is_empty() { String::new() } else { format!(": {last}") }
+        )
+    })
+}
+
+fn parse_prove_json(stdout: &str, stderr: &[u8]) -> Result<Report<ProveOutcome>, String> {
+    let r: ProveJson = parse_report(stdout, stderr)?;
+    if r.version != 1 {
+        return Err(format!("unsupported proof report version {}", r.version));
     }
+    let outcome = match r.outcome {
+        ProveOutcomeJson::Proved
+            if r.proved == r.obligations && r.failed == 0 && r.unknown == 0 =>
+        {
+            ProveOutcome::Proved { obligations: r.obligations }
+        }
+        ProveOutcomeJson::Failed if r.failed > 0 && r.failures.len() == r.failed => {
+            let vacuous = r.failures.iter().all(|f| f.kind == "vacuity");
+            ProveOutcome::Failed { obligations: r.obligations, failed: r.failed, vacuous }
+        }
+        ProveOutcomeJson::Unknown if r.unknown > 0 => {
+            ProveOutcome::Unknown { obligations: r.obligations, unknown: r.unknown }
+        }
+        ProveOutcomeJson::Error { message } => ProveOutcome::Error(message),
+        _ => return Err("proof outcome contradicts its obligation counts".into()),
+    };
+    Ok(Report { outcome, unchecked: r.unchecked })
+}
+
+fn parse_sym_json(stdout: &str, stderr: &[u8]) -> Result<Report<SymOutcome>, String> {
+    let r: SymJson = parse_report(stdout, stderr)?;
+    if r.version != 1 {
+        return Err(format!("unsupported symbolic report version {}", r.version));
+    }
+    let outcome = match r.outcome {
+        SymOutcomeJson::Error { message } => SymOutcome::Error(message),
+        _ if r.mode.as_deref() != Some("symbolic") || r.depth_checked.is_none() => {
+            return Err("expected a bounded symbolic check report".into());
+        }
+        SymOutcomeJson::Ok => {
+            SymOutcome::Ok { depth_checked: r.depth_checked.ok_or("missing checked depth")? }
+        }
+        SymOutcomeJson::Assumption { name } => SymOutcome::Assumption { name },
+        SymOutcomeJson::Invariant { name } => {
+            SymOutcome::Invariant { name, trace: r.trace.len() as u64 }
+        }
+        SymOutcomeJson::StepProperty { name } => {
+            SymOutcome::StepProperty { name, trace: r.trace.len() as u64 }
+        }
+        SymOutcomeJson::Unknown { depth, reason } => SymOutcome::Unknown { depth, reason },
+    };
+    Ok(Report { outcome, unchecked: r.unchecked })
 }
 
 fn unported_step_property(reference: Named, unported: &[String]) -> bool {
@@ -286,6 +378,7 @@ pub fn compare_prove(prove: &ProveOutcome, reference: Named, unported: &[String]
         return Verdict::Skip(format!("{by}: {}", expected.describe()));
     }
     match prove {
+        ProveOutcome::Proved { obligations: 0 } => Verdict::Skip("no proof obligations".into()),
         ProveOutcome::Proved { obligations } => match expected.kind {
             Kind::Ok | Kind::Deadlock | Kind::Temporal => {
                 Verdict::Pass(format!("proved ({obligations} obligations), consistent with {by}"))
@@ -335,6 +428,16 @@ pub fn compare_symbolic(
         return Verdict::Skip(format!("{by}: {}", expected.describe()));
     }
     match sym {
+        SymOutcome::Invariant { trace, .. } | SymOutcome::StepProperty { trace, .. }
+            if *trace > (depth as u64).saturating_add(1) =>
+        {
+            return Verdict::Fail(format!(
+                "reported {trace} states beyond requested depth {depth}"
+            ));
+        }
+        SymOutcome::Ok { depth_checked } if *depth_checked != depth => {
+            return Verdict::Fail(format!("checked depth {depth_checked}, requested {depth}"));
+        }
         SymOutcome::Unknown { depth, reason } => {
             return Verdict::Skip(format!("unknown at depth {depth}: {reason}"));
         }
@@ -426,6 +529,44 @@ mod tests {
             trace,
             unchecked: Vec::new(),
         }
+    }
+
+    #[test]
+    fn malformed_reports_are_not_solver_answers() {
+        assert!(parse_prove_json("", b"unexpected argument --exact").is_err());
+        assert!(parse_prove_json(r#"{"version":1,"outcome":{"kind":"proved"},"obligations":1,"proved":0,"failed":1,"unknown":0,"unchecked":[]}"#, b"").is_err());
+        assert!(
+            parse_sym_json(
+                r#"{"version":1,"outcome":{"kind":"ok"},"depth":0,"unchecked":[]}"#,
+                b""
+            )
+            .is_err()
+        );
+        assert!(parse_sym_json(r#"{"version":2,"mode":"symbolic","outcome":{"kind":"ok"},"depth_checked":1,"unchecked":[]}"#, b"").is_err());
+        let error = parse_sym_json(r#"{"version":1,"outcome":{"kind":"error","message":"failed to load"},"depth":0,"unchecked":[]}"#, b"").unwrap();
+        assert_eq!(error.outcome, SymOutcome::Error("failed to load".into()));
+    }
+
+    #[test]
+    fn missing_coverage_never_passes_for_verified_safety() {
+        let tlc = ans(Kind::Ok, None);
+        let reference = Named { checker: "TLC", answer: &tlc };
+        assert!(matches!(
+            compare_prove(&ProveOutcome::Proved { obligations: 0 }, reference, &[]),
+            Verdict::Skip(_)
+        ));
+        assert!(matches!(
+            compare_symbolic(&SymOutcome::Ok { depth_checked: 1 }, reference, 2, &[]),
+            Verdict::Fail(_)
+        ));
+        assert!(matches!(
+            compare_symbolic(&SymOutcome::Invariant { name: "Inv".into(), trace: 4 }, reference, 2, &[]),
+            Verdict::Fail(msg) if msg.contains("beyond requested depth")
+        ));
+        let raw = r#"{"version":1,"mode":"symbolic","outcome":{"kind":"ok"},"depth_checked":2,"unchecked":[]}"#;
+        let checked = parse_sym_json(raw, b"").unwrap();
+        let unchecked = parse_sym_json(&raw.replace("[]", r#"["deadlock"]"#), b"").unwrap();
+        assert_ne!(checked, unchecked);
     }
 
     #[test]

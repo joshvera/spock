@@ -402,7 +402,11 @@ impl<'a> Annotator<'a> {
                 }
                 self.brace(s.span, Group::Rows)?;
                 self.collection(s.span, Punct::LBrace, !s.fields.is_empty())?;
-                self.work.extend(s.fields.iter().map(|f| Visit::Type(&f.ty)));
+                for f in &s.fields {
+                    self.work.push(Visit::Type(&f.ty));
+                    self.work.extend(f.where_clause.iter().map(Visit::Expr));
+                }
+                self.work.extend(s.where_clause.iter().map(Visit::Expr));
             }
             Item::Trait(t) => {
                 if !t.type_params.is_empty() {
@@ -495,7 +499,10 @@ impl<'a> Annotator<'a> {
     fn type_definition(&mut self, item: &'a crate::ast::TypeItem) -> Result<(), Diagnostic> {
         match &item.def {
             TypeDef::Atoms => {}
-            TypeDef::Alias(ty) => self.work.push(Visit::Type(ty)),
+            TypeDef::Alias(ty) => {
+                self.work.push(Visit::Type(ty));
+                self.work.extend(item.where_clause.iter().map(Visit::Expr));
+            }
             TypeDef::Variant(ctors) => {
                 self.variant_breaks(item, ctors);
                 for ctor in ctors {

@@ -16,6 +16,7 @@ import init, {
   format as formatText,
   initSync,
   lint as lintText,
+  prove as proveText,
   trace as traceText,
   validate as validateText,
 } from "./spock_wasm.js";
@@ -27,9 +28,15 @@ export { init as default, initSync };
  * `spock check --json` prints. `options`: `path`, the spec's path in the report
  * (`spec.spock` unless given), `model`, which a spec with one model needn't name,
  * `maxDistinct`, and `text`, to add what `spock check` prints to the report as its `text`.
+ * Use `{ symbolic: true, depth: 10 }` for bounded SMT checking instead of state exploration.
  */
 export function check(source, options = {}) {
   return JSON.parse(guarded(() => checkText(source, JSON.stringify(options))));
+}
+
+/** Proves inductive safety properties with the built-in solver, as `spock prove --json`. */
+export function prove(source, options = {}) {
+  return JSON.parse(guarded(() => proveText(source, JSON.stringify(options))));
 }
 
 /**

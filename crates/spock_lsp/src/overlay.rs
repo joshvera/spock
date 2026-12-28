@@ -24,6 +24,10 @@ impl<'a> Overlay<'a> {
 }
 
 impl Files for Overlay<'_> {
+    fn read_optional(&self, path: &str) -> Result<Option<String>, String> {
+        self.read(path).map(Some)
+    }
+
     fn read(&self, path: &str) -> Result<String, String> {
         let key = Overlay::key(path);
         if let Some(text) = self.buffers.get(&key).or_else(|| self.buffers.get(path)) {

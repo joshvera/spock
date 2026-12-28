@@ -504,3 +504,117 @@ model m {
     assert_eq!(v["failures"][0]["reachability"]["steps"], 1);
     assert_eq!(v["failures"][0]["reachability"]["witness"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn report_extended_safety_only_when_the_engine_checked_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_spec(
+        &dir,
+        "coverage.spock",
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { Self { x: 0 } }
+    action next(self) -> State { self }
+}
+fn contract() -> Temporal {
+    guarantees(fn(s: State) { true }, always(fn(s: State) { s.x == 0 }))
+}
+fn universal() -> Temporal {
+    forall_var h: Bool { always(fn(s: State) { s.x == 0 || h }) }
+}
+fn hidden() -> Temporal {
+    exists_var h: Bool { always(fn(s: State) { s.x == 0 && h }) }
+}
+fn invalid() -> Temporal {
+    forall_var h: Bool { eventually(fn(s: State) { h }) }
+}
+fn partial() -> Temporal {
+    forall_var h: Bool { always(fn(s: State) { s.x == 0 || h }) } &&
+    eventually(fn(s: State) { s.x == 0 })
+}
+model both {
+    init = State::init; next = State::next;
+    properties = [contract, universal];
+    deadlock = false;
+}
+model bounded { ..both; properties = [hidden]; }
+model rejected { ..both; properties = [invalid]; }
+model split { ..both; properties = [partial]; }
+fn violated() -> Temporal {
+    forall_var h: Bool { always(fn(s: State) { h }) }
+}
+model early { ..both; properties = [violated, hidden]; }
+"#,
+    );
+    for (cmd, args) in [("prove", &[][..]), ("check", &["--symbolic", "--depth", "1"][..])] {
+        let run = |model: &str| -> Value {
+            let out = spock()
+                .arg(cmd)
+                .args(args)
+                .args(["--json", "--no-cache", "--model", model, &spec])
+                .output()
+                .unwrap();
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let both = run("both");
+        assert_eq!(both["unchecked"], serde_json::json!([]), "{both}");
+        assert_eq!(both["passed"], true, "{both}");
+        let bounded = run("bounded");
+        if cmd == "check" {
+            assert_eq!(bounded["unchecked"], serde_json::json!([]), "{bounded}");
+            assert_eq!(bounded["passed"], true, "{bounded}");
+            let early = run("early");
+            assert_eq!(early["outcome"]["kind"], "step_property", "{early}");
+            assert_eq!(early["unchecked"], serde_json::json!(["hidden"]));
+        } else {
+            assert_eq!(bounded["outcome"]["kind"], "error", "{bounded}");
+            assert_eq!(bounded["unchecked"], serde_json::json!(["hidden"]));
+        }
+        // An unsupported body is rejected. A skipped liveness conjunct
+        // leaves the entire property unchecked despite its safety part.
+        let rejected = run("rejected");
+        assert_eq!(rejected["outcome"]["kind"], "error", "{rejected}");
+        assert_eq!(rejected["unchecked"], serde_json::json!(["invalid"]));
+        let partial = run("split");
+        assert_eq!(partial["unchecked"], serde_json::json!(["partial"]));
+        assert_eq!(partial["passed"], false, "{partial}");
+    }
+}
+
+#[test]
+fn symbolic_lemma_cache_respects_cli_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = write_spec(
+        &dir,
+        "lemmas.spock",
+        r#"
+struct State { x: 0..=4 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { State { x: (self.x + 1) % 5 } }
+    fn ok(self) -> Bool { self.x >= 0 }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#,
+    );
+    let fallback = dir.path().join("fallback");
+    let selected = dir.path().join("selected");
+    let run = |args: &[&str]| {
+        let out = spock()
+            .env_remove("SPOCK_NO_CACHE")
+            .env("SPOCK_CACHE_DIR", &fallback)
+            .args(["check", "--no-config", "--symbolic", "--solver", "native", "--depth", "2"])
+            .args(args)
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!fallback.join("smt").exists());
+    };
+    run(&["--no-cache"]);
+    run(&["--no-cache", "--cache-dir", selected.to_str().unwrap()]);
+    assert!(!selected.join("smt").exists());
+    run(&["--cache-dir", selected.to_str().unwrap()]);
+    assert!(selected.join("smt/v1/store").is_file());
+}

@@ -19,9 +19,9 @@ pub struct SpecStructure {
 
 #[derive(Clone, Debug)]
 pub struct FairnessSpec {
-    /// The `v` of `WF_v` or `SF_v`: only a step that changes it counts.
-    pub subscript: Expr,
     pub strong: bool,
+    /// The `v` of `WF_v` or `SF_v`: only a step that changes it counts.
+    pub vars: Expr,
     pub action: Expr,
     pub binders: Vec<QuantBound>,
 }
@@ -118,9 +118,9 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
             }
             ExprKind::Fairness { strong, vars, action } => {
                 out.fairness.push(FairnessSpec {
-                    subscript: (**vars).clone(),
                     strong: *strong,
                     action: (**action).clone(),
+                    vars: (**vars).clone(),
                     binders: vec![],
                 });
             }
@@ -143,9 +143,9 @@ fn collect_quantified_fairness(expr: &Expr, binders: Vec<QuantBound>, out: &mut 
     for conjunct in split_conjuncts(expr) {
         match &conjunct.kind {
             ExprKind::Fairness { strong, vars, action } => out.fairness.push(FairnessSpec {
-                subscript: (**vars).clone(),
                 strong: *strong,
                 action: (**action).clone(),
+                vars: (**vars).clone(),
                 binders: binders.clone(),
             }),
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {

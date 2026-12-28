@@ -122,6 +122,10 @@ struct CheckArgs {
     /// Stop with an error once N distinct states are found.
     #[arg(long, value_name = "N")]
     max_distinct: Option<u64>,
+    /// Stop each explicit CPU search after SECS, polled during initialization and BFS.
+    /// Timed checks bypass the result cache. This is not a process or solver deadline.
+    #[arg(long, value_name = "SECS", conflicts_with = "symbolic")]
+    max_seconds: Option<u64>,
     /// Stop cleanly with "Out of available memory" if memory exceeds SIZE (e.g. `16G`, `4096M`,
     /// `75%`; host available-RAM safety reserve is always enforced).
     #[arg(long, value_name = "SIZE")]
@@ -145,7 +149,7 @@ struct CheckArgs {
     #[arg(long, value_enum, default_value_t = prove::SolverArg::Native)]
     solver: prove::SolverArg,
     /// Per-query solver timeout in seconds for `--symbolic`.
-    #[arg(long, value_name = "SECS", default_value_t = 30)]
+    #[arg(long, value_name = "SECS", default_value_t = 30, requires = "symbolic")]
     timeout: u64,
     /// Print the SMT-LIB2 transcript when running `--symbolic`.
     #[arg(long, hide = true)]
@@ -279,6 +283,7 @@ fn check(args: CheckArgs) -> ExitCode {
                 cloud_cmd::CloudCheckOptions {
                     max_distinct: args.max_distinct.or(defaults.max_distinct),
                     max_memory: args.max_memory.clone(),
+                    max_seconds: args.max_seconds,
                     symbolic: args.symbolic,
                     depth: args.depth,
                     solver: args.solver.as_str(),
@@ -313,6 +318,7 @@ fn check(args: CheckArgs) -> ExitCode {
             gpu: defaults.gpu(args.gpu, args.no_gpu, args.symbolic),
             max_distinct: args.max_distinct.or(defaults.max_distinct),
             max_memory_bytes,
+            max_duration: args.max_seconds.map(std::time::Duration::from_secs),
             coi: !args.no_coi && !args.exact,
             por: !args.no_por && !args.exact,
             auto_symmetry: args.auto_symmetry && !args.exact,
