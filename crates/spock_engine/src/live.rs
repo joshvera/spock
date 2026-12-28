@@ -219,7 +219,7 @@ impl Graph {
 
 #[cfg(test)]
 mod tests {
-    use super::{Atom, Automaton, Budget, Graph, Ltl, Tableau, always, and, eventually, or};
+    use super::{Atom, Automaton, Budget, Graph, Ltl, Tableau, and, eventually, or};
 
     #[test]
     fn tableau_work_is_bounded_before_searching_the_graph() {
@@ -293,13 +293,13 @@ mod tests {
 
     #[test]
     fn the_tableau_stops_at_its_limit_of_work() {
-        // `eventually(always(p_i))` for six cases, which all have to hold: with literals consumed
-        // in place this stays below 10,000 units, so test against a 2,000-unit budget.
-        let case = |pred| eventually(always(holds(pred)));
-        let formula = and((0..6).map(case).collect());
-        let error = within(&formula, &mut Tableau::default(), &mut Budget::new(2_000));
+        // `eventually(p_i)` for seven cases that must all hold at independent instants (unlike
+        // `eventually(always(p_i))`, which `junction` collapses to a single cutoff): ~24k units.
+        let case = |pred| eventually(holds(pred));
+        let formula = and((0..7).map(case).collect());
+        let error = within(&formula, &mut Tableau::default(), &mut Budget::new(10_000));
         let error = error.expect("over the limit");
-        assert!(error.contains("too large to build (more than 2000 units"), "{error}");
+        assert!(error.contains("too large to build (more than 10000 units"), "{error}");
         assert!(Automaton::new(&formula).is_ok());
     }
 
