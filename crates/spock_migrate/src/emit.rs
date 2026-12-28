@@ -11173,6 +11173,14 @@ impl<'a> Emitter<'a> {
         if self.full_state_view(view, scope) {
             return String::new();
         }
+        // In all i in D { ... }, the value of i is fixed across an edge.
+        // Model fairness projections cannot capture the enclosing binder.
+        if let ExprKind::Ident(n) = &view.kind
+            && scope.locals.contains_key(n)
+            && !scope.temporal_vars.contains_key(n)
+        {
+            return ", changes: fn(st: State) { false }".into();
+        }
         let mut current = scope.clone();
         current.in_state_method = true;
         current.in_step_prop = false;

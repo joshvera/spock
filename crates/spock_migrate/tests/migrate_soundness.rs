@@ -302,6 +302,8 @@ Impossible == <>(x = 2)
             for clause in [
                 format!(r"{fairness}View(x' \in 0..1)"),
                 format!(r"\A i \in 0..1 : {fairness}(i)(TRUE)"),
+                format!(r"\A i \in 0..1 : {fairness}(i)(x' \in 0..1)"),
+                format!(r"\A i \in 0..1 : {fairness}(i)(Next)"),
                 format!(r"\A i \in 0..1 : {fairness}(x)(x = i)"),
             ] {
                 let m = migrate(&clause);
