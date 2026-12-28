@@ -1,17 +1,19 @@
 import TypedTLA.Temporal
 import TypedTLA.Fixpoint
 import TypedTLA.Refinement
+import TypedTLA.Branching
 
 /-!
-# Typed TLA: Temporal Quantification (`\EE`, `\AA`) and While-Plus (`-+->` / `guarantees`)
+# Typed TLA: Temporal Quantification (`\EE`, `\AA`) and Prefix Guarantees
 
-Formalizes the semantics and exact model-checking decision procedures for RFD0027:
+Formalizes the semantics and reductions for RFD0027 under the hypotheses below.
 
 1. **Stuttering-Equivalence Equivalence Relation (`stutterEquiv_iff_canon_eq`):**
    Constructs the canonical stutter-free behavior `canon σ` (`♮σ`), proving
    `StutterEquiv σ₁ σ₂ ↔ canon σ₁ = canon σ₂`, hence reflexivity, symmetry, and transitivity.
-2. **Finite Prefixes, Safety Closure, and `guarantees` (`-+->`, Abadi & Lamport 1995):**
-   - `PrefixAgree`, `PrefExt`, `SafetyClosure` (`C(P)`), `IsSafety`, and `Guarantees` (`F -+-> G`).
+2. **Finite Prefixes, Safety Closure, and `guarantees` (the prefix part of TLA+ `-+->`):**
+   - `PrefixAgree`, `PrefExt`, `SafetyClosure` (`C(P)`), `IsSafety`, and `Guarantees`.
+   - Characterizes observed prefixes with a fair suffix, keeping contract witnesses unrestricted.
    - Proves `safetyClosure_idempotent`, `guarantees_isSafety`, `guarantees_eq_closures`,
      `guarantees_implies_closure_imp`, the **Abadi–Lamport Composition Theorem**
      (`guarantees_composition`), and **stuttering invariance** (`guarantees_stutter_invariant`).
@@ -20,7 +22,7 @@ Formalizes the semantics and exact model-checking decision procedures for RFD002
      proves `Guarantees (SafetySpec InitE StepE) (SafetySpec InitM StepM) σ ↔ MonitorHolds ... σ`.
    - Proves `safetySpec_with_inv_iff` (folding state invariants into `(Init, Step)`),
      `envOk_stutter_step` (stutter-idempotence of `env_ok`, so BFS needs no synthetic stutter
-     edges), and `guarantees_strict_vs_imp_witness` (`-+->` is strictly stronger than `⇒`).
+     edges), and `guarantees_strict_vs_imp_witness` (simultaneous safety violations).
 4. **Finite-Domain Temporal Quantification (`\EE x: T . F` and `\AA x: T . F`):**
    - `Fintype T` typeclass (zero external dependencies) with standard instances and bridge to
      `FiniteStates`.
@@ -338,14 +340,17 @@ theorem stutterRefines_to_equiv {S : Type} {σ₁ σ₂ : Behavior S}
     (h : StutterRefines σ₁ σ₂) : StutterEquiv σ₁ σ₂ :=
   (stutterEquiv_iff_canon_eq σ₁ σ₂).mpr (stutterRefines_canon_eq h)
 
-/-! ## Part 1: Finite Prefixes, Safety Closure `C(P)`, and `Guarantees` (`-+->`)
+/-! ## Part 1: Finite Prefixes, Safety Closure `C(P)`, and `Guarantees`
 
-Implements Abadi & Lamport (1995, *Conjoining Specifications*, TOPLAS 17(3)):
+RFD0027 uses the prefix condition from *Specifying Systems* §16.2.4.
+The book uses existential prefix satisfaction even at zero. By contrast,
+*Conjoining Specifications* §3.5 and Appendix A give the empty sequence
+special status, making it satisfy even an unsatisfiable formula.
 - `PrefixAgree σ τ n`: `σ` and `τ` agree on the `n`-state prefix `0, 1, ..., n-1`
   (empty prefix when `n = 0`).
 - `PrefExt P σ n`: the `n`-state prefix of `σ` extends to an infinite behavior in `P`.
 - `SafetyClosure P σ` (`C(P)`): every finite prefix of `σ` extends to a behavior in `P`.
-- `Guarantees F G σ` (`F -+-> G`): for every `n : Nat`, if the `n`-state prefix of `σ`
+- `Guarantees F G σ`: for every `n : Nat`, if the `n`-state prefix of `σ`
   extends to `F`, then the `(n + 1)`-state prefix of `σ` extends to `G`.
 -/
 
@@ -365,10 +370,99 @@ def SafetyClosure {S : Type} (P : Behavior S → Prop) (σ : Behavior S) : Prop 
 def IsSafety {S : Type} (P : Behavior S → Prop) : Prop :=
   ∀ σ, SafetyClosure P σ → P σ
 
-/-- Abadi–Lamport while-plus (`F -+-> G` / `guarantees(F, G)`):
+/-- RFD0027 prefix condition, the safety part of TLA+ while-plus.
+See `tlaWhilePlus_iff` for the additional implication.
 `G` holds at least one step longer than `F` along every finite prefix. -/
 def Guarantees {S : Type} (F G : Behavior S → Prop) (σ : Behavior S) : Prop :=
   ∀ n : Nat, PrefExt F σ n → PrefExt G σ (n + 1)
+
+/-- Restricting or enlarging the set of allowed continuations bounds
+    prefix extensibility in the same direction, even at the empty prefix. -/
+theorem prefExt_of_subset {S : Type} {P Q : Behavior S → Prop}
+    (sub : ∀ τ, P τ → Q τ) (σ : Behavior S) (n : Nat) :
+    PrefExt P σ n → PrefExt Q σ n :=
+  fun ⟨τ, agree, h⟩ => ⟨τ, agree, sub τ h⟩
+
+/-- A pass needs an upper bound on F and a lower bound on G. Initially
+    F has read no letters and G has read the first observed state. Each
+    subsequent check keeps G one letter ahead. -/
+theorem guarantees_of_prefix_bounds {S : Type} {F G : Behavior S → Prop} {σ : Behavior S}
+    {upperF lowerG : Nat → Prop}
+    (hF : ∀ n, PrefExt F σ n → upperF n) (hG : ∀ n, lowerG n → PrefExt G σ n)
+    (initial : upperF 0 → lowerG 1) (step : ∀ n, upperF (n + 1) → lowerG (n + 2)) :
+    Guarantees F G σ := by
+  intro n h
+  apply hG
+  cases n with
+  | zero => exact initial (hF 0 h)
+  | succ n => exact step n (hF (n + 1) h)
+
+/-- A counterexample needs the opposite bounds at a single observed
+    prefix. At n = 0 the F witness may start outside the model graph. -/
+theorem not_guarantees_of_prefix_bounds {S : Type} {F G : Behavior S → Prop} {σ : Behavior S}
+    {lowerF upperG : Nat → Prop}
+    (hF : ∀ n, lowerF n → PrefExt F σ n) (hG : ∀ n, PrefExt G σ n → upperG n)
+    (n : Nat) (possible : lowerF n) (impossible : ¬ upperG (n + 1)) :
+    ¬ Guarantees F G σ :=
+  fun h => impossible (hG (n + 1) (h n (hF n possible)))
+
+/-- A finite observation lies on a fair model behavior exactly when its
+    steps are legal and its endpoint admits a fair suffix. The suffix can
+    replace the unobserved tail even when the supplied behavior is unfair. -/
+theorem fair_prefix_iff {S : Type} (M : TransitionSystem S)
+    (fair : List (Behavior S → Prop)) (hShift : ∀ f ∈ fair, ShiftFair f)
+    (s : S) (σ : Behavior S) (n : Nat) :
+    PrefExt (FairValid M fair s) σ (n + 1) ↔
+      σ 0 = s ∧ (∀ i, i < n → M.next (σ i) (σ (i + 1)) ∨ σ (i + 1) = σ i) ∧
+      FairState M fair (σ n) := by
+  constructor
+  · rintro ⟨τ, agree, hv, hf⟩
+    refine ⟨(agree 0 (by omega)).trans hv.1, ?_, ?_⟩
+    · intro i hi
+      rw [agree i (by omega), agree (i + 1) (by omega)]
+      exact hv.2 i
+    · rw [agree n (by omega)]
+      exact ⟨τ.drop n, validFrom_drop hv n, fun f h => (hShift f h).1 τ n (hf f h)⟩
+  · rintro ⟨rfl, steps, suffix⟩
+    induction n generalizing σ with
+    | zero =>
+      rcases suffix with ⟨τ, hv, hf⟩
+      refine ⟨τ, ?_, hv, hf⟩
+      intro i hi
+      have : i = 0 := by omega
+      exact this ▸ hv.1.symm
+    | succ n ih =>
+      rcases ih (fun i => σ (i + 1)) (fun i hi => steps (i + 1) (by omega)) suffix with
+        ⟨τ, agree, hv, hf⟩
+      refine ⟨consBehavior (σ 0) τ, ?_, validFrom_cons (steps 0 (by omega)) hv,
+        fun f h => (hShift f h).2 _ τ (hf f h)⟩
+      intro i hi
+      cases i with
+      | zero => rfl
+      | succ i => exact agree i (by omega)
+
+/-- Fairness restricts the prefixes presented to the monitor. Witnesses
+    for F and G still range over all typed behaviors, including behaviors
+    that leave the model. At n = 0 the environment prefix is empty. -/
+theorem guarantees_on_fair_paths_iff {S : Type} (M : TransitionSystem S)
+    (fair : List (Behavior S → Prop)) (hShift : ∀ f ∈ fair, ShiftFair f)
+    (s : S) (F G : Behavior S → Prop) :
+    (∀ σ, FairValid M fair s σ → Guarantees F G σ) ↔
+      ∀ (σ : Behavior S) (n : Nat), σ 0 = s →
+        (∀ i, i < n → M.next (σ i) (σ (i + 1)) ∨ σ (i + 1) = σ i) →
+        FairState M fair (σ n) → PrefExt F σ n → PrefExt G σ (n + 1) := by
+  constructor
+  · intro h σ n init steps suffix hF
+    rcases (fair_prefix_iff M fair hShift s σ n).mpr ⟨init, steps, suffix⟩ with ⟨τ, ag, hv⟩
+    rcases hF with ⟨ρ, a, hρ⟩
+    have hFτ : PrefExt F τ n :=
+      ⟨ρ, fun i hi => (ag i (by omega)).symm.trans (a i hi), hρ⟩
+    rcases h τ hv n hFτ with ⟨υ, a', hυ⟩
+    exact ⟨υ, fun i hi => (ag i hi).trans (a' i hi), hυ⟩
+  · intro h σ hv n
+    have pref : PrefExt (FairValid M fair s) σ (n + 1) := ⟨σ, fun _ _ => rfl, hv⟩
+    rcases (fair_prefix_iff M fair hShift s σ n).mp pref with ⟨init, steps, suffix⟩
+    exact h σ n init steps suffix
 
 theorem prefExt_anti {S : Type} {P : Behavior S → Prop} {σ : Behavior S} {m n : Nat}
     (hmn : m ≤ n) (h : PrefExt P σ n) : PrefExt P σ m := by
@@ -395,7 +489,7 @@ theorem safetyClosure_idempotent {S : Type} (P : Behavior S → Prop) (σ : Beha
   · intro h n; exact (prefExt_safetyClosure_iff P σ n).mp (h n)
   · exact safetyClosure_extensive
 
-/-- `F -+-> G` is always a safety property, even for arbitrary liveness properties `F` and `G`. -/
+/-- `Guarantees F G` is always a safety property, even for arbitrary liveness properties `F` and `G`. -/
 theorem guarantees_isSafety {S : Type} (F G : Behavior S → Prop) :
     IsSafety (Guarantees F G) := by
   intro σ hCl n hFn
@@ -406,12 +500,12 @@ theorem guarantees_isSafety {S : Type} (F G : Behavior S → Prop) :
   rcases hGuar n hFτ with ⟨ρ, hAgρ, hGρ⟩
   exact ⟨ρ, fun i hi => (hAg i hi).trans (hAgρ i hi), hGρ⟩
 
-/-- `F -+-> G` depends solely on the safety closures `C(F)` and `C(G)`. -/
+/-- `Guarantees F G` depends solely on the safety closures `C(F)` and `C(G)`. -/
 theorem guarantees_eq_closures {S : Type} (F G : Behavior S → Prop) (σ : Behavior S) :
     Guarantees F G σ ↔ Guarantees (SafetyClosure F) (SafetyClosure G) σ := by
   simp only [Guarantees, prefExt_safetyClosure_iff]
 
-/-- `F -+-> G` implies `C(F) ⇒ C(G)`. -/
+/-- `Guarantees F G` implies `C(F) ⇒ C(G)`. -/
 theorem guarantees_implies_closure_imp {S : Type} {F G : Behavior S → Prop} {σ : Behavior S}
     (h : Guarantees F G σ) (hF : SafetyClosure F σ) : SafetyClosure G σ := by
   intro n
@@ -420,8 +514,8 @@ theorem guarantees_implies_closure_imp {S : Type} {F G : Behavior S → Prop} {�
   | succ k => exact h k (hF k)
 
 /-- **Abadi–Lamport Composition Theorem (`guarantees_composition`):**
-Circular assume-guarantee reasoning with `-+->` is sound without circularity:
-if `F` and `G` are satisfiable and both `F -+-> G` and `G -+-> F` hold on `σ`,
+For the RFD0027 prefix condition,
+if `F` and `G` are satisfiable and both `Guarantees F G` and `Guarantees G F` hold on `σ`,
 then `σ` satisfies `C(F) ∧ C(G)`. -/
 theorem guarantees_composition {S : Type} {F G : Behavior S → Prop} {σ : Behavior S}
     (hFsat : ∃ τ, F τ) (hGsat : ∃ τ, G τ)
@@ -544,11 +638,258 @@ private theorem stutterRefines_guarantees {S : Type} {F G : Behavior S → Prop}
       exact hAgρ (f r) hfr
 
 /-- **Stuttering Invariance of `Guarantees` (`guarantees_stutter_invariant`):**
-Whenever `F` and `G` are stuttering-invariant, `F -+-> G` is stuttering-invariant. -/
+Whenever `F` and `G` are stuttering-invariant, `Guarantees F G` is stuttering-invariant. -/
 theorem guarantees_stutter_invariant {S : Type} {F G : Behavior S → Prop}
     (hF : StutterInv F) (hG : StutterInv G) : StutterInv (Guarantees F G) := by
   intro σ₁ σ₂ ⟨τ, h1, h2⟩
   exact (stutterRefines_guarantees hF hG h1).trans (stutterRefines_guarantees hF hG h2).symm
+
+/-! ## The empty prefix and realizability of eventual obligations
+
+The continuations in `PrefExt` range over the whole state type. An accepting
+cycle over propositional labels alone need not have a concrete continuation.
+-/
+
+/-- The empty prefix extends to any satisfiable assumption. The first
+guarantee obligation then supplies an actual behavior satisfying `G`. -/
+theorem Guarantees.satisfiable {S : Type} {F G : Behavior S → Prop} {σ : Behavior S}
+    (h : Guarantees F G σ) (hF : ∃ τ, F τ) : ∃ τ, G τ := by
+  obtain ⟨τ, hτ⟩ := hF
+  obtain ⟨ρ, _, hρ⟩ := h 0 ⟨τ, fun _ hi => by omega, hτ⟩
+  exact ⟨ρ, hρ⟩
+
+/-- A guarantee with an impossible conclusion holds exactly when the
+assumption is also impossible, even when neither reads a reachable state. -/
+theorem guarantees_false_iff {S : Type} (F : Behavior S → Prop) (σ : Behavior S) :
+    Guarantees F (fun _ => False) σ ↔ ¬ ∃ τ, F τ := by
+  constructor
+  · intro h hF
+    obtain ⟨_, hFalse⟩ := h.satisfiable hF
+    exact hFalse
+  · rintro h n ⟨τ, _, hτ⟩
+    exact False.elim (h ⟨τ, hτ⟩)
+
+/-- Any finite prefix can be extended with an arbitrary state satisfying `P`.
+When `F` is satisfiable, such a state is necessary as well. -/
+theorem guarantees_eventually_state_iff {S : Type} (F : Behavior S → Prop)
+    (P : S → Prop) (σ : Behavior S) :
+    Guarantees F (fun τ => Satisfies τ (.eventually (.state P))) σ ↔
+      ((∃ τ, F τ) → ∃ s, P s) := by
+  constructor
+  · intro h hF
+    obtain ⟨τ, hτ⟩ := h.satisfiable hF
+    obtain ⟨k, hk⟩ := hτ
+    exact ⟨τ k, by simpa only [Satisfies, Behavior.drop, Nat.add_zero] using hk⟩
+  · rintro h n ⟨ρ, _, hρ⟩
+    obtain ⟨s, hs⟩ := h ⟨ρ, hρ⟩
+    let τ : Behavior S := fun i => if i < n + 1 then σ i else s
+    refine ⟨τ, fun i hi => by simp [τ, hi], n + 1, ?_⟩
+    simpa [Satisfies, Behavior.drop, τ] using hs
+
+/-! ### Representatives for integer guards on unrestricted continuations -/
+
+/-- Every Boolean combination of comparisons of one field with these literals
+    is a predicate on the list of three-way comparison results. In particular,
+    all tests of this field at a single instant use the same value of `x`. -/
+def integerProfile (ks : List Int) (x : Int) : List Ordering :=
+  ks.map fun k => if x < k then .lt else if x = k then .eq else .gt
+
+/-- Equality needs both cuts: the point at the literal and the point after it.
+    Ordering and duplicates do not affect the existential witness. -/
+def integerCuts (lo : Int) (ks : List Int) : List Int :=
+  lo :: ks.flatMap fun k => [k, k + 1]
+
+private theorem integerFloorCut (lo x : Int) (hx : lo ≤ x) (cs : List Int) :
+    ∃ r ∈ lo :: cs, lo ≤ r ∧ r ≤ x ∧ ∀ c ∈ cs, c ≤ x → c ≤ r := by
+  induction cs with
+  | nil => exact ⟨lo, by simp, by omega, hx, by simp⟩
+  | cons c cs ih =>
+    obtain ⟨r, hr, hlo, hle, hmax⟩ := ih
+    by_cases h : r < c ∧ c ≤ x
+    · refine ⟨c, by simp, by omega, h.2, ?_⟩
+      intro k hk hkx
+      rcases List.mem_cons.mp hk with rfl | hk
+      · omega
+      · have := hmax k hk hkx
+        omega
+    · refine ⟨r, ?_, hlo, hle, ?_⟩
+      · simp only [List.mem_cons] at hr ⊢
+        exact hr.imp_right Or.inr
+      · intro k hk hkx
+        rcases List.mem_cons.mp hk with rfl | hk
+        · omega
+        · exact hmax k hk hkx
+
+/-- Replacing a value by the last cut at or below it preserves every comparison. -/
+theorem integer_guard_witness_iff (ks : List Int) (lo hi : Int) (accept : List Ordering → Prop) :
+    (∃ x, lo ≤ x ∧ x ≤ hi ∧ accept (integerProfile ks x)) ↔
+      ∃ x ∈ integerCuts lo ks, lo ≤ x ∧ x ≤ hi ∧ accept (integerProfile ks x) := by
+  constructor
+  · rintro ⟨x, hx, hhi, h⟩
+    obtain ⟨r, hr, hlo, hrx, hmax⟩ :=
+      integerFloorCut lo x hx (ks.flatMap fun k => [k, k + 1])
+    refine ⟨r, hr, hlo, by omega, ?_⟩
+    have same : integerProfile ks r = integerProfile ks x := by
+      apply List.map_congr_left
+      intro k hk
+      have left := hmax k (List.mem_flatMap.mpr ⟨k, hk, by simp⟩)
+      have right := hmax (k + 1) (List.mem_flatMap.mpr ⟨k, hk, by simp⟩)
+      simp only [show r < k ↔ x < k by omega, show r = k ↔ x = k by omega]
+    exact same.symm ▸ h
+  · rintro ⟨x, _, hlo, hhi, h⟩
+    exact ⟨x, hlo, hhi, h⟩
+
+/-- On unbounded Int, choose endpoints strictly outside all literal values.
+    On Nat (as nonnegative integers), use lo = 0 and only the upper tail.
+    The strict inequalities ensure each tail has a representative even for
+    guards that distinguish equality with the outermost literal. -/
+theorem integer_guard_tails_iff (ks : List Int) (lo hi : Int) (natural : Bool)
+    (ordered : lo ≤ hi) (low : if natural then lo = 0 else ∀ k ∈ ks, lo < k)
+    (high : ∀ k ∈ ks, k < hi) (accept : List Ordering → Prop) :
+    (∃ x, (natural = true → 0 ≤ x) ∧ accept (integerProfile ks x)) ↔
+      ∃ x ∈ integerCuts lo ks, lo ≤ x ∧ x ≤ hi ∧ accept (integerProfile ks x) := by
+  rw [← integer_guard_witness_iff]
+  constructor
+  · rintro ⟨x, hx, h⟩
+    let y := max lo (min x hi)
+    refine ⟨y, by unfold y; omega, by unfold y; omega, ?_⟩
+    have same : integerProfile ks y = integerProfile ks x := by
+      apply List.map_congr_left
+      intro k hk
+      have above := high k hk
+      have below : lo ≤ x ∨ lo < k := by
+        split at low
+        · left
+          exact low.symm ▸ hx (by assumption)
+        · exact Or.inr (low k hk)
+      unfold y
+      simp only [show max lo (min x hi) < k ↔ x < k by omega,
+                 show max lo (min x hi) = k ↔ x = k by omega]
+    exact same.symm ▸ h
+  · rintro ⟨x, hlo, _, h⟩
+    refine ⟨x, fun hn => ?_, h⟩
+    simp [hn] at low
+    omega
+
+/-- A single field with the declared interval as its image. Every interval
+    value must occur in the state type, even if it is unreachable in the model. -/
+theorem guarantees_integer_guard_iff {S : Type} (F : Behavior S → Prop) (σ : Behavior S)
+    (field : S → Int) (ks : List Int) (lo hi : Int)
+    (image : ∀ x, (∃ s, field s = x) ↔ lo ≤ x ∧ x ≤ hi)
+    (accept : List Ordering → Prop) :
+    Guarantees F (fun τ => Satisfies τ
+      (.eventually (.state fun s => accept (integerProfile ks (field s))))) σ ↔
+      ((∃ τ, F τ) →
+        ∃ x ∈ integerCuts lo ks, lo ≤ x ∧ x ≤ hi ∧ accept (integerProfile ks x)) := by
+  rw [guarantees_eventually_state_iff, ← integer_guard_witness_iff]
+  constructor
+  · intro h hF
+    obtain ⟨s, hs⟩ := h hF
+    have bounds := (image (field s)).mp ⟨s, rfl⟩
+    exact ⟨field s, bounds.1, bounds.2, hs⟩
+  · intro h hF
+    obtain ⟨x, hlo, hhi, hx⟩ := h hF
+    obtain ⟨s, rfl⟩ := (image x).mpr ⟨hlo, hhi⟩
+    exact ⟨s, hx⟩
+
+/-- One comparison profile per field. Each literal list combines all tests
+    of that field at the same instant, including tests in different guards. -/
+def integerProfiles {Field : Type} (ks : Field → List Int) (x : Field → Int)
+    (i : Field) : List Ordering := integerProfile (ks i) (x i)
+
+/-- A single product of representatives suffices for an arbitrary predicate
+    on the joint profiles. Overlapping guards must share a representative
+    for each common field, even when they use different literal cuts. -/
+theorem integer_guard_product_iff {Field : Type} (ks : Field → List Int)
+    (lo hi : Field → Int) (accept : (Field → List Ordering) → Prop) :
+    (∃ x, (∀ i, lo i ≤ x i ∧ x i ≤ hi i) ∧ accept (integerProfiles ks x)) ↔
+      ∃ r, (∀ i, r i ∈ integerCuts (lo i) (ks i) ∧ lo i ≤ r i ∧ r i ≤ hi i) ∧
+        accept (integerProfiles ks r) := by
+  constructor
+  · rintro ⟨x, bounds, h⟩
+    have pick : ∀ i, ∃ y ∈ integerCuts (lo i) (ks i),
+        lo i ≤ y ∧ y ≤ hi i ∧ integerProfile (ks i) y = integerProfiles ks x i := by
+      intro i
+      exact (integer_guard_witness_iff (ks i) (lo i) (hi i)
+        (fun p => p = integerProfiles ks x i)).mp ⟨x i, (bounds i).1, (bounds i).2, rfl⟩
+    obtain ⟨r, hr⟩ := Classical.axiomOfChoice pick
+    have same : integerProfiles ks r = integerProfiles ks x := funext fun i => (hr i).2.2.2
+    exact ⟨r, fun i => ⟨(hr i).1, (hr i).2.1, (hr i).2.2.1⟩, same.symm ▸ h⟩
+  · rintro ⟨r, hr, h⟩
+    exact ⟨r, fun i => (hr i).2, h⟩
+
+/-- The state type must realize the entire joint box. Individual fields
+    having the right ranges would also allow two fields that always coincide. -/
+theorem guarantees_integer_guard_product_iff {S Field : Type} (F : Behavior S → Prop)
+    (σ : Behavior S) (fields : S → Field → Int) (ks : Field → List Int)
+    (lo hi : Field → Int)
+    (image : ∀ x, (∃ s, fields s = x) ↔ ∀ i, lo i ≤ x i ∧ x i ≤ hi i)
+    (accept : (Field → List Ordering) → Prop) :
+    Guarantees F (fun τ => Satisfies τ
+      (.eventually (.state fun s => accept (integerProfiles ks (fields s))))) σ ↔
+      ((∃ τ, F τ) → ∃ r, (∀ i, r i ∈ integerCuts (lo i) (ks i) ∧ lo i ≤ r i ∧ r i ≤ hi i) ∧
+        accept (integerProfiles ks r)) := by
+  rw [guarantees_eventually_state_iff, ← integer_guard_product_iff]
+  constructor
+  · intro h hF
+    obtain ⟨s, hs⟩ := h hF
+    exact ⟨fields s, (image _).mp ⟨s, rfl⟩, hs⟩
+  · intro h hF
+    obtain ⟨x, bounds, hx⟩ := h hF
+    obtain ⟨s, rfl⟩ := (image x).mpr bounds
+    exact ⟨s, hx⟩
+
+/-- An eventual step requires one realizable, non-stuttering edge. It can
+be appended after the required prefix, independently of the model's graph. -/
+theorem guarantees_eventually_step_iff {S : Type} (F : Behavior S → Prop)
+    (A : S → S → Prop) (σ : Behavior S) :
+    Guarantees F (fun τ => Satisfies τ (.eventuallyStep A (.state fun _ => True))) σ ↔
+      ((∃ τ, F τ) → ∃ s t, NonStutterStep A s t) := by
+  constructor
+  · intro h hF
+    obtain ⟨τ, hτ⟩ := h.satisfiable hF
+    obtain ⟨k, hk⟩ := (eventuallyStep_true_iff A τ).mp hτ
+    exact ⟨τ k, τ (k + 1), hk⟩
+  · rintro h n ⟨ρ, _, hρ⟩
+    obtain ⟨s, t, hst⟩ := h ⟨ρ, hρ⟩
+    let τ : Behavior S := fun i =>
+      if i < n + 1 then σ i else if i = n + 1 then s else t
+    refine ⟨τ, fun i hi => by simp [τ, hi], (eventuallyStep_true_iff A τ).mpr ⟨n + 1, ?_⟩⟩
+    simpa [τ, show ¬ n + 1 < n by omega] using hst
+
+/-- Regression case for a model with one Boolean field. A step that
+preserves the only field can never witness an eventual non-stuttering step. -/
+theorem guarantees_eventually_equal_counterexample (σ : Behavior Bool) :
+    ¬ Guarantees (fun _ => True)
+      (fun τ => Satisfies τ (.eventuallyStep Eq (.state fun _ => True))) σ := by
+  rw [guarantees_eventually_step_iff]
+  intro h
+  obtain ⟨_, _, he, hne⟩ := h ⟨σ, trivial⟩
+  exact hne he.symm
+
+/-- Checking the realizability of each edge separately is insufficient.
+The Boolean edge false → true exists, yet a behavior restricted to this
+edge and stuttering cannot take that edge infinitely often. -/
+theorem guarantees_one_way_counterexample (σ : Behavior Bool) :
+    let A : Bool → Bool → Prop := fun s t => s = false ∧ t = true
+    (∃ s t, NonStutterStep A s t) ∧
+      ¬ Guarantees (fun _ => True) (fun τ =>
+        NextOrStutter A τ ∧ ∀ k, ∃ m ≥ k, NonStutterStep A (τ m) (τ (m + 1))) σ := by
+  intro A
+  refine ⟨⟨false, true, ⟨rfl, rfl⟩, by decide⟩, ?_⟩
+  intro h
+  obtain ⟨τ, hNext, hInf⟩ := h.satisfiable ⟨σ, trivial⟩
+  obtain ⟨m, _, hm, _⟩ := hInf 0
+  have stays : ∀ j, m + 1 ≤ j → τ j = true := by
+    intro j hj
+    induction hj with
+    | refl => exact hm.2
+    | @step i _ ih =>
+      rcases hNext i with hi | hi
+      · exact hi.2
+      · exact hi.trans ih
+  obtain ⟨j, hj, hjStep, _⟩ := hInf (m + 1)
+  exact Bool.noConfusion (hjStep.1.symm.trans (stays j hj))
 
 /-! ## Part 2: Safety `guarantees` & 1-Bit `env_ok` Monitor
 
@@ -673,7 +1014,7 @@ def MonitorHolds {S : Type} (InitE : S → Prop) (StepE : S → S → Prop)
   ∀ k : Nat, envOk InitE StepE σ k → StepOrStutter StepM (σ k) (σ (k + 1))
 
 /-- **Exactness of the 1-Bit `env_ok` Monitor (`safety_guarantees_iff_monitor`):**
-For safety specifications `(InitE, StepE)` and `(InitM, StepM)`, `guarantees` (`-+->`)
+For safety specifications `(InitE, StepE)` and `(InitM, StepM)`, `guarantees`
 holds on an infinite trace `σ` if and only if the 1-bit `env_ok` monitor holds at every step. -/
 theorem safety_guarantees_iff_monitor {S : Type}
     (InitE : S → Prop) (StepE : S → S → Prop)
@@ -716,9 +1057,9 @@ theorem safety_guarantees_iff_monitor_nonempty {S : Type}
   simp only [MonitorHolds, hEsat, true_implies]
 
 /-- **Separation Witness (`guarantees_strict_vs_imp_witness`):**
-`F -+-> G` is strictly stronger than `F ⇒ G`: a behavior where both environment and system
+For safety operands, `Guarantees F G` is strictly stronger than `F ⇒ G`. A behavior where both environment and system
 break their step relations simultaneously on step `0 → 1` satisfies `F ⇒ G` vacuously,
-yet violates `F -+-> G` (because `F` held through state `0`, so `G` must still hold on `0 → 1`). -/
+yet violates `Guarantees F G` (because `F` held through state `0`, so `G` must still hold on `0 → 1`). -/
 theorem guarantees_strict_vs_imp_witness :
     ∃ (InitE InitM : Bool → Prop) (StepE StepM : Bool → Bool → Prop) (σ : Behavior Bool),
       (SafetySpec InitE StepE σ → SafetySpec InitM StepM σ) ∧
@@ -2734,6 +3075,347 @@ theorem guarantees_liveness_decomp_iff {Q_F Q_G S : Type} [Fintype Q_F] [Fintype
         SafetyClosureAut.acceptsPrefix A_G σ (n + 1)) ∧
       (A_F.Accepts σ → A_G.Accepts σ) := by
   rw [guarantees_general_ltl_iff A_F A_G hF hG σ, hF σ, hG σ]
+
+/-! ### Finite prefixes for step-labelled automata
+
+A transition reading a pair of states must use its target as the source of
+the next transition. Carry that state alongside the control location, even
+when computing possible continuations beyond the reachable model graph.
+-/
+
+/-- On input `s`, confirm the current valuation and guess its successor.
+After reading `n` letters the second component predicts the letter at `n`. -/
+def StepNBA.withValuation {Q S : Type} (A : StepNBA Q S) : NBA (Q × S) S where
+  init p := A.init p.1 p.2
+  trans p s p' := p.2 = s ∧ A.step p.1 p.2 p'.2 p'.1
+  acc p := A.acc p.1
+
+
+namespace StepNBA
+
+/-! A grid of representatives for step predicates.
+
+A transition can observe each field's class at either endpoint, and which
+fields changed. The latter includes whole-state stuttering and equality of
+individual fields. Picking a single canonical value for every class would
+lose changes within a class. -/
+
+variable {I Q : Type} {X Y C : I → Type}
+  (p : ∀ i, X i → C i) (r : ∀ i, Y i → C i)
+
+/-- An inhabited class needs one representative, a class with at least
+two elements needs two. The representatives need not be canonical. -/
+structure Covers : Prop where
+  one : ∀ i x, ∃ y, r i y = p i x
+  two : ∀ i x z, p i x = p i z → x ≠ z →
+    ∃ a b, r i a = p i x ∧ r i b = p i x ∧ a ≠ b
+
+def Matches (x : ∀ i, X i) (y : ∀ i, Y i) : Prop :=
+  ∀ i, p i (x i) = r i (y i)
+
+/-- Every concrete move can start at any matching representative tuple.
+The successor matches all target classes and the exact change pattern. -/
+theorem match_move (cover : Covers p r) (x z : ∀ i, X i) (y : ∀ i, Y i)
+    (start : Matches p r x y) :
+    ∃ w, Matches p r z w ∧ ∀ i, (x i = z i ↔ y i = w i) := by
+  have pick : ∀ i, ∃ b, p i (z i) = r i b ∧ (x i = z i ↔ y i = b) := by
+    intro i
+    by_cases e : x i = z i
+    · exact ⟨y i, (congrArg (p i) e.symm).trans (start i), iff_of_true e rfl⟩
+    by_cases same : p i (x i) = p i (z i)
+    · obtain ⟨a, b, ha, hb, ne⟩ := cover.two i _ _ same e
+      by_cases eq : y i = a
+      · exact ⟨b, (hb.trans same).symm, iff_of_false e (fun h => ne (eq.symm.trans h))⟩
+      · exact ⟨a, (ha.trans same).symm, iff_of_false e eq⟩
+    · obtain ⟨b, hb⟩ := cover.one i (z i)
+      exact ⟨b, hb.symm, iff_of_false e (fun h =>
+        same ((start i).trans ((congrArg (r i) h).trans hb)))⟩
+  exact ⟨fun i => Classical.choose (pick i), fun i => (Classical.choose_spec (pick i)).1,
+    fun i => (Classical.choose_spec (pick i)).2⟩
+
+/-- Transport of an entire infinite run uses the chosen endpoint of each
+edge as the source of the next one. Acceptance observes the same controls. -/
+theorem grid_live (A : StepNBA Q (∀ i, X i)) (B : StepNBA Q (∀ i, Y i))
+    (cover : Covers p r) (acc : A.acc = B.acc)
+    (uniform : ∀ q x z t y w, Matches p r x y → Matches p r z w →
+      (∀ i, x i = z i ↔ y i = w i) → A.step q x z t → B.step q y w t)
+    (q : Q) (x : ∀ i, X i) (y : ∀ i, Y i) (start : Matches p r x y) :
+    A.withValuation.IsLive (q, x) → B.withValuation.IsLive (q, y) := by
+  rintro ⟨_, ρ, h0, edges, accepts⟩
+  let Cell (n : Nat) := {v : ∀ i, Y i // Matches p r (ρ n).2 v}
+  have first : Matches p r (ρ 0).2 y := by rw [h0]; exact start
+  have next : ∀ n (v : Cell n), ∃ w : Cell (n + 1),
+      B.step (ρ n).1 v.val w.val (ρ (n + 1)).1 := by
+    intro n v
+    obtain ⟨w, hw, change⟩ := match_move p r cover _ (ρ (n + 1)).2 _ v.property
+    exact ⟨⟨w, hw⟩, uniform _ _ _ _ _ _ v.property hw change (edges n).2⟩
+  let path : ∀ n, Cell n := Nat.rec (motive := Cell) ⟨y, first⟩
+    fun n v => Classical.choose (next n v)
+  refine ⟨fun n => (path n).val, fun n => ((ρ n).1, (path n).val),
+    Prod.ext (congrArg (@Prod.fst Q (∀ i, X i)) h0) rfl, fun n => ⟨rfl, Classical.choose_spec (next n (path n))⟩, ?_⟩
+  change InfOften (fun n => B.acc (ρ n).1)
+  rw [← acc]
+  exact accepts
+
+/-- Exact suffix liveness at any matched last valuation. In a representative
+subdomain the reverse coverage follows by including representatives into
+the original field domains. -/
+theorem grid_live_iff (A : StepNBA Q (∀ i, X i)) (B : StepNBA Q (∀ i, Y i))
+    (forward : Covers p r) (backward : Covers r p) (acc : A.acc = B.acc)
+    (uniform : ∀ q x z t y w, Matches p r x y → Matches p r z w →
+      (∀ i, x i = z i ↔ y i = w i) → (A.step q x z t ↔ B.step q y w t))
+    (q : Q) (x : ∀ i, X i) (y : ∀ i, Y i) (start : Matches p r x y) :
+    A.withValuation.IsLive (q, x) ↔ B.withValuation.IsLive (q, y) := by
+  constructor
+  · exact grid_live p r A B forward acc
+      (fun _ _ _ _ _ _ a b e => (uniform _ _ _ _ _ _ a b e).mp) q x y start
+  · exact grid_live r p B A backward acc.symm
+      (fun _ _ _ _ _ _ a b e => (uniform _ _ _ _ _ _ (fun i => (a i).symm)
+        (fun i => (b i).symm) (fun i => (e i).symm)).mpr) q y x (fun i => (start i).symm)
+
+/-! ## Quotient by tuples of classes
+
+Keep one row per tuple of field classes. An edge records existence of a
+concrete transition. In particular, a row can have a self-edge witnessed by
+two different values of the same class. Constant class maps represent unread
+fields, and identity maps retain hidden fields exactly. -/
+
+def row (x : ∀ i, X i) : ∀ i, C i := fun i => p i (x i)
+
+/-- Only the classes at both ends and the coordinate equality mask matter. -/
+def RowUniform (A : StepNBA Q (∀ i, X i)) : Prop :=
+  ∀ q x z t y w, Matches p p x y → Matches p p z w →
+    (∀ i, x i = z i ↔ y i = w i) → A.step q x z t → A.step q y w t
+
+def byRow (A : StepNBA Q (∀ i, X i)) : StepNBA Q (∀ i, C i) where
+  init q c := ∃ x, row p x = c ∧ A.init q x
+  step q c d t := ∃ x z, row p x = c ∧ row p z = d ∧ A.step q x z t
+  acc := A.acc
+
+/-- An existential row edge can be taken from *every* concrete source in
+its row. The target need not be the witness originally used by the edge. -/
+theorem row_step_iff (A : StepNBA Q (∀ i, X i)) (uniform : RowUniform p A)
+    (q : Q) (y : ∀ i, X i) (d : ∀ i, C i) (t : Q) :
+    (A.byRow p).step q (row p y) d t ↔ ∃ w, row p w = d ∧ A.step q y w t := by
+  constructor
+  · rintro ⟨x, z, hx, hz, step⟩
+    have cover : Covers p p :=
+      ⟨fun _ a => ⟨a, rfl⟩, fun _ a b h ne => ⟨a, b, rfl, h.symm, ne⟩⟩
+    have start : Matches p p x y := congrFun hx
+    obtain ⟨w, hw, mask⟩ := match_move p p cover x z y start
+    exact ⟨w, (funext hw).symm.trans hz, uniform q x z t y w start hw mask step⟩
+  · rintro ⟨w, hw, step⟩
+    exact ⟨y, w, rfl, hw, step⟩
+
+/-- Lift a row path starting from a prescribed valuation. Consecutive
+transitions must share the actual valuation at their common endpoint. -/
+theorem lift_row_path (A : StepNBA Q (∀ i, X i)) (uniform : RowUniform p A)
+    (ρ : Nat → Q) (cs : Behavior (∀ i, C i)) (x : ∀ i, X i)
+    (start : row p x = cs 0)
+    (edges : ∀ n, (A.byRow p).step (ρ n) (cs n) (cs (n + 1)) (ρ (n + 1))) :
+    ∃ σ : Behavior (∀ i, X i), σ 0 = x ∧ (∀ n, row p (σ n) = cs n) ∧
+      ∀ n, A.step (ρ n) (σ n) (σ (n + 1)) (ρ (n + 1)) := by
+  let Cell (n : Nat) := {v : ∀ i, X i // row p v = cs n}
+  have next : ∀ n (v : Cell n), ∃ w : Cell (n + 1),
+      A.step (ρ n) v.val w.val (ρ (n + 1)) := by
+    intro n v
+    have edge := edges n
+    rw [← v.property] at edge
+    obtain ⟨w, hw, step⟩ := (A.row_step_iff p uniform _ _ _ _).mp edge
+    exact ⟨⟨w, hw⟩, step⟩
+  let path : ∀ n, Cell n := Nat.rec (motive := Cell) ⟨x, start⟩
+    fun n v => Classical.choose (next n v)
+  exact ⟨fun n => (path n).val, rfl, fun n => (path n).property,
+    fun n => Classical.choose_spec (next n (path n))⟩
+
+/-- Collapsing each tuple of classes to one row preserves suffix liveness.
+The concrete domains need not be finite. Acceptance sees the same controls. -/
+theorem row_live_iff (A : StepNBA Q (∀ i, X i)) (uniform : RowUniform p A)
+    (q : Q) (x : ∀ i, X i) :
+    A.withValuation.IsLive (q, x) ↔ (A.byRow p).withValuation.IsLive (q, row p x) := by
+  constructor
+  · rintro ⟨_, ρ, h0, edges, acc⟩
+    let project (s : Q × (∀ i, X i)) := (s.1, row p s.2)
+    exact ⟨fun n => row p (ρ n).2, fun n => project (ρ n), congrArg project h0,
+      fun n => ⟨rfl, (ρ n).2, (ρ (n + 1)).2, rfl, rfl, (edges n).2⟩, acc⟩
+  · rintro ⟨_, ρ, h0, edges, acc⟩
+    obtain ⟨σ, start, _, steps⟩ := A.lift_row_path p uniform
+      (fun n => (ρ n).1) (fun n => (ρ n).2) x (congrArg Prod.snd h0).symm
+      (fun n => (edges n).2)
+    exact ⟨σ, fun n => ((ρ n).1, σ n), Prod.ext (congrArg (@Prod.fst Q (∀ i, C i)) h0) start,
+      fun n => ⟨rfl, steps n⟩, acc⟩
+
+/-- A field may change without leaving its class exactly when the class
+contains at least two values. -/
+def Multiple (i : I) (c : C i) : Prop :=
+  ∃ a b, p i a = c ∧ p i b = c ∧ a ≠ b
+
+/-- Exact feasibility of a nonstuttering edge between inhabited rows.
+A guard may require equality on some fields and disequality on others.
+For the same row we still need a nonfixed field that can actually move. -/
+theorem row_nonstutter_iff (fixed different : I → Prop) (c d : ∀ i, C i)
+    (hc : ∃ x, row p x = c) (hd : ∃ z, row p z = d) :
+    (∃ x z, row p x = c ∧ row p z = d ∧
+      (∀ i, fixed i → x i = z i) ∧ (∀ i, different i → x i ≠ z i) ∧ x ≠ z) ↔
+    (∀ i, different i → ¬ fixed i) ∧
+    (∀ i, fixed i → c i = d i) ∧
+    (∀ i, different i → c i ≠ d i ∨ Multiple p i (c i)) ∧
+    (c ≠ d ∨ ∃ i, ¬ fixed i ∧ Multiple p i (c i)) := by
+  obtain ⟨x, rfl⟩ := hc
+  obtain ⟨z, rfl⟩ := hd
+  constructor
+  · rintro ⟨a, b, ha, hb, same, diff, moved⟩
+    have many : ∀ i, a i ≠ b i → row p x i = row p z i → Multiple p i (row p x i) :=
+      fun i ne e => ⟨a i, b i, congrFun ha i, (congrFun hb i).trans e.symm, ne⟩
+    refine ⟨fun i h hf => diff i h (same i hf), ?_, ?_, ?_⟩
+    · intro i h
+      exact (congrFun ha i).symm.trans ((congrArg (p i) (same i h)).trans (congrFun hb i))
+    · intro i h
+      by_cases e : row p x i = row p z i
+      · exact .inr (many i (diff i h) e)
+      · exact .inl e
+    · by_cases e : row p x = row p z
+      · have change : ∃ i, a i ≠ b i := by
+          apply Classical.byContradiction
+          exact fun h => moved (funext fun i => Classical.byContradiction fun ne => h ⟨i, ne⟩)
+        obtain ⟨i, ne⟩ := change
+        exact .inr ⟨i, fun h => ne (same i h), many i ne (congrFun e i)⟩
+      · exact .inl e
+  · rintro ⟨disjoint, fixedClass, diffClass, move⟩
+    -- From this particular source, change every nonfixed field that can change.
+    have pick : ∀ i, ∃ b, p i b = p i (z i) ∧ (fixed i → x i = b) ∧
+        (¬ fixed i → (p i (x i) ≠ p i (z i) ∨ Multiple p i (p i (x i))) → x i ≠ b) := by
+      intro i
+      by_cases f : fixed i
+      · exact ⟨x i, fixedClass i f, fun _ => rfl, fun nf => False.elim (nf f)⟩
+      by_cases e : p i (x i) = p i (z i)
+      · by_cases m : Multiple p i (p i (x i))
+        · obtain ⟨u, v, hu, hv, ne⟩ := m
+          by_cases h : x i = u
+          · exact ⟨v, hv.trans e, fun hf => False.elim (f hf),
+              fun _ _ eq => ne (h.symm.trans eq)⟩
+          · exact ⟨u, hu.trans e, fun hf => False.elim (f hf), fun _ _ => h⟩
+        · exact ⟨x i, e, fun _ => rfl, fun _ h => False.elim (h.elim (· e) m)⟩
+      · exact ⟨z i, rfl, fun hf => False.elim (f hf),
+          fun _ _ h => e (congrArg (p i) h)⟩
+    let b := fun i => Classical.choose (pick i)
+    have hb : row p b = row p z := funext fun i => (Classical.choose_spec (pick i)).1
+    refine ⟨x, b, rfl, hb, fun i => (Classical.choose_spec (pick i)).2.1,
+      fun i h => (Classical.choose_spec (pick i)).2.2 (disjoint i h) (diffClass i h), ?_⟩
+    intro eq
+    rcases move with ne | ⟨i, nf, m⟩
+    · exact ne ((congrArg (row p) eq).trans hb)
+    · exact (Classical.choose_spec (pick i)).2.2 nf (.inr m) (congrFun eq i)
+
+/-- Without uniformity a lone false-to-true transition becomes an accepting
+self-loop after erasing the field, although no concrete run has two steps. -/
+theorem row_uniformity_counterexample :
+    let erase : ∀ _ : Unit, Bool → Unit := fun _ _ => ()
+    let A : StepNBA Unit (Unit → Bool) :=
+      { init := fun _ _ => True, acc := fun _ => True
+        step := fun _ x z _ => x () = false ∧ z () = true }
+    let x : Unit → Bool := fun _ => false
+    (A.byRow erase).withValuation.IsLive ((), row erase x) ∧
+      ¬ A.withValuation.IsLive ((), x) := by
+  intro erase A x
+  constructor
+  · exact ⟨fun _ => row erase x, fun _ => ((), row erase x), rfl,
+      fun _ => ⟨rfl, x, (fun _ => true), rfl, rfl, rfl, rfl⟩,
+      fun n => ⟨n, Nat.le_refl n, trivial⟩⟩
+  · rintro ⟨_, ρ, _, edges, _⟩
+    have h₀ : (ρ 1).2 () = true := (edges 0).2.2
+    have h₁ : (ρ 1).2 () = false := (edges 1).2.1
+    exact Bool.false_ne_true (h₁.symm.trans h₀)
+
+end StepNBA
+
+
+/-- The concrete product requires adjacent edges to share an endpoint. -/
+theorem StepNBA.withValuation_accepts_iff {Q S : Type} (A : StepNBA Q S) (σ : Behavior S) :
+    A.withValuation.Accepts σ ↔ A.Accepts σ := by
+  constructor
+  · rintro ⟨ρ, ⟨hInit, hStep⟩, hInf⟩
+    have sync : ∀ i, (ρ i).2 = σ i := fun i => (hStep i).1
+    refine ⟨fun i => (ρ i).1, ⟨?_, fun i => ?_⟩, hInf⟩
+    · rw [← sync 0]
+      exact hInit
+    · rw [← sync i, ← sync (i + 1)]
+      exact (hStep i).2
+  · rintro ⟨ρ, ⟨hInit, hStep⟩, hInf⟩
+    exact ⟨fun i => (ρ i, σ i), ⟨hInit, fun i => ⟨rfl, hStep i⟩⟩, hInf⟩
+
+/-- Exact prefix extensibility for a finite step-labelled automaton. The
+ordinary NBA prefix theorem now applies to *concrete* accepting cycles. -/
+theorem StepNBA.withValuation_prefix_iff {Q S : Type} [Fintype Q] [Fintype S]
+    (A : StepNBA Q S) (σ : Behavior S) (n : Nat) :
+    SafetyClosureAut.acceptsPrefix A.withValuation σ n ↔ PrefExt A.Accepts σ n := by
+  rw [safetyClosureAut_prefix_iff]
+  simp only [PrefExt, StepNBA.withValuation_accepts_iff]
+
+/-- Lift the guarantees prefix test to two step-labelled automata without
+assuming that independently satisfiable step labels can be composed. -/
+theorem StepNBA.guarantees_iff {Q R S : Type} [Fintype Q] [Fintype R] [Fintype S]
+    (A : StepNBA Q S) (B : StepNBA R S) (σ : Behavior S) :
+    Guarantees A.Accepts B.Accepts σ ↔
+      ∀ n : Nat, SafetyClosureAut.acceptsPrefix A.withValuation σ n →
+        SafetyClosureAut.acceptsPrefix B.withValuation σ (n + 1) := by
+  simp only [Guarantees, StepNBA.withValuation_prefix_iff]
+
+/-- A step-only automaton with uniform predicates has two tests on each
+    control edge. Every literal on that edge shares the same stay/change
+    decision. No test can inspect an individual endpoint. -/
+def StepNBA.Uniform {Q S : Type} (A : StepNBA Q S) (stay change : Q → Q → Prop) : Prop :=
+  ∀ q x y r, A.step q x y r ↔ (x = y ∧ stay q r) ∨ (x ≠ y ∧ change q r)
+
+/-- Control graph for the suffix-liveness check. The availability of a
+    distinct successor depends on the full alphabet, not the reachable graph. -/
+def StepNBA.control {Q S : Type} (A : StepNBA Q S) (stay change : Q → Q → Prop)
+    (canChange : Prop) : NBA Q Unit where
+  init q := ∃ x, A.init q x
+  trans q _ r := stay q r ∨ (canChange ∧ change q r)
+  acc := A.acc
+
+/-- Every live control path lifts from any specified valuation. A change
+    can always move to at least one of two distinct alphabet elements.
+    This is suffix liveness, so no initial-state assumption is required. -/
+theorem StepNBA.uniform_live_iff {Q S : Type} (A : StepNBA Q S)
+    {stay change : Q → Q → Prop} (uniform : A.Uniform stay change)
+    (q : Q) (s : S) :
+    A.withValuation.IsLive (q, s) ↔
+      (A.control stay change (∃ a b : S, a ≠ b)).IsLive q := by
+  constructor
+  · rintro ⟨_, ρ, h0, edges, acc⟩
+    refine ⟨fun _ => (), fun i => (ρ i).1, congrArg Prod.fst h0, fun i => ?_, acc⟩
+    rcases (uniform _ _ _ _).mp (edges i).2 with ⟨_, h⟩ | ⟨hne, h⟩
+    · exact Or.inl h
+    · exact Or.inr ⟨⟨_, _, hne⟩, h⟩
+  · rintro ⟨_, ρ, h0, edges, acc⟩
+    have extend : ∀ i x, ∃ y, A.step (ρ i) x y (ρ (i + 1)) := by
+      intro i x
+      rcases edges i with h | ⟨⟨a, b, hab⟩, h⟩
+      · exact ⟨x, (uniform _ _ _ _).mpr (.inl ⟨rfl, h⟩)⟩
+      · by_cases ha : x = a
+        · subst x
+          exact ⟨b, (uniform _ _ _ _).mpr (.inr ⟨hab, h⟩)⟩
+        · exact ⟨a, (uniform _ _ _ _).mpr (.inr ⟨ha, h⟩)⟩
+    let σ : Behavior S := Nat.rec s fun i x => Classical.choose (extend i x)
+    exact ⟨σ, fun i => (ρ i, σ i), Prod.ext h0 rfl,
+      fun i => ⟨rfl, Classical.choose_spec (extend i (σ i))⟩, acc⟩
+
+/-- With two distinct valuations a control edge may stay or change. -/
+theorem StepNBA.uniform_multiple_live_iff {Q S : Type} (A : StepNBA Q S)
+    {stay change : Q → Q → Prop} (uniform : A.Uniform stay change)
+    (two : ∃ a b : S, a ≠ b) (q : Q) (s : S) :
+    A.withValuation.IsLive (q, s) ↔ (A.control stay change True).IsLive q := by
+  simpa only [two] using A.uniform_live_iff uniform q s
+
+/-- On a singleton alphabet only the signed stutter test can enable an edge. -/
+theorem StepNBA.uniform_singleton_live_iff {Q S : Type} [Subsingleton S] (A : StepNBA Q S)
+    {stay change : Q → Q → Prop} (uniform : A.Uniform stay change)
+    (q : Q) (s : S) :
+    A.withValuation.IsLive (q, s) ↔ (A.control stay change False).IsLive q := by
+  have one : ¬ ∃ a b : S, a ≠ b := fun ⟨a, b, h⟩ => h (Subsingleton.elim a b)
+  simpa only [one] using A.uniform_live_iff uniform q s
 
 /-! ## Part 9: NBA Projection & Stuttering Closure for `exists_var`
 

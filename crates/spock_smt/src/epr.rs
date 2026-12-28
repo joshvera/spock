@@ -79,6 +79,17 @@ pub(crate) fn try_prove(program: &Program, check_vacuity: bool) -> EprStatus {
         return EprStatus::Fallback;
     };
 
+    // A proof of every implication Init => P does not witness an enabled Init.
+    // Leave guarded choices to the SMT witness query. Bindings and calls alone
+    // never disable a branch. Assumption-only models have no state obligations.
+    if check_vacuity
+        && !init_branches.iter().any(|b| {
+            b.ops.iter().all(|op| matches!(op, BranchOp::Let(..) | BranchOp::EnterAction(..)))
+        })
+    {
+        return EprStatus::Fallback;
+    }
+
     // 1. Vacuity check: if assumptions exist, verify they are SAT in EPR.
     if check_vacuity && !program.model.assumptions.is_empty() {
         let mut bounds = FxHashMap::default();

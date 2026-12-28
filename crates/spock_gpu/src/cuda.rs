@@ -171,6 +171,7 @@ pub fn emit_cuda(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     } else {
         s.push_str(CUDA_SLAB_KERNELS);
     }
+    s.push_str(CUDA_NARROW);
     within_cap(s, CodegenTarget::Cuda)
 }
 
@@ -202,8 +203,68 @@ pub fn emit_cuda_slab(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     let loop_switch = prog.actions.len() > 24;
     let mut s = emit_body(prog, CodegenTarget::Cuda, loop_switch)?;
     s.push_str(CUDA_SLAB_KERNELS);
+    s.push_str(CUDA_NARROW);
     within_cap(s, CodegenTarget::Cuda)
 }
+
+// One block owns both frontiers, so a block barrier also orders complete
+// levels. The host caps the frontier using the flat action count: even if
+// every action fires, one thread is available for each candidate and winner.
+const CUDA_NARROW: &str = r#"
+__device__ inline void narrow_sync() {
+    asm volatile("bar.sync 0;" ::: "memory");
+}
+
+extern "C" __global__ void narrow_levels(
+    NarrowState* a, NarrowState* b, NarrowSlot* table,
+    uint* slab, uint* candidates, uint* slots, uint* sids,
+    Status* status, Params params, uint steps, uint max_frontier)
+{
+    uint levels = 0u;
+    uint wins = 0u;
+    for (uint step = 0u; step < steps; ++step) {
+#ifdef NARROW_SLAB
+        expand_slab(a, slab, candidates, status, params);
+        narrow_sync();
+        uint expand_fault = atomic_load32(&status->fault_kind);
+        narrow_sync();
+        if (expand_fault) break;
+        params.cand_count = atomic_load32(&status->cand_count);
+        claim_slab(candidates, table, slab, slots, sids, b, status, params);
+        narrow_sync();
+        if (atomic_load32(&status->fault_kind)) break;
+        commit_slab(table, slots, sids, status);
+#else
+        expand_direct(a, table, b, status, params);
+#endif
+        narrow_sync();
+        if (atomic_load32(&status->fault_kind)) break;
+        uint n = atomic_load32(&status->next_count);
+        params.frontier_len = n;
+        if (n == 0u) break;
+        ++levels;
+        wins += n;
+        if (n > max_frontier) break;
+        params.seen_count += n;
+        NarrowState* tmp = a;
+        a = b;
+        b = tmp;
+        // All lanes must finish reading n before lane zero clears it.
+        narrow_sync();
+        if (thread_id_x() == 0u) {
+            atomic_store32(&status->next_count, 0u);
+            atomic_store32(&status->cand_count, 0u);
+        }
+        narrow_sync();
+    }
+    narrow_sync();
+    if (thread_id_x() == 0u) {
+        status->batch_flen = params.frontier_len;
+        status->batch_wins = wins;
+        status->next_count = levels;
+    }
+}
+"#;
 
 const CUDA_QUOT32_COMMON: &str = r#"__device__ inline uint64_t biject_b(uint2 s) {
     uint64_t x = (uint64_t(s.x) | (uint64_t(s.y) << 32u)) & STATE_MASK;
@@ -341,7 +402,9 @@ const CUDA_QUOT32_DIRECT: &str = r#"struct Quot32DirectSink {
     }
 };
 
-extern "C" __global__ void expand_and_insert(
+typedef uint2 NarrowState;
+typedef uint NarrowSlot;
+__device__ inline void expand_direct(
     const uint2* frontier_in,
     uint*        seen_table,
     uint2*       frontier_out,
@@ -393,6 +456,16 @@ extern "C" __global__ void expand_and_insert(
         uint prev = atomic_add32(&status->gen_lo, sg_gen);
         if (prev + sg_gen < prev) atomic_add32(&status->gen_hi, 1u);
     }
+}
+
+extern "C" __global__ void expand_and_insert(
+    const uint2* frontier_in,
+    uint*        seen_table,
+    uint2*       frontier_out,
+    Status*      status,
+    Params       params)
+{
+    expand_direct(frontier_in, seen_table, frontier_out, status, params);
 }
 "#;
 
@@ -711,7 +784,9 @@ const CUDA_INLINE63_DIRECT: &str = r#"struct Inline63DirectSink {
     }
 };
 
-extern "C" __global__ void expand_and_insert_i63(
+typedef uint2 NarrowState;
+typedef uint64_t NarrowSlot;
+__device__ inline void expand_direct(
     const uint2* frontier_in,
     uint64_t*    seen_table,
     uint2*       frontier_out,
@@ -759,6 +834,16 @@ extern "C" __global__ void expand_and_insert_i63(
         uint prev = atomic_add32(&status->gen_lo, sg_gen);
         if (prev + sg_gen < prev) atomic_add32(&status->gen_hi, 1u);
     }
+}
+
+extern "C" __global__ void expand_and_insert_i63(
+    const uint2* frontier_in,
+    uint64_t*    seen_table,
+    uint2*       frontier_out,
+    Status*      status,
+    Params       params)
+{
+    expand_direct(frontier_in, seen_table, frontier_out, status, params);
 }
 "#;
 
@@ -955,7 +1040,10 @@ const CUDA_SLAB_KERNELS: &str = r#"struct SlabExpandSink {
     __device__ inline void finish(uint&, bool&) {}
 };
 
-extern "C" __global__ void expand_frontier(
+#define NARROW_SLAB 1
+typedef uint NarrowState;
+typedef uint NarrowSlot;
+__device__ inline void expand_slab(
     const uint* frontier_in,
     const uint* seen_slab,
     uint*       candidates,
@@ -984,7 +1072,17 @@ extern "C" __global__ void expand_frontier(
     }
 }
 
-extern "C" __global__ void claim_candidates(
+extern "C" __global__ void expand_frontier(
+    const uint* frontier_in,
+    const uint* seen_slab,
+    uint*       candidates,
+    Status*     status,
+    Params      params)
+{
+    expand_slab(frontier_in, seen_slab, candidates, status, params);
+}
+
+__device__ inline void claim_slab(
     const uint* candidates,
     uint*       seen_table,
     uint*       seen_slab,
@@ -1077,7 +1175,20 @@ extern "C" __global__ void claim_candidates(
     }
 }
 
-extern "C" __global__ void commit_winners(
+extern "C" __global__ void claim_candidates(
+    const uint* candidates,
+    uint*       seen_table,
+    uint*       seen_slab,
+    uint*       winner_slots,
+    uint*       winner_sids,
+    uint*       frontier_out,
+    Status*     status,
+    Params      params)
+{
+    claim_slab(candidates, seen_table, seen_slab, winner_slots, winner_sids, frontier_out, status, params);
+}
+
+__device__ inline void commit_slab(
     uint*       seen_table,
     const uint* winner_slots,
     const uint* winner_sids,
@@ -1087,6 +1198,15 @@ extern "C" __global__ void commit_winners(
     uint n = atomic_load32(&status->next_count);
     if (gid >= n) return;
     seen_table[winner_slots[gid]] = winner_sids[gid];
+}
+
+extern "C" __global__ void commit_winners(
+    uint*       seen_table,
+    const uint* winner_slots,
+    const uint* winner_sids,
+    Status*     status)
+{
+    commit_slab(seen_table, winner_slots, winner_sids, status);
 }
 
 extern "C" __global__ void rehash_table(

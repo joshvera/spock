@@ -4,7 +4,21 @@
 
 use std::collections::{HashMap, HashSet};
 
-use spock_syntax::{Diagnostic, FileIdentity, Files, SourceRoot, ast};
+use spock_syntax::{Diagnostic, FileIdentity, FileIdentityError, Files, SourceRoot, ast};
+
+/// Source modules compiled into every frontend, including the browser.
+/// Use the same parser, type checker and evaluator as for a user module.
+fn bundled(module: &str) -> Option<&'static str> {
+    Some(match module {
+        "spock::graph" => include_str!("../stdlib/graph.spock"),
+        "spock::quorum" => include_str!("../stdlib/quorum.spock"),
+        "spock::clock" => include_str!("../stdlib/clock.spock"),
+        "spock::math" => include_str!("../stdlib/math.spock"),
+        "spock::bag" => include_str!("../stdlib/bag.spock"),
+        "spock::random" => include_str!("../stdlib/random.spock"),
+        _ => return None,
+    })
+}
 
 /// A used file, parsed.
 pub(crate) struct Source {
@@ -201,7 +215,12 @@ impl Reader<'_, '_> {
                 }
             }
         }
-        let (source, frame) = self.load_module(&u.module, u.module.span)?;
+        // Glob, selected and parameterized imports skip the item probe above.
+        let (source, frame) = if !can_be_item && bundled(&u.module.text()).is_some() {
+            self.try_load_module(&u.module, u.module.span)?.expect("known bundled module")
+        } else {
+            self.load_module(&u.module, u.module.span)?
+        };
         self.graph.by_use.insert(
             (parent_file_path.to_owned(), u.span),
             ResolvedUse::Module { source, module_name: u.module.text() },
@@ -209,18 +228,51 @@ impl Reader<'_, '_> {
         Ok(frame)
     }
 
-    /// Tries to load `mod_path`, returning `Ok(None)` if the file does not exist / cannot be read,
-    /// while still propagating real errors (cycles, link escapes, parse errors).
+    /// A project module takes precedence, including parse errors and root checks.
+    /// Keep the embedded source independent of the working directory and of
+    /// whether the caller supplies an in-memory reader or a filesystem.
     fn try_load_module(
         &mut self,
         mod_path: &ast::ModulePath,
         span: spock_syntax::Span,
     ) -> Result<Option<(usize, Option<Frame>)>, Diagnostic> {
         let module = mod_path.text();
+        let fallback = bundled(&module);
+        if let Some(local) = self.try_load_local(mod_path, span, fallback.is_some())? {
+            return Ok(Some(local));
+        }
+        let Some(source) = fallback else {
+            return Ok(None);
+        };
+        let path = format!("<bundled>/{}.spock", mod_path.file_stem());
+        let identity = FileIdentity::lexical(&path);
+        if let Some(&index) = self.read.get(&identity) {
+            return Ok(Some((index, None)));
+        }
+        self.parse_and_register(module, path, identity, source.to_owned()).map(Some)
+    }
+
+    /// Tries to load `mod_path`, returning `Ok(None)` if the file does not exist / cannot be read,
+    /// while still propagating real errors (cycles, link escapes, parse errors).
+    fn try_load_local(
+        &mut self,
+        mod_path: &ast::ModulePath,
+        span: spock_syntax::Span,
+        has_fallback: bool,
+    ) -> Result<Option<(usize, Option<Frame>)>, Diagnostic> {
+        let module = mod_path.text();
         let path = self.root.module_file(mod_path);
         let at_use = |message: String| Diagnostic::new(span, message);
-        let Ok(identity) = self.files.identity(&path) else {
-            return Ok(None);
+        let unreadable =
+            |e: String| at_use(format!("`use {module}` names {path}, which can't be read: {e}"));
+        let identity = match self.files.identity(&path) {
+            Ok(id) => id,
+            Err(FileIdentityError::Canonicalize { source, .. })
+                if has_fallback && source.kind() != std::io::ErrorKind::NotFound =>
+            {
+                return Err(unreadable(source.to_string()));
+            }
+            Err(_) => return Ok(None),
         };
         if let Some(&index) = self.read.get(&identity) {
             self.check_within_root(&identity, &module, &path).map_err(at_use)?;
@@ -229,9 +281,12 @@ impl Reader<'_, '_> {
             }
             return Ok(Some((index, None)));
         }
-        let Ok(text) = self.files.read(&path) else {
-            return Ok(None);
+        let text = if has_fallback {
+            self.files.read_optional(&path).map_err(unreadable)?
+        } else {
+            self.files.read(&path).ok()
         };
+        let Some(text) = text else { return Ok(None) };
         self.check_within_root(&identity, &module, &path).map_err(at_use)?;
         if let Some(cycle) = self.cycle_to(&identity, &module) {
             return Err(at_use(format!("`use {module}` closes a cycle: {cycle}")));

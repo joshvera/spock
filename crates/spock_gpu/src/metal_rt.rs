@@ -17,7 +17,7 @@ use std::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use metal::{
@@ -63,7 +63,7 @@ pub(crate) struct StatusWords {
     pub(crate) fault_kind: u32,
     pub(crate) fault_id: u32,
     pub(crate) batch_flen: u32,
-    pub(crate) _pad: u32,
+    pub(crate) batch_wins: u32,
 }
 
 #[repr(C)]
@@ -367,8 +367,85 @@ pub(crate) fn decode_fault(
     }
 }
 
-/// Runs `prog` on the system's default Apple Silicon Metal GPU.
-const COMPILE_DEADLINE_SECS: u64 = 20;
+// A check shares one compilation allowance across widening, table cascades,
+// SCC code and lazy pipelines. Time spent searching the graph is free.
+const COMPILE_LIMIT: Duration = Duration::from_secs(20);
+thread_local! {
+    static COMPILE_LEFT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct CompileBudget {
+    owner: bool,
+}
+
+impl CompileBudget {
+    pub(crate) fn enter() -> Self {
+        Self::with_limit(COMPILE_LIMIT)
+    }
+
+    pub(super) fn with_limit(limit: Duration) -> Self {
+        let owner = COMPILE_LEFT.get().is_none();
+        if owner {
+            COMPILE_LEFT.set(Some(limit));
+        }
+        Self { owner }
+    }
+}
+
+impl Drop for CompileBudget {
+    fn drop(&mut self) {
+        if self.owner {
+            COMPILE_LEFT.set(None);
+        }
+    }
+}
+
+fn compile_with_deadline<T: Send + 'static>(
+    compile: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let _budget = CompileBudget::enter();
+    let left = COMPILE_LEFT.get().expect("active Metal compile budget");
+    let timeout = || format!("Metal JIT exceeded {}s compile budget", COMPILE_LIMIT.as_secs());
+    if left.is_zero() {
+        return Err(timeout());
+    }
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("spock-metal-compile".into())
+        .spawn(move || {
+            let _ = tx.send(compile());
+        })
+        .map_err(|e| format!("failed to spawn Metal compiler: {e}"))?;
+    let result = rx.recv_timeout(left.saturating_sub(started.elapsed()));
+    COMPILE_LEFT.set(Some(left.saturating_sub(started.elapsed())));
+    match result {
+        Ok(value) => value,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timeout()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Metal compiler thread exited without a result".to_owned())
+        }
+    }
+}
+
+#[test]
+fn compile_budget_is_shared_only_within_one_check() {
+    let _outer = CompileBudget::enter();
+    compile_with_deadline(|| Ok(())).unwrap();
+    let after = COMPILE_LEFT.get().unwrap();
+    assert!(after < COMPILE_LIMIT);
+    {
+        let _wider = CompileBudget::enter();
+        assert_eq!(COMPILE_LEFT.get(), Some(after));
+        COMPILE_LEFT.set(Some(Duration::ZERO));
+    }
+    let err =
+        compile_with_deadline(|| -> Result<(), String> { panic!("must not compile") }).unwrap_err();
+    assert!(err.contains("compile budget"));
+    drop(_outer);
+    let _next = CompileBudget::enter();
+    assert_eq!(COMPILE_LEFT.get(), Some(COMPILE_LIMIT));
+}
 
 pub(crate) fn compile_library_with_deadline(
     msl: String,
@@ -381,25 +458,19 @@ pub(crate) fn compile_library_with_deadline(
             crate::msl::MAX_SOURCE_BYTES
         ));
     }
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(metal::Library, Vec<ComputePipelineState>), String> {
-            let device = Device::system_default()
-                .ok_or_else(|| "no Metal GPU device available".to_owned())?;
-            let opts = metal::CompileOptions::new();
-            opts.set_fast_math_enabled(false);
-            let lib = device
-                .new_library_with_source(&msl, &opts)
-                .map_err(|e| format!("Metal MSL compile failed: {e}"))?;
-            let pipes = compile_pipelines_cached(&device, &lib, &msl, kernel_names)?;
-            Ok((lib, pipes))
-        })();
-        let _ = tx.send(res);
-    });
-    match rx.recv_timeout(std::time::Duration::from_secs(COMPILE_DEADLINE_SECS)) {
-        Ok(res) => res,
-        Err(_) => Err(format!("Metal MSL compile exceeded {COMPILE_DEADLINE_SECS}s deadline")),
-    }
+    let archive_dir = metal_archive_dir();
+    compile_with_deadline(move || {
+        let device =
+            Device::system_default().ok_or_else(|| "no Metal GPU device available".to_owned())?;
+        let opts = metal::CompileOptions::new();
+        opts.set_fast_math_enabled(false);
+        let lib = device
+            .new_library_with_source(&msl, &opts)
+            .map_err(|e| format!("Metal MSL compile failed: {e}"))?;
+        let pipes =
+            compile_pipelines_cached(&device, &lib, &msl, kernel_names, archive_dir.as_deref())?;
+        Ok((lib, pipes))
+    })
 }
 
 /// Cached macOS SystemVersion.plist bytes so Metal binary archives automatically invalidate
@@ -415,11 +486,7 @@ fn metal_archive_dir() -> Option<PathBuf> {
     if std::env::var_os("SPOCK_NO_METAL_CACHE").is_some() {
         return None;
     }
-    let root = std::env::var_os("SPOCK_CACHE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|d| PathBuf::from(d).join("spock")))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/spock")))?;
-    Some(root.join("metal"))
+    crate::compiler_cache_dir("metal")
 }
 
 fn archive_cache_key(device_name: &str, msl: &str, kernel_names: &[&str]) -> String {
@@ -447,19 +514,29 @@ fn archive_cache_key(device_name: &str, msl: &str, kernel_names: &[&str]) -> Str
 }
 
 fn file_url_for_path(path: &Path) -> Option<URL> {
-    let raw = path.to_str()?;
-    let mut encoded = String::with_capacity(raw.len() + 8);
-    encoded.push_str("file://");
-    for b in raw.bytes() {
-        match b {
-            b' ' => encoded.push_str("%20"),
-            b'%' => encoded.push_str("%25"),
-            b'#' => encoded.push_str("%23"),
-            b'?' => encoded.push_str("%3F"),
-            _ => encoded.push(b as char),
+    use std::fmt::Write;
+
+    // A relative path would put its first component in the URL host. Encode
+    // all but unreserved bytes and slashes, including UTF-8 bytes and '%'.
+    let path = std::path::absolute(path).ok()?;
+    let mut encoded = String::from("file://");
+    for byte in path.to_str()?.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            write!(encoded, "%{byte:02X}").ok()?;
         }
     }
     Some(URL::new_with_string(&encoded))
+}
+
+#[test]
+fn metal_archive_url_encodes_relative_and_unicode_paths() {
+    let path = Path::new("cache/é #?%/kernel.binarchive");
+    // The NSURL returned by metal is autoreleased (see below).
+    let url = mem::ManuallyDrop::new(file_url_for_path(path).unwrap());
+    assert!(url.absolute_string().starts_with("file:///"));
+    assert!(url.absolute_string().ends_with("/cache/%C3%A9%20%23%3F%25/kernel.binarchive"));
 }
 
 /// Builds compute pipelines for `kernel_names`, using a persistent on-disk `MTLBinaryArchive`
@@ -469,8 +546,9 @@ fn compile_pipelines_cached(
     lib: &metal::Library,
     msl: &str,
     kernel_names: &[&str],
+    archive_dir: Option<&Path>,
 ) -> Result<Vec<ComputePipelineState>, String> {
-    let cache_path = metal_archive_dir().map(|dir| {
+    let cache_path = archive_dir.map(|dir| {
         dir.join(format!("{}.binarchive", archive_cache_key(device.name(), msl, kernel_names)))
     });
 
@@ -568,14 +646,20 @@ fn lazy_pipeline<'a>(
     device: &Device,
     lib: &metal::Library,
     msl: &str,
-    name: &str,
+    name: &'static str,
     compile_ms: &mut f64,
 ) -> Result<&'a ComputePipelineState, String> {
     match slot {
         Some(p) => Ok(p),
         None => {
             let t = Instant::now();
-            let pipes = compile_pipelines_cached(device, lib, msl, &[name])?;
+            let device = device.to_owned();
+            let lib = lib.to_owned();
+            let msl = msl.to_owned();
+            let archive_dir = metal_archive_dir();
+            let pipes = compile_with_deadline(move || {
+                compile_pipelines_cached(&device, &lib, &msl, &[name], archive_dir.as_deref())
+            })?;
             let p = pipes.into_iter().next().expect("single pipeline");
             *compile_ms += t.elapsed().as_secs_f64() * 1000.0;
             Ok(slot.insert(p))
@@ -583,6 +667,7 @@ fn lazy_pipeline<'a>(
     }
 }
 
+/// Runs `prog` on the system's default Apple Silicon Metal GPU.
 pub fn run_metal(
     prog: &PackedProgram,
     init_packed: &[Vec<u32>],
@@ -593,6 +678,7 @@ pub fn run_metal(
     let budget = spock_engine::memory::Budget::from_max(max_memory_bytes);
     budget.check(0).map_err(|msg| msg.to_owned())?;
     let _budget_guard = MetalBudgetGuard::enter(budget);
+    let _compile_budget = CompileBudget::enter();
     let device =
         Device::system_default().ok_or_else(|| "no Metal GPU device available".to_owned())?;
     let queue = device.new_command_queue();
@@ -1600,6 +1686,177 @@ fn run_quot32(
     Ok(Some((PackedOutcome::Ok { distinct: seen_count as u64, generated, depth }, stats)))
 }
 
+// Batched INLINE62 and flat SLAB still expand, claim and commit in separate
+// dispatches. A serial command encoder orders their writes without a host wait.
+#[derive(Default)]
+struct NarrowBatch {
+    streak: usize,
+    work_limit: Option<usize>,
+    advance: Option<ComputePipelineState>,
+    meta: Option<Buffer>,
+}
+
+#[derive(Clone, Copy)]
+enum DirectTable<'a> {
+    Inline { part_mask: u32 },
+    Flat { slab: &'a Buffer, slab_cap: usize, winner_vals: &'a Buffer },
+}
+
+struct DirectBuffers<'a> {
+    table: DirectTable<'a>,
+    seen: &'a Buffer,
+    candidates: &'a Buffer,
+    winner_slots: &'a Buffer,
+    frontiers: [&'a Buffer; 2],
+    status: &'a Buffer,
+    params: &'a Buffer,
+}
+
+struct BatchProgress {
+    levels: u32,
+    generated: u64,
+    wins: usize,
+    frontier: usize,
+    status: StatusWords,
+}
+
+impl NarrowBatch {
+    // Both frontiers, candidates and winner arrays always hold >= 65,536 entries.
+    // Allow every lane to win on every level, even after a novelty spike.
+    const WIDTH: usize = 64;
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &mut self,
+        device: &Device,
+        queue: &metal::CommandQueue,
+        lib: &metal::Library,
+        msl: &str,
+        prog: &PackedProgram,
+        pipes: [&ComputePipelineState; 3],
+        buffers: DirectBuffers<'_>,
+        table_cap: usize,
+        seen_count: usize,
+        frontier_len: usize,
+        compile_ms: &mut f64,
+        stats: &mut GpuStats,
+    ) -> Result<Option<BatchProgress>, String> {
+        if frontier_len > Self::WIDTH {
+            self.streak = 0;
+            return Ok(None);
+        }
+        self.streak += 1;
+        if self.streak < 8 {
+            return Ok(None);
+        }
+        let (limit, part_mask, slab_cap) = match buffers.table {
+            DirectTable::Inline { part_mask } => (table_cap * 65 / 100, part_mask, 0),
+            DirectTable::Flat { slab_cap, .. } => {
+                ((table_cap * 60 / 100).min(slab_cap), 0, slab_cap)
+            }
+        };
+        let capacity = limit.saturating_sub(seen_count) / Self::WIDTH;
+        let work = *self.work_limit.get_or_insert_with(|| crate::lower::batch_work_limit(prog));
+        let steps = capacity.min(work).min(16 << (self.streak - 8).min(3));
+        if steps < 2 {
+            return Ok(None); // Let ordinary host-side growth handle the next level.
+        }
+
+        let advance =
+            lazy_pipeline(&mut self.advance, device, lib, msl, "narrow_advance", compile_ms)?;
+        let meta = match &self.meta {
+            Some(buf) => buf,
+            None => self.meta.insert(try_alloc_uninit(device, 16)?),
+        };
+        let t = Instant::now();
+        let [expand, claim, commit] = pipes;
+        let DirectBuffers { table, seen, candidates, winner_slots, frontiers, status, params } =
+            buffers;
+        write_pod(
+            status,
+            StatusWords { batch_flen: frontier_len as u32, ..StatusWords::default() },
+        );
+        write_pod(
+            params,
+            ParamsWords {
+                seen_count: checked_u32(seen_count, "narrow seen_count")?,
+                table_mask: checked_u32(table_cap - 1, "narrow table_mask")?,
+                cand_cap: Self::WIDTH as u32,
+                slice_cap: Self::WIDTH as u32,
+                new_k: checked_u32(slab_cap, "narrow slab_cap")?,
+                part_mask,
+                ..ParamsWords::default()
+            },
+        );
+        write_pod(meta, [0u32; 4]);
+
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        let dispatch = |pipe: &ComputePipelineState, args: &[&Buffer], count: u64| {
+            enc.set_compute_pipeline_state(pipe);
+            for (index, arg) in args.iter().enumerate() {
+                enc.set_buffer(index as u64, Some(arg), 0);
+            }
+            let tg = count.min(pipe.max_total_threads_per_threadgroup());
+            enc.dispatch_threads(MTLSize::new(count, 1, 1), MTLSize::new(tg, 1, 1));
+        };
+        let width = Self::WIDTH as u64;
+        for step in 0..steps {
+            let input = frontiers[step & 1];
+            let output = frontiers[(step & 1) ^ 1];
+            match table {
+                DirectTable::Inline { .. } => {
+                    dispatch(expand, &[input, seen, candidates, status, params], width);
+                    dispatch(
+                        claim,
+                        &[seen, candidates, winner_slots, output, status, params],
+                        width,
+                    );
+                    dispatch(commit, &[seen, winner_slots, output, status, params], width);
+                }
+                DirectTable::Flat { slab, winner_vals, .. } => {
+                    dispatch(expand, &[input, slab, candidates, status, params], width);
+                    dispatch(
+                        claim,
+                        &[
+                            candidates,
+                            seen,
+                            slab,
+                            winner_slots,
+                            winner_vals,
+                            output,
+                            status,
+                            params,
+                        ],
+                        width,
+                    );
+                    dispatch(commit, &[seen, winner_slots, winner_vals, status], width);
+                }
+            }
+            dispatch(advance, &[status, params, meta], 1);
+        }
+        enc.end_encoding();
+        wait_cmd(cmd)?;
+        stats.commit_ms += t.elapsed().as_secs_f64() * 1000.0;
+
+        let [levels, gen_lo, gen_hi, retry]: [u32; 4] = read_pod(meta);
+        let mut status: StatusWords = read_pod(status);
+        if retry != 0 {
+            // Overflow skipped the claim. The input buffer and table are still valid.
+            self.streak = 0;
+            status.fault_kind = 0;
+            status.batch_flen = retry;
+        }
+        Ok(Some(BatchProgress {
+            levels,
+            generated: (u64::from(gen_hi) << 32) | u64::from(gen_lo),
+            wins: status.batch_wins as usize,
+            frontier: status.batch_flen as usize,
+            status,
+        }))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_inline62(
     device: &Device,
@@ -1702,9 +1959,53 @@ fn run_inline62(
     let mut p_rehash_slot: Option<ComputePipelineState> = None;
     let mut lazy_compile_ms: f64 = 0.0;
 
+    let mut narrow = NarrowBatch::default();
     while frontier_len > 0 {
         check_metal_budget(0)?;
         stats.levels += 1;
+        if max_distinct.is_none()
+            && let Some(done) = narrow.run(
+                device,
+                queue,
+                lib,
+                msl,
+                prog,
+                [p_expand, p_claim, p_commit],
+                DirectBuffers {
+                    table: DirectTable::Inline { part_mask },
+                    seen: &seen_table,
+                    candidates: &candidates,
+                    winner_slots: &winner_slots,
+                    frontiers: [&frontier_a, &frontier_b],
+                    status: &status_buf,
+                    params: &params_buf,
+                },
+                table_cap,
+                seen_count,
+                frontier_len,
+                &mut lazy_compile_ms,
+                &mut stats,
+            )?
+        {
+            depth += done.levels;
+            if matches!(done.status.fault_kind, 6 | 7) {
+                return Ok(None);
+            }
+            if let Some(out) = decode_fault(prog, done.status, depth) {
+                stats.compile_ms += lazy_compile_ms;
+                stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                stats.table_cap = table_cap;
+                return Ok(Some((out, stats)));
+            }
+            if done.levels % 2 != 0 {
+                mem::swap(&mut frontier_a, &mut frontier_b);
+                mem::swap(&mut front_a_cap, &mut front_b_cap);
+            }
+            generated += done.generated;
+            seen_count += done.wins;
+            frontier_len = done.frontier;
+            continue;
+        }
         let num_parts = 1usize << (table_k - part_k);
         let est_gen = ((frontier_len as f64) * avg_fanout).ceil() as usize;
         let use_partitioned = num_parts >= 16 && est_gen >= (table_cap / 32).max(1 << 20);
@@ -2345,9 +2646,58 @@ fn run_slab_flat(
     let mut p_rehash_slot: Option<ComputePipelineState> = None;
     let mut lazy_compile_ms: f64 = 0.0;
 
+    let mut narrow = NarrowBatch::default();
     while frontier_len > 0 {
         check_metal_budget(0)?;
         stats.levels += 1;
+        if max_distinct.is_none()
+            && let Some(done) = narrow.run(
+                device,
+                queue,
+                lib,
+                msl,
+                prog,
+                [p_expand, p_claim, p_commit],
+                DirectBuffers {
+                    table: DirectTable::Flat {
+                        slab: &seen_slab,
+                        slab_cap,
+                        winner_vals: &winner_vals,
+                    },
+                    seen: &seen_table,
+                    candidates: &candidates,
+                    winner_slots: &winner_slots,
+                    frontiers: [&frontier_a, &frontier_b],
+                    status: &status_buf,
+                    params: &params_buf,
+                },
+                table_cap,
+                seen_count,
+                frontier_len,
+                &mut lazy_compile_ms,
+                &mut stats,
+            )?
+        {
+            depth += done.levels;
+            if matches!(done.status.fault_kind, 6 | 7) {
+                return Ok(None);
+            }
+            if let Some(out) = decode_fault(prog, done.status, depth) {
+                stats.compile_ms += lazy_compile_ms;
+                stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                stats.table_cap = table_cap;
+                stats.slab_cap = slab_cap;
+                return Ok(Some((out, stats)));
+            }
+            if done.levels % 2 != 0 {
+                mem::swap(&mut frontier_a, &mut frontier_b);
+                mem::swap(&mut front_a_cap, &mut front_b_cap);
+            }
+            generated += done.generated;
+            seen_count += done.wins;
+            frontier_len = done.frontier;
+            continue;
+        }
         // Grow `candidates` lazily as levels widen so medium specs run 1 chunk/level while tiny
         // specs never fault 64 MiB of unused pages.
         let est_level_gen = ((frontier_len as f64) * avg_fanout * 1.4).ceil() as usize;

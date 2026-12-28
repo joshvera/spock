@@ -119,8 +119,161 @@ pub enum GpuCheckResult {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuOptions {
     /// If true, check safety invariants, step properties, constraints, and deadlock on GPU
-    /// even when the model also declares temporal liveness properties.
+    /// even when the model also declares temporal liveness properties. The
+    /// omitted liveness obligations are listed in `Report::unchecked`.
     pub skip_liveness: bool,
+}
+
+// A check can run beside another suite with different disk settings. Keep
+// the override on the calling thread and resolve it before spawning a JIT.
+#[derive(Default)]
+enum CompilerCache {
+    #[default]
+    Default,
+    Disabled,
+    Directory(std::path::PathBuf),
+}
+
+thread_local! {
+    static COMPILER_CACHE: std::cell::RefCell<CompilerCache> =
+        const { std::cell::RefCell::new(CompilerCache::Default) };
+}
+
+struct CacheScope(CompilerCache);
+
+impl CacheScope {
+    fn enter(root: Option<&std::path::Path>) -> Self {
+        let policy = match root {
+            Some(path) => CompilerCache::Directory(path.to_owned()),
+            None => CompilerCache::Disabled,
+        };
+        Self(COMPILER_CACHE.replace(policy))
+    }
+}
+
+impl Drop for CacheScope {
+    fn drop(&mut self) {
+        COMPILER_CACHE.set(std::mem::take(&mut self.0));
+    }
+}
+
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+fn compiler_cache_dir(name: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    COMPILER_CACHE.with_borrow(|cache| {
+        let root = match cache {
+            CompilerCache::Disabled => return None,
+            CompilerCache::Directory(root) => root.clone(),
+            CompilerCache::Default => {
+                let env_path =
+                    |key| std::env::var_os(key).filter(|s| !s.is_empty()).map(PathBuf::from);
+                env_path("SPOCK_CACHE_DIR")
+                    .or_else(|| env_path("XDG_CACHE_HOME").map(|p| p.join("spock")))
+                    .or_else(|| env_path("HOME").map(|p| p.join(".cache/spock")))?
+            }
+        };
+        Some(root.join(name))
+    })
+}
+
+/// Like [`check`], with an explicit compiler cache root. Passing `None`
+/// disables Spock's on-disk Metal binary archives and CUDA PTX cache.
+pub fn check_with_cache(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    root: Option<&std::path::Path>,
+) -> Result<GpuCheckResult, String> {
+    let _scope = CacheScope::enter(root);
+    check(program, options, backend)
+}
+
+#[test]
+fn compiler_cache_settings_are_scoped_to_one_check() {
+    use std::path::Path;
+    let root = Path::new("suite-a");
+    let other = Path::new("suite-b");
+    let _outer = CacheScope::enter(Some(root));
+    {
+        let _disabled = CacheScope::enter(None);
+        assert_eq!(compiler_cache_dir("metal"), None);
+    }
+    std::thread::scope(|scope| {
+        let child = scope.spawn(|| {
+            let _scope = CacheScope::enter(Some(other));
+            assert_eq!(compiler_cache_dir("cuda-ptx"), Some(other.join("cuda-ptx")));
+        });
+        child.join().unwrap();
+    });
+    assert_eq!(compiler_cache_dir("metal"), Some(root.join("metal")));
+}
+
+fn lower_on_stack(
+    program: &Program,
+    consts: &[spock_ir::Value],
+    total_maps: Vec<bool>,
+    int_bits: u32,
+    seq_cap: u32,
+    skip_liveness: bool,
+    live: Option<&spock_engine::LivePlan>,
+) -> Result<lower::PackedProgram, Ineligible> {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("spock-gpu-lower".into())
+            .stack_size(256 * 1024 * 1024)
+            .spawn_scoped(s, || {
+                lower::lower_with_total_maps_and_live(
+                    program,
+                    consts,
+                    total_maps,
+                    int_bits,
+                    seq_cap,
+                    skip_liveness,
+                    live,
+                )
+            })
+            .map_err(|e| Ineligible::new(format!("failed to spawn GPU lowering thread: {e}")))?
+            .join()
+            .map_err(|_| Ineligible::new("GPU lowering panicked"))?
+    })
+}
+
+/// A recursive or quantified invariant can dominate initialization even
+/// when it exceeds the GPU work budget. For literal bounds and fixed fields
+/// we can reject it before the CPU visits those states (q13 and tA2).
+/// A successful lowering still requires the ordinary seed and its checks.
+fn lower_before_seed(
+    program: &Program,
+    skip_liveness: bool,
+) -> Result<Option<(Vec<spock_ir::Value>, lower::PackedProgram)>, Ineligible> {
+    use spock_ir::{ExprKind, Type, TypeDefKind, Value};
+    if !program.model.properties.is_empty()
+        || program.model.invariants.is_empty()
+        || !program.fns.iter().any(|f| f.recursive || matches!(f.body.kind, ExprKind::Quant { .. }))
+    {
+        return Ok(None);
+    }
+    let TypeDefKind::Struct(fields) = &program.def(program.state).kind else {
+        return Ok(None);
+    };
+    let scalar = |ty| matches!(program.ty(ty), Type::Bool | Type::Range { .. });
+    if !fields
+        .iter()
+        .all(|f| scalar(f.ty) || matches!(program.ty(f.ty), Type::Set(t) if scalar(*t)))
+    {
+        return Ok(None);
+    }
+    let mut consts = Vec::with_capacity(program.consts.len());
+    for c in &program.consts {
+        match c.value.as_ref().map(|e| &e.kind) {
+            Some(ExprKind::Int(n)) => consts.push(Value::Int(*n)),
+            Some(ExprKind::Bool(b)) => consts.push(Value::Bool(*b)),
+            _ => return Ok(None),
+        }
+    }
+    let packed =
+        lower_on_stack(program, &consts, vec![false; fields.len()], 6, 3, skip_liveness, None)?;
+    Ok(Some((consts, packed)))
 }
 
 /// Runs model checking on `program` using the selected packed/GPU backend.
@@ -145,6 +298,39 @@ pub fn check_with_options(
     backend: Backend,
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
+    // Skip seeding as well as driver calls once CUDA requires a process restart.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if matches!(backend, Backend::Auto | Backend::Cuda)
+        && let Err(reason) = cuda_rt::check_process()
+    {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(reason)));
+    }
+    // GPU tables store concrete states. Without orbit canonicalization the
+    // same --max-distinct can stop a check that would finish on the CPU.
+    if options.auto_symmetry {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "automatic symmetry reduction requires the CPU engine",
+        )));
+    }
+    if options.max_duration.is_some() {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "a wall-time limit requires the CPU engine",
+        )));
+    }
+    if options.max_generated.is_some() {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "a generated-state limit requires the CPU engine",
+        )));
+    }
+    // Only Metal samples the process budget after seeding. A successful
+    // seed alone cannot enforce the budget for the rest of the search.
+    let checks_memory =
+        cfg!(target_os = "macos") && matches!(backend, Backend::Auto | Backend::Metal);
+    if options.max_memory_bytes.is_some() && !checks_memory {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "a memory limit requires the CPU engine or Metal",
+        )));
+    }
     if let Err(why) = lower::bitvec_eligibility(program) {
         return Ok(GpuCheckResult::Ineligible(why));
     }
@@ -182,6 +368,11 @@ pub fn check_with_options(
     const INT_WIDTHS_SIGNED: &[u32] = &[6, 8, 16, 32];
     const INT_WIDTHS_U3: &[u32] = &[3, 6, 8, 16, 32];
 
+    let mut early = match lower_before_seed(gpu_program, gpu_options.skip_liveness) {
+        Ok(early) => early,
+        Err(reason) => return Ok(GpuCheckResult::Ineligible(reason)),
+    };
+
     // Seed initial states and bit-pack straight from the engine's raw `Seen`/`Store` words
     // without allocating `Vec<Vec<spock_ir::Value>>` or per-state `BTreeMap`s. Returning
     // `(consts, total_maps, int_widths, prog, init_packed, init_generated)` drops the CPU
@@ -211,38 +402,38 @@ pub fn check_with_options(
         } else {
             None
         };
-        let lower_program =
-            if gpu_live_plan.is_some() { raw.lowered_program() } else { gpu_program };
+        // The seed splits temporal conjunctions into initial, state, step and
+        // live parts. Even a safety-only run needs the synthesized predicates.
+        let lower_program = raw.lowered_program();
+        let mut unchecked = Vec::new();
+        if let Some(plan) = raw.live_plan() {
+            unchecked.extend(plan.parts.iter().map(|part| part.name.clone()));
+            unchecked.dedup();
+        }
         let mut int_idx = 0usize;
         let mut seq_idx = 0usize;
         loop {
             let int_bits = int_widths[int_idx];
             let seq_cap = seq_caps[seq_idx];
-            let total_maps_clone = total_maps.clone();
-            let prog = std::thread::scope(|s| {
-                std::thread::Builder::new()
-                    .name("spock-gpu-lower".into())
-                    .stack_size(256 * 1024 * 1024)
-                    .spawn_scoped(s, || {
-                        lower::lower_with_total_maps_and_live(
-                            lower_program,
-                            &consts,
-                            total_maps_clone,
-                            int_bits,
-                            seq_cap,
-                            gpu_options.skip_liveness,
-                            gpu_live_plan,
-                        )
-                    })
-                    .map_err(|e| {
-                        Ineligible::new(format!("failed to spawn GPU lowering thread: {e}"))
-                    })
-                    .and_then(|h| {
-                        h.join()
-                            .map_err(|_| Ineligible::new("GPU lowering panicked"))
-                            .and_then(|r| r)
-                    })
-            })?;
+            let prog = match early.take() {
+                Some((literal, packed))
+                    if literal == consts
+                        && int_bits == 6
+                        && seq_cap == 3
+                        && gpu_live_plan.is_none() =>
+                {
+                    packed
+                }
+                _ => lower_on_stack(
+                    lower_program,
+                    &consts,
+                    total_maps.clone(),
+                    int_bits,
+                    seq_cap,
+                    gpu_options.skip_liveness,
+                    gpu_live_plan,
+                )?,
+            };
             let direct_maps = prog.layout.direct_total_map_fields(&raw);
             let n_states = raw.len();
             let pack_res: Result<Vec<Vec<u32>>, PackError> =
@@ -312,6 +503,7 @@ pub fn check_with_options(
                         prog,
                         init_packed,
                         init_generated,
+                        unchecked,
                     ));
                 }
                 Err(PackError::IntOverflow { .. }) => {
@@ -349,10 +541,13 @@ pub fn check_with_options(
         mut prog,
         mut init_packed,
         init_generated,
+        unchecked,
     ) = match prepared {
         Ok(v) => v,
         Err(inel) => return Ok(GpuCheckResult::Ineligible(inel)),
     };
+    #[cfg(target_os = "macos")]
+    let _compile_budget = metal_rt::CompileBudget::enter();
     let mut first_iter = true;
     loop {
         let int_bits = int_widths[int_idx];
@@ -377,32 +572,16 @@ pub fn check_with_options(
                 } else {
                     None
                 };
-                let lower_program =
-                    if gpu_live_plan.is_some() { raw.lowered_program() } else { gpu_program };
-                let prog = std::thread::scope(|s| {
-                    std::thread::Builder::new()
-                        .name("spock-gpu-lower".into())
-                        .stack_size(256 * 1024 * 1024)
-                        .spawn_scoped(s, || {
-                            lower::lower_with_total_maps_and_live(
-                                lower_program,
-                                &consts,
-                                total_maps_clone,
-                                int_bits,
-                                seq_cap,
-                                gpu_options.skip_liveness,
-                                gpu_live_plan,
-                            )
-                        })
-                        .map_err(|e| {
-                            Ineligible::new(format!("failed to spawn GPU lowering thread: {e}"))
-                        })
-                        .and_then(|h| {
-                            h.join()
-                                .map_err(|_| Ineligible::new("GPU lowering panicked"))
-                                .and_then(|r| r)
-                        })
-                })?;
+                let lower_program = raw.lowered_program();
+                let prog = lower_on_stack(
+                    lower_program,
+                    &consts,
+                    total_maps_clone,
+                    int_bits,
+                    seq_cap,
+                    gpu_options.skip_liveness,
+                    gpu_live_plan,
+                )?;
                 let direct_maps = prog.layout.direct_total_map_fields(&raw);
                 let mut out = Vec::with_capacity(raw.len());
                 for idx in 0..raw.len() {
@@ -466,7 +645,7 @@ pub fn check_with_options(
                                 generated: init_generated,
                                 depth: 0,
                                 elapsed: t_total.elapsed(),
-                                unchecked: Vec::new(),
+                                unchecked,
                                 distinct_by_depth: Vec::new(),
                             },
                             stats: GpuStats::default(),
@@ -505,7 +684,7 @@ pub fn check_with_options(
                                     generated: init_generated,
                                     depth: 0,
                                     elapsed: t_total.elapsed(),
-                                    unchecked: Vec::new(),
+                                    unchecked,
                                     distinct_by_depth: Vec::new(),
                                 },
                                 stats: GpuStats::default(),
@@ -617,7 +796,7 @@ pub fn check_with_options(
                     generated,
                     depth,
                     elapsed: t_total.elapsed(),
-                    unchecked: Vec::new(),
+                    unchecked: if gpu_options.skip_liveness { unchecked } else { Vec::new() },
                     distinct_by_depth: Vec::new(),
                 };
                 return Ok(GpuCheckResult::Checked {
@@ -640,7 +819,7 @@ pub fn check_with_options(
                     generated,
                     depth,
                     elapsed: t_total.elapsed(),
-                    unchecked: Vec::new(),
+                    unchecked,
                     distinct_by_depth: Vec::new(),
                 };
                 return Ok(GpuCheckResult::Checked {

@@ -45,6 +45,21 @@ fn safety(kind: Kind) -> bool {
     matches!(kind, Kind::Invariant | Kind::StepProperty | Kind::Deadlock)
 }
 
+/// The evidence RFD0003 requires for this verdict. A pair of missing
+/// measurements must never count as an equal depth or an equal trace.
+fn missing_evidence(answer: &Answer) -> Option<&'static str> {
+    match answer.kind {
+        Kind::Ok if answer.distinct.is_none() || answer.depth.is_none() => {
+            Some("missing distinct state count or depth")
+        }
+        kind if safety(kind) && matches!(answer.trace, None | Some(0)) => {
+            Some("missing safety counterexample")
+        }
+        Kind::Error | Kind::NotRun => Some("no verdict"),
+        _ => None,
+    }
+}
+
 /// Whether `checked`'s answer is equivalent to `reference`'s, as spock's to TLC's:
 /// - a complete run explores the same distinct states to the same depth;
 /// - a run that stops at a safety problem finds one with a counterexample as short;
@@ -81,6 +96,11 @@ pub fn compare(checked: Named, reference: Named, unported: &[String]) -> Verdict
                 "{by} finds a violation, possibly of {}, which the port doesn't check",
                 unported.join(", ")
             ));
+        }
+    }
+    for (name, report) in [(who, answer), (by, expected)] {
+        if let Some(reason) = missing_evidence(report) {
+            return Verdict::Fail(format!("{name}: {reason}"));
         }
     }
     match (answer.kind, expected.kind) {
@@ -142,10 +162,8 @@ pub fn differences(new: &Answer, old: &Answer) -> Vec<String> {
     if (new.kind, &new.name) != (old.kind, &old.name) {
         differences.push("the outcome".to_owned());
     }
-    if !new.answered() || !old.answered() {
-        if new.message != old.message {
-            differences.push("the message".to_owned());
-        }
+    if let Some(reason) = missing_evidence(new).or_else(|| missing_evidence(old)) {
+        differences.push(reason.to_owned());
         return differences;
     }
     let counts = [
@@ -195,6 +213,25 @@ mod tests {
             depth: Some(depth),
             trace,
             unchecked: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn matching_missing_evidence_never_counts_as_agreement() {
+        let absent = Answer::not_run("no JSON report".into());
+        let error = Answer { kind: Kind::Error, ..absent.clone() };
+        for report in [absent, error] {
+            assert!(!differences(&report, &report).is_empty());
+        }
+        let ok = answer(Kind::Ok, 12, 4, None);
+        for report in [
+            Answer { depth: None, ..ok.clone() },
+            Answer { distinct: None, ..ok },
+            answer(Kind::Invariant, 12, 4, None),
+            answer(Kind::Deadlock, 12, 4, Some(0)),
+        ] {
+            assert!(matches!(compare(&report, &report, &[]), Verdict::Fail(_)));
+            assert!(!differences(&report, &report).is_empty());
         }
     }
 

@@ -480,9 +480,10 @@ fn errors_say_what_is_wrong() {
         ),
         "`|...|` closure syntax was replaced by `fn(...) { ... }`; run `spock fmt` to migrate automatically"
     );
+    assert_eq!(error("", "check = 0;"), "check is `true` or `false`");
     assert_eq!(
         error("", "colour = 3;"),
-        "a model has no setting colour; it has init, next, assumptions, invariants, inductive, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, terminal, hidden, expect, spec and refines"
+        "a model has no setting colour; it has init, next, assumptions, invariants, inductive, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, terminal, hidden, check, expect, spec and refines"
     );
 }
 
@@ -1607,4 +1608,32 @@ fn deep_const_dependency_chain_orders_iteratively_issue_9() {
         .expect("spawn thread")
         .join()
         .expect("deep const chain ordered without stack overflow");
+}
+
+#[test]
+fn empty_domains_and_sequence_receivers_take_their_result_context() {
+    ok(
+        r#"
+fn singleton() -> Bool { let xs = [].push(true); xs.head() }
+fn head() -> Bool { [].head() }
+fn index() -> String { [][0] }
+fn branch(x: Bool) -> Seq<Bool> { if x { [] } else { [].push(true) } }
+fn sets() -> Set<Map<Bool, Seq<Int>>> { maps({}, {}) }
+fn pick() -> Bool { choose x in {} { x } }
+fn compare(x: Bool) -> Bool {
+    [].head() == x && x == [].head() && [][0] == x && x == [][0]
+    && [] == [1.0].tail() && [] == [[1.0]][0]
+    && {} == maps({1.0}, {true}) && None == [Some(1.0)].head()
+    && {} == (choose x in {{1.0}} { true })
+    && maps({}, {1}) == maps({true}, {1})
+    && (choose q in {} { q }) == false
+}
+"#,
+        "",
+    );
+    for expr in ["[].head() == [].head()", "maps({}, {}) == maps({}, {})"] {
+        assert!(error(&format!("fn f() -> Bool {{ {expr} }}"), "").contains("needs a type"));
+    }
+    assert!(error("fn f() -> Bool { [][false] }", "").contains("expected `Int`"));
+    assert!(error("fn f() -> Seq<Bool> { [].push(1) }", "").contains("expected `Bool`"));
 }

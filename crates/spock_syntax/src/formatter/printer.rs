@@ -104,6 +104,17 @@ impl<'a> Printer<'a> {
                 && !self.opens_broken_group(i, end, opened)
             {
                 let gap = self.gap(left, i, group);
+                let piece = self.stream.pieces[i];
+                if gap == Gap::Space && piece.kind == Kind::LineComment {
+                    // A trailing // ends the line. Emit the separator and comment
+                    // verbatim without charging either to the preceding code.
+                    let suffix = format!(" {}", self.stream.comment(piece));
+                    let text = self.arena.alloc(pretty::Doc::OwnedText(suffix.into_boxed_str()));
+                    segment = segment.append(pretty::Doc::RenderLen(0, text));
+                    previous = Some(i);
+                    i += 1;
+                    continue;
+                }
                 if self.nest_after(i) && gap == Gap::Soft {
                     let rest = self.sequence(i, end, depth + 1, group, None);
                     segment = segment.append(self.arena.line().append(rest).nest(4));

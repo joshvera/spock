@@ -1,0 +1,17 @@
+struct State { done: Bool }
+impl State {
+    action init() -> State { State { done: false } }
+    action next(self) -> State { State { done: true } }
+    action stay(self) -> State { self }
+    fn finishes() -> Temporal { eventually(fn(t: State) { t.done }) }
+}
+model m {
+    init = State::init; next = State::next;
+    fairness = [all outer in { State { done: true } } {
+        [
+            all outer in { true } { weakly_fair(State::stay) },
+            weakly_fair(fn(t: State) { outer.stay() }),
+        ]
+    }];
+    properties = [State::finishes];
+}

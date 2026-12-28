@@ -398,3 +398,25 @@ model m {
         qnt.warnings
     );
 }
+
+#[test]
+fn warn_when_while_plus_export_can_strengthen_a_prefix_guarantee() {
+    let spock = r#"
+struct State { done: Bool }
+impl State {
+    action init() -> State { Self { done: false } }
+    action stay(self) -> State { self }
+}
+fn contract() -> Temporal {
+    guarantees(fn(s: State) { true }, eventually(fn(s: State) { s.done }))
+}
+model m { init = State::init; next = State::stay; properties = [contract]; }
+"#;
+    let program = spock_types::load("prefix.spock", spock, None).unwrap();
+    assert_eq!(
+        spock_engine::check(&program, &spock_engine::Options::exact()).outcome,
+        spock_engine::Outcome::Ok
+    );
+    let tla = export_spock_str(spock, ExportTarget::Tla, &ExportOptions::default()).unwrap();
+    assert!(tla.warnings.iter().any(|w| w.contains("-+->") && w.contains("implication")));
+}

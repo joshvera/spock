@@ -546,6 +546,47 @@ fn a_map_with_a_slot_per_key_matches_by_key_or_whole() {
 }
 
 #[test]
+fn stutters_and_resumed_frontiers_obey_the_state_budget() {
+    // #96: the last candidate (1) only stutters. No successor checks the budget after it.
+    let program = load(
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { any x in 0..=1 { State { x } } }
+    action next(self) -> State { require self.x == 0; State { x: 2 } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+        "m",
+    );
+    let two = Options { max_states: 2, ..Options::default() };
+    let three = Options { max_states: 3, ..Options::default() };
+    let trace = read(&program, "{\"state\":{}}\n{\"state\":{}}\n{\"state\":{\"x\":9}}\n");
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let report = validate_on(&program, &trace, &two, backend);
+        let Outcome::Error { message, at: Some(1), .. } = report.outcome else {
+            panic!("{backend:?}: {report:?}");
+        };
+        assert!(message.contains("more than 2 states at line 2"), "{message}");
+
+        let mut session = Session::open_on(&program, &three, backend).unwrap();
+        assert_eq!(session.push(&open(1)), Ok(2));
+        let frontier = session.frontier();
+        let mut resumed = Session::open_from_frontier_on(&program, &two, &frontier, 1, backend)
+            .expect("a frontier at the cap fits");
+        assert!(resumed.push(&open(2)).is_err());
+        assert_eq!(resumed.frontier(), frontier);
+        assert_eq!(resumed.push_stutter(&open(2)), Ok(2));
+
+        assert_eq!(session.push(&open(2)), Ok(3));
+        let reopened =
+            Session::open_from_frontier_on(&program, &two, &session.frontier(), 2, backend);
+        assert!(matches!(reopened, Err(Outcome::Error { message, .. })
+            if message.contains("more than 2 states")));
+    }
+}
+
+#[test]
 fn a_trace_that_says_too_little_stops_with_an_error() {
     let program = load(CHANNEL, "lossy");
     let options = Options { max_states: 3, ..Options::default() };
@@ -1287,6 +1328,11 @@ fn a_session_answers_an_event_at_a_time_as_validate_does_the_trace() {
             let Outcome::Matches { behavior } = &whole.outcome else { panic!("case {case}") };
             assert_eq!(session.matched(), events.len(), "case {case}");
             assert_eq!(&session.behavior().expect("a stack"), behavior, "case {case}");
+            assert_eq!(
+                session.covered_actions(),
+                behavior.iter().filter_map(|step| step.state.action).collect(),
+                "case {case}"
+            );
             matched += 1;
             continue;
         };
@@ -1306,6 +1352,29 @@ fn a_session_answers_an_event_at_a_time_as_validate_does_the_trace() {
         refused += 1;
     }
     assert!(matched > 30 && refused > 30, "{matched} matched, {refused} refused");
+}
+
+#[test]
+fn a_refusal_can_only_narrow_the_existing_frontier() {
+    let program = load(COUNTER, "two");
+    let events = read(
+        &program,
+        r#"{"state": {"x": 0, "done": []}}
+{"state": {"x": 0}}
+{"state": {"x": 1}}
+"#,
+    )
+    .events;
+    let mut session = Session::open(&program, &Options::default()).unwrap();
+    assert!(session.push_stutter(&events[0]).is_err());
+    assert_eq!(session.push(&events[0]), Ok(1));
+    assert_eq!(session.push_stutter(&events[1]), Ok(1));
+    let refused = session.push_stutter(&events[2]).expect_err("a refusal cannot increment");
+    assert!(matches!(refused.outcome, Outcome::Diverges { at: 2, .. }));
+    assert_eq!(session.matched(), 2);
+    assert!(session.covered_actions().is_empty());
+    // An ordinary unnamed observation of the same state can take either increment.
+    assert_eq!(session.push(&events[2]), Ok(2));
 }
 
 #[test]
@@ -1947,6 +2016,40 @@ fn max_hidden_matches_brute_force_oracle_and_session_rollback() {
 }
 
 #[test]
+fn witness_counts_exclude_unadmitted_initial_and_successor_states() {
+    use spock_engine::trace::{TruncatedBy, WitnessOptions, WitnessStatus, collect_witnesses_on};
+
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { let x = one_of(0..3); State { x } }
+            action next(self) -> State { State { x: self.x + 1 } }
+            fn goal(self) -> Bool { self.x == 2 }
+            fn project(self) -> Int { self.x }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    for n in [1, 3] {
+        let program = load(&src.replace("0..3", &format!("0..{n}")), "m");
+        for project in [None, Some("project".into())] {
+            let opts = WitnessOptions {
+                goal: Some("goal".into()),
+                project,
+                max_states: 1,
+                ..WitnessOptions::default()
+            };
+            for backend in [Backend::MachineCode, Backend::Vm] {
+                let report = collect_witnesses_on(&program, &opts, backend).unwrap();
+                assert_eq!(report.status, WitnessStatus::Truncated);
+                assert_eq!(report.truncated_by, Some(TruncatedBy::MaxStates));
+                assert_eq!((report.explored_paths, report.explored_states), (1, 1));
+                assert!(report.witnesses.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn witnesses_enumerate_all_24_delivery_orders_and_budgets_issue_37() {
     use spock_engine::trace::{TruncatedBy, WitnessOptions, WitnessStatus, collect_witnesses_on};
 
@@ -2210,5 +2313,326 @@ model window {
         .expect("unreachable projection");
         assert_eq!(unreach.status, WitnessStatus::Unreachable);
         assert!(unreach.witnesses.is_empty());
+    }
+}
+
+#[test]
+fn classifying_before_the_first_event_needs_the_whole_initial_frontier() {
+    use spock_engine::trace::Enablement;
+    let source = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State {
+                let x = one_of(0..2);
+                State { x }
+            }
+            action tick(self) -> State {
+                require self.x == 0;
+                State { x: 1 }
+            }
+        }
+        model m { init = State::init; next = State::tick; }
+    "#;
+    for (n, guard, expected) in [
+        (2, "self.x == 0", Enablement::Some),
+        (2, "true", Enablement::All),
+        (64, "true", Enablement::All),
+        (65, "self.x < 64", Enablement::Some),
+    ] {
+        let src = source.replace("0..2", &format!("0..{n}")).replace("self.x == 0", guard);
+        let program = load(&src, "m");
+        let mut session = Session::open(&program, &Options::default()).unwrap();
+        for limit in [1, 128] {
+            let steps = session.enabled_steps_classified(limit).unwrap();
+            assert_eq!(steps.len(), 1);
+            assert_eq!(steps[0].enablement, expected, "{n} states, {guard}, limit {limit}");
+        }
+    }
+}
+
+#[test]
+fn duplicate_transitions_count_once_per_state_and_preserve_input_order() {
+    use spock_engine::trace::Enablement;
+    let program = load(
+        r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { let x = one_of(0..2); Self { x } }
+            action first(self) -> State {
+                require self.x == 0;
+                let x = one_of(2..4);
+                Self { x }
+            }
+            action second(self) -> State { self }
+            action next(self) -> State { any { self.first(), self.second() } }
+        }
+        model m { init = State::init; next = State::next; }
+    "#,
+        "m",
+    );
+    let mut session = Session::open(&program, &Options::default()).unwrap();
+    let steps = session.enabled_steps_classified(2).unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].action_name, "State::first");
+    assert_eq!(steps[0].enablement, Enablement::Some);
+    assert_eq!(steps[0].next_state.fields, [spock_engine::Value::Int(2)]);
+    assert_eq!(steps[1].action_name, "State::second");
+    assert_eq!(steps[1].enablement, Enablement::All);
+}
+
+#[test]
+fn bfs_counts_only_emitted_actions_and_respects_the_state_budget() {
+    use spock_engine::trace::{GenerateOptions, GenerateStrategy};
+    let program = load(
+        r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action left(self) -> State { Self { x: self.x + 1 } }
+            action right(self) -> State { Self { x: self.x + 2 } }
+            action silent(self) -> State { self }
+            action next(self) -> State { any { self.left(), self.right(), self.silent() } }
+        }
+        model m { init = State::init; next = State::next; hidden = [State::silent]; }
+    "#,
+        "m",
+    );
+    let mut session = Session::open(&program, &Options::default()).unwrap();
+    for (count, max_states, distinct, names) in [
+        (1, 100, 2, vec!["State::left"]),
+        (3, 100, 3, vec!["State::left", "State::right"]),
+        (2, 1, 1, vec![]),
+        (2, 2, 2, vec!["State::left"]),
+    ] {
+        let report = session
+            .generate_traces(&GenerateOptions {
+                strategy: GenerateStrategy::Bfs,
+                count,
+                max_states,
+                ..GenerateOptions::default()
+            })
+            .unwrap();
+        assert_eq!(report.total_leaf_actions, 2);
+        assert_eq!(report.covered_actions, names);
+        assert_eq!(report.distinct_states, distinct);
+        assert_eq!(report.traces.len(), names.len().max(1));
+        let emitted: Vec<_> = report
+            .traces
+            .iter()
+            .flat_map(|trace| trace.states.iter().skip(1))
+            .map(|s| program.actions[s.action.unwrap().index()].name.as_str())
+            .collect();
+        assert_eq!(emitted, names);
+    }
+    for strategy in [GenerateStrategy::Random, GenerateStrategy::Coverage] {
+        let opts = GenerateOptions { strategy, count: 1, steps: 1, ..GenerateOptions::default() };
+        let report = session.generate_traces(&opts).unwrap();
+        assert_eq!(report.total_leaf_actions, 2);
+        assert_eq!(report.covered_actions.len(), 1);
+    }
+}
+
+/// #102: a fully bound argument tuple can select one call out of a large product.
+mod bound_arguments {
+    use super::*;
+
+    const NEXT: &str = "any a: Lamp, b: Lamp { self.press(a, b) }";
+    const PRESS: &str = r#"{"state":{"last":null}}
+{"action":"press","args":["l0","l1"]}"#;
+
+    fn lamps(n: usize) -> String {
+        let names = (0..n).map(|i| format!("l{i}")).collect::<Vec<_>>().join(", ");
+        r#"
+type Lamp;
+const FIRST: Lamp;
+struct State { on: Map<Lamp, Bool>, last: Option<Lamp> }
+impl State {
+    action init() -> State { State { on: {l -> false for l: Lamp}, last: None } }
+    action press(self, a: Lamp, b: Lamp) -> State {
+        Self { on: self.on.update(a, !self.on[a]), last: Some(b) }
+    }
+    action next(self) -> State { NEXT }
+}
+model log { type Lamp = {LAMPS}; const FIRST = l0; init = State::init; next = State::next; }
+"#
+        .replace("LAMPS", &names)
+        .replace("NEXT", NEXT)
+    }
+
+    /// A singleton disjunction preserves the action and source spans but forces the general
+    /// enumerator. Compare the full result, including divergence explanations and behavior.
+    fn compare(p: &Program, log: &str, backend: Backend) -> (Report, u64) {
+        let trace = read(p, log);
+        let mut slow = p.clone();
+        let next = &mut slow.actions[p.model.next.index()];
+        next.body = spock_ir::Step::Any(vec![next.body.clone()]);
+        let options = Options { max_hidden: Some(1), ..Options::default() };
+        let actual = validate_on(p, &trace, &options, backend);
+        let expected = validate_on(&slow, &trace, &options, backend);
+        assert_eq!(actual.outcome, expected.outcome, "{backend:?}: {log}");
+        assert_eq!(actual.matched, expected.matched);
+        assert_eq!(actual.most, expected.most);
+        assert_eq!(actual.terminal, expected.terminal);
+        (actual, expected.generated)
+    }
+
+    #[test]
+    fn selects_exact_calls_for_slotted_and_whole_maps() {
+        for n in [3, 100] {
+            let p = load(&lamps(n), "log");
+            let trace = format!("{PRESS}\n{{\"action\":\"press\",\"args\":[\"l1\",\"l0\"]}}");
+            for backend in [Backend::MachineCode, Backend::Vm] {
+                let (r, full) = compare(&p, &trace, backend);
+                assert!(matches!(r.outcome, Outcome::Matches { .. }));
+                assert_eq!(r.generated, 3);
+                assert_eq!(full, 1 + 2 * (n * n) as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_arguments_and_hidden_steps_still_enumerate() {
+        let p = load(&lamps(3), "log");
+        let mut hidden = p.clone();
+        let press = action(&hidden, "State::press");
+        hidden.model.hidden.push(press);
+        for backend in [Backend::MachineCode, Backend::Vm] {
+            let partial = PRESS.replace("\"l1\"", "null");
+            let (r, full) = compare(&p, &partial, backend);
+            assert_eq!((r.generated, full, r.most), (10, 10, 3));
+            let (r, full) = compare(&hidden, PRESS, backend);
+            assert_eq!(r.generated, full);
+            assert!(full > 10);
+
+            let bad = format!(
+                "{PRESS}\n{{\"action\":\"press\",\"args\":[\"l0\",\"l1\"],\"state\":{{\"on\":{{\"l0\":true}}}}}}"
+            );
+            let (r, _) = compare(&p, &bad, backend);
+            assert!(matches!(r.outcome, Outcome::Diverges { at: 2, .. }));
+        }
+    }
+
+    #[test]
+    fn unchecked_argument_tuples_must_not_hide_evaluation_errors() {
+        let other_action = lamps(3)
+            .replace(
+                "action next",
+                "action broken(self) -> State { require 1 / 0 > 0; self }
+                action next",
+            )
+            .replace(NEXT, &format!("any {{ {NEXT}, self.broken() }}"));
+        let other_argument = lamps(3)
+            .replace("Self { on:", "require 1 / (if a != FIRST { 0 } else { 1 }) > 0; Self { on:");
+        for src in [
+            lamps(3).replace("{l -> false for l: Lamp}", "{FIRST -> false}"),
+            lamps(100).replace("{l -> false for l: Lamp}", "{FIRST -> false}"),
+            other_argument,
+            other_action,
+        ] {
+            let p = load(&src, "log");
+            for backend in [Backend::MachineCode, Backend::Vm] {
+                let (r, full) = compare(&p, PRESS, backend);
+                assert_eq!(r.generated, full);
+                assert!(matches!(r.outcome, Outcome::Error { at: Some(1), .. }), "{r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn map_totality_is_checked_again_after_each_step() {
+        let src = lamps(3)
+            .replace("last: Option<Lamp>", "last: Option<Lamp>, sparse: Map<Lamp, Bool>")
+            .replace("last: None", "last: None, sparse: {FIRST -> false}")
+            .replace("on: self.on.update(a, !self.on[a]), last: Some(b)",
+                "on: self.sparse, sparse: self.sparse, last: if self.on[a] { None } else { Some(b) }");
+        let p = load(&src, "log");
+        let log = format!("{PRESS}\n{}", PRESS.lines().last().unwrap());
+        for backend in [Backend::MachineCode, Backend::Vm] {
+            let (r, full) = compare(&p, &log, backend);
+            assert!(matches!(r.outcome, Outcome::Error { at: Some(2), .. }), "{r:?}");
+            // Only the first press can skip the other eight calls.
+            assert_eq!(r.generated + 8, full);
+        }
+    }
+
+    #[test]
+    fn disabled_guards_and_out_of_range_arguments_still_diverge() {
+        let guarded = load(&lamps(3).replace("Self { on:", "require a == b; Self { on:"), "log");
+        let ranged = load(
+            "type Bit = 0..=1;
+             struct State { x: Int }
+             impl State {
+                 action init() -> State { State { x: 0 } }
+                 action mark(self, i: Bit) -> State { State { x: i } }
+                 action next(self) -> State { any i: Bit { self.mark(i) } }
+             }
+             model m { init = State::init; next = State::next; }",
+            "m",
+        );
+        for backend in [Backend::MachineCode, Backend::Vm] {
+            let (r, full) = compare(&guarded, PRESS, backend);
+            assert!(matches!(r.outcome, Outcome::Diverges { at: 1, .. }));
+            assert_eq!((r.generated, full), (1, 4));
+            let trace = Trace {
+                events: vec![
+                    open(1),
+                    Event {
+                        line: 2,
+                        state: Seen::Unknown,
+                        action: Some((
+                            action(&ranged, "State::mark"),
+                            vec![Seen::Is(Value::Int(2))],
+                        )),
+                    },
+                ],
+            };
+            let r = validate_on(&ranged, &trace, &Options::default(), backend);
+            assert!(matches!(r.outcome, Outcome::Diverges { at: 1, .. }), "{r:?}");
+            assert_eq!(r.generated, 3);
+        }
+    }
+
+    #[test]
+    fn boolean_arguments_keep_step_properties_on_the_selected_transition() {
+        let p = load(
+            "struct State { flag: Bool }
+             impl State {
+                 action init() -> State { State { flag: false } }
+                 action set_flag(self, x: Bool) -> State { State { flag: x } }
+                 action next(self) -> State { any x: Bool { self.set_flag(x) } }
+                 fn stays_on(self, next: State) -> Bool { !self.flag || next.flag }
+             }
+             model m { init = State::init; next = State::next; step_properties = [State::stays_on]; }",
+            "m",
+        );
+        let log = r#"{"state":{"flag":false}}
+{"action":"set_flag","args":[true]}
+{"action":"set_flag","args":[false]}"#;
+        for backend in [Backend::MachineCode, Backend::Vm] {
+            let (r, _) = compare(&p, log, backend);
+            assert!(matches!(r.outcome, Outcome::PropertyViolated { at: 2, .. }), "{r:?}");
+            assert_eq!(r.generated, 3);
+        }
+    }
+
+    #[test]
+    fn direct_calls_keep_safety_checks_and_require_the_actual_domain() {
+        let invariant = lamps(3)
+            .replace("action next", "fn safe(self) -> Bool { !self.on[FIRST] } action next")
+            .replace("next = State::next;", "next = State::next; invariants = [State::safe];");
+        let p = load(&invariant, "log");
+        for backend in [Backend::MachineCode, Backend::Vm] {
+            let (r, _) = compare(&p, PRESS, backend);
+            assert!(matches!(r.outcome, Outcome::InvariantViolated { at: 1, .. }));
+            for restricted in [
+                "any a: Lamp, b in {a} { self.press(a, b) }",
+                "any a: Lamp, b: Lamp { self.press(a, a) }",
+            ] {
+                let q = load(&lamps(3).replace(NEXT, restricted), "log");
+                let (r, full) = compare(&q, PRESS, backend);
+                assert_eq!(r.generated, full);
+                assert!(matches!(r.outcome, Outcome::Diverges { at: 1, .. }));
+            }
+        }
     }
 }

@@ -70,6 +70,7 @@ pub fn check(program: &Program, options: &Options, mode: Mode) -> Result<Run, St
         || !options.rewrites
         || options.max_distinct.is_some()
         || options.max_generated.is_some()
+        || options.max_duration.is_some()
         || options.progress
         || Backend::default() != Backend::MachineCode
         // RFD0028 counts skipped successors too. Full enumeration preserves

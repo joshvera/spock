@@ -1,16 +1,16 @@
-# RFD0027 - Temporal Quantification (`\EE`, `\AA`) and While-Plus (`-+->` / `guarantees`)
+# RFD0027 - Temporal Quantification (`\EE`, `\AA`) and Prefix Guarantees
 
 - Feature Name: `temporal-exists-and-guarantees`
 - Status: Draft
 - Target Version: v0.20.0
 - Start Date: 2026-12-22
-- Updated: 2026-12-22
+- Updated: 2026-12-27
 
 ## Summary
 
-Spock adds TLA+'s two remaining behavioral temporal combinators over finite typed domains:
+Spock supports two forms of behavioral reasoning over finite typed domains.
 
-1. **While-plus (`guarantees(F, G)`, TLA+'s `F -+-> G`)**: Abadi and Lamport's
+1. **Prefix guarantees (`guarantees(F, G)`)** implement the
    safety-closure assume-guarantee operator — `G` must hold at least one step longer than
    `F` along every finite prefix, enabling sound compositional verification without
    circularity.
@@ -19,8 +19,9 @@ Spock adds TLA+'s two remaining behavioral temporal combinators over finite type
    finite typed hidden variable `x: T` (modulo stuttering), together with first-class
    refinement sugar `refines = [abs::main via State::as_abs hiding x: T]`.
 
-Unlike TLC — which rejects `-+->`, `\EE`, and `\AA` outright — Spock checks both
-operators **exactly**:
+The design targets exact checking over finite domains. For `guarantees`, exactness
+requires deciding whether a prefix has a typed continuation for each operand.
+The two phases below describe the intended reductions.
 
 - **Phase 1 (safety + universal liveness, CPU + VM + SMT):**
   - Safety `guarantees(F, G)` compiles to a **1-bit deterministic `env_ok` monitor** in
@@ -40,9 +41,10 @@ operators **exactly**:
   - Liveness inside `exists_var x: T { F }` via NBA projection and weak/general Büchi
     complementation.
 
-The core semantics and soundness/completeness theorems are mechanized with zero `sorry`
-in [`formal/TypedTLA/TypedTLA/TemporalOps.lean`](../../formal/TypedTLA/TypedTLA/TemporalOps.lean)
-and axiom-audited in [`formal/TypedTLA/TypedTLA.lean`](../../formal/TypedTLA/TypedTLA.lean).
+[TemporalOps.lean](../../formal/TypedTLA/TypedTLA/TemporalOps.lean) proves the semantic
+reductions under explicit assumptions on the recognizers and their domains. The
+[proof scope](../../formal/TypedTLA/PROOF_SCOPE.md) describes the remaining implementation
+obligations. [Audit.lean](../../formal/TypedTLA/Audit.lean) checks declaration dependencies.
 
 ## Motivation
 
@@ -54,7 +56,7 @@ compositional theory:
    holds vacuously when both components violate their contracts on the very first step.
    Abadi and Lamport (*Conjoining Specifications*, TOPLAS 1995) introduced `E -+-> M`
    ("`M` holds at least one step longer than `E`") specifically so circular composition is
-   sound: `(E -+-> M) && (M -+-> E) ==> C(E) && C(M)`. Without `guarantees`, users cannot
+   sound. For satisfiable operands, mutual prefix guarantees imply `C(E) && C(M)`. Without `guarantees`, users cannot
    state or verify open-system contracts between interacting Spock specs or actors
    (RFD0026).
 2. **Hiding and auxiliary variables (`\EE` / `\AA`):** RFD0005 checks refinement
@@ -73,13 +75,14 @@ Spock's existing `exists x: T { F }` and `all x: T { F }` in temporal formulas a
 time-invariant constant across the entire behavior. They cannot express a variable whose
 value evolves from state to state.
 
-## Exact TLA+ Semantics and Formal Contract
+## Spock semantics and the TLA+ contract
 
-All definitions and theorems below are mechanized in
-[`TemporalOps.lean`](../../formal/TypedTLA/TypedTLA/TemporalOps.lean) over infinite
-behaviors `σ : Behavior S := Nat → S` and finite typed domains `[Fintype T]`.
+[`TemporalOps.lean`](../../formal/TypedTLA/TypedTLA/TemporalOps.lean) defines the
+operators on infinite behaviors `σ : Behavior S := Nat → S`. Some reductions require
+finite typed domains `[Fintype T]`. The [proof scope](../../formal/TypedTLA/PROOF_SCOPE.md)
+lists the assumptions and the remaining implementation obligations.
 
-### Finite prefixes, safety closure, and `guarantees` (`-+->`)
+### Finite prefixes, safety closure, and `guarantees`
 
 Let `PrefixAgree σ τ n` hold when `∀ i < n, σ i = τ i` (so `n = 0` is the empty prefix
 `⟨⟩`, `n = 1` is the initial-state prefix `⟨σ 0⟩`, and `n = k + 1` is `⟨σ 0, ..., σ k⟩`).
@@ -90,28 +93,51 @@ For any behavior property `P : Behavior S → Prop`:
 - **Safety closure `C(P)`:**
   `SafetyClosure P σ  ≜  ∀ n : Nat, PrefExt P σ n`.
   `P` is a **safety property** (`IsSafety P`) iff `∀ σ, SafetyClosure P σ → P σ`.
-- **While-plus (`F -+-> G`):**
+- **Spock prefix condition**
   ```text
   Guarantees F G σ  ≜  ∀ n : Nat, PrefExt F σ n → PrefExt G σ (n + 1)
   ```
 
-Key semantic properties proved in `TemporalOps.lean`:
+The observed prefix and its extensions have different constraints. The observed
+`σ` must be a model behavior satisfying the declared fairness clauses. Suppose an
+acknowledgement stays enabled after the system parks, but no step can ever take it.
+Under weak fairness for that action, a violation reachable only through parking
+cannot occur on any fair behavior. The monitor can skip the parked state. It
+must still check a violation on another branch that admits a fair continuation.
+
+The `τ` in each `PrefExt` ranges over **all typed behaviors**. It may leave the
+model immediately after the shared prefix. Restricting these witnesses to the
+reachable graph would incorrectly rule out an otherwise legal extension.
+
+The following properties are proved in `TemporalOps.lean`.
 
 | Theorem | Statement |
 |---|---|
+| `fair_prefix_iff` | Under shift-invariant fairness, a legal nonempty prefix from the start state belongs to a fair behavior iff its last state admits a fair continuation |
+| `guarantees_on_fair_paths_iff` | Checking these prefixes suffices for `guarantees` on every fair model behavior, including the first test with an empty environment prefix |
 | `safetyClosure_idempotent` | `C(C(P)) ≡ C(P)` |
-| `guarantees_isSafety` | `IsSafety (Guarantees F G)` — `F -+-> G` is **always** a safety property, even when `F` or `G` contains liveness |
-| `guarantees_eq_closures` | `F -+-> G ≡ C(F) -+-> C(G)` — depends solely on the safety closures |
-| `guarantees_implies_closure_imp` | `(F -+-> G) → (C(F) → C(G))` |
-| `guarantees_composition` | **Abadi–Lamport Composition Theorem:** if `F` and `G` are satisfiable, `(F -+-> G) ∧ (G -+-> F) → C(F) ∧ C(G)` |
-| `guarantees_stutter_invariant` | If `F` and `G` are stuttering-invariant, `F -+-> G` is stuttering-invariant |
-| `guarantees_strict_vs_imp_witness` | Separating witness where `F ⇒ G` holds vacuously (simultaneous violation on step `0 → 1`) while `F -+-> G` is violated |
+| `guarantees_isSafety` | `IsSafety (Guarantees F G)` — `Guarantees F G` is **always** a safety property, even when `F` or `G` contains liveness |
+| `guarantees_eq_closures` | `Guarantees F G ≡ Guarantees C(F) C(G)` — depends solely on the safety closures |
+| `guarantees_implies_closure_imp` | `(Guarantees F G) → (C(F) → C(G))` |
+| `guarantees_composition` | **Abadi–Lamport Composition Theorem:** if `F` and `G` are satisfiable, `(Guarantees F G) ∧ (Guarantees G F) → C(F) ∧ C(G)` |
+| `guarantees_stutter_invariant` | If `F` and `G` are stuttering-invariant, `Guarantees F G` is stuttering-invariant |
+| `guarantees_strict_vs_imp_witness` | Separating witness where `F ⇒ G` holds vacuously (simultaneous violation on step `0 → 1`) while `Guarantees F G` is violated |
 
-Note on liveness assume-guarantee: because `F -+-> G` constrains only safety closures,
-a full assume-guarantee contract with liveness in TLA+ is written
-`guarantees(F, G) && (F ==> G)` (Abadi & Lamport 1995, Theorem 1). Spock evaluates the
-first conjunct with the `guarantees` checker and the second conjunct with the existing
-`live.rs` checker.
+[Specifying Systems §16.2.4, p. 316](https://lamport.azurewebsites.net/tla/book-21-07-04.pdf#page=334)
+defines TLA+ `F -+-> G` with **two** obligations. The Spock expression on the same
+domain is `guarantees(F, G) && (F ==> G)`. The second conjunct concerns the actual
+infinite behavior. Suppose a bit stays false forever. Every finite prefix allows a
+future true bit, so `guarantees(true, eventually(bit))` holds, but full while-plus
+fails. When G is a safety property, the prefix test already implies the second conjunct.
+[TemporalContracts.lean](../../formal/TypedTLA/TypedTLA/TemporalContracts.lean)
+proves the decomposition, the safety shortcut and this separating example.
+
+There is also a source distinction at length zero. In the book and in Spock,
+`PrefExt F σ 0` requires a witness for F. In
+[Conjoining Specifications §3.5 and Appendix A](https://lamport.azurewebsites.net/pubs/abadi-conjoining.pdf#page=32)
+the empty sequence satisfies every formula. For an impossible assumption and
+impossible guarantee, Spock and the book therefore pass while the paper's
+convention fails. Claims below use the book's prefix definition over typed states.
 
 ### Temporal quantification (`\EE x: T . F` and `\AA x: T . F`)
 
@@ -280,7 +306,7 @@ Three variants are added to `Temporal` in `crates/spock_ir/src/lib.rs`:
 pub enum Temporal {
     // ... existing variants ...
 
-    /// Abadi–Lamport while-plus `F -+-> G`: `rhs` holds at least one step longer than
+    /// Prefix condition for while-plus: `rhs` holds at least one step longer than
     /// `lhs` along every finite prefix.
     Guarantees(Box<Temporal>, Box<Temporal>),
 
@@ -366,10 +392,10 @@ and `rhs` decompose into canonical safety specifications `SafetySpec(Init, Step)
 Backed by `safety_guarantees_iff_monitor` and `envOk_stutter_step` in `TemporalOps.lean`:
 
 1. **Environment initial satisfiability check (`∃ s, InitE(s)`):**
-   - Remember `PrefExt E σ 0 ↔ ∃ s₀, InitE s₀` (over the state type, or over reachable
-     initial states when `InitE` is syntactically satisfiable).
-   - If `InitE` simplifies to `false` (unsatisfiable), `false -+-> G` holds vacuously for
-     every behavior; skip monitoring.
+   - `PrefExt E σ 0 ↔ ∃ s₀, InitE s₀` over the entire state type.
+   - An impossible environment discharges the logical implication. A partial predicate
+     must still preserve the evaluation order of demanded terms on fair initial states.
+     For example, `false && fault` masks a fault while `fault && false` reports it.
    - Otherwise, check whether at least one state satisfies `InitE` (if `InitE` holds on any
      initial state of the model, it is immediately witnessed satisfiable; if no model
      initial state satisfies `InitE`, run a 1-step check / note `InitE` satisfiability
@@ -382,6 +408,10 @@ Backed by `safety_guarantees_iff_monitor` and `envOk_stutter_step` in `TemporalO
      always satisfies `[StepM]_s`, BFS requires **no synthetic stutter edges** (unlike
      `previously` in RFD0012).
 3. **BFS transitions:**
+   - With model fairness, compute the [fair continuation set](RFD0012-branching-and-bounded-properties.md#can-the-run-continue-fairly-after-it-reaches-the-target)
+     once on the visible graph. Skip initial states and step destinations outside this
+     set before testing the monitor. In a hidden-variable product, use the visible
+     state for this test. Apply the same filter to Phase 2.
    - **Initial state `s₀`:**
      - If `InitE` is satisfiable and `!InitM(s₀)`, immediately report `TemporalViolated`
        with 1-state trace `[s₀]`.
@@ -534,8 +564,9 @@ Backed by `forallVar_iff_product` in `TemporalOps.lean`:
   `leads_to`, `always(eventually(..))`) inside `forall_var x: T { F }` run directly on
   `M_prod` using the existing safety search and `crates/spock_engine/src/live.rs` GPVW Büchi
   engine!
-- **Counterexample presentation:** traces and lassos on `M_prod` display both the visible
-  `State` and the adversarial hidden-variable assignment `x = <val>` at each step.
+- **Counterexample presentation.** The current CLI projects the trace onto visible
+  `State` values. Hidden assignments are absent, so independent replay can establish
+  existence of a compatible lift but cannot recover the specific hidden choices.
 - **SMT (`spock_smt`):** for safety `forall_var x: T { F }`, Skolemizing the outer universal
   quantifier simply adds a free SMT variable `x_t : T` at each BMC step `t` — zero
   bitvector blowup, supporting arbitrary finite `T` directly in BMC and k-induction!
@@ -544,9 +575,62 @@ Backed by `forallVar_iff_product` in `TemporalOps.lean`:
 
 ### 1. Arbitrary LTL `guarantees(F, G)`
 
-By `guarantees_eq_closures` in `TemporalOps.lean`, `F -+-> G ≡ C(F) -+-> C(G)` for **all**
+By `guarantees_eq_closures` in `TemporalOps.lean`, `Guarantees F G ≡ Guarantees C(F) C(G)` for **all**
 LTL formulas `F` and `G` (including `eventually`, `leads_to`, nested `always`, and step
-predicates). Phase 2 constructs exact finite-prefix automata for `C(F)` and `C(G)`:
+predicates). The following construction needs exact finite-prefix automata for
+`C(F)` and `C(G)`.
+
+For step predicates, two individually realizable edges need a common intermediate
+valuation. For example, a step ending at `x = 1` cannot be followed by one that
+requires `x = 0` at its start. Retain that endpoint, including hidden variables,
+when computing live states. This is the product used in
+`StepNBA.withValuation_prefix_iff`. The same obligation applies to the first step
+after a nonempty prefix.
+
+The [explicit checker](../../crates/spock_engine/src/temporal_ext/guarantees.rs)
+uses truth tables over small finite domains. A potentially partial scalar
+predicate earns a table only if evaluation succeeds on every required row.
+Step tables skip identical endpoint pairs, which use the stutter rule.
+The checker bounds the dense product at 2²² potential edges.
+
+For state-only guards, all literals on one letter must agree on a single
+valuation. Signed interval constraints handle integer comparisons, Boolean
+fields, exclusions and orders between fields. A field can also be tested
+against literal bounds and exclusions on its signed remainder by one positive
+literal divisor. Search the negative and nonnegative parts separately, jumping
+to the next permitted remainder and skipping excluded dividends. A second
+divisor or an order relating that dividend to a different field can require
+a finite truth table. Feasibility of each test alone does not prove joint
+feasibility.
+
+For steps on larger scalar domains, partition each field using the cuts from
+both endpoints. Store one row per tuple of intervals and hidden assignment.
+On an observed prefix, evaluate the original predicates on concrete states.
+For the unrestricted suffix, a self-edge can represent either stuttering or
+a genuine change. Check these two possibilities separately for the entire
+label.
+
+On a change, a fixed field must keep its interval. A field required to
+change must enter a different interval or have at least two choices in its
+current one. Conflicting requirements on one field are impossible. When
+the rows agree, some nonfixed field must have a second choice. An unread
+field that can vary also suffices. From any concrete source in the row,
+the next value of each field can be chosen independently. This preserves
+the shared endpoint of consecutive steps. It requires step truth to depend
+only on the endpoint intervals and on which fields changed. For example,
+it supports `x' != x`, while `x' > x` needs more information. See
+`StepNBA.row_nonstutter_iff` and `StepNBA.row_live_iff` in the
+[Lean development](../../formal/TypedTLA/TypedTLA/TemporalOps.lean).
+
+If a continuation remains unresolved, relaxed control liveness supplies
+only an upper bound. An accepting suffix that stutters at the last observed
+valuation can supply a lower bound using already evaluated predicates.
+A pass requires every possible F prefix to have a witnessed G extension.
+A failure requires a witnessed F prefix with no possible G extension.
+Search continues past unresolved prefixes to find a decisive violation.
+If a verdict still depends on one of them, the checker reports
+`guarantees` as inconclusive and leaves the property unchecked.
+The exact construction below applies when the bounds coincide.
 
 1. **GPVW Büchi construction:** build generalized Büchi automata `A_F` and `A_G` for `F`
    and `G` using `crates/spock_engine/src/live/`'s existing tableau builder.
@@ -629,7 +713,9 @@ L(M, Fair_M)  ∩  compl( π_S( L(A_F) ) )  =  ∅
    - Track temporal variables in scope so primed occurrences `x'` inside action predicates
      lower to `after(x)` rather than `next.x`.
 4. **`emit.rs`:**
-   - Emit `InfixOp::Guarantees(f, g)` as `guarantees(f, g)`.
+   - Preserve both clauses of `f -+-> g` on import. For a recognized safety consequent,
+     emit just `guarantees(f, g)`. Otherwise also emit `f ==> g` as a conjunct.
+     Source and target predicates and their continuation domains must agree.
    - Emit `TemporalQuant { Exists, .. }` as `exists_var x: T { .. }` and
      `TemporalQuant { Forall, .. }` as `forall_var x: T { .. }`.
    - Recognize the common refinement pattern `\EE h : H!Spec` where `H` is an `INSTANCE`
@@ -638,7 +724,8 @@ L(M, Fair_M)  ∩  compl( π_S( L(A_F) ) )  =  ∅
 
 ### TLA+ Export (`crates/spock_migrate/src/export/tla.rs`)
 
-- `guarantees(F, G)` exports to `(F) -+-> (G)`.
+- `guarantees(F, G)` exports to `(F) -+-> (G)`. The exporter warns when it cannot
+  establish that G is safety, since TLA+ can then strengthen the contract.
 - `exists_var x: T { F }` exports to `\EE x : (x \in T /\ [](x' \in T) /\ F)` (preserving
   Spock's finite type constraint in untyped TLA+).
 - `forall_var x: T { F }` exports to `\AA x : (x \in T /\ [](x' \in T) => F)`.
@@ -715,8 +802,8 @@ Run all tests on both native machine code and `SPOCK_VM=1`, with 1 and 4 workers
   - Passes when `M` survives one step past `E`'s failure (even if `M` fails on the next step).
   - Fails on simultaneous `E` and `M` violation (`guarantees_strict_vs_imp_witness` litmus).
   - Fails at depth 0 when `InitE` is satisfiable and `InitM(s₀)` fails even though `InitE(s₀)` is false.
-  - Passes vacuously when `InitE` is unsatisfiable (`false -+-> G`).
-  - Mutual assume-guarantee composition pair (`E -+-> M` and `M -+-> E`).
+  - Passes vacuously when `InitE` is unsatisfiable (`guarantees(false, G)`).
+  - Mutual assume-guarantee composition pair (`guarantees(E, M)` and `guarantees(M, E)`).
   - Stuttering invariance (explicit self-loops do not alter verdict or trace).
 - **`exists_var` suite:**
   - History-variable refinement (e.g., `LockHS` / consensus witness without modifying `State`).

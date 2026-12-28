@@ -25,6 +25,9 @@ pub struct Options {
     pub max_distinct: Option<u64>,
     /// Stop with an error once this many states are generated (issue #29).
     pub max_generated: Option<u64>,
+    /// Cooperative wall-time budget per explicit search, including compilation.
+    /// Polled during initialization and BFS, never a hard process deadline.
+    pub max_duration: Option<Duration>,
     /// Stop cleanly with `"Out of available memory"` if this process's physical footprint
     /// exceeds this many bytes (in addition to the automatic host available-RAM safety floor).
     pub max_memory_bytes: Option<u64>,
@@ -61,6 +64,7 @@ impl Default for Options {
             progress: false,
             max_distinct: None,
             max_generated: None,
+            max_duration: None,
             max_memory_bytes: None,
             coi: true,
             por: true,

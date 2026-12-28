@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["model-checking", "tla", "formal-methods", "verification", "wasm"]
 categories = ["development-tools", "wasm"]
-# The module ships as a package for JavaScript, not as a crate.
+# Build the JS package locally from the matching tag. See README.md.
 publish = false
 
 [lib]
@@ -22,6 +22,7 @@ spock_engine = { workspace = true }
 spock_ir = { workspace = true }
 spock_lint = { workspace = true }
 spock_report = { workspace = true }
+spock_smt = { workspace = true }
 spock_syntax = { workspace = true }
 spock_types = { workspace = true }
 wasm-bindgen = { workspace = true }

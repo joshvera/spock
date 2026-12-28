@@ -1,0 +1,15 @@
+fn majority<T>(members: Set<T>) -> Int {
+    members.len() / 2 + 1
+}
+
+fn quorum<T>(members: Set<T>, votes: Set<T>) -> Bool {
+    (members & votes).len() >= majority(members)
+}
+
+fn count<T>(members: Set<T>, votes: Set<T>) -> Int {
+    (members & votes).len()
+}
+
+fn at_least<T>(votes: Set<T>, k: Int) -> Bool {
+    votes.len() >= k
+}

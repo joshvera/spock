@@ -76,44 +76,33 @@ pub(crate) fn tarjan_static(n: usize, next: &[Vec<u32>]) -> Vec<Vec<u32>> {
 ///
 /// Used both for safety closure `C(F)` (Phase 2 `guarantees`) and dead-state pruning.
 pub(crate) fn live_states(automaton: &Automaton) -> Vec<bool> {
-    let n = automaton.labels.len();
+    live_product_states(&automaton.next, &automaton.accepting, 1)
+}
+
+/// A block of `width` consecutive valuations has one control state's
+/// acceptance flags. The ordinary graph is the special case of width 1.
+pub(super) fn live_product_states(
+    next: &[Vec<u32>],
+    accepting: &[Vec<bool>],
+    width: usize,
+) -> Vec<bool> {
+    let n = next.len();
     if n == 0 {
         return Vec::new();
     }
-    let sccs = tarjan_static(n, &automaton.next);
     let mut live = vec![false; n];
-    let mut queue = VecDeque::new();
-
-    for scc in &sccs {
+    // Tarjan emits sinks first. Each outgoing edge to another component
+    // already has its final liveness bit, so no reverse graph is needed.
+    for scc in tarjan_static(n, next) {
         let has_cycle = match scc.as_slice() {
-            [q] => automaton.next[*q as usize].contains(q),
+            [q] => next[*q as usize].contains(q),
             _ => true,
         };
-        if !has_cycle {
-            continue;
-        }
-        let all_acc = automaton.accepting.iter().all(|set| scc.iter().any(|&q| set[q as usize]));
-        if all_acc {
-            for &q in scc {
-                if !live[q as usize] {
-                    live[q as usize] = true;
-                    queue.push_back(q);
-                }
-            }
-        }
-    }
-
-    let mut rev: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for (u, succs) in automaton.next.iter().enumerate() {
-        for &v in succs {
-            rev[v as usize].push(u as u32);
-        }
-    }
-    while let Some(v) = queue.pop_front() {
-        for &u in &rev[v as usize] {
-            if !live[u as usize] {
-                live[u as usize] = true;
-                queue.push_back(u);
+        let accepts =
+            has_cycle && accepting.iter().all(|set| scc.iter().any(|&q| set[q as usize / width]));
+        if accepts || scc.iter().any(|&q| next[q as usize].iter().any(|&v| live[v as usize])) {
+            for q in scc {
+                live[q as usize] = true;
             }
         }
     }
@@ -551,8 +540,8 @@ impl Marks {
     }
 }
 
-/// Runs Tarjan SCC + Emerson–Lei fairness search on `sys`, returning the shortest visible-state
-/// lasso `(states, back_to)` of an accepting fair cycle, if one exists.
+/// Return a lasso with a shortest product prefix to an accepting fair SCC.
+/// Project out hidden moves when reporting its visible states.
 pub(crate) fn find_fair_lasso<S: FairSystem>(
     sys: &mut S,
 ) -> Result<Option<(Vec<u32>, usize)>, Error> {
@@ -564,18 +553,13 @@ pub(crate) fn find_fair_lasso<S: FairSystem>(
     let mut candidates: Vec<Vec<u32>> = Vec::new();
     for &root in &roots {
         if marks.get(root).is_none() {
-            tarjan_on_fly(sys, root, None, &mut marks, &mut |sys, scc| {
-                if scc_accepting(sys, &scc) {
-                    candidates.push(scc);
-                }
-                Ok(false)
-            })?;
+            tarjan_on_fly(sys, root, None, &mut marks, &mut candidates)?;
         }
     }
     let mut fair_sccs: Vec<Vec<u32>> = Vec::new();
-    for scc in candidates {
-        if let Some(fair_scc) = fair_component(sys, scc)? {
-            fair_sccs.push(fair_scc);
+    while let Some(scc) = candidates.pop() {
+        if fair_component(sys, &scc, &mut candidates)? {
+            fair_sccs.push(scc);
         }
     }
     if fair_sccs.is_empty() {
@@ -591,7 +575,7 @@ pub(crate) fn find_fair_lasso<S: FairSystem>(
     let prefix_to_nearest = bfs_path(sys, &roots, |n| owner.contains_key(&n));
     let target_k = owner[prefix_to_nearest.last().expect("reachable")];
     let component = &fair_sccs[target_k];
-    Ok(Some(extract_lasso(sys, &roots, component)))
+    Ok(Some(extract_lasso(sys, &prefix_to_nearest, component)))
 }
 
 fn scc_accepting<S: FairSystem>(sys: &S, component: &[u32]) -> bool {
@@ -605,15 +589,15 @@ fn scc_accepting<S: FairSystem>(sys: &S, component: &[u32]) -> bool {
     (0..sys.num_accepting_sets()).all(|set| component.iter().any(|&n| sys.is_accepting(set, n)))
 }
 
-type SccVisitor<'a, S> = &'a mut dyn FnMut(&mut S, Vec<u32>) -> Result<bool, Error>;
-
+/// Push every cyclic SCC that meets the Büchi obligations. This test must
+/// be repeated after strong fairness splits a component.
 fn tarjan_on_fly<S: FairSystem>(
     sys: &mut S,
     root: u32,
     within: Option<&[u32]>,
     marks: &mut Marks,
-    emit: SccVisitor<'_, S>,
-) -> Result<bool, Error> {
+    candidates: &mut Vec<Vec<u32>>,
+) -> Result<(), Error> {
     let inside = |m: u32| within.is_none_or(|w| w.binary_search(&m).is_ok());
     let mut stack: Vec<u32> = Vec::new();
     let mut calls: Vec<(u32, usize)> = Vec::new();
@@ -657,67 +641,53 @@ fn tarjan_on_fly<S: FairSystem>(
                     }
                 }
                 component.sort_unstable();
-                if emit(sys, component)? {
-                    return Ok(true);
+                if scc_accepting(sys, &component) {
+                    candidates.push(component);
                 }
             }
         }
     }
-    Ok(false)
+    Ok(())
 }
 
+/// A strong fairness violation may leave several accepting SCCs. Keep
+/// every one for the prefix search since Tarjan order is unrelated to distance.
 fn fair_component<S: FairSystem>(
     sys: &mut S,
-    component: Vec<u32>,
-) -> Result<Option<Vec<u32>>, Error> {
-    if !scc_accepting(sys, &component) {
-        return Ok(None);
-    }
-    let mut steps: Vec<(u32, u32, u32)> = Vec::new();
-    for &n in &component {
-        for &(m, e) in sys.successors(n) {
-            if component.binary_search(&m).is_ok() {
-                steps.push((n, m, e));
-            }
-        }
-    }
-    if steps.is_empty() {
-        return Ok(None);
-    }
+    component: &[u32],
+    candidates: &mut Vec<Vec<u32>>,
+) -> Result<bool, Error> {
     for f in 0..sys.num_fair() {
-        let taken = steps.iter().any(|&(n, _, e)| sys.fair_taken(f, n, e));
-        if taken {
+        let strong = sys.fair_is_strong(f);
+        let needs_step = if strong {
+            component.iter().any(|&n| sys.fair_enabled(f, n))
+        } else {
+            component.iter().all(|&n| sys.fair_enabled(f, n))
+        };
+        if !needs_step {
             continue;
         }
-        let any_enabled = component.iter().any(|&n| sys.fair_enabled(f, n));
-        if !any_enabled {
+        // Stop at the first witness without copying all internal edges.
+        if component.iter().any(|&n| {
+            sys.successors(n)
+                .iter()
+                .any(|&(m, e)| sys.fair_taken(f, n, e) && component.binary_search(&m).is_ok())
+        }) {
             continue;
         }
-        if !sys.fair_is_strong(f) {
-            // Weak fairness: needs at least one disabled state in the SCC.
-            if component.iter().any(|&n| !sys.fair_enabled(f, n)) {
-                continue;
-            }
-            return Ok(None);
-        }
-        // Strong fairness (Emerson–Lei): remove all enabled states and recurse on inner SCCs.
-        let rest: Vec<u32> =
-            component.iter().copied().filter(|&n| !sys.fair_enabled(f, n)).collect();
-        let mut marks = Marks::sparse();
-        let mut found = None;
-        for &root in &rest {
-            if marks.get(root).is_none()
-                && tarjan_on_fly(sys, root, Some(&rest), &mut marks, &mut |sys, inner| {
-                    found = fair_component(sys, inner)?;
-                    Ok(found.is_some())
-                })?
-            {
-                break;
+        if strong {
+            let rest: Vec<u32> =
+                component.iter().copied().filter(|&n| !sys.fair_enabled(f, n)).collect();
+            let mut marks = Marks::sparse();
+            for &root in &rest {
+                if marks.get(root).is_none() {
+                    tarjan_on_fly(sys, root, Some(&rest), &mut marks, candidates)?;
+                }
             }
         }
-        return Ok(found);
+        return Ok(false);
     }
-    Ok(Some(component))
+    Ok(true)
 }
 
 fn bfs_path<S: FairSystem>(sys: &S, roots: &[u32], goal: impl Fn(u32) -> bool) -> Vec<u32> {
@@ -789,8 +759,7 @@ fn walk_to_edge<S: FairSystem>(
     unreachable!("target edge exists in fair SCC")
 }
 
-fn extract_lasso<S: FairSystem>(sys: &S, roots: &[u32], component: &[u32]) -> (Vec<u32>, usize) {
-    let prefix = bfs_path(sys, roots, |n| component.binary_search(&n).is_ok());
+fn extract_lasso<S: FairSystem>(sys: &S, prefix: &[u32], component: &[u32]) -> (Vec<u32>, usize) {
     let entry = *prefix.last().expect("entry");
     let mut cycle_nodes = vec![entry];
     let mut cycle_edges: Vec<(u32, u32, u32)> = Vec::new();
@@ -859,7 +828,7 @@ fn extract_lasso<S: FairSystem>(sys: &S, roots: &[u32], component: &[u32]) -> (V
     }
 
     let mut states: Vec<u32> = Vec::new();
-    for &n in &prefix {
+    for &n in prefix {
         let s = sys.visible_state(n);
         if states.last() != Some(&s) {
             states.push(s);
@@ -876,4 +845,25 @@ fn extract_lasso<S: FairSystem>(sys: &S, roots: &[u32], component: &[u32]) -> (V
         states.pop();
     }
     shortest(&mut states, back_to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::live_product_states;
+
+    #[test]
+    fn live_controls_reach_a_cycle_meeting_every_obligation() {
+        // 0 and 1 reach the accepting SCC {2,4}. State 3 only reaches
+        // a rejecting self-loop, and 6 is a sink without a loop.
+        let next = vec![vec![1], vec![2], vec![4], vec![5], vec![2], vec![5], vec![], vec![6]];
+        let sets = vec![vec![false, true, false, true], vec![false, false, true, true]];
+        assert_eq!(
+            live_product_states(&next, &sets, 2),
+            [true, true, true, false, true, false, false, false]
+        );
+        assert_eq!(
+            live_product_states(&next, &[], 2),
+            [true, true, true, true, true, true, false, false]
+        );
+    }
 }

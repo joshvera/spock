@@ -30,12 +30,15 @@ import TypedTLA.CoverageTransforms
 import TypedTLA.GpuLowering
 import TypedTLA.TypeDirectedOpts
 import TypedTLA.TemporalOps
+import TypedTLA.TemporalContracts
+import TypedTLA.TemporalAdequacy
+import TypedTLA.LiveProjection
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
 
-Root verification module importing all formal results of Typed TLA and auditing
-axiom usage across every main theorem to confirm zero `sorryAx` and zero custom axioms.
+Root module importing the formal results of Typed TLA. The queries below show
+the dependencies of selected results. `Audit.lean` checks every declaration.
 -/
 
 -- Axiom audit (checked during `lake build`)
@@ -43,6 +46,8 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.chooseMin_ext
 #print axioms TypedTLA.forall_order_indep
 #print axioms TypedTLA.type_soundness
+#print axioms TypedTLA.canonSet_strict
+#print axioms TypedTLA.canonSet_eq_iff
 #print axioms TypedTLA.comprehension_filter_counterexample
 #print axioms TypedTLA.short_circuit_choose_example
 #print axioms TypedTLA.tdiv_neg_example
@@ -56,12 +61,15 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.strongFair_iff_formula
 #print axioms TypedTLA.wd_adequacy
 #print axioms TypedTLA.wd_inv_sound
+#print axioms TypedTLA.reachable_wd_induction
 #print axioms TypedTLA.two_stage_strengthening_sound
 #print axioms TypedTLA.total_map_interval_discharge_sound
 #print axioms TypedTLA.math_int_refines_i64
 #print axioms TypedTLA.frontier_sound_and_complete
 #print axioms TypedTLA.frontier_empty_monotone
 #print axioms TypedTLA.unenabled_label_cannot_step
+#print axioms TypedTLA.frontier_forget_labels
+#print axioms TypedTLA.trace_strict_label_witness
 -- v0.13: Fixed points, Branching-time (CTL), Past-time, and Bounded `within(k)`
 #print axioms TypedTLA.iterate_stabilizes
 #print axioms TypedTLA.lfp_fixed
@@ -147,6 +155,7 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.injectVariantExpr_hasType
 #print axioms TypedTLA.eval_injectVariantExpr
 #print axioms TypedTLA.eval_matchArmsExpr
+#print axioms TypedTLA.matchArmsExpr_hasType
 -- Cone-of-Influence (COI) dead-field projection & concrete trace replay
 #print axioms TypedTLA.coi_k_step_reach_iff
 #print axioms TypedTLA.coi_safety_sound_and_complete
@@ -222,6 +231,7 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 -- v0.16-v0.17: `#field` Ghost Fields & Non-Interference
 #print axioms TypedTLA.ghost_taint_expr_noninterf
 #print axioms TypedTLA.ghost_taint_check_sound
+#print axioms TypedTLA.ghost_taint_erasure_valid
 #print axioms TypedTLA.ghost_erasure_safety_iff
 #print axioms TypedTLA.ghost_erasure_deadlock_iff
 #print axioms TypedTLA.ghost_erasure_ltl_iff
@@ -235,6 +245,8 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.commit_rule_necessary_counterexample
 #print axioms TypedTLA.sroa_unflatten_flatten_eq
 #print axioms TypedTLA.sroa_flatten_unflatten_eq
+#print axioms TypedTLA.unflattenOne_matchesShape
+#print axioms TypedTLA.sroaStateIso
 #print axioms TypedTLA.sroa_k_step_reach_iff
 #print axioms TypedTLA.sroa_safety_deadlock_iff
 #print axioms TypedTLA.sroa_temporal_iff
@@ -255,6 +267,7 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.defunc_capture_preservation
 #print axioms TypedTLA.try_hoist_equiv_gen
 #print axioms TypedTLA.try_hoist_equiv
+#print axioms TypedTLA.try_div_truncates
 #print axioms TypedTLA.try_short_circuit_skips_rhs
 #print axioms TypedTLA.try_hygiene_no_capture
 -- v0.16-v0.17: RFD0016 Guard & Write Coverage Transforms
@@ -276,6 +289,7 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.writeGoal_blame_drop_preserves_remaining
 -- v0.18: GPU Lowering Soundness (Slush & Boulanger Lowering Rules)
 #print axioms TypedTLA.foldBinSC_sound
+#print axioms TypedTLA.foldBalancedBin_sound
 #print axioms TypedTLA.pairPass_eval_eq
 #print axioms TypedTLA.foldBinSC_or_right_true_counterexample
 #print axioms TypedTLA.foldBinSC_and_right_false_counterexample
@@ -331,20 +345,29 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.smallCtor1_roundtrip
 #print axioms TypedTLA.smallCtor1_injective
 #print axioms TypedTLA.smallCtor1_tag_exact
+#print axioms TypedTLA.smallCtor1_ne_emptySet
 #print axioms TypedTLA.packBitFields_roundtrip
 #print axioms TypedTLA.hybridSeenPack_injective
 #print axioms TypedTLA.symmetry_reach_equivariant
 #print axioms TypedTLA.symmetry_quotient_safety_iff
 #print axioms TypedTLA.symmetry_breaking_counterexample
--- v0.20: Temporal Quantification (`\EE`, `\AA`) & While-Plus (`-+->` / `guarantees`, RFD0027)
+-- v0.20: Temporal Quantification (`\EE`, `\AA`) & prefix guarantees (RFD0027)
 #print axioms TypedTLA.stutterEquiv_iff_canon_eq
 #print axioms TypedTLA.safetyClosure_extensive
 #print axioms TypedTLA.safetyClosure_idempotent
 #print axioms TypedTLA.guarantees_isSafety
 #print axioms TypedTLA.guarantees_eq_closures
 #print axioms TypedTLA.guarantees_implies_closure_imp
+#print axioms TypedTLA.fair_prefix_iff
+#print axioms TypedTLA.guarantees_on_fair_paths_iff
 #print axioms TypedTLA.guarantees_composition
 #print axioms TypedTLA.guarantees_stutter_invariant
+#print axioms TypedTLA.Guarantees.satisfiable
+#print axioms TypedTLA.guarantees_false_iff
+#print axioms TypedTLA.guarantees_eventually_state_iff
+#print axioms TypedTLA.guarantees_eventually_step_iff
+#print axioms TypedTLA.guarantees_eventually_equal_counterexample
+#print axioms TypedTLA.guarantees_one_way_counterexample
 #print axioms TypedTLA.safetySpec_with_inv_iff
 #print axioms TypedTLA.safetySpec_isSafety
 #print axioms TypedTLA.envOk_stutter_step
@@ -389,6 +412,9 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.guarantees_general_ltl_bfs_iff
 #print axioms TypedTLA.guarantees_implies_imp_of_safety
 #print axioms TypedTLA.guarantees_liveness_decomp_iff
+#print axioms TypedTLA.StepNBA.withValuation_accepts_iff
+#print axioms TypedTLA.StepNBA.withValuation_prefix_iff
+#print axioms TypedTLA.StepNBA.guarantees_iff
 #print axioms TypedTLA.stutterEquiv_common_refinement
 #print axioms TypedTLA.projNba_accepts_iff_stutterRefines_witness
 #print axioms TypedTLA.projNba_accepts_iff_exists_witness
@@ -401,3 +427,16 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.kv_ranking_complete_cyclic_scc
 #print axioms TypedTLA.kv_ranking_complete_nonAcc
 #print axioms TypedTLA.kv_ranking_complete
+
+-- Source contracts and witnesses that distinguish weaker semantics
+#print axioms TypedTLA.tlaWhilePlus_iff
+#print axioms TypedTLA.tlaWhilePlus_of_safety
+#print axioms TypedTLA.whilePlus_progress_counterexample
+#print axioms TypedTLA.vacuity_requires_definedness
+#print axioms TypedTLA.projected_fairness_counterexample
+#print axioms TypedTLA.guarantees_model_agreement_insufficient
+#print axioms TypedTLA.hidden_step_required
+#print axioms TypedTLA.StepTNBA.mixed_cycle_counterexample
+#print axioms TypedTLA.projected_weak_initial_bits
+#print axioms TypedTLA.LiveProjection.fast_path_iff
+#print axioms TypedTLA.LiveProjection.split_loops

@@ -161,19 +161,20 @@ pub fn run(args: LintArgs) -> ExitCode {
                 };
 
                 let is_negative_test = loaded.expect != Expect::Ok;
+                let static_only = unbounded || is_negative_test || !loaded.check;
                 let options = LintOptions {
-                    measure: if unbounded || is_negative_test { None } else { args.measure },
+                    measure: if static_only { None } else { args.measure },
                     max_distinct: args.max_distinct,
-                    no_search: args.no_search || unbounded || is_negative_test,
+                    no_search: args.no_search || static_only,
                     root: args.root.clone(),
                 };
                 let mut report =
                     spock_lint::lint(&case.spec, &case.source, &loaded.program, &options);
-                // Negative-test models (`expect = invariant(...)`, etc.) and unbounded
-                // proof-only models don't run explicit-state search for speed; symmetry
+                // Negative-test, trace-only and unbounded proof-only models
+                // don't run explicit-state search, so symmetry
                 // optimization suggestions are noise there, while soundness (`symmetry-choose`)
                 // and inert symmetry declarations remain useful.
-                if is_negative_test || unbounded {
+                if static_only {
                     report.lints.retain(|l| l.code != "symmetry-undeclared");
                 }
 
@@ -192,7 +193,9 @@ pub fn run(args: LintArgs) -> ExitCode {
 
                 if report.lints.is_empty() {
                     if !args.quiet {
-                        let tag = if unbounded {
+                        let tag = if !loaded.check {
+                            format!(" {}", pal.dim("(check = false, static only)"))
+                        } else if unbounded {
                             format!(" {}", pal.dim("(unbounded, static only)"))
                         } else if is_negative_test {
                             format!(" {}", pal.dim(&format!("(expect {})", loaded.expect)))

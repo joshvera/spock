@@ -1605,6 +1605,50 @@ pub fn blast_fp_binary(
     }
 }
 
+/// `((_ fp.to_sbv 64) RTZ a)` for Float16, Float32 and Float64. Values
+/// outside the defined domain have an unspecified but congruent result.
+pub fn blast_fp_to_i64(
+    a: &[Lit],
+    eb: u32,
+    sb: u32,
+    true_lit: Lit,
+    sink: &mut dyn BvSink,
+) -> Vec<Lit> {
+    let frac = &a[..sb as usize - 1];
+    let exp = &a[frac.len()..a.len() - 1];
+    let sign = a[a.len() - 1];
+    // Put the implicit one in bit 63, then shift right by 63 - exponent.
+    // For zeros, subnormals and magnitudes below one this shifts out every bit.
+    let top = BvBlaster::const_bits(
+        &BigInt::from_i128(i128::from(fp_bias(eb) + 63)),
+        eb.max(7),
+        true_lit,
+    );
+    let exponent = zext(exp, top.len(), true_lit);
+    let shift = bv_sub(&top, &exponent, true_lit, sink);
+    let mut significand = vec![true_lit.not(); 64 - sb as usize];
+    significand.extend_from_slice(frac);
+    significand.push(true_lit);
+    let (mag, _) = barrel_rshr_sticky(&significand, &shift, true_lit, sink);
+    let neg = bv_neg(&mag, true_lit, sink);
+    let result = mk_ite_vec(sign, &neg, &mag, true_lit, sink);
+
+    // Only -2^63 itself is defined at exponent 63. The all-ones
+    // exponent also needs to be excluded for Float16.
+    let finite = mk_and_all(exp, true_lit, sink).not();
+    let smaller = BvBlaster::blast_ult(&exponent, &top, true_lit, sink);
+    let boundary = BvBlaster::blast_eq(&exponent, &top, true_lit, sink);
+    let exact = mk_or_all(frac, true_lit, sink).not();
+    let min = mk_and_all(&[boundary, sign, exact], true_lit, sink);
+    let fits = BvBlaster::mk_or(smaller, min, true_lit, sink);
+    let valid = BvBlaster::mk_and(finite, fits, true_lit, sink);
+    if valid == true_lit {
+        return result;
+    }
+    let unspecified = (0..64).map(|_| Lit::pos(sink.fresh_var())).collect::<Vec<_>>();
+    mk_ite_vec(valid, &result, &unspecified, true_lit, sink)
+}
+
 /// Converts a signed or unsigned bit-vector `bv` into `FloatingPoint(eb, sb)` under rounding mode `rm`.
 pub fn blast_bv_to_fp(
     bv: &[Lit],

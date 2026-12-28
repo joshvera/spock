@@ -104,8 +104,8 @@ fn matches_all_depth_two_formulas_on_all_prefixes_through_length_four() {
 }
 
 #[test]
-fn bitwise_idempotence_for_the_proved_monitor_fragment() {
-    let nodes = formulas(2, false, false);
+fn bitwise_idempotence_without_raw_previous() {
+    let nodes = formulas(2, false, true);
     let roots: Vec<_> = (0..nodes.len()).map(NodeId).collect();
     let plan = MonitorPlan::new(nodes, &roots).unwrap();
     all_prefixes(4, |trace| {
@@ -160,6 +160,19 @@ fn visits_include_history_only_when_it_can_matter() {
         assert_eq!(seen.insert((0, bits)), trace.len() <= 2);
     }
     assert_eq!(seen.len(), 2);
+}
+
+#[test]
+fn a_single_word_stays_inline_through_the_last_bit() {
+    for count in [64, 65] {
+        let nodes = (0..count).map(Node::Atom).collect();
+        let roots: Vec<_> = (0..count).map(NodeId).collect();
+        let plan = MonitorPlan::new(nodes, &roots).unwrap();
+        let bits = plan.initialize(|&i| Ok::<_, Infallible>(i == count - 1)).unwrap();
+        assert_eq!(matches!(bits, MonitorBits::Single(_)), count == 64);
+        assert_eq!(plan.label(&bits, count - 1), Some(true));
+        assert_eq!(plan.label(&bits, count - 2), Some(false));
+    }
 }
 
 #[test]

@@ -47,7 +47,7 @@ export {
   formatReportFailure,
   formatReportSummary,
 } from "./runner.js";
-export { SKIP, isPlainObject, sanitizeState, sanitizeValue } from "./sanitize.js";
+export { SKIP, f64, isPlainObject, sanitizeState, sanitizeValue, type TraceFloat } from "./sanitize.js";
 export {
   createTrace,
   isRecorder,
