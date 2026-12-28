@@ -12,6 +12,8 @@ pub mod msl;
 mod source;
 
 #[cfg(target_os = "macos")]
+mod live_scc;
+#[cfg(target_os = "macos")]
 mod metal_live;
 #[cfg(target_os = "macos")]
 pub mod metal_rt;

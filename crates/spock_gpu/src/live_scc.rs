@@ -1,0 +1,115 @@
+//! Shared GPU layout for the product automaton and its fairness constraints.
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LiveSccParams {
+    pub(crate) n_states: u32,
+    pub(crate) n_edges: u32,
+    pub(crate) n_auto: u32,
+    pub(crate) n_verts: u32,
+    pub(crate) all_acc_mask: u32,
+    pub(crate) n_wf: u32,
+    pub(crate) n_sf: u32,
+    pub(crate) n_active_edges: u32,
+    pub(crate) q_state_pos: [u32; 32],
+    pub(crate) q_state_neg: [u32; 32],
+    pub(crate) q_step_pos: [u32; 32],
+    pub(crate) q_step_neg: [u32; 32],
+    pub(crate) q_next_mask: [u32; 32],
+    pub(crate) q_acc_mask: [u32; 32],
+    pub(crate) q_stutter_ok: [u32; 32],
+    pub(crate) wf_en_spec: [u32; 32],
+    pub(crate) wf_tk_spec: [u32; 32],
+    pub(crate) sf_en_spec: [u32; 32],
+    pub(crate) sf_tk_spec: [u32; 32],
+}
+
+pub(crate) fn build_scc_params(
+    part: &spock_engine::LivePart,
+    n_states: u32,
+    n_edges: u32,
+) -> Result<LiveSccParams, String> {
+    let auto = &part.automaton;
+    let k = auto.labels.len();
+    let n_verts = (n_states as u64)
+        .checked_mul(k as u64)
+        .filter(|&v| v < (1u64 << 31))
+        .ok_or_else(|| "liveness product graph exceeds 2^31 GPU vertices".to_owned())?
+        as u32;
+
+    let mut sp = LiveSccParams {
+        n_states,
+        n_edges,
+        n_auto: k as u32,
+        n_verts,
+        all_acc_mask: if auto.accepting.len() == 32 {
+            u32::MAX
+        } else {
+            (1u32 << auto.accepting.len()) - 1
+        },
+        ..LiveSccParams::default()
+    };
+
+    for (q, lits) in auto.labels.iter().enumerate() {
+        let mut s_pos = 0u32;
+        let mut s_neg = 0u32;
+        let mut e_pos = 0u32;
+        let mut e_neg = 0u32;
+        let mut stutter_ok = true;
+        for lit in lits {
+            let bit = 1u32 << lit.pred;
+            if lit.step {
+                if lit.positive {
+                    e_pos |= bit;
+                } else {
+                    e_neg |= bit;
+                }
+                if lit.stutter != Some(true) {
+                    stutter_ok = false;
+                }
+            } else if lit.positive {
+                s_pos |= bit;
+            } else {
+                s_neg |= bit;
+            }
+        }
+        sp.q_state_pos[q] = s_pos;
+        sp.q_state_neg[q] = s_neg;
+        sp.q_step_pos[q] = e_pos;
+        sp.q_step_neg[q] = e_neg;
+        sp.q_stutter_ok[q] = u32::from(stutter_ok);
+
+        let mut nm = 0u32;
+        for &next_q in &auto.next[q] {
+            nm |= 1u32 << next_q;
+        }
+        sp.q_next_mask[q] = nm;
+
+        let mut acc = 0u32;
+        for (ai, set) in auto.accepting.iter().enumerate() {
+            if set.get(q).copied().unwrap_or(false) {
+                acc |= 1u32 << ai;
+            }
+        }
+        sp.q_acc_mask[q] = acc;
+    }
+
+    let mut n_wf = 0usize;
+    let mut n_sf = 0usize;
+    for f in &part.fair {
+        let en_spec = (f.enabled & 31) | if f.enabled_positive { 0x8000_0000 } else { 0 };
+        let tk_spec = (f.taken & 31) | if f.taken_positive { 0x8000_0000 } else { 0 };
+        if f.strong {
+            sp.sf_en_spec[n_sf] = en_spec;
+            sp.sf_tk_spec[n_sf] = tk_spec;
+            n_sf += 1;
+        } else {
+            sp.wf_en_spec[n_wf] = en_spec;
+            sp.wf_tk_spec[n_wf] = tk_spec;
+            n_wf += 1;
+        }
+    }
+    sp.n_wf = n_wf as u32;
+    sp.n_sf = n_sf as u32;
+    Ok(sp)
+}
