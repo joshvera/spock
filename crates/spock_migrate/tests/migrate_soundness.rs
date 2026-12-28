@@ -183,6 +183,44 @@ Safe == x = 0
 }
 
 #[test]
+fn a_guard_arm_of_a_fair_action_can_take_a_changing_edge() {
+    let tla = r#"
+---- MODULE Mixed ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+A == ACTION
+Spec == Init /\ [][Next]_x /\ FAIR_(x)(A)
+One == <>(x = 1)
+Two == <>(x = 2)
+====
+"#;
+    for optimize in [true, false] {
+        for fairness in ["WF", "SF"] {
+            let check = |action: &str, goal: &str| {
+                let cfg = format!("SPECIFICATION Spec\nPROPERTY {goal}\n");
+                let source = tla.replace("ACTION", action).replace("FAIR", fairness);
+                let options = MigrateOptions { optimize, ..Default::default() };
+                let m = migrate_str(&source, Some(&cfg), &options).unwrap();
+                assert!(m.typecheck_errors.is_empty(), "{action}: {:?}", m.typecheck_errors);
+                check_migrated("mixed.spock", &m.code).outcome
+            };
+            // The toggle is fair because 0 -> 1 satisfies the first arm.
+            let action = r"x = 0 \/ x' = 2";
+            assert!(matches!(check(action, "Two"), Outcome::TemporalViolated { .. }));
+            assert_eq!(check(action, "One"), Outcome::Ok);
+            // Neither a singleton self choice nor an empty choice can enable a move.
+            assert_eq!(check(r"x = 0 \/ x' \in {x}", "One"), Outcome::Ok);
+            assert!(matches!(
+                check(r"x = 1 \/ x' \in {}", "One"),
+                Outcome::TemporalViolated { .. }
+            ));
+        }
+    }
+}
+
+#[test]
 fn unprimed_fairness_is_an_assumption_only_in_the_spec() {
     // The explicit domain preserves all taken edges and supplies a
     // different value at every state. TLC needs this binding for ENABLED.

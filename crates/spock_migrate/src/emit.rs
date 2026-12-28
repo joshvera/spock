@@ -2214,7 +2214,7 @@ impl<'a> Emitter<'a> {
             // disabled forever. Check the actual temporal assumption F => P
             // instead, alongside any ordinary model fairness constraints.
             for f in self.spec.fairness.clone().into_iter().rev() {
-                if self.is_step_pred_expr(&f.action) {
+                if !self.needs_fairness_formula(&f.action) {
                     continue;
                 }
                 let assumption = self.emit_guard_assumption(f);
@@ -3133,6 +3133,24 @@ impl<'a> Emitter<'a> {
         }
         if !expr_has_prime(expr) {
             return self.emit_expr(expr, scope, Some(&Ty::Bool)).replace("self.", "st.");
+        }
+        // For a one-variable action x' in S, a non-stuttering successor
+        // exists exactly when S contains some value different from x.
+        if require_change
+            && self.var_set.len() == 1
+            && let ExprKind::Infix(InfixOp::In, lhs, dom) = &expr.kind
+            && let ExprKind::Postfix(PostfixOp::Prime, x) = &lhs.kind
+            && let ExprKind::Ident(v) = &x.kind
+            && self.var_set.contains(v.as_str())
+            && !self.is_step_pred_expr(dom)
+        {
+            if matches!(&dom.kind, ExprKind::SetLit(xs) if xs.is_empty()) {
+                return "false".into();
+            }
+            let next = fresh_local_name("_candidate", scope);
+            let set = replace_standalone_self(&self.emit_set_value(dom, scope));
+            let value = replace_standalone_self(&self.emit_expr(x, scope, None));
+            return format!("(exists {next} in {set} {{ {next} != {value} }})");
         }
         match &expr.kind {
             ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
@@ -10956,7 +10974,7 @@ impl<'a> Emitter<'a> {
         // (see emit_temporal_fn). Keep concrete actions as model fairness.
         let mut f_strs = Vec::new();
         for f in self.spec.fairness.clone() {
-            if self.is_step_pred_expr(&f.action) {
+            if !self.needs_fairness_formula(&f.action) {
                 f_strs.push(self.emit_fairness(&f));
             }
         }
@@ -11202,6 +11220,17 @@ impl<'a> Emitter<'a> {
         })
     }
 
+    // A state-only arm of a disjunction also permits arbitrary successors.
+    // A concrete update would lose any changing edge taken through that arm.
+    fn needs_fairness_formula(&self, action: &Expr) -> bool {
+        if !self.is_step_pred_expr(action) {
+            return true;
+        }
+        let expanded = self.inline_step_action(action, 8);
+        let arms = split_disjuncts(&expanded);
+        arms.len() > 1 && arms.iter().any(|arm| !self.is_step_pred_expr(arm))
+    }
+
     fn emit_guard_assumption(&mut self, f: FairnessSpec) -> String {
         let mut scope = Scope::new(false);
         let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
@@ -11220,6 +11249,23 @@ impl<'a> Emitter<'a> {
             return self.unresolved_expr(
                 "fairness assumption with an unprimed action and a computed view needs explicit successor bindings".into(),
             );
+        }
+        if self.is_step_pred_expr(&f.action) {
+            // Mixed disjunctions share a single enabledness test. For one
+            // projected field each equality or choice determines that test.
+            let expanded = self.inline_step_action(&f.action, 8);
+            if self.var_set.len() != 1
+                || split_disjuncts(&expanded).iter().any(|a| {
+                    self.is_step_pred_expr(a)
+                        && !matches!(&a.kind,
+                        ExprKind::Infix(InfixOp::Eq | InfixOp::In, _, rhs)
+                        if self.complete_fair_action(a) && !self.is_step_pred_expr(rhs))
+                })
+            {
+                return self.unresolved_expr(
+                    "fairness mixing a state predicate with a compound action needs explicit successor bindings".into()
+                );
+            }
         }
         let span = f.action.span;
         let fair = Expr::new(
