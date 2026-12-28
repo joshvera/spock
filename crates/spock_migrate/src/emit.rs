@@ -2207,7 +2207,20 @@ impl<'a> Emitter<'a> {
 
     fn emit_temporal_fn(&mut self, def: &OpDef, out: &mut String) {
         let fname = self.op_names[&def.name].clone();
-        let body = self.emit_temporal_expr(&def.body);
+        let mut body = self.emit_temporal_expr(&def.body);
+        if self.cfg.properties.contains(&def.name) {
+            // A state predicate G leaves all primed values free. Emitting G
+            // as a State update would copy every field, making <<G>>_v
+            // disabled forever. Check the actual temporal assumption F => P
+            // instead, alongside any ordinary model fairness constraints.
+            for f in self.spec.fairness.clone().into_iter().rev() {
+                if self.is_step_pred_expr(&f.action) {
+                    continue;
+                }
+                let assumption = self.emit_guard_assumption(f);
+                body = format!("({assumption}) ==> ({body})");
+            }
+        }
         out.push_str(&format!("    fn {fname}() -> Temporal {{\n        {body}\n    }}\n\n"));
     }
 
@@ -2667,11 +2680,12 @@ impl<'a> Emitter<'a> {
                     // Abstract actions can leave state fields unconstrained.
                     // A State update would silently copy them from the source.
                     let mut guard_body = self.emit_enabled_body(&expanded, &scope, true);
-                    if matches!(vars.kind, ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_))
-                    {
-                        // No step changes a literal. Keep the original guard
-                        // on the left to preserve errors in a demanded action.
-                        guard_body = format!("({guard_body}) && false");
+                    let view = self.view_expr(vars, tscope);
+                    if self.constant_fair_view(view, tscope) {
+                        // A fixed view can never change. Keep the left guard
+                        // and evaluate the view only when it is demanded.
+                        let value = replace_standalone_self(&self.emit_view(view, &scope));
+                        guard_body = format!("({guard_body}) && (({value}) != ({value}))");
                     }
                     let guard_str = format!("fn(st: State) {{ {guard_body} }}");
                     if *strong {
@@ -3333,7 +3347,8 @@ impl<'a> Emitter<'a> {
                 prime_scope.locals.insert(tla_v.clone(), format!("after({sp_v})"));
             }
             let t_v = self.emit_view(vars_expr, &prime_scope).replace("self.", "_t.");
-            if non_stutter { format!("{t_v} != {s_v}") } else { format!("{t_v} == {s_v}") }
+            let cmp = if non_stutter { "!=" } else { "==" };
+            format!("({t_v}) {cmp} ({s_v})")
         };
 
         let is_main_action = if let ExprKind::Ident(n) = &action.kind {
@@ -10937,10 +10952,15 @@ impl<'a> Emitter<'a> {
             out.push_str(&format!("    step_constraints = [{}];\n", step_constraints.join(", ")));
         }
 
-        // Fairness from SPECIFICATION.
-        if !self.spec.fairness.is_empty() {
-            let f_strs: Vec<String> =
-                self.spec.fairness.clone().iter().map(|f| self.emit_fairness(f)).collect();
+        // State-only fairness is an antecedent of each temporal property
+        // (see emit_temporal_fn). Keep concrete actions as model fairness.
+        let mut f_strs = Vec::new();
+        for f in self.spec.fairness.clone() {
+            if self.is_step_pred_expr(&f.action) {
+                f_strs.push(self.emit_fairness(&f));
+            }
+        }
+        if !f_strs.is_empty() {
             out.push_str(&format!("    fairness = [{}];\n", f_strs.join(", ")));
         }
 
@@ -11169,6 +11189,49 @@ impl<'a> Emitter<'a> {
             }
         }
         !self.var_set.is_empty() && self.var_set.iter().all(|v| binds(action, v))
+    }
+
+    fn constant_fair_view(&self, view: &Expr, scope: &Scope) -> bool {
+        let mut ids = HashSet::new();
+        free_idents(view, &mut ids);
+        !ids.iter().any(|n| {
+            scope.temporal_vars.contains_key(n)
+                || (!scope.locals.contains_key(n)
+                    && (self.var_set.contains(n.as_str())
+                        || self.env.ops.get(n).is_some_and(|op| op.uses_state)))
+        })
+    }
+
+    fn emit_guard_assumption(&mut self, f: FairnessSpec) -> String {
+        let mut scope = Scope::new(false);
+        let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
+        let view = self.view_expr(&f.vars, &scope);
+        // For a free successor a projected variable can change. A
+        // computed view can mention a variable and still be constant.
+        // Assuming it can change would remove fair behaviors.
+        let selector = |v: &Expr| {
+            matches!(&v.kind, ExprKind::Ident(n) if self.var_set.contains(n.as_str())
+                && !scope.locals.contains_key(n))
+        };
+        if !selector(view)
+            && !matches!(&view.kind, ExprKind::TupleLit(xs) if xs.iter().any(selector))
+            && !self.constant_fair_view(view, &scope)
+        {
+            return self.unresolved_expr(
+                "fairness assumption with an unprimed action and a computed view needs explicit successor bindings".into(),
+            );
+        }
+        let span = f.action.span;
+        let fair = Expr::new(
+            ExprKind::Fairness {
+                strong: f.strong,
+                vars: Box::new(f.vars),
+                action: Box::new(f.action),
+            },
+            span,
+        );
+        let clause = self.emit_temporal_expr_in(&fair, &scope);
+        if f.binders.is_empty() { clause } else { format!("all {bs} {{ {clause} }}") }
     }
 
     fn inline_fairness(&mut self, kw: &str, action: &Expr, vars: &Expr, scope: &Scope) -> String {
