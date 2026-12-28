@@ -135,15 +135,29 @@ pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> Result<String, SourceT
 
 /// Emits complete Metal Shading Language source for GPU recording BFS + LTL/fairness SCC checking.
 pub fn emit_msl_liveness(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
-    let live = prog.liveness.as_ref().expect("emit_msl_liveness requires PackedProgram::liveness");
+    let mut s = emit_liveness_body(prog, CodegenTarget::Msl)?;
+    s.push_str(LIVE_REC_KERNELS);
+    within_cap(s, CodegenTarget::Msl)
+}
+
+/// Both backends use exactly the same predicate order, arithmetic and fault mapping.
+pub(crate) fn emit_liveness_body(
+    prog: &PackedProgram,
+    target: CodegenTarget,
+) -> Result<String, SourceTooLarge> {
+    let live = prog.liveness.as_ref().expect("GPU liveness requires PackedProgram::liveness");
+    let (device, thread) = match target {
+        CodegenTarget::Msl => ("", "thread "),
+        CodegenTarget::Cuda => ("__device__ ", ""),
+    };
     let use_i32 = prog.layout.int_bits <= 16 && program_fits_i32(prog);
-    let mut s = emit_body(prog, CodegenTarget::Msl, true)?;
+    let mut s = emit_body(prog, target, true)?;
     let mut live_src = Source::default();
 
     // Evaluate all state liveness predicates into a 32-bit bitmask.
     writeln!(
         live_src,
-        "__attribute__((noinline)) uint live_eval_state(thread const uint* cur, thread uint& flags) {{"
+        "{device}__attribute__((noinline)) uint live_eval_state({thread}const uint* cur, {thread}uint& flags) {{"
     );
     writeln!(live_src, "    uint bits = 0u;");
     for (i, pred) in live.state_preds.iter().enumerate() {
@@ -159,7 +173,7 @@ pub fn emit_msl_liveness(prog: &PackedProgram) -> Result<String, SourceTooLarge>
     // Evaluate all step liveness predicates into a 32-bit bitmask.
     writeln!(
         live_src,
-        "__attribute__((noinline)) uint live_eval_step(thread const uint* cur, thread const uint* next, thread uint& flags) {{"
+        "{device}__attribute__((noinline)) uint live_eval_step({thread}const uint* cur, {thread}const uint* next, {thread}uint& flags) {{"
     );
     writeln!(live_src, "    uint bits = 0u;");
     for (i, pred) in live.step_preds.iter().enumerate() {
@@ -173,8 +187,7 @@ pub fn emit_msl_liveness(prog: &PackedProgram) -> Result<String, SourceTooLarge>
     writeln!(live_src, "    return bits;\n}}\n");
 
     s.push_str(&live_src.into_string());
-    s.push_str(LIVE_REC_KERNELS);
-    within_cap(s, CodegenTarget::Msl)
+    within_cap(s, target)
 }
 
 /// Model-independent Metal kernels for GPU product-graph reachability, trimming, Orzan coloring
