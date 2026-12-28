@@ -10,7 +10,7 @@ use super::super::{
 use super::{Graph, PackedLiveness};
 use crate::{
     eval::PackedOutcome,
-    live_scc::{LiveSccParams, build_scc_params},
+    live_scc::{LiveSccParams, RECURRENCE_ROUNDS, build_scc_params, recurrence_params},
 };
 
 mod kernels;
@@ -178,6 +178,41 @@ fn check_graph(
     let edges = checked_u32(graph.edge_count, "CUDA liveness edges")?;
     let n_init = checked_u32(graph.n_init, "CUDA initial states")?;
     let ctrl = ctx.alloc_zeroed(16)?;
+    if let Some(params) = recurrence_params(live, graph.n_init, graph.seen_count, graph.edge_count)?
+    {
+        let start = std::time::Instant::now();
+        // Each dispatch extends incoming paths by one non-stuttering edge.
+        // The final mask includes all acceptance sets a recurring state
+        // could meet, even when the only fair suffix is pure stuttering.
+        let ranks = ctx.alloc_zeroed(super::bytes(graph.seen_count, 1)?)?;
+        let buffers = Buffers {
+            edge_src: graph.edge_src.ptr,
+            edge_dst: graph.edge_dst.ptr,
+            state_bits: graph.state_bits.ptr,
+            rev_mark: ranks.ptr,
+            ctrl: ctrl.ptr,
+            ..Buffers::default()
+        };
+        let mut paths = Search { ctx, module, ctrl: &ctrl, buffers, params, cross_stutter: false };
+        for round in 1..=RECURRENCE_ROUNDS {
+            paths.params.n_active_edges = round;
+            paths.launch("live_path_step", edges)?;
+        }
+        paths.launch("live_possible_acceptance", states)?;
+        let possible = paths.control()?[0];
+        if std::env::var_os("SPOCK_CUDA_DEBUG").is_some() {
+            eprintln!(
+                "[cuda_rt] recurrence={:.1}ms possible={possible:#x} required={:#x}",
+                start.elapsed().as_secs_f64() * 1e3,
+                params.all_acc_mask
+            );
+        }
+        // A missing set rules out acceptance. If all sets survive, the
+        // original graph still needs full SCC decomposition and fairness.
+        if possible != params.all_acc_mask {
+            return Ok(None);
+        }
+    }
     let out_edges = ctx.alloc(super::bytes(graph.edge_count, 1)?)?;
     for part in &live.parts {
         let params = build_scc_params(part, states, edges)?;

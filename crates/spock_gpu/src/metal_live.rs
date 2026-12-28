@@ -20,7 +20,7 @@ use metal::{Buffer, CommandQueue, ComputePipelineState, Device, MTLSize};
 
 use crate::{
     eval::PackedOutcome,
-    live_scc::{LiveSccParams, build_scc_params},
+    live_scc::{LiveSccParams, RECURRENCE_ROUNDS, build_scc_params, recurrence_params},
     lower::PackedProgram,
     metal_rt::{
         GpuStats, StatusWords, compile_library_with_deadline, decode_fault, try_alloc_uninit,
@@ -859,67 +859,46 @@ pub(crate) fn run_metal_liveness(
     let mut t_scc_ms = 0.0f64;
     let mut total_scc_rounds: u32 = 0;
 
-    // When Init already fills the graph, a long transient can leave a large
-    // product even though very few states can recur. Try a bounded necessary
-    // condition before constructing that product. The bound affects cost only.
-    if n_init == seen_count
-        && seen_count >= 4096
-        && edge_count > 0
-        && let [part] = live.parts.as_slice()
-        && !part.fair.is_empty()
-        && !part.automaton.accepting.is_empty()
-    {
-        let sp = build_scc_params(part, seen_count as u32, edge_count as u32)?;
-        // An acceptance set with an unguarded label will always be possible
-        // on every surviving state. Avoid the scan if all sets are like this.
-        let mut unconditional = 0;
-        for q in 0..sp.n_auto as usize {
-            if sp.q_state_pos[q] | sp.q_state_neg[q] == 0 {
-                unconditional |= sp.q_acc_mask[q];
-            }
-        }
-        if unconditional != sp.all_acc_mask {
-            const ROUNDS: u32 = 64;
-            let ranks = try_alloc_zeroed_gpu(device, queue, seen_count * 4)?;
-            let possible = try_alloc_zeroed(device, 4)?;
-            let cb = queue.new_command_buffer();
-            for round in 1..=ROUNDS {
-                let enc = cb.new_compute_command_encoder();
-                enc.set_buffer(0, Some(&edge_src_buf), 0);
-                enc.set_buffer(1, Some(&edge_dst_buf), 0);
-                enc.set_buffer(2, Some(&ranks), 0);
-                enc.set_bytes(3, 4, &sp.n_edges as *const _ as *const _);
-                enc.set_bytes(4, 4, &round as *const _ as *const _);
-                dispatch_1d(enc, p_path_step, edge_count);
-                enc.end_encoding();
-            }
+    if let Some(sp) = recurrence_params(live, n_init, seen_count, edge_count)? {
+        let ranks = try_alloc_zeroed_gpu(device, queue, seen_count * 4)?;
+        let possible = try_alloc_zeroed(device, 4)?;
+        let cb = queue.new_command_buffer();
+        for round in 1..=RECURRENCE_ROUNDS {
             let enc = cb.new_compute_command_encoder();
-            enc.set_buffer(0, Some(&ranks), 0);
-            enc.set_buffer(1, Some(&state_bits_buf), 0);
-            enc.set_buffer(2, Some(&possible), 0);
-            enc.set_bytes(3, mem::size_of_val(&sp) as u64, &sp as *const _ as *const _);
-            enc.set_bytes(4, 4, &ROUNDS as *const _ as *const _);
-            dispatch_1d(enc, p_possible, seen_count);
+            enc.set_buffer(0, Some(&edge_src_buf), 0);
+            enc.set_buffer(1, Some(&edge_dst_buf), 0);
+            enc.set_buffer(2, Some(&ranks), 0);
+            enc.set_bytes(3, 4, &sp.n_edges as *const _ as *const _);
+            enc.set_bytes(4, 4, &round as *const _ as *const _);
+            dispatch_1d(enc, p_path_step, edge_count);
             enc.end_encoding();
-            wait_cmd(cb)?;
-            // SAFETY: the command completed, and the shared buffer contains one u32.
-            let mask = unsafe { *possible.contents().cast::<u32>() };
-            if std::env::var_os("SPOCK_GPU_DEBUG").is_some() {
-                eprintln!(
-                    "spock_gpu live: BFS={t_phase_bfs_ms:.1}ms eval={t_eval_ms:.1}ms recurrence={:.1}ms possible={mask:#x} required={:#x}",
-                    t_scc_total.elapsed().as_secs_f64() * 1e3,
-                    sp.all_acc_mask
-                );
-            }
-            // Every accepting run must visit *every* acceptance set infinitely
-            // often. If this test is inconclusive, keep the original graph and
-            // run the full product, including all stutters and fairness checks.
-            if mask != sp.all_acc_mask {
-                return Ok((
-                    PackedOutcome::Ok { distinct: seen_count as u64, generated, depth },
-                    make_stats(depth, rehashes, table_cap, states_cap),
-                ));
-            }
+        }
+        let enc = cb.new_compute_command_encoder();
+        enc.set_buffer(0, Some(&ranks), 0);
+        enc.set_buffer(1, Some(&state_bits_buf), 0);
+        enc.set_buffer(2, Some(&possible), 0);
+        enc.set_bytes(3, mem::size_of_val(&sp) as u64, &sp as *const _ as *const _);
+        enc.set_bytes(4, 4, &RECURRENCE_ROUNDS as *const _ as *const _);
+        dispatch_1d(enc, p_possible, seen_count);
+        enc.end_encoding();
+        wait_cmd(cb)?;
+        // SAFETY: the command completed, and the shared buffer contains one u32.
+        let mask = unsafe { *possible.contents().cast::<u32>() };
+        if std::env::var_os("SPOCK_GPU_DEBUG").is_some() {
+            eprintln!(
+                "spock_gpu live: BFS={t_phase_bfs_ms:.1}ms eval={t_eval_ms:.1}ms recurrence={:.1}ms possible={mask:#x} required={:#x}",
+                t_scc_total.elapsed().as_secs_f64() * 1e3,
+                sp.all_acc_mask
+            );
+        }
+        // Every accepting run must visit *every* acceptance set infinitely
+        // often. If this test is inconclusive, keep the original graph and
+        // run the full product, including all stutters and fairness checks.
+        if mask != sp.all_acc_mask {
+            return Ok((
+                PackedOutcome::Ok { distinct: seen_count as u64, generated, depth },
+                make_stats(depth, rehashes, table_cap, states_cap),
+            ));
         }
     }
 

@@ -9,6 +9,7 @@ use crate::{cuda::CUDA_PREAMBLE, live_scc::LiveSccParams, msl::emit_msl_liveness
 macro_rules! buffers {
     ($($name:ident),+ $(,)?) => {
         #[repr(C)]
+        #[derive(Default)]
         pub(super) struct Buffers {
             $(pub(super) $name: CuDevicePtr,)+
             pub(super) n_init: u32,
@@ -110,18 +111,32 @@ pub(super) fn source() -> Result<String, String> {
 
     // Replace the Metal binding list, leaving each kernel body intact. A
     // new or renamed buffer must also be present in Buffers to compile.
-    for block in blocks {
+    let recurrence = include_str!("../../../metal_recurrence.metal");
+    for block in blocks.chain(recurrence.split("\nkernel void ").skip(1)) {
         let (signature, body) = block.split_once("\n{").ok_or("invalid SCC kernel")?;
         let (name, params) = signature.split_once('(').ok_or("missing SCC parameter list")?;
         writeln!(src, "extern \"C\" __global__ void {name}(Buffers b, LiveSccParams sp) {{")
             .unwrap();
         src.push_str("    uint gid = block_id_x() * block_dim_x() + thread_id_x();\n");
+        // Before compaction the active-edge slot holds the path length.
+        match name {
+            "live_path_step" => src
+                .push_str("    uint e = gid, edges = sp.n_edges, round_id = sp.n_active_edges;\n"),
+            "live_possible_acceptance" => {
+                src.push_str("    uint s = gid, rounds = sp.n_active_edges;\n")
+            }
+            _ => {}
+        }
         for param in params.lines().map(str::trim).filter(|line| line.starts_with("device ")) {
             let (decl, _) = param.split_once("[[buffer(").ok_or("missing SCC buffer binding")?;
             let field = decl.split_whitespace().last().ok_or("missing SCC buffer name")?;
             let storage = match field {
                 "deg_flags" => "rev_mark", // trim and coloring have disjoint lifetimes
                 "in_edges" => "act_edges",
+                "src" => "edge_src",
+                "dst" => "edge_dst",
+                "rank" => "rev_mark",
+                "possible" => "ctrl",
                 _ => field,
             };
             writeln!(src, "    uint *const {field} = b.{storage};").unwrap();

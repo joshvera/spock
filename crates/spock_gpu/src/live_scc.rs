@@ -113,3 +113,37 @@ pub(crate) fn build_scc_params(
     sp.n_sf = n_sf as u32;
     Ok(sp)
 }
+
+pub(crate) const RECURRENCE_ROUNDS: u32 = 64;
+
+/// When Init already fills the graph, a long transient can leave a large
+/// product even though very few states can recur. Try a bounded necessary
+/// condition before constructing that product. The bound affects cost only.
+pub(crate) fn recurrence_params(
+    live: &crate::lower::PackedLiveness,
+    n_init: usize,
+    seen_count: usize,
+    edge_count: usize,
+) -> Result<Option<LiveSccParams>, String> {
+    let [part] = live.parts.as_slice() else { return Ok(None) };
+    if n_init != seen_count
+        || seen_count < 4096
+        || edge_count == 0
+        || part.fair.is_empty()
+        || part.automaton.accepting.is_empty()
+    {
+        return Ok(None);
+    }
+    let states = u32::try_from(seen_count).map_err(|_| "too many liveness states")?;
+    let edges = u32::try_from(edge_count).map_err(|_| "too many liveness edges")?;
+    let sp = build_scc_params(part, states, edges)?;
+    // An acceptance set with an unguarded label will always be possible
+    // on every surviving state. Avoid the scan if all sets are like this.
+    let mut unconditional = 0;
+    for q in 0..sp.n_auto as usize {
+        if sp.q_state_pos[q] | sp.q_state_neg[q] == 0 {
+            unconditional |= sp.q_acc_mask[q];
+        }
+    }
+    Ok((unconditional != sp.all_acc_mask).then_some(sp))
+}
