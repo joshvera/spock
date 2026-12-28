@@ -52,11 +52,13 @@ mod hofs;
 mod make;
 mod nat;
 mod probability;
+mod projections;
 mod refine;
 pub(crate) mod traits;
 mod try_op;
 
 use generics::MonoBody;
+use projections::{Pick, Site, Slot};
 use traits::{Opaque, TraitDef, parse_model_spec, trait_impl_key};
 
 /// Lowers `model` (or the file's only model) and everything it uses to a program, or gives
@@ -691,19 +693,19 @@ enum TypeName<'a> {
     Def(TypeId),
     /// A type alias, or a type a `use` gives, with the unit whose names its target means.
     Alias(&'a TypeExpr, usize),
-    /// Only the direct-field path can lower this to its base. Ordinary alias expansion
-    /// must never erase a predicate in a constant, generic instance, or collection.
+    /// Only storage positions can lower this to its base. Ordinary alias expansion
+    /// must never erase the predicate.
     Refined(usize),
 }
 
 /// A refined alias has one predicate in the declaring unit, and a check at each
-/// field using its base type. Keeping the uses with the declaration preserves order.
+/// storage position using its base type. Keeping the uses with the declaration preserves order.
 struct RefinedAlias<'a> {
     key: String,
     unit: usize,
     base: &'a TypeExpr,
     clause: &'a Expr,
-    fields: Vec<(TypeId, usize)>,
+    sites: Vec<Slot>,
 }
 
 #[derive(Clone)]
@@ -1123,7 +1125,7 @@ impl<'a> Lowerer<'a> {
         }
         let clauses = self.where_clauses().map_err(one)?;
         if self.model.is_some() {
-            self.in_unit(0, |this| this.lower_model(&clauses)).map_err(one)?;
+            self.in_unit(0, |this| this.lower_model(clauses)).map_err(one)?;
         }
         if !self.pending_mono_bodies.is_empty() {
             let more = self.drain_pending_mono_bodies();
@@ -1299,7 +1301,7 @@ impl<'a> Lowerer<'a> {
                                 unit: self.cur,
                                 base: target,
                                 clause,
-                                fields: Vec::new(),
+                                sites: Vec::new(),
                             });
                             TypeName::Refined(index)
                         } else {
@@ -1609,18 +1611,9 @@ impl<'a> Lowerer<'a> {
                     format!("struct cannot declare both `{bare}` and `#{bare}`"),
                 );
             }
-            let ty = if let Some(owner) = owner
-                && !self.refined_aliases.is_empty()
-                && let TypeExprKind::Path(path, args) = &decl.ty.kind
-                && args.is_empty()
-                && let Some(TypeName::Refined(index)) = self.types.get(&self.qualify(path)).copied()
-            {
-                let alias = &mut self.refined_aliases[index];
-                alias.fields.push((owner, fields.len()));
-                let (key, base, unit) = (alias.key.clone(), alias.base, alias.unit);
-                self.refined_base(&key, base, unit)?
-            } else {
-                self.ty(&decl.ty)?
+            let ty = match owner {
+                Some(owner) => self.stored_ty(&decl.ty, Site::Field(owner, fields.len()))?,
+                None => self.ty(&decl.ty)?,
             };
             fields.push(ir::Field { name: decl.name.text.clone(), ty, span: self.sp(decl.span) });
         }
@@ -1646,7 +1639,7 @@ impl<'a> Lowerer<'a> {
                     return err(
                         cur_name.span,
                         format!(
-                            "refined alias {cur_key} is only supported as the direct type of a state field"
+                            "refined alias {cur_key} is only supported in a state field or a constant"
                         ),
                     );
                 }
@@ -1717,20 +1710,43 @@ impl<'a> Lowerer<'a> {
     }
 
     fn ty(&mut self, t: &TypeExpr) -> R<Ty> {
+        self.ty_at(t, None)
+    }
+
+    fn stored_ty(&mut self, t: &TypeExpr, site: Site) -> R<Ty> {
+        if self.refined_aliases.is_empty() {
+            return self.ty(t);
+        }
+        self.ty_at(t, Some(&mut Slot { site, path: Vec::new() }))
+    }
+
+    fn part_ty(&mut self, t: &TypeExpr, slot: Option<&mut Slot>, pick: Pick) -> R<Ty> {
+        let Some(slot) = slot else { return self.ty(t) };
+        slot.path.push(pick);
+        let ty = self.ty_at(t, Some(slot));
+        slot.path.pop();
+        ty
+    }
+
+    fn ty_at(&mut self, t: &TypeExpr, slot: Option<&mut Slot>) -> R<Ty> {
         if self.depth + COST_EXPR > MAX_EXPR_DEPTH {
             return err(t.span, too_deep_kind("type"));
         }
         self.depth += COST_EXPR;
-        let res = crate::grow_stack(|| self.ty_inner(t));
+        let res = crate::grow_stack(|| self.ty_inner(t, slot));
         self.depth -= COST_EXPR;
         res
     }
 
-    fn ty_inner(&mut self, t: &TypeExpr) -> R<Ty> {
+    fn ty_inner(&mut self, t: &TypeExpr, mut slot: Option<&mut Slot>) -> R<Ty> {
         match &t.kind {
             TypeExprKind::AnyTrait(path, args) => self.resolve_any_trait(path, args, t.span),
             TypeExprKind::Tuple(items) => {
-                let items = items.iter().map(|i| self.ty(i)).collect::<R<Vec<_>>>()?;
+                let items = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| self.part_ty(t, slot.as_deref_mut(), Pick::Tuple(i)))
+                    .collect::<R<Vec<_>>>()?;
                 Ok(self.intern(Type::Tuple(items)))
             }
             TypeExprKind::Range { lo, hi, inclusive } => {
@@ -1770,6 +1786,15 @@ impl<'a> Lowerer<'a> {
                 if self.generic_types.contains_key(&qkey) {
                     return self.instantiate_generic_type(&qkey, args, t.span);
                 }
+                if args.is_empty()
+                    && let Some(slot) = slot.as_deref()
+                    && let Some(TypeName::Refined(index)) = self.types.get(&qkey).copied()
+                {
+                    let alias = &mut self.refined_aliases[index];
+                    alias.sites.push(slot.clone());
+                    let (key, base, unit) = (alias.key.clone(), alias.base, alias.unit);
+                    return self.refined_base(&key, base, unit);
+                }
                 if unit != self.cur {
                     if !args.is_empty() {
                         return err(t.span, format!("{} takes no type arguments", path.text()));
@@ -1807,7 +1832,12 @@ impl<'a> Lowerer<'a> {
                     "Set" | "Seq" | "Option" => {
                         arity(1)?;
                         self.forbid_any_trait_nested(&args[0], &format!("`{}`", name.text))?;
-                        let inner = self.ty(&args[0])?;
+                        let pick = match name.text.as_str() {
+                            "Set" => Pick::Element,
+                            "Seq" => Pick::Index,
+                            _ => Pick::Variant(1, 0),
+                        };
+                        let inner = self.part_ty(&args[0], slot, pick)?;
                         Ok(match name.text.as_str() {
                             "Set" => self.intern(Type::Set(inner)),
                             "Seq" => self.intern(Type::Seq(inner)),
@@ -1818,16 +1848,17 @@ impl<'a> Lowerer<'a> {
                         arity(2)?;
                         self.forbid_any_trait_nested(&args[0], "`Map`")?;
                         self.forbid_any_trait_nested(&args[1], "`Map`")?;
-                        let k = self.ty(&args[0])?;
-                        let v = self.ty(&args[1])?;
+                        let k = self.part_ty(&args[0], slot.as_deref_mut(), Pick::Key)?;
+                        let v = self.part_ty(&args[1], slot, Pick::Value)?;
                         Ok(self.intern(Type::Map(k, v)))
                     }
                     "Result" if !self.types.contains_key(&qkey) => {
                         arity(2)?;
                         self.forbid_any_trait_nested(&args[0], "`Result`")?;
                         self.forbid_any_trait_nested(&args[1], "`Result`")?;
-                        let ok = self.ty(&args[0])?;
-                        let err = self.ty(&args[1])?;
+                        let ok =
+                            self.part_ty(&args[0], slot.as_deref_mut(), Pick::Variant(0, 0))?;
+                        let err = self.part_ty(&args[1], slot, Pick::Variant(1, 0))?;
                         Ok(self.result(ok, err))
                     }
                     "Temporal" | "Fairness" => err(
@@ -2356,7 +2387,7 @@ impl<'a> Lowerer<'a> {
         }
         self.const_stack.push(name.to_owned());
         let def = self.const_items[name];
-        let ty = self.in_unit(def.unit, |this| this.ty(&def.item.ty));
+        let ty = self.in_unit(def.unit, |this| this.stored_ty(&def.item.ty, Site::Const(id)));
         self.const_stack.pop();
         let ty = ty?;
         self.consts.insert(name.to_owned(), (id, ty));
@@ -6822,7 +6853,7 @@ impl<'a> Lowerer<'a> {
         Ok(fairness)
     }
 
-    fn lower_model(&mut self, clauses: &[(TypeId, FnId)]) -> R<()> {
+    fn lower_model(&mut self, clauses: clauses::Clauses) -> R<()> {
         let (model_name, model_span, entries) = {
             let model = self.require_model()?;
             (model.name, model.span, model.entries.clone())
@@ -6952,7 +6983,7 @@ impl<'a> Lowerer<'a> {
             }
             Ok(ids)
         };
-        m.invariants = self.state_clauses(clauses)?;
+        m.invariants = self.state_clauses(clauses, &mut m.assumptions)?;
         if no_states && let Some(check) = m.invariants.first() {
             return err(
                 model_name.span,

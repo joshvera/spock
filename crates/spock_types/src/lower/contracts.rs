@@ -117,3 +117,62 @@ fn postconditions((local, ty): (LocalId, Ty), value: Expr, checks: Vec<(LocalId,
     let result = Expr { kind: K::Local(local), ty, span: value.span };
     with_lets(vec![(local, value)], with_lets(checks, result))
 }
+
+impl Lowerer<'_> {
+    /// Abstract constants range over values satisfying their declared type.
+    /// A concrete initializer, however, must establish each predicate itself:
+    /// assuming it would let a bad constant exclude every execution.
+    pub(super) fn constant_clauses(
+        &mut self,
+        id: spock_ir::ConstId,
+        predicates: Vec<spock_ir::FnId>,
+        assumptions: &mut Vec<spock_ir::FnId>,
+    ) {
+        use super::make::{Frame, Make};
+        use spock_ir as ir;
+        let bool_ty = self.bool_ty();
+        let constant = &mut self.program.consts[id.index()];
+        let ty = constant.ty;
+        let name = format!("where const {}", constant.name);
+        let Some(initializer) = constant.value.take() else {
+            for f in predicates {
+                let make = Make { bool_ty, at: self.program.fns[f.index()].span };
+                let value = make.expr(K::Const(id), ty);
+                let body = make.bool(K::Call(f, vec![value]));
+                let label = format!("{name} ({})", self.program.fns[f.index()].name);
+                assumptions.push(self.add_fn(make, label, 0, Frame::new(make), body));
+            }
+            return;
+        };
+        let mut locals = std::mem::take(&mut constant.locals);
+        let push = |locals: &mut Vec<_>, name: &str, ty, span| {
+            let local = LocalId(locals.len() as u32);
+            locals.push(ir::Local { name: name.into(), ty, span });
+            local
+        };
+        let result = push(&mut locals, "result", ty, constant.span);
+        let mut checks = Checks { result: Some((result, ty)), ..Checks::default() };
+        let f = ir::FnId(self.program.fns.len() as u32);
+        let owner = ContractOwner::Function(f);
+        for check in predicates {
+            let make = Make { bool_ty, at: self.program.fns[check.index()].span };
+            let arg = make.expr(K::Local(result), ty);
+            let predicate = make.bool(K::Call(check, vec![arg.clone()]));
+            let test = make
+                .bool(K::Builtin(Builtin::Contract { owner, post: true }, vec![predicate, arg]));
+            let local = push(&mut locals, "(contract)", bool_ty, make.at);
+            checks.after.push((local, test));
+        }
+        let span = initializer.span;
+        self.program.fns.push(ir::Function {
+            name,
+            params: 0,
+            locals,
+            ret: ty,
+            body: checks.function(initializer),
+            recursive: false,
+            span,
+        });
+        constant.value = Some(Expr { kind: K::Call(f, vec![]), ty, span });
+    }
+}

@@ -4,15 +4,19 @@
 use super::{
     Ctx, Lowerer, R, err,
     make::{Frame, Make},
+    projections::{Containment, Site},
 };
 use spock_ir::{self as ir, ExprKind as K, FnId, Ty, Type, TypeDefKind, TypeId};
 use spock_syntax::{Diagnostic, Span, ast};
-use std::collections::HashSet;
+pub(super) struct Clauses {
+    fields: Vec<(TypeId, FnId)>,
+    constants: Vec<Vec<FnId>>,
+}
 
 impl Lowerer<'_> {
     /// Typecheck every clause in its declaring unit, even when checking a library without
     /// a model. These functions are internal, so a user method called `where` stays legal.
-    pub(super) fn where_clauses(&mut self) -> R<Vec<(TypeId, FnId)>> {
+    pub(super) fn where_clauses(&mut self) -> R<Clauses> {
         let mut clauses = self.alias_clauses()?;
         for unit in 0..self.units.len() {
             self.in_unit(unit, |this| {
@@ -37,7 +41,7 @@ impl Lowerer<'_> {
                             field.map(|(i, name)| (id, i, name)),
                             clause,
                         )?;
-                        clauses.push((id, check));
+                        clauses.fields.push((id, check));
                     }
                 }
                 Ok(())
@@ -57,17 +61,33 @@ impl Lowerer<'_> {
 
     /// Typecheck each predicate once at its definition. A projection per use identifies
     /// which field failed, even when several fields share the same refined alias.
-    fn alias_clauses(&mut self) -> R<Vec<(TypeId, FnId)>> {
-        let mut clauses = Vec::new();
+    fn alias_clauses(&mut self) -> R<Clauses> {
+        let mut clauses =
+            Clauses { fields: Vec::new(), constants: vec![Vec::new(); self.program.consts.len()] };
         for alias in std::mem::take(&mut self.refined_aliases) {
             let key = alias.key;
             let ty = self.alias_tys[&key];
             let check = self.in_unit(alias.unit, |this| {
                 this.where_clause(ty, format!("where {key}"), None, alias.clause)
             })?;
-            for (owner, index) in alias.fields {
-                let projection = self.field_clause(owner, index, check, &key);
-                clauses.push((owner, projection));
+            for slot in alias.sites {
+                let mut label = key.clone();
+                match slot.site {
+                    Site::Field(owner, index) => {
+                        let TypeDefKind::Struct(fields) = &self.program.def(owner).kind else {
+                            unreachable!()
+                        };
+                        let field_check =
+                            self.alias_projection(fields[index].ty, slot.path, check, &mut label);
+                        let projection = self.field_clause(owner, index, field_check, &label);
+                        clauses.fields.push((owner, projection));
+                    }
+                    Site::Const(id) => {
+                        let ty = self.program.consts[id.index()].ty;
+                        let predicate = self.alias_projection(ty, slot.path, check, &mut label);
+                        clauses.constants[id.index()].push(predicate);
+                    }
+                }
             }
         }
         Ok(clauses)
@@ -137,92 +157,53 @@ impl Lowerer<'_> {
         Ok(check)
     }
 
-    /// Each refined struct must be the state or a direct field of it. Reject
-    /// unsupported uses before lifting any predicates, even if the same type
-    /// also appears at a supported position.
-    pub(super) fn state_clauses(&mut self, clauses: &[(TypeId, FnId)]) -> R<Vec<FnId>> {
-        if clauses.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.validate_clause_uses(clauses)?;
+    /// Add a check for each storage root where the predicate can apply.
+    pub(super) fn state_clauses(
+        &mut self,
+        clauses: Clauses,
+        assumptions: &mut Vec<FnId>,
+    ) -> R<Vec<FnId>> {
+        let Clauses { fields, mut constants } = clauses;
         let mut checks = Vec::new();
-        let state = self.program.state;
-        for &(owner, check) in clauses {
-            if owner == state {
-                checks.push(check);
-                continue;
-            }
-            let label =
-                self.program.fns[check.index()].name.trim_start_matches("where ").to_owned();
-            for index in 0..self.program.state_fields().len() {
-                let field = &self.program.state_fields()[index];
-                if self.program.ty(field.ty) == &Type::Def(owner) {
-                    checks.push(self.field_clause(state, index, check, &label));
+        if !fields.is_empty() {
+            let containment = Containment::new(&self.program);
+            let state = self.program.state;
+            for (owner, check) in fields {
+                let ty = self.intern(Type::Def(owner));
+                let nested = containment.lift(self, ty, check);
+                let mut used = false;
+                if owner == state {
+                    checks.push(check);
+                    used = true;
                 }
+                let label =
+                    self.program.fns[check.index()].name.trim_start_matches("where ").to_owned();
+                for index in 0..self.program.state_fields().len() {
+                    let field = &self.program.state_fields()[index];
+                    if let Some(&projection) = nested.get(&field.ty) {
+                        checks.push(self.field_clause(state, index, projection, &label));
+                        used = true;
+                    }
+                }
+                for (c, predicates) in self.program.consts.iter().zip(&mut constants) {
+                    if let Some(&projection) = nested.get(&c.ty) {
+                        predicates.push(projection);
+                        used = true;
+                    }
+                }
+                if !used {
+                    let at = self.program.fns[check.index()].span;
+                    return Err(Diagnostic::new(Span { lo:at.lo, hi:at.hi },
+                      "`where` requires the model's state struct or a type stored in a state field or constant"
+                    ).in_file(&self.program.files[at.file as usize]));
+                }
+            }
+        }
+        for (i, predicates) in constants.into_iter().enumerate() {
+            if !predicates.is_empty() {
+                self.constant_clauses(ir::ConstId(i as u32), predicates, assumptions);
             }
         }
         Ok(checks)
-    }
-
-    fn validate_clause_uses(&self, clauses: &[(TypeId, FnId)]) -> R<()> {
-        let p = &self.program;
-        let diagnostic = |at: ir::Span, message: &str| {
-            Diagnostic::new(Span { lo: at.lo, hi: at.hi }, message)
-                .in_file(&p.files[at.file as usize])
-        };
-        let refined: HashSet<_> = clauses.iter().map(|&(id, _)| id).collect();
-        let mut checked = HashSet::from([p.state]);
-        let mut roots: Vec<_> = p.consts.iter().map(|c| (c.ty, c.span)).collect();
-        for field in p.state_fields() {
-            if let Type::Def(id) = *p.ty(field.ty)
-                && id != p.state
-                && refined.contains(&id)
-                && let TypeDefKind::Struct(fields) = &p.def(id).kind
-            {
-                // Only this occurrence is covered by field_clause. Starting the
-                // walk at its children keeps other occurrences visible.
-                checked.insert(id);
-                roots.extend(fields.iter().map(|f| (f.ty, f.span)));
-            } else {
-                roots.push((field.ty, field.span));
-            }
-        }
-        let mut seen = HashSet::new();
-        for (ty, span) in roots {
-            let mut pending = vec![ty];
-            while let Some(ty) = pending.pop() {
-                if !seen.insert(ty) {
-                    continue;
-                }
-                match p.ty(ty) {
-                    Type::Def(id) if refined.contains(id) => {
-                        return Err(diagnostic(
-                            span,
-                            "a struct with a `where` clause cannot occur in a constant, container or deeper nested field",
-                        ));
-                    }
-                    Type::Def(id) => match &p.def(*id).kind {
-                        TypeDefKind::Struct(fs) => pending.extend(fs.iter().map(|f| f.ty)),
-                        TypeDefKind::Variant(cs) => {
-                            pending.extend(cs.iter().flat_map(|c| &c.fields).map(|f| f.ty))
-                        }
-                        TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
-                    },
-                    Type::Map(k, v) => pending.extend([*k, *v]),
-                    Type::Seq(t) | Type::Set(t) => pending.push(*t),
-                    Type::Tuple(ts) => pending.extend(ts),
-                    _ => {}
-                }
-            }
-        }
-        for &(id, check) in clauses {
-            if !checked.contains(&id) {
-                return Err(diagnostic(
-                    p.fns[check.index()].span,
-                    "`where` requires the model's state struct or a struct used directly as a state field",
-                ));
-            }
-        }
-        Ok(())
     }
 }

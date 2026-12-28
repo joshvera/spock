@@ -38,7 +38,6 @@ fn every_clause_must_be_well_typed() {
 fn unsupported_positions_never_lose_their_predicate() {
     rejects(&format!("struct Box<T> {{ v: T }} where true\n{MODEL}"), "generic");
     rejects(&format!("type Tag = | V {{ n: Int where n > 0 }};\n{MODEL}"), "variant payload");
-    rejects(&format!("const C: Seq<State> = [];\n{MODEL}"), "constant");
     rejects(&format!("struct Other {{ n: Int }} where self.n > 0\n{MODEL}"), "state struct");
 }
 
@@ -85,7 +84,6 @@ fn ordinary_type_expansion_cannot_erase_an_alias_predicate() {
     let alias = "type Pos = Int where self > 0;";
     for unsupported in [
         "type Alias = Pos;",
-        "const ZERO: Pos = 0;",
         "type Payload = | Value { x: Pos };",
         "fn identity(x: Pos) -> Int { x }",
         "type More = Map<Pos, Int>;",
@@ -93,7 +91,7 @@ fn ordinary_type_expansion_cannot_erase_an_alias_predicate() {
         "type More = Option<Pos>;",
         "type More = (Bool, Pos);",
     ] {
-        rejects(&format!("{alias}\n{unsupported}\n{MODEL}"), "direct type of a state field");
+        rejects(&format!("{alias}\n{unsupported}\n{MODEL}"), "state field or a constant");
     }
     rejects(&format!("type Bad = Int where self + 1;\n{MODEL}"), "Bool");
     rejects(&format!("type All<T> = Set<T> where true;\n{MODEL}"), "generic aliases");
@@ -138,7 +136,7 @@ fn assumptions_alone_cannot_check_state_refinements() {
 }
 
 #[test]
-fn a_checked_field_does_not_excuse_unchecked_occurrences_of_its_type() {
+fn each_occurrence_keeps_its_predicate_even_at_different_depths() {
     let source = r#"
 type Positive = Int where self > 0;
 struct Record { n: Positive }
@@ -155,7 +153,11 @@ model m { init = State::init; next = State::next; }
     let f = &p.fns[clauses[0].index()];
     assert_eq!(f.name, "where State.item (Record.n (Positive))");
     assert_eq!(&source[f.span.lo as usize..f.span.hi as usize], "self > 0");
-    rejects(&format!("const BAD: Record = Record {{ n: 0 }};\n{source}"), "constant");
+    let bound = format!("const BAD: Record = Record {{ n: 0 }};\n{source}");
+    let p = load("m.spock", &bound, None).unwrap();
+    p.validate().unwrap();
+    assert!(p.has_contracts());
+    assert!(p.model.assumptions.is_empty());
     for (ty, value) in [
         ("Seq<Record>", "[]"),
         ("Option<Record>", "None"),
@@ -164,6 +166,94 @@ model m { init = State::init; next = State::next; }
         let input = source
             .replace("struct State { item: Record }", &format!("struct Outer {{ hidden: Record }}\nstruct State {{ item: Record, other: {ty} }}"))
             .replace("item: Record { n: 1 }", &format!("item: Record {{ n: 1 }}, other: {value}"));
-        rejects(&input, "container or deeper");
+        let p = load("m.spock", &input, None).unwrap();
+        p.validate().unwrap();
+        let names =
+            p.model.invariants.iter().map(|f| p.fns[f.index()].name.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["where State.item (Record.n (Positive))", "where State.other (Record.n (Positive))"]
+        );
     }
+}
+
+#[test]
+fn aliases_guard_their_own_collection_positions() {
+    let source = r#"
+        type Pos = Int where self > 0;
+        struct State { a: Seq<Option<Pos>>, b: Map<Pos,Pos>, c: (Set<Pos>, Int), d: Result<Pos, Pos> }
+        impl State {
+            action init() -> State { State { a: [Some(1),None], b: { k -> k for k in {1} }, c: ({1},0), d: Ok(1) } }
+            action next(self) -> State { self }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let p = load("m.spock", source, None).unwrap();
+    p.validate().unwrap();
+    let labels =
+        p.model.invariants.iter().map(|id| p.fns[id.index()].name.as_str()).collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        [
+            "where State.a (Pos[].Some)",
+            "where State.b (Pos.key)",
+            "where State.b (Pos.value)",
+            "where State.c (Pos.0[])",
+            "where State.d (Pos.Ok)",
+            "where State.d (Pos.Err)"
+        ]
+    );
+}
+
+#[test]
+fn abstract_constants_are_assumed_but_initializers_must_establish_each_predicate() {
+    use spock_ir::{Builtin, ContractOwner, ExprKind as K};
+    let src = format!("type Pos = Int where self > 0; const A: (Pos, Seq<Pos>);\n{MODEL}");
+    let p = spock_types::load_abstract("m.spock", &src, None).unwrap();
+    p.validate().unwrap();
+    assert_eq!(p.model.assumptions.len(), 2);
+    assert!(!p.has_contracts());
+    let bound = src.replace("Seq<Pos>);", "Seq<Pos>) = (1,[0]);");
+    let p = load("m.spock", &bound, None).unwrap();
+    p.validate().unwrap();
+    assert!(p.model.assumptions.is_empty());
+    let K::Call(id, args) = &p.consts[0].value.as_ref().unwrap().kind else { panic!() };
+    assert!(args.is_empty());
+    let f = &p.fns[id.index()];
+    assert_eq!(f.name, "where const A");
+    let mut checks = 0;
+    f.body.visit(&mut |e| {
+        if let K::Builtin(Builtin::Contract { owner, post }, args) = &e.kind {
+            assert_eq!(*owner, ContractOwner::Function(*id));
+            assert!(*post);
+            assert_eq!(args.len(), 2);
+            assert_eq!(&bound[e.span.lo as usize..e.span.hi as usize], "self > 0");
+            checks += 1;
+        }
+    });
+    assert_eq!(checks, 2);
+}
+
+#[test]
+fn a_predicate_cannot_turn_a_constant_into_a_cycle() {
+    let src = format!("type Bound = Int where self <= LIMIT; const LIMIT: Bound = 1;\n{MODEL}");
+    rejects(&src, "needs itself");
+}
+
+#[test]
+fn a_recursive_variant_checks_all_reachable_records() {
+    let src = r#"
+        struct Item { n: Int where n >= 0 }
+        type List = | Empty | More(Item, List);
+        struct State { a: List }
+        impl State {
+            action init() -> State { State { a: Empty } }
+            action next(self) -> State { self }
+        }
+        model m {init = State::init; next = State::next;}
+    "#;
+    let p = load("m.spock", src, None).unwrap();
+    p.validate().unwrap();
+    assert_eq!(p.model.invariants.len(), 1);
+    assert!(p.fns.iter().any(|f| f.recursive && f.name.starts_with("where List")));
 }
