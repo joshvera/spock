@@ -128,3 +128,82 @@ fn one_word_set_uses_its_negative_base() {
         Some(4),
     );
 }
+
+fn int_model(valid: &str) -> String {
+    r#"
+struct State { a: Int, b: Int, k: 0..=2 }
+impl State {
+    action init() -> State { State { a: 3, b: -2, k: 0 } }
+    action next(self) -> State {
+        require self.k < 2;
+        Self { ..self, k: self.k + 1 }
+    }
+    fn valid(self) -> Bool {
+        self.k == 0 || (VALID)
+    }
+}
+model m { init = State::init; next = State::next; invariants = [State::valid]; deadlock = false; }
+"#
+    .replace("VALID", valid)
+}
+
+#[test]
+fn int_literals_are_sorted_and_deduplicated_without_a_bitset_domain() {
+    compare(
+        &int_model(
+            r#"
+        { self.a, self.b, self.a, -2 }.len() == 2 &&
+        { self.b, self.a, self.b }.min() == -2 &&
+        { self.a, self.b, self.b }.max() == 3 &&
+        { self.a, self.b, self.a } == { -2, 3 } &&
+        { self.a, self.b } == { self.b, self.a } &&
+        { self.a, self.a } <= { self.b, self.a } &&
+        !({ self.b, self.a } <= { self.b }) &&
+        { self.b, self.a } != { self.b } &&
+        (choose x in { self.a * 1000000000, self.b, self.a, self.b, -17 } { x > -2 }) == 3 &&
+        (all x in { self.b, self.a } { x != 0 }) &&
+        (exists x in { self.b, self.a } { x == 3 })
+    "#,
+        ),
+        Some(3),
+    );
+}
+#[test]
+fn int_literals_short_circuit_in_canonical_order() {
+    compare(
+        &int_model(
+            r#"
+        (choose x in { self.a, self.b } { x == -2 || 1 / (x - 3) == 0 }) == -2 &&
+        (exists x in { self.a, self.b } { x == -2 || 1 / (x - 3) == 0 }) &&
+        !(all x in { self.a, self.b } { x != -2 && 1 / (x - 3) == 0 })
+    "#,
+        ),
+        Some(3),
+    );
+}
+#[test]
+fn int_literals_do_not_hide_missing_witnesses_or_eager_errors() {
+    for expr in [
+        "(choose x in { self.a, self.b } { x == 4 }) > 0",
+        "(exists x in { self.a, 10 / (self.b + 2) } { true })",
+        "(exists x in { self.a, self.b } { x == 3 || 1 / (x + 2) == 0 })",
+        "{ self.a, 10 / (self.b + 2) }.len() == 2",
+        "{ self.a, 10 / (self.b + 2) } != { self.b }",
+    ] {
+        compare(&int_model(expr), None);
+    }
+}
+
+#[test]
+fn largest_sorted_literal_and_the_next_size_use_the_expected_backends() {
+    let source = int_model("{ 7, self.b, self.a, self.a, -2, -4, 1, 0 }.len() == 6");
+    compare(&source, Some(3));
+    let source = source.replace("7, self.b", "8, 7, self.b");
+    let p = spock_types::load("literal.spock", &source, None).unwrap();
+    let Seed::Ready { consts, init_states, .. } = spock_engine::seed(&p, &Options::exact()) else {
+        panic!("expected initial frontier");
+    };
+    let err =
+        lower(&p, &consts, &init_states, 6, 3, false).expect_err("literal exceeds sorting limit");
+    assert!(err.reason.contains("at most 8 elements"), "{err:?}");
+}

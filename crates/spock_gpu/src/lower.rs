@@ -3834,6 +3834,19 @@ impl<'a> LowerCtx<'a> {
                             );
                             (vs, None, None)
                         }
+                        set @ Sym::SetElems { .. } => {
+                            let choice = self.int_literal_predicate(
+                                &set,
+                                *local,
+                                env,
+                                SetFold::Choose,
+                                |this, env| {
+                                    let pred = this.lower_expr(body, env, depth)?;
+                                    this.sym_to_expr(&pred)
+                                },
+                            )?;
+                            return Ok(Sym::Expr(choice, expr.ty));
+                        }
                         other => {
                             let (elem_ty, dom, chunks, poss) =
                                 self.sym_as_set_chunks(&other, se.ty, false)?;
@@ -4053,6 +4066,11 @@ impl<'a> LowerCtx<'a> {
         }
         if matches!(op, BinOp::In) {
             return self.lower_in(l, r, lhs_ty, rhs_ty);
+        }
+        if matches!(op, BinOp::Subset)
+            && (matches!(l, Sym::SetElems { .. }) || matches!(r, Sym::SetElems { .. }))
+        {
+            return Ok(Sym::Expr(self.int_literal_relation(l, r, false)?, ty));
         }
         if matches!(op, BinOp::Union | BinOp::Intersect | BinOp::Diff | BinOp::Subset) {
             // Handle `(finite const set) - {e0, e1, ...}` (e.g. `(0..N) - {i}` where
@@ -5202,6 +5220,14 @@ impl<'a> LowerCtx<'a> {
                     (Sym::Const(Value::Set(vs)), _) => Ok(Sym::Const(Value::Int(vs.len() as i64))),
                     (Sym::Const(Value::Map(es)), _) => Ok(Sym::Const(Value::Int(es.len() as i64))),
                     (Sym::Const(Value::Seq(vs)), _) => Ok(Sym::Const(Value::Int(vs.len() as i64))),
+                    (Sym::SetElems { .. }, _) => {
+                        let len = self.with_int_literal(&a, true, |_, vars| {
+                            let mut terms = vec![PExpr::Int(i64::from(!vars.is_empty()))];
+                            terms.extend(vars.windows(2).map(|w| different(w[0], w[1])));
+                            Ok(fold_balanced_bin(PBinOp::Add, terms, PExpr::Int(0)))
+                        })?;
+                        Ok(Sym::Expr(len, ret_ty))
+                    }
                     (Sym::WideSet { chunks, .. }, _) => {
                         let mut acc: Option<PExpr> = None;
                         for c in chunks {
@@ -5463,6 +5489,13 @@ impl<'a> LowerCtx<'a> {
                     return best
                         .map(|n| Sym::Const(Value::Int(n)))
                         .ok_or_else(|| Ineligible::new("Min/Max on empty constant set"));
+                }
+                if matches!(a, Sym::SetElems { .. }) {
+                    let extreme = self.with_int_literal(&a, true, |_, vars| {
+                        let v = if is_max { vars.last() } else { vars.first() };
+                        Ok(v.copied().map(PExpr::Var).unwrap_or_else(div_zero))
+                    })?;
+                    return Ok(Sym::Expr(extreme, ret_ty));
                 }
                 let Type::Set(elem_ty) = self.program.ty(args[0].ty) else {
                     return Err(Ineligible::new("Min/Max argument is not a Set"));
@@ -5856,6 +5889,150 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// Bind a small Int literal eagerly. Its values need not fit any finite
+    /// bitset domain. For ordered consumers use a fixed insertion network
+    /// over the bindings, so even failing operands are evaluated exactly once.
+    fn with_int_literal(
+        &mut self,
+        set: &Sym,
+        ordered: bool,
+        build: impl FnOnce(&mut Self, &[u32]) -> Result<PExpr, Ineligible>,
+    ) -> Result<PExpr, Ineligible> {
+        // Sorting n elements needs n^2 nested lets, including the inputs.
+        // Keep at most 64 per literal; larger literals use the CPU.
+        const MAX_LITERAL: usize = 8;
+        let inputs = match set {
+            Sym::SetElems { elem_ty, elems, .. }
+                if matches!(self.program.ty(*elem_ty), Type::Int) && elems.len() <= MAX_LITERAL =>
+            {
+                elems.iter().map(|e| self.sym_to_expr(e)).collect::<Result<Vec<_>, _>>()?
+            }
+            Sym::Const(Value::Set(vals)) if vals.len() <= MAX_LITERAL => vals
+                .iter()
+                .map(|v| match v {
+                    Value::Int(n) => Ok(PExpr::Int(*n)),
+                    _ => Err(Ineligible::new("expected Int set literal")),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err(Ineligible::new("expected an Int set literal of at most 8 elements")),
+        };
+        let mut bound = Vec::new();
+        let mut vars = Vec::new();
+        for input in inputs {
+            let var = self.alloc_var();
+            bound.push((var, input));
+            vars.push(var);
+        }
+        if ordered {
+            for i in 1..vars.len() {
+                for j in (1..=i).rev() {
+                    let a = PExpr::Var(vars[j - 1]);
+                    let b = PExpr::Var(vars[j]);
+                    let less = PExpr::Bin {
+                        op: PBinOp::Lt,
+                        lhs: Box::new(a.clone()),
+                        rhs: Box::new(b.clone()),
+                    };
+                    for (k, yes, no) in [(j - 1, a.clone(), b.clone()), (j, b, a)] {
+                        vars[k] = self.alloc_var();
+                        bound.push((
+                            vars[k],
+                            PExpr::If {
+                                cond: Box::new(less.clone()),
+                                then: Box::new(yes),
+                                otherwise: Box::new(no),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        let mut body = build(self, &vars)?;
+        for (var, val) in bound.into_iter().rev() {
+            body = PExpr::Let { var, val: Box::new(val), body: Box::new(body) };
+        }
+        self.charge_unroll(&body)?;
+        Ok(body)
+    }
+
+    /// Ordered set traversal: skip duplicates before testing a predicate,
+    /// and stop on the first witness or counterexample, as the CPU does.
+    fn int_literal_predicate(
+        &mut self,
+        set: &Sym,
+        local: LocalId,
+        env: &[Binding],
+        fold: SetFold,
+        lower: impl Fn(&mut Self, &[Binding]) -> Result<PExpr, Ineligible>,
+    ) -> Result<PExpr, Ineligible> {
+        let Sym::SetElems { elem_ty, .. } = set else { unreachable!() };
+        self.with_int_literal(set, true, |this, vars| {
+            let mut env = env.to_vec();
+            let mut rest = match fold {
+                SetFold::Choose => div_zero(),
+                SetFold::All => PExpr::Bool(true),
+                SetFold::Any => PExpr::Bool(false),
+                _ => unreachable!(),
+            };
+            for (i, &v) in vars.iter().enumerate().rev() {
+                env[local.index()] = Some(Rc::new(Sym::Expr(PExpr::Var(v), *elem_ty)));
+                let pred = lower(this, &env)?;
+                let mut stop = if fold == SetFold::All { PExpr::Not(Box::new(pred)) } else { pred };
+                if i > 0 {
+                    stop = PExpr::Bin {
+                        op: PBinOp::And,
+                        lhs: Box::new(different(vars[i - 1], v)),
+                        rhs: Box::new(stop),
+                    };
+                }
+                rest = PExpr::If {
+                    cond: Box::new(stop),
+                    then: Box::new(if fold == SetFold::Choose {
+                        PExpr::Var(v)
+                    } else {
+                        PExpr::Bool(fold == SetFold::Any)
+                    }),
+                    otherwise: Box::new(rest),
+                };
+            }
+            Ok(rest)
+        })
+    }
+
+    fn int_literal_relation(&mut self, l: &Sym, r: &Sym, equal: bool) -> Result<PExpr, Ineligible> {
+        self.with_int_literal(l, false, |this, lhs| {
+            this.with_int_literal(r, false, |_, rhs| {
+                let subset = |a: &[u32], b: &[u32]| {
+                    let members = a
+                        .iter()
+                        .map(|x| {
+                            let matches = b
+                                .iter()
+                                .map(|y| PExpr::Bin {
+                                    op: PBinOp::Eq,
+                                    lhs: Box::new(PExpr::Var(*x)),
+                                    rhs: Box::new(PExpr::Var(*y)),
+                                })
+                                .collect();
+                            fold_balanced_bin(PBinOp::Or, matches, PExpr::Bool(false))
+                        })
+                        .collect();
+                    fold_balanced_bin(PBinOp::And, members, PExpr::Bool(true))
+                };
+                let forward = subset(lhs, rhs);
+                Ok(if equal {
+                    PExpr::Bin {
+                        op: PBinOp::And,
+                        lhs: Box::new(forward),
+                        rhs: Box::new(subset(rhs, lhs)),
+                    }
+                } else {
+                    forward
+                })
+            })
+        })
+    }
+
     /// A temporary bitset may have sparse keys. Check the actual values as
     /// well as the type before using `domain_lo + bit_index` for a member.
     fn linear_domain(&self, ty: Ty, domain: &[Value]) -> bool {
@@ -6086,6 +6263,11 @@ impl<'a> LowerCtx<'a> {
                     return range_loop(self, args[0].ty, lo_e, hi_e, next_budget);
                 }
                 let s = self.lower_expr(set_expr, env, depth)?;
+                if matches!(s, Sym::SetElems { .. }) {
+                    let fold = if exists { SetFold::Any } else { SetFold::All };
+                    let result = self.int_literal_predicate(&s, *local, env, fold, lower_rest)?;
+                    return Ok(Sym::Expr(result, ret_ty));
+                }
                 if let Sym::Const(Value::Set(vals)) = s {
                     debug_assert!(
                         is_canonical_set(&vals),
@@ -7375,6 +7557,9 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn lower_eq(&mut self, l: &Sym, r: &Sym, ty: Ty) -> Result<PExpr, Ineligible> {
+        if matches!(l, Sym::SetElems { .. }) || matches!(r, Sym::SetElems { .. }) {
+            return self.int_literal_relation(l, r, true);
+        }
         // Soundness (P0-S residual): comparing a runtime `Set<T>` against a constant set that
         // contains an element outside `T`'s domain is always `false`, NOT a range violation!
         if let Type::Set(elem_ty) = self.program.ty(ty)
@@ -9507,6 +9692,10 @@ fn is_cheap_pexpr(e: &PExpr) -> bool {
         e,
         PExpr::Bool(_) | PExpr::Int(_) | PExpr::Bits(_) | PExpr::Var(_) | PExpr::Read { .. }
     )
+}
+
+fn different(left: u32, right: u32) -> PExpr {
+    PExpr::Bin { op: PBinOp::Ne, lhs: Box::new(PExpr::Var(left)), rhs: Box::new(PExpr::Var(right)) }
 }
 
 fn domain_offset(dom: &[Value]) -> i64 {
