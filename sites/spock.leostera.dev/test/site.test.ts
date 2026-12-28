@@ -66,6 +66,8 @@ describe('spock.leostera.dev worker', () => {
     // Agents install or upgrade to the latest release, never keep whatever is installed.
     expect(txt).toContain('releases/latest');
     expect(txt).toContain('install.sh | sh');
+    expect(txt).toContain('install.sh | SPOCK_CUDA=1 sh');
+    expect(txt).toContain('checked on CUDA GPU');
     expect(txt).toContain('spock-cli@latest');
     expect(txt).not.toMatch(/\(v0\.\d+\)/);
   });

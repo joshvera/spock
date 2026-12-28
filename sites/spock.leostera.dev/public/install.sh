@@ -8,6 +8,7 @@
 # `SPOCK_VERSION`, `SPOCK_INSTALL_DIR` and `SPOCK_REPO`
 # say the same. With `gh` and a token (`GH_TOKEN`), the release is downloaded through
 # GitHub's API; else from its public URL.
+# Set SPOCK_CUDA=1 for a Linux glibc build that can use NVIDIA GPUs.
 
 set -eu
 
@@ -26,17 +27,30 @@ fail() {
 
 os="$(uname -s)"
 arch="$(uname -m)"
-case "$os/$arch" in
-  Linux/x86_64) target=x86_64-unknown-linux-musl ;;
-  Linux/aarch64 | Linux/arm64) target=aarch64-unknown-linux-musl ;;
-  Darwin/arm64) target=aarch64-apple-darwin ;;
-  Darwin/x86_64) target=x86_64-apple-darwin ;;
+case "${SPOCK_CUDA:-0}" in
+  0 | 1) ;;
+  *) fail "SPOCK_CUDA must be 0 or 1" ;;
+esac
+case "$os/$arch/${SPOCK_CUDA:-0}" in
+  Linux/x86_64/1) target=x86_64-unknown-linux-gnu ;;
+  Linux/aarch64/1 | Linux/arm64/1) target=aarch64-unknown-linux-gnu ;;
+  */1) fail "SPOCK_CUDA=1 requires Linux x86_64 or arm64 with glibc" ;;
+  Linux/x86_64/0) target=x86_64-unknown-linux-musl ;;
+  Linux/aarch64/0 | Linux/arm64/0) target=aarch64-unknown-linux-musl ;;
+  Darwin/arm64/0) target=aarch64-apple-darwin ;;
+  Darwin/x86_64/0) target=x86_64-apple-darwin ;;
   *) fail "spock has no prebuilt archive for $os on $arch: build it with \`cargo install spock-cli\`" ;;
 esac
 
 archive="spock-$target.tar.gz"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT INT TERM
+candidate=""
+cleanup() {
+  rm -rf "$work"
+  if [ -n "$candidate" ]; then rm -f "$candidate"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 
 if [ -z "${SPOCK_DOWNLOAD_URL:-}" ] && command -v gh >/dev/null 2>&1 && [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
   tag=""
@@ -70,8 +84,19 @@ fi
 
 tar -xzf "$work/$archive" -C "$work"
 mkdir -p "$dir"
-install -m 0755 "$work/spock" "$dir/spock"
-echo "Installed $("$dir/spock" --version) to $dir/spock"
+# A Linux host can have the right architecture but lack the requested
+# glibc loader. Run the verified binary before replacing a working install.
+candidate="$(mktemp "$dir/.spock.XXXXXXXX")"
+install -m 0755 "$work/spock" "$candidate"
+reported="$("$candidate" --version)" || fail "cannot run $target on this host"
+case "$version" in
+  v[0-9]*.[0-9]*.[0-9]*)
+    [ "$reported" = "spock ${version#v}" ] || fail "expected $version, got $reported" ;;
+esac
+[ ! -d "$dir/spock" ] || fail "$dir/spock is a directory"
+mv -f "$candidate" "$dir/spock"
+candidate=""
+echo "Installed $reported to $dir/spock"
 
 on_path() {
   [ "${PATH+x}" = x ] || return 1

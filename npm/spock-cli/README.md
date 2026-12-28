@@ -109,3 +109,7 @@ For each replay, start a fresh implementation, capture its initial state, dispat
 - Linux x64 (`linux-x64`, static musl)
 - Linux arm64 (`linux-arm64`, static musl)
 - Windows x64 (`win32-x64`)
+
+For NVIDIA CUDA on Linux, use a [glibc build](https://github.com/leostera/spock#nvidia-gpus-on-linux)
+and invoke it directly with `--gpu`. The npm wrapper always runs the bundled
+binary, which uses the CPU on Linux.

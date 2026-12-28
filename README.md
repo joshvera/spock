@@ -170,6 +170,24 @@ cargo gc build --release -p spock-cli
 The repository uses the `cargo gc` build wrapper.
 See [moving from 0.13.0 to 0.14.0](docs/migration.md) before upgrading syntax or automation.
 
+### NVIDIA GPUs on Linux
+
+CUDA needs a glibc build, the NVIDIA driver (`libcuda.so.1`) and a `clang++`
+with NVPTX support. The default Linux installer and npm package use portable
+musl binaries for CPU checks. If the [release](https://github.com/leostera/spock/releases)
+lists a `linux-gnu.tar.gz` archive for your x64 or arm64 system, request it
+with `SPOCK_CUDA=1`. Run this from a Spock checkout to try the included example.
+
+```sh
+curl -fsSL https://spock.leostera.dev/install.sh | SPOCK_CUDA=1 sh
+"$HOME/.local/bin/spock" check specs/tcommit.spock --gpu --no-cache
+```
+
+Look for `checked on CUDA GPU`. Spock reports a CPU fallback when the
+model or host cannot use CUDA. To pin a release, pass its tag to
+`SPOCK_CUDA=1 sh -s -- "$TAG"`. If the release only ships musl binaries
+(as in v0.21.0), use the Cargo install above on a glibc host instead.
+
 ## Go deeper
 
 - [Migration guide](docs/migration.md) covers `exists`/`any`, `Nat`, rooted imports,
