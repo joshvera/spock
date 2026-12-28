@@ -676,6 +676,7 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        let step_constraints = self.emit_action_constraints(&mut out);
         out.push_str("}\n\n");
 
         if self.uses_pow {
@@ -738,7 +739,7 @@ impl<'a> Emitter<'a> {
         }
 
         // 10. `model <name> { ... }`
-        self.emit_model(&assumption_fns, &mut out);
+        self.emit_model(&assumption_fns, &step_constraints, &mut out);
 
         out
     }
@@ -3882,34 +3883,34 @@ impl<'a> Emitter<'a> {
         ));
     }
 
-    /// Extract named sub-actions forbidden by `ACTION_CONSTRAINT` definitions of the form
-    /// `~ \E ... : Op1(...) \/ Op2(...) \/ ...` (e.g. `SingleActiveOpen` in `MCtcp`).
-    fn forbidden_action_constraint_ops(&self) -> HashSet<String> {
-        let mut out = HashSet::new();
-        for ac in &self.cfg.action_constraints {
-            if let Some(&def) = self.defs.get(ac.as_str())
-                && let ExprKind::Prefix(PrefixOp::Not, inner) = &def.body.kind
-            {
-                let mut cur: &Expr = inner;
-                while let ExprKind::Quant { kind: QuantKind::Exists, body, .. } = &cur.kind {
-                    cur = body;
-                }
-                for d in split_disjuncts(cur) {
-                    match &d.kind {
-                        ExprKind::Ident(n) => {
-                            out.insert(n.clone());
-                        }
-                        ExprKind::Apply { callee, .. } => {
-                            if let ExprKind::Ident(n) = &callee.kind {
-                                out.insert(n.clone());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+    /// An ACTION_CONSTRAINT filters transitions after generation. Removing
+    /// branches by name changes overlapping actions and hides boundary checks.
+    fn emit_action_constraints(&mut self, out: &mut String) -> Vec<String> {
+        let mut constraints = Vec::new();
+        for (i, name) in self.cfg.action_constraints.iter().enumerate() {
+            let Some(&def) = self.defs.get(name.as_str()) else {
+                self.unsupported_errors.push(format!("unknown ACTION_CONSTRAINT {name}"));
+                continue;
+            };
+            if self.env.ops.get(name).is_some_and(|sig| sig.is_temporal || sig.is_step_prop) {
+                self.unsupported_errors
+                    .push(format!("temporal ACTION_CONSTRAINT {name} requires a step predicate"));
+                continue;
             }
+            let mut method = format!("_step_constraint_{i}");
+            while self.op_names.values().any(|op| *op == method) {
+                method.push('_');
+            }
+            let expr = self.inline_step_action(&def.body, 12);
+            let mut scope = Scope::new(true);
+            scope.in_step_prop = true;
+            let body = self.emit_expr(&expr, &scope, Some(&Ty::Bool));
+            out.push_str(&format!(
+                "    fn {method}(self, next: State) -> Bool {{\n        {body}\n    }}\n\n"
+            ));
+            constraints.push(format!("State::{method}"));
         }
-        out
+        constraints
     }
 
     fn emit_action_expr(&mut self, expr: &Expr, scope: &Scope) -> String {
@@ -3991,22 +3992,7 @@ impl<'a> Emitter<'a> {
 
         // Disjunction of actions -> `any { ... }` (wrap multi-statement arms in `{ ... }`).
         if is_action_disjunction(expr, self.env) {
-            let forbidden = self.forbidden_action_constraint_ops();
-            let filtered: Vec<&Expr> = split_disjuncts(expr)
-                .into_iter()
-                .filter(|a| {
-                    let cname = match &a.kind {
-                        ExprKind::Ident(n) => Some(n.as_str()),
-                        ExprKind::Apply { callee, .. } => match &callee.kind {
-                            ExprKind::Ident(n) => Some(n.as_str()),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    cname.is_none_or(|n| !forbidden.contains(n))
-                })
-                .collect();
-            let arms: Vec<String> = filtered
+            let arms: Vec<String> = split_disjuncts(expr)
                 .into_iter()
                 .map(|a| {
                     let s = self.emit_action_expr(a, scope);
@@ -10838,7 +10824,12 @@ impl<'a> Emitter<'a> {
                     if self.empty_temporal_domain(&bound.domain, &Scope::new(false))))
     }
 
-    fn emit_model(&mut self, assumption_fns: &[String], out: &mut String) {
+    fn emit_model(
+        &mut self,
+        assumption_fns: &[String],
+        step_constraints: &[String],
+        out: &mut String,
+    ) {
         let model_name =
             self.opts.model_name.clone().unwrap_or_else(|| to_snake(&self.module.name));
         out.push_str(&format!("model {model_name} {{\n"));
@@ -10930,6 +10921,10 @@ impl<'a> Emitter<'a> {
             out.push_str(&format!("    constraints = [{}];\n", cons.join(", ")));
         }
 
+        if !step_constraints.is_empty() {
+            out.push_str(&format!("    step_constraints = [{}];\n", step_constraints.join(", ")));
+        }
+
         // Fairness from SPECIFICATION.
         if !self.spec.fairness.is_empty() {
             let f_strs: Vec<String> =
@@ -11005,9 +11000,7 @@ impl<'a> Emitter<'a> {
         }
 
         // Deadlock.
-        if matches!(self.cfg.check_deadlock, Some(false))
-            || !self.forbidden_action_constraint_ops().is_empty()
-        {
+        if matches!(self.cfg.check_deadlock, Some(false)) {
             out.push_str("    deadlock = false;\n");
         }
 
