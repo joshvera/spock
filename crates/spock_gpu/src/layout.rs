@@ -408,32 +408,40 @@ impl StateLayout {
         direct_total_maps: &[bool],
     ) -> Result<Vec<u32>, PackError> {
         let mut buf = vec![0u32; self.words];
+        self.pack_state_into(raw, state_idx, direct_total_maps, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// As above, into a caller-provided zeroed state.
+    pub(crate) fn pack_state_into(
+        &self,
+        raw: &spock_engine::RawSeed<'_>,
+        state_idx: usize,
+        direct_total_maps: &[bool],
+        buf: &mut [u32],
+    ) -> Result<(), PackError> {
+        debug_assert_eq!(buf.len(), self.words);
         for (i, field) in self.fields.iter().enumerate() {
             if direct_total_maps.get(i).copied().unwrap_or(false)
                 && let PackedTy::TotalMap { keys, val, stride_bits, .. } = &field.ty
             {
                 for k_idx in 0..keys.len() {
                     let s = raw.slotted_map_entry(state_idx, i, k_idx);
-                    pack_scalar(
-                        &mut buf,
-                        field.bit_offset + (k_idx as u32) * *stride_bits,
-                        val,
-                        s,
-                    )?;
+                    pack_scalar(buf, field.bit_offset + (k_idx as u32) * *stride_bits, val, s)?;
                 }
                 continue;
             }
             if is_direct_scalar_ty(&field.ty) {
                 let s = raw.scalar_field(state_idx, i);
                 if !matches!(s, spock_engine::RawScalar::Compound) {
-                    pack_scalar(&mut buf, field.bit_offset, &field.ty, s)?;
+                    pack_scalar(buf, field.bit_offset, &field.ty, s)?;
                     continue;
                 }
             }
             let val = raw.decode_state_field(state_idx, i);
-            pack_value(&mut buf, field.bit_offset, &field.ty, &val)?;
+            pack_value(buf, field.bit_offset, &field.ty, &val)?;
         }
-        Ok(buf)
+        Ok(())
     }
 
     /// Unpacks `self.words` `u32` words back into `spock_ir::Value` fields.

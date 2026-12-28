@@ -696,6 +696,22 @@ pub fn run_metal(
     max_distinct: Option<u64>,
     max_memory_bytes: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
+    run_metal_init(
+        prog,
+        &crate::Initial::Rows(init_packed.into()),
+        init_generated,
+        max_distinct,
+        max_memory_bytes,
+    )
+}
+
+pub(crate) fn run_metal_init(
+    prog: &PackedProgram,
+    init_packed: &crate::Initial<'_>,
+    init_generated: u64,
+    max_distinct: Option<u64>,
+    max_memory_bytes: Option<u64>,
+) -> Result<(PackedOutcome, GpuStats), String> {
     let budget = spock_engine::memory::Budget::from_max(max_memory_bytes);
     budget.check(0).map_err(|msg| msg.to_owned())?;
     let _budget_guard = MetalBudgetGuard::enter(budget);
@@ -713,6 +729,7 @@ pub fn run_metal(
             max_distinct,
         );
     }
+    let init_packed = init_packed.rows()?;
 
     let t_compile = Instant::now();
 

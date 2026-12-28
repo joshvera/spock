@@ -6,6 +6,7 @@
 
 pub mod cuda;
 pub mod eval;
+mod initial;
 pub mod layout;
 pub mod lower;
 pub mod msl;
@@ -29,6 +30,7 @@ use spock_ir::Program;
 
 use crate::{
     eval::{PackedOutcome, run_packed_cpu},
+    initial::Initial,
     layout::{Ineligible, PackError},
 };
 
@@ -75,24 +77,30 @@ pub fn run_native_gpu(
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
-    run_native_gpu_with_memory(prog, init_packed, init_generated, max_distinct, None)
+    run_native_gpu_with_memory(
+        prog,
+        &Initial::Rows(init_packed.into()),
+        init_generated,
+        max_distinct,
+        None,
+    )
 }
 
 fn run_native_gpu_with_memory(
     prog: &lower::PackedProgram,
-    init_packed: &[Vec<u32>],
+    init_packed: &Initial<'_>,
     init_generated: u64,
     max_distinct: Option<u64>,
     max_memory_bytes: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
     #[cfg(target_os = "macos")]
     {
-        metal_rt::run_metal(prog, init_packed, init_generated, max_distinct, max_memory_bytes)
+        metal_rt::run_metal_init(prog, init_packed, init_generated, max_distinct, max_memory_bytes)
     }
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     {
         let _ = max_memory_bytes;
-        cuda_rt::run_cuda(prog, init_packed, init_generated, max_distinct)
+        cuda_rt::run_cuda_init(prog, init_packed, init_generated, max_distinct)
     }
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     {
@@ -449,64 +457,7 @@ pub fn check_with_options(
                     gpu_live_plan,
                 )?,
             };
-            let direct_maps = prog.layout.direct_total_map_fields(&raw);
-            let n_states = raw.len();
-            let pack_res: Result<Vec<Vec<u32>>, PackError> =
-                if n_states >= 4_096 && raw.workers() > 1 {
-                    let n_threads = raw.workers().min(12);
-                    let chunk_size = n_states.div_ceil(n_threads).max(1);
-                    let layout = &prog.layout;
-                    let chunks: Vec<Result<Vec<Vec<u32>>, PackError>> = std::thread::scope(|s| {
-                        let mut handles = Vec::new();
-                        let mut start = 0usize;
-                        while start < n_states {
-                            let end = (start + chunk_size).min(n_states);
-                            let raw_ref = &raw;
-                            let dm = &direct_maps;
-                            handles.push(s.spawn(move || {
-                                let mut out = Vec::with_capacity(end - start);
-                                for idx in start..end {
-                                    out.push(layout.pack_state_raw(raw_ref, idx, dm)?);
-                                }
-                                Ok(out)
-                            }));
-                            start = end;
-                        }
-                        handles.into_iter().map(|h| h.join().expect("pack worker")).collect()
-                    });
-                    let mut merged = Vec::with_capacity(n_states);
-                    let mut err: Option<PackError> = None;
-                    for c in chunks {
-                        match c {
-                            Ok(mut v) => merged.append(&mut v),
-                            Err(e) => {
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    match err {
-                        Some(e) => Err(e),
-                        None => Ok(merged),
-                    }
-                } else {
-                    let mut out = Vec::with_capacity(n_states);
-                    let mut err: Option<PackError> = None;
-                    for idx in 0..n_states {
-                        match prog.layout.pack_state_raw(&raw, idx, &direct_maps) {
-                            Ok(words) => out.push(words),
-                            Err(e) => {
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    match err {
-                        Some(e) => Err(e),
-                        None => Ok(out),
-                    }
-                };
-            match pack_res {
+            match initial::pack(&prog, &raw) {
                 Ok(init_packed) => {
                     return Ok((
                         consts,
@@ -589,15 +540,8 @@ pub fn check_with_options(
                     gpu_options.skip_liveness,
                     gpu_live_plan,
                 )?;
-                let direct_maps = prog.layout.direct_total_map_fields(&raw);
-                let mut out = Vec::with_capacity(raw.len());
-                for idx in 0..raw.len() {
-                    out.push(
-                        prog.layout
-                            .pack_state_raw(&raw, idx, &direct_maps)
-                            .map_err(|e| Ineligible::new(format!("{e:?}")))?,
-                    );
-                }
+                let out =
+                    initial::pack(&prog, &raw).map_err(|e| Ineligible::new(format!("{e:?}")))?;
                 Ok((prog, out))
             });
             match repacked {
@@ -610,7 +554,7 @@ pub fn check_with_options(
         }
         first_iter = false;
 
-        let compacted_bits = compact::compact_packed_program(&mut prog, &mut init_packed);
+        let compacted_bits = init_packed.compact(&mut prog);
         if compacted_bits > 0 && std::env::var_os("SPOCK_GPU_DEBUG").is_some() {
             eprintln!(
                 "spock_gpu compact: eliminated {} constant bits -> total_bits={} words={}",
@@ -621,7 +565,12 @@ pub fn check_with_options(
         let (outcome, stats) = match backend {
             Backend::PackedCpu => {
                 let t = Instant::now();
-                let out = run_packed_cpu(&prog, &init_packed, init_generated, options.max_distinct);
+                let out = run_packed_cpu(
+                    &prog,
+                    init_packed.rows()?,
+                    init_generated,
+                    options.max_distinct,
+                );
                 let st = GpuStats {
                     bfs_ms: t.elapsed().as_secs_f64() * 1000.0,
                     state_words: prog.layout.words,
@@ -670,7 +619,7 @@ pub fn check_with_options(
             Backend::Metal => {
                 #[cfg(target_os = "macos")]
                 {
-                    match metal_rt::run_metal(
+                    match metal_rt::run_metal_init(
                         &prog,
                         &init_packed,
                         init_generated,
@@ -716,7 +665,7 @@ pub fn check_with_options(
             Backend::Cuda => {
                 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
                 {
-                    match cuda_rt::run_cuda(
+                    match cuda_rt::run_cuda_init(
                         &prog,
                         &init_packed,
                         init_generated,

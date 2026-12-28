@@ -1193,6 +1193,15 @@ pub fn run_cuda(
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
+    run_cuda_init(prog, &crate::Initial::Rows(init_packed.into()), init_generated, max_distinct)
+}
+
+pub(crate) fn run_cuda_init(
+    prog: &PackedProgram,
+    init_packed: &crate::Initial<'_>,
+    init_generated: u64,
+    max_distinct: Option<u64>,
+) -> Result<(PackedOutcome, GpuStats), String> {
     let ctx = CudaCtx::new()?;
     let t_compile = Instant::now();
     // Cumulative compile-only budget across tiers (never counts BFS wall time: P2-AQ).
@@ -1203,6 +1212,7 @@ pub fn run_cuda(
         }
         return live::run(&ctx, prog, init_packed, init_generated, &mut compile_budget);
     }
+    let init_packed = init_packed.rows()?;
     let src = emit_cuda(prog)?;
     let (module, clang_ms, ptxas_ms, ptx_len) = compile_and_load(&ctx, &src, &mut compile_budget)?;
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;

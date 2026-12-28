@@ -178,7 +178,7 @@ pub(crate) fn run_metal_liveness(
     device: &Device,
     queue: &CommandQueue,
     prog: &PackedProgram,
-    init_packed: &[Vec<u32>],
+    init_packed: &crate::Initial<'_>,
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
@@ -241,7 +241,14 @@ pub(crate) fn run_metal_liveness(
     let mut t_grow_ms = 0.0f64;
 
     // Recording BFS buffers.
+    // Recording kernels address edges and packed state words with u32 indices.
+    if n_init > u32::MAX as usize || w == 0 {
+        return Err("invalid Metal liveness initial state layout".to_owned());
+    }
     let mut states_cap: usize = (n_init + n_init / 4).max(65_536);
+    if states_cap > u32::MAX as usize / w.max(6) {
+        return Err("Metal liveness initial buffer exceeds the device index range".to_owned());
+    }
     let mut table_cap: usize = (states_cap * 2).next_power_of_two();
     let mut edge_cap: usize = (states_cap * 6).max(1_048_576);
     let mut cand_cap: usize = 2_097_152;
@@ -291,10 +298,19 @@ pub(crate) fn run_metal_liveness(
     // Upload initial packed states into `states[0..n_init]` and hash them into `table`.
     unsafe {
         let ptr = states_buf.contents() as *mut u32;
-        for (i, st) in init_packed.iter().enumerate() {
-            for (wi, &word) in st.iter().enumerate() {
-                *ptr.add(i * w + wi) = word;
+        match init_packed {
+            crate::Initial::Words(words) if w == 1 => {
+                std::ptr::copy_nonoverlapping(words.as_ptr(), ptr, n_init);
             }
+            crate::Initial::Rows(rows) if w > 0 => {
+                for (i, row) in rows.iter().enumerate() {
+                    if row.len() != w {
+                        return Err("invalid Metal liveness initial state width".to_owned());
+                    }
+                    std::ptr::copy_nonoverlapping(row.as_ptr(), ptr.add(i * w), w);
+                }
+            }
+            _ => return Err("invalid Metal liveness initial state layout".to_owned()),
         }
         let ctrl = rec_ctrl_buf.contents() as *mut u32;
         *ctrl.add(0) = n_init as u32;

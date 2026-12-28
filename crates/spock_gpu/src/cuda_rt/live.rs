@@ -100,7 +100,7 @@ fn rehash(
 pub(super) fn run(
     ctx: &CudaCtx,
     prog: &PackedProgram,
-    init: &[Vec<u32>],
+    init: &crate::Initial<'_>,
     init_generated: u64,
     budget: &mut std::time::Duration,
 ) -> Result<(PackedOutcome, GpuStats), String> {
@@ -113,7 +113,7 @@ pub(super) fn run(
             GpuStats::default(),
         ));
     }
-    if n_init >= 1 << 31 || w == 0 || init.iter().any(|s| s.len() != w) {
+    if n_init >= 1 << 31 || w == 0 {
         return Err("invalid CUDA liveness initial state layout or count".to_owned());
     }
     let compile_start = Instant::now();
@@ -134,7 +134,13 @@ pub(super) fn run(
     let start = Instant::now();
     let status = ctx.alloc_zeroed(mem::size_of::<StatusWords>())?;
     let mut states = ctx.alloc(bytes(n_init.max(4096), w)?)?;
-    states.upload_slice(&init.concat())?;
+    match init {
+        crate::Initial::Words(words) if w == 1 => states.upload_slice(words)?,
+        crate::Initial::Rows(rows) if rows.iter().all(|s| s.len() == w) => {
+            states.upload_slice(&rows.concat())?;
+        }
+        _ => return Err("invalid CUDA liveness initial state width".to_owned()),
+    }
     let capacity =
         (2 * n_init).max(8192).checked_next_power_of_two().ok_or("CUDA live table too large")?;
     let mut slots = ctx.alloc_zeroed(bytes(capacity, 1)?)?;
