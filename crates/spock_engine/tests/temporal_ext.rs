@@ -918,6 +918,52 @@ fn exists_var_sparse_step_targets_preserve_tuple_indices() {
 }
 
 #[test]
+fn exists_var_hidden_closures_preserve_partitions_and_errors() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { self }
+        }
+        fn same_team() -> Temporal {
+            exists_var h in 0..4 {
+                always(fn(s: State, t: State) { h / 2 == after(h) / 2 }) &&
+                eventually(fn(s: State) { h == 2 }) &&
+                eventually(fn(s: State) { h == 3 })
+            }
+        }
+        fn split_team() -> Temporal {
+            exists_var h in 0..4 {
+                always(fn(s: State, t: State) { h / 2 == after(h) / 2 }) &&
+                eventually(fn(s: State) { h == 0 }) &&
+                eventually(fn(s: State) { h == 3 })
+            }
+        }
+        fn partial() -> Temporal {
+            exists_var h in 0..2 {
+                always(fn(s: State, t: State) { h == 0 || 1 / after(h) == 1 }) &&
+                eventually(fn(s: State) { s.x == 0 })
+            }
+        }
+        model same { init = State::init; next = State::next; properties = [same_team]; }
+        model split { ..same; properties = [split_team]; }
+        model checked { ..same; properties = [partial]; }
+    "#;
+    // Hidden steps can change the low bit but cannot cross the partition.
+    assert_eq!(run_both_backends(src, "same").outcome, Outcome::Ok);
+    assert!(matches!(
+        run_both_backends(src, "split").outcome,
+        Outcome::TemporalViolated { ending: Ending::Stutters, .. }
+    ));
+    // Reaching 1 from 0 does not authorize skipping the closure at 1.
+    // The reverse step 1 -> 0 is undefined.
+    assert!(matches!(
+        run_both_backends(src, "checked").outcome,
+        Outcome::Error { ref message, .. } if message.contains("division by zero")
+    ));
+}
+
+#[test]
 fn exists_var_liveness_weak_eventually_phase2() {
     // Phase 2 weak NBA path (Miyano-Hayashi breakpoint complementation):
     // Hidden prophecy `target: Bool` is constant and must eventually match `s.out == Some(target)`.

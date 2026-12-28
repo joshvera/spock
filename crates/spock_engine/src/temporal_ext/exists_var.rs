@@ -516,6 +516,16 @@ fn live_projection(adj: &[Vec<u32>], accepting: &[Vec<bool>]) -> (Vec<bool>, boo
     (live, weak)
 }
 
+#[derive(Clone)]
+enum HiddenClosure {
+    Masks {
+        reachable: BeliefSet,
+        accepting: BeliefSet,
+    },
+    /// Another control at the same model state stores both masks directly.
+    Shared(usize),
+}
+
 /// Lazily evaluates the stuttering-closed projected transition-based Büchi automaton `B_proj`
 /// over control states `p = q * K + x` (`0..Q_B * K`).
 struct ProjAutomaton<'p, 'v, 'a, 'c, 's> {
@@ -531,7 +541,7 @@ struct ProjAutomaton<'p, 'v, 'a, 'c, 's> {
     state_val_cache: FxHashMap<(u32, usize), bool>,
     step_val_cache: FxHashMap<(u32, u32, usize, u32, usize), bool>,
     valid_cache: FxHashMap<u32, Rc<BeliefSet>>,
-    hidden_cache: FxHashMap<(u32, usize), (BeliefSet, BeliefSet)>,
+    hidden_cache: FxHashMap<(u32, usize), HiddenClosure>,
     post_cache: FxHashMap<(u32, u32, usize), (BeliefSet, BeliefSet)>,
     /// Optional per-model-state mask of live `(u, p)` pairs in `M x B_proj`.
     live_mask: Option<Vec<BeliefSet>>,
@@ -716,7 +726,7 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
     }
 
     /// Computes `(reach_plain, reach_acc)` from `p` via `0+` hidden-only steps at fixed `u`.
-    fn hidden_closure(&mut self, u: u32, p: usize) -> Result<(BeliefSet, BeliefSet), Error> {
+    fn hidden_closure(&mut self, u: u32, p: usize) -> Result<HiddenClosure, Error> {
         if let Some(cached) = self.hidden_cache.get(&(u, p)) {
             return Ok(cached.clone());
         }
@@ -758,8 +768,23 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
             }
         }
 
-        self.hidden_cache.insert((u, p), (reach_plain.clone(), reach_acc.clone()));
-        Ok((reach_plain, reach_acc))
+        // Finish the traversal first: a different starting tuple may expose a
+        // predicate error even if it eventually reaches the same controls.
+        // Try one representative in this label, without indexing all masks.
+        let start = p / self.k * self.k;
+        if start < p
+            && let Some(rep) = reach_plain.iter_ones_in(start..p).next()
+            && let Some(HiddenClosure::Masks { reachable, accepting }) =
+                self.hidden_cache.get(&(u, rep))
+            && *reachable == reach_plain
+            && *accepting == reach_acc
+        {
+            self.hidden_cache.insert((u, p), HiddenClosure::Shared(rep));
+            return Ok(HiddenClosure::Shared(rep));
+        }
+        let closure = HiddenClosure::Masks { reachable: reach_plain, accepting: reach_acc };
+        self.hidden_cache.insert((u, p), closure.clone());
+        Ok(closure)
     }
 
     /// Computes `(succ_all, succ_acc)` from `p` across step `u -> v` (`same_u` iff `u == v` stutter),
@@ -774,7 +799,12 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         if let Some(cached) = self.post_cache.get(&(u, v, p)) {
             return Ok(cached.clone());
         }
-        let (reach_plain, reach_acc) = self.hidden_closure(u, p)?;
+        // For fixed (u, v) only the two closure masks affect the result.
+        // Shared points directly to Masks, so redirection takes one hop.
+        let (reach_plain, reach_acc) = match self.hidden_closure(u, p)? {
+            HiddenClosure::Masks { reachable, accepting } => (reachable, accepting),
+            HiddenClosure::Shared(rep) => return self.post_step_raw(u, v, same_u, rep),
+        };
         let valid_v = self.valid_at(v)?;
         let mut succ_all = BeliefSet::empty(self.n);
         let mut succ_acc = BeliefSet::empty(self.n);
