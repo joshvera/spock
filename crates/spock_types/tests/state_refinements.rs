@@ -83,14 +83,12 @@ fn an_alias_checks_each_use_and_keeps_its_own_field_predicate() {
 fn ordinary_type_expansion_cannot_erase_an_alias_predicate() {
     let alias = "type Pos = Int where self > 0;";
     for unsupported in [
-        "fn identity(x: Pos) -> Int { x }",
-        "type Alias = Pos; fn input(x: Alias) -> Bool { true }",
-        "type More = Map<Pos, Int>; fn input(x: More) -> Bool { true }",
-        "type More = Seq<Pos>; fn input(x: More) -> Bool { true }",
-        "type More = Option<Pos>; fn input(x: More) -> Bool { true }",
-        "type More = (Bool, Pos); fn input(x: More) -> Bool { true }",
+        "fn input() -> Int { let x: Pos = 0; x }",
+        "type Alias = Pos; fn input() -> Int { let x: Alias = 0; x }",
+        "type More = Seq<Pos>; fn input() -> Int { let xs: More = [0]; xs[0] }",
+        "fn input(x: fn(Pos) -> Int) -> Bool { true }",
     ] {
-        rejects(&format!("{alias}\n{unsupported}\n{MODEL}"), "state field or a constant");
+        rejects(&format!("{alias}\n{unsupported}\n{MODEL}"), "concrete callable signature");
     }
     rejects(&format!("type Bad = Int where self + 1;\n{MODEL}"), "Bool");
     rejects(&format!("type All<T> = Set<T> where true;\n{MODEL}"), "generic aliases");
@@ -324,4 +322,96 @@ fn guarded_chains_keep_builtins_and_disallow_shadowing() {
         let src = format!("type X = {name} where true;\n{MODEL}");
         load("m.spock", &src, None).unwrap();
     }
+}
+
+#[test]
+fn signature_refinements_run_before_explicit_contracts_on_the_same_parameters_and_result() {
+    use spock_ir::{Builtin, ContractOwner, ExprKind as K, LocalId};
+    let src = format!(
+        r#"
+        type Small = Pos where self < 10;
+        type Pos = Int where self > 0;
+        fn pair(x: Small, y: Seq<Pos>) -> (Int, Small)
+            requires y.len() > 0
+            ensures true
+        {{ (x, y[0]) }}
+        {MODEL}
+    "#
+    );
+    let p = load("m.spock", &src, None).unwrap();
+    p.validate().unwrap();
+    let f = p.fns.iter().find(|f| f.name == "pair").unwrap();
+    let mut e = &f.body;
+    let mut positions = Vec::new();
+    let mut result = None;
+    while let K::Let { local, value, body } = &e.kind {
+        e = body;
+        let K::Builtin(Builtin::Contract { owner, post }, args) = &value.kind else {
+            result = Some(*local);
+            continue;
+        };
+        assert!(matches!(owner, ContractOwner::Function(_)));
+        assert_eq!(owner.name(&p), "pair");
+        let text = &src[value.span.lo as usize..value.span.hi as usize];
+        let local = match &args[0].kind {
+            K::Call(_, values) => {
+                let K::Local(actual) = values[0].kind else { panic!() };
+                if *post {
+                    assert_eq!(Some(actual), result);
+                }
+                Some(actual)
+            }
+            _ => None,
+        };
+        positions.push((*post, local, text));
+    }
+    assert_eq!(
+        positions,
+        [
+            (false, Some(LocalId(0)), "self > 0"),
+            (false, Some(LocalId(0)), "self < 10"),
+            (false, Some(LocalId(1)), "self > 0"),
+            (false, None, "requires y.len() > 0"),
+            (true, result, "self > 0"),
+            (true, result, "self < 10"),
+            (true, None, "ensures true"),
+        ]
+    );
+}
+
+#[test]
+fn imported_predicates_guard_action_arguments_without_binding_the_receiver() {
+    use spock_ir::{Builtin, ExprKind as K, LocalId, Step};
+    struct Files;
+    impl spock_types::Files for Files {
+        fn read(&self, _: &str) -> Result<String, String> {
+            Ok("type Pos = Int where self > 0;".into())
+        }
+    }
+    let src = r#"use limits;
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 1 } }
+            action update(self, x: limits::Pos) -> State { State { x } }
+            action next(self) -> State { self.update(0) }
+        }
+        model m { init = State::init; next = State::next; expect = contract(State::update); }
+    "#;
+    let p = spock_types::load_all_with("spec/m.spock", src, None, &Files).unwrap();
+    let a = p.actions.iter().find(|a| a.name == "State::update").unwrap();
+    let Step::Let { value, .. } = &a.body else { panic!() };
+    assert_eq!(p.files[value.span.file as usize], "spec/limits.spock");
+    let K::Builtin(Builtin::Contract { owner, post: false }, args) = &value.kind else { panic!() };
+    assert_eq!(owner.name(&p), "State::update");
+    let K::Call(_, values) = &args[0].kind else { panic!() };
+    assert_eq!(values[0].kind, K::Local(LocalId(1)));
+}
+
+#[test]
+fn an_implicit_return_contract_is_available_as_a_suite_expectation() {
+    let model =
+        MODEL.replace("next = State::next;", "next = State::next; expect = contract(zero);");
+    let source = format!("type Pos = Int where self > 0; fn zero() -> Pos {{ 0 }}\n{model}");
+    let loaded = spock_types::load_with_expect("m.spock", &source, None).unwrap();
+    assert_eq!(loaded.expect, spock_types::Expect::Contract(Some("zero".to_owned())));
 }

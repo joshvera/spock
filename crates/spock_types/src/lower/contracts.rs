@@ -2,9 +2,26 @@
 //! when a callable is entered. A postcondition sees the original arguments and
 //! exactly one evaluated result, including on each successful action branch.
 
-use super::{Body, Callable, Lowerer, R, with_lets};
-use spock_ir::{Builtin, ContractOwner, Expr, ExprKind as K, LocalId, Step, Ty};
-use spock_syntax::ast::{ContractClause, ContractKind};
+use super::{Body, Callable, Lowerer, R, make::Make, projections::Pick, with_lets};
+use spock_ir::{Builtin, ContractOwner, Expr, ExprKind as K, FnId, LocalId, Step, Ty};
+use spock_syntax::{
+    Span,
+    ast::{ContractClause, ContractKind},
+};
+
+/// A refined argument contributes a precondition, a refined result a
+/// postcondition. Keep the local annotation and original predicate spans
+/// separate: a predicate can be imported from a different source file.
+pub(super) struct SignatureCheck {
+    param: Option<LocalId>,
+    predicate: FnId,
+    span: Span,
+}
+
+enum Clause<'a> {
+    Implicit(SignatureCheck),
+    Explicit(&'a ContractClause),
+}
 
 /// The leading lets and the lets immediately inside the result binding also
 /// identify the preconditions and postconditions to the symbolic checker.
@@ -32,6 +49,28 @@ impl Lowerer<'_> {
         found
     }
 
+    pub(super) fn signature_clause(
+        &mut self,
+        key: &str,
+        param: Option<LocalId>,
+        span: Span,
+        path: Vec<Pick>,
+        check: FnId,
+    ) {
+        let (owner, params, ret) = match &self.callables[key] {
+            Callable::Fn { id, params, ret } => (ContractOwner::Function(*id), params, *ret),
+            Callable::Action { id, params, ret } => (ContractOwner::Action(*id), params, *ret),
+            Callable::Formula { .. } => unreachable!("formula has no value signature"),
+        };
+        let ty = param.map_or(ret, |local| params[local.index()]);
+        let predicate = self.alias_projection(ty, path, check, &mut String::new());
+        self.signature_checks.entry(owner).or_default().push(SignatureCheck {
+            param,
+            predicate,
+            span,
+        });
+    }
+
     pub(super) fn contracts(
         &mut self,
         body: &mut Body,
@@ -40,31 +79,51 @@ impl Lowerer<'_> {
         ret: Ty,
     ) -> R<Checks> {
         let mut checks = Checks::default();
-        if clauses.is_empty() {
+        let mut implicit = self.signature_checks.remove(&owner).unwrap_or_default();
+        if clauses.is_empty() && implicit.is_empty() {
             return Ok(checks);
         }
+        // Declared types guard explicit clauses, e.g. a NonEmpty argument
+        // must be checked before evaluating a requires involving its head.
+        implicit.sort_by_key(|c| c.param.map_or(u32::MAX, |id| id.0));
         let bool_ty = self.bool_ty();
-        for clause in clauses {
-            let post = clause.kind == ContractKind::Ensures;
-            body.enter();
+        let items =
+            implicit.into_iter().map(Clause::Implicit).chain(clauses.iter().map(Clause::Explicit));
+        for item in items {
+            let (post, span, at) = match &item {
+                Clause::Implicit(c) => {
+                    (c.param.is_none(), c.span, self.program.fns[c.predicate.index()].span)
+                }
+                Clause::Explicit(c) => (c.kind == ContractKind::Ensures, c.span, self.sp(c.span)),
+            };
+            let make = Make { bool_ty, at };
             let result = post.then(|| {
-                // One result local across all clauses. Only postconditions can
-                // see it, even if a parameter or a function is named "result".
-                let (id, _) = *checks
-                    .result
-                    .get_or_insert_with(|| (body.fresh("result", ret, clause.span), ret));
-                body.scopes.last_mut().unwrap().push(("result".to_owned(), id));
+                let (id, _) =
+                    *checks.result.get_or_insert_with(|| (body.fresh("result", ret, span), ret));
                 id
             });
-            let predicate = self.expr(body, &clause.predicate, Some(bool_ty));
-            body.leave();
-            let mut args = vec![predicate?];
+            let predicate = match item {
+                Clause::Implicit(c) => {
+                    let local = c.param.or(result).expect("a parameter or result");
+                    let arg = make.expr(K::Local(local), body.ty(local));
+                    make.bool(K::Call(c.predicate, vec![arg]))
+                }
+                Clause::Explicit(c) => {
+                    body.enter();
+                    if let Some(id) = result {
+                        body.scopes.last_mut().unwrap().push(("result".to_owned(), id));
+                    }
+                    let value = self.expr(body, &c.predicate, Some(bool_ty));
+                    body.leave();
+                    value?
+                }
+            };
+            let mut args = vec![predicate];
             for id in (0..body.param_count as u32).map(LocalId).chain(result) {
-                args.push(self.mk(K::Local(id), body.ty(id), clause.span));
+                args.push(make.expr(K::Local(id), body.ty(id)));
             }
-            let test =
-                self.mk(K::Builtin(Builtin::Contract { owner, post }, args), bool_ty, clause.span);
-            let local = body.fresh("(contract)", bool_ty, clause.span);
+            let test = make.bool(K::Builtin(Builtin::Contract { owner, post }, args));
+            let local = body.fresh("(contract)", bool_ty, span);
             let list = if post { &mut checks.after } else { &mut checks.before };
             list.push((local, test));
         }
@@ -128,7 +187,7 @@ impl Lowerer<'_> {
         predicates: Vec<spock_ir::FnId>,
         assumptions: &mut Vec<spock_ir::FnId>,
     ) {
-        use super::make::{Frame, Make};
+        use super::make::Frame;
         use spock_ir as ir;
         let bool_ty = self.bool_ty();
         let constant = &mut self.program.consts[id.index()];

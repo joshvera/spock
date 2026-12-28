@@ -10,6 +10,7 @@ use spock_ir::{self as ir, ExprKind as K, FnId, Ty, Type, TypeDefKind, TypeId};
 use spock_syntax::{Diagnostic, Span, ast};
 use std::collections::BTreeMap;
 
+#[derive(Default)]
 pub(super) struct Clauses {
     fields: Vec<(TypeId, FnId)>,
     constants: Vec<Vec<FnId>>,
@@ -18,8 +19,7 @@ pub(super) struct Clauses {
 impl Lowerer<'_> {
     /// Typecheck every clause in its declaring unit, even when checking a library without
     /// a model. These functions are internal, so a user method called `where` stays legal.
-    pub(super) fn where_clauses(&mut self) -> R<Clauses> {
-        let mut clauses = self.alias_clauses()?;
+    pub(super) fn where_clauses(&mut self, mut clauses: Clauses) -> R<Clauses> {
         for unit in 0..self.units.len() {
             self.in_unit(unit, |this| {
                 for item in &this.unit().file.items {
@@ -55,7 +55,10 @@ impl Lowerer<'_> {
     /// Check each clause in the declaring unit and forward it to every use,
     /// children before parents. Joining repeated paths to the same predicate
     /// at each alias keeps a diamond of aliases from expanding exponentially.
-    fn alias_clauses(&mut self) -> R<Clauses> {
+    pub(super) fn alias_clauses(&mut self) -> R<Clauses> {
+        if self.guarded_aliases.is_empty() {
+            return Ok(Clauses::default());
+        }
         let mut clauses =
             Clauses { fields: Vec::new(), constants: vec![Vec::new(); self.program.consts.len()] };
         let mut checks = vec![BTreeMap::<FnId, Vec<FnId>>::new(); self.aliases.len()];
@@ -83,6 +86,9 @@ impl Lowerer<'_> {
                     let mut label = base_label.clone();
                     let path = slot.path.clone();
                     match slot.site {
+                        Site::Signature(ref key, param, span) => {
+                            self.signature_clause(key, param, span, path, check);
+                        }
                         Site::Field(owner, index) => {
                             let TypeDefKind::Struct(fields) = &self.program.def(owner).kind else {
                                 unreachable!()
@@ -195,6 +201,7 @@ impl Lowerer<'_> {
         let Clauses { fields, mut constants } = clauses;
         let mut checks = Vec::new();
         if !fields.is_empty() {
+            constants.resize_with(self.program.consts.len(), Vec::new);
             let containment = Containment::new(&self.program);
             let state = self.program.state;
             for (owner, check) in fields {

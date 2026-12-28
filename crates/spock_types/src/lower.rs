@@ -215,6 +215,7 @@ fn lower_prepared(
         aliases: Vec::new(),
         guarded_aliases: Vec::new(),
         has_refinements: false,
+        signature_checks: HashMap::new(),
         ctors: HashMap::new(),
         consts: HashMap::new(),
         const_items: HashMap::new(),
@@ -752,6 +753,7 @@ struct Lowerer<'a> {
     /// Only aliases carrying a predicate, in dependency order.
     guarded_aliases: Vec<usize>,
     has_refinements: bool,
+    signature_checks: HashMap<ir::ContractOwner, Vec<contracts::SignatureCheck>>,
     /// Constructor names and the variants that have them.
     ctors: HashMap<String, Vec<(TypeId, u32)>>,
     consts: HashMap<String, (ConstId, Ty)>,
@@ -1113,6 +1115,13 @@ impl<'a> Lowerer<'a> {
         self.check_trait_impls().map_err(one)?;
         self.declare_specs().map_err(one)?;
         let mut errors = self.define_consts();
+        // Aliases may use constants and call declared functions. Resolve their
+        // predicates before wrapping the bodies of the functions they guard.
+        let aliases = if errors.is_empty() {
+            self.alias_clauses().map_err(one)?
+        } else {
+            clauses::Clauses::default()
+        };
         errors.extend(self.define_callables());
         if !errors.is_empty() {
             let files = &self.program.files;
@@ -1122,7 +1131,7 @@ impl<'a> Lowerer<'a> {
             });
             return Err(errors);
         }
-        let clauses = self.where_clauses().map_err(one)?;
+        let clauses = self.where_clauses(aliases).map_err(one)?;
         if self.model.is_some() {
             self.in_unit(0, |this| this.lower_model(clauses)).map_err(one)?;
         }
@@ -1628,7 +1637,9 @@ impl<'a> Lowerer<'a> {
         {
             return err(
                 name.span,
-                format!("refined alias {key} is only supported in a state field or a constant"),
+                format!(
+                    "refined alias {key} is only supported in a state field, constant or concrete callable signature"
+                ),
             );
         }
         Ok(ty)
@@ -2542,6 +2553,13 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    fn signature_ty(&mut self, ty: &TypeExpr, key: &str, param: Option<LocalId>) -> R<Ty> {
+        if !self.has_refinements {
+            return self.ty(ty);
+        }
+        self.stored_ty(ty, Site::Signature(key.to_owned(), param, ty.span))
+    }
+
     fn declare_unit_callables(&mut self) -> R<()> {
         for (owner, trait_path, f) in self.fn_items() {
             let key = self.callable_key(owner, trait_path, f);
@@ -2598,9 +2616,10 @@ impl<'a> Lowerer<'a> {
                     params.push(ty);
                 }
                 for p in &f.params {
-                    params.push(self.ty(&p.ty)?);
+                    let local = LocalId(params.len() as u32);
+                    params.push(self.signature_ty(&p.ty, &key, Some(local))?);
                 }
-                let ret = self.ty(&f.ret)?;
+                let ret = self.signature_ty(&f.ret, &key, None)?;
                 Ok((params, ret))
             })();
             self.self_ty = prev_self;

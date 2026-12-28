@@ -19,8 +19,9 @@ pub(super) enum FieldOwner {
     Variant(TypeId, usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Site {
+    Signature(String, Option<ir::LocalId>, spock_syntax::Span),
     Alias(usize),
     Payload(TypeId, usize, usize),
     Field(TypeId, usize),
