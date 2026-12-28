@@ -14,6 +14,8 @@
 //!   a budget stops either search).
 //! - `symmetry-inert` (note, `simplify`): a type the model's `symmetry` names that has fewer
 //!   than two atoms in this model, so it merges no states.
+//! - `invariant-without-control` (note, `configuration`): models varying one constant
+//!   expect the same invariant violation without a matching control expected to pass.
 //! - `dead-action` (warning, `spec-bug`): an action of `next` no reachable state takes.
 //! - `redundant-guard` (note, `simplify`): a `require` that never alone refuses its action in
 //!   any reachable state and whose deletion leaves the answer, states, and transitions identical
@@ -24,6 +26,7 @@
 pub mod symmetry;
 
 mod arms;
+mod expect;
 mod guard;
 mod vacuous;
 
@@ -106,6 +109,7 @@ pub fn lint(spec: &str, source: &str, program: &Program, options: &LintOptions) 
     for one in &inert {
         lints.push(inert_symmetry(program, one, &inert));
     }
+    lints.extend(expect::missing_control(spec, source, program, root));
     lints.extend(vacuous::lints(spec, source, program));
     if !options.no_search {
         lints.extend(coverage_lints(spec, source, program, options.max_distinct, root));
