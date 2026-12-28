@@ -3102,16 +3102,18 @@ model m { init = State::init; next = State::next; }
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg_attr(target_os = "linux", ignore = "requires an NVIDIA GPU and CUDA-capable clang++")]
 #[test]
-fn metal_liveness_parity() {
-    fn assert_metal_live(label: &str, prog: &spock_ir::Program, expect_ok: bool) {
+fn native_liveness_parity() {
+    fn assert_native_live(label: &str, prog: &spock_ir::Program, expect_ok: bool) {
         let opts = Options { por: false, ..Options::default() };
         let cpu = cpu_check(prog, &opts);
-        let res = gpu_check(prog, &opts, Backend::Metal).expect("metal liveness check");
+        let res = gpu_check(prog, &opts, Backend::Auto).expect("native liveness check");
         let GpuCheckResult::Checked { report: gpu, replayed_on_cpu, .. } = res else {
-            panic!("{label}: expected Metal liveness to run on GPU, got Ineligible");
+            panic!("{label}: expected native liveness to run on GPU, got Ineligible");
         };
+        assert_eq!(gpu.unchecked, cpu.unchecked, "{label}: unchecked properties");
         assert_eq!(
             matches!(cpu.outcome, Outcome::Ok),
             expect_ok,
@@ -3121,7 +3123,7 @@ fn metal_liveness_parity() {
         assert_eq!(
             std::mem::discriminant(&gpu.outcome),
             std::mem::discriminant(&cpu.outcome),
-            "{label}: Metal vs CPU outcome mismatch: gpu={:?} cpu={:?}",
+            "{label}: GPU vs CPU outcome mismatch: gpu={:?} cpu={:?}",
             gpu.outcome,
             cpu.outcome
         );
@@ -3155,7 +3157,7 @@ fn metal_liveness_parity() {
 
     // 1. Passing weakly-fair liveness (real spec: token_ring).
     let tr = load_spec("token_ring.spock", Some("six"));
-    assert_metal_live("token_ring_six", &tr, true);
+    assert_native_live("token_ring_six", &tr, true);
 
     // 2. Passing multi-part LTL + weakly_fair (real spec: cf1s_folklore scaled to 2 procs for fast test).
     let cf1s_src = format!(
@@ -3166,7 +3168,7 @@ fn metal_liveness_parity() {
         )
         .unwrap()
     );
-    assert_metal_live("cf1s_two_procs", &load_src(&cf1s_src, "two_procs"), true);
+    assert_native_live("cf1s_two_procs", &load_src(&cf1s_src, "two_procs"), true);
 
     // 3. Failing liveness (unfair stutter violates eventually(x == 2)).
     let unfair_fail = r#"
@@ -3188,7 +3190,7 @@ model m {
     deadlock = false;
 }
 "#;
-    assert_metal_live("unfair_fail", &load_src(unfair_fail, "m"), false);
+    assert_native_live("unfair_fail", &load_src(unfair_fail, "m"), false);
 
     // 4. Same spec WITH weakly_fair(State::step) -> passes on GPU!
     let wf_pass = r#"
@@ -3211,7 +3213,7 @@ model m {
     deadlock = false;
 }
 "#;
-    assert_metal_live("wf_pass", &load_src(wf_pass, "m"), true);
+    assert_native_live("wf_pass", &load_src(wf_pass, "m"), true);
 
     // 5. Strong fairness (Emerson-Lei): `toggle` flips `ready` 0 <-> 1, `done` only enabled when
     //    `ready == 1`. Under WF(done), `toggle` can starve `done` (fails); under SF(done),
@@ -3241,8 +3243,8 @@ impl State {
     let sf_passes = format!(
         "{sf_base}\nmodel m {{ init = State::init; next = State::next; fairness = [weakly_fair(State::toggle), strongly_fair(State::finish)]; properties = [State::finishes]; deadlock = false; }}"
     );
-    assert_metal_live("sf_needed_wf_fails", &load_src(&sf_wf_fails, "m"), false);
-    assert_metal_live("sf_emerson_lei_passes", &load_src(&sf_passes, "m"), true);
+    assert_native_live("sf_needed_wf_fails", &load_src(&sf_wf_fails, "m"), false);
+    assert_native_live("sf_emerson_lei_passes", &load_src(&sf_passes, "m"), true);
 
     // 6. Safety invariant violated during liveness BFS (must detect at exact shortest depth).
     let live_inv_fail = r#"
@@ -3267,7 +3269,7 @@ model m {
     deadlock = false;
 }
 "#;
-    assert_metal_live("live_inv_fail", &load_src(live_inv_fail, "m"), false);
+    assert_native_live("live_inv_fail", &load_src(live_inv_fail, "m"), false);
 
     // 7. 0-edge stuttering-only spec (passes for always(eventually(x == 0)), fails for eventually(x == 1)).
     let zero_edge_ok = r#"
@@ -3290,8 +3292,34 @@ impl State {
 }
 model m { init = State::init; next = State::next; properties = [State::p]; deadlock = false; }
 "#;
-    assert_metal_live("zero_edge_ok", &load_src(zero_edge_ok, "m"), true);
-    assert_metal_live("zero_edge_fail", &load_src(zero_edge_fail, "m"), false);
+    assert_native_live("zero_edge_ok", &load_src(zero_edge_ok, "m"), true);
+    assert_native_live("zero_edge_fail", &load_src(zero_edge_fail, "m"), false);
+
+    // Init covers every state. The precheck can rule out a recurrent bad state
+    // in the first graph, but must admit both a fair two-cycle and an isolated
+    // bad state where Next is disabled. All three have the same property.
+    for (label, step, expected_ok) in [
+        ("transient", "Self { x: 1 }", true),
+        ("cycle", "Self { x: 1 - (self.x % 2) }", false),
+        ("disabled", "require self.x > 0; Self { x: 1 }", false),
+    ] {
+        let src = format!(
+            r#"
+            struct State {{ x: 0..4096 }}
+            impl State {{
+                action init() -> State {{ any x in 0..4096 {{ State {{ x }} }} }}
+                action next(self) -> State {{ {step} }}
+                fn good(self) -> Bool {{ self.x != 0 }}
+                fn stable() -> Temporal {{ eventually(always(State::good)) }}
+            }}
+            model m {{
+                init = State::init; next = State::next; properties = [State::stable];
+                fairness = [weakly_fair(State::next)]; deadlock = false;
+            }}
+        "#
+        );
+        assert_native_live(label, &load_src(&src, "m"), expected_ok);
+    }
 }
 
 #[cfg(target_os = "macos")]
