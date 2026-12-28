@@ -41,6 +41,14 @@ impl Search<'_, '_> {
         if !matches!(expr.kind, ExprKind::Prefix(PrefixOp::Enabled, _)) {
             self.check_reads(expr, scope)?;
         }
+        // An assigned string can be checked without enumerating STRING.
+        if let ExprKind::Infix(InfixOp::In, lhs, rhs) = &expr.kind
+            && matches!(rhs.kind, ExprKind::StrSet)
+            && self.emitter.builtin_domain("STRING")
+        {
+            let value = self.emitter.emit_expr(lhs, scope, Some(&Ty::Str));
+            return Ok(format!("{{ let _string_value: String = {value}; true }}"));
+        }
         Ok(self.emitter.emit_expr(expr, scope, Some(&Ty::Bool)))
     }
 
@@ -233,7 +241,7 @@ impl Search<'_, '_> {
                 );
                 return self.visit_with(todo, &relation, scope, depth);
             }
-            ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::In), lhs, rhs)
+            ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::In | InfixOp::SubsetEq), lhs, rhs)
                 if let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
                     && let ExprKind::Ident(name) = &inner.kind
                     && self.emitter.var_set.contains(name.as_str())
@@ -242,12 +250,22 @@ impl Search<'_, '_> {
                 self.check_reads(rhs, scope)?;
                 let mut inner = scope.clone();
                 let local = fresh_local_name(&format!("_witness_{}", self.remaining), scope);
-                inner.primed_locals.insert(name.clone(), local.clone());
-                let rest = self.visit(todo, &inner, depth)?;
-                if *op == InfixOp::In {
-                    if matches!(&rhs.kind, ExprKind::SetLit(xs) if xs.is_empty()) {
+                // An empty set has no element type until one of its uses
+                // provides it. Keep the literal in the use context.
+                if matches!(&rhs.kind, ExprKind::SetLit(xs) if xs.is_empty()) {
+                    if *op == InfixOp::In {
                         return Ok("false".to_owned());
                     }
+                    inner.primed_locals.insert(name.clone(), "{}".into());
+                    return self.visit(todo, &inner, depth);
+                }
+                inner.primed_locals.insert(name.clone(), local.clone());
+                let rest = self.visit(todo, &inner, depth)?;
+                if *op == InfixOp::SubsetEq {
+                    let set = self.emitter.emit_set_value(rhs, scope);
+                    return Ok(format!("(exists {local} in ({set}).subsets() {{ {rest} }})"));
+                }
+                if *op == InfixOp::In {
                     let set = self.emitter.emit_set_value(rhs, scope);
                     return Ok(format!("(exists {local} in {set} {{ {rest} }})"));
                 }

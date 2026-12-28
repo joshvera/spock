@@ -91,3 +91,11 @@ fn enabled_selects_only_the_demanded_function_body() {
     run(r"[i \in {1}, j \in {2} |-> x' = i /\ y' = j][1,2]", Some(2));
     run(r"[<<i, j>> \in {<<1,2>>} |-> x' = i /\ y' = j][<<1,2>>]", Some(2));
 }
+
+#[test]
+fn enabled_subset_choices_and_bound_strings() {
+    run(r"x' \subseteq {1} /\ x' = {1}", Some(2));
+    run(r"x' \subseteq {1} /\ x' = {2}", Some(1));
+    run(r"x' = {} /\ x' \subseteq {1}", Some(2));
+    run(r#"x' = "a" /\ x' \in STRING"#, Some(2));
+}
