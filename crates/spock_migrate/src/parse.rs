@@ -16,6 +16,8 @@ pub const STDLIB_MODULES: &[&str] = &[
     "FiniteSets",
     "Bags",
     "TLC",
+    "TLCExt",
+    "DyadicRationals",
     "TLAPS",
     "Randomization",
     "Json",
@@ -84,33 +86,33 @@ fn load_module_deps(
     if !visited.insert(module.name.clone()) {
         return Ok(());
     }
-    for ext in &module.extends {
-        if is_stdlib_module(ext) || visited.contains(ext) {
+    // Both kinds of unqualified import contribute operators and assumptions.
+    // Dropping a missing module can give a seemingly complete, passing check.
+    let imports = module.extends.iter().map(|name| ("EXTENDS", name)).chain(
+        module
+            .instances
+            .iter()
+            .filter(|inst| inst.alias.is_none() && inst.substitutions.is_empty())
+            .map(|inst| ("INSTANCE", &inst.module)),
+    );
+    for (kind, name) in imports {
+        if is_stdlib_module(name) {
             continue;
         }
-        if let Some(inline_m) = inline_mods.remove(ext) {
-            load_module_deps(inline_m, dir, visited, ordered, inline_mods)?;
-            continue;
-        }
-        let sibling = dir.join(format!("{ext}.tla"));
-        if sibling.exists() {
-            load_rec(&sibling, dir, visited, ordered, inline_mods)?;
-        }
-    }
-    // Also follow unaliased `INSTANCE Mod` (commonly used by `MC*.tla` wrappers like `MCChangRoberts`).
-    for inst in &module.instances {
-        if inst.alias.is_none()
-            && inst.substitutions.is_empty()
-            && !is_stdlib_module(&inst.module)
-            && !visited.contains(&inst.module)
-        {
-            if let Some(inline_m) = inline_mods.remove(&inst.module) {
-                load_module_deps(inline_m, dir, visited, ordered, inline_mods)?;
+        if visited.contains(name) {
+            if ordered.iter().any(|dep| dep.name == *name) {
                 continue;
             }
-            let sibling = dir.join(format!("{}.tla", inst.module));
-            if sibling.exists() {
-                load_rec(&sibling, dir, visited, ordered, inline_mods)?;
+            return Err(format!("cyclic import in {}: {kind} {name}", module.name));
+        }
+        if let Some(inline_m) = inline_mods.remove(name) {
+            load_module_deps(inline_m, dir, visited, ordered, inline_mods)?;
+        } else {
+            let sibling = dir.join(format!("{name}.tla"));
+            load_rec(&sibling, dir, visited, ordered, inline_mods)
+                .map_err(|e| format!("{}: {kind} {name}: {e}", module.name))?;
+            if !visited.contains(name) {
+                return Err(format!("{} does not declare module {name}", sibling.display()));
             }
         }
     }
@@ -221,16 +223,16 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
 /// `InChan == INSTANCE Channel WITH Data <- Message, chan <- in`) by loading the target module
 /// from `dir` (or sibling subdirectories under `dir.parent()`), substituting `WITH` bindings,
 /// prefixing its definitions as `{Alias}_{Op}`, and rewriting `Alias!Op` references.
-pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
+pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) -> Result<(), String> {
     let mut visited = HashSet::new();
-    expand_aliased_instances_rec(merged, dir, &mut visited);
+    expand_aliased_instances_rec(merged, dir, &mut visited)
 }
 
 fn expand_aliased_instances_rec(
     merged: &mut TlaModule,
     dir: &Path,
     visited: &mut HashSet<PathBuf>,
-) {
+) -> Result<(), String> {
     let instances = merged.instances.clone();
     let parent_consts: HashSet<String> = merged.constants.iter().map(|c| c.name.clone()).collect();
     let parent_vars: HashSet<String> = merged.variables.iter().cloned().collect();
@@ -249,18 +251,21 @@ fn expand_aliased_instances_rec(
             continue;
         }
         let sub = if let Some(sub_path) = find_module_file(&inst.module, dir) {
-            let Ok(sub_canon) = sub_path.canonicalize() else {
-                continue;
-            };
+            let sub_canon =
+                sub_path.canonicalize().map_err(|e| format!("{}: {e}", sub_path.display()))?;
             if !visited.insert(sub_canon.clone()) {
-                continue;
+                return Err(format!("cyclic INSTANCE {}", inst.module));
             }
-            let Ok(sub_graph) = load_module_graph(&sub_path) else {
-                visited.remove(&sub_canon);
-                continue;
-            };
+            let sub_graph = load_module_graph(&sub_path)?;
+            if sub_graph.last().is_none_or(|m| m.name != inst.module) {
+                return Err(format!(
+                    "{} does not declare module {}",
+                    sub_path.display(),
+                    inst.module
+                ));
+            }
             let mut m = merge_extended_modules(sub_graph);
-            expand_aliased_instances_rec(&mut m, sub_path.parent().unwrap_or(dir), visited);
+            expand_aliased_instances_rec(&mut m, sub_path.parent().unwrap_or(dir), visited)?;
             visited.remove(&sub_canon);
             m
         } else if let Some((found_mod, mut rest_inline)) =
@@ -268,17 +273,17 @@ fn expand_aliased_instances_rec(
         {
             let marker = dir.join(format!("__inline__{}", inst.module));
             if !visited.insert(marker.clone()) {
-                continue;
+                return Err(format!("cyclic INSTANCE {}", inst.module));
             }
             let mut v = HashSet::new();
             let mut ord = Vec::new();
-            let _ = load_module_deps(found_mod, dir, &mut v, &mut ord, &mut rest_inline);
+            load_module_deps(found_mod, dir, &mut v, &mut ord, &mut rest_inline)?;
             let mut m = merge_extended_modules(ord);
-            expand_aliased_instances_rec(&mut m, dir, visited);
+            expand_aliased_instances_rec(&mut m, dir, visited)?;
             visited.remove(&marker);
             m
         } else {
-            continue;
+            return Err(format!("{}: cannot resolve INSTANCE {}", merged.name, inst.module));
         };
 
         let mut sub_map: HashMap<String, Expr> = HashMap::new();
@@ -382,6 +387,7 @@ fn expand_aliased_instances_rec(
     inline_higher_order_ops(merged);
     inline_let_op_defs(merged);
     hoist_recursive_let_funcs(merged);
+    Ok(())
 }
 
 /// Inline non-recursive operator calls whose arguments contain primed expressions (e.g.
