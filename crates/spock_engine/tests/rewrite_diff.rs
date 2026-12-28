@@ -1256,3 +1256,45 @@ fn diff_nested_constant_loops_over_nothing_answer_as_loops_do() {
     let after = "all v in 0..16, k in 0..0, w in 0..(1 / self.z) { self.z != k }";
     assert_eq!(run(after), Outcome::Ok);
 }
+
+#[test]
+fn enabled_preserves_guard_reads_and_update_errors() {
+    let source = r#"
+        struct State { n: Int, x: Int, s: Seq<Int> }
+        impl State {
+            action init() -> State { State { n: 0, x: 0, s: [0] } }
+            action next(self) -> State {
+                if self.n == 0 { Self { ..self, n: 1 } }
+                else { Self { ..self, x: 1 } }
+            }
+            action probe(self) -> State {
+                require self.n == 1;
+                Self { ..self, n: 0, x: 1 / (1 - self.x) }
+            }
+            fn inv(self) -> Bool { self.n == 0 || enabled(self.probe()) }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::inv];
+            deadlock = false;
+        }
+    "#;
+    // Only x changes on the last step. Its read in a discarded value still matters.
+    let report = assert_rewrites_agree(source, "m", 10);
+    assert!(
+        matches!(&report.outcome, Outcome::Error { message, .. } if message.contains("division by zero")),
+        "{report:?}"
+    );
+
+    let guard = source.replace("self.n == 0 || enabled", "!enabled");
+    let report = assert_rewrites_agree(&guard, "m", 10);
+    assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
+
+    let indexed = source.replace("x: 1 / (1 - self.x)", "s: self.s.update(self.x, 1)");
+    let report = assert_rewrites_agree(&indexed, "m", 10);
+    assert!(
+        matches!(&report.outcome, Outcome::Error { message, .. } if message.contains("index 1 is out of range")),
+        "{report:?}"
+    );
+}
