@@ -160,3 +160,46 @@ Inv == x \in Nat /\ x \notin Nat \ {11}";
         assert_eq!(outcome(b, CFG, optimize), Outcome::Ok);
     }
 }
+
+#[test]
+fn finite_nat_membership_uses_the_configured_domain_including_holes() {
+    for (definition, setting) in [
+        ("", "Nat = {0, 1, 2, 12}"),
+        ("Small == {0, 1, 2, 12}", "Nat <- Small"),
+        ("Small == 0..3", "Nat <- Small"),
+    ] {
+        let cfg = format!("{CFG}CONSTANT {setting}\n");
+        for optimize in [true, false] {
+            for inv in [
+                r"x \in Nat",
+                r"{x} \subseteq Nat",
+                r"{x} \in SUBSET Nat",
+                r"[n |-> x] \in [n : Nat]",
+                r"x \in {n \in Nat : TRUE}",
+                r"x \in Nat \ {0}",
+            ] {
+                let body =
+                    format!("{definition}\nInit == x = 11\nNext == UNCHANGED x\nInv == {inv}");
+                assert!(
+                    matches!(outcome(&body, &cfg, optimize), Outcome::InvariantViolated { .. }),
+                    "{body}, optimize={optimize}"
+                );
+                let good = body.replace("x = 11", "x = 2");
+                assert_eq!(outcome(&good, &cfg, optimize), Outcome::Ok, "{good}");
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_filters_are_evaluated_even_for_candidates_outside_the_domain() {
+    let body = r"Init == x = 11
+Next == UNCHANGED x
+Inv == x \notin {n \in Nat : 1 \div (x - 11) = 0}";
+    for optimize in [true, false] {
+        let cfg = format!("{CFG}CONSTANT Nat = {{0,1,2,12}}\n");
+        assert!(matches!(outcome(body, &cfg, optimize), Outcome::Error { .. }));
+        let negative = body.replace("x = 11", "x = -1").replace("(x - 11)", "(x + 1)");
+        assert_eq!(outcome(&negative, CFG, optimize), Outcome::Ok);
+    }
+}
