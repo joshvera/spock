@@ -6061,6 +6061,16 @@ impl<'a> Emitter<'a> {
                 let eff = expected.or(inferred_exp.as_ref());
                 let t = self.emit_expr(then_br, scope, eff);
                 let e = self.emit_expr(else_br, scope, eff);
+                if self.opts.optimize && t == e {
+                    // Inlining a chain of identical arms otherwise doubles the
+                    // instruction count at every call. The guard still runs
+                    // exactly once and must have type Bool even if it fails.
+                    let mut guard = String::from("_if_guard");
+                    while t.contains(&guard) {
+                        guard.push('_');
+                    }
+                    return format!("{{ let {guard}: Bool = {c}; {t} }}");
+                }
                 format!("if {c} {{ {t} }} else {{ {e} }}")
             }
             ExprKind::Case { arms, other } => {
