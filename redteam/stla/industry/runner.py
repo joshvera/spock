@@ -1,0 +1,106 @@
+"""Run one archived TLA+ configuration in an isolated Linux directory."""
+import hashlib
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import tempfile
+import time
+
+
+def key(case):
+    return hashlib.sha256((case["project"] + "/" + case["config"] + "\n" + case["module"]).encode()).hexdigest()[:20]
+
+
+def invoke(exe, args, folder, seconds, *, spock, sandbox=True):
+    """Include process startup and shutdown. Keep the model directory private."""
+    limits = ["prlimit", "--core=0", "--stack=33554432", "--fsize=8388608"]
+    if spock:
+        limits.append("--as=4294967296")
+    cmd = [
+        *limits, "--", "bwrap", "--unshare-all", "--die-with-parent",
+        "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib",
+        "--ro-bind", "/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
+        "--ro-bind", str(exe), "/bin/tool", "--bind", str(folder), "/tmp",
+        "--chdir", "/tmp", "--clearenv", "--setenv", "HOME", "/tmp",
+        "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LC_ALL", "C.UTF-8",
+        "--setenv", "SPOCK_CACHE_DIR", "/tmp/cache", "/bin/tool", *args,
+    ]
+    # Only the offline CI regressions use the trusted local CLI directly.
+    # They never invoke sTLA+, access external inputs or run upstream scripts.
+    cwd = None
+    if not sandbox:
+        if not spock:
+            raise ValueError("reference must run in isolation")
+        cmd = [*limits, "--", str(exe), *args]
+        cwd = folder
+    with tempfile.TemporaryFile() as log:
+        start = time.monotonic_ns()
+        with subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log,
+                              stderr=subprocess.STDOUT, start_new_session=True) as proc:
+            try:
+                fd = os.pidfd_open(proc.pid)
+                try:
+                    ready, _, _ = select.select([fd], [], [], seconds)
+                finally:
+                    os.close(fd)
+                if ready:
+                    status = proc.wait()
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    status = 124
+            except BaseException:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+        ns = time.monotonic_ns() - start
+        log.seek(0)
+        return status, ns, log.read().decode("utf-8", errors="replace")
+
+
+def relative(value):
+    path = Path(value)
+    if not path.parts or path.is_absolute() or ".." in path.parts or "\\" in value or str(path) != value:
+        raise ValueError(f"bad path: {value!r}")
+    if path.name.startswith("-"):
+        raise ValueError(f"option-like file name: {value!r}")
+    return path
+
+
+def populate(case, root, work):
+    if not {case["module"], case["config"]} <= case["files"].keys():
+        raise ValueError("missing module or config")
+    for name, digest in case["files"].items():
+        data = (root / relative(case["project"]) / relative(name)).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"source mismatch for {name}")
+        target = work / Path(name).name
+        if target.exists():
+            raise ValueError(f"duplicate input {target.name}")
+        target.write_bytes(data)
+
+
+def execute(case, root, exe, stage, seconds, code=None, *, sandbox=True):
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        if stage == "check":
+            (work / "probe.spock").write_text(code)
+            args = ["check", "--json", "--no-cache", "--no-config", "--ignore-expect",
+                    "--exact", "--workers", "1", "probe.spock"]
+        else:
+            populate(case, root, work)
+            module = Path(case["module"]).name
+            config = Path(case["config"]).name
+            if stage == "reference":
+                args = ["-Xmx4096m", "-Xss16m", "tlc", "-workers", "1", "-seed", "1",
+                        "-fp", "1", "-noTE", "-config", config, module]
+            elif stage == "migrate":
+                args = ["migrate", module, config, "--model", "probe", "-o", "probe.spock"]
+            else:
+                raise ValueError(stage)
+        status, ns, log = invoke(exe, args, work, seconds, spock=stage != "reference", sandbox=sandbox)
+        generated = work / "probe.spock"
+        result = generated.read_text() if stage == "migrate" and generated.is_file() else None
+        return status, ns, log, result

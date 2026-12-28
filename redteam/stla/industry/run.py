@@ -1,0 +1,129 @@
+"""Run one model at a time. Only clean exact searches enter the speed comparison."""
+import argparse
+import collections
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import statistics
+import tempfile
+
+from compare import classify
+from corpus import BASE, cases, read_manifest, stage
+from runner import execute, key
+
+
+def digest(path):
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").hexdigest()
+
+
+def run_one(case, root, opts, folder, reverse):
+    result = {"key": key(case), **{k: case[k] for k in ("project", "config", "module")}}
+    logs = {}
+    code = None
+    folder.mkdir(parents=True)
+    for action in (("migrate", "check", "reference") if reverse else ("reference", "migrate", "check")):
+        if action == "check" and code is None:
+            continue
+        exe = opts.stla if action == "reference" else opts.spock
+        status, elapsed, log, generated = execute(case, root, exe, action, opts.seconds, code)
+        (folder / f"{action}.log").write_text(log)
+        logs[action] = log
+        result[action] = status
+        result[action + "_ns"] = elapsed
+        if action == "migrate" and status == 0 and generated:
+            code = generated
+            (folder / "probe.spock").write_text(code)
+    result.update(status="import-failed", eligible=False)
+    if result["reference"] not in (0, 11, 12, 13):
+        result.update(status="reference-incomplete")
+    elif code is not None:
+        result.update(classify(
+            result["reference"], logs["reference"], result["check"], logs["check"],
+            migration=logs["migrate"], code=code,
+            config=(root / case["project"] / case["config"]).read_text(errors="replace"),
+        ))
+    if "check_ns" in result:
+        result["end_to_end_ns"] = result["migrate_ns"] + result["check_ns"]
+    return result
+
+
+def summarize(rows):
+    # Include the warm-up in correctness checks but exclude it from statistics.
+    if not rows or not all(r["eligible"] for r in rows):
+        return {}
+    if len({(r["generated"], r["distinct"], r["depth"]) for r in rows}) != 1:
+        return {}
+    if len(rows) < 4:
+        return {}
+    medians = {}
+    for key in ("reference_ns", "check_ns", "migrate_ns", "end_to_end_ns"):
+        values = [r[key] for r in rows[1:]]
+        medians[key] = dict(median=statistics.median(values), low=min(values), high=max(values))
+    return medians
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for flag in ("--spock", "--stla", "--output"):
+        p.add_argument(flag, type=Path, required=True)
+    p.add_argument("--seconds", type=float, default=30)
+    p.add_argument("--repeats", type=int, default=0, help="0 for audit, or at least 3 after one warm-up")
+    p.add_argument("--sources", type=Path, help="local root for the projects without archived bytes")
+    p.add_argument("--fetch", action="store_true", help="fetch missing files from pinned revisions")
+    p.add_argument("--all", action="store_true", help="include projects without archived bytes")
+    p.add_argument("--project", action="append", default=[])
+    p.add_argument("--keys", type=Path, help="one case key per line")
+    opts = p.parse_args()
+    if opts.repeats not in (0,) and opts.repeats < 3 or opts.seconds <= 0:
+        p.error("expected 0 or >=3 repetitions and a positive timeout")
+    opts.spock = opts.spock.resolve(strict=True)
+    opts.stla = opts.stla.resolve(strict=True)
+    manifest = read_manifest()
+    keys = set(opts.keys.read_text().split()) if opts.keys else None
+    selected = [
+        c for c in cases(manifest)
+        if (opts.all or manifest[c["project"]]["vendored"])
+        and (not opts.project or c["project"] in opts.project)
+        and (keys is None or key(c) in keys)
+    ]
+    if not selected or (keys is not None and len(selected) != len(keys)):
+        p.error("empty selection or missing key. Fetch-only cases require --all")
+    opts.output.mkdir(parents=True)
+    (opts.output / "run.json").write_text(json.dumps(dict(
+        spock=digest(opts.spock), stla=digest(opts.stla), corpus=digest(BASE / "models.json"),
+        system=platform.platform(), cpus=sorted(os.sched_getaffinity(0)),
+        repeats=opts.repeats, seconds=opts.seconds, count=len(selected), workers=1,
+    ), indent=2))
+    counts = collections.Counter()
+    passed = 0
+    with tempfile.TemporaryDirectory() as tmp, (opts.output / "results.jsonl").open("x") as report:
+        root = Path(tmp)
+        stage(manifest, selected, root, sources=opts.sources, fetch=opts.fetch)
+        for index, case in enumerate(selected):
+            ident = key(case)
+            rows = []
+            for i in range(opts.repeats + 1):
+                folder = opts.output / ident / str(i)
+                row = run_one(case, root, opts, folder, (index + i) % 2)
+                rows.append(row)
+                if not row["eligible"]:
+                    break
+            timings = summarize(rows)
+            status = rows[-1]["status"]
+            if status == "clean-match" and opts.repeats and not timings:
+                status = "unstable"
+            print(json.dumps(dict(key=ident, status=status, samples=rows, timings=timings)),
+                  file=report, flush=True)
+            counts[status] += 1
+            passed += status in ("clean-match", "witness-match")
+            if (index + 1) % 25 == 0:
+                print(index + 1, dict(counts), flush=True)
+    print(dict(counts), flush=True)
+    return int(passed != len(selected))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

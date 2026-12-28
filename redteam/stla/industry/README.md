@@ -1,0 +1,44 @@
+# Industrial TLA+ models
+
+The [sTLA+ industry table](https://github.com/vjeux/stlaplus/blob/a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6/BENCHMARKS.md) reports 1,336 results across 60 projects. The [methodology](https://github.com/vjeux/stlaplus/releases/tag/v1.0.0) describes selection and exclusions. At this revision neither source specifies the exact configuration list or all source revisions. This is a pinned reconstruction. A candidate is a module paired with a configuration, including fault injections, intentional errors, timeouts and inputs that may not work in sTLA+. Do not divide a Spock result by 1,336.
+
+## Run from the Spock root
+
+Use Linux and Python 3.11+. Build the release CLI with `cargo gc build --release --locked -p spock-cli`. The integrity checks and the small CI regressions run offline with util-linux installed.
+
+```sh
+dir=redteam/stla/industry
+python3 -m unittest discover -s "$dir"
+python3 "$dir/smoke.py" --spock target/release/spock
+```
+
+The differential runner also needs bubblewrap, unprivileged user namespaces, and the [sTLA+ 1.12.0 executable](https://github.com/vjeux/stlaplus/releases/tag/v1.12.0) at `$STLA`. It takes a fresh output directory. It exits nonzero for an unresolved comparison and preserves raw logs, including failures.
+
+```sh
+# Run the vendored subset, including negative controls.
+python3 "$dir/run.py" --spock target/release/spock --stla "$STLA" --output /tmp/industry
+
+# Include projects pinned by digest only. Use --sources /path/to/root for local files instead of --fetch.
+python3 "$dir/run.py" --spock target/release/spock --stla "$STLA" --all --fetch \
+  --seconds 600 --output /tmp/industry-all
+
+# Limit by project or use --keys with one case ID per line.
+python3 "$dir/run.py" --spock target/release/spock --stla "$STLA" \
+  --project intel/dokimi --repeats 3 --output /tmp/industry-intel
+```
+
+## What is in the snapshot
+
+- `models.json` records every project, upstream revision, published count, source path, SHA-256, unpaired config, module dependency group and candidate. Paths are relative to `<owner>/<repo>`. A case key is the first 20 hex digits of SHA-256 over the project, slash, config path, newline and module path. Select a single candidate with that key. The corpus digest in each run identifies the precise input versions.
+- The reconstruction uses public GitHub sources near the v1.0 publication, with older revisions when the default tree had removed the models. The manifest pins the exact commits. The 1,714 candidates include 548 explicit project mappings (including shared configurations), 536 same-stem matches, 625 inferred pairs from an unambiguous module or variant prefix, and five Elastic Toolbox wrappers. Nine unmatched configurations are listed separately. Inferred pairs require particular scrutiny. For example, unrelated files in a test directory can look like a module and config.
+- `fixtures.zip` contains the original module and configuration bytes and notices for 1,230 pairs from 40 projects. Each project's license and applicable notices are inside its directory. Original terms apply to those files. The remaining 20 projects have pinned metadata and a fetch reason. Supply local copies under `--sources <root>/<owner>/<repo>` (pass only `<root>` as the flag value) or explicitly request downloads. Missing, changed and extra archive entries are errors in the integrity test.
+- Elastic uses Toolbox launch metadata. `toolbox.json` identifies the original files and generated wrappers. The original modules and launches are intact. The generated .tla and .cfg files preserve the configured behavior, active checks, constants, symmetry and deadlock choice. These are separate derived inputs.
+- Each run stages one configuration and the module group in a fresh directory. The live audit mounts the tool and system libraries read-only, unshares the network and runs no upstream scripts. It limits individual output files, stack and process address space (Spock) or heap (sTLA+). Those different memory limits are safeguards, not a memory benchmark.
+
+## Evidence
+
+Spock migrates the original inputs and checks the result with one worker, no cache, no project defaults, ignored model expectations and exact exploration. sTLA+ runs the original inputs with one worker, seed 1 and fingerprint polynomial 1. Successful checks require matching generated and distinct states and depth, a complete queue, no unchecked obligations, placeholders or diagnostics. This is a regression signal. Matching counts alone cannot prove graph equivalence. A witness needs the same failure class, target where applicable and a supported exact state-by-state comparison. Unsupported traces stay under review.
+
+`regressions.json` selects small verified cases by ID. `oracles.zip` stores the matching sTLA+ outputs so CI can compare new Spock results offline. To expand the set, first run the live comparison, inspect both logs and the exact model pair, and add the reference log and corresponding entry. Never update the oracle from Spock's own output.
+
+With `--repeats 3`, each eligible pair has one untimed warm-up and three timed samples. The runner alternates which tool starts first. Wall times include launch, isolation and shutdown. Compare sTLA+ to both checking an already imported model and the sum of Spock migration and checking. Summaries use the median and range, with no timing credit for differing graphs, warnings, negative cases, resource limits or an unstable result. A run with no repetitions is for correctness only.
