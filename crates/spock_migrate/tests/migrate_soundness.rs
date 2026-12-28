@@ -439,15 +439,10 @@ Inv == y
 "#;
     for optimize in [true, false] {
         let options = MigrateOptions { optimize, ..Default::default() };
-        let result =
-            migrate_str(tla, Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"), &options).unwrap();
-        assert!(
-            result.typecheck_errors.iter().any(|e| e.contains("M!Value")),
-            "{:?}\n{}",
-            result.typecheck_errors,
-            result.code
-        );
-        assert!(spock_types::load("unresolved.spock", &result.code, None).is_err());
+        // Resolution now fails before any partially translated program can escape.
+        let error =
+            migrate_str(tla, Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"), &options).unwrap_err();
+        assert!(error.contains("MissingInstance") && error.contains("MissingLibrary"), "{error}");
     }
 }
 

@@ -540,7 +540,8 @@ impl<'a> Emitter<'a> {
 
         // 9a. `action init() -> State`
         if stateless_dummy {
-            out.push_str("    action init() -> State {\n        State { _dummy: true }\n    }\n\n");
+            // A module without behavior checks its assumptions and has no reachable states.
+            out.push_str("    action init() -> State {\n        require false;\n        State { _dummy: true }\n    }\n\n");
             out.push_str("    action next(self) -> State {\n        self\n    }\n\n");
         } else if let Some(init_name) = self.spec.init_op.clone() {
             let eff_init = self.env.cfg_overrides.get(&init_name).cloned().unwrap_or(init_name);
