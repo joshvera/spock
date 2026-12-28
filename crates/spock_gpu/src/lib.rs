@@ -305,6 +305,11 @@ pub fn check_with_options(
             "automatic symmetry reduction requires the CPU engine",
         )));
     }
+    if options.max_duration.is_some() {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "a wall-time limit requires the CPU engine",
+        )));
+    }
     if options.max_generated.is_some() {
         return Ok(GpuCheckResult::Ineligible(Ineligible::new(
             "a generated-state limit requires the CPU engine",

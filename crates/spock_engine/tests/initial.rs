@@ -160,3 +160,37 @@ fn excluded_initial_states_also_spend_the_generation_budget() {
     );
     assert_eq!((report.distinct, report.generated), (0, 3));
 }
+
+#[test]
+fn timed_out_search_never_passes_an_incomplete_graph() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { State { x: self.x + 1 } }
+            fn live() -> Temporal { eventually(fn (s: State) { s.x < 0 }) }
+        }
+        model m { init = State::init; next = State::next; properties = [State::live]; }
+    "#;
+    for (from, to) in [
+        ("x: self.x + 1", "x: self.x + 1"),
+        ("State { x: 0 }", "any i in 0..1000000000 { State { x: 0 } }"),
+        ("State { x: self.x + 1 }", "any i in 0..1000000000 { State { x: self.x } }"),
+    ] {
+        let p = spock_types::load("time.spock", &src.replace(from, to), None).unwrap();
+        for workers in [1, 4] {
+            let options = spock_engine::Options {
+                workers,
+                max_duration: Some(std::time::Duration::from_millis(50)),
+                max_distinct: Some(1_000_000),
+                ..spock_engine::Options::exact()
+            };
+            let report = spock_engine::check_on(&p, &options, spock_engine::Backend::Vm);
+            assert!(
+                matches!(&report.outcome,Outcome::Error{message,..} if message.contains("time limit")),
+                "{report:?}"
+            );
+            assert_eq!(report.unchecked, ["State::live"]);
+        }
+    }
+}

@@ -449,6 +449,8 @@ pub(crate) struct CloudCheckRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) max_distinct: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) max_memory: Option<String>,
     pub(crate) symbolic: bool,
     pub(crate) depth: usize,
@@ -3881,6 +3883,7 @@ fn relative_slash_path(base: &Path, target: &Path) -> Result<String, String> {
 
 pub(crate) struct CloudCheckOptions<'a> {
     pub(crate) max_distinct: Option<u64>,
+    pub(crate) max_seconds: Option<u64>,
     pub(crate) max_memory: Option<String>,
     pub(crate) symbolic: bool,
     pub(crate) depth: usize,
@@ -3925,6 +3928,7 @@ pub(crate) fn execute_check(
         no_cache: suite.no_cache,
         workers: suite.workers,
         max_distinct: opts.max_distinct,
+        max_seconds: opts.max_seconds,
         max_memory: opts.max_memory,
         symbolic: opts.symbolic,
         depth: opts.depth,

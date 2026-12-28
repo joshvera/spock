@@ -241,6 +241,7 @@ struct Shared<'a> {
     max_generated: Option<u64>,
     /// Running count of generated states so far (used only when `max_generated` is set).
     generated_count: AtomicU64,
+    clock: Option<(Instant, Duration)>,
 }
 
 impl<'s> Shared<'s> {
@@ -280,6 +281,11 @@ impl<'s> Shared<'s> {
     /// The fields of the state whose slots are `slots`.
     fn fields(&self, store: &Store, slots: &[Word]) -> Vec<Value> {
         decode_fields(self.program, &self.compiled.code.layout, store, slots)
+    }
+
+    fn expired(&self) -> Option<Duration> {
+        let (start, limit) = self.clock?;
+        (start.elapsed() >= limit).then_some(limit)
     }
 
     fn needs_growth(&self) -> bool {
@@ -1311,6 +1317,7 @@ fn seed_here<R: Send>(
         distinct_count: AtomicU64::new(0),
         max_generated: options.max_generated,
         generated_count: AtomicU64::new(0),
+        clock: options.max_duration.map(|limit| (started, limit)),
     };
     std::thread::scope(|s| {
         let mut search = Search {
@@ -1470,7 +1477,8 @@ fn run(
             && !cover
             && arms.is_none()
             && options.max_distinct.is_none()
-            && options.max_generated.is_none(),
+            && options.max_generated.is_none()
+            && options.max_duration.is_none(),
         arms.is_some(),
         tiered,
     ) {
@@ -1588,6 +1596,7 @@ fn run(
         distinct_count: AtomicU64::new(0),
         max_generated: options.max_generated,
         generated_count: AtomicU64::new(0),
+        clock: options.max_duration.map(|limit| (started, limit)),
     };
     let por_active = !compiled.por_candidates.is_empty();
     let result = std::thread::scope(|s| {
@@ -1715,10 +1724,35 @@ struct Search<'a, 'm> {
 }
 
 impl Search<'_, '_> {
+    // Called only at barriers, where even a partially explored level is
+    // accounted for and no worker is using the tables. Never run temporal
+    // checks or report a deadlock on that incomplete graph.
+    fn timeout(&self, limit: Duration, depth: u32) -> (Outcome, u32) {
+        let message = format!(
+            "time limit {limit:?} reached after {} distinct states, {} generated, depth {depth}",
+            self.distinct, self.generated
+        );
+        (Outcome::Error { message, span: None, trace: Vec::new() }, depth)
+    }
+
     /// Finds the initial states on every worker, in the order one worker running `init`
     /// alone would find them. Returns the outcome if the check stops there.
     fn initial(&mut self) -> Option<(Outcome, u32)> {
         let shared = self.shared;
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        if shared.clock.is_some() {
+            return Some((
+                Outcome::Error {
+                    message: "time limits require an engine with a monotonic clock".to_owned(),
+                    span: None,
+                    trace: Vec::new(),
+                },
+                0,
+            ));
+        }
+        if let Some(limit) = shared.expired() {
+            return Some(self.timeout(limit, 0));
+        }
         if shared.compiled.code.init_heavy
             && shared.compiled.code.wants_native
             && shared.compiled.code.native.get().is_none()
@@ -1756,6 +1790,11 @@ impl Search<'_, '_> {
             ));
         }
         let mut found = std::mem::take(&mut *shared.found.lock().expect("found"));
+        if let Some(limit) = shared.expired() {
+            self.distinct = found.iter().map(|f| f.new.len()).sum();
+            self.generated = found.iter().flat_map(|f| &f.units).map(|(_, n)| n).sum();
+            return Some(self.timeout(limit, u32::from(self.distinct > 0)));
+        }
         self.keep(&mut found, None);
         let seen = shared.seen;
         let mut new: Vec<(u64, StateId)> =
@@ -1865,6 +1904,9 @@ impl Search<'_, '_> {
         let mut inline_checks = Vm::new(&shared.compiled.code, shared.compiled.vars);
         let mut inline_keys = Keys::default();
         loop {
+            if let Some(limit) = shared.expired() {
+                return self.timeout(limit, depth);
+            }
             let frontier = self.frontiers.last().expect("a frontier").clone();
             if frontier.is_empty() {
                 return (Outcome::Ok, depth);
@@ -1935,6 +1977,12 @@ impl Search<'_, '_> {
                     },
                     depth,
                 );
+            }
+            if let Some(limit) = shared.expired() {
+                let new = found.iter().map(|f| f.new.len()).sum::<usize>();
+                self.distinct += new;
+                self.generated += found.iter().map(|f| f.generated).sum::<u64>();
+                return self.timeout(limit, depth + u32::from(new > 0));
             }
             self.keep(&mut found, Some(&level.frontier));
             if let Some((outcome, deeper)) = self.problem(&level, &found) {
@@ -2919,9 +2967,9 @@ fn find_initial<'c, 's>(
                 cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
                 return false;
             }
-            if shared.budget.max_bytes.is_some()
-                && emitted.is_multiple_of(256)
-                && !shared.check_memory(0)
+            if emitted.is_multiple_of(256)
+                && (shared.expired().is_some()
+                    || (shared.budget.max_bytes.is_some() && !shared.check_memory(0)))
             {
                 cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
                 return false;
@@ -3155,9 +3203,11 @@ impl<'s> Look<'_, '_, '_, 's> {
             };
             let event = match res {
                 Ok(Flow::Go)
-                    if self.shared.budget.max_bytes.is_some()
+                    if (self.shared.budget.max_bytes.is_some() || self.shared.clock.is_some())
                         && self.found.memory_sample_due(at)
-                        && !self.shared.check_memory(0) =>
+                        && (self.shared.expired().is_some()
+                            || (self.shared.budget.max_bytes.is_some()
+                                && !self.shared.check_memory(0))) =>
                 {
                     self.level.cut.fetch_min(self.p, Ordering::Relaxed);
                     None
@@ -3452,7 +3502,7 @@ fn expand_level<'s>(
             level.cut.store(0, Ordering::Release);
             return;
         }
-        if (claims_done & 0x3f) == 0 && !shared.check_memory(0) {
+        if shared.expired().is_some() || ((claims_done & 0x3f) == 0 && !shared.check_memory(0)) {
             level.cut.store(0, Ordering::Release);
             return;
         }

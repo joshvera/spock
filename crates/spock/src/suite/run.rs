@@ -37,6 +37,7 @@ pub(crate) enum Engine {
         gpu: bool,
         max_distinct: Option<u64>,
         max_memory_bytes: Option<u64>,
+        max_duration: Option<Duration>,
         coi: bool,
         por: bool,
         auto_symmetry: bool,
@@ -249,9 +250,13 @@ fn run_case(
     match &config.engine {
         Engine::Proof(settings) => prove(loaded, workers, settings, config, context),
         Engine::Symbolic(settings) => symbolic(loaded, settings, &config.cache),
-        Engine::Explicit { proof, .. } if is_abstract(&loaded.program) => {
+        Engine::Explicit { proof, max_duration, .. } if is_abstract(&loaded.program) => {
             if has_proof_obligations(&loaded.program) {
-                return prove(loaded, workers, proof, config, context);
+                let mut run = prove(loaded, workers, proof, config, context);
+                if max_duration.is_some() {
+                    run.notes.push("spock: --max-seconds applies to explicit search only. This abstract model used the prover.".to_owned());
+                }
+                return run;
             }
             // Nothing to prove, and nothing to check finitely: the concrete loader says what
             // to bind.
@@ -261,13 +266,21 @@ fn run_case(
             }
         }
         Engine::Explicit {
-            gpu, max_distinct, max_memory_bytes, coi, por, auto_symmetry, ..
+            gpu,
+            max_distinct,
+            max_memory_bytes,
+            max_duration,
+            coi,
+            por,
+            auto_symmetry,
+            ..
         } => {
             let options = Options {
                 workers: workers.get(),
                 progress: config.engine_progress,
                 max_distinct: *max_distinct,
                 max_generated: None,
+                max_duration: *max_duration,
                 max_memory_bytes: *max_memory_bytes,
                 coi: *coi,
                 por: *por,

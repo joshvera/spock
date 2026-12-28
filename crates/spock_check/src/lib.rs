@@ -184,6 +184,7 @@ fn report_key(build: BuildId, program: &Program, options: &Options) -> Option<Di
     let Options {
         workers: _,
         progress: _,
+        max_duration,
         max_distinct,
         max_generated,
         max_memory_bytes,
@@ -191,6 +192,11 @@ fn report_key(build: BuildId, program: &Program, options: &Options) -> Option<Di
         por,
         auto_symmetry,
     } = *options;
+    // A timed search must run against this invocation's clock. Neither
+    // reuse a prior verdict nor cache a machine-dependent timeout.
+    if max_duration.is_some() {
+        return None;
+    }
     Digest::try_of(&Key {
         format: FORMAT,
         build,
