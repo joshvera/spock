@@ -87,3 +87,19 @@ fn init_guards_see_previous_bindings() {
     evaluate(r"x = 0 /\ ENABLED (x' = x) /\ y = 0", r"UNCHANGED vars", false);
     evaluate(r"x \in {0,1} /\ x = 1 /\ y = x", r"IF x = 0 THEN x' = 42 ELSE UNCHANGED vars", false);
 }
+
+#[test]
+fn guards_do_not_jump_over_partial_expressions() {
+    for prefix in [
+        r"x' = 1 \div x /\ UNCHANGED y",
+        r"UNCHANGED <<x, <<7,8>>[x], y>>",
+        r"x' = x + 1 /\ UNCHANGED y /\ <<1,2>>[x' - 1] = 0",
+    ] {
+        evaluate(INIT, &format!(r"{prefix} /\ x > 0"), true);
+        evaluate(INIT, &format!(r"x > 0 /\ {prefix}"), false);
+    }
+    let init = r"x = 0 /\ y = [i \in 1..2 |-> 0]";
+    let expr = r"y' = [i \in 1..2 |-> 1 \div (i - 2)] /\ x' = 1";
+    evaluate(init, &format!(r"{expr} /\ x > 0"), true);
+    evaluate(init, &format!(r"x > 0 /\ {expr}"), false);
+}

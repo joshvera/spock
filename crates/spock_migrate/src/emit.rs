@@ -4984,6 +4984,7 @@ impl<'a> Emitter<'a> {
         // Partition into guards, primed assignments (`x' = e`), primed choices (`x' \in S`),
         // and unchanged vars.
         let mut guards: Vec<Expr> = Vec::new();
+        let mut guards_before_assign = Vec::new();
         let mut primed_assigns: Vec<(String, Expr)> = Vec::new();
         let mut primed_choices: Vec<(String, Expr)> = Vec::new();
         let mut unchanged: HashSet<String> = HashSet::new();
@@ -5047,6 +5048,7 @@ impl<'a> Emitter<'a> {
                             unchanged.insert(v.clone());
                             continue;
                         }
+                        guards_before_assign.push(guards.len());
                         primed_assigns.push((v.clone(), (**rhs).clone()));
                         continue;
                     }
@@ -5077,27 +5079,41 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        // Partition guards into pure pre-state guards vs guards that reference primed vars
-        // (like Bakery's `~flag[nxt'[p]]`).
-        let mut pre_guards = Vec::new();
+        // A later false guard must not mask an earlier undefined expression.
+        // When deterministic bindings are already in dependency order, place each
+        // guard immediately after its preceding bindings. Otherwise retain the
+        // choice/dependency schedule below. UNCHANGED fields are already in scope.
+        let ordered = topo_sort_primed_assigns(&primed_assigns);
+        let interleave = primed_choices.is_empty()
+            && self.split_vars.is_empty()
+            && ordered.iter().map(|(v, _)| v).eq(primed_assigns.iter().map(|(v, _)| v));
+        let mut between = BTreeMap::<usize, Vec<&Expr>>::new();
         let mut post_guards = Vec::new();
         let mut needed_as_let: HashSet<String> = HashSet::new();
-        for g in &guards {
+        let mut ready: HashSet<_> = local_scope.primed_locals.keys().cloned().collect();
+        let mut bound = 0;
+        for (index, g) in guards.iter().enumerate() {
+            if interleave {
+                while guards_before_assign.get(bound).is_some_and(|&n| n <= index) {
+                    ready.insert(primed_assigns[bound].0.clone());
+                    bound += 1;
+                }
+            }
             let mut prefs = HashSet::new();
             primed_refs(g, &mut prefs);
-            if prefs.is_empty() {
-                pre_guards.push(g);
+            if post_guards.is_empty() && prefs.is_subset(&ready) {
+                if bound == 0 {
+                    let gs = self.emit_expr(g, &local_scope, Some(&Ty::Bool));
+                    stmts.push(format!("require {gs};"));
+                } else {
+                    between.entry(bound).or_default().push(g);
+                }
             } else {
                 needed_as_let.extend(prefs);
                 post_guards.push(g);
             }
         }
-
-        // Emit pure pre-state guards first.
-        for g in pre_guards {
-            let gs = self.emit_expr(g, &local_scope, Some(&Ty::Bool));
-            stmts.push(format!("require {gs};"));
-        }
+        needed_as_let.extend(primed_assigns.iter().take(bound).map(|(v, _)| v.clone()));
 
         // If a variable has BOTH a primed choice (`x' \in Dom`) AND a primed assignment (`x' = rhs`),
         // `x' = rhs` determines `x'` and `x' \in Dom` becomes a post-assignment membership guard!
@@ -5125,7 +5141,6 @@ impl<'a> Emitter<'a> {
         needed_as_let.extend(unchanged_updates.iter().copied().cloned());
 
         // Collect primed dependencies across choices & deterministic assigns (including primed 0-arg ops).
-        let ordered = topo_sort_primed_assigns(&primed_assigns);
         for (_, dom) in &kept_choices {
             primed_refs(dom, &mut needed_as_let);
         }
@@ -5217,7 +5232,7 @@ impl<'a> Emitter<'a> {
                     field_updates.push((self.var_names[v].clone(), next_local));
                 }
             }
-            for (v, rhs) in batch {
+            for (index, (v, rhs)) in batch.into_iter().enumerate() {
                 if let Some(sv) = self.split_vars.get(&v).cloned()
                     && let Some((bucket_field, val_expr)) =
                         self.try_emit_split_insert(&sv, &rhs, &local_scope)
@@ -5237,6 +5252,12 @@ impl<'a> Emitter<'a> {
                     field_updates.push((field_name, next_local));
                 } else {
                     field_updates.push((field_name, val));
+                }
+                if let Some(gs) = between.remove(&(index + 1)) {
+                    for g in gs {
+                        let test = self.emit_expr(g, &local_scope, Some(&Ty::Bool));
+                        stmts.push(format!("require {test};"));
+                    }
                 }
             }
         }
