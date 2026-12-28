@@ -2642,6 +2642,19 @@ impl Gen<'_, '_> {
                 let within = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, index, len);
                 (index, self.b.ins().band(named, within))
             }
+            Immediate::Stride { first, step } => {
+                // step is nonzero. Only an exact multiple in the verified
+                // progression can name a key, including for a wrapping delta.
+                // Misses take the same checked path as irregular domains.
+                let first = self.b.ins().iconst(I64, first as i64);
+                let step = self.b.ins().iconst(I64, step as i64);
+                let delta = self.b.ins().isub(k, first);
+                let index = self.b.ins().udiv(delta, step);
+                let within = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, index, len);
+                let bytes = self.b.ins().imul(index, step);
+                let exact = self.b.ins().icmp(IntCC::Equal, bytes, delta);
+                (index, self.b.ins().band(exact, within))
+            }
             Immediate::Bool => {
                 let t = self.b.ins().icmp_imm_s(IntCC::Equal, k, Word::TRUE.raw() as i64);
                 let index = self.b.ins().uextend(I64, t);

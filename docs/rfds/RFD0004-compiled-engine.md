@@ -533,6 +533,11 @@ gets its slots from its declared type (`layout`):
   a new one.
 - **One slot** for any other field, holding the field's value.
 
+For a dynamic tuple key, native code can also index the interned words
+directly when the actual keys form a strictly increasing arithmetic
+progression. Check its bounds and exact divisibility before using the slot.
+Other keys and nonuniform layouts use the component lookup.
+
 Code that uses such a map whole, such as `self.m.len()`, a comparison or an argument, builds
 it from the slots. Only the state's own fields are laid out. A value anywhere else, in a
 register or inside another value, is a word as in slice 3. So a map has one word wherever it
