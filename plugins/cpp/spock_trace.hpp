@@ -175,9 +175,13 @@ inline std::optional<std::string> extract_json_compound(
 
 class Trace {
 public:
-    void init(std::string_view state_json) {
+    void init(std::string_view state_json) { observe(state_json); }
+
+    void observe(std::string_view state_json) {
         lines_.push_back(std::string("{\"state\":") + std::string(state_json) + "}");
     }
+
+    void end() { lines_.emplace_back(R"({"end":true})"); }
 
     void step(std::string_view action, std::string_view args_json, std::string_view state_json) {
         std::string line = "{\"action\":\"" + json_escape(action) + "\",\"args\":";
@@ -316,8 +320,15 @@ public:
     explicit DstEmitter(std::ostream &out = std::cout, bool flush_each = true) noexcept
         : out_(out), flush_each_(flush_each) {}
 
-    void init(std::string_view state_json) {
+    void init(std::string_view state_json) { observe(state_json); }
+
+    void observe(std::string_view state_json) {
         out_ << "{\"state\":" << state_json << "}\n";
+        if (flush_each_) out_.flush();
+    }
+
+    void end() {
+        out_ << "{\"end\":true}\n";
         if (flush_each_) out_.flush();
     }
 
