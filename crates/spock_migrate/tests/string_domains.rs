@@ -105,3 +105,34 @@ Bad == input \in Inputs
         ));
     }
 }
+
+#[test]
+fn finite_record_binders_preserve_each_fields_declared_domain() {
+    // AdmissionConclusion shares an enum across fields. Only the endpoint
+    // permits "absent", so there are 3 * 2 * 2 inputs, not 3 * 3 * 3.
+    let tla = r#"
+---- MODULE ContextDomain ----
+VARIABLE input
+Contexts == [endpoint : {"absent","valid","invalid"},
+             session : {"valid","invalid"}, identity : {"valid","invalid"}]
+Init == INITIAL
+Next == UNCHANGED input
+Safe == /\ input \in Contexts
+        /\ {c : c \in Contexts} = Contexts
+        /\ \A c \in Contexts: c.session # "absent"
+Bad == input.endpoint # "absent"
+====
+"#;
+    for initial in [r"\E c \in Contexts: input = c", r"input \in Contexts"] {
+        let source = tla.replace("INITIAL", initial);
+        for optimize in [true, false] {
+            let good = run(&source, "", "Safe", optimize);
+            assert_eq!(good.outcome, Outcome::Ok);
+            assert_eq!(good.distinct, 12);
+            assert!(matches!(
+                run(&source, "", "Bad", optimize).outcome,
+                Outcome::InvariantViolated { .. }
+            ));
+        }
+    }
+}

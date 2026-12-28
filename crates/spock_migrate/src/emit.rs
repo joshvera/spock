@@ -3814,7 +3814,7 @@ impl<'a> Emitter<'a> {
                 let_stmts.push(format!("let {sname}{ty_ann} = one_of({set_expr});"));
             } else if let ExprKind::Ident(tn) = &dom.kind
                 && let Some(ty) = self.env.set_def_types.get(tn)
-                && ty.is_finite_type(self.env)
+                && self.can_enumerate_named_type(tn, ty)
             {
                 any_wrappers.push(format!("{sname}: {}", ty.render()));
             } else if matches!(dom.kind, ExprKind::RecordSet(_))
@@ -7123,6 +7123,15 @@ impl<'a> Emitter<'a> {
         "/* TODO(migrate) */ _unresolved_tla_expression()".into()
     }
 
+    // A finite record type can admit more values than its TLA+ domain.
+    // In particular, fields sharing an enum may permit different subsets.
+    fn can_enumerate_named_type(&self, name: &str, ty: &Ty) -> bool {
+        ty.is_finite_type(self.env)
+            && self
+                .record_domain(name)
+                .is_none_or(|domain| self.set_expr_exact_match_ty(domain, ty, None, 0))
+    }
+
     // The field type may not capture a finite set such as SUBSET {1} or
     // {"read", "write"}. Enumerate the domain in the original definition.
     fn record_domain(&self, name: &str) -> Option<&'a Expr> {
@@ -7578,7 +7587,7 @@ impl<'a> Emitter<'a> {
         if matches!(op, InfixOp::Eq)
             && let ExprKind::Ident(tn) = &rhs.kind
             && let Some(ty) = self.env.set_def_types.get(tn)
-            && ty.is_finite_type(self.env)
+            && self.can_enumerate_named_type(tn, ty)
             && let Some(Ty::Set(_)) = self.guess_expr_ty(lhs, scope)
         {
             let ls = self.emit_expr(lhs, scope, None);
@@ -9941,7 +9950,7 @@ impl<'a> Emitter<'a> {
             // If domain is a finite Spock type name (e.g. `rm \in RM`, `i \in Node`), emit `rm: RM`!
             if let ExprKind::Ident(dn) = &b.domain.kind
                 && let Some(ty) = self.env.set_def_types.get(dn)
-                && ty.is_finite_type(self.env)
+                && self.can_enumerate_named_type(dn, ty)
             {
                 for p in &b.pats {
                     let ps = bind_pat_typed(p, ty, inner);
