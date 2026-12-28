@@ -14,7 +14,7 @@ actual violating behavior. Add `--ignore-expect` when you want raw engine exits 
 example, 12 for an invariant violation), or `--quiet` for dots/E and unexpected details.
 An expected counterexample is a passing regression, not a safe model.
 
-Use the **0.14.0 CLI and `v0.14.0` examples together**. For a 0.13.0 CLI, use the
+Use the **0.20.0 CLI and `v0.20.0` examples together**. For a 0.13.0 CLI, use the
 `v0.13.0` checkout instead: 0.14.0 adds `exists`, `Nat` and rooted imports.
 The hosted playground has its own build and example list. See the
 [migration guide](../docs/migration.md) for suite selection, imports and JSON contracts.
@@ -35,6 +35,16 @@ The hosted playground has its own build and example list. See the
 | [Reset cause](reset_cause.spock) | Two operations close a subscription. Which one should start the last-unsubscribe notifier? | `one_reader`, `same_open_reader` | `seek_completion` and `seek_withdrawal` select the inputs; the real RxJS discrepancy is in trace replay. |
 | [Write options](write_options.spock) | Does an unchanged value keep its old weight? Does muting an overwrite mute a different key’s eviction? | `two_keys` | Four `seek_*` models pin the failing write and nearest passing write for each question. |
 | [Sensor trace](sensor_trace.spock) | Can a partial log of publications omit internal buffer fills? Match a trace containing only the visible actions. | `hidden_samples` | `stale_at_start` starts with an unexpectedly full buffer. |
+| [Revoked delegation](revoked_delegation.spock) | Can a delegated grant survive direct revocation? Enumerates bounded relations as initial states and checks reachability. | `remove_incoming` | `remove_direct` finds the indirect grant through principal 1. |
+| [Wait-for deadlock](wait_for_deadlock.spock) | Does acquiring locks in a fixed order prevent wait-for deadlock cycles? Uses relational `.closure()` and `.reachable()` on `Set<(Tx, Tx)>`. | `ordered_locks` | `unordered_locks` forms a two-transaction wait-for cycle. |
+| [Escrow ghost](escrow_ghost.spock) | Does every released coin come from a real deposit? Uses `#field` non-interfering ghost fields and struct destructuring. | `conserved_escrow` | `leaked_fee` subtracts an unaccounted fee from held funds. |
+| [Order pipeline](order_pipeline.spock) | Can stacked discounts drive an order total below zero? Uses `Result<T, E>`, `?`, `match` guards, and struct destructuring. | `validated_orders` | `unchecked_discount` charges a negative net total. |
+| [Generic pipeline](generic_pipeline.spock) | Does a generic calibration pipeline keep readings within bounds? Uses generic `fn`s, `fn(...) { ... }` closures, and collection HOFs. | `calibrated_batch` | `unclipped_gain` overflows the reading limit on gain bump. |
+| [Protocol frames](protocol_frames.spock) | Does a telemetry frame keep valid UTF-8 header tags and safe temperatures? Uses `String`, `Char`, and sized `f32` floats. | `bounded_telemetry` | `unchecked_drift` leaves the tag `"OK"` above the threshold. |
+| [Quorum rational](quorum_rational.spock) | Do any two BFT supermajority quorums (`> 2/3` of nodes) overlap by at least one honest node? Uses exact `Rational` arithmetic. | `supermajority_intersects` | `half_quorum_splits` lets two `> 1/2` quorums overlap only on a Byzantine node. |
+| [Token bucket rational](token_bucket_rational.spock) | Does a fractional token-bucket rate limiter (`5/3` refill, `2/3` & `7/3` spend) stay inside `[0, 10]`? | `bounded_bucket` | `uncapped_burst` forgets to clamp refills to capacity. |
+| [Fee split rational](fee_split_rational.spock) | Does a 30 bps (`3/1000`) fee-split ledger conserve `fee + net == gross`? Provable inductively with `spock prove`. | `exact_split` | `rounding_dust` floors the fee and loses fractional dust. |
+| [Float drift vs rational](fp_drift_vs_rational.spock) | Why do we need both `Rational` and `f32`/`f16`? Compares exact `10 × 0.1 == 1` against `f32` accumulation drift and `f16` overflow to `NaN`. | `exact_rational_sum` | `f32_accumulation_drift` drifts from `1.0f32`; `f16_overflow_nan` overflows into `NaN`. |
 
 ## A bug-hunting pattern: swap the order, read both views
 

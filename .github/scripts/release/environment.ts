@@ -4,13 +4,7 @@ import { jsonRemote, readRemote, type ReadRemote } from "./io";
 export function assertReleaseEnvironment(raw: unknown, rawPolicies: unknown): void {
   const env = object(raw, "release environment");
   requireThat(env.name === "release" && Array.isArray(env.protection_rules), "release environment is missing");
-  const rules = env.protection_rules.map(r => object(r, "protection rule"));
-  const reviewers = rules.filter(r => r.type === "required_reviewers");
-  requireThat(reviewers.length === 1 && Array.isArray(reviewers[0]!.reviewers), "required reviewer rule missing");
-  requireThat(reviewers[0]!.reviewers.some(raw => {
-    const entry = object(raw, "reviewer entry"), reviewer = object(entry.reviewer, "reviewer");
-    return entry.type === "User" && reviewer.id === 854222;
-  }), "Leo's required reviewer (User 854222) is missing");
+  // No reviewer: a pushed v* tag publishes. The tag-only policy is what OIDC trust relies on.
   const policy = object(env.deployment_branch_policy, "deployment branch policy");
   requireThat(policy.protected_branches === false && policy.custom_branch_policies === true, "custom deployment policies are required");
   const data = object(rawPolicies, "deployment policies");

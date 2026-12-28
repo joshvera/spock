@@ -22,6 +22,7 @@ key_value_store.spock:small cap
 key_value_store.spock:medium cap
 mc_reachability.spock:graph_7 cap
 multi_paxos.spock:mc cap
+nano_blockchain.spock:large cap
 paxos_commit.spock:two_rms cap
 pcon_proof.spock:mc cap
 sailfish.spock:three_nodes cap

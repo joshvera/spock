@@ -374,7 +374,7 @@ fn a_run_without_packing_is_not_answered_by_a_packed_runs_report() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_spock"));
         command
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
-            .args(["check", "specs/die_hard.spock", "--json", "--workers", "2", "--cache-dir"])
+            .args(["check", "specs/two_phase.spock", "--json", "--workers", "2", "--cache-dir"])
             .arg(dir.path())
             .env_remove("SPOCK_PACK");
         if let Some(pack) = pack {
@@ -391,6 +391,41 @@ fn a_run_without_packing_is_not_answered_by_a_packed_runs_report() {
     let (again, stderr) = run(Some("0"));
     assert_eq!(again, "plain");
     assert!(stderr.contains("answered from the cache"), "{stderr}");
+}
+
+#[test]
+fn changing_an_imported_rule_invalidates_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let rules = dir.path().join("rules.spock");
+    let main = dir.path().join("main.spock");
+    std::fs::write(&rules, "fn ok(x: Int) -> Bool { x <= 1 }\n").unwrap();
+    std::fs::write(
+        &main,
+        "use rules;
+struct State { x: 0..=2 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { Self { x: if self.x < 1 { self.x + 1 } else { 0 } } }
+    fn inv(self) -> Bool { rules::ok(self.x) }
+}
+model m { init = State::init; next = State::next; invariants = [State::inv]; }
+",
+    )
+    .unwrap();
+    let args = ["check", main.to_str().unwrap(), "--cache-dir", cache_dir.to_str().unwrap()];
+    let first = spock(&args);
+    assert_eq!(first.code, 0, "stdout:\n{}\nstderr:\n{}", first.stdout, first.stderr);
+    assert!(!first.stderr.contains("answered from the cache"), "{}", first.stderr);
+
+    let second = spock(&args);
+    assert_eq!(second.code, 0, "stdout:\n{}\nstderr:\n{}", second.stdout, second.stderr);
+    assert!(second.stderr.contains("answered from the cache"), "{}", second.stderr);
+
+    std::fs::write(&rules, "fn ok(x: Int) -> Bool { x == 0 }\n").unwrap();
+    let after = spock(&args);
+    assert_ne!(after.code, 0, "modified imported rule should fail invariant:\n{}", after.stdout);
+    assert!(!after.stderr.contains("answered from the cache"), "{}", after.stderr);
 }
 
 #[test]
@@ -1597,4 +1632,27 @@ fn a_symmetry_a_choose_may_break_is_a_warning_in_the_json_report() {
     assert!(warnings[0]["message"].as_str().unwrap().contains("may stop the check"), "{sym}");
     assert_eq!(warnings[0]["location"]["file"], spec);
     assert!(warnings[0]["verify"].as_str().unwrap().contains("without a symmetry"), "{sym}");
+}
+
+#[test]
+fn explicit_wall_time_limits_are_distinct_from_symbolic_timeouts() {
+    let model = "specs/two_phase.spock";
+    let bad = spock(&["check", model, "--timeout", "2"]);
+    assert_ne!(bad.code, 0);
+    assert!(bad.stderr.contains("--symbolic"), "{}", bad.stderr);
+    let both = spock(&["check", model, "--max-seconds", "1", "--symbolic"]);
+    assert_ne!(both.code, 0);
+    assert!(both.stderr.contains("--max-seconds"), "{}", both.stderr);
+    // A cached success cannot answer a zero-budget run, and a timeout
+    // cannot poison the unbounded cache.
+    assert_eq!(json(&["check", model]).0, 0);
+    for flag in ["--gpu", "--no-gpu"] {
+        let (code, report) = json(&["check", model, "--max-seconds", "0", flag]);
+        assert_ne!(code, 0);
+        assert_eq!(report["outcome"]["kind"], "error", "{report}");
+        assert!(report["outcome"]["message"].as_str().unwrap().contains("time limit"));
+        assert_eq!(report["depth"], 0);
+        assert_eq!(report["distinct"], 0);
+    }
+    assert_eq!(json(&["check", model]).0, 0);
 }

@@ -46,6 +46,7 @@ pub use adapters::{
     from_json_logs, from_json_logs_default, from_otel_json, from_otel_json_default,
     try_from_json_logs,
 };
+pub mod dst;
 mod event;
 pub use event::{CapturedRecord, CapturedSpan, Level, TargetFilter, TraceEvent};
 
@@ -53,8 +54,9 @@ pub use event::{CapturedRecord, CapturedSpan, Level, TargetFilter, TraceEvent};
 mod check;
 #[cfg(feature = "check")]
 pub use check::{
-    Coverage, CoverageError, CoverageSuite, DirReport, Matched, Rejected, Spec, assert_conforms,
-    assert_diverges, assert_model_ok, check, check_dir, check_file, check_model, check_str,
+    CheckOptions, Coverage, CoverageError, CoverageSuite, DirReport, Matched, Rejected, Spec,
+    assert_conforms, assert_diverges, assert_model_ok, check, check_dir, check_file,
+    check_file_with_options, check_model, check_str, check_str_with_options, check_with_options,
 };
 
 #[cfg(feature = "tracing")]
@@ -64,6 +66,10 @@ pub mod tracing;
 #[cfg(feature = "log")]
 #[path = "log_collector.rs"]
 pub mod log;
+
+#[cfg(feature = "turmoil")]
+#[path = "turmoil_runner.rs"]
+pub mod turmoil;
 
 /// Types that hold a recorded [`Trace`] (such as [`Trace`] itself and collector guards).
 pub trait AsTrace {
@@ -222,6 +228,18 @@ impl Trace {
     #[cfg(feature = "check")]
     pub fn check(&self, spec: impl AsRef<Path>, model: Option<&str>) -> Result<Matched, Rejected> {
         check(spec, model, self)
+    }
+
+    /// Checks this trace against `model` of the spec at `spec` with explicit trace-checking
+    /// options (such as `max_states` and `max_hidden`).
+    #[cfg(feature = "check")]
+    pub fn check_with_options(
+        &self,
+        spec: impl AsRef<Path>,
+        model: Option<&str>,
+        options: &CheckOptions,
+    ) -> Result<Matched, Rejected> {
+        check_with_options(spec, model, self, options)
     }
 
     /// Asserts that this trace conforms to `model` of `spec`, panicking at the caller with

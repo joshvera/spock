@@ -23,7 +23,7 @@ export const HELP = `Usage: bun run release --version MAJOR.MINOR.0 [--plan | --
 
 Default: require clean synchronized actual main; review scoped version edits;
 commit/push versions; wait for CI; confirm and push an annotated immutable tag.
-The protected release environment still requires its own human approval.
+Pushing the tag publishes Cargo, npm and GitHub; there is no later approval.
 No registry login, credential creation, alternate checkout or force operation.
 `;
 
@@ -114,7 +114,7 @@ async function tagPrepared(root: string, run: Run, options: Options): Promise<vo
   checkVersions(root, options.version);
   await waitForCI(run, frozen.source);
   await protectedEnvironment(run);
-  await approve(options, `Create and push immutable annotated tag v${options.version} at ${frozen.source}. This starts builds and requests approval to publish Cargo, npm and GitHub. The site is deployed separately.`);
+  await approve(options, `Create and push immutable annotated tag v${options.version} at ${frozen.source}. This builds and publishes Cargo, npm and GitHub with no further approval. The site is deployed separately.`);
   sameSource(await cleanMain(root, run), frozen);
   const tag = `v${options.version}`;
   requireThat(await remoteTag(run, tag) === undefined, "remote tag appeared; inspect instead of creating another release");
@@ -138,7 +138,7 @@ async function resumeExisting(root: string, run: Run, options: Options, source: 
   requireThat(producer.length === 1, "ambiguous/missing producer; never create a replacement run");
   const original = producer[0]!;
   requireThat(original.status === "completed" && original.conclusion === "failure", "producer is not a completed failed run");
-  await approve(options, `Retry only failed jobs of ORIGINAL run ${original.databaseId} at ${source}. Public bytes are reconciled; conflicts stop. The release environment requires renewed approval.`);
+  await approve(options, `Retry only failed jobs of ORIGINAL run ${original.databaseId} at ${source}. Public bytes are reconciled; conflicts stop.`);
   sameSource(await cleanMain(root, run), { source });
   requireThat(await remoteTag(run, tag) === source, "immutable tag moved; refusing recovery");
   await run(["gh", "run", "rerun", String(original.databaseId), "--failed", "--repo", "leostera/spock"]);

@@ -119,10 +119,13 @@ thread_local! {
 /// a goal no state can meet at any bounds, or one another goal already is.
 fn prune() -> bool {
     #[cfg(test)]
-    if KEEP_EQUIVALENT.with(|k| k.get()) {
-        return false;
+    {
+        !KEEP_EQUIVALENT.with(|k| k.get())
     }
-    true
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 /// The most mutants of one action; the rest are dropped, in the order they're found.
@@ -1558,7 +1561,11 @@ fn children_mut(e: &mut Expr) -> Vec<&mut Expr> {
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
         | ExprKind::Local(_)
-        | ExprKind::BitVec(_) => vec![],
+        | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_) => vec![],
         ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => vec![a],
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => vec![a, b],
         ExprKind::Builtin(_, args)
@@ -1870,7 +1877,7 @@ mod tests {
             workers: 1,
             progress: false,
             max_distinct: Some(500_000),
-            expected_distinct: None,
+            ..crate::Options::default()
         };
         let (_, covered) = cover(program, &options, &[Family::Actions, Family::Writes]);
         let covered = covered.expect("the model passes");

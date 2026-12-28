@@ -1,0 +1,145 @@
+// Lamport `\EE` refinement with abstract fairness (`refines ... hiding` Phase 2
+// NBA projection + Miyano-Hayashi weak & KV/Schewe rank-based Büchi complementation).
+// Concrete round-robin ticket service refines an abstract fair service with a hidden
+// scheduler prophecy slot, and satisfies a non-weak `exists_var` recurrence property.
+
+type JobPhase =
+    | Waiting
+    | Active
+    | Done
+
+struct AbsService {
+    phase: JobPhase,
+    hidden_slot: 0..=2,
+}
+
+impl AbsService {
+    action init() -> AbsService {
+        any slot in {0, 1, 2} {
+            AbsService { phase: Waiting, hidden_slot: slot }
+        }
+    }
+
+    action start(self) -> AbsService {
+        require self.phase == Waiting;
+        AbsService {
+            ..self,
+            phase: Active,
+        }
+    }
+
+    action finish(self) -> AbsService {
+        require self.phase == Active;
+        AbsService {
+            ..self,
+            phase: Done,
+        }
+    }
+
+    action next(self) -> AbsService {
+        any { self.start(), self.finish(), }
+    }
+}
+
+spec abs_service {
+    init = AbsService::init;
+    next = AbsService::next;
+    fairness = [
+        weakly_fair(AbsService::start),
+        weakly_fair(AbsService::finish),
+    ];
+}
+
+struct State {
+    phase: JobPhase,
+    retries: 0..=2,
+    queued_batches: 0..=2,
+    active_slot: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { phase: Waiting, retries: 0, queued_batches: 0, active_slot: 0, }
+    }
+
+    action accept_batch(self) -> State {
+        require self.phase == Waiting && self.queued_batches < 2;
+        State {
+            ..self,
+            queued_batches: self.queued_batches + 1,
+        }
+    }
+
+    action enqueue(self) -> State {
+        require self.phase == Waiting;
+        State {
+            phase: Active,
+            retries: 0,
+            queued_batches: self.queued_batches,
+            active_slot: self.active_slot,
+        }
+    }
+
+    action retry_work(self) -> State {
+        require self.phase == Active && self.retries < 2;
+        State {
+            ..self,
+            retries: self.retries + 1,
+        }
+    }
+
+    action complete(self) -> State {
+        require self.phase == Active;
+        State {
+            phase: Done,
+            retries: 0,
+            queued_batches: self.queued_batches,
+            active_slot: self.active_slot,
+        }
+    }
+
+    action rotate_slot(self) -> State {
+        require self.phase == Done;
+        State {
+            phase: Done,
+            retries: 0,
+            queued_batches: self.queued_batches,
+            active_slot: (self.active_slot + 1) % 3,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.accept_batch(),
+            self.enqueue(),
+            self.retry_work(),
+            self.complete(),
+            self.rotate_slot(),
+        }
+    }
+
+    fn as_abs(self, slot: 0..=2) -> AbsService {
+        AbsService { phase: self.phase, hidden_slot: slot }
+    }
+}
+
+// Non-weak Büchi recurrence under `\EE`: exercises rank-based complementation.
+fn recurring_hidden_slot() -> Temporal {
+    exists_var target in {0, 1, 2} {
+        always(fn(s: State, next: State) { after(target) == target })
+        && always(eventually(fn(s: State) { s.phase == Done && s.active_slot == target }))
+    }
+}
+
+model fair_hiding_refinement {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    fairness = [
+        weakly_fair(State::enqueue),
+        weakly_fair(State::complete),
+        weakly_fair(State::rotate_slot),
+    ];
+    refines = [abs_service via State::as_abs hiding slot: 0..=2];
+    properties = [recurring_hidden_slot];
+}

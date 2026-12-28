@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 "use strict";
 
+// Runs the native binary bundled with this package and nothing else. It never
+// reads SPOCK_BIN: that variable names the binary for *callers*, and in an npm
+// project it is naturally set to node_modules/.bin/spock, i.e. this wrapper.
 const { spawnSync } = require("node:child_process");
 const bundledBinary = require("./bundled.cjs");
 
 let bin;
 try {
-  bin = process.env.SPOCK_BIN || bundledBinary();
+  bin = bundledBinary();
 } catch (error) {
   console.error(error.message);
   process.exit(1);

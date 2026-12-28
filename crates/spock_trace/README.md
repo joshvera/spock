@@ -20,7 +20,7 @@ Add `spock_trace` with the `tracing` feature in `[dev-dependencies]`:
 
 ```toml
 [dev-dependencies]
-spock_trace = { version = "0.14", features = ["tracing"] }
+spock_trace = { version = "0.20", features = ["tracing"] }
 ```
 
 Production code only uses `tracing` (target `"spock"` or `"spock::*"`):
@@ -93,7 +93,7 @@ let subscriber = tracing_subscriber::registry().with(layer);
 
 ```toml
 [dev-dependencies]
-spock_trace = { version = "0.14", features = ["log"] }
+spock_trace = { version = "0.20", features = ["log"] }
 ```
 
 Production code emits `log::info!` (with `kv` fields, JSON lines, or `key=value` text):
@@ -117,6 +117,41 @@ fn counter_via_log() {
 
 For multi-threaded tests use `Logger::new(trace).install_global()`, or compose `Logger`
 (which implements `log::Log`) into your own logger dispatcher.
+
+## Deterministic distributed simulation with `turmoil`
+
+Enable the `turmoil` feature in `[dev-dependencies]` to run multi-seed deterministic distributed
+simulations (with simulated TCP/UDP, network partitions, latency, and random host scheduling)
+and verify every run's trace against your `.spock` spec:
+
+```toml
+[dev-dependencies]
+spock_trace = { version = "0.20", features = ["turmoil"] }
+```
+
+```rust
+use spock_trace::{Coverage, Spec};
+
+const LEDGER: Spec<'static> = Spec::new("examples/stock_ledger.spock", Some("conserved"));
+
+#[test]
+fn distributed_ledger_conforms_across_seeds() {
+    LEDGER
+        .turmoil()
+        .seeds(0..20)
+        .configure(|b| {
+            b.fail_rate(0.05);
+        })
+        .coverage(Coverage::new().require_all_actions().require_all_fields())
+        .assert_conforms(|sim, trace| {
+            // register turmoil hosts & clients that record into `trace`
+            Ok(())
+        });
+}
+```
+
+When any seed diverges from the spec, `spock_trace` prints the exact failing seed and
+`SPOCK_TURMOIL_SEED=<seed>` replay command alongside Spock's divergence trace.
 
 ## Emitting `.jsonl` traces for `spock trace` CLI
 

@@ -17,8 +17,11 @@ export function gcAsset(platform: string, arch: string) {
   requireThat(asset, "cargo-gc has no reviewed host artifact");
   return asset;
 }
+// Where CI may install cargo-gc: upstream, and this fork, which runs the same CI. Releases
+// stay restricted to `REPO`.
+const CI_REPOS: string[] = [REPO, "joshvera/spock"];
 export async function bootstrapGc(): Promise<void> {
-  requireThat(Bun.env.GITHUB_ACTIONS === "true" && Bun.env.GITHUB_REPOSITORY === REPO
+  requireThat(Bun.env.GITHUB_ACTIONS === "true" && CI_REPOS.includes(Bun.env.GITHUB_REPOSITORY ?? "")
     && Bun.env.RUNNER_TEMP && Bun.env.GITHUB_PATH, "tool bootstrap is restricted to the repository CI");
   const asset = gcAsset(process.platform, process.arch), windows = process.platform === "win32";
   const filename = `cargo-gc-v0.2-${asset.target}.${windows ? "zip" : "tar.gz"}`;

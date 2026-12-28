@@ -34,7 +34,7 @@ impl Lowerer<'_> {
                         format!("{} has a stored and a derived field {}", s.name.text, d.name.text),
                     );
                 }
-                let key = self.callable_key(Some(&s.name), d);
+                let key = self.callable_key(Some(&s.name), None, d);
                 let Some(Callable::Fn { id, ret, .. }) = self.callables.get(&key) else {
                     return err(d.name.span, format!("{key} is not a function"));
                 };
@@ -100,7 +100,15 @@ impl Lowerer<'_> {
             Type::Map(k, v) => self.observed_ty(v, observed)?.map(|o| self.intern(Type::Map(k, o))),
             Type::Seq(v) => self.observed_ty(v, observed)?.map(|o| self.intern(Type::Seq(o))),
             Type::Set(_) | Type::Tuple(_) => None,
-            Type::Bool | Type::Int | Type::Nat | Type::Range { .. } | Type::BitVec(_) => None,
+            Type::Bool
+            | Type::Int
+            | Type::Nat
+            | Type::Range { .. }
+            | Type::BitVec(_)
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Char
+            | Type::String => None,
         };
         observed.memo.insert(ty, out);
         if let Some(o) = out {

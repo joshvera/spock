@@ -15,17 +15,17 @@ class RawCommandTests(unittest.TestCase):
         common._RAW.clear()
 
     def test_new_binary_is_probed_once_and_gets_raw_grading(self):
-        probe = subprocess.CompletedProcess([], 0, "--ignore-expect", "")
+        probe = subprocess.CompletedProcess([], 0, "usage", "")
         with patch("common.subprocess.run", return_value=probe) as run:
             self.assertEqual(common.raw_command(["new", "check", "a.spock"]),
                              ["new", "check", "a.spock", "--ignore-expect"])
             self.assertEqual(common.raw_command(["new", "prove", "b.spock"]),
                              ["new", "prove", "b.spock", "--ignore-expect"])
-            run.assert_called_once_with(["new", "check", "--help"], capture_output=True,
-                                        text=True, timeout=30)
+            run.assert_called_once_with(["new", "check", "--ignore-expect", "--help"],
+                                        capture_output=True, text=True, timeout=30)
 
     def test_older_baseline_keeps_its_already_raw_interface(self):
-        probe = subprocess.CompletedProcess([], 0, "old checker help", "")
+        probe = subprocess.CompletedProcess([], 2, "", "unexpected argument '--ignore-expect'")
         with patch("common.subprocess.run", return_value=probe):
             self.assertEqual(common.raw_command(["old", "check", "a.spock"]),
                              ["old", "check", "a.spock"])

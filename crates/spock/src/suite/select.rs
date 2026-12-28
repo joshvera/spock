@@ -11,6 +11,8 @@ use crate::specs::{self, DEFAULT_DIR, SpecFile};
 pub(crate) struct Selection {
     /// Files and directories; none means `./spec`.
     pub(crate) paths: Vec<PathBuf>,
+    /// Explicit source root (`--root`), if given.
+    pub(crate) root: Option<PathBuf>,
     /// Only models with exactly this name, in every selected file.
     pub(crate) model: Option<String>,
     /// Only models whose `FILE MODEL` label contains this.
@@ -24,6 +26,9 @@ pub(crate) struct Case {
     pub(crate) spec: String,
     /// The file's text when it was selected.
     pub(crate) source: Arc<str>,
+    /// The parsed AST shared by all models discovered in this file, so multi-model files are
+    /// parsed once instead of once per model.
+    pub(crate) parsed: Option<Arc<spock_syntax::ast::File>>,
     pub(crate) subject: Subject,
 }
 
@@ -111,7 +116,8 @@ pub(crate) fn select(selection: &Selection, color: bool) -> Result<Vec<Case>, Se
 /// The selected models of `file`, or the problem that keeps it from having any.
 fn file_cases(file: &SpecFile, selection: &Selection, color: bool) -> Vec<Case> {
     let spec = specs::display_path(file.path());
-    let case = |source: Arc<str>, subject| Case { spec: spec.clone(), source, subject };
+    let case =
+        |source: Arc<str>, parsed, subject| Case { spec: spec.clone(), source, parsed, subject };
     let source: Arc<str> = match std::fs::read_to_string(file.path()) {
         Ok(source) => source.into(),
         Err(err) => {
@@ -120,37 +126,52 @@ fn file_cases(file: &SpecFile, selection: &Selection, color: bool) -> Vec<Case> 
                 detail: format!("{spec}: {err}\n"),
                 location: None,
             };
-            return vec![case(Arc::from(""), Subject::File(problem))];
+            return vec![case(Arc::from(""), None, Subject::File(problem))];
         }
     };
     let parsed = match spock_syntax::parse(&source) {
-        Ok(parsed) => parsed,
+        Ok(parsed) => Arc::new(parsed),
         Err(diagnostic) => {
             let detail =
                 spock_report::diagnostics(std::slice::from_ref(&diagnostic), &spec, &source, color);
             let location = Some(Location::at(&spec, &source, diagnostic.span.lo));
             let problem = FileProblem { message: diagnostic.message, detail, location };
-            return vec![case(source, Subject::File(problem))];
+            return vec![case(source, None, Subject::File(problem))];
         }
     };
-    let models = spock_types::models(&parsed);
+    let root = match super::load::source_root(&spec, selection.root.as_deref()) {
+        Ok(root) => root,
+        Err(problem) => return vec![case(source, Some(parsed), Subject::File(problem))],
+    };
+    let entry =
+        spock_types::Entry { path: &spec, source: &source, root: &root, files: &spock_types::Disk };
+    let models = spock_types::models_in_entry(&parsed, entry);
     if models.is_empty() {
         if !file.explicit() {
             return Vec::new();
         }
         let message = "this file has no model".to_owned();
         let detail = format!("{spec}: {message}\n");
-        return vec![case(source, Subject::File(FileProblem { message, detail, location: None }))];
+        return vec![case(
+            source,
+            Some(parsed),
+            Subject::File(FileProblem { message, detail, location: None }),
+        )];
     }
     models
         .into_iter()
-        .filter(|model| selection.model.as_ref().is_none_or(|wanted| wanted == model))
+        .filter(|model| {
+            selection.model.as_ref().is_none_or(|wanted| {
+                wanted == model
+                    || model.strip_prefix(wanted.as_str()).is_some_and(|r| r.starts_with('['))
+            })
+        })
         .filter(|model| {
             selection
                 .filter
                 .as_ref()
                 .is_none_or(|filter| format!("{spec} {model}").contains(filter))
         })
-        .map(|model| case(source.clone(), Subject::Model(model)))
+        .map(|model| case(source.clone(), Some(parsed.clone()), Subject::Model(model)))
         .collect()
 }

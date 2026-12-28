@@ -73,6 +73,23 @@ must not execute a model twice. Import-root selection is fixed per graph as spec
 in RFD0020; it is not a second search strategy in this scheduler. `--root DIR` without
 explicit paths selects DIR itself; with paths it changes only module resolution.
 
+### Trace-only models
+
+`check = false;` excludes a model from suite searches and proofs. This Boolean
+setting defaults to `true` and follows `..base;` inheritance. Selection still
+includes these models, so loading errors remain errors. After successful loading,
+human output shows `SKIP` and “not checked”, quiet mode marks the model `S`, and
+JSON emits `outcome.kind = "skipped"` with `reason = "check = false"` and no
+engine statistics. Both `passed` and `expectation_matched` are false. Skips
+count separately and do not change the exit when other models run. If every
+selected model is skipped, both normal and raw grading exit 15.
+
+`spock lint` keeps static diagnostics and excludes trace-only models from
+coverage, measurements and searches of sibling models. The daemon and MCP
+check and proof commands also report a skip. This policy lives on
+`spock_types::Loaded.check`. Direct library calls that take a lowered
+`Program` still operate on its full behavior, including trace validation.
+
 ### One worker budget
 
 `--workers N` bounds the total solver/search worker allocations across concurrently

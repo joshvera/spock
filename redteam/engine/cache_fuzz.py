@@ -254,7 +254,19 @@ class Seed:
         self.log["runs"] += 1
         # `spock check` says so on stderr, and the suite marks the model's result.
         hit = HIT in err or '"cached": true' in out or ", cached)" in out
-        if cache and not config.mode.startswith("cover:"):
+        # Abstract/unbounded models auto-proved by `spock_smt` use the per-VC proof cache
+        # (`<cache_dir>/smt`), which caches only proved VCs and does not emit `spock_check`'s
+        # whole-model `"answered from the cache"` / `"cached": true` marker. We still compare
+        # exit codes and outputs against `--no-cache` (P0/P1), but skip P3 CACHE-MISSED.
+        proved_only = (
+            ('"obligations":' in out and '"distinct":' not in out)
+            if config.json
+            else (
+                "distinct state" not in out
+                and bool(re.search(r"(?:proved \d+/\d+ obligations|\(\d+/\d+ proved|0 obligations)", out))
+            )
+        )
+        if cache and not config.mode.startswith("cover:") and not proved_only:
             self.log["hits" if hit else "misses"] += 1
         self.steps.write(json.dumps({"step": step, "cmd": cmd, "env": config.env, "cwd": cwd,
                                      "code": code, "stdout": out[-4000:], "stderr": err[-2000:]}) + "\n")
@@ -262,7 +274,7 @@ class Seed:
             self.finding("P1 PANIC", step, cmd, err.strip()[-300:])
         if config.mode.startswith("cover:") and hit:
             self.finding("P1 COVER-CACHED", step, cmd, err.strip()[-200:])
-        return code, normalize(out, config.json, unordered=config.mode == "filter"), hit
+        return code, normalize(out, config.json, unordered=config.mode == "filter"), hit, proved_only
 
     def compare(self, step, config=None):
         # The three runs take one copy: in a PARALLEL step the other compare's timeout caps
@@ -279,8 +291,8 @@ class Seed:
         plain = self.run(config, False, step)
         loaded = plain[0] not in ("timeout", 150)
         self.log["loads"] += loaded
-        # Every plain check reports a hit on stderr, `--model` or `--filter` alike.
-        tells = not config.mode.startswith("cover:")
+        # Every plain explicit check reports a hit on stderr, `--model` or `--filter` alike.
+        tells = not config.mode.startswith("cover:") and not plain[3]
         if loaded and tells and not second[2] and step >= 0:
             self.finding("P3 CACHE-MISSED", step, config.describe(), "the second cached run explored again")
         for tag, got in (("first", first), ("second", second)):

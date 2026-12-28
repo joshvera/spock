@@ -1,3 +1,49 @@
+# Moving from 0.16.0 to 0.17.0
+
+This section covers upgrading `.spock` specifications from **0.16.0** to **0.17.0**.
+
+## Breaking change: `|...|` closures replaced by `fn(...) { ... }`
+
+Spock 0.17.0 removes `|x| expr` and `|| expr` pipe-closure syntax everywhere (temporal properties,
+fairness, `changes(...)`, and higher-order calls). **`fn(...) { ... }` is now the sole closure
+syntax.**
+
+### Automatic migration (recommended for humans and agents)
+
+Run `spock fmt` across your specs before running `spock check`:
+
+```sh
+spock fmt spec/ examples/
+spock fmt --check spec/ examples/
+spock check spec/
+```
+
+`spock fmt` parses legacy `|...|` and `||` closures and rewrites them in place:
+
+| 0.16 syntax (rejected by `spock check`) | 0.17 syntax (written by `spock fmt`) |
+| --- | --- |
+| `eventually(\|s: State\| s.done)` | `eventually(fn(s: State) { s.done })` |
+| `weakly_fair(\|s: State\| s.step(p))` | `weakly_fair(fn(s: State) { s.step(p) })` |
+| `always(\|s: State, t: State\| t.x >= s.x)` | `always(fn(s: State, t: State) { t.x >= s.x })` |
+| `\|\| default_val()` | `fn() { default_val() }` |
+| `xs.map(\|x\| { let y = x + 1; y * 2 })` | `xs.map(fn(x) { let y = x + 1; y * 2 })` |
+
+If any file still contains a legacy pipe closure, `spock check` rejects it with:
+
+```text
+`|...|` closure syntax was replaced by `fn(...) { ... }`; run `spock fmt` to migrate automatically
+```
+
+## New language features in 0.17.0
+
+- **Higher-order functions & generic `fn`s**: `fn(A) -> B` function values, `fn foo<A, B>(...)` with bidirectional inference, and collection/Option/Result combinators (`.map`, `.filter`, `.fold`, `.flat_map`, `.find`, `.any`, `.all`, `.count`, `.map_values`, `.and_then`, `.map_err`).
+- **Relational & transitive-closure ops** on `Set<(A, B)>` / `Set<(A, A)>`: `.domain()`, `.range()`, `.transpose()`, `.join(r)`, `.closure()`, `.rclosure()`, `.reachable(start)`.
+- **`#field` ghost fields**: non-interfering proof state on `State` (e.g. `#total_deposited`, `#history`) with static non-interference checking, automatic evolution in `spock trace`, and COI erasure when unread by invariants.
+- **Ergonomics**: built-in `Result<T, E>` (`Ok`/`Err`) & `?`, `match` guards (`Pat if cond => expr`), and struct destructuring (`let State { x, #ghost, .. } = self;`).
+- **Numbers & text**: exact `Rational` (`Rational::new(1, 3)`, `n.to_rational()`, decimal literals, linear SMT `LIRA`), sized floats (`f8`, `f16`, `f32`, `f64`), and Unicode `Char` / UTF-8 `String`.
+
+---
+
 # Moving from 0.13.0 to 0.14.0
 
 This guide targets **0.14.0**. Use the 0.14.0 CLI and `v0.14.0` examples together;
@@ -136,10 +182,10 @@ See [RFD0018](rfds/RFD0018-natural-numbers.md) for boundary/conversion restricti
 
 ## Resolve imports from one root
 
-`use lib/counter as counter;` names `lib/counter.spock` under one fixed source root, not
+`use lib::counter as counter;` names `lib/counter.spock` under one fixed source root, not
 relative to each importing file. The default is the nearest containing directory named
 `spec`, otherwise the entry file's directory. `--root DIR` overrides module resolution;
-for suite commands without paths it also selects DIR. Module paths are slash-separated
+for suite commands without paths it also selects DIR. Module paths are `::`-separated
 identifiers with an implicit `.spock` suffix, not arbitrary filesystem paths. Absolute
 module paths, `..`, escaping links and cycles are refused; shared dependencies are allowed.
 
@@ -162,7 +208,7 @@ impl State {
 
 ```rust
 // spec/main.spock
-use lib/counter as counter;
+use lib::counter as counter;
 model bounded {
     init = counter::State::init;
     next = counter::State::next;
@@ -208,18 +254,15 @@ where `./spec` or imports resolve. See [RFD0024](rfds/RFD0024-project-configurat
 `spock lsp` is a stdio authoring server, not a model checker or prover. It supplies
 compiler diagnostics, hover, inlay types, formatting, symbols and definitions. The
 [editor integrations](../editors/README.md) start it when the CLI is available;
-highlighting works without it. Neovim's one-line install remains
-`return { { "leostera/spock", lazy = false } }`. VS Code support lives in the repository,
+highlighting works without it. Neovim installation lives in
+[`editors/spock.nvim/README.md`](../editors/spock.nvim/README.md). VS Code support lives in the repository,
 not a published Marketplace package.
 
 ## Keep implementation observations independent
 
-`spock generate FILE --model NAME --json` lists actions, guards and writes without
-searching. Add `--search` or select a snapshot-scoped `--test ID` to search within the
-budget. Save replay inputs, not predicted states; then observe the real implementation
-and pass those observations to `spock trace`. Keep unsupported, truncated and unreached
-opportunities visible. A finite replay match does not prove all executions, liveness or
-complete capture. The [ten unpublished test-runner demos](../integrations/README.md)
-cover Go, pytest, Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift; they are examples,
-not new integration packages. See [test generation](rfds/RFD0016-test-generation.md) and
-[trace validation](rfds/RFD0008-trace-validation.md).
+Use `spock trace gen FILE` or `spock test` (`mode = dst` / `mode = drive`) to exercise
+real implementations against a model, and pass independently observed post-states to
+`spock trace`. Never log model predictions as implementation observations. A finite replay
+match does not prove all executions, liveness or complete capture. The
+[ecosystem plugins](../plugins/README.md) cover Go, pytest, Jest, Vitest, Ruby, Elixir,
+Erlang, Gleam, Kotlin, C# and Swift. See [trace validation](rfds/RFD0008-trace-validation.md).

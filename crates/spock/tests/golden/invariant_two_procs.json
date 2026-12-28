@@ -18,7 +18,7 @@
       "name": "State::no_lost_update"
     },
     "passed": false,
-    "seen_set": "packed",
+    "seen_set": "plain",
     "spec": "specs/lost_update.spock",
     "trace": [
       {

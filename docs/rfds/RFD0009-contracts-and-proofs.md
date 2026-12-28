@@ -28,9 +28,10 @@ building a proof assistant:
 
 Implementation status: step 2 is implemented: `spock prove`, `spock check --symbolic`,
 abstract types and constants in proof models, `inductive = [..]`, CTIs, vacuity checks and
-CTI triage. Steps 1 and 3 remain proposals: there is no `where`, `requires`, `ensures`,
-contract outcome or `spock export --lean`, and the sections below that describe them are
-not a description of the checker. Suite selection, `expect` grading, exit codes and proof
+CTI triage. Step 1 supports `where` on the model state, structs stored directly
+in it, their fields and direct aliases of field types.
+General type refinements, function contracts, a dedicated contract outcome and step 3
+remain proposals. Suite selection, `expect` grading, exit codes and proof
 progress follow [RFD0021](RFD0021-unified-suites-and-proof-progress.md), and `Nat` follows
 [RFD0018](RFD0018-natural-numbers.md); both are on main and unreleased.
 
@@ -95,8 +96,54 @@ rewrites. The user writes only the inductive invariant.
 
 ### 1. Type refinements and function contracts
 
-Attach a predicate to a type or field with `where`, and preconditions/postconditions to
-pure functions with `requires` and `ensures`:
+#### Supported state predicates
+
+A state field can name its own value in a Boolean predicate. A predicate after the
+closing brace can refer to the entire state through `self`.
+
+```rust
+struct State {
+    balance: Int where balance >= 0,
+    limit: Int,
+} where self.balance <= self.limit
+```
+
+The front end adds named invariants `where State.balance` and `where State` before
+explicit invariants. The checker tests them on initial and successor states, including
+a state excluded by a constraint. A violation reports the offending state. With
+the default expectation of success, `spock check` exits 1 for this mismatch.
+With `--ignore-expect`, it returns the raw invariant violation code 12.
+Both `spock check --symbolic` and `spock prove` check the same predicates.
+An explicit `inductive` list must imply these invariants too.
+
+A user-defined `view` still determines which states the explicit checker explores,
+even with `--exact`. States with equal views must agree on each refinement and have
+equivalent future behavior (RFD0007). For example, a constant view can hide a later
+balance violation by merging a changed account with its initial state.
+
+To reuse a predicate, declare an alias such as `type Positive = Int where self > 0;`
+and give each relevant state field the type `Positive`. Here `self` means the value
+of that field. Each use has a separate check. For example, the field `limit: Positive`
+gets the invariant `where State.limit (Positive)`.
+
+A state can hold a refined struct directly. Given `struct Account { balance: Int }
+where self.balance >= 0` and `struct State { debit: Account, credit: Account }`,
+the checker creates two invariants, `where State.debit (Account)` and
+`where State.credit (Account)`. Both point to the original predicate. A clause
+on the balance field itself gives the name `where State.debit (Account.balance)`
+for the first account.
+
+Refined structs must be non-generic. The front end rejects constants, containers
+and deeper nesting that would put another occurrence outside these checks.
+A refined alias must be the direct type of a field of the state or of a struct
+stored directly in it. Uses such as `Seq<Positive>`, alias chains, generic
+parameters and constants are rejected. These predicates apply to model states.
+There are no checks on intermediate helper values.
+The word `where` remains available as an identifier outside these clauses.
+
+#### Proposed extensions
+
+The rest of this section proposes general type refinements and contracts on functions.
 
 ```rust
 const N: Int;
@@ -294,9 +341,13 @@ transitions**, one per leaf of `any { a, b }` (matching `spock_engine`'s step-na
 
 For `spock prove`, the obligations are:
 
-1. **Assumptions satisfiable (sanity check, optional `--check-vacuity`):**
-   `assumptions` is `sat` (catches contradictory axioms that would make everything vacuously
-   true!).
+1. **Vacuity checks** run by default. `--no-vacuity` disables them.
+   Assumptions must be satisfiable. When a state proof would otherwise succeed,
+   at least one initial branch must be enabled under those assumptions. This asks
+   for one witness across all parameter assignments. It does not establish
+   initialization for every allowed parameter value or reachability of every action.
+   Assumption-only models have no state obligations. An empty `init` never satisfies
+   an expected assumption failure.
 2. **Initiation:** for each branch `I` of `init` and each conjunct `C` of `TypeOK /\ Ind`
    (and `initial` parts of `properties` / `refines`):
    `assumptions /\ I(s) => C(s)`.
@@ -370,7 +421,7 @@ and oracles; it is not permission to call unknown/unchecked or empty proof scope
 | Code | Meaning |
 |---|---|
 | 0 | All obligations proved (`unsat`) |
-| 10 | Model assumptions are false or contradictory (vacuous proof) |
+| 10 | Contradictory assumptions or no enabled initial branch (vacuous proof) |
 | 12 | An invariant, inductive step, or contract failed (`sat` with concrete CTI) |
 | 13 | A step property or refinement safety obligation failed (`sat` with concrete CTI) |
 | 15 | One or more obligations returned `unknown` or timed out (none failed) |

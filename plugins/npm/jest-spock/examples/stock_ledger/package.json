@@ -1,0 +1,12 @@
+{
+  "name": "jest-spock-example-stock-ledger",
+  "private": true,
+  "scripts": {
+    "test": "jest --runInBand ledger.test.cjs",
+    "test:failing": "SPOCK_FAILING_EXAMPLES=1 jest --runInBand failing_examples.test.cjs"
+  },
+  "devDependencies": {
+    "jest": "^30.0.0",
+    "jest-spock": "file:../.."
+  }
+}

@@ -360,7 +360,10 @@ pub(crate) fn write(
         .and_then(|o| o["goals"].as_array())
         .into_iter()
         .flatten()
-        .filter(|g| !families.contains(&g["family"].as_str().unwrap_or_default()))
+        .filter(|g| {
+            let fam = g["family"].as_str().unwrap_or_default();
+            fam != "action" && !families.contains(&fam)
+        })
         .cloned();
     let goals: Vec<Value> = kept.chain(listed).collect();
     let manifest = json!({

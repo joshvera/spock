@@ -82,7 +82,7 @@ class Side:
                 and want & {"actions", "guards", "cases", "replay", "weak"}):
             shutil.rmtree(self.cases, ignore_errors=True)
             self.cover = self.json_run(base + ["--cover", "guards", "--cases", self.cases], "cover")
-        self.ir = self.text_run(["check", spec, "--model", model, "--ir", "--no-cache"],
+        self.ir = self.text_run(["x", "ir", spec, "--model", model, "--no-cache"],
                                 "ir") if "ir" in want else None
         # `spock types`: equal output under layout; the same refusal (150 or not) for Rust
         # under a rename, since a target-language keyword must not make codegen refuse.

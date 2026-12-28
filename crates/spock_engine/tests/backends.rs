@@ -76,7 +76,7 @@ fn machine_code_and_the_loop_agree_on_the_models_in_specs() {
         workers: 1,
         progress: false,
         max_distinct: Some(MAX_DISTINCT),
-        expected_distinct: None,
+        ..Options::default()
     };
     let next = Mutex::new(0);
     let (compared, differences) = (Mutex::new(0), Mutex::new(Vec::new()));

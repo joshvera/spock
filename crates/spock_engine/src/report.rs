@@ -28,12 +28,66 @@ pub struct Options {
     /// found: the seen set starts with room for them, instead of growing to it. Only a hint:
     /// it changes no answer.
     pub expected_distinct: Option<u64>,
+    /// Stop with an error once this many states are generated (issue #29).
+    pub max_generated: Option<u64>,
+    /// Cooperative wall-time budget per explicit search, including compilation.
+    /// Polled during initialization and BFS, never a hard process deadline.
+    pub max_duration: Option<Duration>,
+    /// Stop cleanly with `"Out of available memory"` if this process's physical footprint
+    /// exceeds this many bytes (in addition to the automatic host available-RAM safety floor).
+    pub max_memory_bytes: Option<u64>,
+    /// Cone-of-influence dead-field projection for safety + deadlock models.
+    /// Reduces distinct states while preserving exact safety/deadlock verdicts and replaying
+    /// genuine concrete counterexamples on violation.
+    pub coi: bool,
+    /// Safety + deadlock BFS Ample-Set Partial-Order Reduction (C0/C1/C2/C3-BFS proviso).
+    pub por: bool,
+    /// Opt-in type-driven automatic symmetry reduction (`infer_symmetric_atom_types`,
+    /// mechanized in `TypedTLA.symmetry_quotient_safety_iff`). Default `false` to preserve
+    /// exact unreduced `distinct` counts unless explicitly enabled.
+    pub auto_symmetry: bool,
+    /// Enable optional IR / lowering rewrites in the compiler (fold loops, unordered
+    /// comprehension fusion, hoisting, memoization, constant folding, etc.).
+    /// Defaults to `true`, or `false` when `SPOCK_NO_REWRITES` is set to a non-zero value.
+    pub rewrites: bool,
+    /// Skip successors that a search is known to find elsewhere (sleep sets, RFD0028). The report
+    /// is the same but for its time. Defaults to `true`, or `false` when `SPOCK_NO_SLEEP` is set
+    /// to a non-zero value.
+    pub sleep: bool,
+    /// How many successors a search generates before it uses sleep sets, which take a few
+    /// milliseconds to make. Defaults to `SPOCK_SLEEP_AFTER` if it is set to a number.
+    pub sleep_after: u64,
+    #[cfg(test)]
+    pub(crate) probe: Option<&'static crate::search::Probe>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        Self { workers, progress: false, max_distinct: None, expected_distinct: None }
+        Self {
+            workers,
+            progress: false,
+            max_distinct: None,
+            expected_distinct: None,
+            max_generated: None,
+            max_duration: None,
+            max_memory_bytes: None,
+            coi: true,
+            por: true,
+            auto_symmetry: false,
+            rewrites: crate::compile::CompileOptions::default_rewrites(),
+            sleep: crate::compile::CompileOptions::default_sleep(),
+            sleep_after: crate::compile::CompileOptions::default_sleep_after(),
+            #[cfg(test)]
+            probe: None,
+        }
+    }
+}
+
+impl Options {
+    /// Exact unreduced BFS (`coi: false, por: false`), for 1:1 TLC state-count parity.
+    pub fn exact() -> Self {
+        Self { coi: false, por: false, ..Self::default() }
     }
 }
 
@@ -55,6 +109,10 @@ pub struct Report {
     /// Examples for successful reachability queries, separate from a failure's trace.
     #[serde(default)]
     pub witnesses: Vec<Witness>,
+    /// Cumulative distinct states after each completed BFS level (used by `spock_lint` for
+    /// equal-depth comparisons when `--max-distinct` stops a search).
+    #[serde(default)]
+    pub distinct_by_depth: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +290,12 @@ impl Outcome {
         matches!(self, Outcome::Error { message, .. } if message.starts_with(ENGINE_FAILED))
     }
 
+    /// Whether the check stopped due to host or configured memory limits (never cached as a
+    /// model answer).
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(self, Outcome::Error { message, .. } if message == crate::memory::OUT_OF_MEMORY)
+    }
+
     pub fn trace(&self) -> &[State] {
         match self {
             Outcome::Ok | Outcome::AssumptionViolated { .. } => &[],
@@ -295,12 +359,16 @@ pub(crate) fn decode(program: &Program, store: &Store, w: Word, ty: Ty) -> Value
         Type::Bool => Value::Bool(w == Word::TRUE),
         Type::Int | Type::Nat | Type::Range { .. } => Value::Int(int_of(store, w)),
         Type::BitVec(_) => Value::BitVec(crate::bitvec::read(store, w)),
+        Type::Float(_) => Value::Float(crate::float::read(store, w)),
+        Type::Rational => Value::Rational(crate::rational::read(store, w)),
+        Type::Char => Value::Char(w.as_char()),
+        Type::String => Value::String(crate::text::read_str(store, w)),
         Type::Def(id) => match &program.def(*id).kind {
             TypeDefKind::Atoms(_) | TypeDefKind::Abstract => Value::Atom(*id, w.index()),
             TypeDefKind::Variant(ctors) => {
                 let (ctor, fields) = data_of(store, w);
                 let decl = &ctors[ctor.index() as usize];
-                let fields = fields.iter().zip(&decl.fields);
+                let fields = fields.as_slice().iter().zip(&decl.fields);
                 Value::Ctor(
                     *id,
                     ctor.index(),
@@ -312,7 +380,10 @@ pub(crate) fn decode(program: &Program, store: &Store, w: Word, ty: Ty) -> Value
                 Value::Struct(*id, fields.map(|(w, f)| decode(program, store, *w, f.ty)).collect())
             }
         },
-        Type::Set(t) => Value::Set(all(store.words(w), *t)),
+        Type::Set(t) => {
+            let mut buf = [Word::FALSE; 56];
+            Value::Set(all(crate::rt::set_words(store, w, &mut buf), *t))
+        }
         Type::Seq(t) => Value::Seq(all(store.words(w), *t)),
         Type::Map(k, v) => Value::Map(
             store

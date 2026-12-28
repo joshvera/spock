@@ -3,7 +3,7 @@
 2-4 actions, some with a parameter, some nondeterministic, some initial states) with one
 temporal property, `eventually(p)`, `always(eventually(p))`, `eventually(always(p))` or
 `leads_to(p, q)`, under random weakly_fair and strongly_fair actions: an action, each value of
-its parameter (`all v in .. { weakly_fair(|s: State| s.a(v)) }`), one value, or any of them.
+its parameter (`all v in .. { weakly_fair(fn(s: State) { s.a(v) }) }`), one value, or any of them.
 A Python model checker that shares no code with spock decides each (RFD0006's semantics: every
 state stutters, a step to the same state is a stutter, enabled means a successor that changes
 the state, weak fairness is met in a component by a node where the action isn't enabled or a
@@ -64,13 +64,13 @@ class Model:
                 continue
             form = r.choice(["each", "one", "any"])
             if form == "each":
-                self.fair.append((f"all v in 0..={P} {{ {kind}(|s: State| s.i{i}(v)) }}", kind,
+                self.fair.append((f"all v in 0..={P} {{ {kind}(fn(s: State) {{ s.i{i}(v) }}) }}", kind,
                                   [frozenset({(i, v)}) for v in range(P + 1)]))
             elif form == "one":
                 c = r.randint(0, P)
-                self.fair.append((f"{kind}(|s: State| s.i{i}({c}))", kind, [frozenset({(i, c)})]))
+                self.fair.append((f"{kind}(fn(s: State) {{ s.i{i}({c}) }})", kind, [frozenset({(i, c)})]))
             else:
-                self.fair.append((f"{kind}(|s: State| any v in 0..={P} {{ s.i{i}(v) }})", kind,
+                self.fair.append((f"{kind}(fn(s: State) {{ any v in 0..={P} {{ s.i{i}(v) }} }})", kind,
                                   [frozenset((i, v) for v in range(P + 1))]))
         self.units = [(kind, u) for _, kind, us in self.fair for u in us]
 
@@ -161,7 +161,7 @@ class Model:
         acts = "".join(a["text"] for a in self.actions)
         nxt = ", ".join(f"self.i{i}()" if a["param"] is None else f"any v in 0..={a['param']} {{ self.i{i}(v) }}"
                         for i, a in enumerate(self.actions))
-        p, q = f"|s: State| s.p()", f"|s: State| s.q()"
+        p, q = "fn(s: State) { s.p() }", "fn(s: State) { s.q() }"
         prop = {"eventually": f"eventually({p})", "always_eventually": f"always(eventually({p}))",
                 "eventually_always": f"eventually(always({p}))", "leads_to": f"leads_to({p}, {q})"}[self.kind]
         fair = ", ".join(t for t, _, _ in self.fair)

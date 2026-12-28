@@ -5,8 +5,8 @@ use super::{
 use crate::lexer::{
     Keyword,
     Punct::{
-        AndAnd, Colon, ColonColon, Comma, Dot, DotDot, DotDotEq, Gt, Implies, LParen, OrOr, RBrace,
-        RBracket, RParen, Semi,
+        AndAnd, Colon, ColonColon, Comma, Dot, DotDot, DotDotEq, Gt, Hash, Implies, LParen, OrOr,
+        Question, RBrace, RBracket, RParen, Semi,
     },
     Tok,
 };
@@ -104,6 +104,17 @@ impl<'a> Printer<'a> {
                 && !self.opens_broken_group(i, end, opened)
             {
                 let gap = self.gap(left, i, group);
+                let piece = self.stream.pieces[i];
+                if gap == Gap::Space && piece.kind == Kind::LineComment {
+                    // A trailing // ends the line. Emit the separator and comment
+                    // verbatim without charging either to the preceding code.
+                    let suffix = format!(" {}", self.stream.comment(piece));
+                    let text = self.arena.alloc(pretty::Doc::OwnedText(suffix.into_boxed_str()));
+                    segment = segment.append(pretty::Doc::RenderLen(0, text));
+                    previous = Some(i);
+                    i += 1;
+                    continue;
+                }
                 if self.nest_after(i) && gap == Gap::Soft {
                     let rest = self.sequence(i, end, depth + 1, group, None);
                     segment = segment.append(self.arena.line().append(rest).nest(4));
@@ -342,11 +353,17 @@ impl<'a> Printer<'a> {
         {
             return Gap::Space;
         }
+        if matches!(b, Tok::Punct(Question)) || matches!(a, Tok::Punct(Hash)) {
+            return Gap::Tight;
+        }
+        if a_layout.space_right {
+            return Gap::Space;
+        }
         if matches!(b, Tok::Punct(LParen)) {
             return if matches!(
                 a,
                 Tok::Ident(_)
-                    | Tok::Keyword(Keyword::SelfValue)
+                    | Tok::Keyword(Keyword::SelfValue | Keyword::Fn)
                     | Tok::Punct(RParen | RBracket | RBrace | Gt)
             ) {
                 Gap::Tight

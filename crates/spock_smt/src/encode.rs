@@ -131,6 +131,110 @@ pub struct ConstCheck {
     pub uncertain_order: bool,
 }
 
+/// Maximum finite product-domain cardinality for quantifier-free belief-set BMC of `exists_var`.
+pub const MAX_EXISTS_VAR_DOMAIN: usize = 32;
+
+/// Encoding mode distinguishing bounded symbolic checking (`check_symbolic`) from unbounded
+/// inductive proving (`prove`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EncodeMode {
+    Symbolic,
+    Prove,
+}
+
+/// A safety-fragment `guarantees(F, G)` temporal property, decomposed into canonical
+/// `SafetySpec(Init, Inv, Step)` components for both `F` (environment) and `G` (system).
+///
+/// By `safetySpec_with_inv_iff` and `safety_guarantees_iff_monitor` in `TemporalOps.lean`:
+/// - `env_init(s_cur) = InitE(s_cur) /\ InvE(s_cur)`
+/// - `env_inv(s_cur) = InvE(s_cur)`
+/// - `env_step(s_cur, s_next) = StepE(s_cur, s_next) /\ InvE(s_next)`
+/// - `sys_init(s_cur) = InitM(s_cur) /\ InvM(s_cur)`
+/// - `sys_inv(s_cur) = InvM(s_cur)`
+/// - `sys_step(s_cur, s_next) = StepM(s_cur, s_next) /\ InvM(s_next)`
+#[derive(Debug, Clone)]
+pub struct GuaranteesProp {
+    pub name: String,
+    pub span: Span,
+    pub env_init: NamedPred,
+    pub env_inv: NamedPred,
+    pub env_step: NamedPred,
+    pub sys_init: NamedPred,
+    pub sys_inv: NamedPred,
+    pub sys_step: NamedPred,
+}
+
+/// One universally-quantified temporal (or outer rigid) variable binder inside `ForallVarProp`.
+#[derive(Debug, Clone)]
+pub struct ForallVarBinder {
+    pub name: String,
+    /// If `true`, this is an outer rigid `all` binder (same value across `pre` and `post`).
+    pub rigid: bool,
+    /// Placeholder SMT identifier for the variable at `s_cur` (e.g. `"__fv_pre_0"`).
+    pub pre_var: String,
+    /// Placeholder SMT identifier for the variable at `s_next` (equals `pre_var` when `rigid`).
+    pub post_var: String,
+    pub sort: String,
+    /// Domain + TypeOK constraint with placeholder `"__fv"` for the variable name.
+    pub domain_pred: String,
+    pub skolems: Vec<Skolem>,
+    pub axioms: Vec<String>,
+    pub choose_defined: Vec<String>,
+    pub eval_checks: Vec<EvalCheck>,
+}
+
+/// A safety-fragment `forall_var x_1: T_1, ... { F }` temporal property.
+///
+/// Predicates use `s_cur` / `s_next` for visible states and each binder's `pre_var` / `post_var`
+/// for the hidden variable values at current and next steps.
+#[derive(Debug, Clone)]
+pub struct ForallVarProp {
+    pub name: String,
+    pub span: Span,
+    pub binders: Vec<ForallVarBinder>,
+    /// Initial-state safety predicates over `(s_cur, pre_vars)` (excludes `inv_preds`).
+    pub init_preds: Vec<NamedPred>,
+    /// State invariants `always(Inv(s, x))` over `(s_cur, pre_vars)`.
+    pub inv_preds: Vec<NamedPred>,
+    /// Step predicates `always(Step(s, s', x, x'))` over `(s_cur, s_next, pre_vars, post_vars)`.
+    pub step_preds: Vec<NamedPred>,
+}
+
+/// One concrete tuple element in the finite Cartesian product domain of an `ExistsVarProp`.
+#[derive(Debug, Clone)]
+pub struct ExistsVarElem {
+    /// Concrete SMT expressions for each hidden binder `0..m`.
+    pub vals: Vec<String>,
+    /// Constant domain membership guard (usually `"true"`).
+    pub guard: String,
+}
+
+/// A finite-domain safety-fragment `exists_var x_1: T_1, ... { F }` temporal property,
+/// encoded for exact quantifier-free belief-set propagation in `check_symbolic` (BMC).
+///
+/// Always refused in unbounded `prove` (returns clean `EncodeError`).
+#[derive(Debug, Clone)]
+pub struct ExistsVarProp {
+    pub name: String,
+    pub span: Span,
+    /// Placeholder variable names and SMT sorts for each hidden binder `(pre_var, post_var, sort)`.
+    pub binders: Vec<(String, String, String)>,
+    /// Concrete enumerated product elements `0..K` (`K <= MAX_EXISTS_VAR_DOMAIN`).
+    pub elems: Vec<ExistsVarElem>,
+    /// Extra skolems/axioms from evaluating constant `Domain::Set(...)` elements, if any.
+    pub dom_skolems: Vec<Skolem>,
+    pub dom_axioms: Vec<String>,
+    /// `Init(s_cur, pre) /\ Inv(s_cur, pre)`. If `init_fn` is `Some(f)`, it is defined in
+    /// `preamble` as `(define-fun f ((s_cur State) (pre_0 T0) ...) Bool ...)`.
+    pub init_pred: NamedPred,
+    pub init_fn: Option<String>,
+    /// `Step(s_cur, s_next, pre, post) /\ Inv(s_next, post)`. If `step_fn` is `Some(f)`, it is
+    /// defined in `preamble` as
+    /// `(define-fun f ((s_cur State) (s_next State) (pre_0 T0) ... (post_0 T0) ...) Bool ...)`.
+    pub step_pred: NamedPred,
+    pub step_fn: Option<String>,
+}
+
 /// A compiled SMT-LIB2 representation of a `Program`, ready for `prove` or `check_symbolic`.
 pub struct Encoded<'p> {
     pub program: &'p Program,
@@ -167,6 +271,12 @@ pub struct Encoded<'p> {
     pub initial_props: Vec<NamedPred>,
     /// Step properties (and `always(step)` safety parts of `properties`).
     pub step_properties: Vec<NamedPred>,
+    /// Safety-fragment `guarantees(F, G)` temporal properties (RFD0027).
+    pub guarantees_props: Vec<GuaranteesProp>,
+    /// Safety-fragment `forall_var` temporal properties (RFD0027).
+    pub forall_var_props: Vec<ForallVarProp>,
+    /// Finite-domain safety-fragment `exists_var` temporal properties (RFD0027; BMC only).
+    pub exists_var_props: Vec<ExistsVarProp>,
     /// Inductive invariant conjuncts (when `model.inductive` is set, or split from `invariants`).
     pub inductive: Vec<NamedPred>,
     /// State constraints (`constraints = [...]`), enforced during `--symbolic` exploration.
@@ -183,11 +293,15 @@ pub struct Encoded<'p> {
 impl Encoded<'_> {
     pub(crate) fn sort(&self, ty: spock_ir::Ty) -> String {
         match &self.program.tys[ty.index()] {
-            spock_ir::Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+            spock_ir::Type::BitVec(bv) => format!("(_ BitVec {})", bv.width.bits()),
             spock_ir::Type::Bool => "Bool".to_owned(),
-            spock_ir::Type::Int | spock_ir::Type::Nat | spock_ir::Type::Range { .. } => {
-                "Int".to_owned()
-            }
+            spock_ir::Type::Int
+            | spock_ir::Type::Nat
+            | spock_ir::Type::Range { .. }
+            | spock_ir::Type::Char => "Int".to_owned(),
+            spock_ir::Type::String => "String".to_owned(),
+            spock_ir::Type::Float(ft) => smt_float_sort(*ft).to_owned(),
+            spock_ir::Type::Rational => "Real".to_owned(),
             spock_ir::Type::Def(id) => format!("T_{}", id.0),
             spock_ir::Type::Tuple(_) => format!("Tup_{}", self.canonical_tys[ty.index()].0),
             spock_ir::Type::Set(elem) => format!("(Array {} Bool)", self.sort(*elem)),
@@ -269,22 +383,24 @@ impl Encoded<'_> {
     }
 }
 
-/// Encodes `program` into typed SMT-LIB2 targeting `solver`.
+/// Encodes `program` into typed SMT-LIB2 targeting `solver` (for symbolic checking).
 ///
 /// When targeting `cvc5`, avoids Z3-only extensions (`(_ map ...)` and `(lambda ...)`) by
 /// emitting standard SMT-LIB2 Skolem arrays with pointwise `forall` axioms.
 pub fn encode_for(program: &Program, solver: crate::Solver) -> Result<Encoded<'_>, EncodeError> {
-    bitvec_eligibility(program)?;
-    probability_eligibility(program)?;
-    fold_eligibility(program)?;
-    let enc = Encoder::new(program, matches!(solver, crate::Solver::Cvc5));
-    enc.run()
+    encode_for_mode(program, solver, EncodeMode::Symbolic)
 }
 
-const BITVEC_UNSUPPORTED: &str = "SMT does not support fixed-width integers";
-
-fn bitvec_error(span: Option<Span>) -> EncodeError {
-    EncodeError::new(BITVEC_UNSUPPORTED, span)
+/// Encodes `program` into typed SMT-LIB2 targeting `solver` in the specified `mode`.
+pub(crate) fn encode_for_mode(
+    program: &Program,
+    solver: crate::Solver,
+    mode: EncodeMode,
+) -> Result<Encoded<'_>, EncodeError> {
+    probability_eligibility(program)?;
+    fold_eligibility(program)?;
+    let enc = Encoder::new(program, matches!(solver, crate::Solver::Cvc5), mode);
+    enc.run()
 }
 
 const FOLD_UNSUPPORTED: &str =
@@ -300,14 +416,6 @@ pub(crate) fn fold_eligibility(program: &Program) -> Result<(), EncodeError> {
     }
     Ok(())
 }
-
-pub(crate) fn bitvec_eligibility(program: &Program) -> Result<(), EncodeError> {
-    if program.uses_bitvec() {
-        return Err(bitvec_error(Some(program.model.span)));
-    }
-    Ok(())
-}
-
 const RANDOM_UNSUPPORTED: &str =
     "SMT does not support random models or qualitative probability properties";
 
@@ -329,6 +437,7 @@ pub(crate) fn probability_eligibility(program: &Program) -> Result<(), EncodeErr
 struct Encoder<'p> {
     p: &'p Program,
     standard_smt: bool,
+    mode: EncodeMode,
     preamble: Source,
     const_ints: FxHashMap<ConstId, i64>,
     canonical_tys: Vec<Ty>,
@@ -358,6 +467,10 @@ enum DtNode {
 enum ErasedTy {
     Bool,
     Int,
+    String,
+    BitVec(spock_ir::bitvec::IntWidth),
+    Float(spock_ir::float::FloatType),
+    Rational,
     Def(TypeId),
     Set(Box<ErasedTy>),
     Map(Box<ErasedTy>, Box<ErasedTy>),
@@ -367,9 +480,12 @@ enum ErasedTy {
 
 fn erase_ty(p: &Program, ty: Ty) -> ErasedTy {
     match &p.tys[ty.index()] {
-        Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+        Type::BitVec(bv) => ErasedTy::BitVec(bv.width),
         Type::Bool => ErasedTy::Bool,
-        Type::Int | Type::Nat | Type::Range { .. } => ErasedTy::Int,
+        Type::Int | Type::Nat | Type::Range { .. } | Type::Char => ErasedTy::Int,
+        Type::String => ErasedTy::String,
+        Type::Float(ft) => ErasedTy::Float(*ft),
+        Type::Rational => ErasedTy::Rational,
         Type::Def(id) => ErasedTy::Def(*id),
         Type::Set(e) => ErasedTy::Set(Box::new(erase_ty(p, *e))),
         Type::Map(k, v) => ErasedTy::Map(Box::new(erase_ty(p, *k)), Box::new(erase_ty(p, *v))),
@@ -391,11 +507,12 @@ fn compute_canonical_tys(p: &Program) -> Vec<Ty> {
 }
 
 impl<'p> Encoder<'p> {
-    fn new(p: &'p Program, standard_smt: bool) -> Self {
+    fn new(p: &'p Program, standard_smt: bool, mode: EncodeMode) -> Self {
         let canonical_tys = compute_canonical_tys(p);
         Encoder {
             p,
             standard_smt,
+            mode,
             preamble: Source::default(),
             const_ints: FxHashMap::default(),
             canonical_tys,
@@ -419,6 +536,12 @@ impl<'p> Encoder<'p> {
     }
 
     fn run(mut self) -> Result<Encoded<'p>, EncodeError> {
+        if self.p.tys.iter().any(|t| matches!(t, Type::Float(spock_ir::float::FloatType::F8))) {
+            return Err(EncodeError::new(
+                "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
+                None,
+            ));
+        }
         self.preamble.push_str("(set-logic ALL)\n");
         // Helper for Rust-semantics truncating division & remainder (toward zero).
         self.preamble.push_str(
@@ -534,7 +657,18 @@ impl<'p> Encoder<'p> {
             step_properties.push(self.encode_step_pred(&f.name, fid, "s_cur", "s_next")?);
         }
         let mut initial_props = Vec::new();
-        self.extract_temporal_safety(&mut initial_props, &mut invariants, &mut step_properties)?;
+        let mut guarantees_props = Vec::new();
+        let mut forall_var_props = Vec::new();
+        let mut exists_var_props = Vec::new();
+        self.extract_temporal_safety(
+            &state_sort,
+            &mut initial_props,
+            &mut invariants,
+            &mut step_properties,
+            &mut guarantees_props,
+            &mut forall_var_props,
+            &mut exists_var_props,
+        )?;
 
         // Encode constraints and step_constraints for `--symbolic`.
         let mut constraints = Vec::new();
@@ -594,6 +728,9 @@ impl<'p> Encoder<'p> {
             inductive_invariants,
             initial_props,
             step_properties,
+            guarantees_props,
+            forall_var_props,
+            exists_var_props,
             inductive,
             constraints,
             step_constraints,
@@ -615,9 +752,12 @@ impl<'p> Encoder<'p> {
 
     pub(crate) fn sort(&self, ty: Ty) -> String {
         match &self.p.tys[ty.index()] {
-            Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+            Type::BitVec(bv) => format!("(_ BitVec {})", bv.width.bits()),
             Type::Bool => "Bool".to_owned(),
-            Type::Int | Type::Nat | Type::Range { .. } => "Int".to_owned(),
+            Type::Int | Type::Nat | Type::Range { .. } | Type::Char => "Int".to_owned(),
+            Type::String => "String".to_owned(),
+            Type::Float(ft) => smt_float_sort(*ft).to_owned(),
+            Type::Rational => "Real".to_owned(),
             Type::Def(id) => format!("T_{}", id.0),
             Type::Set(elem) => format!("(Array {} Bool)", self.sort(*elem)),
             Type::Map(k, v) => format!("(Array {} Opt_{})", self.sort(*k), self.canon(*v).0),
@@ -649,6 +789,17 @@ impl<'p> Encoder<'p> {
             }
         }
         Ok(())
+    }
+
+    /// Whether a value of `ty` holds an f8 without going through another datatype.
+    fn holds_f8(&self, ty: Ty) -> bool {
+        match &self.p.tys[ty.index()] {
+            Type::Float(ft) => *ft == spock_ir::float::FloatType::F8,
+            Type::Set(t) | Type::Seq(t) => self.holds_f8(*t),
+            Type::Map(k, v) => self.holds_f8(*k) || self.holds_f8(*v),
+            Type::Tuple(items) => items.iter().any(|t| self.holds_f8(*t)),
+            _ => false,
+        }
     }
 
     fn emit_datatypes(&mut self) -> Result<(), EncodeError> {
@@ -765,6 +916,25 @@ impl<'p> Encoder<'p> {
             }
         }
 
+        // A datatype's fields are written before any value is encoded, so an f8 one is refused
+        // here, as `encode_float_op` and `emit_typeok_ty` refuse the rest.
+        for n in &nodes {
+            let holds_f8 = match n {
+                DtNode::Def(id) => match &self.p.types[id.index()].kind {
+                    TypeDefKind::Struct(fields) => fields.iter().any(|f| self.holds_f8(f.ty)),
+                    TypeDefKind::Variant(ctors) => {
+                        ctors.iter().flat_map(|c| &c.fields).any(|f| self.holds_f8(f.ty))
+                    }
+                    TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
+                },
+                DtNode::Tuple(ty) => self.holds_f8(*ty),
+                DtNode::Opt(v) => self.holds_f8(*v),
+            };
+            if holds_f8 {
+                return Err(EncodeError::new(NO_F8, None));
+            }
+        }
+
         for scc in sccs {
             write!(self.preamble, "(declare-datatypes (");
             for &n in &scc {
@@ -846,7 +1016,14 @@ impl<'p> Encoder<'p> {
     fn collect_dt_deps(&self, ty: Ty, out: &mut Vec<DtNode>) {
         match &self.p.tys[ty.index()] {
             Type::BitVec(_) => {}
-            Type::Bool | Type::Int | Type::Nat | Type::Range { .. } => {}
+            Type::Bool
+            | Type::Int
+            | Type::Nat
+            | Type::Range { .. }
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Char
+            | Type::String => {}
             Type::Def(id) => {
                 if matches!(
                     self.p.types[id.index()].kind,
@@ -975,9 +1152,14 @@ impl<'p> Encoder<'p> {
                     continue;
                 }
                 let need = match &self.p.tys[i] {
-                    Type::Bool | Type::Int | Type::BitVec(_) => false,
+                    Type::Bool | Type::Int | Type::BitVec(_) | Type::Float(_) | Type::Rational => {
+                        false
+                    }
                     // A `Nat` has no upper bound here: only `0 <= x` (RFD0018).
-                    Type::Range { .. } | Type::Nat => true,
+                    // A `Char` is a Unicode scalar value (`0..=0x10FFFF` excluding surrogates).
+                    // A `String` must exclude UTF-16 surrogate code points (`0xD800..=0xDFFF`)
+                    // which SMT-LIB 2.6 string theory otherwise admits.
+                    Type::Range { .. } | Type::Nat | Type::Char | Type::String => true,
                     Type::Set(e) | Type::Seq(e) => flags[e.index()],
                     Type::Map(k, v) => flags[k.index()] || flags[v.index()],
                     Type::Tuple(es) => es.iter().any(|e| flags[e.index()]),
@@ -1063,8 +1245,13 @@ impl<'p> Encoder<'p> {
                 }
                 TypeDefKind::Atoms(_) | TypeDefKind::Abstract => {}
             },
-            Type::BitVec(_) => return Err(bitvec_error(None)),
-            Type::Bool | Type::Int | Type::Nat | Type::Range { .. } => {}
+            Type::BitVec(_) => {}
+            Type::Float(spock_ir::float::FloatType::F8) => {
+                return Err(EncodeError::new(NO_F8, None));
+            }
+            Type::Float(_) | Type::Rational => {}
+            Type::Bool | Type::Int | Type::Nat | Type::Range { .. } | Type::Char | Type::String => {
+            }
         }
         let sort = self.sort(ty);
         let body = self.typeok_expr(ty, "x");
@@ -1076,9 +1263,15 @@ impl<'p> Encoder<'p> {
 
     fn typeok_expr(&self, ty: Ty, var: &str) -> String {
         match &self.p.tys[ty.index()] {
-            Type::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
-            Type::Bool | Type::Int => "true".to_owned(),
+            Type::BitVec(_) => "true".to_owned(),
+            Type::Bool | Type::Int | Type::Float(_) | Type::Rational => "true".to_owned(),
             Type::Nat => format!("(<= 0 {var})"),
+            Type::Char => format!(
+                "(and (<= 0 {var}) (<= {var} 1114111) (not (and (<= 55296 {var}) (<= {var} 57343))))"
+            ),
+            Type::String => format!(
+                "(str.in_re {var} (re.* (re.union (re.range \"\\u{{0}}\" \"\\u{{d7ff}}\") (re.range \"\\u{{e000}}\" \"\\u{{2ffff}}\"))))"
+            ),
             Type::Range { lo, hi } => format!("(and (<= c_{} {var}) (<= {var} c_{}))", lo.0, hi.0),
             Type::Set(e) => {
                 if !self.ty_needs_typeok(*e) {
@@ -1317,6 +1510,22 @@ impl<'p> Encoder<'p> {
         }
         visited[fid.index()] = true;
         let f = &self.p.fns[fid.index()];
+        // An uninhabited defunctionalized `__apply_N` (whose only ctor is `__Empty`) has a
+        // placeholder self-call for exhaustiveness. Emit it as an uninterpreted function so
+        // unreachable arms (e.g. `Option<fn(...)>` always `None`) do not abort SMT proving.
+        if f.recursive && is_uninhabited_apply_fn(self.p, f) {
+            let param_sorts: Vec<String> =
+                (0..f.params).map(|i| self.sort(f.locals[i as usize].ty)).collect();
+            let ret_sort = self.sort(f.ret);
+            writeln!(
+                self.preamble,
+                "(declare-fun fn_{} ({}) {ret_sort})",
+                fid.0,
+                param_sorts.join(" ")
+            );
+            self.fn_defined.insert(fid);
+            return Ok(());
+        }
         if f.recursive || expr_needs_skolem(&f.body) {
             return Ok(());
         }
@@ -1459,11 +1668,16 @@ impl<'p> Encoder<'p> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extract_temporal_safety(
         &mut self,
+        state_sort: &str,
         initial: &mut Vec<NamedPred>,
         invariants: &mut Vec<NamedPred>,
         step_properties: &mut Vec<NamedPred>,
+        guarantees_props: &mut Vec<GuaranteesProp>,
+        forall_var_props: &mut Vec<ForallVarProp>,
+        exists_var_props: &mut Vec<ExistsVarProp>,
     ) -> Result<(), EncodeError> {
         for prop in &self.p.model.properties {
             let mut stack = vec![(&prop.formula, Vec::<(LocalId, &Domain)>::new())];
@@ -1519,6 +1733,15 @@ impl<'p> Encoder<'p> {
                             )?;
                             step_properties.push(pred);
                         }
+                        other if contains_extended_temporal(other) => {
+                            return Err(EncodeError::new(
+                                format!(
+                                    "property {}: `guarantees`, `exists_var`, and `forall_var` cannot appear inside `always(...)` in SMT",
+                                    prop.name
+                                ),
+                                Some(prop.span),
+                            ));
+                        }
                         _ => {}
                     },
                     // `!eventually(state)` is equivalent to `always(!state)` (pure safety).
@@ -1537,13 +1760,1048 @@ impl<'p> Encoder<'p> {
                                 true,
                             )?;
                             invariants.push(pred);
+                        } else if contains_extended_temporal(inner) {
+                            return Err(EncodeError::new(
+                                format!(
+                                    "property {}: negated `guarantees`, `exists_var`, or `forall_var` is not supported in SMT",
+                                    prop.name
+                                ),
+                                Some(prop.span),
+                            ));
                         }
+                    }
+                    Temporal::Guarantees(lhs, rhs) => {
+                        self.encode_guarantees_prop(prop, &binders, lhs, rhs, guarantees_props)?;
+                    }
+                    Temporal::ForallVar { .. } => {
+                        let fv = self.encode_forall_var_prop(prop, &binders, t)?;
+                        forall_var_props.push(fv);
+                    }
+                    Temporal::ExistsVar { .. } => {
+                        if self.mode == EncodeMode::Prove {
+                            return Err(EncodeError::new(
+                                format!(
+                                    "property {}: unbounded inductive proof (`prove`) does not support `exists_var`; use bounded symbolic checking (`check --symbolic`) or explicit model checking (`check`)",
+                                    prop.name
+                                ),
+                                Some(prop.span),
+                            ));
+                        }
+                        self.encode_exists_var_prop(
+                            state_sort,
+                            prop,
+                            &binders,
+                            t,
+                            exists_var_props,
+                        )?;
+                    }
+                    other if contains_extended_temporal(other) => {
+                        return Err(EncodeError::new(
+                            format!(
+                                "property {}: `guarantees`, `exists_var`, and `forall_var` are only supported at top level (or under conjunction / `all`) in SMT",
+                                prop.name
+                            ),
+                            Some(prop.span),
+                        ));
                     }
                     _ => {}
                 }
             }
         }
         Ok(())
+    }
+
+    fn encode_guarantees_prop(
+        &mut self,
+        prop: &'p spock_ir::Property,
+        outer_binders: &[(LocalId, &Domain)],
+        lhs: &'p Temporal,
+        rhs: &'p Temporal,
+        out: &mut Vec<GuaranteesProp>,
+    ) -> Result<(), EncodeError> {
+        if outer_binders.is_empty() {
+            let env = self.decompose_safety_temporal(
+                prop,
+                lhs,
+                &[],
+                &FxHashMap::default(),
+                &[],
+                "`guarantees` assumption",
+            )?;
+            let sys = self.decompose_safety_temporal(
+                prop,
+                rhs,
+                &[],
+                &FxHashMap::default(),
+                &[],
+                "`guarantees` conclusion",
+            )?;
+            out.push(build_guarantees_prop(&prop.name, prop.span, env, sys));
+            return Ok(());
+        }
+
+        // Expand finite outer rigid `all` binders into concrete `GuaranteesProp` instances.
+        let prod = self.enumerate_rigid_binders(
+            prop,
+            outer_binders,
+            MAX_EXISTS_VAR_DOMAIN,
+            "`guarantees` under `all`",
+        )?;
+        for (ti, elem) in prod.elems.into_iter().enumerate() {
+            let mut fixed = FxHashMap::default();
+            for (&(lid, _), val) in outer_binders.iter().zip(elem.vals.iter()) {
+                fixed.insert(lid, val.clone());
+            }
+            let env = self.decompose_safety_temporal(
+                prop,
+                lhs,
+                &[],
+                &fixed,
+                &[],
+                "`guarantees` assumption",
+            )?;
+            let sys = self.decompose_safety_temporal(
+                prop,
+                rhs,
+                &[],
+                &fixed,
+                &[],
+                "`guarantees` conclusion",
+            )?;
+            let mut g = build_guarantees_prop(&prop.name, prop.span, env, sys);
+            if elem.guard != "true" {
+                g.env_init.smt = smt_and(&[elem.guard.clone(), g.env_init.smt]);
+                g.sys_init.smt = format!("(=> {} {})", elem.guard, g.sys_init.smt);
+                g.sys_step.smt = format!("(=> {} {})", elem.guard, g.sys_step.smt);
+            }
+            if !prod.skolems.is_empty() || !prod.axioms.is_empty() {
+                let tag = format!("_gr{ti}");
+                for sk in &prod.skolems {
+                    let mut sk_clone = sk.clone();
+                    sk_clone.name = format!("{}{tag}", sk.name);
+                    g.env_init.skolems.push(sk_clone.clone());
+                    g.sys_init.skolems.push(sk_clone.clone());
+                    g.sys_step.skolems.push(sk_clone);
+                }
+                for ax in &prod.axioms {
+                    let mut a = ax.clone();
+                    for sk in &prod.skolems {
+                        a = crate::prove::replace_ident(&a, &sk.name, &format!("{}{tag}", sk.name));
+                    }
+                    g.env_init.axioms.push(a.clone());
+                    g.sys_init.axioms.push(a.clone());
+                    g.sys_step.axioms.push(a);
+                }
+                for sk in &prod.skolems {
+                    let new_n = format!("{}{tag}", sk.name);
+                    g.env_init.smt = crate::prove::replace_ident(&g.env_init.smt, &sk.name, &new_n);
+                    g.env_inv.smt = crate::prove::replace_ident(&g.env_inv.smt, &sk.name, &new_n);
+                    g.env_step.smt = crate::prove::replace_ident(&g.env_step.smt, &sk.name, &new_n);
+                    g.sys_init.smt = crate::prove::replace_ident(&g.sys_init.smt, &sk.name, &new_n);
+                    g.sys_inv.smt = crate::prove::replace_ident(&g.sys_inv.smt, &sk.name, &new_n);
+                    g.sys_step.smt = crate::prove::replace_ident(&g.sys_step.smt, &sk.name, &new_n);
+                }
+            }
+            out.push(g);
+        }
+        Ok(())
+    }
+
+    fn encode_forall_var_prop(
+        &mut self,
+        prop: &'p spock_ir::Property,
+        outer_binders: &[(LocalId, &'p Domain)],
+        mut cur: &'p Temporal,
+    ) -> Result<ForallVarProp, EncodeError> {
+        let mut binders = Vec::new();
+        let mut tvars: Vec<TemporalVarSlot<'p>> = Vec::new();
+
+        // Include outer rigid `all` binders as constant universal variables (`post_var == pre_var`).
+        for &(lid, dom) in outer_binders {
+            let idx = binders.len();
+            let loc = &prop.locals[lid.index()];
+            let pre_var = format!("__fv_r_{idx}");
+            let sort = self.sort(loc.ty);
+            let dom_pred = self.encode_domain_pred(&prop.locals, lid, dom, "__fv")?;
+            binders.push(ForallVarBinder {
+                name: loc.name.clone(),
+                rigid: true,
+                pre_var: pre_var.clone(),
+                post_var: pre_var.clone(),
+                sort,
+                domain_pred: dom_pred.smt,
+                skolems: dom_pred.skolems,
+                axioms: dom_pred.axioms,
+                choose_defined: dom_pred.choose_defined,
+                eval_checks: dom_pred.eval_checks,
+            });
+            tvars.push(TemporalVarSlot { pre: lid, post: None, pre_var, post_var: None, dom });
+        }
+
+        // Peel consecutive `Temporal::ForallVar` binders.
+        while let Temporal::ForallVar { pre, post, domain, body } = cur {
+            let idx = binders.len();
+            let loc = &prop.locals[pre.index()];
+            let pre_var = format!("__fv_pre_{idx}");
+            let post_var = format!("__fv_post_{idx}");
+            let sort = self.sort(loc.ty);
+            let dom_pred = self.encode_domain_pred(&prop.locals, *pre, domain, "__fv")?;
+            binders.push(ForallVarBinder {
+                name: loc.name.clone(),
+                rigid: false,
+                pre_var: pre_var.clone(),
+                post_var: post_var.clone(),
+                sort,
+                domain_pred: dom_pred.smt,
+                skolems: dom_pred.skolems,
+                axioms: dom_pred.axioms,
+                choose_defined: dom_pred.choose_defined,
+                eval_checks: dom_pred.eval_checks,
+            });
+            tvars.push(TemporalVarSlot {
+                pre: *pre,
+                post: Some(*post),
+                pre_var,
+                post_var: Some(post_var),
+                dom: domain,
+            });
+            cur = body.as_ref();
+        }
+
+        let parts = self.decompose_safety_temporal(
+            prop,
+            cur,
+            &[],
+            &FxHashMap::default(),
+            &tvars,
+            "`forall_var` body",
+        )?;
+
+        Ok(ForallVarProp {
+            name: prop.name.clone(),
+            span: prop.span,
+            binders,
+            init_preds: parts.init_preds,
+            inv_preds: parts.inv_preds,
+            step_preds: parts.step_preds,
+        })
+    }
+
+    fn encode_exists_var_prop(
+        &mut self,
+        state_sort: &str,
+        prop: &'p spock_ir::Property,
+        outer_binders: &[(LocalId, &Domain)],
+        mut cur: &'p Temporal,
+        out: &mut Vec<ExistsVarProp>,
+    ) -> Result<(), EncodeError> {
+        // Peel consecutive `Temporal::ExistsVar` binders.
+        let mut ev_raw: Vec<(LocalId, LocalId, &'p Domain)> = Vec::new();
+        while let Temporal::ExistsVar { pre, post, domain, body } = cur {
+            ev_raw.push((*pre, *post, domain));
+            cur = body.as_ref();
+        }
+
+        // Enumerate the finite Cartesian product of the `exists_var` binder domains.
+        let ev_prod = self.enumerate_exists_var_binders(prop, &ev_raw, MAX_EXISTS_VAR_DOMAIN)?;
+
+        let mut binders_meta = Vec::with_capacity(ev_raw.len());
+        let mut tvars = Vec::with_capacity(ev_raw.len());
+        for (idx, &(pre, post, dom)) in ev_raw.iter().enumerate() {
+            let loc = &prop.locals[pre.index()];
+            let pre_var = format!("__ev_pre_{idx}");
+            let post_var = format!("__ev_post_{idx}");
+            let sort = self.sort(loc.ty);
+            binders_meta.push((pre_var.clone(), post_var.clone(), sort));
+            tvars.push(TemporalVarSlot {
+                pre,
+                post: Some(post),
+                pre_var,
+                post_var: Some(post_var),
+                dom,
+            });
+        }
+
+        let rigid_instances: Vec<RigidInstance> = if outer_binders.is_empty() {
+            vec![RigidInstance {
+                fixed: FxHashMap::default(),
+                guard: "true".to_owned(),
+                skolems: Vec::new(),
+                axioms: Vec::new(),
+            }]
+        } else {
+            let r_prod = self.enumerate_rigid_binders(
+                prop,
+                outer_binders,
+                MAX_EXISTS_VAR_DOMAIN,
+                "`exists_var` under `all`",
+            )?;
+            r_prod
+                .elems
+                .into_iter()
+                .map(|elem| {
+                    let mut fixed = FxHashMap::default();
+                    for (&(lid, _), val) in outer_binders.iter().zip(elem.vals.iter()) {
+                        fixed.insert(lid, val.clone());
+                    }
+                    RigidInstance {
+                        fixed,
+                        guard: elem.guard,
+                        skolems: r_prod.skolems.clone(),
+                        axioms: r_prod.axioms.clone(),
+                    }
+                })
+                .collect()
+        };
+
+        for inst in rigid_instances {
+            let parts = self.decompose_safety_temporal(
+                prop,
+                cur,
+                &[],
+                &inst.fixed,
+                &tvars,
+                "`exists_var` body",
+            )?;
+
+            // Fold `inv_preds` into `init_pred` and `step_pred` (matching `safetySpec_with_inv_iff`).
+            let mut init_list = parts.init_preds;
+            let inv_next_list: Vec<NamedPred> = parts
+                .inv_preds
+                .iter()
+                .enumerate()
+                .map(|(ii, p)| rename_pred_to_next(p, &binders_meta, &format!("_evinv{ii}")))
+                .collect();
+            init_list.extend(parts.inv_preds);
+
+            let mut step_list = parts.step_preds;
+            step_list.extend(inv_next_list);
+
+            let mut init_pred = combine_named_preds(&prop.name, init_list);
+            let mut step_pred = combine_named_preds(&prop.name, step_list);
+            if inst.guard != "true" {
+                init_pred.smt = format!("(=> {} {})", inst.guard, init_pred.smt);
+                step_pred.smt = format!("(=> {} {})", inst.guard, step_pred.smt);
+            }
+
+            let mut all_dom_skolems = ev_prod.skolems.clone();
+            all_dom_skolems.extend(inst.skolems);
+            let mut all_dom_axioms = ev_prod.axioms.clone();
+            all_dom_axioms.extend(inst.axioms);
+
+            let can_define_init = init_pred.skolems.is_empty()
+                && init_pred.axioms.is_empty()
+                && all_dom_skolems.is_empty()
+                && all_dom_axioms.is_empty();
+            let init_fn = if can_define_init {
+                let fname = self.fresh("ev_init");
+                let mut params = format!("(s_cur {state_sort})");
+                for (pre_var, _, sort) in &binders_meta {
+                    params.push_str(&format!(" ({pre_var} {sort})"));
+                }
+                writeln!(self.preamble, "(define-fun {fname} ({params}) Bool {})", init_pred.smt);
+                Some(fname)
+            } else {
+                None
+            };
+
+            let can_define_step = step_pred.skolems.is_empty()
+                && step_pred.axioms.is_empty()
+                && all_dom_skolems.is_empty()
+                && all_dom_axioms.is_empty();
+            let step_fn = if can_define_step {
+                let fname = self.fresh("ev_step");
+                let mut params = format!("(s_cur {state_sort}) (s_next {state_sort})");
+                for (pre_var, _, sort) in &binders_meta {
+                    params.push_str(&format!(" ({pre_var} {sort})"));
+                }
+                for (_, post_var, sort) in &binders_meta {
+                    params.push_str(&format!(" ({post_var} {sort})"));
+                }
+                writeln!(self.preamble, "(define-fun {fname} ({params}) Bool {})", step_pred.smt);
+                Some(fname)
+            } else {
+                None
+            };
+
+            out.push(ExistsVarProp {
+                name: prop.name.clone(),
+                span: prop.span,
+                binders: binders_meta.clone(),
+                elems: ev_prod.elems.clone(),
+                dom_skolems: all_dom_skolems,
+                dom_axioms: all_dom_axioms,
+                init_pred,
+                init_fn,
+                step_pred,
+                step_fn,
+            });
+        }
+        Ok(())
+    }
+
+    fn encode_domain_pred(
+        &mut self,
+        locals: &'p [spock_ir::Local],
+        lid: LocalId,
+        dom: &Domain,
+        var_placeholder: &str,
+    ) -> Result<EncodedDomainPred, EncodeError> {
+        let ty = locals[lid.index()].ty;
+        let mut ctx = ExprCtx::new(self, locals, FxHashMap::default());
+        let in_dom = ctx.in_domain(var_placeholder, ty, dom)?;
+        let mut parts = Vec::new();
+        if in_dom != "true" {
+            parts.push(in_dom);
+        }
+        // For `Domain::Set(..)`, also assert `typeok(var)` when `ty` needs `typeok` so
+        // `typeok_locals` hypotheses are sound even if the set involves an abstract constant.
+        if matches!(dom, Domain::Set(_)) && ctx.enc.ty_needs_typeok(ty) {
+            parts.push(format!("(typeok_{} {var_placeholder})", ty.0));
+        }
+        Ok(EncodedDomainPred {
+            smt: smt_and(&parts),
+            skolems: ctx.skolems,
+            axioms: ctx.axioms,
+            choose_defined: ctx.choose_defined,
+            eval_checks: ctx.eval_checks,
+        })
+    }
+
+    fn enumerate_single_domain(
+        &mut self,
+        locals: &'p [spock_ir::Local],
+        ty: Ty,
+        dom: &Domain,
+        limit: usize,
+    ) -> Result<Option<EnumeratedDomain>, EncodeError> {
+        match dom {
+            Domain::Type(dty) => {
+                Ok(self.domain_type_elements(*dty, limit).map(|vals| EnumeratedDomain {
+                    elems: vals.into_iter().map(|v| (v, "true".to_owned())).collect(),
+                    skolems: Vec::new(),
+                    axioms: Vec::new(),
+                }))
+            }
+            Domain::Set(set_expr) => match &set_expr.kind {
+                ExprKind::Set(elems) => {
+                    if elems.len() > limit {
+                        return Ok(None);
+                    }
+                    let mut ctx = ExprCtx::new(self, locals, FxHashMap::default());
+                    let mut out = Vec::with_capacity(elems.len());
+                    let needs_tok = ctx.enc.ty_needs_typeok(ty);
+                    for el in elems {
+                        let smt = ctx.expr(el)?;
+                        let guard = if needs_tok && !ctx.expr_is_typeok(el) {
+                            format!("(typeok_{} {smt})", ty.0)
+                        } else {
+                            "true".to_owned()
+                        };
+                        out.push((smt, guard));
+                    }
+                    Ok(Some(EnumeratedDomain {
+                        elems: out,
+                        skolems: ctx.skolems,
+                        axioms: ctx.axioms,
+                    }))
+                }
+                ExprKind::Builtin(Builtin::RangeSet, args) => {
+                    let (Some(lo), Some(hi)) = (
+                        const_int_of(&self.const_ints, &args[0]),
+                        const_int_of(&self.const_ints, &args[1]),
+                    ) else {
+                        return Ok(None);
+                    };
+                    if lo > hi {
+                        return Ok(Some(EnumeratedDomain::empty()));
+                    }
+                    let Some(count) = hi.checked_sub(lo).and_then(|d| d.checked_add(1)) else {
+                        return Ok(None);
+                    };
+                    if (count as usize) > limit {
+                        return Ok(None);
+                    }
+                    let needs_tok = self.ty_needs_typeok(ty);
+                    let out = (lo..=hi)
+                        .map(|n| {
+                            let s = smt_int(n);
+                            let g = if needs_tok {
+                                format!("(typeok_{} {s})", ty.0)
+                            } else {
+                                "true".to_owned()
+                            };
+                            (s, g)
+                        })
+                        .collect();
+                    Ok(Some(EnumeratedDomain {
+                        elems: out,
+                        skolems: Vec::new(),
+                        axioms: Vec::new(),
+                    }))
+                }
+                ExprKind::Builtin(Builtin::RangeSetExcl, args) => {
+                    let (Some(lo), Some(hi)) = (
+                        const_int_of(&self.const_ints, &args[0]),
+                        const_int_of(&self.const_ints, &args[1]),
+                    ) else {
+                        return Ok(None);
+                    };
+                    if lo >= hi {
+                        return Ok(Some(EnumeratedDomain::empty()));
+                    }
+                    let Some(count) = hi.checked_sub(lo) else {
+                        return Ok(None);
+                    };
+                    if (count as usize) > limit {
+                        return Ok(None);
+                    }
+                    let needs_tok = self.ty_needs_typeok(ty);
+                    let out = (lo..hi)
+                        .map(|n| {
+                            let s = smt_int(n);
+                            let g = if needs_tok {
+                                format!("(typeok_{} {s})", ty.0)
+                            } else {
+                                "true".to_owned()
+                            };
+                            (s, g)
+                        })
+                        .collect();
+                    Ok(Some(EnumeratedDomain {
+                        elems: out,
+                        skolems: Vec::new(),
+                        axioms: Vec::new(),
+                    }))
+                }
+                _ => {
+                    let Some(vals) = self.domain_type_elements(ty, limit) else {
+                        return Ok(None);
+                    };
+                    let mut ctx = ExprCtx::new(self, locals, FxHashMap::default());
+                    let needs_tok = ctx.enc.ty_needs_typeok(ty);
+                    let mut out = Vec::with_capacity(vals.len());
+                    for v in vals {
+                        let mem = ctx.encode_set_member(&v, ty, set_expr)?;
+                        let mut parts = Vec::new();
+                        if mem != "true" {
+                            parts.push(mem);
+                        }
+                        if needs_tok {
+                            parts.push(format!("(typeok_{} {v})", ty.0));
+                        }
+                        out.push((v, smt_and(&parts)));
+                    }
+                    Ok(Some(EnumeratedDomain {
+                        elems: out,
+                        skolems: ctx.skolems,
+                        axioms: ctx.axioms,
+                    }))
+                }
+            },
+            Domain::Seq(_) => Err(EncodeError::new(
+                "SMT encoding does not support sequence-domain quantifiers",
+                None,
+            )),
+        }
+    }
+
+    fn enumerate_exists_var_binders(
+        &mut self,
+        prop: &'p spock_ir::Property,
+        binders: &[(LocalId, LocalId, &'p Domain)],
+        limit: usize,
+    ) -> Result<EnumeratedProduct, EncodeError> {
+        let mut all_skolems = Vec::new();
+        let mut all_axioms = Vec::new();
+        let mut acc: Vec<ExistsVarElem> =
+            vec![ExistsVarElem { vals: Vec::new(), guard: "true".to_owned() }];
+        for &(pre, _, dom) in binders {
+            let loc = &prop.locals[pre.index()];
+            let Some(dom_enum) = self.enumerate_single_domain(&prop.locals, loc.ty, dom, limit)?
+            else {
+                return Err(EncodeError::new(
+                    format!(
+                        "property {}: `exists_var` binder `{}` requires a finite enumerable domain of size at most {limit} in SMT",
+                        prop.name, loc.name
+                    ),
+                    Some(prop.span),
+                ));
+            };
+            all_skolems.extend(dom_enum.skolems);
+            all_axioms.extend(dom_enum.axioms);
+            let Some(new_len) = acc.len().checked_mul(dom_enum.elems.len()) else {
+                return Err(EncodeError::new(
+                    format!(
+                        "property {}: `exists_var` product domain exceeds the SMT belief-set limit ({limit})",
+                        prop.name
+                    ),
+                    Some(prop.span),
+                ));
+            };
+            if new_len > limit {
+                return Err(EncodeError::new(
+                    format!(
+                        "property {}: `exists_var` product domain size ({new_len}) exceeds the SMT belief-set limit ({limit})",
+                        prop.name
+                    ),
+                    Some(prop.span),
+                ));
+            }
+            let mut next = Vec::with_capacity(new_len);
+            for row in &acc {
+                for (val, g) in &dom_enum.elems {
+                    let mut vals = row.vals.clone();
+                    vals.push(val.clone());
+                    let mut guards = Vec::new();
+                    if row.guard != "true" {
+                        guards.push(row.guard.clone());
+                    }
+                    if g != "true" {
+                        guards.push(g.clone());
+                    }
+                    next.push(ExistsVarElem { vals, guard: smt_and(&guards) });
+                }
+            }
+            acc = next;
+        }
+        Ok(EnumeratedProduct { elems: acc, skolems: all_skolems, axioms: all_axioms })
+    }
+
+    fn enumerate_rigid_binders(
+        &mut self,
+        prop: &'p spock_ir::Property,
+        binders: &[(LocalId, &Domain)],
+        limit: usize,
+        what: &str,
+    ) -> Result<EnumeratedProduct, EncodeError> {
+        let mut all_skolems = Vec::new();
+        let mut all_axioms = Vec::new();
+        let mut acc: Vec<ExistsVarElem> =
+            vec![ExistsVarElem { vals: Vec::new(), guard: "true".to_owned() }];
+        for &(lid, dom) in binders {
+            let loc = &prop.locals[lid.index()];
+            let Some(dom_enum) = self.enumerate_single_domain(&prop.locals, loc.ty, dom, limit)?
+            else {
+                return Err(EncodeError::new(
+                    format!(
+                        "property {}: {what} requires finite enumerable rigid binder `{}` (size <= {limit}) in SMT",
+                        prop.name, loc.name
+                    ),
+                    Some(prop.span),
+                ));
+            };
+            all_skolems.extend(dom_enum.skolems);
+            all_axioms.extend(dom_enum.axioms);
+            let Some(new_len) = acc.len().checked_mul(dom_enum.elems.len()) else {
+                return Err(EncodeError::new(
+                    format!(
+                        "property {}: {what} product domain exceeds limit ({limit})",
+                        prop.name
+                    ),
+                    Some(prop.span),
+                ));
+            };
+            if new_len > limit {
+                return Err(EncodeError::new(
+                    format!(
+                        "property {}: {what} product domain size ({new_len}) exceeds limit ({limit})",
+                        prop.name
+                    ),
+                    Some(prop.span),
+                ));
+            }
+            let mut next = Vec::with_capacity(new_len);
+            for row in &acc {
+                for (val, g) in &dom_enum.elems {
+                    let mut vals = row.vals.clone();
+                    vals.push(val.clone());
+                    let mut guards = Vec::new();
+                    if row.guard != "true" {
+                        guards.push(row.guard.clone());
+                    }
+                    if g != "true" {
+                        guards.push(g.clone());
+                    }
+                    next.push(ExistsVarElem { vals, guard: smt_and(&guards) });
+                }
+            }
+            acc = next;
+        }
+        Ok(EnumeratedProduct { elems: acc, skolems: all_skolems, axioms: all_axioms })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decompose_safety_temporal(
+        &mut self,
+        prop: &'p spock_ir::Property,
+        formula: &'p Temporal,
+        init_binders: &[(LocalId, &'p Domain)],
+        fixed_locals: &FxHashMap<LocalId, String>,
+        tvars: &[TemporalVarSlot<'p>],
+        context: &str,
+    ) -> Result<SafetyParts, EncodeError> {
+        let mut parts = SafetyParts::default();
+        self.decompose_safety_rec(
+            prop,
+            formula,
+            false,
+            init_binders,
+            fixed_locals,
+            tvars,
+            context,
+            &mut parts,
+        )?;
+        Ok(parts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decompose_safety_rec(
+        &mut self,
+        prop: &'p spock_ir::Property,
+        t: &'p Temporal,
+        in_always: bool,
+        binders: &[(LocalId, &'p Domain)],
+        fixed_locals: &FxHashMap<LocalId, String>,
+        tvars: &[TemporalVarSlot<'p>],
+        context: &str,
+        out: &mut SafetyParts,
+    ) -> Result<(), EncodeError> {
+        match t {
+            // Under always a maximal step-level expression has a single
+            // stutter bracket. Splitting out state conjuncts would also
+            // evaluate them on stutters and bypass short-circuit guards.
+            Temporal::And(xs) if !in_always || !is_step_level(t) => {
+                for x in xs {
+                    self.decompose_safety_rec(
+                        prop,
+                        x,
+                        in_always,
+                        binders,
+                        fixed_locals,
+                        tvars,
+                        context,
+                        out,
+                    )?;
+                }
+                Ok(())
+            }
+            Temporal::All(lid, dom, inner) => {
+                let mut b = binders.to_vec();
+                b.push((*lid, dom));
+                self.decompose_safety_rec(
+                    prop,
+                    inner,
+                    in_always,
+                    &b,
+                    fixed_locals,
+                    tvars,
+                    context,
+                    out,
+                )
+            }
+            Temporal::Always(inner) => self.decompose_safety_rec(
+                prop,
+                inner,
+                true,
+                binders,
+                fixed_locals,
+                tvars,
+                context,
+                out,
+            ),
+            Temporal::Not(inner) => match inner.as_ref() {
+                // `!eventually(X)` is `always(!X)`.
+                Temporal::Eventually(ev_inner) => {
+                    let negated = Temporal::Not(ev_inner.clone());
+                    // Handle `!eventually(State)` / `!eventually(Step)` / pure state or step formula.
+                    self.decompose_safety_owned(
+                        prop,
+                        &negated,
+                        true,
+                        binders,
+                        fixed_locals,
+                        tvars,
+                        context,
+                        out,
+                    )
+                }
+                _ if in_always => {
+                    // Under `always`: push De Morgan negation for conjunctions and handle state/step.
+                    self.decompose_safety_owned(
+                        prop,
+                        t,
+                        true,
+                        binders,
+                        fixed_locals,
+                        tvars,
+                        context,
+                        out,
+                    )
+                }
+                _ if is_pure_state_formula(t) => {
+                    let pred = self.encode_safety_bool_pred(
+                        &prop.name,
+                        &prop.locals,
+                        binders,
+                        fixed_locals,
+                        tvars,
+                        t,
+                        false,
+                    )?;
+                    out.init_preds.push(pred);
+                    Ok(())
+                }
+                _ => Err(EncodeError::new(
+                    format!(
+                        "property {}: {context} requires safety specifications (state/step invariants and initial predicates); liveness or negated temporal operators are not supported in SMT",
+                        prop.name
+                    ),
+                    Some(prop.span),
+                )),
+            },
+            _ if !in_always && is_pure_state_formula(t) => {
+                let pred = self.encode_safety_bool_pred(
+                    &prop.name,
+                    &prop.locals,
+                    binders,
+                    fixed_locals,
+                    tvars,
+                    t,
+                    false,
+                )?;
+                out.init_preds.push(pred);
+                Ok(())
+            }
+            _ if in_always && is_pure_state_formula(t) => {
+                let pred = self.encode_safety_bool_pred(
+                    &prop.name,
+                    &prop.locals,
+                    binders,
+                    fixed_locals,
+                    tvars,
+                    t,
+                    false,
+                )?;
+                out.inv_preds.push(pred);
+                Ok(())
+            }
+            _ if in_always && is_pure_step_formula(t) => {
+                let pred = self.encode_safety_bool_pred(
+                    &prop.name,
+                    &prop.locals,
+                    binders,
+                    fixed_locals,
+                    tvars,
+                    t,
+                    true,
+                )?;
+                out.step_preds.push(pred);
+                Ok(())
+            }
+            _ => Err(EncodeError::new(
+                format!(
+                    "property {}: {context} requires safety specifications (state/step invariants and initial predicates); liveness or nested temporal combinators are not supported in SMT",
+                    prop.name
+                ),
+                Some(prop.span),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decompose_safety_owned(
+        &mut self,
+        prop: &'p spock_ir::Property,
+        t: &Temporal,
+        in_always: bool,
+        binders: &[(LocalId, &'p Domain)],
+        fixed_locals: &FxHashMap<LocalId, String>,
+        tvars: &[TemporalVarSlot<'p>],
+        context: &str,
+        out: &mut SafetyParts,
+    ) -> Result<(), EncodeError> {
+        if in_always {
+            // De Morgan must preserve the same step bracket under !eventually.
+            if let Temporal::Not(inner) = t
+                && !is_step_level(t)
+            {
+                match inner.as_ref() {
+                    Temporal::Not(inner2) => {
+                        return self.decompose_safety_owned(
+                            prop,
+                            inner2,
+                            true,
+                            binders,
+                            fixed_locals,
+                            tvars,
+                            context,
+                            out,
+                        );
+                    }
+                    Temporal::Or(xs) => {
+                        for x in xs {
+                            let nx = Temporal::Not(Box::new(x.clone()));
+                            self.decompose_safety_owned(
+                                prop,
+                                &nx,
+                                true,
+                                binders,
+                                fixed_locals,
+                                tvars,
+                                context,
+                                out,
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    Temporal::Implies(a, b) => {
+                        self.decompose_safety_owned(
+                            prop,
+                            a,
+                            true,
+                            binders,
+                            fixed_locals,
+                            tvars,
+                            context,
+                            out,
+                        )?;
+                        let nb = Temporal::Not(b.clone());
+                        return self.decompose_safety_owned(
+                            prop,
+                            &nb,
+                            true,
+                            binders,
+                            fixed_locals,
+                            tvars,
+                            context,
+                            out,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if is_pure_state_formula(t) {
+                let pred = self.encode_safety_bool_pred(
+                    &prop.name,
+                    &prop.locals,
+                    binders,
+                    fixed_locals,
+                    tvars,
+                    t,
+                    false,
+                )?;
+                out.inv_preds.push(pred);
+                return Ok(());
+            }
+            if is_pure_step_formula(t) {
+                let pred = self.encode_safety_bool_pred(
+                    &prop.name,
+                    &prop.locals,
+                    binders,
+                    fixed_locals,
+                    tvars,
+                    t,
+                    true,
+                )?;
+                out.step_preds.push(pred);
+                return Ok(());
+            }
+        }
+        Err(EncodeError::new(
+            format!(
+                "property {}: {context} requires safety specifications (state/step invariants and initial predicates); liveness or nested temporal combinators are not supported in SMT",
+                prop.name
+            ),
+            Some(prop.span),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_safety_bool_pred(
+        &mut self,
+        name: &str,
+        locals: &'p [spock_ir::Local],
+        binders: &[(LocalId, &'p Domain)],
+        fixed_locals: &FxHashMap<LocalId, String>,
+        tvars: &[TemporalVarSlot<'p>],
+        formula: &Temporal,
+        allow_step: bool,
+    ) -> Result<NamedPred, EncodeError> {
+        let mut ctx = ExprCtx::new(self, locals, FxHashMap::default());
+        for (&lid, val) in fixed_locals {
+            ctx.env.insert(lid, val.clone());
+            ctx.typeok_locals.insert(lid);
+        }
+        for tv in tvars {
+            let dom_tok = ctx.domain_binds_typeok(tv.pre, tv.dom);
+            let dom_bounds = ctx.domain_int_bounds(tv.dom);
+            ctx.env.insert(tv.pre, tv.pre_var.clone());
+            if dom_tok || ctx.enc.ty_needs_typeok(locals[tv.pre.index()].ty) {
+                ctx.typeok_locals.insert(tv.pre);
+            }
+            if let Some(b) = dom_bounds {
+                ctx.local_bounds.insert(tv.pre, b);
+            }
+            if let (Some(post_lid), Some(post_var)) = (tv.post, &tv.post_var) {
+                ctx.env.insert(post_lid, post_var.clone());
+                if dom_tok || ctx.enc.ty_needs_typeok(locals[post_lid.index()].ty) {
+                    ctx.typeok_locals.insert(post_lid);
+                }
+                if let Some(b) = dom_bounds {
+                    ctx.local_bounds.insert(post_lid, b);
+                }
+            }
+        }
+
+        let mut binder_sorts = Vec::new();
+        let mut dom_conds = Vec::new();
+        for &(lid, dom) in binders {
+            let bname = ctx.enc.fresh("qb");
+            let bty = locals[lid.index()].ty;
+            let bsort = ctx.enc.sort(bty);
+            let dom_tok = ctx.domain_binds_typeok(lid, dom);
+            let dom_bounds = ctx.domain_int_bounds(dom);
+            ctx.scope.push(ScopeFrame::Bound(bname.clone(), bsort.clone()));
+            let cond = ctx.in_domain(&bname, bty, dom)?;
+            if cond != "true" {
+                dom_conds.push(cond.clone());
+                ctx.scope.push(ScopeFrame::Guard(cond));
+            }
+            ctx.env.insert(lid, bname.clone());
+            if dom_tok {
+                ctx.typeok_locals.insert(lid);
+            }
+            if let Some(b) = dom_bounds {
+                ctx.local_bounds.insert(lid, b);
+            }
+            binder_sorts.push((bname, bsort));
+        }
+
+        let inner = encode_temporal_bool_in_ctx(&mut ctx, formula, allow_step)?;
+        let smt = if binder_sorts.is_empty() {
+            inner
+        } else {
+            let decls = binder_sorts
+                .iter()
+                .map(|(n, s)| format!("({n} {s})"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let body = if dom_conds.is_empty() {
+                inner
+            } else {
+                format!("(=> {} {inner})", smt_and(&dom_conds))
+            };
+            format!("(forall ({decls}) {body})")
+        };
+        Ok(NamedPred {
+            name: name.to_owned(),
+            smt,
+            skolems: ctx.skolems,
+            axioms: ctx.axioms,
+            choose_defined: ctx.choose_defined,
+            eval_checks: ctx.eval_checks,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1661,6 +2919,45 @@ impl<'p> Encoder<'p> {
             guards: Vec::new(),
             typeok_locals,
             local_bounds: FxHashMap::default(),
+            for_enabled: false,
+        };
+        self.expand_step(action, &act.body, &env, &mut state, prefix, &mut out)?;
+        Ok(out)
+    }
+
+    fn expand_action_for_enabled(
+        &mut self,
+        action: ActionId,
+        arg_exprs: &[String],
+        prefix: &str,
+    ) -> Result<Vec<Branch>, EncodeError> {
+        let act = &self.p.actions[action.index()];
+        let mut env = FxHashMap::default();
+        let mut args_meta = Vec::new();
+        let mut typeok_locals = FxHashSet::default();
+        for (i, expr) in arg_exprs.iter().enumerate() {
+            env.insert(LocalId(i as u32), expr.clone());
+            if expr == "s_cur" || expr == "s_next" {
+                typeok_locals.insert(LocalId(i as u32));
+            }
+            if i > 0 {
+                let loc = &act.locals[i];
+                args_meta.push((loc.name.clone(), loc.ty, expr.clone()));
+            }
+        }
+        let mut out = Vec::new();
+        let mut state = StepState {
+            action,
+            args: args_meta,
+            skolems: Vec::new(),
+            axioms: Vec::new(),
+            has_unbounded_choose: false,
+            choose_defined: Vec::new(),
+            eval_checks: Vec::new(),
+            guards: Vec::new(),
+            typeok_locals,
+            local_bounds: FxHashMap::default(),
+            for_enabled: true,
         };
         self.expand_step(action, &act.body, &env, &mut state, prefix, &mut out)?;
         Ok(out)
@@ -1676,6 +2973,38 @@ impl<'p> Encoder<'p> {
         out: &mut Vec<Branch>,
     ) -> Result<(), EncodeError> {
         let locals = &self.p.actions[cur_action.index()].locals;
+        // Pre-commit `enabled()` slicing: under `enabled()`, once a step is proved total and
+        // pure (cannot fail or invoke choose), it is guaranteed to yield a successor without
+        // encoding the post-commit trait effects or successor state expression.
+        if st.for_enabled
+            && self.p.step_is_total(step)
+            && !step_may_eval_error_or_choose(self.p, step)
+        {
+            out.push(Branch {
+                action: st.action,
+                args: st.args.clone(),
+                skolems: st.skolems.clone(),
+                axioms: st.axioms.clone(),
+                has_unbounded_choose: st.has_unbounded_choose,
+                choose_defined: st.choose_defined.clone(),
+                eval_checks: st.eval_checks.clone(),
+                guard: smt_and(&st.guards),
+                next: "true".to_owned(),
+                next_fields: None,
+            });
+            return Ok(());
+        }
+        // Commit-rule totality folding: on concrete models, a deterministic-total `If`/`Match`
+        // step tree (no `Stop`, `OneOf`, `Any`, `Bind`) folds into a single `Expr` (`ite`/`match`)
+        // on one `Branch` instead of multiplying symbolic branches across every arm.
+        if !st.for_enabled
+            && !self.p.types.iter().any(|t| matches!(t.kind, TypeDefKind::Abstract))
+            && matches!(step, Step::If { .. } | Step::Match { .. })
+            && self.p.step_is_det_total(step)
+            && let Some(folded_expr) = det_step_to_expr(step)
+        {
+            return self.expand_step(cur_action, &Step::Yield(folded_expr), env, st, prefix, out);
+        }
         match step {
             Step::Random { outcome, .. } => {
                 Err(EncodeError::new(RANDOM_UNSUPPORTED, Some(outcome.span)))
@@ -1695,7 +3024,7 @@ impl<'p> Encoder<'p> {
                 let mut axioms = st.axioms.clone();
                 axioms.extend(ctx.axioms);
                 let mut choose_defined = st.choose_defined.clone();
-                choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut choose_defined);
                 let mut eval_checks = st.eval_checks.clone();
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut eval_checks);
                 out.push(Branch {
@@ -1734,7 +3063,7 @@ impl<'p> Encoder<'p> {
                 next_st.skolems.extend(skolems);
                 next_st.axioms.extend(axioms);
                 next_st.has_unbounded_choose |= has_uc;
-                next_st.choose_defined.extend(ch_def);
+                guard_choose_defined(&st.guards, ch_def, &mut next_st.choose_defined);
                 guard_eval_checks(&st.guards, ev_chk, &mut next_st.eval_checks);
                 next_st.skolems.push(Skolem::constant(vname.clone(), vsort));
                 next_st.guards.push(format!("(= {vname} {val})"));
@@ -1770,7 +3099,7 @@ impl<'p> Encoder<'p> {
                 next_st.skolems.extend(ctx.skolems);
                 next_st.axioms.extend(ctx.axioms);
                 next_st.has_unbounded_choose |= ctx.has_unbounded_choose;
-                next_st.choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut next_st.choose_defined);
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut next_st.eval_checks);
                 next_st.skolems.push(Skolem::constant(vname.clone(), vsort));
                 if cond != "true" {
@@ -1808,7 +3137,7 @@ impl<'p> Encoder<'p> {
                 base.skolems.extend(ctx.skolems);
                 base.axioms.extend(ctx.axioms);
                 base.has_unbounded_choose |= ctx.has_unbounded_choose;
-                base.choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut base.choose_defined);
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut base.eval_checks);
                 if !matches!(then.as_ref(), Step::Stop) {
                     let mut t_st = base.clone();
@@ -1842,7 +3171,7 @@ impl<'p> Encoder<'p> {
                 base.skolems.extend(skolems);
                 base.axioms.extend(axioms);
                 base.has_unbounded_choose |= has_uc;
-                base.choose_defined.extend(ch_def);
+                guard_choose_defined(&st.guards, ch_def, &mut base.choose_defined);
                 guard_eval_checks(&st.guards, ev_chk, &mut base.eval_checks);
                 base.skolems.push(Skolem::constant(sname.clone(), ssort));
                 base.guards.push(format!("(= {sname} {scr})"));
@@ -1850,7 +3179,7 @@ impl<'p> Encoder<'p> {
                 let mut prior_missed = Vec::new();
                 for (pat, body) in arms {
                     let mut arm_env = env.clone();
-                    let cond = self.pattern_match(pat, &sname, scrutinee.ty, &mut arm_env);
+                    let cond = self.pattern_match(pat, &sname, scrutinee.ty, &mut arm_env)?;
                     if !matches!(body, Step::Stop) {
                         let mut arm_st = base.clone();
                         for prev in &prior_missed {
@@ -1893,7 +3222,7 @@ impl<'p> Encoder<'p> {
                 base.skolems.extend(ctx.skolems);
                 base.axioms.extend(ctx.axioms);
                 base.has_unbounded_choose |= ctx.has_unbounded_choose;
-                base.choose_defined.extend(ctx.choose_defined);
+                guard_choose_defined(&st.guards, ctx.choose_defined, &mut base.choose_defined);
                 guard_eval_checks(&st.guards, ctx.eval_checks, &mut base.eval_checks);
 
                 let callee = &self.p.actions[action.index()];
@@ -1937,6 +3266,7 @@ impl<'p> Encoder<'p> {
                     guards: Vec::new(),
                     typeok_locals: callee_typeok,
                     local_bounds: callee_bounds,
+                    for_enabled: false,
                 };
                 self.expand_step(
                     *action,
@@ -1951,7 +3281,11 @@ impl<'p> Encoder<'p> {
                     cont_st.skolems.extend(mb.skolems);
                     cont_st.axioms.extend(mb.axioms);
                     cont_st.has_unbounded_choose |= mb.has_unbounded_choose;
-                    cont_st.choose_defined.extend(mb.choose_defined);
+                    guard_choose_defined(
+                        &base.guards,
+                        mb.choose_defined,
+                        &mut cont_st.choose_defined,
+                    );
                     guard_eval_checks(&base.guards, mb.eval_checks, &mut cont_st.eval_checks);
                     if mb.guard != "true" {
                         cont_st.guards.push(mb.guard);
@@ -1971,16 +3305,28 @@ impl<'p> Encoder<'p> {
         scr: &str,
         ty: Ty,
         bindings: &mut FxHashMap<LocalId, String>,
-    ) -> String {
-        match pat {
+    ) -> Result<String, EncodeError> {
+        Ok(match pat {
             Pattern::Wild => "true".to_owned(),
             Pattern::Bind(id) => {
                 bindings.insert(*id, scr.to_owned());
                 "true".to_owned()
             }
             Pattern::Bool(b) => format!("(= {scr} {b})"),
-            Pattern::BitVec(_) => unreachable!("{BITVEC_UNSUPPORTED}"),
+            Pattern::BitVec(bv) => format!("(= {scr} {})", smt_bitvec(*bv)),
             Pattern::Int(n) => format!("(= {scr} {})", smt_int(*n)),
+            Pattern::Char(c) => format!("(= {scr} {})", *c as u32),
+            Pattern::Str(s) => format!("(= {scr} {})", smt_string_checked(s, None)?),
+            Pattern::Float(v) => {
+                if v.ty == spock_ir::float::FloatType::F8 {
+                    return Err(EncodeError::new(
+                        "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64",
+                        None,
+                    ));
+                }
+                format!("(= {scr} {})", smt_float(*v))
+            }
+            Pattern::Rational(r) => format!("(= {scr} {})", smt_rational(*r)),
             Pattern::Atom(tid, a) => format!("(= {scr} T_{}_a{a})", tid.0),
             Pattern::Ctor(tid, ci, pats) => {
                 let mut conds = vec![format!("((_ is T_{}_c{ci}) {scr})", tid.0)];
@@ -1990,7 +3336,21 @@ impl<'p> Encoder<'p> {
                 let fields = &ctors[*ci as usize].fields;
                 for (fi, (p, f)) in pats.iter().zip(fields.iter()).enumerate() {
                     let access = format!("(T_{}_c{ci}_f{fi} {scr})", tid.0);
-                    let c = self.pattern_match(p, &access, f.ty, bindings);
+                    let c = self.pattern_match(p, &access, f.ty, bindings)?;
+                    if c != "true" {
+                        conds.push(c);
+                    }
+                }
+                smt_and(&conds)
+            }
+            Pattern::Struct(tid, pats) => {
+                let TypeDefKind::Struct(fields) = &self.p.types[tid.index()].kind else {
+                    unreachable!()
+                };
+                let mut conds = Vec::new();
+                for (fi, (p, f)) in pats.iter().zip(fields.iter()).enumerate() {
+                    let access = format!("(T_{}_f{fi} {scr})", tid.0);
+                    let c = self.pattern_match(p, &access, f.ty, bindings)?;
                     if c != "true" {
                         conds.push(c);
                     }
@@ -2003,7 +3363,7 @@ impl<'p> Encoder<'p> {
                 let mut conds = Vec::new();
                 for (i, (p, &et)) in pats.iter().zip(elems.iter()).enumerate() {
                     let access = format!("(tup_{ct}_{i} {scr})");
-                    let c = self.pattern_match(p, &access, et, bindings);
+                    let c = self.pattern_match(p, &access, et, bindings)?;
                     if c != "true" {
                         conds.push(c);
                     }
@@ -2016,7 +3376,7 @@ impl<'p> Encoder<'p> {
                 let mut alt_bindings: Vec<(String, FxHashMap<LocalId, String>)> = Vec::new();
                 for p in pats {
                     let mut b = FxHashMap::default();
-                    let c = self.pattern_match(p, scr, ty, &mut b);
+                    let c = self.pattern_match(p, scr, ty, &mut b)?;
                     alts.push(c.clone());
                     alt_bindings.push((c, b));
                 }
@@ -2031,7 +3391,7 @@ impl<'p> Encoder<'p> {
                 }
                 smt_or(&alts)
             }
-        }
+        })
     }
 
     /// Enumerates all values of `ty` ONLY when they cover the entire SMT sort (i.e. NO `Range`
@@ -2051,7 +3411,14 @@ impl<'p> Encoder<'p> {
     fn enumerate_elements(&self, ty: Ty, limit: usize, allow_range: bool) -> Option<Vec<String>> {
         match &self.p.tys[ty.index()] {
             Type::Bool => Some(vec!["false".to_owned(), "true".to_owned()]),
-            Type::Int | Type::Nat | Type::BitVec(_) | Type::Seq(_) => None,
+            Type::Int
+            | Type::Nat
+            | Type::BitVec(_)
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Seq(_)
+            | Type::Char
+            | Type::String => None,
             Type::Range { lo, hi } => {
                 if !allow_range {
                     return None;
@@ -2199,8 +3566,8 @@ impl<'p> Encoder<'p> {
                 let empty = format!("((as const {sort}) OptNone_{cv})");
                 let mut out = Vec::with_capacity(total);
                 for size in 0..=keys.len() {
-                    let mut k_idxs = Vec::with_capacity(size);
-                    emit_map_combinations(&keys, &vals, cv, size, 0, &mut k_idxs, &empty, &mut out);
+                    let mut chosen = Vec::with_capacity(size);
+                    emit_map_entries(&keys, &vals, cv, size, 0, &mut chosen, &empty, &mut out);
                 }
                 Some(out)
             }
@@ -2211,9 +3578,21 @@ impl<'p> Encoder<'p> {
     /// element of a finite set literal `choose x in {e1, ..., ek} { P(x) }`.
     fn smt_value_lt(&self, ty: Ty, a: &str, b: &str) -> Option<String> {
         match &self.p.tys[ty.index()] {
-            Type::BitVec(_) => None,
+            Type::BitVec(bv) => Some(format!(
+                "({} {a} {b})",
+                if bv.signedness == spock_ir::bitvec::Signedness::Signed {
+                    "bvslt"
+                } else {
+                    "bvult"
+                }
+            )),
             Type::Bool => Some(format!("(and (not {a}) {b})")),
-            Type::Int | Type::Nat | Type::Range { .. } => Some(format!("(< {a} {b})")),
+            Type::Int | Type::Nat | Type::Range { .. } | Type::Char => Some(format!("(< {a} {b})")),
+            Type::String => Some(format!("(str.< {a} {b})")),
+            Type::Float(_) => Some(format!(
+                "(or (and (not (fp.isNaN {a})) (fp.isNaN {b})) (fp.lt {a} {b}) (and (fp.isZero {a}) (fp.isZero {b}) (fp.isNegative {a}) (fp.isPositive {b})))"
+            )),
+            Type::Rational => Some(format!("(< {a} {b})")),
             Type::Tuple(es) => {
                 let ct = self.canon(ty).0;
                 let fields: Vec<(Ty, String, String)> = es
@@ -2328,50 +3707,33 @@ fn emit_combinations(
     }
 }
 
+/// Emits all `remaining`-entry maps in exact RFD0001 canonical order: lexicographically by
+/// sorted `(key, value)` pairs (so `{0 -> false, 2 -> false}` precedes `{0 -> true, 1 -> false}`).
 #[allow(clippy::too_many_arguments)]
-fn emit_map_combinations(
+fn emit_map_entries(
     keys: &[String],
     vals: &[String],
     cv: u32,
     remaining: usize,
-    start: usize,
-    chosen_keys: &mut Vec<usize>,
+    start_key: usize,
+    chosen: &mut Vec<(usize, usize)>,
     empty: &str,
     out: &mut Vec<String>,
 ) {
     if remaining == 0 {
-        let mut chosen_vals = Vec::with_capacity(chosen_keys.len());
-        emit_map_val_tuples(keys, vals, cv, chosen_keys, &mut chosen_vals, empty, out);
-        return;
-    }
-    for i in start..=keys.len().saturating_sub(remaining) {
-        chosen_keys.push(i);
-        emit_map_combinations(keys, vals, cv, remaining - 1, i + 1, chosen_keys, empty, out);
-        chosen_keys.pop();
-    }
-}
-
-fn emit_map_val_tuples(
-    keys: &[String],
-    vals: &[String],
-    cv: u32,
-    chosen_keys: &[usize],
-    chosen_vals: &mut Vec<usize>,
-    empty: &str,
-    out: &mut Vec<String>,
-) {
-    if chosen_vals.len() == chosen_keys.len() {
         let mut acc = empty.to_owned();
-        for (&ki, &vi) in chosen_keys.iter().zip(chosen_vals.iter()) {
+        for &(ki, vi) in chosen.iter() {
             acc = format!("(store {acc} {} (OptSome_{cv} {}))", keys[ki], vals[vi]);
         }
         out.push(acc);
         return;
     }
-    for vi in 0..vals.len() {
-        chosen_vals.push(vi);
-        emit_map_val_tuples(keys, vals, cv, chosen_keys, chosen_vals, empty, out);
-        chosen_vals.pop();
+    for ki in start_key..=keys.len().saturating_sub(remaining) {
+        for vi in 0..vals.len() {
+            chosen.push((ki, vi));
+            emit_map_entries(keys, vals, cv, remaining - 1, ki + 1, chosen, empty, out);
+            chosen.pop();
+        }
     }
 }
 
@@ -2387,6 +3749,137 @@ struct StepState {
     guards: Vec<String>,
     typeok_locals: FxHashSet<LocalId>,
     local_bounds: FxHashMap<LocalId, (i64, i64)>,
+    for_enabled: bool,
+}
+
+/// Converts a deterministic-total `Step` tree (`Yield`/`Let`/`If`/`Match`/`Any([one])`) into an
+/// equivalent pure `Expr` so `encode.rs` emits one merged `Branch` instead of splitting arms.
+fn det_step_to_expr(step: &Step) -> Option<Expr> {
+    match step {
+        Step::Yield(e) => Some(e.clone()),
+        Step::Let { local, value, then } => {
+            let body = det_step_to_expr(then)?;
+            let ty = body.ty;
+            let span = body.span;
+            Some(Expr {
+                kind: ExprKind::Let {
+                    local: *local,
+                    value: Box::new(value.clone()),
+                    body: Box::new(body),
+                },
+                ty,
+                span,
+            })
+        }
+        Step::If { cond, then, otherwise } => {
+            let t = det_step_to_expr(then)?;
+            let o = det_step_to_expr(otherwise)?;
+            let ty = t.ty;
+            let span = cond.span;
+            Some(Expr {
+                kind: ExprKind::If {
+                    cond: Box::new(cond.clone()),
+                    then: Box::new(t),
+                    otherwise: Box::new(o),
+                },
+                ty,
+                span,
+            })
+        }
+        Step::Match { scrutinee, arms } => {
+            let mut earms = Vec::with_capacity(arms.len());
+            let mut ty = None;
+            for (pat, arm) in arms {
+                let e = det_step_to_expr(arm)?;
+                ty.get_or_insert(e.ty);
+                earms.push((pat.clone(), e));
+            }
+            let ty = ty?;
+            Some(Expr {
+                kind: ExprKind::Match { scrutinee: Box::new(scrutinee.clone()), arms: earms },
+                ty,
+                span: scrutinee.span,
+            })
+        }
+        Step::Any(bs) if bs.len() == 1 => det_step_to_expr(&bs[0]),
+        _ => None,
+    }
+}
+
+/// Conservative check that `step` (or any action it binds) may raise an evaluation error or invoke
+/// `choose`/`enabled`, which must not be elided when slicing total continuations under `enabled()`.
+fn step_may_eval_error_or_choose(p: &Program, step: &Step) -> bool {
+    let expr_risky = |e: &Expr| -> bool {
+        let mut risky = expr_may_eval_error(p, e, EvalCheckMode::ConstConcrete);
+        if !risky {
+            e.visit(&mut |n| {
+                if matches!(n.kind, ExprKind::Choose { .. } | ExprKind::Enabled(..)) {
+                    risky = true;
+                }
+            });
+        }
+        risky
+    };
+    let mut todo = vec![step];
+    let mut seen = FxHashSet::default();
+    while let Some(s) = todo.pop() {
+        match s {
+            Step::Yield(e) => {
+                if expr_risky(e) {
+                    return true;
+                }
+            }
+            Step::Stop => {}
+            Step::Let { value, then, .. } => {
+                if expr_risky(value) {
+                    return true;
+                }
+                todo.push(then);
+            }
+            Step::OneOf { domain, then, .. } => {
+                if let Domain::Set(e) = domain
+                    && expr_risky(e)
+                {
+                    return true;
+                }
+                todo.push(then);
+            }
+            Step::Random { .. } => return true,
+            Step::Any(bs) => todo.extend(bs.iter()),
+            Step::If { cond, then, otherwise } => {
+                if expr_risky(cond) {
+                    return true;
+                }
+                todo.push(then);
+                todo.push(otherwise);
+            }
+            Step::Match { scrutinee, arms } => {
+                if expr_risky(scrutinee) {
+                    return true;
+                }
+                for (_, b) in arms {
+                    todo.push(b);
+                }
+            }
+            Step::Bind { action, args, then, .. } => {
+                if args.iter().any(expr_risky) {
+                    return true;
+                }
+                if seen.insert(*action) {
+                    todo.push(&p.actions[action.index()].body);
+                }
+                todo.push(then);
+            }
+        }
+    }
+    false
+}
+
+fn guard_choose_defined(prior_guards: &[String], checks: Vec<String>, out: &mut Vec<String>) {
+    let g = smt_and(prior_guards);
+    for cd in checks {
+        out.push(if g == "true" { cd } else { format!("(=> {g} {cd})") });
+    }
 }
 
 fn guard_eval_checks(prior_guards: &[String], checks: Vec<EvalCheck>, out: &mut Vec<EvalCheck>) {
@@ -3014,8 +4507,17 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     fn expr_inner(&mut self, e: &Expr) -> Result<String, EncodeError> {
         match &e.kind {
             ExprKind::Bool(b) => Ok(b.to_string()),
-            ExprKind::BitVec(_) => Err(bitvec_error(Some(e.span))),
+            ExprKind::BitVec(bv) => Ok(smt_bitvec(*bv)),
             ExprKind::Int(n) => Ok(smt_int(*n)),
+            ExprKind::Char(c) => Ok((*c as u32).to_string()),
+            ExprKind::Str(s) => smt_string_checked(s, Some(e.span)),
+            ExprKind::Float(v) => {
+                if v.ty == spock_ir::float::FloatType::F8 {
+                    return Err(EncodeError::new(NO_F8, Some(e.span)));
+                }
+                Ok(smt_float(*v))
+            }
+            ExprKind::Rational(r) => Ok(smt_rational(*r)),
             ExprKind::Atom(tid, a) => Ok(format!("T_{}_a{a}", tid.0)),
             ExprKind::Const(id) => Ok(format!("c_{}", id.0)),
             ExprKind::Local(id) => Ok(self.env.get(id).cloned().expect("local bound before use")),
@@ -3214,18 +4716,16 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     }
                     BinOp::Div => {
                         self.emit_eval_check("division by zero", format!("(not (= {sb} 0))"));
-                        self.emit_eval_check(
-                            "integer overflow",
-                            format!("(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"),
-                        );
+                        self.emit_int_overflow_check(format!(
+                            "(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"
+                        ));
                         format!("(spock_div {sa} {sb})")
                     }
                     BinOp::Rem => {
                         self.emit_eval_check("division by zero", format!("(not (= {sb} 0))"));
-                        self.emit_eval_check(
-                            "integer overflow",
-                            format!("(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"),
-                        );
+                        self.emit_int_overflow_check(format!(
+                            "(not (and (= {sa} (- 9223372036854775808)) (= {sb} (- 1))))"
+                        ));
                         format!("(spock_rem {sa} {sb})")
                     }
                     BinOp::Union => {
@@ -3302,7 +4802,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 let mut prior_missed = Vec::new();
                 for (pat, _) in arms {
                     let mut arm_env = self.env.clone();
-                    let cond = self.enc.pattern_match(pat, &sname, scrutinee.ty, &mut arm_env);
+                    let cond = self.enc.pattern_match(pat, &sname, scrutinee.ty, &mut arm_env)?;
                     let mut reach = prior_missed.clone();
                     if cond != "true" {
                         reach.push(cond.clone());
@@ -4037,7 +5537,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 for a in args {
                     evaled.push(self.expr(a)?);
                 }
-                let branches = self.enc.expand_action(*aid, &evaled, "en")?;
+                let branches = self.enc.expand_action_for_enabled(*aid, &evaled, "en")?;
                 if branches.is_empty() {
                     return Ok("false".to_owned());
                 }
@@ -4054,6 +5554,51 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                             "enabled() on an action with nested skolem functions is not supported in SMT",
                             Some(e.span),
                         ));
+                    }
+                    // Soundness: `enabled()` evaluates branches in order and short-circuits
+                    // once an earlier branch yields, so branch `b` is reached only when no
+                    // earlier branch succeeded. Emit `b.eval_checks` and `b.choose_defined`
+                    // under that reachability guard so partial ops / empty `choose` inside
+                    // `enabled()` are never silently dropped.
+                    let reached_guard =
+                        (!disj.is_empty()).then(|| format!("(not {})", smt_or(&disj)));
+                    let close_over_branch = |formula: String, include_guard: bool| -> String {
+                        let mut prem = Vec::new();
+                        if include_guard && b.guard != "true" {
+                            prem.push(b.guard.clone());
+                        }
+                        prem.extend(b.axioms.iter().cloned());
+                        let inner = if prem.is_empty() {
+                            formula
+                        } else {
+                            format!("(=> {} {formula})", smt_and(&prem))
+                        };
+                        let used_decls: Vec<String> = b
+                            .skolems
+                            .iter()
+                            .filter(|sk| inner.contains(&sk.name))
+                            .map(|sk| format!("({} {})", sk.name, sk.ret))
+                            .collect();
+                        let closed = if used_decls.is_empty() {
+                            inner
+                        } else {
+                            format!("(forall ({}) {inner})", used_decls.join(" "))
+                        };
+                        match &reached_guard {
+                            Some(rg) => format!("(=> {rg} {closed})"),
+                            None => closed,
+                        }
+                    };
+                    for ev in &b.eval_checks {
+                        let check_smt = close_over_branch(ev.smt.clone(), false);
+                        self.emit_eval_check(&ev.reason, check_smt);
+                    }
+                    for cd in &b.choose_defined {
+                        let check_smt = close_over_branch(cd.clone(), false);
+                        self.emit_eval_check(
+                            "choose found no element for which its condition holds",
+                            check_smt,
+                        );
                     }
                     let mut parts = Vec::new();
                     if b.guard != "true" {
@@ -4381,11 +5926,14 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         span: Span,
     ) -> Result<String, EncodeError> {
         match b {
-            Builtin::BitVec(_) => Err(bitvec_error(args.first().map(|arg| arg.span))),
             // Only `--cover`'s goals use it, which the engine searches for.
             Builtin::Defined => {
                 Err(EncodeError::new("the SMT encoding doesn't take --cover's goals", Some(span)))
             }
+            Builtin::BitVec(op) => self.encode_bitvec_op(op, args, span),
+            Builtin::Float(op) => self.encode_float_op(op, args, span),
+            Builtin::Rational(op) => self.encode_rational_op(op, args, span),
+            Builtin::Text(op) => self.encode_text_op(op, args, ret_ty, span),
             Builtin::Len => {
                 let target = &args[0];
                 match &self.enc.p.tys[target.ty.index()] {
@@ -4597,20 +6145,744 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         return Ok(chain);
                     }
                 }
+                let (el_sort, cmp) = match &self.enc.p.tys[et.index()] {
+                    Type::BitVec(bv) => {
+                        let c = match (b, bv.signedness) {
+                            (Builtin::Min, spock_ir::bitvec::Signedness::Signed) => "bvsle",
+                            (Builtin::Min, spock_ir::bitvec::Signedness::Unsigned) => "bvule",
+                            (_, spock_ir::bitvec::Signedness::Signed) => "bvsge",
+                            (_, spock_ir::bitvec::Signedness::Unsigned) => "bvuge",
+                        };
+                        (self.enc.sort(et), c)
+                    }
+                    _ => ("Int".to_owned(), if b == Builtin::Min { "<=" } else { ">=" }),
+                };
                 let m = self
-                    .emit_skolem(if b == Builtin::Min { "min" } else { "max" }, "Int".to_owned());
+                    .emit_skolem(if b == Builtin::Min { "min" } else { "max" }, el_sort.clone());
                 let w = self.enc.fresh("w");
                 let x = self.enc.fresh("x");
-                let cmp = if b == Builtin::Min { "<=" } else { ">=" };
                 // Guard by non-emptiness so `.min()` / `.max()` on an unevaluated short-circuit
                 // branch (`s.is_empty() || d < s.min()`) never forces `s` to be non-empty.
                 self.emit_axiom(format!(
-                    "(=> (exists (({w} Int)) (select {set} {w})) \
+                    "(=> (exists (({w} {el_sort})) (select {set} {w})) \
                      (and (select {set} {m}) \
-                          (forall (({x} Int)) (=> (select {set} {x}) ({cmp} {m} {x})))))"
+                          (forall (({x} {el_sort})) (=> (select {set} {x}) ({cmp} {m} {x})))))"
                 ));
                 Ok(m)
             }
+        }
+    }
+
+    fn signed_bv_to_int(&mut self, bits: &str, width: u32) -> String {
+        let modulus = 1u128 << width;
+        let sign = width - 1;
+        let v = self.enc.fresh("bvi");
+        format!(
+            "(let (({v} {bits})) (ite (= ((_ extract {sign} {sign}) {v}) (_ bv1 1)) (- (bv2nat {v}) {modulus}) (bv2nat {v})))"
+        )
+    }
+
+    fn encode_bitvec_op(
+        &mut self,
+        op: spock_ir::bitvec::BvOp,
+        args: &[Expr],
+        _span: Span,
+    ) -> Result<String, EncodeError> {
+        use spock_ir::bitvec::{ArithMode, ArithOp, BitOp, BvOp, DivRemOp, Signedness};
+        match op {
+            BvOp::Cast(to) => {
+                let a = self.expr(&args[0])?;
+                let to_w = to.width.bits();
+                let (tmin, tmax) = to.bounds();
+                match self.enc.p.tys[args[0].ty.index()] {
+                    Type::BitVec(from) => {
+                        let from_w = from.width.bits();
+                        let (fmin, fmax) = from.bounds();
+                        let ext_op = if from.signedness == Signedness::Signed {
+                            "sign_extend"
+                        } else {
+                            "zero_extend"
+                        };
+                        if fmin < tmin || fmax > tmax {
+                            let ext_w = from_w.max(to_w) + 1;
+                            let a_ext = format!("((_ {ext_op} {}) {a})", ext_w - from_w);
+                            self.emit_eval_check(
+                                "fixed-width integer cast out of range",
+                                format!(
+                                    "(and (bvsle {} {a_ext}) (bvsle {a_ext} {}))",
+                                    smt_bv_const(tmin, ext_w),
+                                    smt_bv_const(tmax, ext_w),
+                                ),
+                            );
+                        }
+                        Ok(if to_w == from_w {
+                            a
+                        } else if to_w < from_w {
+                            format!("((_ extract {} 0) {a})", to_w - 1)
+                        } else {
+                            format!("((_ {ext_op} {}) {a})", to_w - from_w)
+                        })
+                    }
+                    _ => {
+                        self.emit_eval_check(
+                            "fixed-width integer cast out of range",
+                            format!(
+                                "(and (<= {} {a}) (<= {a} {}))",
+                                smt_i128(tmin),
+                                smt_i128(tmax),
+                            ),
+                        );
+                        Ok(format!("((_ int2bv {to_w}) {a})"))
+                    }
+                }
+            }
+            BvOp::ToInt => {
+                let a = self.expr(&args[0])?;
+                let Type::BitVec(from) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
+                let w = from.width.bits();
+                match from.signedness {
+                    Signedness::Unsigned => {
+                        if w == 64 {
+                            self.emit_eval_check(
+                                "fixed-width integer does not fit in Int",
+                                format!("(bvule {a} (_ bv{} 64))", i64::MAX),
+                            );
+                        }
+                        Ok(format!("(bv2nat {a})"))
+                    }
+                    Signedness::Signed => Ok(self.signed_bv_to_int(&a, w)),
+                }
+            }
+            BvOp::Not => Ok(format!("(bvnot {})", self.expr(&args[0])?)),
+            BvOp::Neg => {
+                let a = self.expr(&args[0])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                match bv_ty.signedness {
+                    Signedness::Unsigned => {
+                        self.emit_eval_check(
+                            "fixed-width integer overflow",
+                            format!("(= {a} (_ bv0 {w}))"),
+                        );
+                    }
+                    Signedness::Signed => {
+                        let min_bits = 1u64 << (w - 1);
+                        self.emit_eval_check(
+                            "fixed-width integer overflow",
+                            format!("(not (= {a} (_ bv{min_bits} {w})))"),
+                        );
+                    }
+                }
+                Ok(format!("(bvneg {a})"))
+            }
+            BvOp::Lt | BvOp::Le | BvOp::Gt | BvOp::Ge => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let signed = bv_ty.signedness == Signedness::Signed;
+                let sym = match (op, signed) {
+                    (BvOp::Lt, false) => "bvult",
+                    (BvOp::Le, false) => "bvule",
+                    (BvOp::Gt, false) => "bvugt",
+                    (BvOp::Ge, false) => "bvuge",
+                    (BvOp::Lt, true) => "bvslt",
+                    (BvOp::Le, true) => "bvsle",
+                    (BvOp::Gt, true) => "bvsgt",
+                    (BvOp::Ge, true) => "bvsge",
+                    _ => unreachable!(),
+                };
+                Ok(format!("({sym} {a} {b})"))
+            }
+            BvOp::Bits(bit_op) => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                let shr = if bv_ty.signedness == Signedness::Signed { "bvashr" } else { "bvlshr" };
+                match bit_op {
+                    BitOp::And => Ok(format!("(bvand {a} {b})")),
+                    BitOp::Or => Ok(format!("(bvor {a} {b})")),
+                    BitOp::Xor => Ok(format!("(bvxor {a} {b})")),
+                    BitOp::Shl => {
+                        self.emit_eval_check(
+                            "shift count out of bounds",
+                            format!("(bvult {b} (_ bv{w} {w}))"),
+                        );
+                        Ok(format!("(bvshl {a} {b})"))
+                    }
+                    BitOp::Shr => {
+                        self.emit_eval_check(
+                            "shift count out of bounds",
+                            format!("(bvult {b} (_ bv{w} {w}))"),
+                        );
+                        Ok(format!("({shr} {a} {b})"))
+                    }
+                    BitOp::WrappingShl => {
+                        Ok(format!("(bvshl {a} (bvand {b} (_ bv{} {w})))", w - 1))
+                    }
+                    BitOp::WrappingShr => {
+                        Ok(format!("({shr} {a} (bvand {b} (_ bv{} {w})))", w - 1))
+                    }
+                }
+            }
+            BvOp::DivRem(dr_op) => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                self.emit_eval_check("division by zero", format!("(not (= {b} (_ bv0 {w})))"));
+                let signed = bv_ty.signedness == Signedness::Signed;
+                if signed {
+                    let min_bits = 1u64 << (w - 1);
+                    let neg1 = bv_ty.width.mask();
+                    self.emit_eval_check(
+                        "fixed-width integer overflow",
+                        format!(
+                            "(not (and (= {a} (_ bv{min_bits} {w})) (= {b} (_ bv{neg1} {w}))))"
+                        ),
+                    );
+                }
+                let sym = match (dr_op, signed) {
+                    (DivRemOp::Div, false) => "bvudiv",
+                    (DivRemOp::Rem, false) => "bvurem",
+                    (DivRemOp::Div, true) => "bvsdiv",
+                    (DivRemOp::Rem, true) => "bvsrem",
+                };
+                Ok(format!("({sym} {a} {b})"))
+            }
+            BvOp::Arith(arith_op, mode) => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let Type::BitVec(bv_ty) = self.enc.p.tys[args[0].ty.index()] else {
+                    unreachable!()
+                };
+                let w = bv_ty.width.bits();
+                let signed = bv_ty.signedness == Signedness::Signed;
+                let op_sym = match arith_op {
+                    ArithOp::Add => "bvadd",
+                    ArithOp::Sub => "bvsub",
+                    ArithOp::Mul => "bvmul",
+                };
+                match mode {
+                    ArithMode::Wrapping => Ok(format!("({op_sym} {a} {b})")),
+                    ArithMode::Checked => {
+                        match (arith_op, signed) {
+                            (ArithOp::Add, false) => {
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(= ((_ extract {w} {w}) (bvadd ((_ zero_extend 1) {a}) ((_ zero_extend 1) {b}))) (_ bv0 1))"
+                                    ),
+                                );
+                            }
+                            (ArithOp::Sub, false) => {
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!("(bvuge {a} {b})"),
+                                );
+                            }
+                            (ArithOp::Mul, false) => {
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(= ((_ extract {} {w}) (bvmul ((_ zero_extend {w}) {a}) ((_ zero_extend {w}) {b}))) (_ bv0 {w}))",
+                                        2 * w - 1,
+                                    ),
+                                );
+                            }
+                            (ArithOp::Add | ArithOp::Sub, true) => {
+                                let v = self.enc.fresh("bvx");
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(let (({v} ({op_sym} ((_ sign_extend 1) {a}) ((_ sign_extend 1) {b})))) (= ((_ extract {w} {w}) {v}) ((_ extract {} {}) {v})))",
+                                        w - 1,
+                                        w - 1,
+                                    ),
+                                );
+                            }
+                            (ArithOp::Mul, true) => {
+                                let v = self.enc.fresh("bvm");
+                                self.emit_eval_check(
+                                    "fixed-width integer overflow",
+                                    format!(
+                                        "(let (({v} (bvmul ((_ sign_extend {w}) {a}) ((_ sign_extend {w}) {b})))) (= {v} ((_ sign_extend {w}) ((_ extract {} 0) {v}))))",
+                                        w - 1,
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(format!("({op_sym} {a} {b})"))
+                    }
+                    ArithMode::Saturating => {
+                        let mask = bv_ty.width.mask();
+                        match (arith_op, signed) {
+                            (ArithOp::Add, false) => {
+                                let v = self.enc.fresh("bvs");
+                                Ok(format!(
+                                    "(let (({v} (bvadd ((_ zero_extend 1) {a}) ((_ zero_extend 1) {b})))) (ite (= ((_ extract {w} {w}) {v}) (_ bv1 1)) (_ bv{mask} {w}) ((_ extract {} 0) {v})))",
+                                    w - 1,
+                                ))
+                            }
+                            (ArithOp::Sub, false) => {
+                                let va = self.enc.fresh("bva");
+                                let vb = self.enc.fresh("bvb");
+                                Ok(format!(
+                                    "(let (({va} {a}) ({vb} {b})) (ite (bvuge {va} {vb}) (bvsub {va} {vb}) (_ bv0 {w})))"
+                                ))
+                            }
+                            (ArithOp::Mul, false) => {
+                                let v = self.enc.fresh("bvm");
+                                Ok(format!(
+                                    "(let (({v} (bvmul ((_ zero_extend {w}) {a}) ((_ zero_extend {w}) {b})))) (ite (= ((_ extract {} {w}) {v}) (_ bv0 {w})) ((_ extract {} 0) {v}) (_ bv{mask} {w})))",
+                                    2 * w - 1,
+                                    w - 1,
+                                ))
+                            }
+                            (_, true) => {
+                                let pad = if arith_op == ArithOp::Mul { w } else { 1 };
+                                let ext_w = w + pad;
+                                let (min, max) = bv_ty.bounds();
+                                let v = self.enc.fresh("bvs");
+                                let min_ext = smt_bv_const(min, ext_w);
+                                let max_ext = smt_bv_const(max, ext_w);
+                                let min_bv = smt_bv_const(min, w);
+                                let max_bv = smt_bv_const(max, w);
+                                Ok(format!(
+                                    "(let (({v} ({op_sym} ((_ sign_extend {pad}) {a}) ((_ sign_extend {pad}) {b})))) (ite (bvsgt {v} {max_ext}) {max_bv} (ite (bvslt {v} {min_ext}) {min_bv} ((_ extract {} 0) {v}))))",
+                                    w - 1,
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn encode_text_op(
+        &mut self,
+        op: spock_ir::TextOp,
+        args: &[Expr],
+        ret_ty: Ty,
+        span: Span,
+    ) -> Result<String, EncodeError> {
+        use spock_ir::TextOp as T;
+        match op {
+            T::CharCode => self.expr(&args[0]),
+            T::CharFromCode => {
+                let code = self.expr(&args[0])?;
+                let Type::Def(tid) = self.enc.p.tys[ret_ty.index()] else { unreachable!() };
+                let valid = format!(
+                    "(and (<= 0 {code}) (<= {code} 1114111) (not (and (<= 55296 {code}) (<= {code} 57343))))"
+                );
+                Ok(format!("(ite {valid} (T_{}_c1 {code}) T_{}_c0)", tid.0, tid.0))
+            }
+            T::CharLenUtf8 => {
+                let c = self.expr(&args[0])?;
+                Ok(format!("(ite (<= {c} 127) 1 (ite (<= {c} 2047) 2 (ite (<= {c} 65535) 3 4)))"))
+            }
+            T::CharIsAscii => {
+                let c = self.expr(&args[0])?;
+                Ok(format!("(<= {c} 127)"))
+            }
+            T::CharToString => {
+                let c = self.expr(&args[0])?;
+                self.emit_eval_check(
+                    "SMT string alphabet is limited to U+0000..=U+2FFFF",
+                    format!("(<= {c} 196607)"),
+                );
+                Ok(format!("(str.from_code {c})"))
+            }
+            T::StrLen => {
+                let s = self.expr(&args[0])?;
+                Ok(format!("(str.len {s})"))
+            }
+            T::StrConcat => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(str.++ {a} {b})"))
+            }
+            T::StrIndex => {
+                let s = self.expr(&args[0])?;
+                let idx = self.expr(&args[1])?;
+                self.emit_eval_check(
+                    "string index out of bounds",
+                    format!("(and (<= 0 {idx}) (< {idx} (str.len {s})))"),
+                );
+                Ok(format!("(str.to_code (str.at {s} {idx}))"))
+            }
+            T::StrSlice => {
+                let s = self.expr(&args[0])?;
+                let lo = self.expr(&args[1])?;
+                let hi = self.expr(&args[2])?;
+                self.emit_eval_check(
+                    "string slice out of bounds",
+                    format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} (str.len {s})))"),
+                );
+                Ok(format!("(str.substr {s} {lo} (- {hi} {lo}))"))
+            }
+            T::StrContains => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(str.contains {a} {b})"))
+            }
+            T::StrStartsWith => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(str.prefixof {b} {a})"))
+            }
+            T::StrEndsWith => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(str.suffixof {b} {a})"))
+            }
+            T::Lt | T::Le | T::Gt | T::Ge => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let is_char = matches!(self.enc.p.tys[args[0].ty.index()], Type::Char);
+                if is_char {
+                    let sym = match op {
+                        T::Lt => "<",
+                        T::Le => "<=",
+                        T::Gt => ">",
+                        T::Ge => ">=",
+                        _ => unreachable!(),
+                    };
+                    Ok(format!("({sym} {a} {b})"))
+                } else {
+                    Ok(match op {
+                        T::Lt => format!("(str.< {a} {b})"),
+                        T::Le => format!("(str.<= {a} {b})"),
+                        T::Gt => format!("(str.< {b} {a})"),
+                        T::Ge => format!("(str.<= {b} {a})"),
+                        _ => unreachable!(),
+                    })
+                }
+            }
+            T::StrByteLen | T::StrChars | T::StrBytes | T::StrFromChars => Err(EncodeError::new(
+                "SMT does not support UTF-8 byte/char-sequence conversions yet",
+                Some(span),
+            )),
+        }
+    }
+
+    fn encode_rational_op(
+        &mut self,
+        op: spock_ir::RationalOp,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<String, EncodeError> {
+        use spock_ir::RationalOp as RO;
+        fn eval_const_int(p: &Program, e: &Expr) -> Option<i64> {
+            match &e.kind {
+                ExprKind::Int(n) => Some(*n),
+                ExprKind::Unary(spock_ir::UnOp::Neg, x) => eval_const_int(p, x)?.checked_neg(),
+                ExprKind::Const(cid) => {
+                    p.consts[cid.index()].value.as_ref().and_then(|v| eval_const_int(p, v))
+                }
+                _ => None,
+            }
+        }
+        fn eval_const_rat(p: &Program, e: &Expr) -> Option<spock_ir::Rational> {
+            match &e.kind {
+                ExprKind::Rational(r) => Some(*r),
+                ExprKind::Const(cid) => {
+                    p.consts[cid.index()].value.as_ref().and_then(|v| eval_const_rat(p, v))
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::FromInt), xs) if xs.len() == 1 => {
+                    Some(spock_ir::Rational::from_i64(eval_const_int(p, &xs[0])?))
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::New), xs) if xs.len() == 2 => {
+                    let n = eval_const_int(p, &xs[0])?;
+                    let d = eval_const_int(p, &xs[1])?;
+                    spock_ir::Rational::new(n as i128, d as i128)
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Neg), xs) if xs.len() == 1 => {
+                    eval_const_rat(p, &xs[0])?.checked_neg()
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Abs), xs) if xs.len() == 1 => {
+                    eval_const_rat(p, &xs[0])?.abs()
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Add), xs) if xs.len() == 2 => {
+                    eval_const_rat(p, &xs[0])?.checked_add(eval_const_rat(p, &xs[1])?)
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Sub), xs) if xs.len() == 2 => {
+                    eval_const_rat(p, &xs[0])?.checked_sub(eval_const_rat(p, &xs[1])?)
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Mul), xs) if xs.len() == 2 => {
+                    eval_const_rat(p, &xs[0])?.checked_mul(eval_const_rat(p, &xs[1])?)
+                }
+                ExprKind::Builtin(Builtin::Rational(RO::Div), xs) if xs.len() == 2 => {
+                    eval_const_rat(p, &xs[0])?.checked_div(eval_const_rat(p, &xs[1])?)
+                }
+                _ => None,
+            }
+        }
+        let is_const_rat = |e: &Expr| eval_const_rat(self.enc.p, e);
+        let emit_rat_overflow = |this: &mut Self| {
+            if this.eval_mode == EvalCheckMode::ConstConcrete {
+                this.emit_eval_check("rational overflow", "false".to_owned());
+            }
+        };
+        match op {
+            RO::New => {
+                // Keep SMT inside linear LIRA and total (no variable divisor / div-by-zero).
+                let Some(d) = eval_const_int(self.enc.p, &args[1]) else {
+                    return Err(EncodeError::new(
+                        "SMT requires a constant nonzero denominator in Rational::new",
+                        Some(span),
+                    ));
+                };
+                if d == 0 {
+                    return Err(EncodeError::new("division by zero in Rational::new", Some(span)));
+                }
+                if let Some(n) = eval_const_int(self.enc.p, &args[0])
+                    && spock_ir::Rational::new(n as i128, d as i128).is_none()
+                {
+                    emit_rat_overflow(self);
+                }
+                let a = self.expr(&args[0])?;
+                Ok(format!("(/ (to_real {a}) {})", smt_real_int(d)))
+            }
+            RO::FromInt => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(to_real {a})"))
+            }
+            RO::Add | RO::Sub => {
+                if let (Some(ra), Some(rb)) = (is_const_rat(&args[0]), is_const_rat(&args[1])) {
+                    let res = if op == RO::Add { ra.checked_add(rb) } else { ra.checked_sub(rb) };
+                    if res.is_none() {
+                        emit_rat_overflow(self);
+                    }
+                }
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let sym = if op == RO::Add { "+" } else { "-" };
+                Ok(format!("({sym} {a} {b})"))
+            }
+            RO::Mul => {
+                // Soundness guard: Q and R are elementarily equivalent for linear arithmetic,
+                // but diverge for nonlinear constraints (e.g. x * x == 2). Require at least one
+                // constant operand so the encoded formula stays strictly inside linear LIRA.
+                let ra = is_const_rat(&args[0]);
+                let rb = is_const_rat(&args[1]);
+                if ra.is_none() && rb.is_none() {
+                    return Err(EncodeError::new(
+                        "nonlinear Rational multiplication is not supported in SMT (to preserve soundness between Q and R)",
+                        Some(span),
+                    ));
+                }
+                if let (Some(ra), Some(rb)) = (ra, rb)
+                    && ra.checked_mul(rb).is_none()
+                {
+                    emit_rat_overflow(self);
+                }
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(* {a} {b})"))
+            }
+            RO::Div => {
+                let Some(rhs) = is_const_rat(&args[1]) else {
+                    return Err(EncodeError::new(
+                        "SMT requires a constant nonzero divisor for Rational division",
+                        Some(span),
+                    ));
+                };
+                if rhs.num() == 0 {
+                    return Err(EncodeError::new(
+                        "division by zero in Rational division",
+                        Some(span),
+                    ));
+                }
+                if let Some(ra) = is_const_rat(&args[0])
+                    && ra.checked_div(rhs).is_none()
+                {
+                    emit_rat_overflow(self);
+                }
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                Ok(format!("(/ {a} {b})"))
+            }
+            RO::Neg => {
+                if let Some(ra) = is_const_rat(&args[0])
+                    && ra.checked_neg().is_none()
+                {
+                    emit_rat_overflow(self);
+                }
+                let a = self.expr(&args[0])?;
+                Ok(format!("(- {a})"))
+            }
+            RO::Abs => {
+                if let Some(ra) = is_const_rat(&args[0])
+                    && ra.abs().is_none()
+                {
+                    emit_rat_overflow(self);
+                }
+                let a = self.expr(&args[0])?;
+                Ok(format!("(ite (< {a} 0.0) (- {a}) {a})"))
+            }
+            RO::Lt | RO::Le | RO::Gt | RO::Ge => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let sym = match op {
+                    RO::Lt => "<",
+                    RO::Le => "<=",
+                    RO::Gt => ">",
+                    RO::Ge => ">=",
+                    _ => unreachable!(),
+                };
+                Ok(format!("({sym} {a} {b})"))
+            }
+            RO::Floor => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(to_int {a})"))
+            }
+            RO::Ceil => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(- (to_int (- {a})))"))
+            }
+            RO::Trunc => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(ite (>= {a} 0.0) (to_int {a}) (- (to_int (- {a}))))"))
+            }
+            RO::Round => {
+                let a = self.expr(&args[0])?;
+                Ok(format!(
+                    "(ite (>= {a} 0.0) (to_int (+ {a} (/ 1.0 2.0))) (- (to_int (+ (- {a}) (/ 1.0 2.0)))))"
+                ))
+            }
+            RO::IsInt => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(is_int {a})"))
+            }
+            RO::Num | RO::Den => Err(EncodeError::new(
+                "Rational::num and Rational::den are not supported in SMT",
+                Some(span),
+            )),
+        }
+    }
+
+    fn encode_float_op(
+        &mut self,
+        op: spock_ir::float::FloatOp,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<String, EncodeError> {
+        use spock_ir::float::{FloatOp as F, FloatType as FT};
+        let fp_dims = |ft: FT| -> Result<(u32, u32), EncodeError> {
+            match ft {
+                FT::F8 => Err(EncodeError::new(NO_F8, Some(span))),
+                FT::F16 => Ok((5, 11)),
+                FT::F32 => Ok((8, 24)),
+                FT::F64 => Ok((11, 53)),
+            }
+        };
+        match op {
+            F::Add | F::Sub | F::Mul | F::Div => {
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let name = match op {
+                    F::Add => "fp.add",
+                    F::Sub => "fp.sub",
+                    F::Mul => "fp.mul",
+                    F::Div => "fp.div",
+                    _ => unreachable!(),
+                };
+                Ok(format!("({name} RNE {a} {b})"))
+            }
+            F::Rem => Err(EncodeError::new(
+                "SMT does not support truncated floating-point remainder (`%`) yet; use `spock check`",
+                Some(span),
+            )),
+            F::Neg => Ok(format!("(fp.neg {})", self.expr(&args[0])?)),
+            F::Abs => Ok(format!("(fp.abs {})", self.expr(&args[0])?)),
+            F::Min | F::Max => {
+                let Type::Float(ft) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
+                let (eb, sb) = fp_dims(ft)?;
+                let a = self.expr(&args[0])?;
+                let b = self.expr(&args[1])?;
+                let va = self.enc.fresh("fa");
+                let vb = self.enc.fresh("fb");
+                let (op_name, zero_comb) =
+                    if op == F::Min { ("fp.min", "or") } else { ("fp.max", "and") };
+                Ok(format!(
+                    "(let (({va} {a}) ({vb} {b})) (ite (and (fp.isZero {va}) (fp.isZero {vb})) (ite ({zero_comb} (fp.isNegative {va}) (fp.isNegative {vb})) (_ -zero {eb} {sb}) (_ +zero {eb} {sb})) ({op_name} {va} {vb})))"
+                ))
+            }
+            F::Floor => Ok(format!("(fp.roundToIntegral RTN {})", self.expr(&args[0])?)),
+            F::Ceil => Ok(format!("(fp.roundToIntegral RTP {})", self.expr(&args[0])?)),
+            F::Round => Ok(format!("(fp.roundToIntegral RNE {})", self.expr(&args[0])?)),
+            F::Trunc => Ok(format!("(fp.roundToIntegral RTZ {})", self.expr(&args[0])?)),
+            F::Sqrt => Ok(format!("(fp.sqrt RNE {})", self.expr(&args[0])?)),
+            F::Eq => Ok(format!("(fp.eq {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::Ne => Ok(format!("(not (fp.eq {} {}))", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::Lt => Ok(format!("(fp.lt {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::Le => Ok(format!("(fp.leq {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::Gt => Ok(format!("(fp.gt {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::Ge => Ok(format!("(fp.geq {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::TotalEq => Ok(format!("(= {} {})", self.expr(&args[0])?, self.expr(&args[1])?)),
+            F::IsNan => Ok(format!("(fp.isNaN {})", self.expr(&args[0])?)),
+            F::IsInfinite => Ok(format!("(fp.isInfinite {})", self.expr(&args[0])?)),
+            F::IsFinite => {
+                let a = self.expr(&args[0])?;
+                Ok(format!("(not (or (fp.isNaN {a}) (fp.isInfinite {a})))"))
+            }
+            F::Cast(target) => {
+                let (eb, sb) = fp_dims(target)?;
+                let a = self.expr(&args[0])?;
+                Ok(format!("((_ to_fp {eb} {sb}) RNE {a})"))
+            }
+            F::FromInt(target) => {
+                let (eb, sb) = fp_dims(target)?;
+                let n = self.expr(&args[0])?;
+                Ok(format!("((_ to_fp {eb} {sb}) RNE (to_real {n}))"))
+            }
+            F::Nan(ft) => {
+                let (eb, sb) = fp_dims(ft)?;
+                Ok(format!("(_ NaN {eb} {sb})"))
+            }
+            F::Inf(ft) => {
+                let (eb, sb) = fp_dims(ft)?;
+                Ok(format!("(_ +oo {eb} {sb})"))
+            }
+            F::NegInf(ft) => {
+                let (eb, sb) = fp_dims(ft)?;
+                Ok(format!("(_ -oo {eb} {sb})"))
+            }
+            F::ToInt => {
+                let Type::Float(ft) = self.enc.p.tys[args[0].ty.index()] else { unreachable!() };
+                let a = self.expr(&args[0])?;
+                let v = self.enc.fresh("f");
+                self.emit_eval_check(
+                    "cannot convert non-finite float to Int",
+                    format!("(let (({v} {a})) (not (or (fp.isNaN {v}) (fp.isInfinite {v}))))"),
+                );
+                // Every finite f16 fits. At either endpoint f32 and f64 have no
+                // fractional bits, so testing [-2^63, 2^63) before RTZ is exact.
+                if ft != FT::F16 {
+                    let min = smt_float(spock_ir::float::FloatVal::from_i64(ft, i64::MIN));
+                    self.emit_eval_check(
+                        "float does not fit in Int",
+                        format!(
+                            "(let (({v} {a})) (and (fp.geq {v} {min}) (fp.lt {v} (fp.neg {min}))))"
+                        ),
+                    );
+                }
+                Ok(self.signed_bv_to_int(&format!("((_ fp.to_sbv 64) RTZ {a})"), 64))
+            }
+            F::ToBits | F::FromBits(_) => Err(EncodeError::new(
+                "SMT does not support float bit-reinterpretation yet",
+                Some(span),
+            )),
         }
     }
 
@@ -5450,6 +7722,121 @@ pub fn smt_int(n: i64) -> String {
     if n < 0 { format!("(- {})", (n as i128).unsigned_abs()) } else { n.to_string() }
 }
 
+fn smt_i128(n: i128) -> String {
+    if n < 0 { format!("(- {})", n.unsigned_abs()) } else { n.to_string() }
+}
+
+fn smt_bitvec(bv: spock_ir::bitvec::BitVec) -> String {
+    format!("(_ bv{} {})", bv.bits(), bv.ty().width.bits())
+}
+
+fn smt_bv_const(value: i128, width: u32) -> String {
+    debug_assert!((1..=128).contains(&width));
+    let mask: u128 = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
+    let bits = (value as u128) & mask;
+    format!("(_ bv{bits} {width})")
+}
+
+/// Encodes a Rust UTF-8 string as an SMT-LIB2 2.6 string literal (`""` for quote, `\u{5c}` for
+/// backslash so sequences like `\u{41}` are never interpreted as SMT-LIB escapes, and `\u{HHHH}`
+/// for non-printable-ASCII Unicode scalars).
+pub fn smt_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '\\' => out.push_str("\\u{5c}"),
+            c if (' '..='~').contains(&c) => out.push(c),
+            c => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn smt_string_checked(s: &str, span: Option<Span>) -> Result<String, EncodeError> {
+    if let Some(ch) = s.chars().find(|&c| (c as u32) > 0x2FFFF) {
+        return Err(EncodeError::new(
+            format!(
+                "SMT string theory only supports Unicode scalar values up to U+2FFFF (found U+{:04X}); use `spock check`",
+                ch as u32
+            ),
+            span,
+        ));
+    }
+    Ok(smt_string(s))
+}
+
+fn is_uninhabited_apply_fn(p: &Program, f: &spock_ir::Function) -> bool {
+    if !f.name.starts_with("__apply_") {
+        return false;
+    }
+    let ExprKind::Match { arms, .. } = &f.body.kind else {
+        return false;
+    };
+    if arms.len() != 1 {
+        return false;
+    }
+    let (Pattern::Ctor(tid, 0, pats), _) = &arms[0] else {
+        return false;
+    };
+    if !pats.is_empty() {
+        return false;
+    }
+    matches!(
+        &p.types[tid.index()].kind,
+        TypeDefKind::Variant(ctors) if ctors.len() == 1 && ctors[0].name == "__Empty"
+    )
+}
+
+const NO_F8: &str = "SMT does not support f8 (OCP E4M3FN) yet; use f16, f32, or f64";
+
+fn smt_float_sort(ft: spock_ir::float::FloatType) -> &'static str {
+    match ft {
+        spock_ir::float::FloatType::F8 => unreachable!("f8 is rejected before SMT sort emission"),
+        spock_ir::float::FloatType::F16 => "Float16",
+        spock_ir::float::FloatType::F32 => "Float32",
+        spock_ir::float::FloatType::F64 => "Float64",
+    }
+}
+
+fn smt_real_int(n: i64) -> String {
+    if n < 0 { format!("(- {}.0)", n.unsigned_abs()) } else { format!("{n}.0") }
+}
+
+fn smt_rational(r: spock_ir::Rational) -> String {
+    if r.den() == 1 {
+        smt_real_int(r.num())
+    } else {
+        format!("(/ {} {})", smt_real_int(r.num()), smt_real_int(r.den()))
+    }
+}
+
+/// Encodes a canonical IEEE 754 `f16`/`f32`/`f64` as an exact SMT-LIB2 `(fp #bS #bE #bM)` literal.
+fn smt_float(v: spock_ir::float::FloatVal) -> String {
+    use spock_ir::float::FloatType as FT;
+    let (eb, mb) = match v.ty {
+        FT::F8 => unreachable!("f8 is rejected before SMT literal emission"),
+        FT::F16 => (5u32, 10u32),
+        FT::F32 => (8u32, 23u32),
+        FT::F64 => (11u32, 52u32),
+    };
+    let sign = (v.bits >> (eb + mb)) & 1;
+    let exp = (v.bits >> mb) & ((1u64 << eb) - 1);
+    let mant = v.bits & ((1u64 << mb) - 1);
+    format!(
+        "(fp #b{sign} #b{:0ewidth$b} #b{:0mwidth$b})",
+        exp,
+        mant,
+        ewidth = eb as usize,
+        mwidth = mb as usize
+    )
+}
+
 pub fn smt_and(parts: &[String]) -> String {
     let real: Vec<&String> = parts.iter().filter(|p| p.as_str() != "true").collect();
     match real.len() {
@@ -6034,6 +8421,10 @@ fn expr_uses_unbound_const(p: &Program, e: &Expr) -> bool {
             ExprKind::Bool(_)
             | ExprKind::Int(_)
             | ExprKind::BitVec(_)
+            | ExprKind::Float(_)
+            | ExprKind::Rational(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
             | ExprKind::Atom(..)
             | ExprKind::Local(_) => false,
             ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
@@ -6113,9 +8504,22 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
                     || go(p, idx, check_map_idx, check_int_ov, seen)
             }
             ExprKind::Choose { .. }
+            | ExprKind::Enabled(..)
             | ExprKind::Binary(BinOp::Div | BinOp::Rem, ..)
             | ExprKind::Builtin(
-                Builtin::Head | Builtin::Tail | Builtin::Slice | Builtin::Min | Builtin::Max,
+                Builtin::Head
+                | Builtin::Tail
+                | Builtin::Slice
+                | Builtin::Min
+                | Builtin::Max
+                | Builtin::ToNat
+                | Builtin::Text(
+                    spock_ir::TextOp::StrIndex
+                    | spock_ir::TextOp::StrSlice
+                    | spock_ir::TextOp::CharToString,
+                )
+                | Builtin::Float(spock_ir::float::FloatOp::ToInt)
+                | Builtin::Rational(spock_ir::RationalOp::New | spock_ir::RationalOp::Div),
                 _,
             ) => true,
             ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, ..)
@@ -6128,6 +8532,10 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
             ExprKind::Bool(_)
             | ExprKind::Int(_)
             | ExprKind::BitVec(_)
+            | ExprKind::Float(_)
+            | ExprKind::Rational(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
             | ExprKind::Atom(..)
             | ExprKind::Const(_)
             | ExprKind::Local(_) => false,
@@ -6148,10 +8556,7 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
             | ExprKind::Ctor(_, _, xs)
             | ExprKind::Tuple(xs)
             | ExprKind::Set(xs)
-            | ExprKind::Seq(xs)
-            | ExprKind::Enabled(_, xs) => {
-                xs.iter().any(|x| go(p, x, check_map_idx, check_int_ov, seen))
-            }
+            | ExprKind::Seq(xs) => xs.iter().any(|x| go(p, x, check_map_idx, check_int_ov, seen)),
             ExprKind::Map(ps) => ps.iter().any(|(k, v)| {
                 go(p, k, check_map_idx, check_int_ov, seen)
                     || go(p, v, check_map_idx, check_int_ov, seen)
@@ -6172,14 +8577,43 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
             ExprKind::Update { base, updates } => {
                 go(p, base, check_map_idx, check_int_ov, seen)
                     || updates.iter().any(|(path, v)| {
-                        go(p, v, check_map_idx, check_int_ov, seen)
-                            || path.iter().any(|s| match s {
-                                PathStep::Index(i) => {
-                                    matches!(p.tys[base.ty.index()], Type::Seq(_))
-                                        || go(p, i, check_map_idx, check_int_ov, seen)
+                        if go(p, v, check_map_idx, check_int_ov, seen) {
+                            return true;
+                        }
+                        let mut cur_ty = base.ty;
+                        for (pos, step) in path.iter().enumerate() {
+                            match step {
+                                PathStep::Field(fi) => {
+                                    if let Type::Def(tid) = p.tys[cur_ty.index()]
+                                        && let TypeDefKind::Struct(fields) =
+                                            &p.types[tid.index()].kind
+                                    {
+                                        cur_ty = fields[*fi as usize].ty;
+                                    }
                                 }
-                                _ => false,
-                            })
+                                PathStep::Component(ci) => {
+                                    if let Type::Tuple(ts) = &p.tys[cur_ty.index()] {
+                                        cur_ty = ts[*ci as usize];
+                                    }
+                                }
+                                PathStep::Index(i) => {
+                                    if go(p, i, check_map_idx, check_int_ov, seen) {
+                                        return true;
+                                    }
+                                    match &p.tys[cur_ty.index()] {
+                                        Type::Seq(_) => return true,
+                                        Type::Map(_, vt) => {
+                                            if pos + 1 < path.len() {
+                                                return true;
+                                            }
+                                            cur_ty = *vt;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        false
                     })
             }
             ExprKind::Quant { binders, body, .. } => binders.iter().any(
@@ -6227,7 +8661,11 @@ fn expr_needs_skolem(e: &Expr) -> bool {
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
         | ExprKind::Local(_)
-        | ExprKind::BitVec(_) => false,
+        | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_) => false,
         ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
             expr_needs_skolem(x)
         }
@@ -6297,7 +8735,11 @@ fn collect_callees(e: &Expr, out: &mut Vec<FnId>) {
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
         | ExprKind::Local(_)
-        | ExprKind::BitVec(_) => {}
+        | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_) => {}
         ExprKind::Field(x, _) | ExprKind::Component(x, _) | ExprKind::Unary(_, x) => {
             collect_callees(x, out);
         }
@@ -6440,9 +8882,15 @@ fn ty_abstract_arity(
     visiting: &mut FxHashSet<usize>,
 ) -> SortArity {
     match &p.tys[ty.index()] {
-        Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) | Type::Range { .. } => {
-            SortArity::Finite(0)
-        }
+        Type::Bool
+        | Type::Int
+        | Type::Nat
+        | Type::BitVec(_)
+        | Type::Float(_)
+        | Type::Rational
+        | Type::Range { .. }
+        | Type::Char
+        | Type::String => SortArity::Finite(0),
         Type::Def(tid) => type_def_abstract_arity(p, tid.index(), target_id, visiting),
         Type::Tuple(elems) => {
             let mut acc = SortArity::Finite(0);
@@ -6896,6 +9344,370 @@ fn sexp_looks_like_array(
                 }
             }
         }
+    }
+}
+
+struct EncodedDomainPred {
+    smt: String,
+    skolems: Vec<Skolem>,
+    axioms: Vec<String>,
+    choose_defined: Vec<String>,
+    eval_checks: Vec<EvalCheck>,
+}
+
+struct EnumeratedDomain {
+    elems: Vec<(String, String)>,
+    skolems: Vec<Skolem>,
+    axioms: Vec<String>,
+}
+
+impl EnumeratedDomain {
+    fn empty() -> Self {
+        EnumeratedDomain { elems: Vec::new(), skolems: Vec::new(), axioms: Vec::new() }
+    }
+}
+
+struct EnumeratedProduct {
+    elems: Vec<ExistsVarElem>,
+    skolems: Vec<Skolem>,
+    axioms: Vec<String>,
+}
+
+struct RigidInstance {
+    fixed: FxHashMap<LocalId, String>,
+    guard: String,
+    skolems: Vec<Skolem>,
+    axioms: Vec<String>,
+}
+
+struct TemporalVarSlot<'p> {
+    pre: LocalId,
+    post: Option<LocalId>,
+    pre_var: String,
+    post_var: Option<String>,
+    dom: &'p Domain,
+}
+
+#[derive(Default)]
+struct SafetyParts {
+    init_preds: Vec<NamedPred>,
+    inv_preds: Vec<NamedPred>,
+    step_preds: Vec<NamedPred>,
+}
+
+fn contains_extended_temporal(t: &Temporal) -> bool {
+    match t {
+        Temporal::Guarantees(..) | Temporal::ExistsVar { .. } | Temporal::ForallVar { .. } => true,
+        Temporal::Not(a)
+        | Temporal::Always(a)
+        | Temporal::Eventually(a)
+        | Temporal::All(_, _, a)
+        | Temporal::Any(_, _, a) => contains_extended_temporal(a),
+        Temporal::And(xs) | Temporal::Or(xs) => xs.iter().any(contains_extended_temporal),
+        Temporal::Implies(a, b) | Temporal::LeadsTo(a, b) => {
+            contains_extended_temporal(a) || contains_extended_temporal(b)
+        }
+        Temporal::State(..)
+        | Temporal::Step(..)
+        | Temporal::Branch(..)
+        | Temporal::Past(..)
+        | Temporal::Probability(..) => false,
+    }
+}
+
+fn is_pure_state_formula(t: &Temporal) -> bool {
+    match t {
+        Temporal::State(..) => true,
+        Temporal::Not(a) | Temporal::All(_, _, a) | Temporal::Any(_, _, a) => {
+            is_pure_state_formula(a)
+        }
+        Temporal::And(xs) | Temporal::Or(xs) => xs.iter().all(is_pure_state_formula),
+        Temporal::Implies(a, b) => is_pure_state_formula(a) && is_pure_state_formula(b),
+        _ => false,
+    }
+}
+
+fn is_pure_step_formula(t: &Temporal) -> bool {
+    match t {
+        Temporal::State(..) | Temporal::Step(..) => true,
+        Temporal::Not(a) | Temporal::All(_, _, a) | Temporal::Any(_, _, a) => {
+            is_pure_step_formula(a)
+        }
+        Temporal::And(xs) | Temporal::Or(xs) => xs.iter().all(is_pure_step_formula),
+        Temporal::Implies(a, b) => is_pure_step_formula(a) && is_pure_step_formula(b),
+        _ => false,
+    }
+}
+
+/// Match explicit lowering. A Boolean combination of state and step
+/// predicates is a step predicate as soon as any operand uses both states.
+/// The monitor excludes full stutters before evaluating the whole predicate.
+fn is_step_level(t: &Temporal) -> bool {
+    is_pure_step_formula(t) && !is_pure_state_formula(t)
+}
+
+fn encode_temporal_bool_in_ctx<'a, 'p>(
+    ctx: &mut ExprCtx<'a, 'p>,
+    t: &Temporal,
+    allow_step: bool,
+) -> Result<String, EncodeError> {
+    match t {
+        Temporal::State(fid, args) => {
+            let mut call_args = vec!["s_cur".to_owned()];
+            let mut arg_tok = vec![true];
+            let mut arg_origins = vec![Some(ValOrigin::StateParam)];
+            let mut arg_bounds = vec![None];
+            for a in args {
+                let p_idx = arg_tok.len();
+                let param_ty = ctx.enc.p.fns[fid.index()].locals[p_idx].ty;
+                arg_tok.push(ctx.expr_within_ty(a, param_ty));
+                arg_origins.push(ctx.val_origin(a));
+                arg_bounds.push(ctx.expr_int_bounds(a));
+                call_args.push(ctx.expr(a)?);
+            }
+            ctx.call_fn(*fid, call_args, &arg_tok, &arg_origins, &arg_bounds)
+        }
+        Temporal::Step(fid, args) => {
+            if !allow_step {
+                return Err(EncodeError::new(
+                    "step predicate is not allowed in a state-level formula",
+                    None,
+                ));
+            }
+            let mut call_args = vec!["s_cur".to_owned(), "s_next".to_owned()];
+            let mut arg_tok = vec![true, true];
+            let mut arg_origins = vec![Some(ValOrigin::StateParam), Some(ValOrigin::StateParam)];
+            let mut arg_bounds = vec![None, None];
+            for a in args {
+                let p_idx = arg_tok.len();
+                let param_ty = ctx.enc.p.fns[fid.index()].locals[p_idx].ty;
+                arg_tok.push(ctx.expr_within_ty(a, param_ty));
+                arg_origins.push(ctx.val_origin(a));
+                arg_bounds.push(ctx.expr_int_bounds(a));
+                call_args.push(ctx.expr(a)?);
+            }
+            ctx.call_fn(*fid, call_args, &arg_tok, &arg_origins, &arg_bounds)
+        }
+        Temporal::Not(a) => {
+            let sa = encode_temporal_bool_in_ctx(ctx, a, allow_step)?;
+            Ok(format!("(not {sa})"))
+        }
+        Temporal::And(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            let scope_len = ctx.scope.len();
+            for x in xs {
+                let sx = encode_temporal_bool_in_ctx(ctx, x, allow_step)?;
+                ctx.scope.push(ScopeFrame::Guard(sx.clone()));
+                out.push(sx);
+            }
+            ctx.scope.truncate(scope_len);
+            Ok(smt_and(&out))
+        }
+        Temporal::Or(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            let scope_len = ctx.scope.len();
+            for x in xs {
+                let sx = encode_temporal_bool_in_ctx(ctx, x, allow_step)?;
+                ctx.scope.push(ScopeFrame::Guard(format!("(not {sx})")));
+                out.push(sx);
+            }
+            ctx.scope.truncate(scope_len);
+            Ok(smt_or(&out))
+        }
+        Temporal::Implies(a, b) => {
+            let sa = encode_temporal_bool_in_ctx(ctx, a, allow_step)?;
+            let scope_len = ctx.scope.len();
+            ctx.scope.push(ScopeFrame::Guard(sa.clone()));
+            let sb = encode_temporal_bool_in_ctx(ctx, b, allow_step)?;
+            ctx.scope.truncate(scope_len);
+            Ok(format!("(=> {sa} {sb})"))
+        }
+        Temporal::All(lid, dom, inner) | Temporal::Any(lid, dom, inner) => {
+            let is_all = matches!(t, Temporal::All(..));
+            let bname = ctx.enc.fresh("qb");
+            let bty = ctx.locals[lid.index()].ty;
+            let bsort = ctx.enc.sort(bty);
+            let dom_tok = ctx.domain_binds_typeok(*lid, dom);
+            let dom_bounds = ctx.domain_int_bounds(dom);
+            let scope_len = ctx.scope.len();
+            ctx.scope.push(ScopeFrame::Bound(bname.clone(), bsort.clone()));
+            let cond = ctx.in_domain(&bname, bty, dom)?;
+            if cond != "true" {
+                ctx.scope.push(ScopeFrame::Guard(cond.clone()));
+            }
+            let prev_env = ctx.env.insert(*lid, bname.clone());
+            let had_tok = if dom_tok {
+                !ctx.typeok_locals.insert(*lid)
+            } else {
+                ctx.typeok_locals.remove(lid)
+            };
+            let prev_bounds = match dom_bounds {
+                Some(b) => ctx.local_bounds.insert(*lid, b),
+                None => ctx.local_bounds.remove(lid),
+            };
+            let res = encode_temporal_bool_in_ctx(ctx, inner, allow_step);
+            ctx.scope.truncate(scope_len);
+            match prev_env {
+                Some(old) => {
+                    ctx.env.insert(*lid, old);
+                }
+                None => {
+                    ctx.env.remove(lid);
+                }
+            }
+            if had_tok {
+                ctx.typeok_locals.insert(*lid);
+            } else {
+                ctx.typeok_locals.remove(lid);
+            }
+            match prev_bounds {
+                Some(old) => {
+                    ctx.local_bounds.insert(*lid, old);
+                }
+                None => {
+                    ctx.local_bounds.remove(lid);
+                }
+            }
+            let body = res?;
+            if is_all {
+                let qbody = if cond == "true" { body } else { format!("(=> {cond} {body})") };
+                Ok(format!("(forall (({bname} {bsort})) {qbody})"))
+            } else {
+                let qbody = if cond == "true" { body } else { format!("(and {cond} {body})") };
+                Ok(format!("(exists (({bname} {bsort})) {qbody})"))
+            }
+        }
+        _ => Err(EncodeError::new(
+            "nested temporal operators are not supported inside a safety predicate in SMT",
+            None,
+        )),
+    }
+}
+
+fn combine_named_preds(name: &str, preds: Vec<NamedPred>) -> NamedPred {
+    if preds.is_empty() {
+        return NamedPred {
+            name: name.to_owned(),
+            smt: "true".to_owned(),
+            skolems: Vec::new(),
+            axioms: Vec::new(),
+            choose_defined: Vec::new(),
+            eval_checks: Vec::new(),
+        };
+    }
+    let mut parts = Vec::with_capacity(preds.len());
+    let mut skolems = Vec::new();
+    let mut axioms = Vec::new();
+    let mut choose_defined = Vec::new();
+    let mut eval_checks = Vec::new();
+    for p in preds {
+        if p.smt != "true" {
+            parts.push(p.smt);
+        }
+        skolems.extend(p.skolems);
+        axioms.extend(p.axioms);
+        choose_defined.extend(p.choose_defined);
+        eval_checks.extend(p.eval_checks);
+    }
+    NamedPred {
+        name: name.to_owned(),
+        smt: smt_and(&parts),
+        skolems,
+        axioms,
+        choose_defined,
+        eval_checks,
+    }
+}
+
+/// Renames `s_cur -> s_next`, any `(pre_var -> post_var)` in `binders`, and every skolem with
+/// `sk_suffix` so an invariant predicate can be safely folded into a step predicate.
+fn rename_pred_to_next(
+    pred: &NamedPred,
+    binders: &[(String, String, String)],
+    sk_suffix: &str,
+) -> NamedPred {
+    let apply = |mut s: String| -> String {
+        s = crate::prove::replace_ident(&s, "s_cur", "s_next");
+        for (pre, post, _) in binders {
+            s = crate::prove::replace_ident(&s, pre, post);
+        }
+        for sk in &pred.skolems {
+            s = crate::prove::replace_ident(&s, &sk.name, &format!("{}{sk_suffix}", sk.name));
+        }
+        s
+    };
+    NamedPred {
+        name: pred.name.clone(),
+        smt: apply(pred.smt.clone()),
+        skolems: pred
+            .skolems
+            .iter()
+            .map(|sk| Skolem {
+                name: format!("{}{sk_suffix}", sk.name),
+                args: sk.args.clone(),
+                ret: sk.ret.clone(),
+            })
+            .collect(),
+        axioms: pred.axioms.iter().map(|a| apply(a.clone())).collect(),
+        choose_defined: pred.choose_defined.iter().map(|c| apply(c.clone())).collect(),
+        eval_checks: pred
+            .eval_checks
+            .iter()
+            .map(|ev| EvalCheck {
+                reason: ev.reason.clone(),
+                smt: apply(ev.smt.clone()),
+                simple_smt: ev.simple_smt.as_ref().map(|s| apply(s.clone())),
+                span: ev.span,
+                uncertain_order: ev.uncertain_order,
+                map_dom_fn: ev.map_dom_fn.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn build_guarantees_prop(
+    name: &str,
+    span: Span,
+    env: SafetyParts,
+    sys: SafetyParts,
+) -> GuaranteesProp {
+    let env_inv_next: Vec<NamedPred> = env
+        .inv_preds
+        .iter()
+        .enumerate()
+        .map(|(i, p)| rename_pred_to_next(p, &[], &format!("_geinv{i}")))
+        .collect();
+    let env_inv = combine_named_preds(name, env.inv_preds.clone());
+    let mut env_init_list = env.init_preds;
+    env_init_list.extend(env.inv_preds);
+    let env_init = combine_named_preds(name, env_init_list);
+    let mut env_step_list = env.step_preds;
+    env_step_list.extend(env_inv_next);
+    let env_step = combine_named_preds(name, env_step_list);
+
+    let sys_inv_next: Vec<NamedPred> = sys
+        .inv_preds
+        .iter()
+        .enumerate()
+        .map(|(i, p)| rename_pred_to_next(p, &[], &format!("_gsinv{i}")))
+        .collect();
+    let sys_inv = combine_named_preds(name, sys.inv_preds.clone());
+    let mut sys_init_list = sys.init_preds;
+    sys_init_list.extend(sys.inv_preds);
+    let sys_init = combine_named_preds(name, sys_init_list);
+    let mut sys_step_list = sys.step_preds;
+    sys_step_list.extend(sys_inv_next);
+    let sys_step = combine_named_preds(name, sys_step_list);
+
+    GuaranteesProp {
+        name: name.to_owned(),
+        span,
+        env_init,
+        env_inv,
+        env_step,
+        sys_init,
+        sys_inv,
+        sys_step,
     }
 }
 

@@ -1,0 +1,15 @@
+fn tick(now: Int) -> Int {
+    now + 1
+}
+
+fn receive(now: Int, sent: Int) -> Int {
+    if now > sent { now + 1 } else { sent + 1 }
+}
+
+fn before<T>(left: Map<T, Int>, right: Map<T, Int>) -> Bool {
+    left.keys() == right.keys()
+    && left != right
+    && all k in left.keys() {
+        left[k] <= right[k]
+    }
+}

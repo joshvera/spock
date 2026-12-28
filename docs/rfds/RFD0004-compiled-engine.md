@@ -17,6 +17,173 @@ checks its answers against TLC's.
 A hand-compiled MCLamportMutex shows the ceiling. It finds TLC's counts in 0.157 s on one
 core and 0.030 s on eight. TLC takes 12.9 s and 3.7 s.
 
+## Experimental packed CPU tier
+
+On Linux x86-64, `SPOCK_PACKED_CPU=auto spock check specs/two_phase.spock --exact --workers 1`
+normally runs the ordinary checker until a frontier reaches 256 states or it has generated
+4,096 states. Small checks such as this three-manager example can finish on the ordinary
+path. Set the variable to `try` for an attempt immediately after initialization or to
+`require` to turn a declined attempt into a check error. Initialization may itself decide
+the result before any promotion. Unset the variable for the normal engine and result cache.
+The experimental modes bypass cache reads and writes. Standard error identifies the route
+and reports compilation and search time for each packed route.
+
+For an identity next action, auto can stream the initial states directly after the
+assumptions. Each distinct choice must appear verbatim in a different state field.
+Earlier choices can affect later domains. A trailing guard can discard combinations.
+Every new combination then produces a unique state. The ordinary VM runs Init and
+checks all types and invariants. For a large stream it can start over in native code,
+discarding the first 4,096 probe results. Each initial state has one successor, itself.
+Thus N states give 2N emissions and one level, without a visited table. An empty
+stream, error or failed check uses ordinary initialization for the exact diagnostics
+and counters. Exhausted memory stops the check.
+
+Promotion takes place once between complete BFS levels. The existing checker handles
+assumptions, initialization, initial invariants and discovery order. It keeps its prefix
+frozen, including the unexpanded frontier. A transfer is limited to 8,192 distinct states
+and requires a single exact worker with no graph checks or state limits. Packed layouts
+require an unreduced search. The ordinary block path below admits declared symmetry.
+Unsupported obligations and plans stay on the ordinary path in `auto` and `try`. An explicit
+GPU request takes precedence. All CPU routes check the declared invariants first, followed
+by additional inductive predicates in declaration order. The packed compiler passes that
+complete list to the shared lowering step.
+
+CPU and GPU use the same finite layouts and action lowering in `spock_engine::packed`.
+The CPU validator accepts a subset of safety checks with at most 63 state bits, 128 flat
+actions and bounded total expressions. It checks every write for width and canonical
+encoding. The compiler round-trips each prefix state and inserts every visited key.
+Cranelift expands up to 64 parents into a separate buffer with a checked capacity and one
+end offset per parent. Stutters count toward enabledness and generated states. For
+set-only layouts it writes one candidate per action and advances the output cursor
+only when the guard holds. Disabled candidates are overwritten or discarded. Every
+expression is total, including the population count for set cardinality. Before action
+i, at most i slots have been consumed, so even the last disabled store fits.
+
+The search compares complete keys in an open-addressed table. At a resize, if one bit
+per possible key fits in the planned slot allocation, the queue repopulates an exact
+bitmap instead. A bitmap index is the full packed state. Both representations keep the
+same ordered BFS queue. Growth checks the budget while the old allocation is still live.
+
+A deadlock or an invariant failure normally resumes ordinary search from the frozen
+frontier for the authoritative result, counters and shortest trace. An ordinary success
+after a packed failure is an engine error. Budget exhaustion stops the check.
+
+For set-only states with ordered choices, a failed invariant can avoid repeating BFS.
+Both engines enumerate alternatives in source order and dynamic enum sets in constructor
+order. The validator accepts set fields and differences over nullary variants, as well as
+explicit type domains of atoms or nullary variants.
+Direct set literals can be unrolled in source order instead of canonical order and keep
+full replay. RFD0028 preserves first arrivals and counts sleeping edges.
+
+For this subset, truncate generated counts at the first failing emission, including all
+earlier stutters and duplicates. Record the failing state in the distinct count and depth,
+leaving the histogram of complete levels unchanged. From that parent, scan each preceding
+level in queue order until its first edge to the path. This re-expands each earlier parent
+at most once and needs no per-state predecessor storage. Drop the packed queue and table.
+The ordinary engine reconstructs the prefix, re-executes each suffix step and checks the
+invariants to obtain the actual action, arguments and first failure. Missing edges, an
+earlier violation or a valid final state trigger full replay. VM differential tests cover
+these ordering rules and the three-manager example.
+
+### Sets of packed states
+
+In auto mode, sets and total maps can also admit an exact search over reduced ordered
+binary decision diagrams. Try and require prefer the block JIT when both are available.
+The compiler interleaves sets and maps by element position and keeps each map value
+contiguous. Enum codes must be in range. A top-level variant uses the block compiler's
+validated layout. Tag tests read only the low tag bits, while an assignment replaces
+the whole variant with a canonical constant, including any inactive bits.
+Each path denotes complete keys, with both values allowed for every bit the path skips.
+A node stores the exact number of assignments below it. Hash tables compare full nodes.
+
+The compiler splits each ground action into disjoint cases with a guard and a constant
+assignment to part of the key. Other bits pass through unchanged. Signed addition must
+be total on the entire encoded domain, and every enabled write must fit its declared
+slot, including the bias of a range. No proof assumes an invariant. A fairness declaration
+without a temporal property places no condition on a finite safety check.
+
+For each case, count the enabled parents before projecting out overwritten bits.
+The sum counts generated states, including duplicates and stutters. The union of the
+images, less every prior level, gives the next frontier. A parent outside all guards
+is a deadlock when checking deadlocks. Check all children against the invariants.
+
+On a failing level with ordered choices, walk inverse images back from both the dead
+parents and the parents of invalid children. Choose the first eligible prefix parent.
+Follow the first eligible child at each step, carrying the set reached earlier in BFS
+order. Its contributions and the failing parent's emissions up to the first problem
+give the truncated counts. Count a partial level in depth if any new state was reached,
+even before a deadlock. The ordinary engine confirms the trace, including rechecking
+that a deadlocked state has no successors. Ambiguous ordering requires replay.
+
+Compilation and search have independent bounds on expressions, cases, nodes, recursive
+work and levels. An unsuccessful proof or a complexity cutoff discards the speculative
+counts and resumes from the untouched prefix. An allocation failure or exhausted
+memory budget stops the check.
+
+### Blocks of ordinary successors
+
+When a model lacks a packed layout, auto can still use the ordinary compiled
+actions and check predicates on a compact FIFO. This path also admits declared
+symmetry. It stores the concrete first arrival and the usual least renaming as
+separate values. A dictionary assigns each complete interned word a 16-bit code.
+A hash is only a hint. A match requires equality of every code in the key.
+
+The compiler emits successors into a bounded batch in parent and action order.
+The search prefetches the corresponding table entries and processes the batch in
+order. Each emission carries its original ordinal, even when earlier duplicates
+or stutters need no insertion. An invariant failure truncates the counters there.
+A deadlock waits for all prior emissions. The ordinary engine confirms the first
+failing path after releasing the table, just as for packed states.
+
+An unrepresentable word, large fanout, evaluation error or failed confirmation
+returns to ordinary BFS at the parked frontier. Its counters exclude the discarded
+work. Memory exhaustion stops the search. The Linux memory checks reread the
+current process and host usage from open procfs descriptors, with the ordinary
+snapshot as a fallback.
+
+### Reusing exact inputs
+
+With a declared symmetry that only moves whole slots, the compact queue can
+choose a key using the fixed order of dictionary codes. Every permutation
+uses the same dictionary. The minimum may differ from the ordinary key, but
+equality of keys still means membership in the same orbit. Transfer the
+whole prefix into that order and expand the first concrete arrival. A view
+or a renaming inside a value cannot use this shortcut.
+
+A successful invariant can serve a later child with exactly the same values
+for all fields the predicate reads. Record every slot of every such field
+from the concrete state. A shared bit in the compiler's read mask includes
+all fields using that bit. Compare the entire input after a hash hit. Each
+predicate has its own bounded table. Type checks still come first, followed
+by the invariants in their original order. A failure or error never enters
+the table. The ordinary checker confirms any counterexample.
+
+### Counting complete orbits
+
+Some models use a sequence of interchangeable values without declaring a
+symmetry. In auto mode the compiler can check a restricted case by renaming
+the constructors of a single variant with two to four nullary constructors.
+It checks the whole program, including actions, helpers and invariants. A
+literal may only occur in a set listing the whole type. Ordering a value of
+the type or picking one by iteration disqualifies the model. A universal
+check over it may short-circuit only in a position where success implies
+every element was checked, or the whole check was skipped for all renamings.
+
+Unlike a declared symmetry (RFD0007), this changes neither count. The
+initial state must be fixed by every permutation. Each completed level is
+closed under the same permutations. The first concrete parent in an orbit
+reaches every successor orbit reachable from any member, with the same
+multiplicities. Expand it once. Count both discoveries and emissions with
+the appropriate orbit size, the number of permutations divided by the
+number that fix the state. Keep the actual first arrival and its action
+ordinal. For a partial last level, recover the concrete prefixes by tracking
+which permutations of earlier parents were visited and replaying the chosen
+ancestor in source order. Confirm the first failure in the ordinary engine.
+
+If the proof, prefix, representation or recovery fails, discard the
+provisional counts and resume a concrete search. The same memory budget
+applies to the table, renamings and recovery.
+
 ## Motivation
 
 Leo set the direction on 2026-11-28: "we want spock to be stupid fast -- like i'm talking
@@ -178,7 +345,7 @@ Leaving out MCPaxos, whose 25 states leave only the start of each command:
 - **RFD0001's meaning, exactly**, including its errors and where they are reported.
 - **TLC's answers** on the ports in `specs/`, by RFD0003's parity rule, checked by the
   oracle.
-- **Deterministic reports.** A report depends only on the program and on the options that
+- **Deterministic reports.** Apart from resource stops, a report depends only on the program and on the options that
   change the answer, such as `--max-distinct`. It never depends on the number of workers
   or on scheduling, traces included. The cache (RFD0002) relies on it, and a report that
   changes between runs can't be trusted.
@@ -366,6 +533,11 @@ gets its slots from its declared type (`layout`):
   a new one.
 - **One slot** for any other field, holding the field's value.
 
+For a dynamic tuple key, native code can also index the interned words
+directly when the actual keys form a strictly increasing arithmetic
+progression. Check its bounds and exact divisibility before using the slot.
+Other keys and nonuniform layouts use the component lookup.
+
 Code that uses such a map whole, such as `self.m.len()`, a comparison or an argument, builds
 it from the slots. Only the state's own fields are laid out. A value anywhere else, in a
 register or inside another value, is a word as in slice 3. So a map has one word wherever it
@@ -394,6 +566,16 @@ outside its range type is an error at its declaration, before anything runs.
 runtime check in machine code and in the VM's loop. A negative value stops evaluation with
 an error at the expression, which no constraint hides. A `Nat` is an `i64` word like an `Int`,
 so a sum above the signed 64-bit maximum is an overflow error, not a bound of the type.
+
+The code reads and writes whole words, but the seen set stores a state packed when that saves
+at least two words and a quarter of the state (`pack.rs`). A slot's type predicts its words:
+a boolean, an atom, a constructor, a mask for a small set, an integer of a range, or an id the
+store can give, for an interned value. The packed state holds each word's place among those
+its type predicts, in as few bits as that takes. An `Int`, a `Nat` or a `Rational` keeps its
+whole word. A type can predict wrong, since a range's field can hold an integer outside it. The
+state is then interned as one tuple, and its entry is the tuple's id, marked by the entry's
+first bit. So packing never changes which states are equal. A check of temporal or branching
+properties, a symmetry or a view stores whole words.
 
 Still to come in slice 4:
 
@@ -521,6 +703,20 @@ loop came back on those operations, for wasm, where no code may be made at run t
 (RFD0011). Machine code still runs everything wherever it can be made.
 
 ### The search
+
+The `spock check --max-seconds N` limit applies to each explicit search.
+The search starts the clock before compilation and polls it during initial
+state generation, frontier expansion and between levels. A stop returns an
+error with the state counts and depth. An incomplete graph never reaches
+the temporal checker. Passing zero stops before the first state.
+
+Timed searches use the CPU, bypass cached results and disable partial-order
+reduction so a replay cannot start another search with a fresh budget.
+The clock is cooperative. A long compilation or a single action that does
+not emit a state can overshoot the limit. It does not bound parsing, later
+temporal analysis or an automatic proof of an abstract model. For a hard
+deadline, put the process under an external supervisor. For symbolic search,
+`--timeout` sets the solver timeout per query and requires `--symbolic`.
 
 The search goes breadth first, one level at a time:
 

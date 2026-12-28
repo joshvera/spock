@@ -1,0 +1,117 @@
+// Replicated KV client over `store: any KvStore` and `rpc: any Rpc`.
+// Exercises commit-rule `match` branch folding on GPU (`FlatAction` count) and SMT BMC depth.
+
+const KEYS: Int;
+type Key = 0..KEYS;
+type Val = 0..=2;
+type Ack = | Ok | Retry | Err;
+
+trait KvStore {
+    action init() -> Self;
+    action write(self, k: Key, v: Val) -> (Self, Ack);
+    fn read(&self, k: Key) -> Val;
+    spec fn version(&self, k: Key) -> Val;
+}
+
+struct ReplicatedKv {
+    primary: Map<Key, Val>,
+    replica: Map<Key, Val>,
+    writes: 0..=3,
+}
+
+impl KvStore for ReplicatedKv {
+    action init() -> Self {
+        ReplicatedKv {
+            primary: { k -> 0 for k: Key },
+            replica: { k -> 0 for k: Key },
+            writes: 0,
+        }
+    }
+    action write(self, k: Key, v: Val) -> (Self, Ack) {
+        let nw = if self.writes < 3 { self.writes + 1 } else { 3 };
+        any {
+            (
+                Self {
+                    primary: self.primary.update(k, v),
+                    replica: self.replica.update(k, v),
+                    writes: nw,
+                },
+                Ack::Ok,
+            ),
+            (Self { ..self, writes: nw }, Ack::Retry),
+            (Self { ..self }, Ack::Err),
+        }
+    }
+    fn read(&self, k: Key) -> Val {
+        self.primary[k]
+    }
+    spec fn version(&self, k: Key) -> Val {
+        self.replica[k]
+    }
+}
+
+struct State {
+    store: any KvStore,
+    acked: Map<Key, Val>,
+    retries: 0..=3,
+    errors: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        let store = KvStore::init();
+        State {
+            store,
+            acked: { k -> 0 for k: Key },
+            retries: 0,
+            errors: 0,
+        }
+    }
+
+    action bump(self, k: Key) -> State {
+        let cur = self.store.read(k);
+        require cur < 2;
+        let (store2, ack) = self.store.write(k, cur + 1);
+        match ack {
+            Ack::Ok => Self { ..self, store: store2, acked: self.acked.update(k, cur + 1) },
+            Ack::Retry => Self {
+                ..self,
+                store: store2,
+                retries: if self.retries < 3 { self.retries + 1 } else { 3 },
+            },
+            Ack::Err => Self {
+                ..self,
+                store: store2,
+                errors: if self.errors < 3 { self.errors + 1 } else { 3 },
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any k: Key { self.bump(k) }
+    }
+
+    fn replica_matches_acked(self) -> Bool {
+        all k: Key {
+            self.store.version(k) == self.acked[k]
+        }
+    }
+}
+
+model kv_3 {
+    const KEYS = 3;
+    type KvStore = ReplicatedKv;
+    init = State::init;
+    next = State::next;
+    invariants = [State::replica_matches_acked];
+    deadlock = false;
+}
+
+model kv_4 {
+    const KEYS = 4;
+    type KvStore = ReplicatedKv;
+    init = State::init;
+    next = State::next;
+    invariants = [State::replica_matches_acked];
+    deadlock = false;
+}

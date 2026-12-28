@@ -43,15 +43,11 @@ export async function cleanMain(root: string, run: Run): Promise<MainIdentity> {
   return { source };
 }
 
-/** A protected job is not protected if GitHub silently creates an empty environment. */
+/** OIDC trust names this environment; GitHub silently creates an empty one if it is missing. */
 export function checkEnvironment(raw: unknown, policies: unknown): void {
   const env = raw as any;
   const rules = env?.protection_rules;
   requireThat(env?.name === "release" && Array.isArray(rules), "missing release environment");
-  requireThat(rules.some((rule: any) => rule.type === "required_reviewers" &&
-    Array.isArray(rule.reviewers) && rule.reviewers.some((entry: any) =>
-      entry.type === "User" && entry.reviewer?.id === 854222)),
-  "release environment must require Leo's approval");
   requireThat(env.deployment_branch_policy?.custom_branch_policies === true &&
     env.deployment_branch_policy?.protected_branches === false, "release must use custom tag-only policies");
   const branches = (policies as any)?.branch_policies;

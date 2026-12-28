@@ -2,8 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { checkVersions } from "../../.github/scripts/release/model.ts";
-import { currentVersion, ManualPromotionRequired, planVersionEdits, SITE_PROMOTION_PATHS, type VersionEdit } from "./versions.ts";
+import { NPM, NPM_DIRS, checkVersions } from "../../.github/scripts/release/model.ts";
+import { currentVersion, DOC_FIELDS, ManualPromotionRequired, planVersionEdits, SITE_PROMOTION_PATHS, type VersionEdit } from "./versions.ts";
 
 // Integration tests read the checkout, but all mutations happen in fresh fixture roots.
 const source = process.env.SPOCK_VERSION_FIXTURE_ROOT ?? resolve(import.meta.dir, "../..");
@@ -11,8 +11,9 @@ const roots: string[] = [];
 const paths = [
   "Cargo.toml", "Cargo.lock", "CITATION.cff", "README.md", "crates/spock/SKILL.md",
   "docs/migration.md", "formal/TypedTLA/README.md", "paper/README.md",
-  "crates/spock_trace/README.md", "examples/README.md", "specs/README.md", "integrations/README.md",
-  "npm/spock-cli/package.json", "npm/vitest-spock/package.json", "npm/spock-cli/README.md", "npm/vitest-spock/README.md",
+  "crates/spock_trace/README.md", "crates/tear_spock/README.md", "examples/README.md", "specs/README.md", "plugins/README.md",
+  "npm/spock-cli/package.json", "plugins/npm/vitest-spock/package.json", "plugins/npm/tear-spock/package.json",
+  "npm/spock-cli/README.md", "plugins/npm/vitest-spock/README.md", "plugins/npm/tear-spock/README.md",
   "sites/spock.leostera.dev/src/landing.ts", "sites/spock.leostera.dev/src/book/chapters/ch8.ts", ...SITE_PROMOTION_PATHS,
   ...["npm/e2e/consumer", "examples/reset-cause", "examples/write-options"].flatMap(dir => [`${dir}/package.json`, `${dir}/package-lock.json`]),
   ...readdirSync(join(source, "crates")).map(dir => `crates/${dir}/Cargo.toml`),
@@ -45,13 +46,22 @@ function normalizeCoreFixture(root: string): void {
     const parsed = Bun.TOML.parse(block) as { package: { source?: string }[] };
     return parsed.package[0]!.source === undefined ? block.replace(/^(version = ")[^"]+(".*)$/m, '$10.13.0$2') : block;
   }));
-  for (const name of ["spock-cli", "vitest-spock"]) {
-    const path = `npm/${name}/package.json`;
+  for (const name of NPM) {
+    const path = `${NPM_DIRS[name]}/package.json`;
     const pkg = JSON.parse(read(root, path));
     pkg.version = "0.13.0";
     write(root, path, JSON.stringify(pkg, null, 2) + "\n");
   }
   write(root, "CITATION.cff", read(root, "CITATION.cff").replace(/^version: "[^"]+"/m, 'version: "0.13.0"'));
+  // Live docs and site carry whatever release is current; the fixture's are pinned to 0.14.0.
+  for (const field of DOC_FIELDS) {
+    write(root, field.path, read(root, field.path).replace(field.pattern,
+      (_, before: string, __: string, after: string) => before + (field.minor ? "0.14" : "0.14.0") + after));
+  }
+  const preview = "sites/spock.leostera.dev/src/preview.ts", book = "sites/spock.leostera.dev/src/book/render.ts";
+  write(root, preview, read(root, preview).replace(/(export const EXAMPLES_VERSION = ')[^']+(';)/, "$10.14.0$2"));
+  write(root, book, read(root, book).replace(/>Spock \d+\.\d+\.0<\/a>/g, ">Spock 0.14.0</a>")
+    .replace(/\/tree\/v\d+\.\d+\.0/g, "/tree/v0.14.0"));
 }
 function replace(root: string, path: string, before: string, after: string): void {
   const text = read(root, path);
@@ -87,19 +97,20 @@ describe("coordinated release version plans", () => {
     const edits = planVersionEdits(root, "0.14.0", "2026-12-08");
     expect(snapshot(root)).toEqual(before);
     expect(edits.map(edit => edit.path).sort()).toEqual([
-      "Cargo.toml", "Cargo.lock", "CITATION.cff", "npm/spock-cli/package.json", "npm/vitest-spock/package.json",
+      "Cargo.toml", "Cargo.lock", "CITATION.cff",
+      "npm/spock-cli/package.json", "plugins/npm/vitest-spock/package.json", "plugins/npm/tear-spock/package.json",
     ].sort());
     expect(edits.every(edit => !edit.path.startsWith("/") && edit.before !== edit.after)).toBe(true);
     expect(new Set(edits.map(edit => edit.path)).size).toBe(edits.length);
   });
 
-  test("updates all 14 source-less lock packages, including unpublished oracle and wasm", () => {
+  test("updates all 17 source-less lock packages, including unpublished oracle and wasm", () => {
     const root = fixture();
     const original = Bun.TOML.parse(read(root, "Cargo.lock")) as { package: Record<string, unknown>[] };
     apply(root, planVersionEdits(root, "0.14.0", "2026-12-08"));
     const lock = Bun.TOML.parse(read(root, "Cargo.lock")) as { package: Record<string, unknown>[] };
     const workspace = lock.package.filter(pkg => pkg.source === undefined);
-    expect(workspace).toHaveLength(14);
+    expect(workspace).toHaveLength(17);
     expect(workspace.map(pkg => pkg.name)).toContain("spock_oracle");
     expect(workspace.map(pkg => pkg.name)).toContain("spock_wasm");
     expect(workspace.every(pkg => pkg.version === "0.14.0")).toBe(true);
@@ -112,7 +123,6 @@ describe("coordinated release version plans", () => {
 
   test("updates workspace and direct/aliased target-specific trace requirements, preserving unrelated dependencies", () => {
     const root = fixture();
-    replace(root, "Cargo.toml", "[workspace.dependencies]", '[workspace.dependencies]\nspock_trace = { path = "crates/spock_trace", version = "0.13" }');
     write(root, "crates/spock_engine/Cargo.toml", read(root, "crates/spock_engine/Cargo.toml") + '\n[target.\'cfg(test)\'.dev-dependencies]\ntrace_alias = { package = "spock_trace", path = "../spock_trace", version = "0.13", features = ["tracing"] }\n');
     replace(root, "crates/spock_trace/Cargo.toml", "\nversion.workspace = true", '\nversion = "0.13.0"');
     const edits = planVersionEdits(root, "0.14.0", "2026-12-08");
@@ -136,7 +146,7 @@ describe("coordinated release version plans", () => {
       .replaceAll("git clone --branch v0.14.0", "git clone --branch v0.13.0"));
     replace(root, "examples/README.md", "Use the **0.14.0 CLI and `v0.14.0` examples together**", "Use the **0.13.0 CLI and `v0.13.0` examples together**");
     const tracePaths = ["crates/spock_trace/README.md", "crates/spock/SKILL.md", "sites/spock.leostera.dev/src/onboarding.ts",
-      "sites/spock.leostera.dev/src/landing.ts", "sites/spock.leostera.dev/src/book/chapters/ch8.ts"];
+      "sites/spock.leostera.dev/src/book/chapters/ch8.ts"];
     for (const path of tracePaths) write(root, path, read(root, path).replace(/(spock_trace = (?:\{ version = )?")0\.14(".*)/g, "$10.13$2"));
     const edits = planVersionEdits(root, "0.14.0", "2026-12-08");
     expect(edits.map(edit => edit.path)).toContain("README.md");

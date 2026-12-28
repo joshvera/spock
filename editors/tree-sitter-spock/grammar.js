@@ -55,13 +55,14 @@ module.exports = grammar({
 
   word: $ => $.identifier,
 
-  // The lexer's keywords are never names (lexer.rs `keywords!`). `random`, `refines` and
-  // `via` are keywords only where the parser looks for them, and names everywhere else.
+  // The lexer's keywords are never names (lexer.rs `keywords!`). `actor`, `done`, `exists_var`,
+  // `forall_var`, `hiding`, `init`, `loop`, `random`, `receive`, `refines`, `send`, `send_all`
+  // and `via` are keywords only where the parser looks for them, and names everywhere else.
   reserved: {
     global: _ => [
       'action', 'all', 'any', 'as', 'choose', 'const', 'else', 'exists', 'false', 'fn', 'for',
-      'if', 'impl', 'in', 'let', 'match', 'model', 'require', 'self', 'spec', 'struct', 'true',
-      'type', 'use',
+      'if', 'impl', 'in', 'let', 'match', 'model', 'require', 'self', 'spec', 'struct', 'trait',
+      'true', 'type', 'use',
     ],
   },
 
@@ -96,6 +97,8 @@ module.exports = grammar({
       $.const_declaration,
       $.type_declaration,
       $.struct_declaration,
+      $.actor_declaration,
+      $.trait_declaration,
       $.impl_declaration,
       $.function_declaration,
       $.action_declaration,
@@ -174,12 +177,64 @@ module.exports = grammar({
 
     field_declaration_list: $ => seq('{', commaSep($.field_declaration), '}'),
 
-    field_declaration: $ => seq(field('name', $._field_name), ':', field('type', $._type)),
+    field_declaration: $ => seq(optional('#'), field('name', $._field_name), ':', field('type', $._type)),
 
     struct_declaration: $ => seq('struct', field('name', $._type_name), field('body', $.field_declaration_list)),
 
+    // `actor TM(TMState) { init() { .. } done(self) { .. } loop(self) { .. } }` (RFD0026).
+    actor_declaration: $ => seq(
+      'actor',
+      field('name', $._type_name),
+      '(',
+      field('state', $._type),
+      ')',
+      field('body', $.actor_body),
+    ),
+
+    actor_body: $ => seq(
+      '{',
+      repeat(choice($.actor_hook, $.actor_action_declaration, $.function_declaration)),
+      '}',
+    ),
+
+    actor_hook: $ => seq(
+      field('kind', choice('init', 'done', 'loop')),
+      '(',
+      optional($.self_parameter),
+      ')',
+      optional(seq('->', field('return_type', $._type))),
+      field('body', $.block),
+    ),
+
+    actor_action_declaration: $ => seq(
+      'action',
+      field('name', $.identifier),
+      field('parameters', $.parameters),
+      optional(seq('->', field('return_type', $._type))),
+      field('body', $.block),
+    ),
+
+    trait_declaration: $ => seq(
+      'trait',
+      field('name', $._type_name),
+      field('body', $.trait_declaration_list),
+    ),
+
+    trait_declaration_list: $ => seq('{', repeat($.trait_method_signature), '}'),
+
+    trait_method_signature: $ => seq(
+      optional('spec'),
+      choice('fn', 'action'),
+      field('name', $.identifier),
+      field('parameters', $.parameters),
+      '->',
+      field('return_type', $._type),
+      ';',
+    ),
+
     impl_declaration: $ => seq(
       'impl',
+      optional(seq(field('trait', $._type_name), 'for')),
       field('type', $._type_name),
       field('body', $.declaration_list),
     ),
@@ -250,11 +305,24 @@ module.exports = grammar({
 
     spec_entry: $ => seq('spec', '=', field('spec', $._path), ';'),
 
-    // `refines = [consensus::main via State::as_consensus];` (RFD0005). `refines` and `via`
-    // are names everywhere else.
+    // `refines = [consensus::main via State::as_consensus hiding x: T];` (RFD0005, RFD0027).
+    // `refines`, `via` and `hiding` are names everywhere else.
     refines_entry: $ => seq('refines', '=', '[', commaSep($.refinement), ']', ';'),
 
-    refinement: $ => seq(field('spec', $._path), 'via', field('map', $._path)),
+    refinement: $ => seq(
+      field('spec', $._path),
+      'via',
+      field('map', $._path),
+      optional($.hiding_clause),
+    ),
+
+    hiding_clause: $ => seq(
+      'hiding',
+      choice(
+        field('binder', $.binder),
+        seq('(', commaSep1(field('binder', $.binder)), ')'),
+      ),
+    ),
 
     // `init = State::init;`, a model's or a spec's setting.
     setting: $ => seq(field('name', $.identifier), '=', field('value', $._expression), ';'),
@@ -304,6 +372,8 @@ module.exports = grammar({
       $.self,
       $.hole,
       $.identifier,
+      alias('exists_var', $.identifier),
+      alias('forall_var', $.identifier),
       $.scoped_identifier,
       $.parenthesized_expression,
       $.tuple_expression,
@@ -373,7 +443,35 @@ module.exports = grammar({
     // `require` comes first (parser.rs `braces`).
     _expression_block: $ => prec(PREC.yield_to_block, seq('{', repeat1($._statement), field('value', $._expression), '}')),
 
-    _statement: $ => choice($.let_statement, $.require_statement, $.require_let_statement),
+    _statement: $ => choice(
+      $.let_statement,
+      $.require_statement,
+      $.require_let_statement,
+      $.send_statement,
+      $.send_all_statement,
+    ),
+
+    send_statement: $ => seq(
+      'send',
+      '(',
+      field('target', $._expression),
+      ',',
+      field('message', $._expression),
+      optional(','),
+      ')',
+      ';',
+    ),
+
+    send_all_statement: $ => seq(
+      'send_all',
+      '(',
+      field('targets', $._expression),
+      ',',
+      field('message', $._expression),
+      optional(','),
+      ')',
+      ';',
+    ),
 
     let_statement: $ => seq(
       'let',
@@ -405,12 +503,16 @@ module.exports = grammar({
       $.method_call_expression,
       $.index_expression,
       $.call_expression,
+      $.try_expression,
       $.integer_literal,
       $.fixed_width_literal,
       $.boolean_literal,
+      $.self_address_expression,
       $.self,
       $.hole,
       $.identifier,
+      alias('exists_var', $.identifier),
+      alias('forall_var', $.identifier),
       $.scoped_identifier,
       $.parenthesized_expression,
       $.tuple_expression,
@@ -424,6 +526,7 @@ module.exports = grammar({
       $.closure_expression,
       $.if_expression,
       $.match_expression,
+      $.receive_expression,
       $.quantifier_expression,
       $.any_expression,
       $.random_expression,
@@ -476,11 +579,14 @@ module.exports = grammar({
       field('operand', $._expression),
     )),
 
-    // `s.f`, `t.0`.
+    // `&self`: the current actor's own PID/address inside an `actor` block (RFD0026).
+    self_address_expression: $ => prec(PREC.unary, seq('&', $.self)),
+
+    // `s.f`, `s.#g`, `t.0`.
     field_expression: $ => prec(PREC.postfix, seq(
       field('value', $._expression),
       '.',
-      field('field', choice($._field_name, $.integer_literal)),
+      field('field', choice(seq(optional('#'), $._field_name), $.integer_literal)),
     )),
 
     // `s.len()`, `self.read(p)` (parser.rs `postfix_step`).
@@ -501,6 +607,11 @@ module.exports = grammar({
     call_expression: $ => prec(PREC.postfix, seq(
       field('function', $._expression),
       field('arguments', $.arguments),
+    )),
+
+    try_expression: $ => prec(PREC.postfix, seq(
+      field('value', $._expression),
+      '?',
     )),
 
     arguments: $ => seq('(', commaSep(choice($._expression, $.named_argument)), ')'),
@@ -567,6 +678,7 @@ module.exports = grammar({
     base_field_initializer: $ => seq('..', $._expression),
 
     field_initializer: $ => seq(
+      optional('#'),
       field('field', $._field_name),
       optional(seq(':', field('value', $._expression))),
     ),
@@ -613,16 +725,71 @@ module.exports = grammar({
 
     last_match_arm: $ => seq(field('pattern', $._pattern), '=>', field('value', $._expression)),
 
+    // `receive { Prepared(rm: RM) if guard => body, .. }` (RFD0026).
+    receive_expression: $ => seq(
+      'receive',
+      field('body', $.receive_block),
+    ),
+
+    receive_block: $ => seq(
+      '{',
+      repeat($.receive_arm),
+      optional(alias($.last_receive_arm, $.receive_arm)),
+      '}',
+    ),
+
+    receive_arm: $ => seq(
+      field('name', $.identifier),
+      optional(field('parameters', $.receive_parameters)),
+      optional(seq('if', field('guard', $._expression))),
+      '=>',
+      choice(
+        seq(field('value', $.block), optional(',')),
+        seq(field('value', $._expression), ','),
+      ),
+    ),
+
+    last_receive_arm: $ => seq(
+      field('name', $.identifier),
+      optional(field('parameters', $.receive_parameters)),
+      optional(seq('if', field('guard', $._expression))),
+      '=>',
+      field('value', $._expression),
+    ),
+
+    receive_parameters: $ => seq('(', commaSep($.receive_parameter), ')'),
+
+    receive_parameter: $ => seq(
+      field('name', $.identifier),
+      optional(seq(':', field('type', $._type))),
+    ),
+
     // After `=>` and in `any`, braces start a block.
     _branch: $ => choice($.block, $._expression),
 
-    // `all x in S { .. }`, `exists p: Proc { .. }`, `choose v in S { .. }` (RFD0019).
+    // `all x in S { .. }`, `exists p: Proc { .. }`, `choose v in S { .. }` (RFD0019),
+    // `exists_var x: T { .. }`, `forall_var x: T { .. }` (RFD0027).
+    // `exists_var` and `forall_var` are names everywhere else.
     quantifier_expression: $ => seq(
       choice(
         seq(field('quantifier', choice('all', 'exists')), $._binders),
+        seq(field('quantifier', choice('exists_var', 'forall_var')), $._temporal_binders),
         seq(field('quantifier', 'choose'), field('binder', $.binder)),
       ),
       field('body', $.block),
+    ),
+
+    _temporal_binders: $ => seq(
+      field('binder', alias($.temporal_binder, $.binder)),
+      repeat(seq(',', field('binder', alias($.temporal_binder, $.binder)))),
+    ),
+
+    temporal_binder: $ => seq(
+      field('pattern', $.identifier),
+      choice(
+        seq('in', field('domain', $._expression)),
+        seq(':', field('type', $._type)),
+      ),
     ),
 
     // `any { a, b }`, `any p: Proc { a(p), b(p) }` or `any p: Proc { require ..; step }`.

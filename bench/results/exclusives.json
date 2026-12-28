@@ -1,0 +1,647 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-23T14:58:59.136Z",
+  "spockVersion": "spock 0.19.0",
+  "spockBin": "/Users/leostera/.cache/spock/spock-01407e5",
+  "tlcVersion": "2026.12.12.194819 (rev: 3ebc60c)",
+  "repeats": 5,
+  "machine": {
+    "os": "darwin",
+    "release": "27.3.0",
+    "arch": "arm64",
+    "cpu": "Apple M4 Pro",
+    "cpus": 12,
+    "ramBytes": 51539607552
+  },
+  "benchmarks": [
+    {
+      "id": "guarantees_safety",
+      "title": "Assume-Guarantee Safety Handshake (-+->)",
+      "category": "assume-guarantee",
+      "operator": "guarantees(E, M) / -+->",
+      "rfd": "RFD0027",
+      "description": "Abadi-Lamport circular mutual assume-guarantee on a credit-based request/response flow-control handshake; verified via both explicit-state check and inductive SMT prove.",
+      "specPath": "bench/exclusives/specs/guarantees_safety.spock",
+      "model": "handshake_ag",
+      "check": {
+        "verdict": "ok",
+        "passed": true,
+        "distinct": 128,
+        "generated": 353,
+        "depth": 36,
+        "unchecked": [],
+        "medianMs": 8.772,
+        "minMs": 7.952,
+        "maxMs": 8.985,
+        "samplesMs": [
+          8.969,
+          8.287,
+          8.772,
+          8.985,
+          7.952
+        ]
+      },
+      "prove": {
+        "verdict": "proved",
+        "obligations": 52,
+        "proved": 52,
+        "failed": 0,
+        "unknown": 0,
+        "unchecked": [
+          "client_guarantees_server",
+          "server_guarantees_client"
+        ],
+        "medianMs": 12.992,
+        "minMs": 12.362,
+        "maxMs": 14.079,
+        "samplesMs": [
+          12.99,
+          13.329,
+          14.079,
+          12.992,
+          12.362
+        ]
+      },
+      "tlcEmpirical": {
+        "tested": true,
+        "status": "rejected",
+        "tlaPath": "bench/exclusives/tla/GuaranteesSafety.tla",
+        "cfgPath": "bench/exclusives/tla/GuaranteesSafety.cfg",
+        "tlcVersion": "2026.12.12.194819 (rev: 3ebc60c)",
+        "exitCode": 255,
+        "error": "Error: TLC cannot handle the temporal formula line 63, col 27 to line 63, col 60 of module GuaranteesSafety",
+        "wallMs": 353.394
+      },
+      "support": {
+        "spock": {
+          "supported": true,
+          "status": "supported",
+          "note": "Explicit-state check + inductive SMT prove (RFD0027)"
+        },
+        "tlc": {
+          "supported": false,
+          "status": "rejected",
+          "note": "Valid TLA+ syntax (-+->), empirically rejected by TLC"
+        },
+        "apalache": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "Does not support -+-> temporal assume-guarantee"
+        },
+        "quint": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No -+-> assume-guarantee temporal operator"
+        },
+        "warpspec": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "Safety/invariants only; no -+-> operator"
+        },
+        "everystate": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "Does not support -+-> assume-guarantee"
+        }
+      }
+    },
+    {
+      "id": "guarantees_ltl",
+      "title": "General LTL Assume-Guarantee (-+-> with ~> / <>)",
+      "category": "assume-guarantee",
+      "operator": "guarantees(F, G) with leads_to & eventually",
+      "rfd": "RFD0027",
+      "description": "General LTL assume-guarantee over a multi-stage reliable RPC pipeline with retries, checked via safety-closure NFA->DFA powerset construction alongside F ==> G.",
+      "specPath": "bench/exclusives/specs/guarantees_ltl.spock",
+      "model": "rpc_pipeline_ltl_ag",
+      "check": {
+        "verdict": "ok",
+        "passed": true,
+        "distinct": 52,
+        "generated": 61,
+        "depth": 22,
+        "unchecked": [],
+        "medianMs": 9.216,
+        "minMs": 8.931,
+        "maxMs": 9.479,
+        "samplesMs": [
+          9.479,
+          9.426,
+          9.216,
+          8.931,
+          9.036
+        ]
+      },
+      "tlcEmpirical": {
+        "tested": true,
+        "status": "rejected",
+        "tlaPath": "bench/exclusives/tla/GuaranteesLtl.tla",
+        "cfgPath": "bench/exclusives/tla/GuaranteesLtl.cfg",
+        "tlcVersion": "2026.12.12.194819 (rev: 3ebc60c)",
+        "exitCode": 255,
+        "error": "Error: TLC cannot handle the temporal formula line 70, col 18 to line 70, col 35 of module GuaranteesLtl",
+        "wallMs": 278.453
+      },
+      "support": {
+        "spock": {
+          "supported": true,
+          "status": "supported",
+          "note": "Safety-closure NFA->DFA + full LTL contract (RFD0027)"
+        },
+        "tlc": {
+          "supported": false,
+          "status": "rejected",
+          "note": "Valid TLA+ syntax (-+->), empirically rejected by TLC"
+        },
+        "apalache": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "No -+-> or general LTL liveness model checking"
+        },
+        "quint": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No -+-> or general LTL assume-guarantee"
+        },
+        "warpspec": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "No -+-> or LTL liveness checking"
+        },
+        "everystate": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "Does not support -+-> assume-guarantee"
+        }
+      }
+    },
+    {
+      "id": "exists_var_prophecy",
+      "title": "Prophecy-Variable Refinement (\\EE)",
+      "category": "temporal-quantifiers",
+      "operator": "exists_var / refines ... hiding / \\EE",
+      "rfd": "RFD0027",
+      "description": "Multi-round consensus ballot commit refining an abstract prophecy spec via Lamport \\EE; verified by Phase 1 belief-set + Konig Lemma (check) and bounded SMT belief-set (--symbolic).",
+      "specPath": "bench/exclusives/specs/exists_var_prophecy.spock",
+      "model": "ballot_prophecy",
+      "check": {
+        "verdict": "ok",
+        "passed": true,
+        "distinct": 51,
+        "generated": 116,
+        "depth": 9,
+        "unchecked": [],
+        "medianMs": 8.464,
+        "minMs": 8.264,
+        "maxMs": 8.761,
+        "samplesMs": [
+          8.761,
+          8.699,
+          8.464,
+          8.264,
+          8.398
+        ]
+      },
+      "symbolic": {
+        "verdict": "ok",
+        "depthChecked": 6,
+        "unchecked": [
+          "prophecy_agreement",
+          "refines abs_consensus via State::as_abs hiding winner"
+        ],
+        "medianMs": 50.298,
+        "minMs": 49.938,
+        "maxMs": 52.587,
+        "samplesMs": [
+          52.587,
+          49.938,
+          50.166,
+          50.298,
+          50.771
+        ]
+      },
+      "tlcEmpirical": {
+        "tested": true,
+        "status": "rejected",
+        "tlaPath": "bench/exclusives/tla/ExistsVarProphecy.tla",
+        "cfgPath": "bench/exclusives/tla/ExistsVarProphecy.cfg",
+        "tlcVersion": "2026.12.12.194819 (rev: 3ebc60c)",
+        "exitCode": 255,
+        "error": "Error: TLC cannot handle the temporal formula line 49, col 5 to line 54, col 34 of module ExistsVarProphecy",
+        "wallMs": 284.541
+      },
+      "support": {
+        "spock": {
+          "supported": true,
+          "status": "supported",
+          "note": "Phase 1 belief-set + Konig Lemma (check) & bounded SMT (--symbolic)"
+        },
+        "tlc": {
+          "supported": false,
+          "status": "rejected",
+          "note": "Valid TLA+ syntax (\\EE), empirically rejected by TLC"
+        },
+        "apalache": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "Does not support temporal existential quantification (\\EE)"
+        },
+        "quint": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No temporal \\EE / prophecy-variable hiding operator"
+        },
+        "warpspec": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "Does not support \\EE temporal hiding"
+        },
+        "everystate": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "Does not support \\EE temporal hiding"
+        }
+      }
+    },
+    {
+      "id": "exists_var_hiding_liveness",
+      "title": "Fair Hiding Refinement & \\EE Recurrence",
+      "category": "temporal-quantifiers",
+      "operator": "refines ... hiding (abstract WF) + exists_var []<>",
+      "rfd": "RFD0027",
+      "description": "Fair ticket service refining an abstract fair specification with hidden slot and non-weak \\EE recurrence; verified by Phase 2 NBA projection + Miyano-Hayashi & KV rank complementation.",
+      "specPath": "bench/exclusives/specs/exists_var_hiding_liveness.spock",
+      "model": "fair_hiding_refinement",
+      "check": {
+        "verdict": "ok",
+        "passed": true,
+        "distinct": 21,
+        "generated": 30,
+        "depth": 7,
+        "unchecked": [],
+        "medianMs": 16.076,
+        "minMs": 15.728,
+        "maxMs": 17.529,
+        "samplesMs": [
+          17.529,
+          16.076,
+          16.12,
+          15.739,
+          15.728
+        ]
+      },
+      "tlcEmpirical": {
+        "tested": true,
+        "status": "rejected",
+        "tlaPath": "bench/exclusives/tla/ExistsVarHidingLiveness.tla",
+        "cfgPath": "bench/exclusives/tla/ExistsVarHidingLiveness.cfg",
+        "tlcVersion": "2026.12.12.194819 (rev: 3ebc60c)",
+        "exitCode": 255,
+        "error": "Error: TLC cannot handle the temporal formula line 55, col 5 to line 63, col 82 of module ExistsVarHidingLiveness",
+        "wallMs": 281.938
+      },
+      "support": {
+        "spock": {
+          "supported": true,
+          "status": "supported",
+          "note": "Phase 2 NBA projection + Miyano-Hayashi / KV rank complementation"
+        },
+        "tlc": {
+          "supported": false,
+          "status": "rejected",
+          "note": "Valid TLA+ syntax (\\EE + WF), empirically rejected by TLC"
+        },
+        "apalache": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "No \\EE temporal hiding or Buchi complementation"
+        },
+        "quint": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No \\EE temporal hiding or fair refinement checking"
+        },
+        "warpspec": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "No \\EE hiding or liveness checking"
+        },
+        "everystate": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "No \\EE hiding or NBA projection complementation"
+        }
+      }
+    },
+    {
+      "id": "forall_var_liveness",
+      "title": "Universal Hidden-Variable Liveness (\\AA)",
+      "category": "temporal-quantifiers",
+      "operator": "forall_var / \\AA",
+      "rfd": "RFD0027",
+      "description": "Fair 4-node round-robin token arbiter verified under universal hidden-variable quantification (\\AA) via S x T product graph with adversarial hidden stutter transitions & fairness.",
+      "specPath": "bench/exclusives/specs/forall_var_liveness.spock",
+      "model": "token_ring_forall_liveness",
+      "check": {
+        "verdict": "ok",
+        "passed": true,
+        "distinct": 32,
+        "generated": 33,
+        "depth": 32,
+        "unchecked": [],
+        "medianMs": 8.442,
+        "minMs": 7.89,
+        "maxMs": 8.904,
+        "samplesMs": [
+          8.094,
+          8.461,
+          7.89,
+          8.904,
+          8.442
+        ]
+      },
+      "tlcEmpirical": {
+        "tested": true,
+        "status": "rejected",
+        "tlaPath": "bench/exclusives/tla/ForallVarLiveness.tla",
+        "cfgPath": "bench/exclusives/tla/ForallVarLiveness.cfg",
+        "tlcVersion": "2026.12.12.194819 (rev: 3ebc60c)",
+        "exitCode": 255,
+        "error": "Error: TLC cannot handle the temporal formula line 33, col 5 to line 34, col 76 of module ForallVarLiveness",
+        "wallMs": 272.901
+      },
+      "support": {
+        "spock": {
+          "supported": true,
+          "status": "supported",
+          "note": "S x T product graph with adversarial hidden stutters & fairness"
+        },
+        "tlc": {
+          "supported": false,
+          "status": "rejected",
+          "note": "Valid TLA+ syntax (\\AA), empirically rejected by TLC"
+        },
+        "apalache": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "Does not support temporal universal quantification (\\AA)"
+        },
+        "quint": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No temporal \\AA quantifier"
+        },
+        "warpspec": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "Does not support \\AA or liveness checking"
+        },
+        "everystate": {
+          "supported": false,
+          "status": "unsupported",
+          "note": "Does not support \\AA temporal quantification"
+        }
+      }
+    },
+    {
+      "id": "actors_request_reply",
+      "title": "First-Class Typed Actors & Bounded Mailboxes",
+      "category": "actors",
+      "operator": "actor / send / receive / mailbox Cap(3)",
+      "rfd": "RFD0026",
+      "description": "Multi-hop Client -> Router -> Worker -> Client request/reply actor cluster with structural message typing, bounded FIFO mailboxes, safety invariants, deadlock freedom, and liveness.",
+      "specPath": "bench/exclusives/specs/actors_request_reply.spock",
+      "model": "request_reply_actors",
+      "check": {
+        "verdict": "ok",
+        "passed": true,
+        "distinct": 141,
+        "generated": 221,
+        "depth": 21,
+        "unchecked": [],
+        "medianMs": 9.709,
+        "minMs": 9.682,
+        "maxMs": 9.994,
+        "samplesMs": [
+          9.709,
+          9.994,
+          9.682,
+          9.687,
+          9.937
+        ]
+      },
+      "support": {
+        "spock": {
+          "supported": true,
+          "status": "supported",
+          "note": "Native typed actors, configurable mailboxes, safety + deadlock + liveness"
+        },
+        "tlc": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No first-class typed actors or built-in mailbox semantics"
+        },
+        "apalache": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No first-class typed actors or built-in mailbox semantics"
+        },
+        "quint": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No first-class typed actors or built-in mailbox semantics"
+        },
+        "warpspec": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No first-class typed actors or built-in mailbox semantics"
+        },
+        "everystate": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No first-class typed actors or built-in mailbox semantics"
+        }
+      }
+    },
+    {
+      "id": "past_time_monitor",
+      "title": "Past-Time LTL Protocol Monitor",
+      "category": "past-ltl",
+      "operator": "once / since / historically / weak_previously",
+      "rfd": "RFD0012",
+      "description": "Distributed fencing-token lease protocol checked directly with past-time LTL monitors (write requires prior lease grant, commit held continuously since grant, historically exclusive).",
+      "specPath": "bench/exclusives/specs/past_time_monitor.spock",
+      "model": "lease_past_monitor",
+      "check": {
+        "verdict": "ok",
+        "passed": true,
+        "distinct": 70,
+        "generated": 218,
+        "depth": 10,
+        "unchecked": [],
+        "medianMs": 7.858,
+        "minMs": 7.775,
+        "maxMs": 8.109,
+        "samplesMs": [
+          7.775,
+          8.109,
+          7.858,
+          7.812,
+          7.894
+        ]
+      },
+      "support": {
+        "spock": {
+          "supported": true,
+          "status": "supported",
+          "note": "Native past-time LTL without manual ghost/history state (RFD0012)"
+        },
+        "tlc": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "TLA+ has no past-time LTL operators (once/since/historically)"
+        },
+        "apalache": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No past-time LTL operators"
+        },
+        "quint": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No past-time LTL operators"
+        },
+        "warpspec": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No past-time LTL operators"
+        },
+        "everystate": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No past-time LTL operators"
+        }
+      }
+    },
+    {
+      "id": "ctl_branching_within",
+      "title": "CTL Branching-Time & Bounded Reachability",
+      "category": "branching-ctl",
+      "operator": "possibly / inevitably / within(k)",
+      "rfd": "RFD0012",
+      "description": "Fault-tolerant distributed Saga coordinator checking branching reversibility (inexpressible in LTL) plus step-bounded existential and universal SLA reachability.",
+      "specPath": "bench/exclusives/specs/ctl_branching_within.spock",
+      "model": "saga_ctl_bounds",
+      "check": {
+        "verdict": "ok",
+        "passed": true,
+        "distinct": 42,
+        "generated": 74,
+        "depth": 11,
+        "unchecked": [],
+        "medianMs": 7.64,
+        "minMs": 7.352,
+        "maxMs": 7.915,
+        "samplesMs": [
+          7.705,
+          7.915,
+          7.509,
+          7.64,
+          7.352
+        ]
+      },
+      "support": {
+        "spock": {
+          "supported": true,
+          "status": "supported",
+          "note": "Native CTL branching + step-bounded within(k) with witnesses (RFD0012)"
+        },
+        "tlc": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "Linear-time TLA only; CTL branching (AGEF) & within(k) inexpressible"
+        },
+        "apalache": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No CTL branching-time operators"
+        },
+        "quint": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No CTL branching-time or within(k) operators"
+        },
+        "warpspec": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No CTL branching-time or within(k) operators"
+        },
+        "everystate": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "Linear-time TLA only; no CTL branching or within(k)"
+        }
+      }
+    },
+    {
+      "id": "probabilistic_almost_surely",
+      "title": "Qualitative MDP Probability (almost_surely)",
+      "category": "probabilistic",
+      "operator": "random(...) + almost_surely / positively_all",
+      "rfd": "RFD0012",
+      "description": "Three-node randomized contention-resolution MDP combining adversarial scheduler nondeterminism (`any`) with fair coin flips (`random`), verifying probability-1 termination.",
+      "specPath": "bench/exclusives/specs/probabilistic_almost_surely.spock",
+      "model": "randomized_backoff",
+      "check": {
+        "verdict": "ok",
+        "passed": true,
+        "distinct": 24,
+        "generated": 76,
+        "depth": 6,
+        "unchecked": [],
+        "medianMs": 7.445,
+        "minMs": 7.276,
+        "maxMs": 7.765,
+        "samplesMs": [
+          7.421,
+          7.445,
+          7.276,
+          7.76,
+          7.765
+        ]
+      },
+      "support": {
+        "spock": {
+          "supported": true,
+          "status": "supported",
+          "note": "Native MDP qualitative probability (random + almost_surely) (RFD0012)"
+        },
+        "tlc": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No probabilistic transitions or MDP almost_surely verification"
+        },
+        "apalache": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No probabilistic transitions or MDP almost_surely verification"
+        },
+        "quint": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "Simulation only; no exhaustive MDP almost_surely verification"
+        },
+        "warpspec": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No probabilistic transitions or MDP almost_surely verification"
+        },
+        "everystate": {
+          "supported": false,
+          "status": "no_syntax",
+          "note": "No probabilistic transitions or MDP almost_surely verification"
+        }
+      }
+    }
+  ]
+}

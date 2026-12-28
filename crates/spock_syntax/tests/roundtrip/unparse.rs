@@ -122,19 +122,27 @@ fn item(i: &Item) -> R {
             };
             format!("const {}: {}{};", c.name.text, type_expr(&c.ty)?, value)
         }
-        Item::Type(t) => match &t.def {
-            TypeDef::Atoms => format!("type {};", t.name.text),
-            TypeDef::Variant(ctors) => {
-                if ctors.is_empty() {
-                    return no("a variant type without constructors");
-                }
-                // The leading `|` makes even one constructor without a payload a variant.
-                let ctors = join(ctors, " ", |c| Ok(format!("| {}", ctor(c)?)))?;
-                format!("type {} = {};", t.name.text, ctors)
+        Item::Type(t) => {
+            if !t.type_params.is_empty() || t.where_clause.is_some() {
+                return no("generic or refined type declaration");
             }
-            TypeDef::Alias(ty) => format!("type {} = {};", t.name.text, type_expr(ty)?),
-        },
+            match &t.def {
+                TypeDef::Atoms => format!("type {};", t.name.text),
+                TypeDef::Variant(ctors) => {
+                    if ctors.is_empty() {
+                        return no("a variant type without constructors");
+                    }
+                    // The leading `|` makes even one constructor without a payload a variant.
+                    let ctors = join(ctors, " ", |c| Ok(format!("| {}", ctor(c)?)))?;
+                    format!("type {} = {};", t.name.text, ctors)
+                }
+                TypeDef::Alias(ty) => format!("type {} = {};", t.name.text, type_expr(ty)?),
+            }
+        }
         Item::Struct(s) => {
+            if !s.type_params.is_empty() || s.where_clause.is_some() {
+                return no("generic or refined struct");
+            }
             let mut fields = s.fields.iter().map(field_decl).collect::<Result<Vec<_>, _>>()?;
             for d in &s.derived {
                 if d.kind != FnKind::Fn
@@ -154,7 +162,13 @@ fn item(i: &Item) -> R {
             format!("struct {} {{ {} }}", s.name.text, fields.join(", "))
         }
         Item::Impl(i) => {
+            if !i.type_params.is_empty() || i.trait_path.is_some() || !i.ty_args.is_empty() {
+                return no("generic or trait impl");
+            }
             format!("impl {} {{\n{}\n}}", i.ty.text, join(&i.items, "\n", fn_item)?)
+        }
+        Item::Trait(_) | Item::Actor(_) | Item::Test(_) => {
+            return no("trait, actor, or test item");
         }
         Item::Fn(f) => fn_item(f)?,
         Item::Spec(s) => {
@@ -199,6 +213,7 @@ fn model_entry(e: &ModelEntry) -> R {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        ModelEntry::Type { .. } => return no("model type binding"),
     })
 }
 
@@ -211,6 +226,9 @@ fn ctor(c: &CtorDecl) -> R {
 }
 
 fn field_decl(f: &FieldDecl) -> R {
+    if f.where_clause.is_some() {
+        return no("field where clause");
+    }
     Ok(format!("{}: {}", f.name.text, type_expr(&f.ty)?))
 }
 
@@ -230,6 +248,12 @@ fn param(p: &Param) -> R {
 }
 
 fn fn_item(f: &FnItem) -> R {
+    if f.is_spec
+        || !f.type_params.is_empty()
+        || matches!(f.self_param, Some(SelfParam { mode: SelfMode::Borrow, .. }))
+    {
+        return no("spec, generic, or &self fn");
+    }
     let kind = match f.kind {
         FnKind::Fn => "fn",
         FnKind::Action => "action",
@@ -242,6 +266,14 @@ fn fn_item(f: &FnItem) -> R {
         type_expr(&f.ret)?,
         block(&f.body)?
     ))
+}
+
+fn closure_param(p: &ClosureParam) -> R {
+    let pat = pattern_one(&p.pattern)?;
+    Ok(match &p.ty {
+        Some(ty) => format!("{pat}: {}", type_expr(ty)?),
+        None => pat,
+    })
 }
 
 fn type_expr(t: &TypeExpr) -> R {
@@ -260,6 +292,9 @@ fn type_expr(t: &TypeExpr) -> R {
             }
             let op = if *inclusive { "..=" } else { ".." };
             format!("{}{}{}", lo, op, expr(hi, bound)?)
+        }
+        TypeExprKind::AnyTrait(..) | TypeExprKind::Fn { .. } => {
+            return no("trait object or function type");
         }
     })
 }
@@ -308,6 +343,7 @@ fn stmt(s: &Stmt) -> R {
         Stmt::RequireLet { pattern: p, value, .. } => {
             format!("require let {} = {};", pattern(p)?, expr(value, FREE)?)
         }
+        Stmt::Send { .. } | Stmt::SendAll { .. } => return no("actor send statement"),
     })
 }
 
@@ -359,7 +395,14 @@ fn raw(e: &Expr, no_struct: bool) -> R {
         ExprKind::Bool(b) => b.to_string(),
         ExprKind::Int(n) => n.to_string(),
         ExprKind::BitVec(raw) => raw.clone(),
+        ExprKind::Float(raw) => raw.clone(),
+        ExprKind::Char(c) => format!("'{}'", c.escape_default()),
+        ExprKind::Str(s) => format!("\"{}\"", s.escape_default()),
         ExprKind::Path(p) => path(p),
+        ExprKind::GenericPath { .. }
+        | ExprKind::SelfPid
+        | ExprKind::Receive { .. }
+        | ExprKind::Try(_) => return no("generic path, actor, or try expr"),
         ExprKind::SelfValue => "self".into(),
         ExprKind::Hole => "_".into(),
         ExprKind::Tuple(xs) => match xs.len() {
@@ -386,7 +429,10 @@ fn raw(e: &Expr, no_struct: bool) -> R {
         ExprKind::MapOf { key, value, binders: bs } => {
             format!("{{{} -> {} for {}}}", expr(key, FREE)?, expr(value, FREE)?, binders(bs)?)
         }
-        ExprKind::Struct { path: p, fields, base } => {
+        ExprKind::Struct { path: p, type_args, fields, base } => {
+            if !type_args.is_empty() {
+                return no("generic struct literal");
+            }
             let mut parts = Vec::new();
             if let Some(b) = base {
                 parts.push(format!("..{}", expr(b, FREE)?));
@@ -411,7 +457,14 @@ fn raw(e: &Expr, no_struct: bool) -> R {
             format!("{}.{}({})", postfix_base(receiver)?, method.text, args(xs)?)
         }
         ExprKind::Field { base, field } => format!("{}.{}", postfix_base(base)?, field.text),
-        ExprKind::Component { base, index, .. } => format!("{}.{}", postfix_base(base)?, index),
+        ExprKind::Component { base, index, .. } => {
+            // `42.0` lexes as a float literal, not tuple component 0 of `42`.
+            let b = match &base.kind {
+                ExprKind::Int(_) => format!("({})", expr(base, FREE)?),
+                _ => postfix_base(base)?,
+            };
+            format!("{b}.{index}")
+        }
         ExprKind::Index { base, index } => {
             format!("{}[{}]", postfix_base(base)?, expr(index, FREE)?)
         }
@@ -454,6 +507,9 @@ fn raw(e: &Expr, no_struct: bool) -> R {
         }
         ExprKind::Match { scrutinee, arms } => {
             let arms = join(arms, " ", |a| {
+                if a.guard.is_some() {
+                    return no("match arm guard");
+                }
                 Ok(format!("{} => {},", pattern(&a.pattern)?, branch(&a.body)?))
             })?;
             format!("match {} {{ {} }}", expr(scrutinee, Ctx { min: 0, no_struct: true })?, arms)
@@ -479,6 +535,7 @@ fn raw(e: &Expr, no_struct: bool) -> R {
                     }
                     "sum"
                 }
+                Quant::ExistsVar | Quant::ForallVar => return no("temporal var quantifier"),
             };
             format!("{} {} {}", word, binders(bs)?, block(body)?)
         }
@@ -503,11 +560,28 @@ fn raw(e: &Expr, no_struct: bool) -> R {
             expr(set, Ctx { min: UNION, no_struct: true })?,
             block(outcome)?
         ),
-        ExprKind::Closure { params: ps, body } => {
-            // `||` is the or operator.
-            let ps = if ps.is_empty() { " ".to_string() } else { join(ps, ", ", param)? };
-            // The body ends where the closure's context does, restriction included.
-            format!("|{}| {}", ps, expr(body, Ctx { min: 0, no_struct })?)
+        ExprKind::Closure { style, params: ps, ret, body } => {
+            if ret.is_some() {
+                return no("return-typed closure");
+            }
+            match style {
+                ClosureStyle::Fn => {
+                    let ExprKind::Block(b) = &body.kind else {
+                        return no("fn-style closure without block body");
+                    };
+                    format!("fn({}) {}", join(ps, ", ", closure_param)?, block(b)?)
+                }
+                ClosureStyle::Pipe => {
+                    // `||` is the or operator.
+                    let ps = if ps.is_empty() {
+                        " ".to_string()
+                    } else {
+                        join(ps, ", ", closure_param)?
+                    };
+                    // The body ends where the closure's context does, restriction included.
+                    format!("|{}| {}", ps, expr(body, Ctx { min: 0, no_struct })?)
+                }
+            }
         }
     })
 }
@@ -535,6 +609,9 @@ fn pattern_one(p: &Pattern) -> R {
         PatternKind::Path(q) => path(q),
         PatternKind::Int(n) => n.to_string(),
         PatternKind::BitVec(raw) => raw.clone(),
+        PatternKind::Float(raw) => raw.clone(),
+        PatternKind::Char(c) => format!("'{}'", c.escape_default()),
+        PatternKind::Str(s) => format!("\"{}\"", s.escape_default()),
         PatternKind::Bool(b) => b.to_string(),
         PatternKind::Positional(q, ps) => format!("{}({})", path(q), join(ps, ", ", pattern)?),
         PatternKind::Named { path: q, fields, rest } => {

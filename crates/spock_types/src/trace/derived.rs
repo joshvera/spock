@@ -5,9 +5,9 @@
 use spock_ir::{Seen, Ty, Type, TypeDefKind, TypeId};
 use spock_syntax::{Span, ast::PathStep};
 
-use super::{At, Given, R, Reader, fields_of};
+use super::{At, Given, R, RawJson, TraceReader, fields_of};
 
-impl Reader<'_> {
+impl TraceReader<'_> {
     /// The observed type of `ty`, if it holds derived fields.
     pub(super) fn observed(&self, ty: Ty) -> Option<Ty> {
         self.program.derived.as_ref()?.observed(ty)
@@ -101,12 +101,11 @@ impl Reader<'_> {
 
     /// What the JSON value `j`, a value of type `ty`, says of the derived fields it holds: a
     /// [`Seen`] of `ty`'s observed type.
-    fn derived_json(&self, j: &serde_json::Value, ty: Ty, path: &str) -> Result<Seen, String> {
-        use serde_json::Value as J;
+    fn derived_json(&self, j: &RawJson, ty: Ty, path: &str) -> Result<Seen, String> {
         let Some(oty) = self.observed(ty) else { return Ok(Seen::Unknown) };
         let program = self.program;
         Ok(match (j, program.ty(ty), program.ty(oty)) {
-            (J::Object(object), Type::Def(id), Type::Def(oid)) => {
+            (RawJson::Object(object), Type::Def(id), Type::Def(oid)) => {
                 let (TypeDefKind::Struct(fields), TypeDefKind::Struct(ofields)) =
                     (&program.def(*id).kind, &program.def(*oid).kind)
                 else {
@@ -123,7 +122,7 @@ impl Reader<'_> {
                 }
                 Seen::Fields(parts)
             }
-            (J::Object(entries), Type::Map(k, v), _) => {
+            (RawJson::Object(entries), Type::Map(k, v), _) => {
                 let mut keys = Vec::new();
                 for (key, value) in entries {
                     let key = self.key_literal(key, *k, path)?;
@@ -132,17 +131,17 @@ impl Reader<'_> {
                 }
                 Seen::Keys(keys)
             }
-            (J::Array(pairs), Type::Map(k, v), _) => {
+            (RawJson::Array(pairs), Type::Map(k, v), _) => {
                 let mut keys = Vec::new();
                 for (i, pair) in pairs.iter().enumerate() {
-                    let J::Array(kv) = pair else { continue };
+                    let RawJson::Array(kv) = pair else { continue };
                     let [key, value] = kv.as_slice() else { continue };
                     let key = self.json_value(key, *k, &format!("{path}[{i}][0]"))?;
                     keys.push((key, self.derived_json(value, *v, &format!("{path}[{i}][1]"))?));
                 }
                 Seen::Keys(keys)
             }
-            (J::Array(items), Type::Seq(t), _) => {
+            (RawJson::Array(items), Type::Seq(t), _) => {
                 let mut out = Vec::new();
                 for (i, item) in items.iter().enumerate() {
                     out.push((i as u32, self.derived_json(item, *t, &format!("{path}[{i}]"))?));

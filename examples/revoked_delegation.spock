@@ -1,0 +1,40 @@
+// Owner 0 revoked principal 2. Can delegate 1 grant it back?
+// A structure is an initial state. Enumerate all subsets of the allowed grants.
+struct State {
+    grants: Set<(Int, Int)>,
+}
+
+impl State {
+    action direct_only() -> State {
+        any grants in {(0, 1), (1, 2), (2, 1)}.subsets() {
+            State { grants }
+        }
+    }
+
+    action all_incoming() -> State {
+        any grants in {(0, 1), (2, 1)}.subsets() {
+            State { grants }
+        }
+    }
+
+    action next(self) -> State {
+        self
+    }
+
+    fn revoked(self) -> Bool {
+        !(2 in self.grants.reachable(0))
+    }
+}
+
+model remove_direct {
+    init = State::direct_only;
+    next = State::next;
+    invariants = [State::revoked];
+    expect = invariant(State::revoked);
+}
+
+model remove_incoming {
+    init = State::all_incoming;
+    next = State::next;
+    invariants = [State::revoked];
+}

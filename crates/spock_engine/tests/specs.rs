@@ -24,7 +24,7 @@ fn check_port(file: &str, model: &str) -> Report {
         workers,
         progress: false,
         max_distinct: Some(1_000_000),
-        expected_distinct: None,
+        ..Options::default()
     };
     let one = check(&program, &options(1));
     let four = check(&program, &options(4));

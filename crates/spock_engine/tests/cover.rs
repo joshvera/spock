@@ -15,7 +15,7 @@ fn cover(program: &Program) -> (Report, Option<Coverage>) {
         workers,
         progress: false,
         max_distinct: Some(100_000),
-        expected_distinct: None,
+        ..Options::exact()
     };
     let (one, one_cov) = cover_actions(program, &options(1));
     let checked = spock_engine::check(program, &options(1));
@@ -24,6 +24,11 @@ fn cover(program: &Program) -> (Report, Option<Coverage>) {
         (one.distinct, one.generated, one.depth),
         (checked.distinct, checked.generated, checked.depth)
     );
+    let reduced = spock_engine::check(
+        program,
+        &Options { workers: 1, progress: false, max_distinct: Some(100_000), ..Options::default() },
+    );
+    assert_eq!(one.outcome, reduced.outcome);
     (one, one_cov)
 }
 
@@ -124,12 +129,8 @@ fn arguments_are_the_ones_the_step_was_named_with() {
 fn a_budget_stop_retains_reached_goals_but_never_calls_the_rest_unreachable() {
     let program = load(COUNTER, "m");
     for max in [0, 1, 2] {
-        let opts = Options {
-            workers: 1,
-            progress: false,
-            max_distinct: Some(max),
-            expected_distinct: None,
-        };
+        let opts =
+            Options { workers: 1, progress: false, max_distinct: Some(max), ..Options::default() };
         let (report, coverage) = cover_actions(&program, &opts);
         assert!(matches!(report.outcome, Outcome::Error { .. }));
         let coverage = coverage.expect("partial coverage on the explicit state limit");

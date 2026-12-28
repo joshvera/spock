@@ -144,6 +144,7 @@ fn walk_items(file: &ast::File, spans: &mut HashSet<(u32, u32)>) {
                     walk_model(entry, spans);
                 }
             }
+            Item::Test(_) => {}
             Item::Use(use_) => {
                 for given in &use_.givens {
                     if let ast::Given::Const { value, .. } = given {
@@ -155,8 +156,34 @@ fn walk_items(file: &ast::File, spans: &mut HashSet<(u32, u32)>) {
                 if let ast::TypeDef::Alias(target) = &ty.def {
                     walk_type(target, spans);
                 }
+                if let Some(clause) = &ty.where_clause {
+                    walk_expr(clause, spans);
+                }
             }
-            Item::Struct(_) => {}
+            Item::Struct(s) => {
+                for field in &s.fields {
+                    note(spans, field.name.span);
+                    if let Some(clause) = &field.where_clause {
+                        walk_expr(clause, spans);
+                    }
+                }
+                if let Some(clause) = &s.where_clause {
+                    walk_expr(clause, spans);
+                }
+            }
+            Item::Trait(_) => {}
+            Item::Actor(actor) => {
+                walk_type(&actor.state, spans);
+                for hook in [&actor.init, &actor.done, &actor.loop_body].into_iter().flatten() {
+                    if let Some(ret) = &hook.ret {
+                        walk_type(ret, spans);
+                    }
+                    walk_block(&hook.body, spans);
+                }
+                for function in &actor.methods {
+                    walk_block(&function.body, spans);
+                }
+            }
         }
     }
 }
@@ -180,6 +207,14 @@ fn walk_block(block: &ast::Block, spans: &mut HashSet<(u32, u32)>) {
             }
             Stmt::Require { cond, .. } => walk_expr(cond, spans),
             Stmt::RequireLet { value, .. } => walk_expr(value, spans),
+            Stmt::Send { target, msg, .. } => {
+                walk_expr(target, spans);
+                walk_expr(msg, spans);
+            }
+            Stmt::SendAll { targets, msg, .. } => {
+                walk_expr(targets, spans);
+                walk_expr(msg, spans);
+            }
         }
     }
     walk_expr(&block.tail, spans);
@@ -247,6 +282,9 @@ fn walk_expr(expr: &Expr, spans: &mut HashSet<(u32, u32)>) {
         ast::ExprKind::Match { scrutinee, arms } => {
             walk_expr(scrutinee, spans);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    walk_expr(guard, spans);
+                }
                 walk_expr(&arm.body, spans);
             }
         }
@@ -266,18 +304,41 @@ fn walk_expr(expr: &Expr, spans: &mut HashSet<(u32, u32)>) {
             walk_expr(set, spans);
             walk_block(outcome, spans);
         }
-        ast::ExprKind::Closure { params, body } => {
+        ast::ExprKind::Closure { params, body, .. } => {
             for param in params {
-                note(spans, param.name.span);
+                if let Some(id) = param.as_ident() {
+                    note(spans, id.span);
+                }
             }
             walk_expr(body, spans);
+        }
+        ast::ExprKind::Try(inner) => walk_expr(inner, spans),
+        ast::ExprKind::GenericPath { type_args, .. } => {
+            type_args.iter().for_each(|arg| walk_type(arg, spans));
         }
         ast::ExprKind::Bool(_)
         | ast::ExprKind::Int(_)
         | ast::ExprKind::BitVec(_)
+        | ast::ExprKind::Float(_)
+        | ast::ExprKind::Char(_)
+        | ast::ExprKind::Str(_)
         | ast::ExprKind::Path(_)
         | ast::ExprKind::SelfValue
+        | ast::ExprKind::SelfPid
         | ast::ExprKind::Hole => {}
+        ast::ExprKind::Receive { arms } => {
+            for arm in arms {
+                for p in &arm.params {
+                    if let Some(ty) = &p.ty {
+                        walk_type(ty, spans);
+                    }
+                }
+                if let Some(g) = &arm.guard {
+                    walk_expr(g, spans);
+                }
+                walk_expr(&arm.body, spans);
+            }
+        }
     }
 }
 
@@ -298,10 +359,15 @@ fn walk_binders(binders: &[ast::Binder], spans: &mut HashSet<(u32, u32)>) {
 fn walk_type(ty: &ast::TypeExpr, spans: &mut HashSet<(u32, u32)>) {
     match &ty.kind {
         ast::TypeExprKind::Path(_, args) => args.iter().for_each(|arg| walk_type(arg, spans)),
+        ast::TypeExprKind::AnyTrait(_, args) => args.iter().for_each(|arg| walk_type(arg, spans)),
         ast::TypeExprKind::Tuple(items) => items.iter().for_each(|item| walk_type(item, spans)),
         ast::TypeExprKind::Range { lo, hi, .. } => {
             walk_expr(lo, spans);
             walk_expr(hi, spans);
+        }
+        ast::TypeExprKind::Fn { params, ret } => {
+            params.iter().for_each(|p| walk_type(p, spans));
+            walk_type(ret, spans);
         }
     }
 }

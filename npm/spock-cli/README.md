@@ -14,7 +14,7 @@ No `postinstall` scripts, no `trustedDependencies`, no platform subpackages, and
 
 ## Usage
 
-This guide describes **0.14.0**. Keep the npm package, native CLI and specs at the same
+This guide describes **0.20.0**. Keep the npm package, native CLI and specs at the same
 release. See the [migration guide](../../docs/migration.md) when upgrading from 0.13.0.
 
 Run every model recursively under the project's `./spec` directory, in parallel and cached.
@@ -44,17 +44,22 @@ bun run spock check spec/counter.spock       # all models, not only a single-mod
 bun run spock check spec/counter.spock --model safe --gpu
 bun run spock prove spec/ --model safe       # applicable inductive obligations
 bun run spock check spec/counter.spock --model bug --ignore-expect --json
+bun run spock test spec/                     # run `test name { .. }` blocks (WASI DST / drive)
 bun run spock trace spec/counter.spock run.jsonl --model safe
+bun run spock lint spec/                     # lint specs for modeling bugs & state bloat
+bun run spock migrate Foo.tla Foo.cfg        # migrate TLA+ or Quint specs into .spock
 bun run spock fmt --check spec/              # formatting only; no model checking
-bun run spock generate spec/counter.spock --model safe --json
-bun run spock init                          # create spock.toml without overwriting
-bun run spock lsp                           # stdio authoring language server
-bun run spock skill                         # print coding-agent SKILL.md
+bun run spock init                           # create spock.toml without overwriting
+bun run spock daemon start                   # local daemon (warm JIT cache, OOM watchdog)
+bun run spock mcp                            # MCP server over stdio
+bun run spock lsp                            # stdio authoring language server
+bun run spock skill                          # print coding-agent SKILL.md
 ```
 
 Full reports retain expected counterexamples. `--quiet` changes presentation, not grading.
 Check/prove `--json` emits actual-report JSONL with `expected`, `expectation_matched` and
-`passed`; bare `spock` is `spock check`, and `spock test` is removed. Use `--ignore-expect`
+`passed`; bare `spock` is `spock check`, and `spock test` runs `test name { .. }` blocks
+against real code. Use `--ignore-expect`
 for raw engine exits.
 The default check/prove exits are 0/matched, 1/unexpected, 15/incomplete and 150/error.
 Unknown/unchecked work or an empty proof scope does not become a proof success. A CTI can

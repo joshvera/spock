@@ -1,0 +1,23 @@
+{
+  "date": "2026-12-17",
+  "machine": "Apple M4 Pro (12 workers, 48 GB unified memory)",
+  "corpus": "TLA+ Leaderboard Real-Specs (157/158 models from tlaplus/Examples, migrated via spock migrate)",
+  "parity": "157/158 exact TLC state-count & verdict parity",
+  "source": "https://tlaplus-leaderboard.julin.ai/real-specs/index.html",
+  "reproduce": "bun run ./bench/run_all.ts --only arena",
+  "versions": {
+    "spock": "spock 0.18.0 (5cf0e38)",
+    "ttla": "ttla 0.12.2 (9ec3dc0)",
+    "manyan": "manyan version 0.29.2 (45a600e6)"
+  },
+  "totals_s": {
+    "spock_v018_default_auto": 19.35,
+    "spock_v018_exact_auto": 19.24,
+    "ttla_012_auto": 22.21,
+    "spock_v018_exact_1w": 85.16,
+    "ttla_012_1w": 85.52,
+    "manyan_main_auto": 50.46,
+    "manyan_main_1w": 174.11
+  },
+  "notes": "Exact mode uses --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Default mode enables proved-sound COI+POR reductions. Freshly measured back-to-back on Apple M4 Pro: spock 0.18.0 (5cf0e38) vs ttla 0.12.2 (9ec3dc0) vs manyan version 0.29.2 (45a600e6)."
+}

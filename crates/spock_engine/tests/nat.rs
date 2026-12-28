@@ -11,8 +11,7 @@ fn load(source: &str) -> Program {
 }
 
 fn check_both(program: &Program) -> Report {
-    let options =
-        Options { workers: 1, progress: false, max_distinct: None, expected_distinct: None };
+    let options = Options { workers: 1, progress: false, max_distinct: None, ..Options::default() };
     let [vm, native] = BACKENDS.map(|b| check_on(program, &options, b));
     assert_eq!(vm.outcome, native.outcome);
     assert_eq!(

@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { CRATES, NPM, checkVersions, minorRequirement, object, parseVersion, requireThat, sameNames } from "../../.github/scripts/release/model.ts";
+import { CRATES, NPM, NPM_DIRS, checkVersions, minorRequirement, object, parseVersion, requireThat, sameNames } from "../../.github/scripts/release/model.ts";
 
 export interface VersionEdit {
   /** Repository-relative path; before/after are complete file contents, not fragments. */
@@ -87,10 +87,10 @@ function workspaceMembers(root: string, version: string): Member[] {
 }
 
 /** Only inline path requirements are rewritten; a new TOML layout requires catalog review. */
-function planRequirements(file: FilePlan, groups: Record<string, unknown>[], root: string, members: Member[], current: string, next: string): void {
+function planRequirements(file: FilePlan, groups: Array<{ kind: string; deps: Record<string, unknown> }>, root: string, members: Member[], current: string, next: string): void {
   const counts = new Map<string, number>();
-  for (const group of groups) {
-    for (const [alias, raw] of Object.entries(group)) {
+  for (const { kind, deps } of groups) {
+    for (const [alias, raw] of Object.entries(deps)) {
       if (typeof raw !== "object" || raw === null) {
         requireThat(!MEMBERS.includes(alias), `${file.path}: internal dependency ${alias} needs an explicit workspace/path contract`);
         continue;
@@ -105,6 +105,9 @@ function planRequirements(file: FilePlan, groups: Record<string, unknown>[], roo
       const member = members.find(candidate => candidate.name === name);
       requireThat(member && typeof dep.path === "string", `${file.path}: unknown local dependency ${alias}`);
       requireThat(resolve(root, dirname(file.path), dep.path) === resolve(root, dirname(member.path)), `${file.path}: unexpected dependency path for ${alias}`);
+      // Path-only dev-dependencies (without `version`) are stripped by Cargo on package/publish
+      // to break cyclic dev-dependency edges across workspace crates.
+      if (kind === "dev-dependencies" && dep.version === undefined) continue;
       requireThat(dep.version === minorRequirement(current), `${file.path}: wrong internal requirement for ${alias}`);
       counts.set(alias, (counts.get(alias) ?? 0) + 1);
     }
@@ -114,9 +117,9 @@ function planRequirements(file: FilePlan, groups: Record<string, unknown>[], roo
   }
 }
 
-function dependencyGroups(doc: Record<string, unknown>): Record<string, unknown>[] {
+function dependencyGroups(doc: Record<string, unknown>): Array<{ kind: string; deps: Record<string, unknown> }> {
   const targets = Object.values(object(doc.target ?? {}, "target")).map(value => object(value, "target group"));
-  return [doc, ...targets].flatMap(group => DEPENDENCY_KINDS.map(kind => object(group[kind] ?? {}, kind)));
+  return [doc, ...targets].flatMap(group => DEPENDENCY_KINDS.map(kind => ({ kind, deps: object(group[kind] ?? {}, kind) })));
 }
 
 function planCargo(root: string, current: string, next: string): FilePlan[] {
@@ -128,8 +131,8 @@ function planCargo(root: string, current: string, next: string): FilePlan[] {
   const requirements = object(workspace.dependencies, "workspace.dependencies");
   const names = new Set(members.map(member => member.name));
   for (const member of members) {
-    for (const group of dependencyGroups(member.doc)) {
-      for (const [alias, raw] of Object.entries(group)) {
+    for (const { deps } of dependencyGroups(member.doc)) {
+      for (const [alias, raw] of Object.entries(deps)) {
         if (typeof raw !== "object" || raw === null || object(raw, alias).workspace !== true) continue;
         requireThat(requirements[alias] !== undefined, `${member.path}: missing workspace dependency ${alias}`);
         if (names.has(alias)) requireThat(object(requirements[alias], alias).path !== undefined, `internal workspace dependency ${alias} has no path`);
@@ -137,7 +140,7 @@ function planCargo(root: string, current: string, next: string): FilePlan[] {
     }
   }
   changeField(rootFile, /(^\[workspace\.package\]\r?\nversion\s*=\s*")([^"]+)(")/gm, current, next);
-  planRequirements(rootFile, [requirements], root, members, current, next);
+  planRequirements(rootFile, [{ kind: "dependencies", deps: requirements }], root, members, current, next);
   const files = [rootFile];
   for (const member of members) {
     const file = new FilePlan(root, member.path);
@@ -155,7 +158,7 @@ function planCargoLock(root: string, current: string, next: string): FilePlan {
   const packages = toml(file.before, file.path).package;
   requireThat(Array.isArray(packages), "Cargo.lock: missing packages");
   const local = packages.map(raw => object(raw, "lock package")).filter(pkg => pkg.source === undefined);
-  requireThat(sameNames(local.map(pkg => String(pkg.name)), MEMBERS), "Cargo.lock: source-less inventory changed (expected all 14 workspace packages)");
+  requireThat(sameNames(local.map(pkg => String(pkg.name)), MEMBERS), `Cargo.lock: source-less inventory changed (expected all ${MEMBERS.length} workspace packages)`);
   for (const pkg of local) requireThat(pkg.version === current, `Cargo.lock: wrong workspace version for ${pkg.name}`);
   let changed = 0;
   file.after = file.before.replace(/^\[\[package\]\][\s\S]*?(?=^\[\[package\]\]|$(?![\s\S]))/gm, block => {
@@ -171,9 +174,10 @@ function planCargoLock(root: string, current: string, next: string): FilePlan {
 
 function planPackages(root: string, current: string, next: string): FilePlan[] {
   return NPM.map(name => {
-    const lockPath = `npm/${name}/package-lock.json`;
+    const dir = NPM_DIRS[name];
+    const lockPath = `${dir}/package-lock.json`;
     if (existsSync(join(root, lockPath))) throw new ManualPromotionRequired([lockPath], "new source-package lock needs an explicit version policy");
-    const file = new FilePlan(root, `npm/${name}/package.json`);
+    const file = new FilePlan(root, `${dir}/package.json`);
     const pkg = object(JSON.parse(file.before), file.path);
     requireThat(pkg.name === name && pkg.version === current, `${file.path}: source package identity/version differs`);
     changeField(file, /(^\s*"version"\s*:\s*")([^"]+)(")/gm, current, next);
@@ -216,9 +220,9 @@ function requirePinnedConsumers(root: string): void {
 }
 
 const CURRENT_GUIDES = [
-  "README.md", "crates/spock/SKILL.md", "examples/README.md", "specs/README.md", "integrations/README.md",
-  "npm/spock-cli/README.md", "npm/vitest-spock/README.md", "sites/spock.leostera.dev/src/onboarding.ts",
-  "sites/spock.leostera.dev/src/book/render.ts",
+  "README.md", "crates/spock/SKILL.md", "examples/README.md", "specs/README.md", "plugins/README.md",
+  "crates/tear_spock/README.md", "npm/spock-cli/README.md", "plugins/npm/vitest-spock/README.md", "plugins/npm/tear-spock/README.md",
+  "sites/spock.leostera.dev/src/onboarding.ts", "sites/spock.leostera.dev/src/book/render.ts",
 ];
 export const SITE_PROMOTION_PATHS = [
   "sites/spock.leostera.dev/src/preview.ts", "sites/spock.leostera.dev/src/onboarding.ts",
@@ -242,7 +246,7 @@ function requireReviewedPromotion(root: string, next: string): void {
 interface DocField { path: string; pattern: RegExp; count?: number; minor?: boolean }
 // Only these stable install/consumer fields advance automatically. Feature-introduction
 // versions, migration comparisons, paper/formal/bench evidence and pinned recipes stay put.
-const DOC_FIELDS: DocField[] = [
+export const DOC_FIELDS: DocField[] = [
   { path: "README.md", pattern: /(Install \*\*)(\d+\.\d+\.0)(\*\* and keep its examples at the same tag:)/g },
   { path: "README.md", pattern: /(cargo install --locked spock-cli --version )(\d+\.\d+\.0)()/g },
   { path: "README.md", pattern: /(# npm alternative: npm install -D spock-cli@)(\d+\.\d+\.0)()/g },
@@ -251,14 +255,17 @@ const DOC_FIELDS: DocField[] = [
   { path: "examples/README.md", pattern: /( CLI and `v)(\d+\.\d+\.0)(` examples together\*\*)/g },
   { path: "specs/README.md", pattern: /(Use the )(\d+\.\d+\.0)( CLI with the )/g },
   { path: "specs/README.md", pattern: /( CLI with the `v)(\d+\.\d+\.0)(` corpus)/g },
-  { path: "integrations/README.md", pattern: /(Use the Spock )(\d+\.\d+\.0)( CLI with these ten demos)/g },
-  { path: "integrations/README.md", pattern: /(these ten demos from `v)(\d+\.\d+\.0)(`)/g },
+  { path: "plugins/README.md", pattern: /(Use the Spock )(\d+\.\d+\.0)( CLI with these plugins)/g },
+  { path: "plugins/README.md", pattern: /(these plugins from `v)(\d+\.\d+\.0)(`)/g },
   { path: "crates/spock/SKILL.md", pattern: /(This skill targets Spock )(\d+\.\d+\.0)(\.)/g },
   { path: "npm/spock-cli/README.md", pattern: /(This guide describes \*\*)(\d+\.\d+\.0)(\*\*)/g },
-  { path: "npm/vitest-spock/README.md", pattern: /(This guide targets )(\d+\.\d+\.0)(\.)/g },
-  { path: "crates/spock_trace/README.md", pattern: /(spock_trace = \{ version = ")(\d+\.\d+)(")/g, count: 2, minor: true },
+  { path: "plugins/npm/vitest-spock/README.md", pattern: /(This guide targets )(\d+\.\d+\.0)(\.)/g },
+  { path: "plugins/npm/tear-spock/README.md", pattern: /(This guide targets )(\d+\.\d+\.0)(\.)/g },
+  { path: "crates/spock_trace/README.md", pattern: /(spock_trace = \{ version = ")(\d+\.\d+)(")/g, count: 3, minor: true },
+  { path: "crates/tear_spock/README.md", pattern: /(tear_spock = \{ version = ")(\d+\.\d+)(")/g, minor: true },
+  { path: "crates/tear_spock/README.md", pattern: /(This guide targets )(\d+\.\d+\.0)(\.)/g },
   { path: "crates/spock/SKILL.md", pattern: /(spock_trace = ")(\d+\.\d+)(")/g, minor: true },
-  ...["sites/spock.leostera.dev/src/onboarding.ts", "sites/spock.leostera.dev/src/landing.ts", "sites/spock.leostera.dev/src/book/chapters/ch8.ts"].map(path => ({
+  ...["sites/spock.leostera.dev/src/onboarding.ts", "sites/spock.leostera.dev/src/book/chapters/ch8.ts"].map(path => ({
     path, pattern: /(spock_trace = \{ version = ")(\d+\.\d+)(")/g, minor: true,
   })),
 ];

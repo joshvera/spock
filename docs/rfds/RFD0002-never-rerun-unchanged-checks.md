@@ -114,7 +114,8 @@ oxc_cache.
 | The spock build: the binary's digest (`BuildId`) | yes | yes |
 | The lowered program, with spans: every file the model was lowered from, through `use` too | yes | no |
 | The state graph: the state type, constants' values, `init`, `next`, constraints, symmetry and view, and the definitions they use, without spans | (covered by the program) | yes |
-| Parameters that change the answer: `--max-distinct` | yes | no |
+| Limits on distinct states, generated states and memory | yes | no |
+| Dead-field projection, partial-order reduction, sleep sets, rewrites and automatic symmetry | yes | yes |
 | `SPOCK_PACK=0` (the report names the seen set the search used) | yes | no |
 | Workers, output format, cache location | no | no |
 

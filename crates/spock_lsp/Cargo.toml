@@ -12,6 +12,7 @@ lsp-server = "0.10"
 lsp-types = "0.97"
 serde = { workspace = true }
 spock_ir = { workspace = true }
+spock_lint = { workspace = true }
 spock_syntax = { workspace = true }
 spock_types = { workspace = true }
 serde_json = { workspace = true }

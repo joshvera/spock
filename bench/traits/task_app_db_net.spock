@@ -1,0 +1,239 @@
+// Two-trait application: disjoint linear `db: any Db` and `net: any Net` fields.
+// Exercises SROA (nested Flaky/WalDb maps), commit-rule branch folding, COI dead fields,
+// and BFS ample-set POR across independent background `db.compact` and `net.tick` actions.
+
+const TASKS: Int;
+type Task = 0..TASKS;
+type Status = | Missing | Open | Done;
+type Ack = | Ok | Failed;
+type Sent = | Delivered | Lost;
+
+trait Db {
+    action init() -> Self;
+    action put(self, t: Task, s: Status) -> (Self, Ack);
+    action get(&self, t: Task) -> Status;
+    action bg_compact(self) -> Self;
+    spec fn stored(&self, t: Task) -> Status;
+}
+
+struct MemDb {
+    rows: Map<Task, Status>,
+    dirty: 0..=3,
+    compacts: 0..=3,
+}
+
+impl Db for MemDb {
+    action init() -> Self {
+        MemDb {
+            rows: { t -> Status::Missing for t: Task },
+            dirty: 0,
+            compacts: 0,
+        }
+    }
+    action put(self, t: Task, s: Status) -> (Self, Ack) {
+        let next_dirty = if self.dirty < 3 { self.dirty + 1 } else { 3 };
+        (Self { ..self, rows: self.rows.update(t, s), dirty: next_dirty }, Ack::Ok)
+    }
+    action get(&self, t: Task) -> Status {
+        self.rows[t]
+    }
+    action bg_compact(self) -> Self {
+        require self.dirty > 0;
+        let next_c = if self.compacts < 3 { self.compacts + 1 } else { 3 };
+        Self { ..self, dirty: self.dirty - 1, compacts: next_c }
+    }
+    spec fn stored(&self, t: Task) -> Status {
+        self.rows[t]
+    }
+}
+
+struct FlakyDb {
+    inner: MemDb,
+    calls: 0..=1,
+    failures: 0..=3,
+}
+
+impl Db for FlakyDb {
+    action init() -> Self {
+        let inner = MemDb::init();
+        FlakyDb { inner, calls: 0, failures: 0 }
+    }
+    action put(self, t: Task, s: Status) -> (Self, Ack) {
+        if self.calls == 1 {
+            let nf = if self.failures < 3 { self.failures + 1 } else { 3 };
+            (Self { ..self, calls: 0, failures: nf }, Ack::Failed)
+        } else {
+            let (inner2, ack) = self.inner.put(t, s);
+            (Self { ..self, inner: inner2, calls: 1 }, ack)
+        }
+    }
+    action get(&self, t: Task) -> Status {
+        self.inner.get(t)
+    }
+    action bg_compact(self) -> Self {
+        let inner2 = self.inner.bg_compact();
+        Self { ..self, inner: inner2 }
+    }
+    spec fn stored(&self, t: Task) -> Status {
+        self.inner.stored(t)
+    }
+}
+
+trait Net {
+    action init() -> Self;
+    action send(self, t: Task) -> (Self, Sent);
+    action recv(self) -> (Self, Task);
+    action bg_heartbeat(self) -> Self;
+    spec fn queued(&self) -> Set<Task>;
+}
+
+struct LossyNet {
+    buf: Set<Task>,
+    hb: 0..=3,
+    drops: 0..=3,
+}
+
+impl Net for LossyNet {
+    action init() -> Self {
+        LossyNet { buf: {}, hb: 0, drops: 0 }
+    }
+    action send(self, t: Task) -> (Self, Sent) {
+        let nd = if self.drops < 3 { self.drops + 1 } else { 3 };
+        any {
+            (Self { ..self, buf: self.buf | {t} }, Sent::Delivered),
+            (Self { ..self, drops: nd }, Sent::Lost),
+        }
+    }
+    action recv(self) -> (Self, Task) {
+        let t = one_of(self.buf);
+        (Self { ..self, buf: self.buf - {t} }, t)
+    }
+    action bg_heartbeat(self) -> Self {
+        require self.hb < 3;
+        Self { ..self, hb: self.hb + 1 }
+    }
+    spec fn queued(&self) -> Set<Task> {
+        self.buf
+    }
+}
+
+struct State {
+    shown: Map<Task, Status>,
+    finished: Set<Task>,
+    db: any Db,
+    net: any Net,
+}
+
+impl State {
+    action init() -> State {
+        let db = Db::init();
+        let net = Net::init();
+        State {
+            shown: { t -> Status::Missing for t: Task },
+            finished: {},
+            db,
+            net,
+        }
+    }
+
+    action open_task(self, t: Task) -> State {
+        require self.shown[t] == Status::Missing;
+        let (db2, ack) = self.db.put(t, Status::Open);
+        match ack {
+            Ack::Ok => Self { ..self, shown: self.shown.update(t, Status::Open), db: db2 },
+            Ack::Failed => Self { ..self, db: db2 },
+        }
+    }
+
+    action complete_task(self, t: Task) -> State {
+        require self.shown[t] == Status::Open;
+        let (db2, ack) = self.db.put(t, Status::Done);
+        match ack {
+            Ack::Ok => {
+                let (net2, _) = self.net.send(t);
+                Self {
+                    ..self,
+                    shown: self.shown.update(t, Status::Done),
+                    finished: self.finished | {t},
+                    db: db2,
+                    net: net2,
+                }
+            }
+            Ack::Failed => Self { ..self, db: db2 },
+        }
+    }
+
+    action deliver_notice(self) -> State {
+        let (net2, t) = self.net.recv();
+        let s = self.db.get(t);
+        Self { ..self, shown: self.shown.update(t, s), net: net2 }
+    }
+
+    action compact_db(self) -> State {
+        let db2 = self.db.bg_compact();
+        Self { ..self, db: db2 }
+    }
+
+    action net_heartbeat(self) -> State {
+        let net2 = self.net.bg_heartbeat();
+        Self { ..self, net: net2 }
+    }
+
+    action next(self) -> State {
+        any {
+            any t: Task {
+                self.open_task(t),
+                self.complete_task(t),
+            },
+            self.deliver_notice(),
+            self.compact_db(),
+            self.net_heartbeat(),
+        }
+    }
+
+    fn finished_is_done(self) -> Bool {
+        all t in self.finished {
+            self.shown[t] == Status::Done && self.db.stored(t) == Status::Done
+        }
+    }
+}
+
+model app_flaky_3 {
+    const TASKS = 3;
+    type Db = FlakyDb;
+    type Net = LossyNet;
+    init = State::init;
+    next = State::next;
+    invariants = [State::finished_is_done];
+    deadlock = false;
+}
+
+model app_mem_4 {
+    const TASKS = 4;
+    type Db = MemDb;
+    type Net = LossyNet;
+    init = State::init;
+    next = State::next;
+    invariants = [State::finished_is_done];
+    deadlock = false;
+}
+
+model app_flaky_4 {
+    const TASKS = 4;
+    type Db = FlakyDb;
+    type Net = LossyNet;
+    init = State::init;
+    next = State::next;
+    invariants = [State::finished_is_done];
+    deadlock = false;
+}
+
+model app_flaky_5 {
+    const TASKS = 5;
+    type Db = FlakyDb;
+    type Net = LossyNet;
+    init = State::init;
+    next = State::next;
+    invariants = [State::finished_is_done];
+    deadlock = false;
+}

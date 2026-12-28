@@ -1,0 +1,122 @@
+// tlaplus/Examples, FiniteMonotonic/MCDistributedReplicatedLog.cfg.
+// Values is a singleton, so a log is determined by its length. Store the
+// DropCommonPrefix view immediately after each action. Adding the same
+// prefix to all logs changes neither guard, lag nor allowed increments.
+// Thus every step lifts to concrete logs, including each fairness action.
+// Only one server grows at a time. With at least two servers a positive
+// increment can never be mistaken for a stutter after dropping the prefix.
+
+type Server;
+
+const LAG: Int = 3;
+
+type Logs = Map<Server, Int>;
+
+struct State {
+    logs: Logs,
+}
+
+fn minimum(logs: Logs) -> Int {
+    let shortest = choose i: Server {
+        all j: Server {
+            logs[i] <= logs[j]
+        }
+    };
+    logs[shortest]
+}
+
+impl State {
+    action init() -> State {
+        State { logs: {i -> 0 for i: Server} }
+    }
+
+    action append(self, i: Server, amount: Int) -> State {
+        let next_logs = self.logs.update(i, self.logs[i] + amount);
+        let common = minimum(next_logs);
+        State { logs: {j -> next_logs[j] - common for j: Server} }
+    }
+
+    action copy(self, i: Server) -> State {
+        any j: Server {
+            require self.logs[j] > self.logs[i];
+            let gap = self.logs[j] - self.logs[i];
+            any amount in (gap - 1)..=gap {
+                self.append(i, amount)
+            }
+        }
+    }
+
+    action extend(self, i: Server) -> State {
+        require all j: Server {
+            self.logs[j] <= self.logs[i]
+        };
+        // The shortest log has length zero in the stored view.
+        any amount in 0..=(LAG - self.logs[i]) {
+            self.append(i, amount)
+        }
+    }
+
+    action next(self) -> State {
+        any i: Server { self.copy(i), self.extend(i) }
+    }
+
+    fn type_ok(self) -> Bool {
+        all i: Server {
+            i in self.logs.keys() && self.logs[i] >= 0
+        }
+        && minimum(self.logs) == 0
+    }
+
+    fn bounded_lag(self) -> Bool {
+        all i: Server,
+        j: Server {
+            self.logs[i] - self.logs[j] <= LAG
+        }
+    }
+
+    fn all_extending() -> Temporal {
+        all i: Server {
+            always(
+                eventually(
+                    fn(s: State, t: State) {
+                        // Relative lengths cancel the dropped prefix. A strict
+                        // increase over another server means exactly that i grew.
+                        exists j: Server {
+                            t.logs[i] - t.logs[j] > s.logs[i] - s.logs[j]
+                        }
+                    }
+                )
+            )
+        }
+    }
+
+    fn in_sync() -> Temporal {
+        all i: Server,
+        j: Server {
+            always(eventually(fn(s: State) { s.logs[i] == s.logs[j] }))
+        }
+    }
+}
+
+model mc {
+    type Server = {n1, n2, n3};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::type_ok,
+        State::bounded_lag,
+    ];
+    fairness = [
+        all i: Server {
+            weakly_fair(fn(s: State) { s.extend(i) })
+        },
+        all i: Server {
+            weakly_fair(fn(s: State) { s.copy(i) })
+        },
+    ];
+    properties = [
+        State::all_extending,
+        State::in_sync,
+    ];
+    expect = property(State::in_sync);
+}

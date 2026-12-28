@@ -13,10 +13,10 @@ impl State {
     fn small(self) -> Bool { self.x < 5 }
     fn start(self) -> Bool { self.x != 0 }
     fn steady(self, next: State) -> Bool { next.x <= self.x + 1 }
-    fn stays_small() -> Temporal { always(|s: State| s.small()) }
-    fn moves_steadily() -> Temporal { always(|s: State, next: State| s.steady(next)) }
-    fn ends() -> Temporal { eventually(|s: State| s.x == 9) }
-    fn can_end() -> Temporal { possibly(|s: State| s.x == 9) }
+    fn stays_small() -> Temporal { always(fn(s: State) { s.small() }) }
+    fn moves_steadily() -> Temporal { always(fn(s: State, next: State) { s.steady(next) }) }
+    fn ends() -> Temporal { eventually(fn(s: State) { s.x == 9 }) }
+    fn can_end() -> Temporal { possibly(fn(s: State) { s.x == 9 }) }
 }
 model later { init = State::init; next = State::next; invariants = [State::small]; deadlock = false; }
 model initial { init = State::init; next = State::next; invariants = [State::start]; deadlock = false; }

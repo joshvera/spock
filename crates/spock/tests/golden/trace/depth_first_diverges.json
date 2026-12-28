@@ -10,7 +10,7 @@
       }
     }
   ],
-  "generated": 2,
+  "generated": 3,
   "matched": 1,
   "mode": "trace",
   "model": "checked",
@@ -47,7 +47,8 @@
           }
         }
       }
-    ]
+    ],
+    "states": 1
   },
   "search": "depth_first",
   "seconds": 0.0,

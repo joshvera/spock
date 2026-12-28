@@ -85,7 +85,11 @@ impl<'a> Mentions<'a> {
                 | ir::Type::Int
                 | ir::Type::Nat
                 | ir::Type::Range { .. }
-                | ir::Type::BitVec(_) => {}
+                | ir::Type::BitVec(_)
+                | ir::Type::Float(_)
+                | ir::Type::Rational
+                | ir::Type::Char
+                | ir::Type::String => {}
                 ir::Type::Set(t) | ir::Type::Seq(t) => todo.push(*t),
                 ir::Type::Map(k, v) => {
                     todo.push(*k);
@@ -271,6 +275,16 @@ fn temporal_roots<'a>(formula: &'a Temporal, fns: &mut Vec<FnId>, exprs: &mut Ve
                 }
             }
             Temporal::Probability(_, f) => fns.push(*f),
+            Temporal::Guarantees(p, q) => {
+                todo.push(p);
+                todo.push(q);
+            }
+            Temporal::ExistsVar { domain, body, .. } | Temporal::ForallVar { domain, body, .. } => {
+                if let Some(set) = domain.expr() {
+                    exprs.push(set);
+                }
+                todo.push(body);
+            }
         }
     }
 }

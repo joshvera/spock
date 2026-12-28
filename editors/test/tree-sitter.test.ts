@@ -9,10 +9,13 @@ const grammarDir = resolve(root, 'tree-sitter-spock');
 const grammar: unknown = JSON.parse(readFileSync(resolve(grammarDir, 'src/grammar.json'), 'utf8'));
 const highlights = readFileSync(resolve(grammarDir, 'queries/highlights.scm'), 'utf8');
 
-// Words the grammar reads only in one place, which the lexer leaves as names: `refines = [..]`
-// and `via` in a model, and `random x in S { .. }` (parser.rs `model_item`, `refinement`,
-// `primary`).
-const contextual = ['random', 'refines', 'via'];
+// Words the grammar reads only in one place, which the lexer leaves as names: `refines = [..]`,
+// `via` and `hiding` in a model, `random x in S { .. }`, `exists_var` / `forall_var` (RFD0027),
+// and actor syntax (`actor`, `init`, `done`, `loop`, `receive`, `send`, `send_all`, RFD0026).
+const contextual = [
+  'actor', 'done', 'exists_var', 'forall_var', 'hiding', 'init', 'loop', 'random', 'receive',
+  'refines', 'send', 'send_all', 'via',
+];
 // Tokens the lexer makes of two: adjacent `<` `<` and `>` `>` shift (parser.rs `infix`).
 // `//` starts a line comment, which the lexer skips.
 const composed = ['<<', '>>', '//'];

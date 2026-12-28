@@ -31,7 +31,7 @@ use spock_ir::{
     UnOp,
 };
 
-use crate::{branch, past, rt::Error};
+use crate::{branch, past, rt::Error, temporal_ext};
 
 /// A program whose model checks the safety parts of its properties.
 pub(crate) struct Lowered<'p> {
@@ -45,6 +45,7 @@ pub(crate) struct Lowered<'p> {
     pub live: Live,
     pub branch: branch::Properties<'p>,
     pub past: past::Properties,
+    pub temporal_ext: temporal_ext::Properties,
     pub probability: Vec<(&'p str, spock_ir::ProbabilityOp, FnId)>,
 }
 
@@ -149,6 +150,7 @@ impl Needs {
             Needs::Liveness if symmetry && renames => Some(Setting::Symmetry),
             Needs::Liveness | Needs::Probability => None,
             Needs::Branching if symmetry => Some(Setting::Symmetry),
+            Needs::Branching if model.view.is_some() => Some(Setting::View),
             Needs::Branching if fairness && unfair_paths => Some(Setting::Fairness),
             Needs::Branching if constraints => Some(Setting::Constraints),
             Needs::Branching => None,
@@ -163,24 +165,16 @@ impl Needs {
 
 /// `unchecked`'s [`CheckRefuses`]: `spock check` refuses the whole model for the first
 /// refusal it meets, so every property of the list is undecided then, not only the one named.
-/// It meets them in this order: past properties (`past::product::check_model`), any view
-/// (`compile`), then liveness and branching properties (the search). It names the first
-/// property of the refused kind, or for a view the first one listed.
+/// It meets them in this order: past properties (`past::product::check_model`), then liveness
+/// and branching properties (the search). It names the first property of the refused kind.
 fn refused_by_check(unchecked: &mut [Unchecked], program: &Program) {
     let kind = |needs: Needs| {
         let setting = needs.check_refuses(program)?;
         let u = unchecked.iter().find(|u| u.needs == needs)?;
         Some(CheckRefuses { setting, property: u.name.clone() })
     };
-    let view = || {
-        program.model.view.as_ref()?;
-        let u = unchecked.first()?;
-        Some(CheckRefuses { setting: Setting::View, property: u.name.clone() })
-    };
-    let first = kind(Needs::Past)
-        .or_else(view)
-        .or_else(|| kind(Needs::Liveness))
-        .or_else(|| kind(Needs::Branching));
+    let first =
+        kind(Needs::Past).or_else(|| kind(Needs::Liveness)).or_else(|| kind(Needs::Branching));
     for u in unchecked {
         u.check_refuses = first.clone();
     }
@@ -277,7 +271,7 @@ enum Part<'t> {
 
 /// What a formula reads, the most of its parts.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Level {
+pub(crate) enum Level {
     State,
     Step,
     Temporal,
@@ -294,6 +288,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
             live: Live::default(),
             branch: branch::Properties::default(),
             past: past::Properties::default(),
+            temporal_ext: temporal_ext::Properties::default(),
             probability: Vec::new(),
         });
     }
@@ -306,6 +301,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
     let mut initial = Vec::new();
     let mut unchecked = Vec::new();
     let mut live = Live::default();
+    let mut temporal_ext = temporal_ext::Properties::default();
     let mut probability = Vec::new();
     for property in properties {
         if let Temporal::Probability(op, f) = property.formula {
@@ -327,7 +323,13 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
         let mut parts = Vec::new();
         conjuncts(&property.formula, &mut Vec::new(), &mut parts);
         let mut liveness = Vec::new();
+        let mut has_ext = false;
         for (binders, formula) in parts {
+            if formula.contains_temporal_ext() {
+                temporal_ext.add_part(&mut lowered, property, &binders, formula)?;
+                has_ext = true;
+                continue;
+            }
             match part(formula) {
                 Part::Initial(p) => initial.push(function(&mut lowered, property, &binders, p, 1)),
                 Part::Invariant(p) => {
@@ -355,13 +357,15 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
                 }
             }
         }
-        if !liveness.is_empty() {
+        if !liveness.is_empty() || has_ext {
             unchecked.push(Unchecked::new(property, Needs::Liveness));
+        }
+        if !liveness.is_empty() {
             let (name, locals) = (property.name.clone(), property.locals.len());
             live.properties.push(Liveness { name, locals, parts: liveness });
         }
     }
-    if !live.properties.is_empty() || branch.uses_fair_paths() {
+    if !live.properties.is_empty() || branch.uses_fair_paths() || !temporal_ext.is_empty() {
         for fairness in &program.model.fairness {
             let fair = fair(&mut lowered, fairness, &mut live.fns);
             live.fairness.push(fair);
@@ -375,6 +379,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
         live,
         branch,
         past,
+        temporal_ext,
         probability,
     })
 }
@@ -420,8 +425,13 @@ impl<'a> Template<'a> {
                 Formula::Quant { exists, local: *local, domain, body }
             }
             Temporal::State(..) | Temporal::Step(..) => unreachable!("a predicate has no level"),
-            Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(..) => {
-                unreachable!("graph properties are checked separately")
+            Temporal::Branch(_)
+            | Temporal::Past(_)
+            | Temporal::Probability(..)
+            | Temporal::Guarantees(..)
+            | Temporal::ExistsVar { .. }
+            | Temporal::ForallVar { .. } => {
+                unreachable!("graph and extended temporal properties are checked separately")
             }
         }
     }
@@ -436,7 +446,7 @@ impl<'a> Template<'a> {
 }
 
 /// Adds `fn(locals..) -> Set<T>`, the set `domain` ranges over, and returns it.
-fn domain_function(
+pub(crate) fn domain_function(
     program: &mut Program,
     name: String,
     locals: &[Local],
@@ -537,7 +547,6 @@ pub(crate) fn fair(
         ActionId(u32::try_from(program.actions.len() - 1).expect("fewer than 2^32 actions"))
     };
     let changing = action(program, 1, "a fair step");
-    let taking = action(program, 2, "a fair step to next");
     // `enabled` of each, as a predicate with the binders after the states.
     let mut predicate = |program: &mut Program, states: usize, action: ActionId| -> FnId {
         let mut locals: Vec<Local> = ["self", "next"][..states]
@@ -563,7 +572,54 @@ pub(crate) fn fair(
         f
     };
     let enabled = predicate(program, 1, changing);
-    let taken = predicate(program, 2, taking);
+    // Soundness: every non-stuttering graph edge `(self, next)` was produced by
+    // `program.model.next(self)`, and on any stuttering pair `(self, self)` both
+    // `exists step in next(self): step == next && view(step) != view(self)` and
+    // `view(next) != view(self)` are identically `false`. Thus when the fair action IS
+    // `program.model.next` with no extra arguments, `taken(self, next)` reduces exactly to
+    // `view(next) != view(self)` — avoiding O(|next|) re-execution of the entire transition
+    // relation on every single graph edge in both the CPU and Metal GPU liveness engines.
+    let taken = if fairness.action == program.model.next
+        && fairness.binders.is_empty()
+        && fairness.args.is_empty()
+    {
+        let locals = vec![
+            Local { name: "self".to_owned(), ty: state, span },
+            Local { name: "next".to_owned(), ty: state, span },
+        ];
+        let view = |program: &Program, i: usize| match fairness.changes {
+            Some(v) => Expr {
+                kind: ExprKind::Call(v, vec![local(i, state)]),
+                ty: program.fns[v.index()].ret,
+                span,
+            },
+            None => local(i, state),
+        };
+        let body = Expr {
+            kind: ExprKind::Binary(
+                BinOp::Ne,
+                Box::new(view(program, 1)),
+                Box::new(view(program, 0)),
+            ),
+            ty: bool,
+            span,
+        };
+        program.fns.push(Function {
+            name: format!("{name} (fair)"),
+            params: 2,
+            locals,
+            ret: bool,
+            body,
+            recursive: false,
+            span,
+        });
+        let f = FnId(u32::try_from(program.fns.len() - 1).expect("fewer than 2^32 functions"));
+        fns.push((f, 2, 0));
+        f
+    } else {
+        let taking = action(program, 2, "a fair step to next");
+        predicate(program, 2, taking)
+    };
     Fair { strong: fairness.strong, locals: m, binders, enabled, taken }
 }
 
@@ -595,24 +651,39 @@ fn part(formula: &Temporal) -> Part<'_> {
     }
 }
 
-fn level(formula: &Temporal) -> Level {
+pub(crate) fn level_opt(formula: &Temporal) -> Option<Level> {
     match formula {
-        Temporal::State(..) => Level::State,
-        Temporal::Step(..) => Level::Step,
-        Temporal::Branch(_) | Temporal::Past(_) | Temporal::Probability(..) => {
-            unreachable!("graph properties are checked separately")
+        Temporal::State(..) => Some(Level::State),
+        Temporal::Step(..) => Some(Level::Step),
+        Temporal::Branch(_)
+        | Temporal::Past(_)
+        | Temporal::Probability(..)
+        | Temporal::Guarantees(..)
+        | Temporal::ExistsVar { .. }
+        | Temporal::ForallVar { .. } => None,
+        Temporal::Always(_) | Temporal::Eventually(_) | Temporal::LeadsTo(..) => {
+            Some(Level::Temporal)
         }
-        Temporal::Always(_) | Temporal::Eventually(_) | Temporal::LeadsTo(..) => Level::Temporal,
-        Temporal::Not(p) | Temporal::All(_, _, p) | Temporal::Any(_, _, p) => level(p),
-        Temporal::Implies(p, q) => level(p).max(level(q)),
-        Temporal::And(ps) | Temporal::Or(ps) => ps.iter().map(level).max().unwrap_or(Level::State),
+        Temporal::Not(p) | Temporal::All(_, _, p) | Temporal::Any(_, _, p) => level_opt(p),
+        Temporal::Implies(p, q) => Some(level_opt(p)?.max(level_opt(q)?)),
+        Temporal::And(ps) | Temporal::Or(ps) => {
+            let mut max = Level::State;
+            for p in ps {
+                max = max.max(level_opt(p)?);
+            }
+            Some(max)
+        }
     }
+}
+
+pub(crate) fn level(formula: &Temporal) -> Level {
+    level_opt(formula).expect("graph and extended temporal properties are checked separately")
 }
 
 /// Adds the predicate `fn(self: State[, next: State]) -> Bool` that `formula` is under
 /// `binders`, and returns it. Its first `params` locals are the states, and the property's
 /// locals follow.
-fn function(
+pub(crate) fn function(
     program: &mut Program,
     property: &Property,
     binders: &[(LocalId, &Domain)],
@@ -684,6 +755,9 @@ impl Build {
             Temporal::Always(_)
             | Temporal::Eventually(_)
             | Temporal::LeadsTo(..)
+            | Temporal::Guarantees(..)
+            | Temporal::ExistsVar { .. }
+            | Temporal::ForallVar { .. }
             | Temporal::Branch(_)
             | Temporal::Past(_)
             | Temporal::Probability(..) => {
@@ -710,7 +784,7 @@ impl Build {
 }
 
 /// Moves every local `expr` names, bound or used, `by` places.
-fn shift(expr: &mut Expr, by: u32) {
+pub(crate) fn shift(expr: &mut Expr, by: u32) {
     let local = |local: &mut LocalId| local.0 += by;
     let binders = |binders: &mut Vec<(LocalId, Domain)>| {
         for (l, domain) in binders {
@@ -722,6 +796,10 @@ fn shift(expr: &mut Expr, by: u32) {
         ExprKind::Bool(_)
         | ExprKind::Int(_)
         | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_)
         | ExprKind::Atom(..)
         | ExprKind::Const(_) => {}
         ExprKind::Local(l) => local(l),
@@ -799,22 +877,29 @@ fn shift(expr: &mut Expr, by: u32) {
     }
 }
 
-fn shift_domain(domain: &mut Domain, by: u32) {
+pub(crate) fn shift_domain(domain: &mut Domain, by: u32) {
     if let Some(set) = domain.expr_mut() {
         shift(set, by);
     }
 }
 
-fn shift_pattern(pattern: &mut Pattern, by: u32) {
+pub(crate) fn shift_pattern(pattern: &mut Pattern, by: u32) {
     match pattern {
         Pattern::Bind(local) => local.0 += by,
-        Pattern::Ctor(_, _, patterns) | Pattern::Tuple(patterns) | Pattern::Or(patterns) => {
+        Pattern::Ctor(_, _, patterns)
+        | Pattern::Struct(_, patterns)
+        | Pattern::Tuple(patterns)
+        | Pattern::Or(patterns) => {
             patterns.iter_mut().for_each(|pattern| shift_pattern(pattern, by));
         }
         Pattern::Wild
         | Pattern::Bool(_)
         | Pattern::Int(_)
         | Pattern::BitVec(_)
+        | Pattern::Float(_)
+        | Pattern::Rational(_)
+        | Pattern::Char(_)
+        | Pattern::Str(_)
         | Pattern::Atom(..) => {}
     }
 }

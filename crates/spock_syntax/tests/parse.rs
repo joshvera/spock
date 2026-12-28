@@ -27,9 +27,17 @@ fn sexp(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Bool(b) => b.to_string(),
         ExprKind::Int(n) => n.to_string(),
-        ExprKind::BitVec(raw) => raw.clone(),
+        ExprKind::BitVec(raw) | ExprKind::Float(raw) => raw.clone(),
+        ExprKind::Char(c) => format!("{c:?}"),
+        ExprKind::Str(s) => format!("{s:?}"),
         ExprKind::Path(p) => p.text(),
+        ExprKind::GenericPath { path, member, .. } => match member {
+            Some(m) => format!("{}::{}", path.text(), m.text),
+            None => path.text(),
+        },
         ExprKind::SelfValue => "self".into(),
+        ExprKind::SelfPid => "&self".into(),
+        ExprKind::Receive { arms } => format!("receive({} arms)", arms.len()),
         ExprKind::Hole => "_".into(),
         ExprKind::Tuple(items) => format!("(tuple {})", list(items)),
         ExprKind::Set(items) => format!("(set {})", list(items)),
@@ -57,7 +65,7 @@ fn sexp(e: &Expr) -> String {
             sexp(value),
             binders.iter().map(binder).collect::<Vec<_>>().join(" ")
         ),
-        ExprKind::Struct { path, fields, base } => {
+        ExprKind::Struct { path, fields, base, .. } => {
             let fields: Vec<String> = fields
                 .iter()
                 .map(|(f, v)| match v {
@@ -113,7 +121,10 @@ fn sexp(e: &Expr) -> String {
                 format!("(any {} {body})", binders.join(" "))
             }
         }
-        ExprKind::Closure { params, body } => format!("(closure {} {})", params.len(), sexp(body)),
+        ExprKind::Closure { params, body, .. } => {
+            format!("(closure {} {})", params.len(), sexp(body))
+        }
+        ExprKind::Try(inner) => format!("(try {})", sexp(inner)),
     }
 }
 
@@ -364,13 +375,13 @@ fn errors_say_what_to_write() {
     assert_eq!(error("fn f() { 1 }"), "f needs a result type: `-> Bool`");
     assert_eq!(
         error("fn f() -> Int { 1; }"),
-        "only `let` and `require` end with `;`: a block ends with its value"
+        "only `let`, `require`, `send` and `send_all` end with `;`: a block ends with its value"
     );
     assert_eq!(error("fn f() -> Bool { a < b < c }"), "comparisons don't chain: add parentheses");
     assert_eq!(error("struct S { x: Int y: Int }"), "expected `,` or `}`, found `y`");
     assert_eq!(
         error("let x = 1;"),
-        "expected `use`, `const`, `type`, `struct`, `impl`, `fn`, `action`, `spec` or `model`, found `let`"
+        "expected `use`, `const`, `type`, `struct`, `trait`, `impl`, `fn`, `action`, `spec`, `model` or `test`, found `let`"
     );
     assert_eq!(error("fn f(n: Int) -> Int { let in = 1; in }"), "expected a pattern, found `in`");
     let arm = "after `=>`, braces start a block, so a set or a map here needs parentheses: \
@@ -384,7 +395,7 @@ fn errors_say_what_to_write() {
     // A block that doesn't parse otherwise keeps its own error.
     assert_eq!(
         error("fn f(o: Option<Int>) -> Int { match o { Some(v) => { v; }, None => 0 } }"),
-        "only `let` and `require` end with `;`: a block ends with its value"
+        "only `let`, `require`, `send` and `send_all` end with `;`: a block ends with its value"
     );
     assert_eq!(
         error("model bug extends fixed { const X = 1; }"),
@@ -485,6 +496,278 @@ fn one_element_tuples_are_refused_in_expressions_as_in_patterns_and_types() {
 }
 
 #[test]
+fn traits_any_types_and_borrow_self_parse_and_format() {
+    let source = "\
+trait Net {
+    action init() -> Self;
+    fn pending(&self) -> Int;
+    spec fn in_flight(&self) -> Set<Int>;
+    action send(self, m: Int) -> (Self, Bool);
+}
+
+struct GoodNet {
+    buf: Set<Int>,
+}
+
+impl Net for GoodNet {
+    action init() -> GoodNet { GoodNet { buf: {} } }
+
+    fn pending(&self) -> Int { self.buf.len() }
+
+    spec fn in_flight(&self) -> Set<Int> { self.buf }
+
+    action send(self, m: Int) -> (GoodNet, Bool) {
+        (Self { buf: self.buf | {m} }, true)
+    }
+}
+
+struct State {
+    net: any Net,
+}
+
+model pinned {
+    type Net = GoodNet;
+    init = State::init;
+    next = State::next;
+}
+";
+    let file = parse(source).expect("parses");
+    assert!(matches!(file.items[0], Item::Trait(_)));
+    let Item::Impl(ref imp) = file.items[2] else { panic!("expected impl") };
+    assert_eq!(imp.trait_path.as_ref().map(|p| p.text()), Some("Net".to_owned()));
+    assert_eq!(imp.ty.text, "GoodNet");
+    assert_eq!(imp.items[1].self_param.map(|s| s.mode), Some(spock_syntax::ast::SelfMode::Borrow));
+    assert!(imp.items[2].is_spec);
+    assert_eq!(imp.items[3].self_param.map(|s| s.mode), Some(spock_syntax::ast::SelfMode::Move));
+
+    let formatted = spock_syntax::format(source).expect("formats");
+    assert!(formatted.contains("fn pending(&self) -> Int"), "{formatted}");
+    assert!(formatted.contains("spec fn in_flight(&self) -> Set<Int>"), "{formatted}");
+    assert!(formatted.contains("net: any Net"), "{formatted}");
+    assert_eq!(spock_syntax::format(&formatted).expect("idempotent"), formatted);
+}
+
+#[test]
+fn generic_types_structs_traits_impls_and_turbofish_parse_and_format() {
+    let source = "\
+type Result<T, E> =
+    | Ok(T)
+    | Err(E)
+
+trait Net<Node, Msg> {
+    action init() -> Self;
+    action send(self, to: Node, m: Msg) -> (Self, Result<Bool, Int>);
+}
+
+struct Bag<Node, Msg> {
+    flight: Set<(Node, Msg)>,
+}
+
+impl<Node, Msg> Net<Node, Msg> for Bag<Node, Msg> {
+    action init() -> Self { Bag::<Node, Msg> { flight: {} } }
+
+    action send(self, to: Node, m: Msg) -> (Self, Result<Bool, Int>) {
+        (Self { flight: self.flight | {(to, m)} }, Result::<Bool, Int>::Ok(true))
+    }
+}
+
+struct State {
+    net: any Net<Int, Bool>,
+}
+
+impl State {
+    action init() -> State {
+        let net = Net::<Int, Bool>::init();
+        State { net }
+    }
+}
+
+model pinned {
+    type Net<Int, Bool> = Bag<Int, Bool>;
+    init = State::init;
+    next = State::next;
+}
+";
+    let file = parse(source).expect("parses");
+    let Item::Type(ref ty) = file.items[0] else { panic!("expected type") };
+    assert_eq!(ty.type_params.len(), 2);
+    let Item::Trait(ref tr) = file.items[1] else { panic!("expected trait") };
+    assert_eq!(tr.type_params.len(), 2);
+    let Item::Struct(ref st) = file.items[2] else { panic!("expected struct") };
+    assert_eq!(st.type_params.len(), 2);
+    let Item::Impl(ref imp) = file.items[3] else { panic!("expected impl") };
+    assert_eq!(imp.type_params.len(), 2);
+    assert_eq!(imp.trait_args.len(), 2);
+    assert_eq!(imp.ty_args.len(), 2);
+
+    let formatted = spock_syntax::format(source).expect("formats");
+    assert!(formatted.contains("trait Net<Node, Msg>"), "{formatted}");
+    assert!(formatted.contains("impl<Node, Msg> Net<Node, Msg> for Bag<Node, Msg>"), "{formatted}");
+    assert!(formatted.contains("net: any Net<Int, Bool>"), "{formatted}");
+    assert!(formatted.contains("Net::<Int, Bool>::init()"), "{formatted}");
+    assert!(formatted.contains("Bag::<Node, Msg> { flight: {} }"), "{formatted}");
+    assert_eq!(spock_syntax::format(&formatted).expect("idempotent"), formatted);
+}
+
+#[test]
+fn rust_style_use_imports_parse_and_format() {
+    let source = "\
+use base::net;
+use base::net::Rpc;
+use base::net::Rpc as MyRpc;
+use base::net::{Rpc, GoodRpc as G};
+use base::net::*;
+use base::voting {
+    type Value = Int;
+    const N = 3;
+}
+";
+    let file = parse(source).expect("parses");
+    assert_eq!(file.items.len(), 6);
+    let formatted = spock_syntax::format(source).expect("formats");
+    assert!(formatted.contains("use base::net;"), "{formatted}");
+    assert!(formatted.contains("use base::net::Rpc;"), "{formatted}");
+    assert!(formatted.contains("use base::net::Rpc as MyRpc;"), "{formatted}");
+    assert!(formatted.contains("use base::net::{Rpc, GoodRpc as G};"), "{formatted}");
+    assert!(formatted.contains("use base::net::*;"), "{formatted}");
+    assert_eq!(spock_syntax::format(&formatted).expect("idempotent"), formatted);
+}
+
+#[test]
+fn actors_parse_and_format() {
+    let src = r#"type RM;
+
+type TMPhase =
+    | Collecting
+    | Committed
+    | Aborted
+
+type RMPhase =
+    | Working
+    | Prepared
+    | RMCommitted
+    | RMAborted
+
+struct TMState {
+    phase: TMPhase,
+    prepared: Set<RM>,
+}
+
+struct RMState {
+    phase: RMPhase,
+}
+
+actor TM(TMState) {
+    init() {
+        TMState { phase: Collecting, prepared: {} }
+    }
+
+    done(self) {
+        self.phase == Committed || self.phase == Aborted
+    }
+
+    action commit(self) {
+        require all rm: RM { rm in self.prepared };
+        send_all(RM, Commit);
+        TMState { ..self, phase: Committed }
+    }
+
+    loop(self) {
+        any {
+            receive {
+                Prepared(rm: RM) => TMState { ..self, prepared: self.prepared | {rm} },
+            },
+            self.commit(),
+        }
+    }
+}
+
+actor ResourceManager(RMState) {
+    init() {
+        RMState { phase: Working }
+    }
+
+    done(self) {
+        self.phase == RMCommitted || self.phase == RMAborted
+    }
+
+    loop(self) {
+        if self.phase == Working {
+            any {
+                {
+                    send(tm, Prepared(&self));
+                    RMState { phase: Prepared }
+                },
+                RMState { phase: RMAborted },
+            }
+        } else {
+            receive {
+                Commit => RMState { phase: RMCommitted },
+                Abort => RMState { phase: RMAborted },
+            }
+        }
+    }
+}
+"#;
+    let file = parse(src).expect("actor spec parses");
+    assert!(
+        file.items
+            .iter()
+            .any(|i| matches!(i, spock_syntax::ast::Item::Actor(a) if a.name.text == "TM"))
+    );
+    assert!(file.items.iter().any(
+        |i| matches!(i, spock_syntax::ast::Item::Actor(a) if a.name.text == "ResourceManager")
+    ));
+    let formatted = spock_syntax::format(src).expect("actor spec formats");
+    let reformatted = spock_syntax::format(&formatted).expect("format is idempotent");
+    assert_eq!(formatted, reformatted);
+    parse(&formatted).expect("formatted actor spec re-parses");
+}
+
+#[test]
+fn parses_guarantees_temporal_quantifiers_and_refinement_hiding() {
+    let show = |s: &str| sexp(&parse_expr(s).unwrap());
+    // guarantees(F, G) parses as an ordinary Call.
+    assert_eq!(show("guarantees(env, sys)"), "(call guarantees env sys)");
+    // exists_var and forall_var parse as Quant::ExistsVar / Quant::ForallVar.
+    assert_eq!(
+        show("exists_var x: Bool { always(fn(s: State, n: State) { after(x) == x }) }"),
+        "(ExistsVar [x: type] {(call always (closure 2 {(== (call after x) x)}))})"
+    );
+    assert_eq!(
+        show("forall_var a: Proc, b in S { always(State::ok) }"),
+        "(ForallVar [a: type] [b in S] {(call always State::ok)})"
+    );
+    // Refinement hiding: single and multiple hidden variables.
+    let file = parse(
+        r#"
+model m {
+    init = State::init;
+    next = State::next;
+    refines = [
+        abs::main via State::as_abs hiding guess: Val,
+        other::main via State::as_other hiding (h1: Bool, h2 in {0, 1},),
+    ];
+}
+"#,
+    )
+    .expect("refines hiding parses");
+    let spock_syntax::ast::Item::Model(m) = &file.items[0] else { panic!() };
+    let spock_syntax::ast::ModelEntry::Refines { refinements, .. } = &m.entries[2] else {
+        panic!()
+    };
+    assert_eq!(refinements.len(), 2);
+    assert_eq!(refinements[0].hiding.len(), 1);
+    assert_eq!(refinements[1].hiding.len(), 2);
+
+    // Empty `hiding ()` is rejected.
+    assert!(
+        parse("model m { init = State::init; next = State::next; refines = [a::main via f hiding ()]; }")
+            .is_err()
+    );
+}
+
+#[test]
 fn parenthesized_range_bounds_may_hold_commas_and_errors_point_into_the_bound() {
     for source in [
         "struct S { x: (f(1, 2))..3 }",
@@ -529,4 +812,29 @@ fn the_most_negative_literal_takes_no_postfix_without_parentheses() {
         parse_expr("-9223372036854775807.abs()").unwrap().kind,
         ExprKind::Unary { .. }
     ));
+}
+
+#[test]
+fn temporal_ext_contextual_identifiers_remain_valid_ordinary_names() {
+    let show = |s: &str| sexp(&parse_expr(s).unwrap());
+    let src = r#"
+fn guarantees(exists_var: Int, forall_var: Int) -> Int {
+    let after = exists_var + forall_var;
+    let hiding = after + 1;
+    hiding
+}
+
+fn caller(x: Int) -> Int {
+    let exists_var = x;
+    let forall_var = exists_var + 1;
+    let after = fn(y: Int) { y };
+    guarantees(exists_var, forall_var) + after(x)
+}
+"#;
+    let file = parse(src).expect("contextual names parse as ordinary identifiers");
+    assert_eq!(file.items.len(), 2);
+    // Also check `exists_var in S` is ordinary `in` binary expression, not a quantifier.
+    assert_eq!(show("exists_var in S"), "(in exists_var S)");
+    assert_eq!(show("forall_var + 1"), "(+ forall_var 1)");
+    assert_eq!(show("exists_var(1, 2)"), "(call exists_var 1 2)");
 }

@@ -214,6 +214,6 @@ pub(super) fn sensitive(left: &Tok, right: &Tok) -> bool {
         (left, right),
         (Tok::Punct(Punct::Lt), Tok::Punct(Punct::Lt))
             | (Tok::Punct(Punct::Gt), Tok::Punct(Punct::Gt))
-            | (Tok::Punct(Punct::Minus), Tok::BitVec(_))
+            | (Tok::Punct(Punct::Minus), Tok::BitVec(_) | Tok::Float(_))
     )
 }

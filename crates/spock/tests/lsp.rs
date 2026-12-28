@@ -264,7 +264,7 @@ model b { const N = 2; init = State::init; next = State::next; }
 
     let importer = spec.join("use.spock");
     let importer_text = "\
-use lib/num;
+use lib::num;
 
 struct State { x: Int }
 impl State {
@@ -420,4 +420,97 @@ model m { init = State::init; next = State::next; }
     let mut err = String::new();
     client.stderr.read_to_string(&mut err).unwrap_or_else(|e| panic!("{e}"));
     assert!(!err.contains("doubled") && !err.contains("🙂"), "stderr leaked source: {err}");
+}
+
+#[test]
+fn lsp_publishes_static_lint_diagnostics_and_clears_on_fix() {
+    let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
+    let path = dir.path().join("sym.spock");
+    let with_lints = r#"
+type Node;
+struct State { seen: Set<Node>, picked: Option<Node> }
+impl State {
+    action init() -> State { State { seen: {}, picked: None } }
+    action add(self, n: Node) -> State {
+        require !(n in self.seen);
+        Self { ..self, seen: self.seen | {n} }
+    }
+    action pick(self) -> State {
+        require self.seen.len() == 2 && self.picked == None;
+        Self { ..self, picked: Some(choose n in self.seen { true }) }
+    }
+    action next(self) -> State {
+        any {
+            any n: Node { self.add(n) },
+            self.pick(),
+        }
+    }
+}
+model small {
+    type Node = {a, b};
+    symmetry = [Node];
+    init = State::init;
+    next = State::next;
+}
+"#;
+    std::fs::write(&path, with_lints).unwrap_or_else(|err| panic!("{err}"));
+
+    let mut client = Client::spawn();
+    let init = client.request(
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": uri(dir.path()),
+            "capabilities": {"general": {"positionEncodings": ["utf-16"]}}
+        }),
+    );
+    assert!(init.get("error").is_none(), "{init}");
+    client.notify("initialized", json!({}));
+
+    let file_uri = uri(&path);
+    open(&mut client, &path, 1, with_lints);
+    let diags = client.diagnostics_for(&file_uri, 1);
+    assert!(
+        diags.iter().any(|d| d["code"] == "symmetry-choose"
+            && d["severity"] == 2
+            && d["source"] == "spock-lint"),
+        "expected symmetry-choose warning from spock-lint, got: {diags:?}"
+    );
+
+    let fixed = r#"
+type Node;
+struct State { seen: Set<Node>, picked: Option<Node> }
+impl State {
+    action init() -> State { State { seen: {}, picked: None } }
+    action add(self, n: Node) -> State {
+        require !(n in self.seen);
+        Self { ..self, seen: self.seen | {n} }
+    }
+    action pick(self, n: Node) -> State {
+        require self.seen.len() == 2 && self.picked == None && n in self.seen;
+        Self { ..self, picked: Some(n) }
+    }
+    action next(self) -> State {
+        any {
+            any n: Node { self.add(n) },
+            any n in self.seen { self.pick(n) },
+        }
+    }
+}
+model small {
+    type Node = {a, b};
+    symmetry = [Node];
+    init = State::init;
+    next = State::next;
+}
+"#;
+    change(&mut client, &path, 2, fixed);
+    let clean = client.diagnostics_for(&file_uri, 2);
+    assert!(clean.is_empty(), "fixing the symmetry lint should clear diagnostics: {clean:?}");
+
+    let shutdown = client.request("shutdown", json!(null));
+    assert!(shutdown.get("error").is_none(), "{shutdown}");
+    client.notify("exit", json!(null));
+    let status = client.child.wait().unwrap_or_else(|err| panic!("{err}"));
+    assert!(status.success(), "{status}");
 }

@@ -54,14 +54,15 @@ use spock_engine::trace::{Holds, Last, Mark, Options, Report, Session, Unchecked
 use spock_ir::{Event, Program, Trace};
 use spock_report::{json, json::TraceCoverage};
 
-use super::{TraceArgs, gate_errors};
+use super::{TraceCheckArgs, gate_errors};
 use crate::{SPEC_ERROR, load};
 
 /// What the reports name as the trace's path.
 const PATH: &str = "<session>";
 
-pub(super) fn run(args: &TraceArgs) -> ExitCode {
-    let (spec, model) = (args.spec.as_str(), args.model.as_deref());
+pub(super) fn run(args: &TraceCheckArgs) -> ExitCode {
+    let spec = args.spec.as_deref().expect("clap enforces required spec");
+    let model = args.model.as_deref();
     let (_, program) = match load(spec, model) {
         Ok(loaded) => loaded,
         Err(not) => {
@@ -71,8 +72,10 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
         }
     };
     let defaults = Options::default();
-    let options =
-        Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
+    let options = Options {
+        max_states: args.max_states.map_or(defaults.max_states, |n| n as usize),
+        max_hidden: args.max_hidden,
+    };
     let session = match Session::open(&program, &options) {
         Ok(session) => session,
         Err(outcome) => {
@@ -82,6 +85,7 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
                 generated: 0,
                 elapsed: std::time::Duration::ZERO,
                 outcome,
+                terminal: None,
             };
             let run = Run {
                 args,
@@ -129,7 +133,7 @@ pub(super) fn run(args: &TraceArgs) -> ExitCode {
 
 /// A session and the lines it took.
 struct Run<'a> {
-    args: &'a TraceArgs,
+    args: &'a TraceCheckArgs,
     program: &'a Program,
     options: Options,
     /// None only when the session couldn't open.
@@ -353,6 +357,7 @@ impl Run<'_> {
                         generated: 0,
                         elapsed: std::time::Duration::ZERO,
                         outcome,
+                        terminal: None,
                     };
                     let mut lines = self.lines();
                     lines.push(event.line);
@@ -391,6 +396,7 @@ impl Run<'_> {
                         generated: 0,
                         elapsed: std::time::Duration::ZERO,
                         outcome,
+                        terminal: None,
                     };
                     self.report(&report, &self.lines())
                 }
@@ -424,11 +430,21 @@ impl Run<'_> {
     /// behavior covers, and the coverage gates asked for when it is a match.
     fn report(&self, report: &Report, lines: &[u32]) -> String {
         let trace = Trace { events: self.events.clone(), ..Default::default() };
-        let coverage = TraceCoverage::of(self.program, &trace, report.outcome.behavior());
-        let errors =
-            gate_errors(&report.outcome, None, &self.unchecked, Some(&coverage), self.args);
+        let coverage = TraceCoverage::of(self.program, &trace, report.outcome.behavior())
+            .with_terminal(report.terminal);
+        let last_line = self.events.last().map(|e| e.line).unwrap_or(1);
+        let errors = gate_errors(
+            &report.outcome,
+            None,
+            &self.unchecked,
+            Some(&coverage),
+            report.terminal,
+            false,
+            last_line,
+            self.args,
+        );
         json::trace_report(
-            &self.args.spec,
+            self.args.spec.as_deref().expect("clap enforces required spec"),
             &json::Checked::Trace { path: PATH },
             false,
             self.program,

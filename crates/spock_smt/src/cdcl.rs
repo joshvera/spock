@@ -6,11 +6,13 @@
 //! verified by [`verify_rup`] so a bug in propagation or learning can never produce a false
 //! proof.
 
+use serde::{Deserialize, Serialize};
+
 /// A propositional variable (0-indexed).
 pub type Var = u32;
 
 /// A signed literal encoded as `2 * var + sign` (`0` = positive, `1` = negative).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Lit(u32);
 
 impl Lit {

@@ -131,3 +131,42 @@ model m {
     let printed = rejected.to_string();
     assert!(printed.contains("invariant State::at_most_one is violated at line 3"), "{printed}");
 }
+
+#[test]
+fn check_with_options_enforces_max_hidden() {
+    let spec_path =
+        std::env::temp_dir().join(format!("spock-trace-hidden-{}.spock", std::process::id()));
+    std::fs::write(
+        &spec_path,
+        r#"
+struct State { x: Int, committed: Bool }
+impl State {
+    action init() -> State { State { x: 0, committed: false } }
+    action tick(self) -> State { Self { ..self, x: self.x + 1 } }
+    action commit(self) -> State { Self { ..self, committed: true } }
+    action next(self) -> State { any { self.tick(), self.commit() } }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    hidden = [State::tick];
+    deadlock = false;
+}
+"#,
+    )
+    .unwrap();
+    let trace = Trace::new();
+    trace.init(json!({ "x": 0, "committed": false }));
+    trace.step("commit", (), json!({ "x": 2, "committed": true }));
+
+    let tight =
+        spock_trace::CheckOptions { max_hidden: Some(1), ..spock_trace::CheckOptions::default() };
+    let rejected = trace.check_with_options(&spec_path, None, &tight).unwrap_err();
+    assert_eq!(rejected.line, Some(2));
+
+    let enough =
+        spock_trace::CheckOptions { max_hidden: Some(2), ..spock_trace::CheckOptions::default() };
+    let matched = trace.check_with_options(&spec_path, None, &enough).unwrap();
+    std::fs::remove_file(&spec_path).unwrap();
+    assert_eq!(matched.lines, 2);
+}

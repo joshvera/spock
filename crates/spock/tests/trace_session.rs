@@ -218,7 +218,7 @@ model jobs {
     init = Jobs::init;
     next = Jobs::next;
     inputs = [Jobs::enqueue];
-    fairness = [weakly_fair(|s: Jobs| s.start()), weakly_fair(|s: Jobs| s.finish())];
+    fairness = [weakly_fair(fn(s: Jobs) { s.start() }), weakly_fair(fn(s: Jobs) { s.finish() })];
     deadlock = false;
 }
 "#;

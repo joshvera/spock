@@ -17,6 +17,13 @@ use spock_smt::{
 };
 
 /// Action, field, and stutter coverage observed on a conforming trace.
+/// Fields missing from a specific logged trace line under a per-state observation gate (#46).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LineUnobserved {
+    pub line: u32,
+    pub fields: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceCoverage {
     pub actions: Vec<String>,
@@ -26,6 +33,55 @@ pub struct TraceCoverage {
     pub spec_fields: Vec<String>,
     pub missing_fields: Vec<String>,
     pub stutters: usize,
+    /// Terminal-state completion status across all surviving final candidate states when the
+    /// model declares a `terminal` predicate and the trace matched (issue #50).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<trace::TerminalStatus>,
+    /// Whether the trace ended with an explicit `{"end": true}` marker (issue #60).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<bool>,
+    /// Selected state fields when `--observe-fields` projected the trace before checking (#53).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_fields_projection: Option<Vec<String>>,
+    /// Per-line missing required fields under `--require-all-fields-every-state` /
+    /// `--require-fields-every-state` (#46).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unobserved_by_line: Vec<LineUnobserved>,
+}
+
+/// Field paths observed so far in a stream of accepted events.
+/// The caller decides when a speculative observation becomes permanent.
+pub struct ObservedFields<'p> {
+    program: &'p Program,
+    state_ty: Option<Ty>,
+    derived_ty: Option<Ty>,
+    paths: BTreeSet<String>,
+}
+
+impl<'p> ObservedFields<'p> {
+    pub fn new(program: &'p Program) -> Self {
+        let state_ty = program
+            .tys
+            .iter()
+            .position(|t| *t == Type::Def(program.state))
+            .map(|idx| Ty(idx as u32));
+        let derived_ty =
+            state_ty.and_then(|ty| program.derived.as_ref().and_then(|d| d.observed(ty)));
+        Self { program, state_ty, derived_ty, paths: BTreeSet::new() }
+    }
+
+    pub fn record(&mut self, event: &spock_ir::Event) {
+        if let Some(ty) = self.state_ty {
+            collect_observed_paths(self.program, ty, "", &event.state, &mut self.paths);
+        }
+        if let Some(derived) = self.derived_ty {
+            collect_observed_paths(self.program, derived, "", &event.derived, &mut self.paths);
+        }
+    }
+
+    pub fn into_paths(self) -> BTreeSet<String> {
+        self.paths
+    }
 }
 
 impl TraceCoverage {
@@ -46,21 +102,12 @@ impl TraceCoverage {
         let missing_actions =
             leaf_actions.iter().filter(|a| !actions.contains(*a)).cloned().collect();
         let spec_fields = state_field_paths(program);
-        let mut observed = BTreeSet::new();
-        let state_ty = program.tys.iter().position(|t| *t == Type::Def(program.state));
-        if let Some(ty_idx) = state_ty {
-            let state_ty = Ty(ty_idx as u32);
-            // Derived fields (F0012) are observed over the state's observed type, whose fields
-            // have the state's names.
-            let derived = program.derived.as_ref().and_then(|d| d.observed(state_ty));
-            let matched = behavior.iter().filter_map(|step| trace.events.get(step.event?));
-            for ev in matched {
-                collect_observed_paths(program, state_ty, "", &ev.state, &mut observed);
-                if let Some(derived) = derived {
-                    collect_observed_paths(program, derived, "", &ev.derived, &mut observed);
-                }
-            }
+        let mut fields = ObservedFields::new(program);
+        for event in behavior.iter().filter_map(|step| step.event.and_then(|i| trace.events.get(i)))
+        {
+            fields.record(event);
         }
+        let observed = fields.into_paths();
         let missing_fields =
             spec_fields.iter().filter(|f| !observed.contains(*f)).cloned().collect();
         TraceCoverage {
@@ -71,19 +118,198 @@ impl TraceCoverage {
             spec_fields,
             missing_fields,
             stutters,
+            terminal: None,
+            ended: None,
+            observed_fields_projection: None,
+            unobserved_by_line: Vec::new(),
         }
+    }
+
+    /// Attaches terminal-state completion metadata from a trace report (issue #50).
+    pub fn with_terminal(mut self, terminal: Option<trace::TerminalStatus>) -> Self {
+        self.terminal = terminal;
+        self
+    }
+
+    /// Attaches end-marker presence metadata from a parsed trace (issue #60).
+    pub fn with_ended(mut self, ended: bool) -> Self {
+        self.ended = Some(ended);
+        self
+    }
+
+    /// Attaches the explicit `--observe-fields` projection list (issue #53).
+    pub fn with_projection(mut self, fields: Vec<String>) -> Self {
+        self.observed_fields_projection = Some(fields);
+        self
+    }
+
+    /// Attaches per-line missing required fields (issue #46).
+    pub fn with_unobserved_by_line(mut self, lines: Vec<LineUnobserved>) -> Self {
+        self.unobserved_by_line = lines;
+        self
+    }
+
+    /// Computes the union of action and field coverage across multiple independent traces of
+    /// `program` (issue #52).
+    pub fn union(
+        program: &Program,
+        coverages: &[TraceCoverage],
+        projection: Option<Vec<String>>,
+    ) -> TraceCoverage {
+        let leaf_actions = spock_engine::trace::step_actions(program);
+        let spec_fields = state_field_paths(program);
+        let mut actions = BTreeSet::new();
+        let mut observed_fields = BTreeSet::new();
+        let mut stutters = 0usize;
+        for cov in coverages {
+            actions.extend(cov.actions.iter().cloned());
+            observed_fields.extend(cov.observed_fields.iter().cloned());
+            stutters = stutters.saturating_add(cov.stutters);
+        }
+        let missing_actions =
+            leaf_actions.iter().filter(|a| !actions.contains(*a)).cloned().collect();
+        let missing_fields =
+            spec_fields.iter().filter(|f| !observed_fields.contains(*f)).cloned().collect();
+        TraceCoverage {
+            actions: actions.into_iter().collect(),
+            leaf_actions,
+            missing_actions,
+            observed_fields: observed_fields.into_iter().collect(),
+            spec_fields,
+            missing_fields,
+            stutters,
+            terminal: None,
+            ended: None,
+            observed_fields_projection: projection,
+            unobserved_by_line: Vec::new(),
+        }
+    }
+
+    /// Counts only events in the matched prefix. As in [`TraceCoverage::of`],
+    /// diverging or unvalidated trailing events do not contribute fields.
+    pub fn of_matched(program: &Program, trace: &Trace, behavior: &[Matched]) -> TraceCoverage {
+        Self::of(program, trace, behavior)
+    }
+}
+
+/// Resolves user-supplied field selectors (exact leaf names like `p.a` or struct prefixes like
+/// `p`) against `program`'s `State` fields. Returns canonical deduplicated leaf paths in spec
+/// order, or an error naming the first unknown field.
+pub fn resolve_state_fields(
+    program: &Program,
+    requested: &[String],
+) -> Result<Vec<String>, String> {
+    let spec_fields = state_field_paths(program);
+    let mut selected = BTreeSet::new();
+    for raw in requested {
+        let name = raw.trim();
+        if spec_fields.iter().any(|f| f == name) {
+            selected.insert(name.to_owned());
+            continue;
+        }
+        let prefix = format!("{name}.");
+        let mut matched_prefix = false;
+        for leaf in &spec_fields {
+            if leaf.starts_with(&prefix) {
+                selected.insert(leaf.clone());
+                matched_prefix = true;
+            }
+        }
+        if !matched_prefix {
+            let valid =
+                if spec_fields.is_empty() { "(none)".to_owned() } else { spec_fields.join(", ") };
+            return Err(format!("unknown State field `{name}` (available: {valid})"));
+        }
+    }
+    Ok(spec_fields.into_iter().filter(|f| selected.contains(f)).collect())
+}
+
+/// Checks every logged state in `trace` and returns lines missing any of `required_leaves`
+/// (issue #46).
+pub fn unobserved_fields_per_line(
+    program: &Program,
+    trace: &Trace,
+    required_leaves: &[String],
+) -> Vec<LineUnobserved> {
+    if required_leaves.is_empty() {
+        return Vec::new();
+    }
+    let Some(ty_idx) = program.tys.iter().position(|t| *t == Type::Def(program.state)) else {
+        return Vec::new();
+    };
+    let state_ty = Ty(ty_idx as u32);
+    let mut out = Vec::new();
+    for ev in &trace.events {
+        let mut line_observed = BTreeSet::new();
+        collect_observed_paths(program, state_ty, "", &ev.state, &mut line_observed);
+        let missing: Vec<String> =
+            required_leaves.iter().filter(|f| !line_observed.contains(*f)).cloned().collect();
+        if !missing.is_empty() {
+            out.push(LineUnobserved { line: ev.line, fields: missing });
+        }
+    }
+    out
+}
+
+/// Projects every event's observed `state` in `trace` down to `selected` fields (replacing all
+/// unselected fields with [`Seen::Unknown`]) without altering actions, arguments, or line
+/// numbers (issue #53). Returns the canonical kept leaf field paths.
+pub fn project_trace_fields(
+    program: &Program,
+    trace: &mut Trace,
+    selected: &[String],
+) -> Result<Vec<String>, String> {
+    let kept = resolve_state_fields(program, selected)?;
+    let kept_set: BTreeSet<&str> = kept.iter().map(String::as_str).collect();
+    let Some(ty_idx) = program.tys.iter().position(|t| *t == Type::Def(program.state)) else {
+        return Ok(kept);
+    };
+    let state_ty = Ty(ty_idx as u32);
+    for ev in &mut trace.events {
+        prune_seen(program, state_ty, "", &mut ev.state, &kept_set);
+    }
+    Ok(kept)
+}
+
+fn prune_seen(program: &Program, ty: Ty, prefix: &str, seen: &mut Seen, kept: &BTreeSet<&str>) {
+    if let Type::Def(id) = program.ty(ty)
+        && let TypeDefKind::Struct(fields) = &program.def(*id).kind
+        && !fields.is_empty()
+    {
+        if let Seen::Is(spock_ir::Value::Struct(_, vals)) = seen {
+            let unpacked = vals.iter().cloned().map(Seen::Is).collect();
+            *seen = Seen::Fields(unpacked);
+        }
+        if let Seen::Fields(parts) = seen {
+            for (f, part) in fields.iter().zip(parts.iter_mut()) {
+                let path =
+                    if prefix.is_empty() { f.name.clone() } else { format!("{prefix}.{}", f.name) };
+                if f.is_ghost() {
+                    *part = Seen::Unknown;
+                } else {
+                    prune_seen(program, f.ty, &path, part, kept);
+                }
+            }
+        }
+        return;
+    }
+    if !prefix.is_empty() && !kept.contains(prefix) {
+        *seen = Seen::Unknown;
     }
 }
 
 /// Lists every leaf field path on `State`, expanding nested structs as `p.a`, `p.b`
 /// (while keeping empty structs and non-struct fields as a single entry).
-fn state_field_paths(program: &Program) -> Vec<String> {
+pub fn state_field_paths(program: &Program) -> Vec<String> {
     fn walk(program: &Program, ty: Ty, prefix: &str, out: &mut Vec<String>) {
         if let Type::Def(id) = program.ty(ty)
             && let TypeDefKind::Struct(fields) = &program.def(*id).kind
             && !fields.is_empty()
         {
             for f in fields {
+                if f.is_ghost() {
+                    continue;
+                }
                 let path =
                     if prefix.is_empty() { f.name.clone() } else { format!("{prefix}.{}", f.name) };
                 walk(program, f.ty, &path, out);
@@ -97,6 +323,9 @@ fn state_field_paths(program: &Program) -> Vec<String> {
     let mut out = Vec::new();
     if let TypeDefKind::Struct(fields) = &program.def(program.state).kind {
         for f in fields {
+            if f.is_ghost() {
+                continue;
+            }
             walk(program, f.ty, &f.name, &mut out);
         }
     }
@@ -244,6 +473,9 @@ struct ReachabilityWitness<'a> {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Kind<'a> {
+    Skipped {
+        reason: &'a str,
+    },
     Ok,
     /// TLA+'s `ASSUME`.
     Assumption {
@@ -596,6 +828,27 @@ fn set_status(value: &mut serde_json::Value, status: spock_engine::Status) {
     }
 }
 
+/// A selected model explicitly excluded from search. There are no engine
+/// statistics or traces for it.
+pub fn skipped(spec: &str, model: Option<&str>, assessment: Option<&Assessment>) -> String {
+    #[derive(Serialize)]
+    struct Skipped<'a> {
+        version: u32,
+        spec: &'a str,
+        model: Option<&'a str>,
+        outcome: Kind<'a>,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        assessment: Option<&'a Assessment>,
+    }
+    to_string(&Skipped {
+        version: 1,
+        spec,
+        model,
+        outcome: Kind::Skipped { reason: "check = false" },
+        assessment,
+    })
+}
+
 /// One line, or indented for a terminal.
 fn to_string(json: &impl Serialize) -> String {
     use std::io::IsTerminal as _;
@@ -743,7 +996,7 @@ pub fn symbolic_report_assessed(
         outcome,
         depth_checked: report.depth_checked,
         seconds: report.elapsed.as_secs_f64(),
-        unchecked: crate::smt_unchecked(program),
+        unchecked: crate::symbolic_unchecked(program, report),
         trace,
         assessment,
     })
@@ -955,7 +1208,7 @@ pub fn prove_report_assessed(
         failed: report.failed,
         unknown: report.unknown,
         seconds: report.elapsed.as_secs_f64(),
-        unchecked: crate::smt_unchecked(program),
+        unchecked: crate::prove_unchecked(program, report),
         failures,
         unknowns,
         assessment,
@@ -1032,6 +1285,67 @@ pub fn value_json(program: &Program, value: &Value) -> serde_json::Value {
     serde_json::to_value(JsonValue { program, value }).expect("a value is JSON")
 }
 
+/// Encode a concrete [`State`] as a JSON object mapping each `State` field name to its wire value.
+/// When `include_ghost` is false, `#field` ghost state fields are omitted so generated traces
+/// match real-world implementation observations.
+pub fn state_json(
+    program: &Program,
+    state: &spock_engine::State,
+    include_ghost: bool,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (field, value) in program.state_fields().iter().zip(&state.fields) {
+        if field.is_ghost() && !include_ghost {
+            continue;
+        }
+        map.insert(field.name.clone(), value_json(program, value));
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Encode a single trace event (`{"action": ..., "args": [...], "state": {...}}`) in Spock's
+/// canonical NDJSON trace format (RFD0008).
+pub fn trace_event_json(
+    program: &Program,
+    state: &spock_engine::State,
+    include_ghost: bool,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(action_id) = state.action {
+        let name = program
+            .actions
+            .get(action_id.index())
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| format!("action_{}", action_id.0));
+        obj.insert("action".into(), serde_json::Value::String(name));
+        if !state.args.is_empty() {
+            let args: Vec<serde_json::Value> =
+                state.args.iter().map(|v| value_json(program, v)).collect();
+            obj.insert("args".into(), serde_json::Value::Array(args));
+        }
+    } else {
+        let init_name = program
+            .actions
+            .get(program.model.init.index())
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "init".into());
+        obj.insert("action".into(), serde_json::Value::String(init_name));
+    }
+    obj.insert("state".into(), state_json(program, state, include_ghost));
+    serde_json::Value::Object(obj)
+}
+
+/// Encode a single input-only trace step (`{"action": ..., "args": [...]}`) with no `"state"`
+/// field, keeping predicted model state out of real system replay/observation paths (issues #37, #39).
+pub fn trace_input_json(program: &Program, action_name: &str, args: &[Value]) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("action".into(), serde_json::Value::String(action_name.to_owned()));
+    let encoded_args: Vec<serde_json::Value> =
+        args.iter().map(|v| value_json(program, v)).collect();
+    obj.insert("args".into(), serde_json::Value::Array(encoded_args));
+    serde_json::Value::Object(obj)
+}
+
 /// A value as serde writes the Rust type it would be: a struct is an object, a tuple, a set or
 /// a sequence an array, a map an array of `[key, value]`, an atom or a constructor without
 /// fields its name, and a constructor with fields `{ "Name": payload }`. Fixed-width
@@ -1048,6 +1362,22 @@ impl Serialize for JsonValue<'_> {
             Value::Bool(b) => s.serialize_bool(*b),
             Value::Int(n) => s.serialize_i64(*n),
             Value::BitVec(bits) => bits.serialize(s),
+            Value::Float(f) => {
+                if f.is_nan() {
+                    s.serialize_str("NaN")
+                } else if f.is_infinite() {
+                    s.serialize_str(if f.to_f64().is_sign_negative() {
+                        "-Infinity"
+                    } else {
+                        "Infinity"
+                    })
+                } else {
+                    s.serialize_f64(f.to_f64())
+                }
+            }
+            Value::Char(c) => s.serialize_str(&c.to_string()),
+            Value::Rational(r) => s.serialize_str(&r.to_string()),
+            Value::String(text) => s.serialize_str(text),
             Value::Atom(ty, index) => {
                 let def = program.def(*ty);
                 match &def.kind {
@@ -1223,6 +1553,9 @@ enum TraceKind<'a> {
         #[serde(flatten)]
         at: At<'a>,
         misses: Vec<MissJson<'a>>,
+        /// How many states the run could be in before `line`: `misses` is a sample of them
+        /// when it has fewer.
+        states: usize,
     },
     /// `--strict`: the system refused the input at `line`, but it is enabled in every state
     /// the run could be in there, so no behavior of the model refuses it.
@@ -1243,10 +1576,17 @@ enum TraceKind<'a> {
         #[serde(flatten)]
         at: At<'a>,
         misses: Vec<MissJson<'a>>,
+        /// How many states the run could be in before `line`: `misses` is a sample of them
+        /// when it has fewer.
+        states: usize,
     },
     Error {
         message: &'a str,
         location: Option<Location>,
+        /// `budget` when the run could be in more states than `--max-states` allows
+        /// (exit 20).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<&'static str>,
         /// The line of the trace the check had got to.
         line: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1377,17 +1717,22 @@ pub fn trace_report(
             let outside_bounds = Bounds::of(program, &report.outcome);
             (TraceKind::StepProperty { name, at: at(*i), outside_bounds }, behavior)
         }
-        trace::Outcome::Diverges { at: i, behavior, misses } => {
+        trace::Outcome::Diverges { at: i, behavior, misses, states } => {
             let at = at(*i);
             let misses = misses.iter().map(|miss| MissJson { program, miss }).collect();
             match report.outcome.kind() {
-                trace::Kind::MappingError => (TraceKind::MappingError { at, misses }, behavior),
-                _ => (TraceKind::Diverges { at, misses }, behavior),
+                trace::Kind::MappingError => {
+                    (TraceKind::MappingError { at, misses, states: *states }, behavior)
+                }
+                _ => (TraceKind::Diverges { at, misses, states: *states }, behavior),
             }
         }
-        trace::Outcome::Error { message, at: i, behavior, .. } => {
+        trace::Outcome::Error { message, at: i, behavior, cause, .. } => {
             let (line, log) = (i.map(|i| lines[i]), i.and_then(name_of));
-            (TraceKind::Error { message, location, line, log }, behavior)
+            let cause = cause.map(|cause| match cause {
+                trace::Cause::Budget => "budget",
+            });
+            (TraceKind::Error { message, location, cause, line, log }, behavior)
         }
     };
     let (sends, unmatched_receives) = match checked {
@@ -1486,7 +1831,7 @@ pub fn trace_error(
         sends: None,
         unmatched_receives: None,
         log: None,
-        outcome: TraceKind::Error { message, location, line: None, log: None },
+        outcome: TraceKind::Error { message, location, cause: None, line: None, log: None },
         unchecked: &[],
         states: 0,
         matched: 0,
@@ -1574,7 +1919,7 @@ impl Serialize for WhyJson<'_> {
                 map.serialize_entry("of", of)?;
                 map.serialize_entry("step", &Step { program, state: step })?;
             }
-            Why::Differs { step, differences } => {
+            Why::Differs { step, differences, candidates, allowed } => {
                 map.serialize_entry("kind", "differs")?;
                 map.serialize_entry("step", &step.as_ref().map(|state| Step { program, state }))?;
                 let differences: Vec<DifferenceJson> = differences
@@ -1582,6 +1927,14 @@ impl Serialize for WhyJson<'_> {
                     .map(|difference| DifferenceJson { program, difference })
                     .collect();
                 map.serialize_entry("differences", &differences)?;
+                if *candidates > 1 {
+                    map.serialize_entry("candidates", candidates)?;
+                }
+                if !allowed.is_empty() {
+                    let allowed: Vec<JsonValue> =
+                        allowed.iter().map(|value| JsonValue { program, value }).collect();
+                    map.serialize_entry("allowed", &allowed)?;
+                }
             }
         }
         map.end()

@@ -14,8 +14,10 @@ use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     io::Write,
     mem,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
+    sync::OnceLock,
     time::Instant,
 };
 
@@ -46,9 +48,85 @@ type CuModule = *mut c_void;
 type CuFunction = *mut c_void;
 type CuDevicePtr = u64;
 
+// CUDA Driver API, CUresult: these faults require restarting the process.
+// A destroyed context (709), assertion (710), OOM or failed JIT does not.
+// Each check owns a private context. Never reset the device or another
+// worker's context, and do not retry a process fault on every model.
+#[derive(Default)]
+struct ProcessFault(OnceLock<CuResult>);
+
+impl ProcessFault {
+    fn observe(&self, code: CuResult) {
+        if matches!(code, 226 | 700 | 702 | 714..=719 | 721 | 810 | 911) {
+            let _ = self.0.set(code);
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match self.0.get() {
+            Some(code) => Err(format!("CUDA error {code} requires a process restart")),
+            None => Ok(()),
+        }
+    }
+}
+
+static PROCESS_FAULT: ProcessFault = ProcessFault(OnceLock::new());
+
+pub(super) fn check_process() -> Result<(), String> {
+    PROCESS_FAULT.check()
+}
+
+// Only an invalid image, missing device binary, invalid PTX or unsupported
+// PTX version can justify discarding a cached module and compiling it again.
+fn rejected_image(code: CuResult) -> bool {
+    matches!(code, 200 | 209 | 218 | 222)
+}
+
+#[test]
+fn process_faults_disable_future_checks_without_resetting_other_contexts() {
+    let fault = ProcessFault::default();
+    for code in [0, 1, 2, 100, 200, 209, 218, 222, 701, 709, 710, 720, 909, 999] {
+        fault.observe(code);
+        assert_eq!(fault.check(), Ok(()), "CUresult {code}");
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(|| fault.observe(700));
+    });
+    let reason = fault.check().unwrap_err();
+    assert!(reason.contains("700") && reason.contains("restart"), "{reason}");
+    for code in [0, 2, 710, 719] {
+        fault.observe(code);
+        assert_eq!(fault.check(), Err(reason.clone()));
+    }
+}
+
+#[test]
+fn only_image_errors_should_evict_cached_ptx() {
+    for code in [200, 209, 218, 222] {
+        assert!(rejected_image(code));
+    }
+    for code in [2, 201, 700, 702, 709, 710, 719, 810] {
+        assert!(!rejected_image(code));
+    }
+}
+
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+// Own the loader reference until these symbols win publication. Failed
+// lookups and racing initializers release their extra reference on return.
+struct DriverHandle(*mut c_void);
+
+impl Drop for DriverHandle {
+    fn drop(&mut self) {
+        // SAFETY: this handle comes from a successful dlopen, owned exactly once.
+        unsafe {
+            let _ = dlclose(self.0);
+        }
+    }
 }
 
 #[repr(C)]
@@ -61,7 +139,7 @@ struct StatusWords {
     fault_kind: u32,
     fault_id: u32,
     batch_flen: u32,
-    _pad: u32,
+    batch_wins: u32,
 }
 
 #[repr(C)]
@@ -129,7 +207,13 @@ struct CudaApi {
 }
 
 impl CudaApi {
-    fn load() -> Result<Self, String> {
+    fn load() -> Result<&'static Self, String> {
+        // Only immutable driver entry points are shared. Failed loads are
+        // retryable and every model gets its own context and allocations.
+        static DRIVER: OnceLock<CudaApi> = OnceLock::new();
+        if let Some(api) = DRIVER.get() {
+            return Ok(api);
+        }
         let mut handle = ptr::null_mut();
         for name in [c"libcuda.so.1", c"libcuda.so"] {
             // SAFETY: `name` is a valid NUL-terminated static C string passed to POSIX `dlopen`.
@@ -141,6 +225,7 @@ impl CudaApi {
         if handle.is_null() {
             return Err("libcuda.so.1 not found (no NVIDIA CUDA driver installed)".to_owned());
         }
+        let library = DriverHandle(handle);
         macro_rules! sym {
             ($name:literal) => {{
                 let cname = CString::new($name).map_err(|e| e.to_string())?;
@@ -156,7 +241,7 @@ impl CudaApi {
                 }
             }};
         }
-        Ok(Self {
+        let api = Self {
             cuInit: sym!("cuInit"),
             cuDeviceGet: sym!("cuDeviceGet"),
             cuDeviceGetAttribute: sym!("cuDeviceGetAttribute"),
@@ -176,13 +261,19 @@ impl CudaApi {
             cuLaunchKernel: sym!("cuLaunchKernel"),
             cuCtxSynchronize: sym!("cuCtxSynchronize"),
             cuGetErrorName: sym!("cuGetErrorName"),
-        })
+        };
+        Ok(DRIVER.get_or_init(|| {
+            // The process-wide function pointers require one live handle.
+            mem::forget(library);
+            api
+        }))
     }
 
     fn check(&self, code: CuResult, ctx: &str) -> Result<(), String> {
         if code == 0 {
             return Ok(());
         }
+        PROCESS_FAULT.observe(code);
         let mut p: *const c_char = ptr::null();
         // SAFETY: `cuGetErrorName` writes a static NUL-terminated string pointer into `p`.
         let name = unsafe {
@@ -197,7 +288,7 @@ impl CudaApi {
 }
 
 struct CudaCtx {
-    api: CudaApi,
+    api: &'static CudaApi,
     ctx: CuContext,
     sm_major: i32,
     sm_minor: i32,
@@ -208,6 +299,7 @@ struct CudaCtx {
 
 impl CudaCtx {
     fn new() -> Result<Self, String> {
+        check_process()?;
         let api = CudaApi::load()?;
         // SAFETY: `cuInit(0)` initializes the CUDA driver; safe to call multiple times.
         api.check(unsafe { (api.cuInit)(0) }, "cuInit")?;
@@ -241,13 +333,13 @@ impl CudaCtx {
             "cuDeviceGetAttribute(minor)",
         )?;
         // SAFETY: `sm_count` is a valid out-pointer for device `dev`.
-        let _ = unsafe {
+        PROCESS_FAULT.observe(unsafe {
             (api.cuDeviceGetAttribute)(&mut sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev)
-        };
+        });
         // SAFETY: `l2_bytes` is a valid out-pointer for device `dev`.
-        let _ = unsafe {
+        PROCESS_FAULT.observe(unsafe {
             (api.cuDeviceGetAttribute)(&mut l2_bytes, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev)
-        };
+        });
         let mut total_mem = 0usize;
         // SAFETY: `total_mem` is a valid out-pointer for device `dev`.
         api.check(unsafe { (api.cuDeviceTotalMem_v2)(&mut total_mem, dev) }, "cuDeviceTotalMem")?;
@@ -270,7 +362,12 @@ impl CudaCtx {
         let mut total = 0usize;
         // SAFETY: `free` and `total` are valid out-pointers in the active CUDA context.
         let rc = unsafe { (self.api.cuMemGetInfo_v2)(&mut free, &mut total) };
-        if rc == 0 { free } else { self.total_mem / 2 }
+        if rc == 0 {
+            free
+        } else {
+            PROCESS_FAULT.observe(rc);
+            self.total_mem / 2
+        }
     }
 
     /// Computes hardware-tuned `(part_k, tgs_per_part)` so simultaneously executing partitions
@@ -288,7 +385,7 @@ impl CudaCtx {
         let mut dptr: CuDevicePtr = 0;
         // SAFETY: `dptr` receives a newly allocated device buffer of `bytes` bytes.
         self.api.check(unsafe { (self.api.cuMemAlloc_v2)(&mut dptr, bytes) }, "cuMemAlloc")?;
-        Ok(CudaBuf { api: &self.api, ptr: dptr, len: bytes })
+        Ok(CudaBuf { api: self.api, ptr: dptr, len: bytes })
     }
 
     fn alloc_zeroed(&self, bytes: usize) -> Result<CudaBuf<'_>, String> {
@@ -297,26 +394,24 @@ impl CudaCtx {
         Ok(buf)
     }
 
-    fn load_ptx(&self, ptx: &str) -> Result<CudaMod<'_>, String> {
+    fn load_ptx(&self, ptx: &str) -> Result<CudaMod<'_>, (CuResult, String)> {
         let mut c_ptx = Vec::with_capacity(ptx.len() + 1);
         c_ptx.extend_from_slice(ptx.as_bytes());
         c_ptx.push(0);
         let mut module: CuModule = ptr::null_mut();
         // SAFETY: `c_ptx` is a valid NUL-terminated PTX image; `cuModuleLoadDataEx` compiles it
         // into the current CUDA context and writes the handle to `module`.
-        self.api.check(
-            unsafe {
-                (self.api.cuModuleLoadDataEx)(
-                    &mut module,
-                    c_ptx.as_ptr().cast::<c_void>(),
-                    0,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            },
-            "cuModuleLoadDataEx",
-        )?;
-        Ok(CudaMod { api: &self.api, module })
+        let code = unsafe {
+            (self.api.cuModuleLoadDataEx)(
+                &mut module,
+                c_ptx.as_ptr().cast::<c_void>(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        self.api.check(code, "cuModuleLoadDataEx").map_err(|reason| (code, reason))?;
+        Ok(CudaMod { api: self.api, module })
     }
 
     fn launch(
@@ -362,11 +457,23 @@ impl Drop for CudaCtx {
         if !self.ctx.is_null() {
             // SAFETY: `self.ctx` was created by `cuCtxCreate_v2` and is destroyed once here.
             unsafe {
-                let _ = (self.api.cuCtxDestroy_v2)(self.ctx);
+                PROCESS_FAULT.observe((self.api.cuCtxDestroy_v2)(self.ctx));
             }
             self.ctx = ptr::null_mut();
         }
     }
+}
+
+#[test]
+fn cuda_bindings_outlive_individual_checks() {
+    let Ok(first) = CudaCtx::new() else { return };
+    let api = first.api;
+    first.alloc(4).unwrap().upload_pod(&37u32).unwrap();
+    drop(first);
+    let second = CudaCtx::new().unwrap();
+    assert!(ptr::eq(api, second.api));
+    let value = second.alloc_zeroed(4).unwrap().download_pod::<u32>().unwrap();
+    assert_eq!(value, 0);
 }
 
 struct CudaBuf<'a> {
@@ -449,7 +556,7 @@ impl Drop for CudaBuf<'_> {
         if self.ptr != 0 {
             // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` and is freed once here.
             unsafe {
-                let _ = (self.api.cuMemFree_v2)(self.ptr);
+                PROCESS_FAULT.observe((self.api.cuMemFree_v2)(self.ptr));
             }
             self.ptr = 0;
         }
@@ -479,41 +586,44 @@ impl Drop for CudaMod<'_> {
         if !self.module.is_null() {
             // SAFETY: `self.module` was loaded by `cuModuleLoadDataEx` and is unloaded once here.
             unsafe {
-                let _ = (self.api.cuModuleUnload)(self.module);
+                PROCESS_FAULT.observe((self.api.cuModuleUnload)(self.module));
             }
             self.module = ptr::null_mut();
         }
     }
 }
 
-fn find_clang() -> Option<&'static str> {
-    [
-        "clang++",
-        "/home/linuxbrew/.linuxbrew/bin/clang++",
-        "/usr/bin/clang++",
-        "/usr/local/bin/clang++",
-    ]
-    .into_iter()
-    .find(|&cand| {
-        Command::new(cand)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
+// Resolve the executable itself: metadata("clang++") inspects the working
+// directory, not the PATH entry that actually compiled a cached module.
+fn find_clang() -> Option<&'static Path> {
+    static CLANG: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CLANG
+        .get_or_init(|| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            std::env::split_paths(&path)
+                .chain(
+                    ["/home/linuxbrew/.linuxbrew/bin", "/usr/bin", "/usr/local/bin"]
+                        .map(PathBuf::from),
+                )
+                .filter_map(|dir| std::path::absolute(dir.join("clang++")).ok())
+                .find(|cand| {
+                    cand.is_file()
+                        && Command::new(cand)
+                            .arg("--version")
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success())
+                })
+        })
+        .as_deref()
 }
 
-fn ptx_cache_dir() -> Option<std::path::PathBuf> {
+fn ptx_cache_dir() -> Option<PathBuf> {
     if std::env::var_os("SPOCK_CUDA_NO_CACHE").is_some() {
         return None;
     }
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
-        return Some(std::path::PathBuf::from(xdg).join("spock").join("cuda-ptx"));
-    }
-    std::env::var_os("HOME")
-        .filter(|s| !s.is_empty())
-        .map(|h| std::path::PathBuf::from(h).join(".cache").join("spock").join("cuda-ptx"))
+    crate::compiler_cache_dir("cuda-ptx")
 }
 
 /// Minimal pure-Rust SHA-256 for collision-free PTX cache keys (zero extra crate deps).
@@ -590,6 +700,123 @@ fn sha256_hex(chunks: &[&[u8]]) -> String {
 
 static PTX_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// Match CacheDir's newest-writes policy, scoped strictly to Spock's PTX files.
+// Other tools and old Spock versions can share the user's cache directory.
+const PTX_CACHE_KEEP: usize = 256;
+const PTX_FOOTER: &str = "\n// spock-ptx-v3 ";
+
+fn prune_ptx_cache(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let key = name.to_str()?.strip_prefix("spock-")?.strip_suffix(".ptx")?;
+            if key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((meta.modified().ok()?, entry.path()))
+        })
+        .collect();
+    if files.len() > keep {
+        files.sort_unstable();
+        let excess = files.len() - keep;
+        for (_, path) in files.into_iter().take(excess) {
+            // A matching filename alone is insufficient in a user-supplied directory.
+            if read_cached_ptx(&path).is_some() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+// A valid PTX module for a *different* model can still load successfully.
+// Bind the generated bytes to the requested key, treating any mismatch as a miss.
+fn ptx_checksum(path: &Path, ptx: &str) -> String {
+    sha256_hex(&[path.file_name().unwrap_or_default().as_encoded_bytes(), b"\0", ptx.as_bytes()])
+}
+
+fn read_cached_ptx(path: &Path) -> Option<String> {
+    let mut entry = std::fs::read_to_string(path).ok()?;
+    let (ptx, checksum) = entry.rsplit_once(PTX_FOOTER)?;
+    if ptx.is_empty() || ptx_checksum(path, ptx) != checksum {
+        return None;
+    }
+    entry.truncate(ptx.len());
+    Some(entry)
+}
+
+fn write_cached_ptx(path: &Path, ptx: &str) {
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let seq = PTX_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("ptx.tmp.{}.{seq}", std::process::id()));
+    let Ok(mut file) = std::fs::File::create_new(&tmp) else { return };
+    let checksum = ptx_checksum(path, ptx);
+    if write!(file, "{ptx}{PTX_FOOTER}{checksum}").is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        prune_ptx_cache(dir, PTX_CACHE_KEEP);
+    } else {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
+#[test]
+fn ptx_cache_binds_entries_to_keys_and_prunes_only_owned_files() {
+    use std::{
+        fs,
+        time::{Duration, SystemTime},
+    };
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("spock-ptx-test-{}-{stamp}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = |i: u32| dir.join(format!("spock-{i:064x}.ptx"));
+    for i in 0..4 {
+        write_cached_ptx(&path(i), "module");
+        assert_eq!(read_cached_ptx(&path(i)).as_deref(), Some("module"));
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(i) + 1);
+        fs::File::options().write(true).open(path(i)).unwrap().set_modified(time).unwrap();
+    }
+    fs::copy(path(0), path(4)).unwrap();
+    assert_eq!(read_cached_ptx(&path(4)), None);
+    write_cached_ptx(&path(4), "module");
+    let changed = fs::read_to_string(path(4)).unwrap().replace("module", "edited");
+    fs::write(path(4), changed).unwrap();
+    assert_eq!(read_cached_ptx(&path(4)), None);
+    fs::remove_file(path(4)).unwrap();
+
+    let unrelated = [
+        dir.join(format!("{:064x}.ptx", 1)),
+        dir.join("spock-other.ptx"),
+        path(8).with_extension("ptx.tmp.1"),
+        path(9),
+    ];
+    for file in &unrelated {
+        fs::write(file, "keep").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+    std::os::unix::fs::symlink(&unrelated[0], path(5)).unwrap();
+    fs::create_dir(path(6)).unwrap();
+    prune_ptx_cache(&dir, 2);
+    assert!(!path(0).exists() && !path(1).exists());
+    assert!(path(2).exists() && path(3).exists());
+    assert!(path(5).is_symlink() && path(6).is_dir());
+    for file in unrelated {
+        assert_eq!(fs::read_to_string(file).unwrap(), "keep");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn compile_cuda_to_ptx(
     src: &str,
     sm_major: i32,
@@ -620,13 +847,15 @@ fn compile_cuda_to_ptx(
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
+                    .map(|d| d.as_nanos())
                     .unwrap_or(0);
-                format!("{}:{}:{mt}", clang, m.len())
+                format!("{}:{mt}", m.len())
             })
-            .unwrap_or_else(|| clang.to_owned());
+            .unwrap_or_default();
         let key = sha256_hex(&[
-            b"spock-ptx-v1\0",
+            b"spock-ptx-v2\0",
+            clang.as_os_str().as_encoded_bytes(),
+            b"\0",
             arch.as_bytes(),
             b"\0",
             opt_flag.as_bytes(),
@@ -635,12 +864,11 @@ fn compile_cuda_to_ptx(
             b"\0",
             src.as_bytes(),
         ]);
-        dir.join(format!("{key}.ptx"))
+        dir.join(format!("spock-{key}.ptx"))
     });
     if allow_cache
         && let Some(ref path) = cache_path
-        && let Ok(cached) = std::fs::read_to_string(path)
-        && !cached.is_empty()
+        && let Some(cached) = read_cached_ptx(path)
     {
         return Ok((cached, cache_path, true));
     }
@@ -663,7 +891,7 @@ fn compile_cuda_to_ptx(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn {clang}: {e}"))?;
+        .map_err(|e| format!("failed to spawn {}: {e}", clang.display()))?;
 
     let src_owned = src.to_owned();
     if let Some(mut stdin) = child.stdin.take() {
@@ -703,7 +931,7 @@ fn compile_cuda_to_ptx(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("failed waiting on {clang}: {e}"));
+                return Err(format!("failed waiting on {}: {e}", clang.display()));
             }
         }
     };
@@ -717,15 +945,8 @@ fn compile_cuda_to_ptx(
         ));
     }
     let ptx = String::from_utf8(out_bytes).map_err(|e| format!("non-UTF8 PTX: {e}"))?;
-    if let Some(ref path) = cache_path
-        && let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_ok()
-    {
-        let seq = PTX_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("ptx.tmp.{}.{seq}", std::process::id()));
-        if std::fs::write(&tmp, ptx.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+    if let Some(ref path) = cache_path {
+        write_cached_ptx(path, &ptx);
     }
     Ok((ptx, cache_path, false))
 }
@@ -740,38 +961,44 @@ fn compile_and_load<'a>(
     if budget.is_zero() {
         return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
     }
-    let t_clang = Instant::now();
+    let start = Instant::now();
+    let deadline = start + *budget;
     let (ptx, cache_path, from_cache) =
-        compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, t_clang + *budget, true)?;
-    let clang_dur = t_clang.elapsed();
-    let clang_ms = clang_dur.as_secs_f64() * 1000.0;
-    *budget = budget.saturating_sub(clang_dur);
-    if !from_cache && budget.is_zero() {
+        compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline, true)?;
+    let mut clang_dur = start.elapsed();
+    if Instant::now() >= deadline {
         return Err(format!(
             "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget before ptxas"
         ));
     }
-    let t_ptxas = Instant::now();
     let (module, ptx_len) = match ctx.load_ptx(&ptx) {
         Ok(m) => (m, ptx.len()),
-        Err(_) if from_cache => {
+        Err((code, _)) if from_cache && rejected_image(code) => {
             if let Some(ref path) = cache_path {
                 let _ = std::fs::remove_file(path);
             }
-            if budget.is_zero() {
+            let retry = Instant::now();
+            if retry >= deadline {
                 return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
             }
-            let t_retry = Instant::now();
             let (fresh_ptx, _, _) =
-                compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, t_retry + *budget, false)?;
-            *budget = budget.saturating_sub(t_retry.elapsed());
-            (ctx.load_ptx(&fresh_ptx)?, fresh_ptx.len())
+                compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline, false)?;
+            clang_dur += retry.elapsed();
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget before ptxas"
+                ));
+            }
+            (ctx.load_ptx(&fresh_ptx).map_err(|(_, reason)| reason)?, fresh_ptx.len())
         }
-        Err(e) => return Err(e),
+        Err((_, reason)) => return Err(reason),
     };
-    let ptxas_dur = t_ptxas.elapsed();
-    let ptxas_ms = ptxas_dur.as_secs_f64() * 1000.0;
-    *budget = budget.saturating_sub(ptxas_dur);
+    // A failed load and a fresh compile share one deadline. Debit the
+    // elapsed interval once, including the retry in the clang timing only.
+    let elapsed = start.elapsed();
+    *budget = budget.saturating_sub(elapsed);
+    let clang_ms = clang_dur.as_secs_f64() * 1000.0;
+    let ptxas_ms = elapsed.saturating_sub(clang_dur).as_secs_f64() * 1000.0;
     Ok((module, clang_ms, ptxas_ms, ptx_len))
 }
 
@@ -866,6 +1093,71 @@ fn decode_fault(prog: &PackedProgram, st: StatusWords, depth: u32) -> Option<Pac
         9 => Some(PackedOutcome::SetDomainExceeded),
         10 => Some(PackedOutcome::LoopBudgetExceeded),
         _ => Some(PackedOutcome::EvalError),
+    }
+}
+
+// The narrow kernel uses one warp. Each flat action emits at most one
+// candidate per parent, so there can be at most WIDTH candidates and wins.
+// All five scratch buffers and both frontiers start with >= 65,536 slots.
+#[derive(Default)]
+struct NarrowBatch {
+    streak: usize,
+    kernel: Option<CuFunction>,
+    work_limit: Option<usize>,
+}
+
+impl NarrowBatch {
+    const WIDTH: usize = 32;
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &mut self,
+        ctx: &CudaCtx,
+        module: &CudaMod<'_>,
+        prog: &PackedProgram,
+        status: &CudaBuf<'_>,
+        mut pointers: [CuDevicePtr; 7],
+        mut params: ParamsWords,
+        limit: usize,
+        seen_count: usize,
+        frontier_len: usize,
+    ) -> Result<Option<StatusWords>, String> {
+        let mut max_frontier = (Self::WIDTH / prog.actions.len().max(1)) as u32;
+        if frontier_len > max_frontier as usize {
+            self.streak = 0;
+            return Ok(None);
+        }
+        self.streak += 1;
+        if self.streak < 8 {
+            return Ok(None);
+        }
+        let work = *self.work_limit.get_or_insert_with(|| crate::lower::batch_work_limit(prog));
+        let capacity = limit.saturating_sub(seen_count) / Self::WIDTH;
+        let mut steps = capacity.min(work).min(16 << (self.streak - 8).min(3)) as u32;
+        if steps < 2 {
+            return Ok(None);
+        }
+        let kernel = match self.kernel {
+            Some(f) => f,
+            None => *self.kernel.insert(module.func("narrow_levels")?),
+        };
+        params.frontier_len = frontier_len as u32;
+        params.seen_count = checked_u32(seen_count, "cuda narrow seen count")?;
+        params.cand_cap = Self::WIDTH as u32;
+        params.slice_cap = Self::WIDTH as u32;
+        status.upload_pod(&StatusWords::default())?;
+        let mut st = status.ptr;
+        let mut args = [ptr::null_mut(); 11];
+        for (arg, p) in args.iter_mut().zip(&mut pointers) {
+            *arg = ptr::from_mut(p).cast();
+        }
+        args[7] = ptr::from_mut(&mut st).cast();
+        args[8] = ptr::from_mut(&mut params).cast();
+        args[9] = ptr::from_mut(&mut steps).cast();
+        args[10] = ptr::from_mut(&mut max_frontier).cast();
+        ctx.launch(kernel, 1, Self::WIDTH as u32, &mut args)?;
+        ctx.sync()?;
+        Ok(Some(status.download_pod()?))
     }
 }
 
@@ -1057,8 +1349,48 @@ fn run_quot32(
         )));
     }
 
+    let mut narrow = NarrowBatch::default();
     while frontier_len > 0 {
         stats.levels += 1;
+        if max_distinct.is_none()
+            && let Some(st) = narrow.run(
+                ctx,
+                module,
+                prog,
+                &status_buf,
+                [frontier_a.ptr, frontier_b.ptr, seen_table.ptr, 0, 0, 0, 0],
+                ParamsWords {
+                    table_mask: (table_cap - 1) as u32,
+                    part_mask,
+                    table_k,
+                    disp_bits,
+                    ..ParamsWords::default()
+                },
+                table_cap * 58 / 100,
+                seen_count,
+                frontier_len,
+            )?
+        {
+            // The kernel returns only completed levels, so a fault refers to
+            // the frontier at the same depth as in the one-level path.
+            depth += st.next_count;
+            if matches!(st.fault_kind, 6 | 7) {
+                return Ok(None);
+            }
+            if let Some(out) = decode_fault(prog, st, depth) {
+                stats.compile_ms += lazy_compile_ms;
+                stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                stats.table_cap = table_cap;
+                return Ok(Some((out, stats)));
+            }
+            if st.next_count % 2 != 0 {
+                mem::swap(&mut frontier_a, &mut frontier_b);
+            }
+            generated += (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+            seen_count += st.batch_wins as usize;
+            frontier_len = st.batch_flen as usize;
+            continue;
+        }
 
         let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
         let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
@@ -1503,8 +1835,46 @@ fn run_inline63(
         )));
     }
 
+    let mut narrow = NarrowBatch::default();
     while frontier_len > 0 {
         stats.levels += 1;
+        if max_distinct.is_none()
+            && let Some(st) = narrow.run(
+                ctx,
+                module,
+                prog,
+                &status_buf,
+                [frontier_a.ptr, frontier_b.ptr, seen_table.ptr, 0, 0, 0, 0],
+                ParamsWords {
+                    table_mask: (table_cap - 1) as u32,
+                    part_mask,
+                    ..ParamsWords::default()
+                },
+                table_cap * 58 / 100,
+                seen_count,
+                frontier_len,
+            )?
+        {
+            // The kernel returns only completed levels, so a fault refers to
+            // the frontier at the same depth as in the one-level path.
+            depth += st.next_count;
+            if matches!(st.fault_kind, 6 | 7) {
+                return Ok(None);
+            }
+            if let Some(out) = decode_fault(prog, st, depth) {
+                stats.compile_ms += lazy_compile_ms;
+                stats.bfs_ms = (t_bfs.elapsed().as_secs_f64() * 1000.0 - lazy_compile_ms).max(0.0);
+                stats.table_cap = table_cap;
+                return Ok(Some((out, stats)));
+            }
+            if st.next_count % 2 != 0 {
+                mem::swap(&mut frontier_a, &mut frontier_b);
+            }
+            generated += (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+            seen_count += st.batch_wins as usize;
+            frontier_len = st.batch_flen as usize;
+            continue;
+        }
 
         let est_new = ((frontier_len as f64) * growth_ratio).ceil() as usize;
         let max_possible = frontier_len.saturating_mul(prog.actions.len().max(1));
@@ -1929,8 +2299,55 @@ fn run_slab(
         ));
     }
 
+    let mut narrow = NarrowBatch::default();
     while frontier_len > 0 {
         stats.levels += 1;
+        if max_distinct.is_none()
+            && let Some(st) = narrow.run(
+                ctx,
+                module,
+                prog,
+                &status_buf,
+                [
+                    frontier_a.ptr,
+                    frontier_b.ptr,
+                    seen_table.ptr,
+                    seen_slab.ptr,
+                    candidates.ptr,
+                    winner_slots.ptr,
+                    winner_sids.ptr,
+                ],
+                ParamsWords {
+                    table_mask: (table_cap - 1) as u32,
+                    new_k: checked_u32(slab_cap, "cuda narrow slab cap")?,
+                    ..ParamsWords::default()
+                },
+                (table_cap * 58 / 100).min(slab_cap),
+                seen_count,
+                frontier_len,
+            )?
+        {
+            // The kernel returns only completed levels, so a fault refers to
+            // the frontier at the same depth as in the one-level path.
+            depth += st.next_count;
+            if matches!(st.fault_kind, 6 | 7) {
+                return Err(format!("CUDA SLAB narrow overflow (fault {})", st.fault_kind));
+            }
+            if let Some(out) = decode_fault(prog, st, depth) {
+                stats.bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
+                stats.table_cap = table_cap;
+                stats.slab_cap = slab_cap;
+                return Ok((out, stats));
+            }
+            if st.next_count % 2 != 0 {
+                mem::swap(&mut frontier_a, &mut frontier_b);
+                mem::swap(&mut front_a_cap, &mut front_b_cap);
+            }
+            generated += (u64::from(st.gen_hi) << 32) | u64::from(st.gen_lo);
+            seen_count += st.batch_wins as usize;
+            frontier_len = st.batch_flen as usize;
+            continue;
+        }
         let safe_cand = ((cand_cap as f64) * 0.72) as usize;
         let mut chunk_limit =
             ((safe_cand as f64) / avg_fanout.max(1.0)).floor().max(256.0) as usize;

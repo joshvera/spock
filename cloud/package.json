@@ -1,0 +1,39 @@
+{
+  "name": "spock-cloud",
+  "version": "0.18.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Workers + Cloudflare Containers + KeystoneDB runner for spock cloud",
+  "scripts": {
+    "types": "cf workers types",
+    "build": "cf build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "dev": "cf dev",
+    "deploy": "cf deploy"
+  },
+  "dependencies": {
+    "@cloudflare/kumo": "^2.20.0",
+    "@phosphor-icons/react": "^2.1.10",
+    "fuse.js": "^7.5.0",
+    "hono": "^5.0.2",
+    "keystonedb": "^0.4.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "recharts": "^3.11.3",
+    "simple-icons": "^16.41.0",
+    "wouter": "^3.13.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "cf": "^1.1.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.2"
+  }
+}

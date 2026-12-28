@@ -107,6 +107,12 @@ engine, saying why on stderr. A program that uses `Nat` (RFD0018) is ineligible,
 safety-only mode and before any seed state is evaluated, and packed lowering refuses it on its
 own: `Nat requires the CPU check: the GPU has no Nat boundary check yet`.
 
+Each CUDA check owns its context. A failed check still destroys that context.
+For faults that [NVIDIA's CUresult reference](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html)
+says require a process restart, later checks in this process fall back to the
+CPU before GPU seeding. Spock never resets the device. A context-local failure
+such as a device assertion still allows the next check to create a fresh context.
+
 ### 5. Phased Implementation
 
 1. **Phase 1 (`crates/spock_gpu`, packed CPU oracle):** `PackedLayout`, flat action-mask lowering
@@ -145,6 +151,13 @@ Compiler & codegen highlights:
   capacities (`3 -> 7 -> 15 -> 31`) with canonical zero-padding.
 - Multi-word `WideSet` (`65..=512` elements) with sound per-chunk `possible` bitmasks,
   `{ m for m in S if static_pred(m) } -> S & mask` folding, and bitmask-collapsed quantifiers.
+- Constant calls and maps. Each lowering can reuse up to 4,096 completed pure recursive
+  calls with at most eight scalar constant arguments and a scalar constant result. The key
+  includes the function and all argument values. Arguments are always evaluated first.
+  Integer, Boolean, character and atom constants qualify. A runtime variable never does.
+  The compiler also folds chains of constant map writes and compares a runtime scalar
+  `contains_key` probe against the actual keys in a constant map of up to 64 entries.
+  A missing key differs from one holding `false`. Even an empty map evaluates its probe.
 - Bounded lowering (P1-V). A quantifier over a multi-word set of a linear domain lowers to one
   runtime loop over the words (`QuantBits` with `words`), in ascending order, under the same
   per-thread trip budget as `QuantRange`; it used to unroll one body per element, so nesting cost
@@ -216,6 +229,29 @@ plus Linux NVIDIA GeForce RTX 2080 Ti (68 SMs, 11 GiB GDDR6, `sm_75`, 616 GB/s):
 | `lamport_mutex` (`N = 4, C = 5`) | `SLAB` (12w) | 561,679,480 | 1,824 s | 19.175 s (def) / 13.506 s (`2^31`) | 13.172 s BFS (42.6M/s) | OOM (>11 GiB VRAM) |
 
 The `spock_gpu` M4 Pro times are best of several runs on an idle machine; the `warpspec` times come from separate sessions on the same M4 Pro, not alternating runs. An independent re-measurement of EWD998 under desktop load 4–6.5 gave `spock_gpu` 1.85–2.84 s BFS, which spans `warpspec`'s 1.873 s, so this table claims no speed-up over `warpspec` until both are re-measured back to back. The RTX 2080 Ti CUDA column is a separate discrete 616 GB/s GDDR6 host. *TLC's `EWD998.cfg` checks temporal properties `Liveness` and `TDSpec`; GPU runs check safety only (`skip_liveness = true`). CUDA cold wall-clock clears `~/.cache/spock/cuda-ptx` while `~/.nv/ComputeCache` retains driver SASS.
+
+### PaxosCommit follow-up, 2026-12-27
+
+The [individual runs](data/0010-paxos-two-rms.json) reproduce the state count
+in the paper for `paxos_commit::two_rms`. All 14 GPU runs returned success,
+1,321,761 distinct and 15,242,979 generated states, depth 28, and six 32-bit
+words per state. Each process ran `gpucheck specs/paxos_commit.spock --model
+two_rms --workers 1 --backends metal` or its `cuda` counterpart. The times
+below measure breadth-first search only. Compilation and setup are separate
+in the data.
+
+| Device | Runs | Median | Range |
+| --- | ---: | ---: | ---: |
+| Apple M1 Ultra, Metal | 7 | 86.5 ms | 84.1–92.2 ms |
+| NVIDIA RTX 2080 Ti, CUDA | 7 | 24.3 ms | 23.4–24.4 ms |
+
+Both machines carried other work during these runs. The Metal host differs
+from the paper's M4 Pro. A local build of WarpSpec v0.3.2 stopped while
+compiling its Metal pipeline for the supplied PaxosCommit configuration.
+Its configuration checks `PCTypeOK`, while the Spock port checks consistency.
+An attempt to match the consistency predicate was stopped after two minutes
+without a result. These runs establish the counts and device-specific timings.
+An alternating comparison still needs matching checks and an idle host.
 
 Corpus coverage: **100 / 184 (54.3%)** safety-eligible on Metal (0 parity failures; **41 / 41** `corpus_census` + 18-group strict adversarial regression verified with 0 mismatches on CUDA);
 **52 / 184** models run directly on GPU under default `spock check --gpu` on Metal (59 counting 7 init-decided models; temporal models fall back

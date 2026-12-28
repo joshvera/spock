@@ -1,0 +1,17 @@
+{
+  "name": "vitest-spock-example-dst-spidermonkey",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-wasm-guest.mjs",
+    "typecheck": "tsc --noEmit",
+    "spock": "npm run build && spock test spec/sync_outbox.spock"
+  },
+  "dependencies": {
+    "vitest-spock": "file:../.."
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -20,7 +20,7 @@
       "name": "State::not_solved"
     },
     "passed": false,
-    "seen_set": "packed",
+    "seen_set": "plain",
     "spec": "specs/die_hard.spock",
     "trace": [
       {

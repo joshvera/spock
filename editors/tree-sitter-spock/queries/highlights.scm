@@ -24,8 +24,17 @@
   "action"
 ] @keyword.function
 
+(actor_hook
+  kind: [
+    "init"
+    "done"
+    "loop"
+  ] @keyword.function)
+
 [
   "struct"
+  "actor"
+  "trait"
   "type"
   "impl"
 ] @keyword.type
@@ -36,14 +45,18 @@
   "spec"
   "let"
   "require"
+  "send"
+  "send_all"
   "refines"
   "via"
+  "hiding"
 ] @keyword
 
 [
   "if"
   "else"
   "match"
+  "receive"
 ] @keyword.conditional
 
 "for" @keyword.repeat
@@ -52,6 +65,8 @@
 [
   "all"
   "exists"
+  "exists_var"
+  "forall_var"
   "choose"
   "any"
   "in"
@@ -110,12 +125,21 @@
 (action_declaration
   name: (identifier) @function)
 
+(actor_action_declaration
+  name: (identifier) @function)
+
 (constructor_declaration
+  name: (identifier) @constructor)
+
+(receive_arm
   name: (identifier) @constructor)
 
 (constant_identifier) @constant
 
 (parameter
+  name: (identifier) @variable.parameter)
+
+(receive_parameter
   name: (identifier) @variable.parameter)
 
 (named_argument
@@ -198,17 +222,17 @@
 (call_expression
   function: (identifier) @function.builtin
   (#any-of? @function.builtin
-    "always" "eventually" "leads_to" "weakly_fair" "strongly_fair" "enabled" "steps_to"
-    "maps" "one_of" "possibly" "possibly_fair" "inevitably" "within" "once" "historically"
-    "previously" "weak_previously" "prev_distinct" "since" "almost_surely"))
+    "always" "eventually" "leads_to" "guarantees" "after" "weakly_fair" "strongly_fair" "enabled"
+    "steps_to" "maps" "one_of" "possibly" "possibly_fair" "inevitably" "within" "once"
+    "historically" "previously" "weak_previously" "prev_distinct" "since" "almost_surely"))
 
 (call_expression
   function: (identifier) @function.call
   (#match? @function.call "^[a-z_]")
   (#not-any-of? @function.call
-    "always" "eventually" "leads_to" "weakly_fair" "strongly_fair" "enabled" "steps_to"
-    "maps" "one_of" "possibly" "possibly_fair" "inevitably" "within" "once" "historically"
-    "previously" "weak_previously" "prev_distinct" "since" "almost_surely"))
+    "always" "eventually" "leads_to" "guarantees" "after" "weakly_fair" "strongly_fair" "enabled"
+    "steps_to" "maps" "one_of" "possibly" "possibly_fair" "inevitably" "within" "once"
+    "historically" "previously" "weak_previously" "prev_distinct" "since" "almost_surely"))
 
 (call_expression
   function: (identifier) @constructor
@@ -247,12 +271,16 @@
   (if_expression condition: (identifier) @constant)
   (match_expression value: (identifier) @constant)
   (match_arm (identifier) @constant)
+  (receive_arm guard: (identifier) @constant)
+  (receive_arm value: (identifier) @constant)
   (any_arms (identifier) @constant)
   (binder (identifier) @constant)
   (random_expression domain: (identifier) @constant)
   (let_statement (identifier) @constant)
   (require_statement (identifier) @constant)
   (require_let_statement (identifier) @constant)
+  (send_statement (identifier) @constant)
+  (send_all_statement (identifier) @constant)
   (setting value: (identifier) @constant)
   (const_declaration value: (identifier) @constant)
   (const_entry value: (identifier) @constant)
@@ -289,12 +317,16 @@
   (if_expression condition: (identifier) @constructor)
   (match_expression value: (identifier) @constructor)
   (match_arm (identifier) @constructor)
+  (receive_arm guard: (identifier) @constructor)
+  (receive_arm value: (identifier) @constructor)
   (any_arms (identifier) @constructor)
   (binder (identifier) @constructor)
   (random_expression domain: (identifier) @constructor)
   (let_statement (identifier) @constructor)
   (require_statement (identifier) @constructor)
   (require_let_statement (identifier) @constructor)
+  (send_statement (identifier) @constructor)
+  (send_all_statement (identifier) @constructor)
   (setting value: (identifier) @constructor)
   (const_declaration value: (identifier) @constructor)
   (const_entry value: (identifier) @constructor)
@@ -332,12 +364,16 @@
   (if_expression condition: (identifier) @variable)
   (match_expression value: (identifier) @variable)
   (match_arm (identifier) @variable)
+  (receive_arm guard: (identifier) @variable)
+  (receive_arm value: (identifier) @variable)
   (any_arms (identifier) @variable)
   (binder (identifier) @variable)
   (random_expression (identifier) @variable)
   (let_statement (identifier) @variable)
   (require_statement (identifier) @variable)
   (require_let_statement (identifier) @variable)
+  (send_statement (identifier) @variable)
+  (send_all_statement (identifier) @variable)
   (setting value: (identifier) @variable)
   (const_declaration value: (identifier) @variable)
   (const_entry value: (identifier) @variable)
@@ -358,6 +394,9 @@
 
 (unary_expression
   operator: _ @operator)
+
+(self_address_expression
+  "&" @operator)
 
 (range_expression
   operator: _ @operator)

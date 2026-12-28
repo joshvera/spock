@@ -1,0 +1,56 @@
+// Minimal self-contained two-phase commit fixture for vitest-spock tests.
+type Rm;
+
+type RmState =
+    | Working
+    | Prepared
+    | Committed
+    | Aborted
+
+struct State {
+    rm_state: Map<Rm, RmState>,
+}
+
+impl State {
+    action init() -> State {
+        State { rm_state: { r -> Working for r: Rm } }
+    }
+
+    action prepare(self, r: Rm) -> State {
+        require self.rm_state[r] == Working;
+        State { rm_state: self.rm_state.update(r, Prepared) }
+    }
+
+    action decide(self, r: Rm) -> State {
+        any {
+            {
+                require self.rm_state[r] == Working || self.rm_state[r] == Prepared;
+                require !(exists m: Rm { self.rm_state[m] == Committed });
+                State { rm_state: self.rm_state.update(r, Aborted) }
+            },
+            {
+                require all m: Rm { self.rm_state[m] == Prepared || self.rm_state[m] == Committed };
+                require self.rm_state[r] == Prepared;
+                State { rm_state: self.rm_state.update(r, Committed) }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any r: Rm {
+            any { self.prepare(r), self.decide(r) }
+        }
+    }
+
+    fn consistent(self) -> Bool {
+        !(exists r1: Rm { self.rm_state[r1] == Committed } && exists r2: Rm { self.rm_state[r2] == Aborted })
+    }
+}
+
+model three_rms {
+    type Rm = {r1, r2, r3};
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    deadlock = false;
+}

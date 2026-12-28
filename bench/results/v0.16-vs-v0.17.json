@@ -1,0 +1,107 @@
+{
+  "date": "2026-12-12",
+  "v016Rev": "af5d341",
+  "v017Rev": "3f3c690",
+  "repeats": 3,
+  "geomean": 0.9808084328313086,
+  "cases": [
+    {
+      "label": "paxos_commit.spock",
+      "distinct": 1321761,
+      "v016Ms": 4490.25,
+      "v017Ms": 4116.42,
+      "ratio": 0.9167
+    },
+    {
+      "label": "cf1s_folklore.spock",
+      "distinct": 2057174,
+      "v016Ms": 3748.74,
+      "v017Ms": 3753.13,
+      "ratio": 1.0012
+    },
+    {
+      "label": "btree.spock",
+      "distinct": 374727,
+      "v016Ms": 2020.99,
+      "v017Ms": 2041.03,
+      "ratio": 1.0099
+    },
+    {
+      "label": "paxos.spock",
+      "distinct": 25,
+      "v016Ms": 1449.25,
+      "v017Ms": 1289.86,
+      "ratio": 0.89
+    },
+    {
+      "label": "lamport_mutex.spock",
+      "distinct": 724274,
+      "v016Ms": 1018.71,
+      "v017Ms": 1014.08,
+      "ratio": 0.9955
+    },
+    {
+      "label": "bakery.spock",
+      "distinct": 655200,
+      "v016Ms": 950.58,
+      "v017Ms": 955.96,
+      "ratio": 1.0057
+    },
+    {
+      "label": "allocator_implementation.spock",
+      "distinct": 17701,
+      "v016Ms": 1035.17,
+      "v017Ms": 937.34,
+      "ratio": 0.9055
+    },
+    {
+      "label": "readers_writers.spock",
+      "distinct": 21527,
+      "v016Ms": 487.84,
+      "v017Ms": 493.63,
+      "ratio": 1.0119
+    },
+    {
+      "label": "bcast_byz.spock",
+      "distinct": 14424,
+      "v016Ms": 470.65,
+      "v017Ms": 460.83,
+      "ratio": 0.9792
+    },
+    {
+      "label": "token_ring_traits.spock:ring_audited",
+      "distinct": 16,
+      "v016Ms": 11.87,
+      "v017Ms": 11.96,
+      "ratio": 1.0081
+    },
+    {
+      "label": "task_app_db_net.spock:app_flaky_5",
+      "distinct": 8000,
+      "v016Ms": 24.94,
+      "v017Ms": 24.72,
+      "ratio": 0.9914
+    },
+    {
+      "label": "two_phase_traits.spock:four_rms_audited",
+      "distinct": 1568,
+      "v016Ms": 14.74,
+      "v017Ms": 14.98,
+      "ratio": 1.0162
+    },
+    {
+      "label": "kv_rpc_traits.spock:kv_4",
+      "distinct": 81,
+      "v016Ms": 12.25,
+      "v017Ms": 12.76,
+      "ratio": 1.042
+    },
+    {
+      "label": "dual_pipeline_traits.spock:dual_50",
+      "distinct": 1072,
+      "v016Ms": 12.04,
+      "v017Ms": 11.71,
+      "ratio": 0.9722
+    }
+  ]
+}

@@ -89,7 +89,10 @@ impl Tally {
                     .push(format!("{name}: formatted source doesn't parse: {}", e.message)),
                 Ok(again) => {
                     let after = shape(&again);
-                    if after == before || flattened_choice(&before, &after) {
+                    if after == before
+                        || flattened_choice(&before, &after)
+                        || migrated_closure(&before, &after, &formatted)
+                    {
                         self.formatted += 1;
                     } else {
                         self.mismatches.push(format!(
@@ -127,6 +130,17 @@ impl Tally {
 /// `any x: X { a, b }`. Not checked precisely: the trees differ only by `Any`s.
 fn flattened_choice(before: &str, after: &str) -> bool {
     before.contains("Any {") && before.matches("Any {").count() > after.matches("Any {").count()
+}
+
+/// The formatter also migrates legacy `|...|` pipe closures to `fn(...) { ... }` syntax; once
+/// migrated, a second format pass must leave the tree unchanged.
+fn migrated_closure(before: &str, after: &str, formatted: &str) -> bool {
+    before.contains("style: Pipe")
+        && !after.contains("style: Pipe")
+        && format(formatted)
+            .ok()
+            .and_then(|again| parse(&again).ok())
+            .is_some_and(|t| shape(&t) == after)
 }
 
 fn excerpt(s: &str, at: usize) -> String {

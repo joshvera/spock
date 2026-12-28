@@ -36,7 +36,7 @@ fn styled_check_keeps_every_character_of_the_plain_report() {
     let program = spock_types::load("colors.spock", SPEC, None).unwrap();
     let report = spock_engine::check(
         &program,
-        &Options { workers: 1, progress: false, max_distinct: Some(8), expected_distinct: None },
+        &Options { workers: 1, progress: false, max_distinct: Some(8), ..Options::default() },
     );
     assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
     let sources = |color| Sources {

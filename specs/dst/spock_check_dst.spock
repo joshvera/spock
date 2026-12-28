@@ -1,0 +1,111 @@
+// Self-hosted Deterministic Simulation Test specification for Spock ITSELF:
+// `spock_syntax` + `spock_types` + `spock_ir` + `spock_engine` + `spock_cache` + `spock_check`
+// running inside `spock-dst-wasm` under VFS crashes, torn writes, `ENOSPC`, bit-rot, NTP clock
+// jumps, and `BuildId` upgrades!
+
+struct SpockCheckDst {
+    verdict_sound: Bool,
+    no_cross_build_hit: Bool,
+    build_epoch: Int,
+    cache_hits: Int,
+    faults_active: Bool,
+    healed: Bool,
+}
+
+impl SpockCheckDst {
+    action init() -> SpockCheckDst {
+        SpockCheckDst {
+            verdict_sound: true,
+            no_cross_build_hit: true,
+            build_epoch: 1,
+            cache_hits: 0,
+            faults_active: false,
+            healed: true,
+        }
+    }
+
+    action check_model(self, model_idx: Int) -> SpockCheckDst {
+        require model_idx >= 0 && model_idx <= 2;
+        any h in self.cache_hits..=(self.cache_hits + 1) {
+            SpockCheckDst {
+                ..self,
+                verdict_sound: true,
+                no_cross_build_hit: true,
+                cache_hits: h,
+            }
+        }
+    }
+
+    action rotate_build(self) -> SpockCheckDst {
+        SpockCheckDst {
+            ..self,
+            build_epoch: self.build_epoch + 1,
+        }
+    }
+
+    action inject_disk_chaos(self, kind: Int) -> SpockCheckDst {
+        require kind >= 0 && kind <= 5;
+        SpockCheckDst {
+            ..self,
+            faults_active: true,
+        }
+    }
+
+    action heal_and_recheck(self) -> SpockCheckDst {
+        any h in (self.cache_hits + 1)..=(self.cache_hits + 2) {
+            SpockCheckDst {
+                ..self,
+                verdict_sound: true,
+                no_cross_build_hit: true,
+                cache_hits: h,
+                faults_active: false,
+                healed: true,
+            }
+        }
+    }
+
+    action next(self) -> SpockCheckDst {
+        any {
+            any m in 0..=2 { self.check_model(m) },
+            self.rotate_build(),
+            any kind in 0..=5 { self.inject_disk_chaos(kind) },
+            self.heal_and_recheck(),
+        }
+    }
+
+    fn cache_never_changes_answer(self) -> Bool {
+        self.verdict_sound && self.no_cross_build_hit
+    }
+
+    fn healed_when_clean(self) -> Bool {
+        self.faults_active || self.healed
+    }
+
+    fn monotonic(self, next: SpockCheckDst) -> Bool {
+        next.build_epoch >= self.build_epoch && next.cache_hits >= self.cache_hits
+    }
+}
+
+model spock_check_dst {
+    init = SpockCheckDst::init;
+    next = SpockCheckDst::next;
+    invariants = [SpockCheckDst::cache_never_changes_answer, SpockCheckDst::healed_when_clean];
+    step_properties = [SpockCheckDst::monotonic];
+    deadlock = false;
+}
+
+test spock_on_spock_check_dst {
+    model = spock_check_dst;
+    mode = dst;
+    runtime = wasm;
+    entry = "target/wasm32-wasip1/release/examples/spock_check_dst.wasm";
+    seeds = 50;
+    steps = 20;
+    coverage = strict;
+}
+
+test spock_on_spock_bug_stale_build {
+    ..spock_on_spock_check_dst;
+    args = ["--bug-stale-build"];
+    expect = diverges;
+}

@@ -1,0 +1,18 @@
+# spock (`spock migrate --verify`), compared with TLC as a FuzzTLA generic checker (ADR 0033).
+# Modelled after https://github.com/tlaplus/model-checker-hardening/blob/main/generic/ttla.toml.
+#
+# Build spock in release mode first, then point FuzzTLA at this file:
+#
+#   cargo gc build --release -p spock-cli
+#   cp target/release/spock ~/.cache/spock/spock-migrate-bench
+#   ./bin/fuzztla init --how=pbt --corpus corpus-spock --generic /path/to/spock/redteam/migrate/spock.toml
+#
+# `spock-tlc` follows TLC's CLI flags, exit statuses (0/11/12/13/150) and statistics line.
+# It does not bundle Apalache.tla / Variants.tla, so `apalache = false`.
+
+[generic]
+name = "spock"
+compatibility = "tlc"
+executable = "spock-tlc"
+arguments = ["-workers", "1", "-deadlock", "-config", "{config}", "{module}"]
+apalache = false

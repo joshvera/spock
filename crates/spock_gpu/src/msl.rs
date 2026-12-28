@@ -6,6 +6,12 @@
 //! - 4 wait-free, SIMT-deadlock-free 100%-exact-state BFS kernels (`expand_frontier`,
 //!   `claim_candidates`, `commit_winners`, `rehash_table`) using only 32-bit `atomic_uint` CAS.
 
+use spock_ir::{
+    RationalOp,
+    bitvec::{ArithMode, ArithOp, BitOp, BitVecType, BvOp, DivRemOp, Signedness},
+    float::{FloatOp, FloatType},
+};
+
 use crate::source::Source;
 
 use crate::{
@@ -87,8 +93,10 @@ pub fn emit_msl(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
         s.push_str(INLINE62_COMMON);
         s.push_str(INLINE62_DIRECT_KERNELS);
         s.push_str(INLINE62_AUX_KERNELS);
+        s.push_str(NARROW_ADVANCE);
     } else {
         s.push_str(SLAB_FLAT_KERNELS);
+        s.push_str(NARROW_ADVANCE);
     }
     within_cap(s, CodegenTarget::Msl)
 }
@@ -98,6 +106,14 @@ pub fn emit_msl_slab_partitioned(prog: &PackedProgram) -> Result<String, SourceT
     let loop_switch = prog.actions.len() > 48;
     let mut s = emit_body(prog, CodegenTarget::Msl, loop_switch)?;
     s.push_str(SLAB_KERNELS);
+    within_cap(s, CodegenTarget::Msl)
+}
+
+/// Emits exact-state dense atomic bitmap kernels for 1-word models with `total_bits <= 28`
+/// (at most 32 MiB bitmap, zero hashing/probing/rehashing, 4-byte frontiers).
+pub fn emit_msl_dense(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
+    let mut s = emit_body(prog, CodegenTarget::Msl, true)?;
+    s.push_str(DENSE_BITMAP_KERNELS);
     within_cap(s, CodegenTarget::Msl)
 }
 
@@ -115,6 +131,57 @@ pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> Result<String, SourceT
     s.push_str(INLINE62_COMMON);
     s.push_str(INLINE62_SCATTER_KERNELS);
     within_cap(s, CodegenTarget::Msl)
+}
+
+/// Emits complete Metal Shading Language source for GPU recording BFS + LTL/fairness SCC checking.
+pub fn emit_msl_liveness(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
+    let live = prog.liveness.as_ref().expect("emit_msl_liveness requires PackedProgram::liveness");
+    let use_i32 = prog.layout.int_bits <= 16 && program_fits_i32(prog);
+    let mut s = emit_body(prog, CodegenTarget::Msl, true)?;
+    let mut live_src = Source::default();
+
+    // Evaluate all state liveness predicates into a 32-bit bitmask.
+    writeln!(
+        live_src,
+        "__attribute__((noinline)) uint live_eval_state(thread const uint* cur, thread uint& flags) {{"
+    );
+    writeln!(live_src, "    uint bits = 0u;");
+    for (i, pred) in live.state_preds.iter().enumerate() {
+        let mut eg = ExprGen::new(use_i32);
+        writeln!(live_src, "    {{ // state_pred {i}");
+        let v = eg.emit(&mut live_src, pred, false, "        ");
+        writeln!(live_src, "        if (flags != 0u) return 0u;");
+        writeln!(live_src, "        if ({v} != Val(0)) bits |= (1u << {i}u);");
+        writeln!(live_src, "    }}");
+    }
+    writeln!(live_src, "    return bits;\n}}\n");
+
+    // Evaluate all step liveness predicates into a 32-bit bitmask.
+    writeln!(
+        live_src,
+        "__attribute__((noinline)) uint live_eval_step(thread const uint* cur, thread const uint* next, thread uint& flags) {{"
+    );
+    writeln!(live_src, "    uint bits = 0u;");
+    for (i, pred) in live.step_preds.iter().enumerate() {
+        let mut eg = ExprGen::new(use_i32);
+        writeln!(live_src, "    {{ // step_pred {i}");
+        let v = eg.emit(&mut live_src, pred, true, "        ");
+        writeln!(live_src, "        if (flags != 0u) return 0u;");
+        writeln!(live_src, "        if ({v} != Val(0)) bits |= (1u << {i}u);");
+        writeln!(live_src, "    }}");
+    }
+    writeln!(live_src, "    return bits;\n}}\n");
+
+    s.push_str(&live_src.into_string());
+    s.push_str(LIVE_REC_KERNELS);
+    within_cap(s, CodegenTarget::Msl)
+}
+
+/// Model-independent Metal kernels for GPU product-graph reachability, trimming, Orzan coloring
+/// SCC decomposition, and weak/strong fairness verification (compiled once and cached across all
+/// liveness models).
+pub fn emit_msl_liveness_scc() -> &'static str {
+    LIVE_SCC_MSL
 }
 
 /// The shared body (helpers, predicates, actions, `run_actions`) of every MSL and CUDA source.
@@ -196,7 +263,7 @@ pub(crate) fn emit_body(
     };
     writeln!(
         s,
-        "struct Status {{\n    {atomic_u32} cand_count;\n    {atomic_u32} next_count;\n    {atomic_u32} gen_lo;\n    {atomic_u32} gen_hi;\n    {atomic_u32} fault_kind;\n    {atomic_u32} fault_id;\n    uint        batch_flen;\n    uint        _pad;\n}};\n"
+        "struct Status {{\n    {atomic_u32} cand_count;\n    {atomic_u32} next_count;\n    {atomic_u32} gen_lo;\n    {atomic_u32} gen_hi;\n    {atomic_u32} fault_kind;\n    {atomic_u32} fault_id;\n    uint        batch_flen;\n    uint        batch_wins;\n}};\n"
     );
     s.push_str(
         r#"struct Params {
@@ -317,6 +384,33 @@ QFN void write_bitset64(QTHR uint* buf, uint bit_offset, uint bits, int64_t val)
     }
 }
 
+QFN int64_t read_bitset_masked(QTHR const uint* buf, uint bit_offset, uint bits, uint64_t mask) {
+    uint64_t packed = uint64_t(read_bitset64(buf, bit_offset, bits));
+    uint64_t out = 0ULL;
+    uint64_t m = mask;
+    while (m != 0ULL) {
+        uint64_t lsb = m & (0ULL - m);
+        if ((packed & 1ULL) != 0ULL) out |= lsb;
+        packed >>= 1u;
+        m ^= lsb;
+    }
+    return int64_t(out);
+}
+
+QFN void write_bitset_masked(QTHR uint* buf, uint bit_offset, uint bits, uint64_t mask, int64_t val) {
+    uint64_t v = uint64_t(val);
+    uint64_t packed = 0ULL;
+    uint64_t m = mask;
+    uint pos = 0u;
+    while (m != 0ULL) {
+        uint64_t lsb = m & (0ULL - m);
+        if ((v & lsb) != 0ULL) packed |= (1ULL << pos);
+        m ^= lsb;
+        ++pos;
+    }
+    write_bitset64(buf, bit_offset, bits, int64_t(packed));
+}
+
 QFN Val safe_add(Val a, Val b, QTHR uint& flags) {
     if (sizeof(Val) == 4u) return a + b;
     int64_t r = int64_t(uint64_t(a) + uint64_t(b));
@@ -401,6 +495,10 @@ QFN uint hash_state(QTHR const uint* s) {
 }
 "#;
     s.push_str(&common_helpers.replace("QFN", q_fn).replace("QTHR ", q_thread));
+
+    if program_uses_float_or_rational(prog) {
+        emit_numeric_helpers(&mut s, target, q_fn, q_thread);
+    }
 
     match target {
         CodegenTarget::Msl => {
@@ -781,6 +879,189 @@ pub fn emit_msl_inline62(prog: &PackedProgram) -> Result<String, SourceTooLarge>
     tmp.layout.total_bits = 53;
     emit_msl(&tmp)
 }
+
+const DENSE_BITMAP_KERNELS: &str = r#"struct DenseBitmapSink {
+    device atomic_uint* visited;
+    device uint*        frontier_out;
+    device Status*      status;
+    uint                num_bits;
+    uint                front_out_base;
+    uint                cand_cap;
+    uint                p_key[4];
+    uint                pn;
+    uint                batch[4];
+    uint                bn;
+
+    inline void flush_pending(thread uint& flags, thread bool& aborted) {
+        if (pn == 0u) return;
+        uint es[4];
+        es[0] = atomic_load_explicit(&visited[p_key[0] >> 5u], memory_order_relaxed);
+        if (pn > 1u) es[1] = atomic_load_explicit(&visited[p_key[1] >> 5u], memory_order_relaxed);
+        if (pn > 2u) es[2] = atomic_load_explicit(&visited[p_key[2] >> 5u], memory_order_relaxed);
+        if (pn > 3u) es[3] = atomic_load_explicit(&visited[p_key[3] >> 5u], memory_order_relaxed);
+        for (uint j = 0u; j < pn; ++j) {
+            uint key = p_key[j];
+            uint bit = 1u << (key & 31u);
+            if ((es[j] & bit) != 0u) continue;
+            uint old = atomic_fetch_or_explicit(&visited[key >> 5u], bit, memory_order_relaxed);
+            if ((old & bit) != 0u) continue;
+            int inv = check_invariants_u2(uint2(key, 0u), flags);
+            if (flags != 0u) {
+                record_fault(status, fault_code_for(flags), 0u);
+                aborted = true;
+                break;
+            }
+            if (inv >= 0) {
+                record_fault(status, 1u, uint(inv));
+                aborted = true;
+                break;
+            }
+            batch[bn++] = key;
+            if (bn == 4u) {
+                uint base = atomic_fetch_add_explicit(&status->next_count, 4u, memory_order_relaxed);
+                uint out_i = front_out_base + base;
+                if (out_i + 4u <= cand_cap) {
+                    frontier_out[out_i]      = batch[0];
+                    frontier_out[out_i + 1u] = batch[1];
+                    frontier_out[out_i + 2u] = batch[2];
+                    frontier_out[out_i + 3u] = batch[3];
+                } else {
+                    record_fault(status, 6u, 0u);
+                }
+                bn = 0u;
+            }
+        }
+        pn = 0u;
+    }
+
+    inline void emit(thread const uint* next, thread uint& flags, thread bool& aborted) {
+        uint key = next[0];
+        if (key >= num_bits) {
+            record_fault(status, 7u, 0u);
+            aborted = true;
+            return;
+        }
+        p_key[pn++] = key;
+        if (pn == 4u) {
+            flush_pending(flags, aborted);
+        }
+    }
+
+    inline void finish(thread uint& flags, thread bool& aborted) {
+        if (!aborted && pn > 0u) {
+            flush_pending(flags, aborted);
+        }
+    }
+};
+
+// SINGLE-KERNEL EXACT-STATE DENSE BITMAP BFS (total_bits <= 28, <= 32 MiB bitmap):
+// Every packed 1-word state IS its exact bit index (bijection: zero hash collisions, zero
+// probing, zero rehashing). Uses 4-way MLP relaxed reads to filter duplicates before issuing
+// atomic_fetch_or, and 4-byte uint frontiers for half the frontier bandwidth.
+kernel void dense_expand_and_insert(
+    device const uint*       frontier_in  [[buffer(0)]],
+    device atomic_uint*      visited      [[buffer(1)]],
+    device uint*             frontier_out [[buffer(2)]],
+    device Status*           status       [[buffer(3)]],
+    constant Params&         params       [[buffer(4)]],
+    uint                     gid          [[thread_position_in_grid]])
+{
+    uint local_gen = 0u;
+    DenseBitmapSink sink;
+    sink.visited        = visited;
+    sink.frontier_out   = frontier_out;
+    sink.status         = status;
+    sink.num_bits       = params.table_mask;
+    sink.front_out_base = params.front_out_base;
+    sink.cand_cap       = params.cand_cap;
+    sink.pn             = 0u;
+    sink.bn             = 0u;
+
+    uint flen = (params.frontier_len == 0u) ? status->batch_flen : params.frontier_len;
+    if (gid < flen) {
+        uint cur[STATE_WORDS];
+        cur[0] = frontier_in[params.frontier_base + gid];
+        run_actions(cur, status, local_gen, sink);
+    }
+
+    uint bn = sink.bn;
+    uint lane_off = simd_prefix_exclusive_sum(bn);
+    uint sg_new = simd_sum(bn);
+    uint sg_base = 0u;
+    if (simd_is_first() && sg_new > 0u) {
+        sg_base = atomic_fetch_add_explicit(&status->next_count, sg_new, memory_order_relaxed);
+    }
+    sg_base = simd_broadcast_first(sg_base);
+    if (bn > 0u) {
+        uint base = params.front_out_base + sg_base + lane_off;
+        if (base + bn <= params.cand_cap) {
+            for (uint i = 0u; i < bn; ++i) frontier_out[base + i] = sink.batch[i];
+        } else {
+            record_fault(status, 6u, 0u);
+        }
+    }
+
+    uint sg_gen = simd_sum(local_gen);
+    if (simd_is_first() && sg_gen > 0u) {
+        uint prev = atomic_fetch_add_explicit(&status->gen_lo, sg_gen, memory_order_relaxed);
+        if (prev + sg_gen < prev) {
+            atomic_fetch_add_explicit(&status->gen_hi, 1u, memory_order_relaxed);
+        }
+    }
+}
+
+// GPU-side inter-level transition for multi-level indirect batching on narrow dense frontiers.
+kernel void dense_prep_next(
+    device Status*   status     [[buffer(0)]],
+    constant Params& params     [[buffer(1)]],
+    device uint*     indirect   [[buffer(2)]],
+    device uint*     batch_meta [[buffer(3)]],
+    uint             gid        [[thread_position_in_grid]])
+{
+    if (gid != 0u) return;
+    if (batch_meta[6] != 0u) {
+        indirect[0] = 0u; indirect[1] = 1u; indirect[2] = 1u;
+        return;
+    }
+    uint fk = atomic_load_explicit(&status->fault_kind, memory_order_relaxed);
+    uint nxt = atomic_load_explicit(&status->next_count, memory_order_relaxed);
+    uint gl = atomic_load_explicit(&status->gen_lo, memory_order_relaxed);
+    uint gh = atomic_load_explicit(&status->gen_hi, memory_order_relaxed);
+    uint old_gl = batch_meta[1];
+    uint new_gl = old_gl + gl;
+    batch_meta[1] = new_gl;
+    batch_meta[2] += gh + ((new_gl < old_gl) ? 1u : 0u);
+    batch_meta[3] += nxt;
+    if (fk != 0u) {
+        batch_meta[6] = 1u;
+        indirect[0] = 0u; indirect[1] = 1u; indirect[2] = 1u;
+        return;
+    }
+    if (nxt == 0u) {
+        batch_meta[4] = 0u;
+        batch_meta[6] = 2u;
+        indirect[0] = 0u; indirect[1] = 1u; indirect[2] = 1u;
+        return;
+    }
+    batch_meta[0] += 1u;
+    batch_meta[4] = nxt;
+    batch_meta[5] ^= 1u;
+    status->batch_flen = nxt;
+    atomic_store_explicit(&status->next_count, 0u, memory_order_relaxed);
+    atomic_store_explicit(&status->gen_lo, 0u, memory_order_relaxed);
+    atomic_store_explicit(&status->gen_hi, 0u, memory_order_relaxed);
+    uint max_step_new = nxt * 8u;
+    if (nxt > 1024u || max_step_new > params.cand_cap) {
+        batch_meta[6] = 3u;
+        indirect[0] = 0u; indirect[1] = 1u; indirect[2] = 1u;
+        return;
+    }
+    uint tg = batch_meta[7];
+    indirect[0] = (nxt + tg - 1u) / tg;
+    indirect[1] = 1u;
+    indirect[2] = 1u;
+}
+"#;
 
 const QUOT32_COMMON: &str = r#"inline uint64_t biject_b(uint2 s) {
     uint64_t x = (uint64_t(s.x) | (uint64_t(s.y) << 32u)) & STATE_MASK;
@@ -1246,6 +1527,36 @@ kernel void quot32_prep_next(
 }
 "#;
 
+// The direct kernels use zero frontier_len and cand_count for device-side counts.
+// The host reserves room for every dispatched lane to win in every step.
+const NARROW_ADVANCE: &str = r#"
+kernel void narrow_advance(
+    device Status*   status [[buffer(0)]],
+    constant Params& params [[buffer(1)]],
+    device uint*     meta   [[buffer(2)]])
+{
+    if (status->batch_flen == 0u) return;
+    uint fk = atomic_load_explicit(&status->fault_kind, memory_order_relaxed);
+    uint n = atomic_load_explicit(&status->next_count, memory_order_relaxed);
+    uint count = atomic_load_explicit(&status->cand_count, memory_order_relaxed);
+    atomic_store_explicit(&status->cand_count, 0u, memory_order_relaxed);
+    atomic_store_explicit(&status->next_count, 0u, memory_order_relaxed);
+    if (fk != 0u) {
+        // A candidate overflow aborts before claim. Retry this frontier on
+        // the host, excluding its generation count and all later empty work.
+        if (fk == 6u && count > params.cand_cap) meta[3] = status->batch_flen;
+        status->batch_flen = 0u;
+        return;
+    }
+    if (n != 0u) meta[0] += 1u;
+    // The generation counter runs across the batch. Save the last committed value.
+    meta[1] = atomic_load_explicit(&status->gen_lo, memory_order_relaxed);
+    meta[2] = atomic_load_explicit(&status->gen_hi, memory_order_relaxed);
+    status->batch_wins += n;
+    status->batch_flen = n;
+}
+"#;
+
 const INLINE62_COMMON: &str = r#"inline uint hash_u2(uint2 s) {
     uint64_t x = uint64_t(s.x) | (uint64_t(s.y) << 32u);
     x ^= x >> 30u;
@@ -1334,7 +1645,8 @@ kernel void expand_frontier(
     sink.cand_cap   = params.cand_cap;
     sink.bn         = 0u;
 
-    if (gid < params.frontier_len) {
+    uint flen = params.frontier_len == 0u ? status->batch_flen : params.frontier_len;
+    if (gid < flen) {
         uint cur[STATE_WORDS];
         unpack_u2(frontier_in[gid], cur);
         run_actions(cur, status, local_gen, sink);
@@ -1379,7 +1691,13 @@ kernel void claim_candidates(
     uint won = 0u;
     uint win_slot = 0u;
     uint2 c = uint2(0u, 0u);
-    if (gid < params.cand_count) {
+    // In a narrow batch, a widening level must leave the table untouched.
+    uint count = params.cand_count;
+    if (count == 0u) {
+        count = atomic_load_explicit(&status->cand_count, memory_order_relaxed);
+        if (count > params.cand_cap) return;
+    }
+    if (gid < count) {
         c = candidates[gid];
         uint c_tag = c.y | 0x80000000u;
         uint claim_tag = 0x40000000u | gid;
@@ -1712,7 +2030,8 @@ kernel void expand_frontier_flat(
     uint               lane_id     [[thread_index_in_simdgroup]])
 {
     uint local_gen = 0u;
-    if (gid < params.frontier_len) {
+    uint flen = params.frontier_len == 0u ? status->batch_flen : params.frontier_len;
+    if (gid < flen) {
         uint sid = frontier_in[params.frontier_base + gid];
         size_t off = size_t(sid) * size_t(STATE_WORDS);
         uint cur[STATE_WORDS];
@@ -1751,7 +2070,13 @@ kernel void claim_candidates_flat(
     uint h2_shifted = 0u;
     uint c[STATE_WORDS];
 
-    if (gid < params.cand_count) {
+    // In a narrow batch, a widening level must leave the table untouched.
+    uint count = params.cand_count;
+    if (count == 0u) {
+        count = atomic_load_explicit(&status->cand_count, memory_order_relaxed);
+        if (count > params.cand_cap) return;
+    }
+    if (gid < count) {
         size_t coff = size_t(gid) * size_t(STATE_WORDS);
         for (uint w = 0u; w < STATE_WORDS; ++w) c[w] = candidates[coff + w];
 
@@ -1805,7 +2130,7 @@ kernel void claim_candidates_flat(
     wi_base = simd_broadcast_first(wi_base);
     if (won != 0u) {
         uint wi = wi_base + lane_off;
-        uint sid = params.seen_count + wi;
+        uint sid = params.seen_count + status->batch_wins + wi;
         uint out_i = params.front_out_base + wi;
         if (wi < params.slice_cap && out_i < params.cand_cap && sid < params.new_k) {
             size_t dst = size_t(sid) * size_t(STATE_WORDS);
@@ -2137,15 +2462,25 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
     fn kind_bound(kind: ScalarKind) -> Option<i64> {
         match kind {
             ScalarKind::Bool => Some(1),
-            ScalarKind::Range { lo, hi, .. } => {
+            ScalarKind::Range { lo, hi, .. } | ScalarKind::IntervalInt { lo, hi, .. } => {
+                let a = lo.checked_abs()?.max(hi.checked_abs()?);
+                (a <= MAX_I32).then_some(a)
+            }
+            ScalarKind::MixedRadix { lo, radix, .. } if radix > 0 => {
+                let hi = lo.checked_add(i64::from(radix) - 1)?;
                 let a = lo.checked_abs()?.max(hi.checked_abs()?);
                 (a <= MAX_I32).then_some(a)
             }
             ScalarKind::SignedInt { bits } if bits <= 16 => Some(1i64 << (bits - 1)),
-            ScalarKind::UnsignedInt { bits } if bits <= 16 => Some((1i64 << bits) - 1),
+            ScalarKind::UnsignedInt { bits } | ScalarKind::Nat { bits } if bits <= 16 => {
+                Some((1i64 << bits) - 1)
+            }
             ScalarKind::Enum { count, .. } => Some(i64::from(count)),
             ScalarKind::BitSet64 { bits } | ScalarKind::RawBits { bits } if bits <= 30 => {
                 Some((1i64 << bits) - 1)
+            }
+            ScalarKind::MaskedBitSet64 { live_mask, .. } if live_mask < (1u64 << 30) => {
+                Some(live_mask as i64)
             }
             _ => None,
         }
@@ -2176,7 +2511,7 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                 expr_bound(inner, vars)?;
                 1
             }
-            PExpr::Neg(inner) => expr_bound(inner, vars)?,
+            PExpr::Neg(inner) | PExpr::ToNat(inner) => expr_bound(inner, vars)?,
             PExpr::BitLen(inner) => {
                 expr_bound(inner, vars)?;
                 30
@@ -2292,6 +2627,9 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                 expr_bound(len, vars)?;
                 i64::from(*cap)
             }
+            PExpr::BitVecOp { .. } | PExpr::FloatOp { .. } | PExpr::RationalOp { .. } => {
+                return None;
+            }
         };
         (b <= MAX_I32).then_some(b)
     }
@@ -2349,6 +2687,10 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
         && prog.constraints.iter().all(check_e)
         && prog.step_constraints.iter().all(check_e)
         && prog.terminal.as_ref().is_none_or(check_e)
+        && prog
+            .liveness
+            .as_ref()
+            .is_none_or(|l| l.state_preds.iter().all(check_e) && l.step_preds.iter().all(check_e))
 }
 
 fn pexpr_statically_false(e: &PExpr) -> bool {
@@ -2509,15 +2851,26 @@ fn emit_writes_msl(
 /// for a kind it writes unchecked.
 fn checked_write_range(kind: ScalarKind) -> Option<(i64, i64)> {
     match kind {
-        ScalarKind::Range { lo, hi, .. } => Some((lo, hi)),
+        ScalarKind::Range { lo, hi, .. } | ScalarKind::IntervalInt { lo, hi, .. } => Some((lo, hi)),
+        ScalarKind::MixedRadix { lo, radix, .. } => {
+            (radix > 0).then(|| (lo, lo.saturating_add(i64::from(radix) - 1)))
+        }
         ScalarKind::SignedInt { bits } if (1..=63).contains(&bits) => {
             let bias = 1i64 << (bits - 1);
             Some((-bias, bias - 1))
         }
-        ScalarKind::UnsignedInt { bits } if bits <= 62 => Some((0, (1i64 << bits) - 1)),
+        ScalarKind::UnsignedInt { bits } | ScalarKind::Nat { bits } if bits <= 62 => {
+            Some((0, (1i64 << bits) - 1))
+        }
         ScalarKind::Enum { count, .. } => (count > 0).then(|| (0, i64::from(count) - 1)),
-        ScalarKind::SignedInt { .. } | ScalarKind::UnsignedInt { .. } => None,
-        ScalarKind::Bool | ScalarKind::RawBits { .. } | ScalarKind::BitSet64 { .. } => None,
+        ScalarKind::SignedInt { .. } | ScalarKind::UnsignedInt { .. } | ScalarKind::Nat { .. } => {
+            None
+        }
+        ScalarKind::Bool
+        | ScalarKind::RawBits { .. }
+        | ScalarKind::RawBits64
+        | ScalarKind::BitSet64 { .. }
+        | ScalarKind::MaskedBitSet64 { .. } => None,
     }
 }
 
@@ -2543,9 +2896,16 @@ fn emit_write_scalar_in_range(
     ind: &str,
 ) {
     let bits = match kind {
-        ScalarKind::Range { lo, bits, .. } => {
+        ScalarKind::Range { lo, bits, .. } | ScalarKind::IntervalInt { lo, bits, .. } => {
             let v = format!("uint({val_expr} - Val({lo}))");
             writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, {v});");
+            return;
+        }
+        ScalarKind::MixedRadix { group_bits, stride, radix, lo, .. } => {
+            writeln!(
+                out,
+                "{ind}{{ uint _mr_w = read_bits({buf}, {off_expr}, {group_bits}u); uint _mr_old = (_mr_w / {stride}u) % {radix}u; write_bits({buf}, {off_expr}, {group_bits}u, _mr_w + (uint({val_expr} - Val({lo})) - _mr_old) * {stride}u); }}"
+            );
             return;
         }
         ScalarKind::SignedInt { bits } => {
@@ -2554,8 +2914,14 @@ fn emit_write_scalar_in_range(
             writeln!(out, "{ind}write_bits({buf}, {off_expr}, {bits}u, {v});");
             return;
         }
-        ScalarKind::UnsignedInt { bits } | ScalarKind::Enum { bits, .. } => bits,
-        ScalarKind::Bool | ScalarKind::RawBits { .. } | ScalarKind::BitSet64 { .. } => {
+        ScalarKind::UnsignedInt { bits }
+        | ScalarKind::Nat { bits }
+        | ScalarKind::Enum { bits, .. } => bits,
+        ScalarKind::Bool
+        | ScalarKind::RawBits { .. }
+        | ScalarKind::RawBits64
+        | ScalarKind::BitSet64 { .. }
+        | ScalarKind::MaskedBitSet64 { .. } => {
             unreachable!("write_in_range accepts only checked kinds")
         }
     };
@@ -2566,8 +2932,11 @@ fn write_can_fail(kind: ScalarKind) -> bool {
     matches!(
         kind,
         ScalarKind::Range { .. }
+            | ScalarKind::IntervalInt { .. }
+            | ScalarKind::MixedRadix { .. }
             | ScalarKind::SignedInt { .. }
             | ScalarKind::UnsignedInt { .. }
+            | ScalarKind::Nat { .. }
             | ScalarKind::Enum { .. }
     )
 }
@@ -2583,7 +2952,11 @@ fn expr_is_pure(e: &PExpr, use_i32: bool) -> bool {
         PExpr::ReadIndexed { .. }
         | PExpr::BitExtremum { .. }
         | PExpr::BitSingleton { .. }
-        | PExpr::CheckSeqCap { .. } => false,
+        | PExpr::CheckSeqCap { .. }
+        | PExpr::ToNat(_)
+        | PExpr::BitVecOp { .. }
+        | PExpr::FloatOp { .. }
+        | PExpr::RationalOp { .. } => false,
         PExpr::Neg(index) => use_i32 && expr_is_pure(index, use_i32),
         PExpr::HasKey { index, .. }
         | PExpr::Not(index)
@@ -2753,6 +3126,13 @@ impl ExprGen {
                 } else {
                     writeln!(out, "{ind}Val {dst} = safe_neg({v}, flags);");
                 }
+                dst
+            }
+            PExpr::ToNat(inner) => {
+                let v = self.emit(out, inner, has_next, ind);
+                let dst = self.fresh("nat");
+                writeln!(out, "{ind}Val {dst} = {v};");
+                writeln!(out, "{ind}if ({dst} < Val(0)) {{ flags |= FLAG_EVAL_ERR; }}");
                 dst
             }
             PExpr::Bin { op, lhs, rhs } => match op {
@@ -2995,6 +3375,15 @@ impl ExprGen {
                                 "{ind}    if ({v} < Val({lo}) || {v} > Val({hi})) {{ flags |= FLAG_RANGE_VIOL; }} else {{ {dst}_u |= ((uint({v} - Val({lo})) & {mask}u) << {off}u); }}"
                             );
                         }
+                        ScalarKind::IntervalInt { lo, hi, .. } => {
+                            writeln!(
+                                out,
+                                "{ind}    if ({v} < Val({lo}) || {v} > Val({hi})) {{ flags |= FLAG_OVERFLOW; }} else {{ {dst}_u |= ((uint({v} - Val({lo})) & {mask}u) << {off}u); }}"
+                            );
+                        }
+                        ScalarKind::MixedRadix { .. } => {
+                            unreachable!("MixedRadix never appears inside PackBits")
+                        }
                         ScalarKind::SignedInt { bits } => {
                             let lo = -(1i64 << (bits - 1));
                             let hi = (1i64 << (bits - 1)) - 1;
@@ -3011,9 +3400,18 @@ impl ExprGen {
                                 "{ind}    if ({v} < Val(0) || {v} > Val({hi})) {{ flags |= FLAG_OVERFLOW; }} else {{ {dst}_u |= ((uint({v}) & {mask}u) << {off}u); }}"
                             );
                         }
+                        ScalarKind::Nat { bits } => {
+                            let hi = (1i64 << bits) - 1;
+                            writeln!(
+                                out,
+                                "{ind}    if ({v} < Val(0)) {{ flags |= FLAG_EVAL_ERR; }} else if ({v} > Val({hi})) {{ flags |= FLAG_OVERFLOW; }} else {{ {dst}_u |= ((uint({v}) & {mask}u) << {off}u); }}"
+                            );
+                        }
                         ScalarKind::Enum { .. }
                         | ScalarKind::RawBits { .. }
-                        | ScalarKind::BitSet64 { .. } => {
+                        | ScalarKind::RawBits64
+                        | ScalarKind::BitSet64 { .. }
+                        | ScalarKind::MaskedBitSet64 { .. } => {
                             writeln!(out, "{ind}    {dst}_u |= ((uint({v}) & {mask}u) << {off}u);");
                         }
                     }
@@ -3031,10 +3429,18 @@ impl ExprGen {
                 let expr_str = match kind {
                     ScalarKind::Bool
                     | ScalarKind::UnsignedInt { .. }
+                    | ScalarKind::Nat { .. }
                     | ScalarKind::Enum { .. }
                     | ScalarKind::RawBits { .. }
-                    | ScalarKind::BitSet64 { .. } => format!("Val({raw})"),
-                    ScalarKind::Range { lo, .. } => format!("(Val({lo}) + Val({raw}))"),
+                    | ScalarKind::RawBits64
+                    | ScalarKind::BitSet64 { .. }
+                    | ScalarKind::MaskedBitSet64 { .. } => format!("Val({raw})"),
+                    ScalarKind::Range { lo, .. } | ScalarKind::IntervalInt { lo, .. } => {
+                        format!("(Val({lo}) + Val({raw}))")
+                    }
+                    ScalarKind::MixedRadix { .. } => {
+                        unreachable!("MixedRadix never appears inside ExtractBits")
+                    }
                     ScalarKind::SignedInt { bits } => {
                         let bias = 1i64 << (bits - 1);
                         format!("(Val({raw}) - Val({bias}))")
@@ -3140,6 +3546,30 @@ impl ExprGen {
                 writeln!(out, "{ind}}}");
                 dst
             }
+            PExpr::BitVecOp { op, ty, src_ty, a, b } => {
+                let av = self.emit(out, a, has_next, ind);
+                let bv = b.as_deref().map(|rhs| self.emit(out, rhs, has_next, ind));
+                let dst = self.fresh("bv");
+                let call = emit_bitvec_op_call(*op, *ty, *src_ty, &av, bv.as_deref());
+                writeln!(out, "{ind}Val {dst} = (flags == 0u) ? {call} : Val(0);");
+                dst
+            }
+            PExpr::FloatOp { op, ty, a, b } => {
+                let av = self.emit(out, a, has_next, ind);
+                let bv = b.as_deref().map(|rhs| self.emit(out, rhs, has_next, ind));
+                let dst = self.fresh("fp");
+                let call = emit_float_op_call(*op, *ty, &av, bv.as_deref());
+                writeln!(out, "{ind}Val {dst} = (flags == 0u) ? {call} : Val(0);");
+                dst
+            }
+            PExpr::RationalOp { op, a, b } => {
+                let av = self.emit(out, a, has_next, ind);
+                let bv = b.as_deref().map(|rhs| self.emit(out, rhs, has_next, ind));
+                let dst = self.fresh("rq");
+                let call = emit_rational_op_call(*op, &av, bv.as_deref());
+                writeln!(out, "{ind}Val {dst} = (flags == 0u) ? {call} : Val(1);");
+                dst
+            }
         }
     }
 }
@@ -3168,14 +3598,20 @@ fn emit_read_scalar_assign(
         ScalarKind::Bool => {
             writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, 1u));");
         }
-        ScalarKind::Range { lo, bits, .. } => {
+        ScalarKind::Range { lo, bits, .. } | ScalarKind::IntervalInt { lo, bits, .. } => {
             writeln!(out, "{ind}{dst} = Val({lo}) + Val(read_bits({buf}, {off_expr}, {bits}u));");
+        }
+        ScalarKind::MixedRadix { group_bits, stride, radix, lo, .. } => {
+            writeln!(
+                out,
+                "{ind}{dst} = Val({lo}) + Val((read_bits({buf}, {off_expr}, {group_bits}u) / {stride}u) % {radix}u);"
+            );
         }
         ScalarKind::SignedInt { bits } => {
             let bias = 1i64 << (bits - 1);
             writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, {bits}u)) - Val({bias});");
         }
-        ScalarKind::UnsignedInt { bits } => {
+        ScalarKind::UnsignedInt { bits } | ScalarKind::Nat { bits } => {
             writeln!(out, "{ind}{dst} = Val(read_bits({buf}, {off_expr}, {bits}u));");
         }
         ScalarKind::Enum { bits, .. } | ScalarKind::RawBits { bits } => {
@@ -3183,6 +3619,15 @@ fn emit_read_scalar_assign(
         }
         ScalarKind::BitSet64 { bits } => {
             writeln!(out, "{ind}{dst} = Val(read_bitset64({buf}, {off_expr}, {bits}u));");
+        }
+        ScalarKind::MaskedBitSet64 { bits, live_mask } => {
+            writeln!(
+                out,
+                "{ind}{dst} = Val(read_bitset_masked({buf}, {off_expr}, {bits}u, {live_mask}ULL));"
+            );
+        }
+        ScalarKind::RawBits64 => {
+            writeln!(out, "{ind}{dst} = Val(read_bitset64({buf}, {off_expr}, 64u));");
         }
     }
 }
@@ -3209,6 +3654,24 @@ fn emit_write_scalar(
                 "{ind}if ({val_expr} < Val({lo}) || {val_expr} > Val({hi})) {{ flags |= FLAG_RANGE_VIOL; range_id = {field_idx}u; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr} - Val({lo}))); }}"
             );
         }
+        ScalarKind::IntervalInt { lo, hi, bits } => {
+            writeln!(
+                out,
+                "{ind}if ({val_expr} < Val({lo}) || {val_expr} > Val({hi})) {{ flags |= FLAG_OVERFLOW; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr} - Val({lo}))); }}"
+            );
+        }
+        ScalarKind::MixedRadix { group_bits, stride, radix, lo, check } => {
+            let hi = lo + i64::from(radix) - 1;
+            let oob = if check == 1 {
+                "flags |= FLAG_OVERFLOW;".to_string()
+            } else {
+                format!("flags |= FLAG_RANGE_VIOL; range_id = {field_idx}u;")
+            };
+            writeln!(
+                out,
+                "{ind}if ({val_expr} < Val({lo}) || {val_expr} > Val({hi})) {{ {oob} }} else {{ uint _mr_w = read_bits({buf}, {off_expr}, {group_bits}u); uint _mr_old = (_mr_w / {stride}u) % {radix}u; write_bits({buf}, {off_expr}, {group_bits}u, _mr_w + (uint({val_expr} - Val({lo})) - _mr_old) * {stride}u); }}"
+            );
+        }
         ScalarKind::SignedInt { bits } => {
             let bias = 1i64 << (bits - 1);
             writeln!(
@@ -3223,6 +3686,13 @@ fn emit_write_scalar(
                 "{ind}if ({val_expr} < Val(0) || {val_expr} >= Val({limit})) {{ flags |= FLAG_OVERFLOW; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr})); }}"
             );
         }
+        ScalarKind::Nat { bits } => {
+            let limit = 1i64 << bits;
+            writeln!(
+                out,
+                "{ind}if ({val_expr} < Val(0)) {{ flags |= FLAG_EVAL_ERR; }} else if ({val_expr} >= Val({limit})) {{ flags |= FLAG_OVERFLOW; }} else {{ write_bits({buf}, {off_expr}, {bits}u, uint({val_expr})); }}"
+            );
+        }
         ScalarKind::Enum { count, bits } => {
             writeln!(
                 out,
@@ -3235,5 +3705,1739 @@ fn emit_write_scalar(
         ScalarKind::BitSet64 { bits } => {
             writeln!(out, "{ind}write_bitset64({buf}, {off_expr}, {bits}u, int64_t({val_expr}));");
         }
+        ScalarKind::MaskedBitSet64 { bits, live_mask } => {
+            writeln!(
+                out,
+                "{ind}write_bitset_masked({buf}, {off_expr}, {bits}u, {live_mask}ULL, int64_t({val_expr}));"
+            );
+        }
+        ScalarKind::RawBits64 => {
+            writeln!(out, "{ind}write_bitset64({buf}, {off_expr}, 64u, int64_t({val_expr}));");
+        }
     }
 }
+
+fn pexpr_uses_numeric(e: &PExpr) -> bool {
+    match e {
+        PExpr::BitVecOp { .. } | PExpr::FloatOp { .. } | PExpr::RationalOp { .. } => true,
+        PExpr::Bool(_)
+        | PExpr::Int(_)
+        | PExpr::Bits(_)
+        | PExpr::Var(_)
+        | PExpr::Read { .. }
+        | PExpr::MapLen { .. } => false,
+        PExpr::ReadIndexed { index, .. }
+        | PExpr::HasKey { index, .. }
+        | PExpr::BitSingleton { idx: index, .. }
+        | PExpr::Not(index)
+        | PExpr::Neg(index)
+        | PExpr::ToNat(index)
+        | PExpr::BitLen(index)
+        | PExpr::BitExtremum { set: index, .. }
+        | PExpr::CheckSeqCap { len: index, .. }
+        | PExpr::ExtractBits { val: index, .. } => pexpr_uses_numeric(index),
+        PExpr::Bin { lhs, rhs, .. }
+        | PExpr::BitIn { idx: lhs, set: rhs, .. }
+        | PExpr::BitRange { lo: lhs, hi: rhs, .. }
+        | PExpr::Let { val: lhs, body: rhs, .. } => {
+            pexpr_uses_numeric(lhs) || pexpr_uses_numeric(rhs)
+        }
+        PExpr::If { cond, then, otherwise } => {
+            pexpr_uses_numeric(cond) || pexpr_uses_numeric(then) || pexpr_uses_numeric(otherwise)
+        }
+        PExpr::QuantRange { lo, hi, body, .. } => {
+            pexpr_uses_numeric(lo) || pexpr_uses_numeric(hi) || pexpr_uses_numeric(body)
+        }
+        PExpr::QuantBits { words, body, .. } => {
+            words.iter().any(pexpr_uses_numeric) || pexpr_uses_numeric(body)
+        }
+        PExpr::PackBits { parts } => parts.iter().any(|(_, _, p)| pexpr_uses_numeric(p)),
+    }
+}
+
+fn writes_use_numeric(writes: &[FieldWrite]) -> bool {
+    writes.iter().any(|w| match w {
+        FieldWrite::Scalar { value, .. } => pexpr_uses_numeric(value),
+        FieldWrite::Indexed { index, value, .. } => {
+            pexpr_uses_numeric(index) || pexpr_uses_numeric(value)
+        }
+        FieldWrite::RemoveKey { index, .. } => pexpr_uses_numeric(index),
+        FieldWrite::ZeroBits { .. } => false,
+        FieldWrite::Cond { cond, then, otherwise } => {
+            pexpr_uses_numeric(cond) || writes_use_numeric(then) || writes_use_numeric(otherwise)
+        }
+        FieldWrite::Let { val, .. } => pexpr_uses_numeric(val),
+    })
+}
+
+fn program_uses_float_or_rational(prog: &PackedProgram) -> bool {
+    prog.invariants.iter().any(|(_, e)| pexpr_uses_numeric(e))
+        || prog.step_properties.iter().any(|(_, e)| pexpr_uses_numeric(e))
+        || prog.constraints.iter().any(pexpr_uses_numeric)
+        || prog.step_constraints.iter().any(pexpr_uses_numeric)
+        || prog.terminal.as_ref().is_some_and(pexpr_uses_numeric)
+        || prog.liveness.as_ref().is_some_and(|l| {
+            l.state_preds.iter().any(pexpr_uses_numeric)
+                || l.step_preds.iter().any(pexpr_uses_numeric)
+        })
+        || prog.actions.iter().any(|a| {
+            a.pre.iter().any(|p| match p {
+                PreStep::Guard(e) | PreStep::Let { val: e, .. } => pexpr_uses_numeric(e),
+            }) || writes_use_numeric(&a.writes)
+        })
+}
+
+fn emit_numeric_helpers(s: &mut Source, target: CodegenTarget, q_fn: &str, q_thread: &str) {
+    let (u2f, f2u, rint_fn) = match target {
+        CodegenTarget::Msl => ("as_type<float>(u)", "as_type<uint>(f)", "rint(f)"),
+        CodegenTarget::Cuda => ("__uint_as_float(u)", "__float_as_uint(f)", "rintf(f)"),
+    };
+    let helpers = format!(
+        r#"
+QFN float spock_u2f(uint u) {{ return {u2f}; }}
+QFN uint spock_f2u(float f) {{
+    uint u = {f2u};
+    return ((u & 0x7FFFFFFFu) > 0x7F800000u) ? 0x7FC00000u : u;
+}}
+QFN float spock_f_rint(float f) {{ return {rint_fn}; }}
+QFN bool spock_is_nan_bits(Val v, bool is_f16) {{
+    uint u = uint(v);
+    return is_f16 ? ((u & 0x7FFFu) > 0x7C00u) : ((u & 0x7FFFFFFFu) > 0x7F800000u);
+}}
+QFN float spock_f16_to_f32(uint h) {{
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 0x1Fu;
+    uint frac = h & 0x03FFu;
+    if (exp == 0u) {{
+        if (frac == 0u) return spock_u2f(sign);
+        while ((frac & 0x0400u) == 0u) {{ frac <<= 1u; exp = exp - 1u; }}
+        exp = exp + 1u;
+        frac &= 0x03FFu;
+        return spock_u2f(sign | ((exp + 112u) << 23u) | (frac << 13u));
+    }}
+    if (exp == 31u) {{
+        if (frac == 0u) return spock_u2f(sign | 0x7F800000u);
+        return spock_u2f(0x7FC00000u);
+    }}
+    return spock_u2f(sign | ((exp + 112u) << 23u) | (frac << 13u));
+}}
+QFN uint spock_f32_to_f16(float f) {{
+    uint u = spock_f2u(f);
+    uint sign = (u >> 16u) & 0x8000u;
+    uint exp = (u >> 23u) & 0xFFu;
+    uint frac = u & 0x007FFFFFu;
+    if (exp == 255u) return (frac != 0u) ? 0x7E00u : (sign | 0x7C00u);
+    int e = int(exp) - 112;
+    if (e >= 31) return sign | 0x7C00u;
+    if (e <= 0) {{
+        if (e < -10) return sign;
+        uint shift = uint(1 - e);
+        uint sig = frac | 0x00800000u;
+        uint sticky = ((sig & ((1u << shift) - 1u)) != 0u) ? 1u : 0u;
+        uint m = (sig >> shift) | sticky;
+        uint half_m = (m + 0x00000FFFu + ((m >> 13u) & 1u)) >> 13u;
+        return sign | half_m;
+    }}
+    uint rounded = frac + 0x00000FFFu + ((frac >> 13u) & 1u);
+    if (rounded >= 0x00800000u) {{
+        rounded = 0u;
+        e += 1;
+        if (e >= 31) return sign | 0x7C00u;
+    }}
+    return sign | (uint(e) << 10u) | (rounded >> 13u);
+}}
+QFN float spock_f_load(Val v, bool is_f16) {{
+    return is_f16 ? spock_f16_to_f32(uint(v) & 0xFFFFu) : spock_u2f(uint(v));
+}}
+QFN Val spock_f_store(float f, bool is_f16) {{
+    return Val(is_f16 ? spock_f32_to_f16(f) : spock_f2u(f));
+}}
+QFN Val spock_f_neg(Val v, bool is_f16) {{
+    if (spock_is_nan_bits(v, is_f16)) return Val(is_f16 ? 0x7E00u : 0x7FC00000u);
+    uint mask = is_f16 ? 0x8000u : 0x80000000u;
+    return Val(uint(v) ^ mask);
+}}
+QFN Val spock_f_abs(Val v, bool is_f16) {{
+    if (spock_is_nan_bits(v, is_f16)) return Val(is_f16 ? 0x7E00u : 0x7FC00000u);
+    uint mask = is_f16 ? 0x7FFFu : 0x7FFFFFFFu;
+    return Val(uint(v) & mask);
+}}
+QFN Val spock_f_min(Val a, Val b, bool is_f16) {{
+    if (spock_is_nan_bits(a, is_f16)) return spock_is_nan_bits(b, is_f16) ? Val(is_f16 ? 0x7E00u : 0x7FC00000u) : b;
+    if (spock_is_nan_bits(b, is_f16)) return a;
+    float fa = spock_f_load(a, is_f16);
+    float fb = spock_f_load(b, is_f16);
+    if (fa == 0.0f && fb == 0.0f) {{
+        uint sign_mask = is_f16 ? 0x8000u : 0x80000000u;
+        return ((uint(a) & sign_mask) != 0u) ? a : b;
+    }}
+    return (fa < fb) ? a : b;
+}}
+QFN Val spock_f_max(Val a, Val b, bool is_f16) {{
+    if (spock_is_nan_bits(a, is_f16)) return spock_is_nan_bits(b, is_f16) ? Val(is_f16 ? 0x7E00u : 0x7FC00000u) : b;
+    if (spock_is_nan_bits(b, is_f16)) return a;
+    float fa = spock_f_load(a, is_f16);
+    float fb = spock_f_load(b, is_f16);
+    if (fa == 0.0f && fb == 0.0f) {{
+        uint sign_mask = is_f16 ? 0x8000u : 0x80000000u;
+        return ((uint(a) & sign_mask) == 0u) ? a : b;
+    }}
+    return (fa > fb) ? a : b;
+}}
+QFN Val spock_f_is_inf(Val v, bool is_f16) {{
+    uint u = uint(v);
+    return is_f16 ? Val((u & 0x7FFFu) == 0x7C00u ? 1 : 0) : Val((u & 0x7FFFFFFFu) == 0x7F800000u ? 1 : 0);
+}}
+QFN Val spock_f_is_nan(Val v, bool is_f16) {{
+    return Val(spock_is_nan_bits(v, is_f16) ? 1 : 0);
+}}
+QFN Val spock_f_is_finite(Val v, bool is_f16) {{
+    return Val((spock_f_is_nan(v, is_f16) == Val(0) && spock_f_is_inf(v, is_f16) == Val(0)) ? 1 : 0);
+}}
+
+QFN uint64_t spock_rat_gcd(uint64_t a, uint64_t b) {{
+    while (b != 0ULL) {{ uint64_t t = a % b; a = b; b = t; }}
+    return a;
+}}
+QFN int64_t spock_rat_num(Val v) {{ return int64_t(int(uint(uint64_t(v) >> 32u))); }}
+QFN uint64_t spock_rat_den(Val v) {{ return uint64_t(uint(uint64_t(v))); }}
+QFN Val spock_rat_pack(int64_t n, uint64_t d, QTHR uint& flags) {{
+    if (d == 0ULL) {{ flags |= FLAG_EVAL_ERR; return Val(1); }}
+    if (n == 0LL) return Val(1);
+    bool neg = n < 0LL;
+    uint64_t an = neg ? (uint64_t(-(n + 1LL)) + 1ULL) : uint64_t(n);
+    uint64_t g = spock_rat_gcd(an, d);
+    an /= g; d /= g;
+    if (d > 4294967295ULL) {{ flags |= FLAG_SET_OOB; return Val(1); }}
+    int rn;
+    if (neg) {{
+        if (an > 2147483648ULL) {{ flags |= FLAG_SET_OOB; return Val(1); }}
+        rn = (an == 2147483648ULL) ? (-2147483647 - 1) : -int(an);
+    }} else {{
+        if (an > 2147483647ULL) {{ flags |= FLAG_SET_OOB; return Val(1); }}
+        rn = int(an);
+    }}
+    return Val(int64_t((uint64_t(uint(rn)) << 32u) | d));
+}}
+QFN Val spock_rat_new(Val n, Val d, QTHR uint& flags) {{
+    int64_t ni = int64_t(n); int64_t di = int64_t(d);
+    if (di == 0LL) {{ flags |= FLAG_EVAL_ERR; return Val(1); }}
+    if (di < 0LL) {{
+        if (ni == (-9223372036854775807LL - 1LL) || di == (-9223372036854775807LL - 1LL)) {{
+            flags |= FLAG_SET_OOB; return Val(1);
+        }}
+        ni = -ni; di = -di;
+    }}
+    return spock_rat_pack(ni, uint64_t(di), flags);
+}}
+QFN Val spock_rat_add(Val a, Val b, QTHR uint& flags) {{
+    int64_t na = spock_rat_num(a); uint64_t da = spock_rat_den(a);
+    int64_t nb = spock_rat_num(b); uint64_t db = spock_rat_den(b);
+    int64_t t1 = na * int64_t(db);
+    int64_t t2 = nb * int64_t(da);
+    int64_t num = int64_t(uint64_t(t1) + uint64_t(t2));
+    if (((t1 ^ num) & (t2 ^ num)) < 0LL) {{ flags |= FLAG_SET_OOB; return Val(1); }}
+    return spock_rat_pack(num, da * db, flags);
+}}
+QFN Val spock_rat_sub(Val a, Val b, QTHR uint& flags) {{
+    int64_t na = spock_rat_num(a); uint64_t da = spock_rat_den(a);
+    int64_t nb = spock_rat_num(b); uint64_t db = spock_rat_den(b);
+    int64_t t1 = na * int64_t(db);
+    int64_t t2 = nb * int64_t(da);
+    int64_t num = int64_t(uint64_t(t1) - uint64_t(t2));
+    if (((t1 ^ t2) & (t1 ^ num)) < 0LL) {{ flags |= FLAG_SET_OOB; return Val(1); }}
+    return spock_rat_pack(num, da * db, flags);
+}}
+QFN Val spock_rat_mul(Val a, Val b, QTHR uint& flags) {{
+    int64_t na = spock_rat_num(a); uint64_t da = spock_rat_den(a);
+    int64_t nb = spock_rat_num(b); uint64_t db = spock_rat_den(b);
+    return spock_rat_pack(na * nb, da * db, flags);
+}}
+QFN Val spock_rat_div(Val a, Val b, QTHR uint& flags) {{
+    int64_t na = spock_rat_num(a); uint64_t da = spock_rat_den(a);
+    int64_t nb = spock_rat_num(b); uint64_t db = spock_rat_den(b);
+    if (nb == 0LL) {{ flags |= FLAG_EVAL_ERR; return Val(1); }}
+    int64_t num = (nb < 0LL) ? -(na * int64_t(db)) : (na * int64_t(db));
+    uint64_t anb = (nb < 0LL) ? (uint64_t(-(nb + 1LL)) + 1ULL) : uint64_t(nb);
+    return spock_rat_pack(num, da * anb, flags);
+}}
+QFN Val spock_rat_neg(Val a, QTHR uint& flags) {{
+    return spock_rat_pack(-spock_rat_num(a), spock_rat_den(a), flags);
+}}
+QFN Val spock_rat_abs(Val a, QTHR uint& flags) {{
+    int64_t n = spock_rat_num(a);
+    return spock_rat_pack((n < 0LL) ? -n : n, spock_rat_den(a), flags);
+}}
+QFN int spock_rat_cmp(Val a, Val b) {{
+    int64_t lhs = spock_rat_num(a) * int64_t(spock_rat_den(b));
+    int64_t rhs = spock_rat_num(b) * int64_t(spock_rat_den(a));
+    return (lhs < rhs) ? -1 : ((lhs > rhs) ? 1 : 0);
+}}
+QFN Val spock_rat_floor(Val a) {{
+    int64_t n = spock_rat_num(a); int64_t d = int64_t(spock_rat_den(a));
+    int64_t q = n / d; int64_t r = n % d;
+    return Val((r < 0LL) ? (q - 1LL) : q);
+}}
+QFN Val spock_rat_ceil(Val a) {{
+    int64_t n = spock_rat_num(a); int64_t d = int64_t(spock_rat_den(a));
+    int64_t q = n / d; int64_t r = n % d;
+    return Val((r > 0LL) ? (q + 1LL) : q);
+}}
+QFN Val spock_rat_trunc(Val a) {{
+    return Val(spock_rat_num(a) / int64_t(spock_rat_den(a)));
+}}
+QFN Val spock_rat_round(Val a) {{
+    int64_t n = spock_rat_num(a); int64_t d = int64_t(spock_rat_den(a));
+    int64_t q = n / d; int64_t r = n % d;
+    int64_t ar = (r < 0LL) ? -r : r;
+    if (2LL * ar >= d) q += (n >= 0LL) ? 1LL : -1LL;
+    return Val(q);
+}}
+"#
+    );
+    s.push_str(&helpers.replace("QFN", q_fn).replace("QTHR ", q_thread));
+    let bv_helpers = r#"
+// Fixed-width BitVec helpers (u8/u16/u32/u64, i8/i16/i32/i64; mechanized in TypedTLA.bvGpu_*).
+QFN uint64_t spock_bv_mask(uint bits) {
+    return (bits >= 64u) ? 0xFFFFFFFFFFFFFFFFULL : ((1ULL << bits) - 1ULL);
+}
+QFN int64_t spock_bv_sext(uint64_t raw, uint bits) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t u = raw & m;
+    if (bits >= 64u) return int64_t(u);
+    uint64_t sign = 1ULL << (bits - 1u);
+    return (u & sign) ? int64_t(u | ~m) : int64_t(u);
+}
+QFN uint64_t spock_u64_mul_hi(uint64_t a, uint64_t b) {
+    uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32;
+    uint64_t b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+QFN Val spock_bv_arith(Val a, Val b, uint bits, bool is_signed, uint op, uint mode, QTHR uint& flags) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t ua = uint64_t(a) & m;
+    uint64_t ub = uint64_t(b) & m;
+    if (mode == 1u) { // Wrapping
+        uint64_t r = (op == 0u) ? (ua + ub) : ((op == 1u) ? (ua - ub) : (ua * ub));
+        return Val(int64_t(r & m));
+    }
+    if (!is_signed) {
+        bool ovf = false;
+        uint64_t r = 0ULL;
+        if (op == 0u) {
+            r = ua + ub;
+            ovf = (r < ua) || (r > m);
+        } else if (op == 1u) {
+            if (ua < ub) { ovf = true; r = 0ULL; } else { r = ua - ub; }
+        } else {
+            uint64_t hi = spock_u64_mul_hi(ua, ub);
+            r = ua * ub;
+            ovf = (hi != 0ULL) || (r > m);
+        }
+        if (ovf) {
+            if (mode == 0u) { flags |= FLAG_EVAL_ERR; return Val(0); }
+            return Val(int64_t((op == 1u) ? 0ULL : m));
+        }
+        return Val(int64_t(r & m));
+    }
+    int64_t sa = spock_bv_sext(ua, bits);
+    int64_t sb = spock_bv_sext(ub, bits);
+    int64_t smin = (bits >= 64u) ? (-9223372036854775807LL - 1LL) : -(1LL << (bits - 1u));
+    int64_t smax = (bits >= 64u) ? 9223372036854775807LL : ((1LL << (bits - 1u)) - 1LL);
+    bool ovf_hi = false, ovf_lo = false;
+    int64_t r = 0LL;
+    if (op == 0u) {
+        if (sb > 0LL && sa > smax - sb) ovf_hi = true;
+        else if (sb < 0LL && sa < smin - sb) ovf_lo = true;
+        else r = sa + sb;
+    } else if (op == 1u) {
+        if (sb < 0LL && sa > smax + sb) ovf_hi = true;
+        else if (sb > 0LL && sa < smin + sb) ovf_lo = true;
+        else r = sa - sb;
+    } else {
+        if (bits < 64u) {
+            r = sa * sb;
+            if (r > smax) ovf_hi = true;
+            else if (r < smin) ovf_lo = true;
+        } else {
+            bool neg = (sa < 0LL) != (sb < 0LL);
+            uint64_t aa = (sa < 0LL) ? (0ULL - uint64_t(sa)) : uint64_t(sa);
+            uint64_t ab = (sb < 0LL) ? (0ULL - uint64_t(sb)) : uint64_t(sb);
+            uint64_t hi = spock_u64_mul_hi(aa, ab);
+            uint64_t lo = aa * ab;
+            uint64_t lim = neg ? 0x8000000000000000ULL : 0x7FFFFFFFFFFFFFFFULL;
+            if (hi != 0ULL || lo > lim) {
+                if (neg) ovf_lo = true; else ovf_hi = true;
+            } else {
+                r = neg ? int64_t(0ULL - lo) : int64_t(lo);
+            }
+        }
+    }
+    if (ovf_hi || ovf_lo) {
+        if (mode == 0u) { flags |= FLAG_EVAL_ERR; return Val(0); }
+        int64_t sat = ovf_hi ? smax : smin;
+        return Val(int64_t(uint64_t(sat) & m));
+    }
+    return Val(int64_t(uint64_t(r) & m));
+}
+QFN Val spock_bv_divrem(Val a, Val b, uint bits, bool is_signed, bool is_rem, QTHR uint& flags) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t ua = uint64_t(a) & m;
+    uint64_t ub = uint64_t(b) & m;
+    if (ub == 0ULL) { flags |= FLAG_EVAL_ERR; return Val(0); }
+    if (!is_signed) {
+        uint64_t r = is_rem ? (ua % ub) : (ua / ub);
+        return Val(int64_t(r & m));
+    }
+    int64_t sa = spock_bv_sext(ua, bits);
+    int64_t sb = spock_bv_sext(ub, bits);
+    int64_t smin = (bits >= 64u) ? (-9223372036854775807LL - 1LL) : -(1LL << (bits - 1u));
+    if (sa == smin && sb == -1LL) { flags |= FLAG_EVAL_ERR; return Val(0); }
+    int64_t r = is_rem ? (sa % sb) : (sa / sb);
+    return Val(int64_t(uint64_t(r) & m));
+}
+QFN Val spock_bv_bits(Val a, Val b, uint bits, bool is_signed, uint op, QTHR uint& flags) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t ua = uint64_t(a) & m;
+    uint64_t ub = uint64_t(b) & m;
+    if (op == 0u) return Val(int64_t((ua & ub) & m));
+    if (op == 1u) return Val(int64_t((ua | ub) & m));
+    if (op == 2u) return Val(int64_t((ua ^ ub) & m));
+    bool wrapping = (op == 5u || op == 6u);
+    uint64_t sh = wrapping ? (ub % uint64_t(bits)) : ub;
+    if (!wrapping && ub >= uint64_t(bits)) { flags |= FLAG_EVAL_ERR; return Val(0); }
+    if (op == 3u || op == 5u) return Val(int64_t((ua << sh) & m));
+    if (!is_signed) return Val(int64_t((ua >> sh) & m));
+    int64_t sa = spock_bv_sext(ua, bits);
+    return Val(int64_t(uint64_t(sa >> sh) & m));
+}
+QFN Val spock_bv_not(Val a, uint bits) {
+    uint64_t m = spock_bv_mask(bits);
+    return Val(int64_t((~uint64_t(a)) & m));
+}
+QFN Val spock_bv_neg(Val a, uint bits, bool is_signed, QTHR uint& flags) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t ua = uint64_t(a) & m;
+    if (!is_signed) {
+        if (ua != 0ULL) { flags |= FLAG_EVAL_ERR; return Val(0); }
+        return Val(0);
+    }
+    int64_t sa = spock_bv_sext(ua, bits);
+    int64_t smin = (bits >= 64u) ? (-9223372036854775807LL - 1LL) : -(1LL << (bits - 1u));
+    if (sa == smin) { flags |= FLAG_EVAL_ERR; return Val(0); }
+    return Val(int64_t(uint64_t(-sa) & m));
+}
+QFN Val spock_bv_cmp(Val a, Val b, uint bits, bool is_signed, uint cmp_op) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t ua = uint64_t(a) & m;
+    uint64_t ub = uint64_t(b) & m;
+    bool res = false;
+    if (!is_signed) {
+        res = (cmp_op == 0u) ? (ua < ub) : ((cmp_op == 1u) ? (ua <= ub) : ((cmp_op == 2u) ? (ua > ub) : (ua >= ub)));
+    } else {
+        int64_t sa = spock_bv_sext(ua, bits);
+        int64_t sb = spock_bv_sext(ub, bits);
+        res = (cmp_op == 0u) ? (sa < sb) : ((cmp_op == 1u) ? (sa <= sb) : ((cmp_op == 2u) ? (sa > sb) : (sa >= sb)));
+    }
+    return Val(res ? 1 : 0);
+}
+QFN Val spock_bv_cast(Val a, bool src_is_bv, uint src_bits, bool src_signed, uint dst_bits, bool dst_signed, QTHR uint& flags) {
+    uint64_t dm = spock_bv_mask(dst_bits);
+    if (src_is_bv && !src_signed) {
+        uint64_t u = uint64_t(a) & spock_bv_mask(src_bits);
+        if (!dst_signed) {
+            if (u > dm) { flags |= FLAG_EVAL_ERR; return Val(0); }
+            return Val(int64_t(u & dm));
+        }
+        uint64_t smax_u = (dst_bits >= 64u) ? 0x7FFFFFFFFFFFFFFFULL : ((1ULL << (dst_bits - 1u)) - 1ULL);
+        if (u > smax_u) { flags |= FLAG_EVAL_ERR; return Val(0); }
+        return Val(int64_t(u & dm));
+    }
+    int64_t s = src_is_bv ? spock_bv_sext(uint64_t(a), src_bits) : int64_t(a);
+    if (!dst_signed) {
+        if (s < 0LL || uint64_t(s) > dm) { flags |= FLAG_EVAL_ERR; return Val(0); }
+        return Val(int64_t(uint64_t(s) & dm));
+    }
+    int64_t smin = (dst_bits >= 64u) ? (-9223372036854775807LL - 1LL) : -(1LL << (dst_bits - 1u));
+    int64_t smax = (dst_bits >= 64u) ? 9223372036854775807LL : ((1LL << (dst_bits - 1u)) - 1LL);
+    if (s < smin || s > smax) { flags |= FLAG_EVAL_ERR; return Val(0); }
+    return Val(int64_t(uint64_t(s) & dm));
+}
+QFN Val spock_bv_to_int(Val a, uint bits, bool is_signed, QTHR uint& flags) {
+    uint64_t m = spock_bv_mask(bits);
+    uint64_t u = uint64_t(a) & m;
+    if (!is_signed) {
+        if (u > 0x7FFFFFFFFFFFFFFFULL) { flags |= FLAG_EVAL_ERR; return Val(0); }
+        return Val(int64_t(u));
+    }
+    return Val(spock_bv_sext(u, bits));
+}
+"#;
+    s.push_str(&bv_helpers.replace("QFN", q_fn).replace("QTHR ", q_thread));
+}
+
+fn emit_bitvec_op_call(
+    op: BvOp,
+    ty: BitVecType,
+    src_ty: Option<BitVecType>,
+    a: &str,
+    b: Option<&str>,
+) -> String {
+    let bits = ty.width.bits();
+    let is_signed = if ty.signedness == Signedness::Signed { "true" } else { "false" };
+    let b = b.unwrap_or("Val(0)");
+    match op {
+        BvOp::Arith(aop, mode) => {
+            let op_code = match aop {
+                ArithOp::Add => 0u32,
+                ArithOp::Sub => 1u32,
+                ArithOp::Mul => 2u32,
+            };
+            let mode_code = match mode {
+                ArithMode::Checked => 0u32,
+                ArithMode::Wrapping => 1u32,
+                ArithMode::Saturating => 2u32,
+            };
+            format!(
+                "spock_bv_arith({a}, {b}, {bits}u, {is_signed}, {op_code}u, {mode_code}u, flags)"
+            )
+        }
+        BvOp::DivRem(dop) => {
+            let is_rem = if dop == DivRemOp::Rem { "true" } else { "false" };
+            format!("spock_bv_divrem({a}, {b}, {bits}u, {is_signed}, {is_rem}, flags)")
+        }
+        BvOp::Bits(bop) => {
+            let op_code = match bop {
+                BitOp::And => 0u32,
+                BitOp::Or => 1u32,
+                BitOp::Xor => 2u32,
+                BitOp::Shl => 3u32,
+                BitOp::Shr => 4u32,
+                BitOp::WrappingShl => 5u32,
+                BitOp::WrappingShr => 6u32,
+            };
+            format!("spock_bv_bits({a}, {b}, {bits}u, {is_signed}, {op_code}u, flags)")
+        }
+        BvOp::Not => format!("spock_bv_not({a}, {bits}u)"),
+        BvOp::Neg => format!("spock_bv_neg({a}, {bits}u, {is_signed}, flags)"),
+        BvOp::Lt => format!("spock_bv_cmp({a}, {b}, {bits}u, {is_signed}, 0u)"),
+        BvOp::Le => format!("spock_bv_cmp({a}, {b}, {bits}u, {is_signed}, 1u)"),
+        BvOp::Gt => format!("spock_bv_cmp({a}, {b}, {bits}u, {is_signed}, 2u)"),
+        BvOp::Ge => format!("spock_bv_cmp({a}, {b}, {bits}u, {is_signed}, 3u)"),
+        BvOp::Cast(to) => {
+            let (s_is_bv, s_bits, s_signed) = match src_ty {
+                Some(st) => (
+                    "true",
+                    st.width.bits(),
+                    if st.signedness == Signedness::Signed { "true" } else { "false" },
+                ),
+                None => ("false", 64u32, "true"),
+            };
+            let d_bits = to.width.bits();
+            let d_signed = if to.signedness == Signedness::Signed { "true" } else { "false" };
+            format!(
+                "spock_bv_cast({a}, {s_is_bv}, {s_bits}u, {s_signed}, {d_bits}u, {d_signed}, flags)"
+            )
+        }
+        BvOp::ToInt => format!("spock_bv_to_int({a}, {bits}u, {is_signed}, flags)"),
+    }
+}
+
+fn emit_float_op_call(op: FloatOp, ty: FloatType, a: &str, b: Option<&str>) -> String {
+    let f16 = if ty == FloatType::F16 { "true" } else { "false" };
+    let b = b.unwrap_or("Val(0)");
+    match op {
+        FloatOp::FromInt(_) => format!("spock_f_store(float(int64_t({a})), {f16})"),
+        FloatOp::Add => {
+            format!("spock_f_store(spock_f_load({a}, {f16}) + spock_f_load({b}, {f16}), {f16})")
+        }
+        FloatOp::Sub => {
+            format!("spock_f_store(spock_f_load({a}, {f16}) - spock_f_load({b}, {f16}), {f16})")
+        }
+        FloatOp::Mul => {
+            format!("spock_f_store(spock_f_load({a}, {f16}) * spock_f_load({b}, {f16}), {f16})")
+        }
+        FloatOp::Div => {
+            format!("spock_f_store(spock_f_load({a}, {f16}) / spock_f_load({b}, {f16}), {f16})")
+        }
+        FloatOp::Neg => format!("spock_f_neg({a}, {f16})"),
+        FloatOp::Abs => format!("spock_f_abs({a}, {f16})"),
+        FloatOp::Min => format!("spock_f_min({a}, {b}, {f16})"),
+        FloatOp::Max => format!("spock_f_max({a}, {b}, {f16})"),
+        FloatOp::Floor => format!("spock_f_store(floor(spock_f_load({a}, {f16})), {f16})"),
+        FloatOp::Ceil => format!("spock_f_store(ceil(spock_f_load({a}, {f16})), {f16})"),
+        FloatOp::Round => format!("spock_f_store(spock_f_rint(spock_f_load({a}, {f16})), {f16})"),
+        FloatOp::Trunc => format!("spock_f_store(trunc(spock_f_load({a}, {f16})), {f16})"),
+        FloatOp::Eq => {
+            format!("Val((spock_f_load({a}, {f16}) == spock_f_load({b}, {f16})) ? 1 : 0)")
+        }
+        FloatOp::Ne => {
+            format!("Val((spock_f_load({a}, {f16}) != spock_f_load({b}, {f16})) ? 1 : 0)")
+        }
+        FloatOp::Lt => {
+            format!("Val((spock_f_load({a}, {f16}) < spock_f_load({b}, {f16})) ? 1 : 0)")
+        }
+        FloatOp::Le => {
+            format!("Val((spock_f_load({a}, {f16}) <= spock_f_load({b}, {f16})) ? 1 : 0)")
+        }
+        FloatOp::Gt => {
+            format!("Val((spock_f_load({a}, {f16}) > spock_f_load({b}, {f16})) ? 1 : 0)")
+        }
+        FloatOp::Ge => {
+            format!("Val((spock_f_load({a}, {f16}) >= spock_f_load({b}, {f16})) ? 1 : 0)")
+        }
+        FloatOp::TotalEq => format!("Val(({a} == {b}) ? 1 : 0)"),
+        FloatOp::IsNan => format!("spock_f_is_nan({a}, {f16})"),
+        FloatOp::IsInfinite => format!("spock_f_is_inf({a}, {f16})"),
+        FloatOp::IsFinite => format!("spock_f_is_finite({a}, {f16})"),
+        _ => "Val(0)".into(),
+    }
+}
+
+fn emit_rational_op_call(op: RationalOp, a: &str, b: Option<&str>) -> String {
+    let b = b.unwrap_or("Val(1)");
+    match op {
+        RationalOp::New => format!("spock_rat_new({a}, {b}, flags)"),
+        RationalOp::FromInt => format!("spock_rat_pack(int64_t({a}), 1ULL, flags)"),
+        RationalOp::Num => format!("Val(spock_rat_num({a}))"),
+        RationalOp::Den => format!("Val(int64_t(spock_rat_den({a})))"),
+        RationalOp::Add => format!("spock_rat_add({a}, {b}, flags)"),
+        RationalOp::Sub => format!("spock_rat_sub({a}, {b}, flags)"),
+        RationalOp::Mul => format!("spock_rat_mul({a}, {b}, flags)"),
+        RationalOp::Div => format!("spock_rat_div({a}, {b}, flags)"),
+        RationalOp::Neg => format!("spock_rat_neg({a}, flags)"),
+        RationalOp::Abs => format!("spock_rat_abs({a}, flags)"),
+        RationalOp::Lt => format!("Val((spock_rat_cmp({a}, {b}) < 0) ? 1 : 0)"),
+        RationalOp::Le => format!("Val((spock_rat_cmp({a}, {b}) <= 0) ? 1 : 0)"),
+        RationalOp::Gt => format!("Val((spock_rat_cmp({a}, {b}) > 0) ? 1 : 0)"),
+        RationalOp::Ge => format!("Val((spock_rat_cmp({a}, {b}) >= 0) ? 1 : 0)"),
+        RationalOp::Floor => format!("spock_rat_floor({a})"),
+        RationalOp::Ceil => format!("spock_rat_ceil({a})"),
+        RationalOp::Trunc => format!("spock_rat_trunc({a})"),
+        RationalOp::Round => format!("spock_rat_round({a})"),
+        RationalOp::IsInt => format!("Val((spock_rat_den({a}) == 1ULL) ? 1 : 0)"),
+    }
+}
+
+const LIVE_REC_KERNELS: &str = r#"
+struct LiveRecParams {
+    uint frontier_lo;
+    uint frontier_len;
+    uint cand_cap;
+    uint cand_count;
+    uint table_mask;
+    uint edge_base;
+    uint n_states;
+    uint edge_cap;
+};
+
+struct LiveRecordSink {
+    uint                 cur_id;
+    thread const uint*   cur;
+    device const uint*   states;
+    device const uint*   table;
+    device uint*         edge_src;
+    device uint*         edge_dst;
+    device uint*         edge_bits;
+    device uint*         cand_src;
+    device uint*         cand_states;
+    device uint*         cand_ebits;
+    device uint*         cand_dst;
+    device uint*         cand_slot;
+    device atomic_uint*  slot_claim;
+    device Status*       status;
+    uint                 table_mask;
+    uint                 edge_base;
+    uint                 edge_cap;
+    uint                 cand_cap;
+    uint                 hit_dst[4];
+    uint                 hit_eb[4];
+    uint                 hit_n;
+    uint                 claimed_new;
+
+    inline void flush_hits(thread bool& aborted) {
+        if (hit_n == 0u) return;
+        uint e_off = atomic_fetch_add_explicit(&status->next_count, hit_n, memory_order_relaxed);
+        uint e = edge_base + e_off;
+        if (e + hit_n > edge_cap) {
+            record_fault(status, 11u, 0u);
+            aborted = true;
+            hit_n = 0u;
+            return;
+        }
+        for (uint k = 0u; k < hit_n; ++k) {
+            edge_src[e + k] = cur_id;
+            edge_dst[e + k] = hit_dst[k];
+            edge_bits[e + k] = hit_eb[k];
+        }
+        hit_n = 0u;
+    }
+
+    inline void emit(thread const uint* next, thread uint& flags, thread bool& aborted) {
+        bool eq = true;
+        for (uint i = 0u; i < STATE_WORDS; ++i) {
+            if (cur[i] != next[i]) { eq = false; break; }
+        }
+        if (eq) return;
+        uint eb = live_eval_step(cur, next, flags);
+        if (flags != 0u) {
+            record_fault(status, fault_code_for(flags), 0u);
+            aborted = true;
+            return;
+        }
+        // Fast-path read-only probe of `table`: already-seen destinations (~80-100% of edges)
+        // write directly into `edge_*` and bypass `cand_*`, `claim`, and `commit` completely.
+        uint slot = hash_state(next) & table_mask;
+        for (;;) {
+            uint entry = table[slot];
+            if (entry == 0u) break;
+            uint old_id = entry - 1u;
+            uint ob = old_id * STATE_WORDS;
+            bool match = true;
+            for (uint i = 0u; i < STATE_WORDS; ++i) {
+                if (states[ob + i] != next[i]) { match = false; break; }
+            }
+            if (match) {
+                hit_dst[hit_n] = old_id;
+                hit_eb[hit_n] = eb;
+                hit_n += 1u;
+                if (hit_n == 4u) {
+                    flush_hits(aborted);
+                }
+                return;
+            }
+            slot = (slot + 1u) & table_mask;
+        }
+        uint idx = atomic_fetch_add_explicit(&status->cand_count, 1u, memory_order_relaxed);
+        if (idx >= cand_cap) {
+            record_fault(status, 6u, 0u);
+            aborted = true;
+            return;
+        }
+        cand_src[idx] = cur_id;
+        cand_ebits[idx] = eb;
+        cand_dst[idx] = 0xFFFFFFFFu;
+        cand_slot[idx] = slot;
+        uint base = idx * STATE_WORDS;
+        for (uint i = 0u; i < STATE_WORDS; ++i) {
+            cand_states[base + i] = next[i];
+        }
+        // Fuse Pass-1 claim directly into expand: `table` is read-only during expand,
+        // so `slot` is already the exact first empty slot for `next`.
+        uint prev = atomic_fetch_max_explicit(&slot_claim[slot], idx + 1u, memory_order_relaxed);
+        if (prev == 0u) {
+            claimed_new += 1u;
+        }
+    }
+
+    inline void finish(thread uint& flags, thread bool& aborted) {
+        (void)flags;
+        if (!aborted) {
+            flush_hits(aborted);
+        }
+    }
+};
+
+kernel void live_record_expand(
+    device const uint*     states      [[buffer(0)]],
+    device const uint*     table       [[buffer(1)]],
+    device uint*           edge_src    [[buffer(2)]],
+    device uint*           edge_dst    [[buffer(3)]],
+    device uint*           edge_bits   [[buffer(4)]],
+    device uint*           cand_src    [[buffer(5)]],
+    device uint*           cand_states [[buffer(6)]],
+    device uint*           cand_ebits  [[buffer(7)]],
+    device uint*           cand_dst    [[buffer(8)]],
+    device uint*           cand_slot   [[buffer(9)]],
+    device atomic_uint*    slot_claim  [[buffer(10)]],
+    device atomic_uint*    rec_ctrl    [[buffer(11)]],
+    device Status*         status      [[buffer(12)]],
+    constant LiveRecParams& rp         [[buffer(13)]],
+    uint                   gid         [[thread_position_in_grid]])
+{
+    uint local_gen = 0u;
+    uint local_claimed = 0u;
+    if (gid < rp.frontier_len) {
+        uint sid = rp.frontier_lo + gid;
+        uint cur[STATE_WORDS];
+        uint base = sid * STATE_WORDS;
+        for (uint i = 0u; i < STATE_WORDS; ++i) {
+            cur[i] = states[base + i];
+        }
+        LiveRecordSink sink;
+        sink.cur_id      = sid;
+        sink.cur         = cur;
+        sink.states      = states;
+        sink.table       = table;
+        sink.edge_src    = edge_src;
+        sink.edge_dst    = edge_dst;
+        sink.edge_bits   = edge_bits;
+        sink.cand_src    = cand_src;
+        sink.cand_states = cand_states;
+        sink.cand_ebits  = cand_ebits;
+        sink.cand_dst    = cand_dst;
+        sink.cand_slot   = cand_slot;
+        sink.slot_claim  = slot_claim;
+        sink.status      = status;
+        sink.table_mask  = rp.table_mask;
+        sink.edge_base   = rp.edge_base;
+        sink.edge_cap    = rp.edge_cap;
+        sink.cand_cap    = rp.cand_cap;
+        sink.hit_n       = 0u;
+        sink.claimed_new = 0u;
+        run_actions(cur, status, local_gen, sink);
+        local_claimed = sink.claimed_new;
+    }
+    uint sg_gen = simd_sum(local_gen);
+    if (simd_is_first() && sg_gen > 0u) {
+        uint prev = atomic_fetch_add_explicit(&status->gen_lo, sg_gen, memory_order_relaxed);
+        if (prev + sg_gen < prev) {
+            atomic_fetch_add_explicit(&status->gen_hi, 1u, memory_order_relaxed);
+        }
+    }
+    uint sg_claimed = simd_sum(local_claimed);
+    if (simd_is_first() && sg_claimed > 0u) {
+        atomic_fetch_add_explicit(&rec_ctrl[2], sg_claimed, memory_order_relaxed);
+    }
+}
+
+kernel void live_record_claim(
+    device const uint*     states      [[buffer(0)]],
+    device atomic_uint*    table       [[buffer(1)]],
+    device atomic_uint*    slot_claim  [[buffer(2)]],
+    device const uint*     cand_src    [[buffer(3)]],
+    device const uint*     cand_states [[buffer(4)]],
+    device const uint*     cand_ebits  [[buffer(5)]],
+    device uint*           cand_dst    [[buffer(6)]],
+    device uint*           cand_slot   [[buffer(7)]],
+    device uint*           edge_src    [[buffer(8)]],
+    device uint*           edge_dst    [[buffer(9)]],
+    device uint*           edge_bits   [[buffer(10)]],
+    device atomic_uint*    rec_ctrl    [[buffer(11)]],
+    constant LiveRecParams& rp         [[buffer(12)]],
+    uint                   gid         [[thread_position_in_grid]])
+{
+    uint claimed_new = 0u;
+    if (gid < rp.cand_count && cand_dst[gid] == 0xFFFFFFFFu) {
+        uint s[STATE_WORDS];
+        uint base = gid * STATE_WORDS;
+        for (uint i = 0u; i < STATE_WORDS; ++i) s[i] = cand_states[base + i];
+
+        uint slot = hash_state(s) & rp.table_mask;
+        for (;;) {
+            uint entry = atomic_load_explicit(&table[slot], memory_order_relaxed);
+            if (entry == 0u) {
+                uint prev = atomic_fetch_max_explicit(&slot_claim[slot], gid + 1u, memory_order_relaxed);
+                if (prev == 0u) {
+                    claimed_new = 1u;
+                }
+                cand_slot[gid] = slot;
+                break;
+            }
+            uint old_id = entry - 1u;
+            uint ob = old_id * STATE_WORDS;
+            bool eq = true;
+            for (uint i = 0u; i < STATE_WORDS; ++i) {
+                if (states[ob + i] != s[i]) { eq = false; break; }
+            }
+            if (eq) {
+                cand_dst[gid] = old_id;
+                uint e = rp.edge_base + gid;
+                edge_src[e] = cand_src[gid];
+                edge_dst[e] = old_id;
+                edge_bits[e] = cand_ebits[gid];
+                break;
+            }
+            slot = (slot + 1u) & rp.table_mask;
+        }
+    }
+    uint sg_new = simd_sum(claimed_new);
+    if (simd_is_first() && sg_new > 0u) {
+        atomic_fetch_add_explicit(&rec_ctrl[2], sg_new, memory_order_relaxed);
+    }
+}
+
+kernel void live_record_commit(
+    device uint*           states      [[buffer(0)]],
+    device atomic_uint*    table       [[buffer(1)]],
+    device atomic_uint*    slot_claim  [[buffer(2)]],
+    device const uint*     cand_src    [[buffer(3)]],
+    device const uint*     cand_states [[buffer(4)]],
+    device const uint*     cand_ebits  [[buffer(5)]],
+    device uint*           cand_dst    [[buffer(6)]],
+    device const uint*     cand_slot   [[buffer(7)]],
+    device uint*           edge_src    [[buffer(8)]],
+    device uint*           edge_dst    [[buffer(9)]],
+    device uint*           edge_bits   [[buffer(10)]],
+    device Status*         status      [[buffer(11)]],
+    device atomic_uint*    rec_ctrl    [[buffer(12)]],
+    constant LiveRecParams& rp         [[buffer(13)]],
+    uint                   gid         [[thread_position_in_grid]])
+{
+    bool is_winner = false;
+    uint slot = 0u;
+    if (gid < rp.cand_count && cand_dst[gid] == 0xFFFFFFFFu) {
+        slot = cand_slot[gid];
+        uint winner = atomic_load_explicit(&slot_claim[slot], memory_order_relaxed);
+        if (winner == gid + 1u) {
+            is_winner = true;
+        }
+    }
+    uint vote = is_winner ? 1u : 0u;
+    uint sg_total = simd_sum(vote);
+    uint sg_off = simd_prefix_exclusive_sum(vote);
+    uint sg_base = 0u;
+    if (simd_is_first() && sg_total > 0u) {
+        sg_base = atomic_fetch_add_explicit(&rec_ctrl[0], sg_total, memory_order_relaxed);
+    }
+    sg_base = simd_broadcast_first(sg_base);
+
+    if (is_winner) {
+        atomic_store_explicit(&slot_claim[slot], 0u, memory_order_relaxed);
+        uint s[STATE_WORDS];
+        uint base = gid * STATE_WORDS;
+        for (uint i = 0u; i < STATE_WORDS; ++i) s[i] = cand_states[base + i];
+
+        uint flags = 0u;
+        int inv = check_invariants(s, flags);
+        if (flags != 0u) {
+            record_fault(status, fault_code_for(flags), 0u);
+        } else if (inv >= 0) {
+            record_fault(status, 1u, uint(inv));
+        }
+
+        uint new_id = sg_base + sg_off;
+        uint nb = new_id * STATE_WORDS;
+        for (uint i = 0u; i < STATE_WORDS; ++i) states[nb + i] = s[i];
+        atomic_store_explicit(&table[slot], new_id + 1u, memory_order_relaxed);
+        cand_dst[gid] = new_id;
+        uint e = rp.edge_base + gid;
+        edge_src[e] = cand_src[gid];
+        edge_dst[e] = new_id;
+        edge_bits[e] = cand_ebits[gid];
+    }
+}
+
+// Immediately follows `live_record_commit` in the same command buffer: resolves every
+// duplicate loser whose state matches the winner that just populated `table[cand_slot[gid]]`,
+// eliminating ~99% of claim/commit CPU<->GPU retry rounds. Only genuine hash collisions
+// (distinct states claiming the same slot) set `rec_ctrl[1] = 1` for a retry.
+kernel void live_record_resolve(
+    device const uint*     states      [[buffer(0)]],
+    device const uint*     table       [[buffer(1)]],
+    device const uint*     cand_src    [[buffer(2)]],
+    device const uint*     cand_states [[buffer(3)]],
+    device const uint*     cand_ebits  [[buffer(4)]],
+    device uint*           cand_dst    [[buffer(5)]],
+    device const uint*     cand_slot   [[buffer(6)]],
+    device uint*           edge_src    [[buffer(7)]],
+    device uint*           edge_dst    [[buffer(8)]],
+    device uint*           edge_bits   [[buffer(9)]],
+    device atomic_uint*    rec_ctrl    [[buffer(10)]],
+    constant LiveRecParams& rp         [[buffer(11)]],
+    uint                   gid         [[thread_position_in_grid]])
+{
+    if (gid >= rp.cand_count) return;
+    if (cand_dst[gid] != 0xFFFFFFFFu) return;
+
+    uint slot = cand_slot[gid];
+    uint entry = table[slot];
+    if (entry != 0u) {
+        uint old_id = entry - 1u;
+        uint ob = old_id * STATE_WORDS;
+        uint base = gid * STATE_WORDS;
+        bool eq = true;
+        for (uint i = 0u; i < STATE_WORDS; ++i) {
+            if (states[ob + i] != cand_states[base + i]) { eq = false; break; }
+        }
+        if (eq) {
+            cand_dst[gid] = old_id;
+            uint e = rp.edge_base + gid;
+            edge_src[e] = cand_src[gid];
+            edge_dst[e] = old_id;
+            edge_bits[e] = cand_ebits[gid];
+            return;
+        }
+    }
+    atomic_store_explicit(&rec_ctrl[1], 1u, memory_order_relaxed);
+}
+
+kernel void live_rehash_table(
+    device const uint*     states  [[buffer(0)]],
+    device atomic_uint*    table   [[buffer(1)]],
+    constant LiveRecParams& rp     [[buffer(2)]],
+    uint                   gid     [[thread_position_in_grid]])
+{
+    if (gid >= rp.n_states) return;
+    uint s[STATE_WORDS];
+    uint base = gid * STATE_WORDS;
+    for (uint i = 0u; i < STATE_WORDS; ++i) s[i] = states[base + i];
+    uint slot = hash_state(s) & rp.table_mask;
+    uint obs = 0u;
+    while (!cas_empty(&table[slot], gid + 1u, obs)) {
+        slot = (slot + 1u) & rp.table_mask;
+    }
+}
+
+kernel void live_eval_all_states(
+    device const uint*     states     [[buffer(0)]],
+    device uint*           state_bits [[buffer(1)]],
+    device Status*         status     [[buffer(2)]],
+    constant LiveRecParams& rp        [[buffer(3)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= rp.n_states) return;
+    uint s[STATE_WORDS];
+    uint base = gid * STATE_WORDS;
+    for (uint i = 0u; i < STATE_WORDS; ++i) s[i] = states[base + i];
+    uint flags = 0u;
+    uint bits = live_eval_state(s, flags);
+    if (flags != 0u) {
+        record_fault(status, fault_code_for(flags), 0u);
+    }
+    state_bits[gid] = bits;
+}
+
+"#;
+
+const LIVE_SCC_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct LiveSccParams {
+    uint n_states;
+    uint n_edges;
+    uint n_auto;
+    uint n_verts;
+    uint all_acc_mask;
+    uint n_wf;
+    uint n_sf;
+    uint n_active_edges;
+    uint q_state_pos[32];
+    uint q_state_neg[32];
+    uint q_step_pos[32];
+    uint q_step_neg[32];
+    uint q_next_mask[32];
+    uint q_acc_mask[32];
+    uint q_stutter_ok[32];
+    uint wf_en_spec[32];
+    uint wf_tk_spec[32];
+    uint sf_en_spec[32];
+    uint sf_tk_spec[32];
+};
+
+inline bool live_q_open(constant LiveSccParams& sp, uint sb, uint q) {
+    return ((sb & sp.q_state_pos[q]) == sp.q_state_pos[q])
+        && ((sb & sp.q_state_neg[q]) == 0u);
+}
+
+inline bool live_q_step_ok(constant LiveSccParams& sp, uint eb, uint q) {
+    return ((eb & sp.q_step_pos[q]) == sp.q_step_pos[q])
+        && ((eb & sp.q_step_neg[q]) == 0u);
+}
+
+inline bool live_bit_holds(uint bits, uint spec) {
+    uint idx = spec & 31u;
+    bool pos = (spec & 0x80000000u) != 0u;
+    bool val = ((bits >> idx) & 1u) != 0u;
+    return val == pos;
+}
+
+inline uint live_wf_disabled_mask(constant LiveSccParams& sp, uint sb) {
+    uint m = 0u;
+    for (uint i = 0u; i < sp.n_wf; ++i) {
+        if (!live_bit_holds(sb, sp.wf_en_spec[i])) m |= (1u << i);
+    }
+    return m;
+}
+
+inline uint live_wf_taken_mask(constant LiveSccParams& sp, uint eb) {
+    uint m = 0u;
+    for (uint i = 0u; i < sp.n_wf; ++i) {
+        if (live_bit_holds(eb, sp.wf_tk_spec[i])) m |= (1u << i);
+    }
+    return m;
+}
+
+inline uint live_sf_enabled_mask(constant LiveSccParams& sp, uint sb) {
+    uint m = 0u;
+    for (uint i = 0u; i < sp.n_sf; ++i) {
+        if (live_bit_holds(sb, sp.sf_en_spec[i])) m |= (1u << i);
+    }
+    return m;
+}
+
+inline uint live_sf_taken_mask(constant LiveSccParams& sp, uint eb) {
+    uint m = 0u;
+    for (uint i = 0u; i < sp.n_sf; ++i) {
+        if (live_bit_holds(eb, sp.sf_tk_spec[i])) m |= (1u << i);
+    }
+    return m;
+}
+
+kernel void live_scc_reach_edges(
+    device const uint*     edge_src   [[buffer(0)]],
+    device const uint*     edge_dst   [[buffer(1)]],
+    device const uint*     edge_bits  [[buffer(2)]],
+    device const uint*     state_bits [[buffer(3)]],
+    device atomic_uint*    active     [[buffer(4)]],
+    device atomic_uint*    ctrl       [[buffer(5)]],
+    constant LiveSccParams& sp        [[buffer(6)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    // `sp.n_active_edges` carries `edge_base` during BFS-level pre-sweep (0 for full sweep),
+    // and `sp.n_edges` carries the slice end offset.
+    uint e = sp.n_active_edges + gid;
+    if (e >= sp.n_edges) return;
+    uint s = edge_src[e];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint act_mask = 0u;
+    for (uint q = 0u; q < K; ++q) {
+        if (atomic_load_explicit(&active[su + q], memory_order_relaxed) != 0u) {
+            act_mask |= (1u << q);
+        }
+    }
+    if (act_mask == 0u) return;
+    uint t = edge_dst[e];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[e];
+    uint tv = t * K;
+    while (act_mask != 0u) {
+        uint q = ctz(act_mask);
+        act_mask &= act_mask - 1u;
+        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = tv + q2;
+            if (atomic_load_explicit(&active[v], memory_order_relaxed) == 0u) {
+                atomic_store_explicit(&active[v], 1u, memory_order_relaxed);
+                atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void live_scc_reach_stutter(
+    device const uint*     state_bits [[buffer(0)]],
+    device atomic_uint*    active     [[buffer(1)]],
+    device atomic_uint*    ctrl       [[buffer(2)]],
+    constant LiveSccParams& sp        [[buffer(3)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_states) return;
+    uint sb = state_bits[gid];
+    uint K = sp.n_auto;
+    uint su = gid * K;
+    for (uint q = 0u; q < K; ++q) {
+        if (sp.q_stutter_ok[q] == 0u) continue;
+        if (atomic_load_explicit(&active[su + q], memory_order_relaxed) == 0u) continue;
+        if (!live_q_open(sp, sb, q)) continue;
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = su + q2;
+            if (atomic_load_explicit(&active[v], memory_order_relaxed) == 0u) {
+                atomic_store_explicit(&active[v], 1u, memory_order_relaxed);
+                atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void live_scc_trim_clear(
+    device atomic_uint*    deg_flags [[buffer(0)]],
+    constant LiveSccParams& sp       [[buffer(1)]],
+    uint                   gid       [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    atomic_store_explicit(&deg_flags[gid], 0u, memory_order_relaxed);
+}
+
+kernel void live_scc_trim_edges(
+    device const uint*     edge_src   [[buffer(0)]],
+    device const uint*     edge_dst   [[buffer(1)]],
+    device const uint*     edge_bits  [[buffer(2)]],
+    device const uint*     state_bits [[buffer(3)]],
+    device const uint*     active     [[buffer(4)]],
+    device atomic_uint*    deg_flags  [[buffer(5)]],
+    constant LiveSccParams& sp        [[buffer(6)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_edges) return;
+    uint s = edge_src[gid];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint act_mask = 0u;
+    for (uint q = 0u; q < K; ++q) {
+        if (active[su + q] != 0u) act_mask |= (1u << q);
+    }
+    if (act_mask == 0u) return;
+    uint t = edge_dst[gid];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[gid];
+    uint tv = t * K;
+    while (act_mask != 0u) {
+        uint q = ctz(act_mask);
+        act_mask &= act_mask - 1u;
+        uint u = su + q;
+        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+        uint nm = sp.q_next_mask[q];
+        bool u_out = false;
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = tv + q2;
+            if (active[v] != 0u) {
+                u_out = true;
+                if ((atomic_load_explicit(&deg_flags[v], memory_order_relaxed) & 2u) == 0u) {
+                    atomic_fetch_or_explicit(&deg_flags[v], 2u, memory_order_relaxed);
+                }
+            }
+        }
+        if (u_out && (atomic_load_explicit(&deg_flags[u], memory_order_relaxed) & 1u) == 0u) {
+            atomic_fetch_or_explicit(&deg_flags[u], 1u, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void live_scc_trim_stutter(
+    device const uint*     state_bits [[buffer(0)]],
+    device const uint*     active     [[buffer(1)]],
+    device atomic_uint*    deg_flags  [[buffer(2)]],
+    constant LiveSccParams& sp        [[buffer(3)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_states) return;
+    uint sb = state_bits[gid];
+    uint K = sp.n_auto;
+    uint su = gid * K;
+    for (uint q = 0u; q < K; ++q) {
+        if (sp.q_stutter_ok[q] == 0u) continue;
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (!live_q_open(sp, sb, q)) continue;
+        uint nm = sp.q_next_mask[q];
+        bool u_out = false;
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = su + q2;
+            if (active[v] != 0u) {
+                u_out = true;
+                if ((atomic_load_explicit(&deg_flags[v], memory_order_relaxed) & 2u) == 0u) {
+                    atomic_fetch_or_explicit(&deg_flags[v], 2u, memory_order_relaxed);
+                }
+            }
+        }
+        if (u_out && (atomic_load_explicit(&deg_flags[u], memory_order_relaxed) & 1u) == 0u) {
+            atomic_fetch_or_explicit(&deg_flags[u], 1u, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void live_scc_trim_apply(
+    device uint*           active    [[buffer(0)]],
+    device const uint*     deg_flags [[buffer(1)]],
+    device atomic_uint*    ctrl      [[buffer(2)]],
+    constant LiveSccParams& sp       [[buffer(3)]],
+    uint                   gid       [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] == 0u) return;
+    if (deg_flags[gid] != 3u) {
+        active[gid] = 0u;
+        atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&ctrl[1], 1u, memory_order_relaxed);
+    }
+}
+
+kernel void live_scc_init_round(
+    device const uint*     active       [[buffer(0)]],
+    device uint*           color        [[buffer(1)]],
+    device uint*           rev_mark     [[buffer(2)]],
+    device uint*           scc_count    [[buffer(3)]],
+    device uint*           scc_acc      [[buffer(4)]],
+    device uint*           scc_wf_dis   [[buffer(5)]],
+    device uint*           scc_wf_tk    [[buffer(6)]],
+    device uint*           scc_sf_en    [[buffer(7)]],
+    device uint*           scc_sf_tk    [[buffer(8)]],
+    device uint*           scc_cycle    [[buffer(9)]],
+    device uint*           scc_prune_sf [[buffer(10)]],
+    constant LiveSccParams& sp          [[buffer(11)]],
+    uint                   gid          [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] == 0u) {
+        color[gid] = 0u;
+        return;
+    }
+    color[gid]     = gid + 1u;
+    rev_mark[gid]  = 0u;
+    scc_count[gid] = 0u;
+    scc_acc[gid]   = 0u;
+    scc_cycle[gid] = 0u;
+    if (sp.n_wf != 0u) {
+        scc_wf_dis[gid] = 0u;
+        scc_wf_tk[gid]  = 0u;
+    }
+    if (sp.n_sf != 0u) {
+        scc_sf_en[gid]    = 0u;
+        scc_sf_tk[gid]    = 0u;
+        scc_prune_sf[gid] = 0u;
+    }
+}
+
+kernel void live_scc_compact_edges_init(
+    device const uint*     edge_src   [[buffer(0)]],
+    device const uint*     edge_dst   [[buffer(1)]],
+    device const uint*     edge_bits  [[buffer(2)]],
+    device const uint*     state_bits [[buffer(3)]],
+    device const uint*     active     [[buffer(4)]],
+    device const uint*     label      [[buffer(5)]],
+    device uint*           out_edges  [[buffer(6)]],
+    device atomic_uint*    ctrl       [[buffer(7)]],
+    constant LiveSccParams& sp        [[buffer(8)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    bool keep = false;
+    if (gid < sp.n_edges) {
+        uint s = edge_src[gid];
+        uint K = sp.n_auto;
+        uint su = s * K;
+        uint act_mask = 0u;
+        for (uint q = 0u; q < K; ++q) {
+            if (active[su + q] != 0u) act_mask |= (1u << q);
+        }
+        if (act_mask != 0u) {
+            uint t = edge_dst[gid];
+            uint sb = state_bits[s];
+            uint eb = edge_bits[gid];
+            uint tv = t * K;
+            while (act_mask != 0u && !keep) {
+                uint q = ctz(act_mask);
+                act_mask &= act_mask - 1u;
+                uint u = su + q;
+                if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+                uint lu = label[u];
+                uint nm = sp.q_next_mask[q];
+                while (nm != 0u) {
+                    uint q2 = ctz(nm);
+                    nm &= nm - 1u;
+                    uint v = tv + q2;
+                    if (active[v] != 0u && label[v] == lu) {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    uint vote = keep ? 1u : 0u;
+    uint lane_off = simd_prefix_exclusive_sum(vote);
+    uint sg_cnt = simd_sum(vote);
+    uint sg_base = 0u;
+    if (simd_is_first() && sg_cnt > 0u) {
+        sg_base = atomic_fetch_add_explicit(&ctrl[3], sg_cnt, memory_order_relaxed);
+    }
+    sg_base = simd_broadcast_first(sg_base);
+    if (keep) {
+        out_edges[sg_base + lane_off] = gid;
+    }
+}
+
+kernel void live_scc_compact_edges(
+    device const uint*     in_edges   [[buffer(0)]],
+    device const uint*     edge_src   [[buffer(1)]],
+    device const uint*     edge_dst   [[buffer(2)]],
+    device const uint*     edge_bits  [[buffer(3)]],
+    device const uint*     state_bits [[buffer(4)]],
+    device const uint*     active     [[buffer(5)]],
+    device const uint*     label      [[buffer(6)]],
+    device uint*           out_edges  [[buffer(7)]],
+    device atomic_uint*    ctrl       [[buffer(8)]],
+    constant LiveSccParams& sp        [[buffer(9)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    bool keep = false;
+    uint e = 0u;
+    if (gid < sp.n_active_edges) {
+        e = in_edges[gid];
+        uint s = edge_src[e];
+        uint t = edge_dst[e];
+        uint sb = state_bits[s];
+        uint eb = edge_bits[e];
+        uint K = sp.n_auto;
+        uint su = s * K;
+        uint tv = t * K;
+        for (uint q = 0u; q < K && !keep; ++q) {
+            uint u = su + q;
+            if (active[u] == 0u) continue;
+            if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+            uint lu = label[u];
+            uint nm = sp.q_next_mask[q];
+            while (nm != 0u) {
+                uint q2 = ctz(nm);
+                nm &= nm - 1u;
+                uint v = tv + q2;
+                if (active[v] != 0u && label[v] == lu) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+    }
+    uint vote = keep ? 1u : 0u;
+    uint lane_off = simd_prefix_exclusive_sum(vote);
+    uint sg_cnt = simd_sum(vote);
+    uint sg_base = 0u;
+    if (simd_is_first() && sg_cnt > 0u) {
+        sg_base = atomic_fetch_add_explicit(&ctrl[3], sg_cnt, memory_order_relaxed);
+    }
+    sg_base = simd_broadcast_first(sg_base);
+    if (keep) {
+        out_edges[sg_base + lane_off] = e;
+    }
+}
+
+kernel void live_scc_fwd_edges(
+    device const uint*     act_edges  [[buffer(0)]],
+    device const uint*     edge_src   [[buffer(1)]],
+    device const uint*     edge_dst   [[buffer(2)]],
+    device const uint*     edge_bits  [[buffer(3)]],
+    device const uint*     state_bits [[buffer(4)]],
+    device const uint*     active     [[buffer(5)]],
+    device const uint*     label      [[buffer(6)]],
+    device atomic_uint*    color      [[buffer(7)]],
+    device atomic_uint*    ctrl       [[buffer(8)]],
+    constant LiveSccParams& sp        [[buffer(9)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_active_edges) return;
+    uint e = act_edges[gid];
+    uint s = edge_src[e];
+    uint t = edge_dst[e];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[e];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint tv = t * K;
+    for (uint q = 0u; q < K; ++q) {
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+        uint lu = label[u];
+        uint cu = atomic_load_explicit(&color[u], memory_order_relaxed);
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = tv + q2;
+            if (active[v] == 0u || label[v] != lu) continue;
+            uint cv = atomic_load_explicit(&color[v], memory_order_relaxed);
+            if (cu > cv) {
+                uint old = atomic_fetch_max_explicit(&color[v], cu, memory_order_relaxed);
+                if (cu > old) atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void live_scc_fwd_stutter(
+    device const uint*     state_bits [[buffer(0)]],
+    device const uint*     active     [[buffer(1)]],
+    device const uint*     label      [[buffer(2)]],
+    device atomic_uint*    color      [[buffer(3)]],
+    device atomic_uint*    ctrl       [[buffer(4)]],
+    constant LiveSccParams& sp        [[buffer(5)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_states) return;
+    uint sb = state_bits[gid];
+    uint K = sp.n_auto;
+    uint su = gid * K;
+    for (uint q = 0u; q < K; ++q) {
+        if (sp.q_stutter_ok[q] == 0u) continue;
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (!live_q_open(sp, sb, q)) continue;
+        uint lu = label[u];
+        uint cu = atomic_load_explicit(&color[u], memory_order_relaxed);
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = su + q2;
+            if (active[v] == 0u || label[v] != lu) continue;
+            uint cv = atomic_load_explicit(&color[v], memory_order_relaxed);
+            if (cu > cv) {
+                uint old = atomic_fetch_max_explicit(&color[v], cu, memory_order_relaxed);
+                if (cu > old) atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void live_scc_mark_roots(
+    device const uint*     active   [[buffer(0)]],
+    device const uint*     color    [[buffer(1)]],
+    device uint*           rev_mark [[buffer(2)]],
+    constant LiveSccParams& sp      [[buffer(3)]],
+    uint                   gid      [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] != 0u && color[gid] == gid + 1u) {
+        rev_mark[gid] = 1u;
+    }
+}
+
+kernel void live_scc_bwd_edges(
+    device const uint*     act_edges  [[buffer(0)]],
+    device const uint*     edge_src   [[buffer(1)]],
+    device const uint*     edge_dst   [[buffer(2)]],
+    device const uint*     edge_bits  [[buffer(3)]],
+    device const uint*     state_bits [[buffer(4)]],
+    device const uint*     active     [[buffer(5)]],
+    device const uint*     color      [[buffer(6)]],
+    device atomic_uint*    rev_mark   [[buffer(7)]],
+    device atomic_uint*    ctrl       [[buffer(8)]],
+    constant LiveSccParams& sp        [[buffer(9)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_active_edges) return;
+    uint e = act_edges[gid];
+    uint s = edge_src[e];
+    uint t = edge_dst[e];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[e];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint tv = t * K;
+    for (uint q = 0u; q < K; ++q) {
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (atomic_load_explicit(&rev_mark[u], memory_order_relaxed) != 0u) continue;
+        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+        uint cu = color[u];
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = tv + q2;
+            if (active[v] == 0u || color[v] != cu) continue;
+            if (atomic_load_explicit(&rev_mark[v], memory_order_relaxed) != 0u) {
+                atomic_store_explicit(&rev_mark[u], 1u, memory_order_relaxed);
+                atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+                break;
+            }
+        }
+    }
+}
+
+kernel void live_scc_bwd_stutter(
+    device const uint*     state_bits [[buffer(0)]],
+    device const uint*     active     [[buffer(1)]],
+    device const uint*     color      [[buffer(2)]],
+    device atomic_uint*    rev_mark   [[buffer(3)]],
+    device atomic_uint*    ctrl       [[buffer(4)]],
+    constant LiveSccParams& sp        [[buffer(5)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_states) return;
+    uint sb = state_bits[gid];
+    uint K = sp.n_auto;
+    uint su = gid * K;
+    for (uint q = 0u; q < K; ++q) {
+        if (sp.q_stutter_ok[q] == 0u) continue;
+        uint u = su + q;
+        if (active[u] == 0u) continue;
+        if (atomic_load_explicit(&rev_mark[u], memory_order_relaxed) != 0u) continue;
+        if (!live_q_open(sp, sb, q)) continue;
+        uint cu = color[u];
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = su + q2;
+            if (active[v] == 0u || color[v] != cu) continue;
+            if (atomic_load_explicit(&rev_mark[v], memory_order_relaxed) != 0u) {
+                atomic_store_explicit(&rev_mark[u], 1u, memory_order_relaxed);
+                atomic_store_explicit(&ctrl[0], 1u, memory_order_relaxed);
+                break;
+            }
+        }
+    }
+}
+
+kernel void live_scc_check_verts(
+    device const uint*     state_bits [[buffer(0)]],
+    device const uint*     active     [[buffer(1)]],
+    device const uint*     color      [[buffer(2)]],
+    device const uint*     rev_mark   [[buffer(3)]],
+    device atomic_uint*    scc_count  [[buffer(4)]],
+    device atomic_uint*    scc_acc    [[buffer(5)]],
+    device atomic_uint*    scc_wf_dis [[buffer(6)]],
+    device atomic_uint*    scc_sf_en  [[buffer(7)]],
+    device atomic_uint*    scc_cycle  [[buffer(8)]],
+    constant LiveSccParams& sp        [[buffer(9)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] == 0u || rev_mark[gid] == 0u) return;
+    uint r = color[gid] - 1u;
+    uint s = gid / sp.n_auto;
+    uint q = gid - s * sp.n_auto;
+    uint sb = state_bits[s];
+
+    if (atomic_load_explicit(&scc_count[r], memory_order_relaxed) < 2u) {
+        atomic_fetch_add_explicit(&scc_count[r], 1u, memory_order_relaxed);
+    }
+    uint acc = sp.q_acc_mask[q];
+    if (acc != 0u && (atomic_load_explicit(&scc_acc[r], memory_order_relaxed) & acc) != acc) {
+        atomic_fetch_or_explicit(&scc_acc[r], acc, memory_order_relaxed);
+    }
+    if (sp.n_wf > 0u) {
+        uint dis = live_wf_disabled_mask(sp, sb);
+        if (dis != 0u && (atomic_load_explicit(&scc_wf_dis[r], memory_order_relaxed) & dis) != dis) {
+            atomic_fetch_or_explicit(&scc_wf_dis[r], dis, memory_order_relaxed);
+        }
+    }
+    if (sp.n_sf > 0u) {
+        uint en = live_sf_enabled_mask(sp, sb);
+        if (en != 0u && (atomic_load_explicit(&scc_sf_en[r], memory_order_relaxed) & en) != en) {
+            atomic_fetch_or_explicit(&scc_sf_en[r], en, memory_order_relaxed);
+        }
+    }
+    if (sp.q_stutter_ok[q] != 0u && ((sp.q_next_mask[q] >> q) & 1u) != 0u && live_q_open(sp, sb, q)) {
+        if (atomic_load_explicit(&scc_cycle[r], memory_order_relaxed) == 0u) {
+            atomic_store_explicit(&scc_cycle[r], 1u, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void live_scc_check_edges(
+    device const uint*     act_edges  [[buffer(0)]],
+    device const uint*     edge_src   [[buffer(1)]],
+    device const uint*     edge_dst   [[buffer(2)]],
+    device const uint*     edge_bits  [[buffer(3)]],
+    device const uint*     state_bits [[buffer(4)]],
+    device const uint*     active     [[buffer(5)]],
+    device const uint*     color      [[buffer(6)]],
+    device const uint*     rev_mark   [[buffer(7)]],
+    device atomic_uint*    scc_wf_tk  [[buffer(8)]],
+    device atomic_uint*    scc_sf_tk  [[buffer(9)]],
+    device atomic_uint*    scc_cycle  [[buffer(10)]],
+    constant LiveSccParams& sp        [[buffer(11)]],
+    uint                   gid        [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_active_edges) return;
+    uint e = act_edges[gid];
+    uint s = edge_src[e];
+    uint t = edge_dst[e];
+    uint sb = state_bits[s];
+    uint eb = edge_bits[e];
+    uint K = sp.n_auto;
+    uint su = s * K;
+    uint tv = t * K;
+    uint wf_tk = (sp.n_wf > 0u) ? live_wf_taken_mask(sp, eb) : 0u;
+    uint sf_tk = (sp.n_sf > 0u) ? live_sf_taken_mask(sp, eb) : 0u;
+    for (uint q = 0u; q < K; ++q) {
+        uint u = su + q;
+        if (active[u] == 0u || rev_mark[u] == 0u) continue;
+        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
+        uint cu = color[u];
+        uint nm = sp.q_next_mask[q];
+        while (nm != 0u) {
+            uint q2 = ctz(nm);
+            nm &= nm - 1u;
+            uint v = tv + q2;
+            if (active[v] == 0u || rev_mark[v] == 0u || color[v] != cu) continue;
+            uint r = cu - 1u;
+            if (atomic_load_explicit(&scc_cycle[r], memory_order_relaxed) == 0u) {
+                atomic_store_explicit(&scc_cycle[r], 1u, memory_order_relaxed);
+            }
+            if (wf_tk != 0u && (atomic_load_explicit(&scc_wf_tk[r], memory_order_relaxed) & wf_tk) != wf_tk) {
+                atomic_fetch_or_explicit(&scc_wf_tk[r], wf_tk, memory_order_relaxed);
+            }
+            if (sf_tk != 0u && (atomic_load_explicit(&scc_sf_tk[r], memory_order_relaxed) & sf_tk) != sf_tk) {
+                atomic_fetch_or_explicit(&scc_sf_tk[r], sf_tk, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void live_scc_decide(
+    device const uint*     active       [[buffer(0)]],
+    device const uint*     color        [[buffer(1)]],
+    device const uint*     rev_mark     [[buffer(2)]],
+    device const uint*     scc_count    [[buffer(3)]],
+    device const uint*     scc_acc      [[buffer(4)]],
+    device const uint*     scc_wf_dis   [[buffer(5)]],
+    device const uint*     scc_wf_tk    [[buffer(6)]],
+    device const uint*     scc_sf_en    [[buffer(7)]],
+    device const uint*     scc_sf_tk    [[buffer(8)]],
+    device const uint*     scc_cycle    [[buffer(9)]],
+    device uint*           scc_prune_sf [[buffer(10)]],
+    device atomic_uint*    ctrl         [[buffer(11)]],
+    constant LiveSccParams& sp          [[buffer(12)]],
+    uint                   gid          [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] == 0u || rev_mark[gid] == 0u || color[gid] != gid + 1u) return;
+
+    bool has_cycle = (scc_cycle[gid] != 0u) || (scc_count[gid] >= 2u);
+    if (!has_cycle) return;
+    if (scc_acc[gid] != sp.all_acc_mask) return;
+    if (sp.n_wf != 0u) {
+        uint all_wf = (sp.n_wf == 32u) ? 0xFFFFFFFFu : ((1u << sp.n_wf) - 1u);
+        if ((scc_wf_dis[gid] | scc_wf_tk[gid]) != all_wf) return;
+    }
+    uint bad_sf = (sp.n_sf != 0u) ? (scc_sf_en[gid] & (~scc_sf_tk[gid])) : 0u;
+    if (bad_sf == 0u) {
+        atomic_store_explicit(&ctrl[2], 1u, memory_order_relaxed);
+    } else {
+        scc_prune_sf[gid] = bad_sf;
+    }
+}
+
+kernel void live_scc_advance(
+    device const uint*     state_bits   [[buffer(0)]],
+    device uint*           active       [[buffer(1)]],
+    device uint*           label        [[buffer(2)]],
+    device const uint*     color        [[buffer(3)]],
+    device const uint*     rev_mark     [[buffer(4)]],
+    device const uint*     scc_prune_sf [[buffer(5)]],
+    device atomic_uint*    ctrl         [[buffer(6)]],
+    constant LiveSccParams& sp          [[buffer(7)]],
+    uint                   gid          [[thread_position_in_grid]])
+{
+    if (gid >= sp.n_verts) return;
+    if (active[gid] == 0u) return;
+    uint c = color[gid];
+    if (rev_mark[gid] != 0u) {
+        uint r = c - 1u;
+        uint bad_sf = (sp.n_sf != 0u) ? scc_prune_sf[r] : 0u;
+        if (bad_sf == 0u) {
+            active[gid] = 0u;
+        } else {
+            uint s = gid / sp.n_auto;
+            uint sb = state_bits[s];
+            if ((live_sf_enabled_mask(sp, sb) & bad_sf) != 0u) {
+                active[gid] = 0u;
+            } else {
+                label[gid] = (c << 1u) | 1u;
+                atomic_store_explicit(&ctrl[1], 1u, memory_order_relaxed);
+            }
+        }
+    } else {
+        label[gid] = (c << 1u);
+        atomic_store_explicit(&ctrl[1], 1u, memory_order_relaxed);
+    }
+}
+"#;

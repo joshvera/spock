@@ -7,7 +7,10 @@
 
 use std::time::Instant;
 
-use spock_engine::seen::{EntryHash, Inserted, PlainSeen, Seen};
+use spock_engine::{
+    hash,
+    seen::{Inserted, SeenSet},
+};
 
 /// A bijection on u64, so state `k`'s words look random.
 fn mix(mut x: u64) -> u64 {
@@ -39,7 +42,7 @@ fn main() {
     // At most half full.
     let capacity_log2 = (distinct * 2).next_power_of_two().trailing_zeros();
     for &t in &threads {
-        let set = PlainSeen::new(width, capacity_log2, t);
+        let set = SeenSet::new(width, capacity_log2, t);
         let started = Instant::now();
         let news: u64 = std::thread::scope(|s| {
             let set = &set;
@@ -55,7 +58,7 @@ fn main() {
                             for i in from..from + per {
                                 let k = mix(i ^ 0x5bd1_e995) % distinct;
                                 state(k, width, &mut buf);
-                                if let Inserted::New(_) = w.put(&buf, 0) {
+                                if let Inserted::New(_) = w.insert(&buf, hash::words(&buf), 0) {
                                     news += 1;
                                 }
                             }
@@ -63,13 +66,13 @@ fn main() {
                         }
                         // A ring of the next `ahead` states, hashed and prefetched.
                         let mut ring = vec![0u32; width * ahead];
-                        let mut hashes = vec![None::<EntryHash>; ahead];
-                        let fill = |i: u64, ring: &mut [u32], hashes: &mut [Option<EntryHash>]| {
+                        let mut hashes = vec![None::<u64>; ahead];
+                        let fill = |i: u64, ring: &mut [u32], hashes: &mut [Option<u64>]| {
                             let r = (i % ahead as u64) as usize;
                             let k = mix(i ^ 0x5bd1_e995) % distinct;
                             state(k, width, &mut ring[r * width..(r + 1) * width]);
                             let entry = &ring[r * width..(r + 1) * width];
-                            let h = set.hash(entry, entry);
+                            let h = hash::words(entry);
                             hashes[r] = Some(h);
                             set.prefetch(h);
                         };
@@ -84,7 +87,7 @@ fn main() {
                             if i + (ahead as u64) < end {
                                 fill(i + ahead as u64, &mut ring, &mut hashes);
                             }
-                            if let Inserted::New(_) = w.insert_key(&buf, &buf, h, 0) {
+                            if let Inserted::New(_) = w.insert(&buf, h, 0) {
                                 news += 1;
                             }
                         }

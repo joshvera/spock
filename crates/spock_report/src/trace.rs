@@ -179,15 +179,15 @@ impl Run<'_> {
                 );
                 self.error_at(*at, message) + &self.violating_behavior(behavior)
             }
-            Outcome::Diverges { at, behavior, misses } => {
+            Outcome::Diverges { at, behavior, misses, states } => {
                 let line = self.line(*at);
                 let message =
                     format!("no behavior of {model} matches line {line} of {}", self.file.path);
                 self.error_at(*at, message)
-                    + &self.misses(*at, behavior, misses)
+                    + &self.misses(*at, behavior, misses, *states)
                     + &self.behavior(behavior)
             }
-            Outcome::Error { message, span, at, behavior } => {
+            Outcome::Error { message, span, at, behavior, .. } => {
                 let error = match (span, at) {
                     (Some(_), Some(at)) => {
                         let line = self.line(*at);
@@ -341,16 +341,27 @@ impl Run<'_> {
     }
 
     /// Why the state `at` of the trace fails from the states the run could be in before it.
-    fn misses(&self, at: usize, behavior: &[Matched], misses: &[Miss]) -> String {
+    fn misses(&self, at: usize, behavior: &[Matched], misses: &[Miss], states: usize) -> String {
         let mut out = String::new();
-        if let [miss] = misses {
+        if let ([miss], 1) = (misses, states) {
             for line in self.why(at, miss) {
                 out += &format!("{line}\n");
             }
             return out;
         }
-        out +=
-            &format!("why, from {} of the states the run could be in before it:\n", misses.len());
+        out += &match states == misses.len() {
+            true => {
+                format!(
+                    "why, from each of the {states} states the run could be in before it:
+"
+                )
+            }
+            false => format!(
+                "why, from {} of the {states} states the run could be in before it (a sample):
+",
+                misses.len()
+            ),
+        };
         let last = behavior.last().map(|m| &m.state.fields);
         for miss in misses {
             let from = match &miss.from {
@@ -419,7 +430,13 @@ impl Run<'_> {
                     name(program.model.next)
                 )]
             }
-            Why::Differs { step, differences } => {
+            Why::Differs { step, differences, candidates, allowed } => {
+                let multiple = *candidates > 1;
+                let has_explicit_subject = matches!(
+                    (step, &event.action),
+                    (Some(State { action: None, .. }), _)
+                        | (Some(State { action: Some(_), .. }), Some(_))
+                );
                 let subject = match (step, &event.action) {
                     (None, _) => "the closest step is a stutter, which".to_owned(),
                     (Some(State { action: None, .. }), _) => {
@@ -436,14 +453,39 @@ impl Run<'_> {
                 match differences.as_slice() {
                     [Difference { path, seen: Some(seen), spec: Some(spec) }] => {
                         let path = show::path(program, path);
-                        vec![format!(
-                            "{subject} {verb} {path} = {}, and the line says {path} = {}",
-                            show::value(program, spec),
-                            show::value(program, seen)
-                        )]
+                        if !allowed.is_empty() {
+                            let options: Vec<String> =
+                                allowed.iter().map(|v| show::value(program, v)).collect();
+                            vec![format!(
+                                "{subject} {verb} {path} = {}, and the line says {path} = {}",
+                                or_list(&options),
+                                show::value(program, seen)
+                            )]
+                        } else if multiple && has_explicit_subject {
+                            vec![format!(
+                                "one candidate of {subject} {verb} {path} = {}, and the line says \
+                                 {path} = {} (none of {candidates} candidates matched)",
+                                show::value(program, spec),
+                                show::value(program, seen)
+                            )]
+                        } else {
+                            vec![format!(
+                                "{subject} {verb} {path} = {}, and the line says {path} = {}",
+                                show::value(program, spec),
+                                show::value(program, seen)
+                            )]
+                        }
                     }
                     _ => {
-                        let mut lines = vec![format!("{subject} differs from the line:")];
+                        let header = if multiple && has_explicit_subject {
+                            format!(
+                                "one candidate of {subject} differs from the line \
+                                 (none of {candidates} candidates matched):"
+                            )
+                        } else {
+                            format!("{subject} differs from the line:")
+                        };
+                        let mut lines = vec![header];
                         lines.extend(
                             differences.iter().map(|d| format!("  {}", self.difference(d))),
                         );
@@ -572,7 +614,7 @@ impl Logs<'_> {
                 );
                 run.error_at(event, message) + &self.behavior(behavior)
             }
-            Outcome::Diverges { at, behavior, misses } => {
+            Outcome::Diverges { at, behavior, states, misses } => {
                 let (run, event, log) = self.run(*at);
                 let message = format!(
                     "no order of the logs has a behavior of {model} that matches {} line {}",
@@ -581,11 +623,11 @@ impl Logs<'_> {
                 );
                 let mut out = run.error_at(event, message);
                 if !misses.is_empty() {
-                    out += &run.misses(event, behavior, misses);
+                    out += &run.misses(event, behavior, misses, *states);
                 }
                 out + &self.frontier(&report.frontier) + &self.behavior(behavior)
             }
-            Outcome::Error { message, span, at, behavior } => {
+            Outcome::Error { message, span, at, behavior, .. } => {
                 let error = match at {
                     Some(at) if span.is_none() => {
                         let (run, event, _) = self.run(*at);

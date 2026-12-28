@@ -2,8 +2,10 @@
 //! register bytecode over machine words, and checks it breadth first on every core, with one
 //! lock-free set of the states seen so far.
 
+pub mod cov;
 pub mod cover;
 pub mod hash;
+pub mod memory;
 pub mod probability;
 pub mod report;
 pub mod requires;
@@ -17,29 +19,43 @@ pub(crate) mod branch;
 pub(crate) mod clock;
 pub(crate) mod code;
 pub(crate) mod compile;
+mod float;
+pub mod footprint;
 pub(crate) mod hoist;
 pub(crate) mod layout;
 pub(crate) mod live;
 pub(crate) mod order;
-pub(crate) mod pack;
+mod pack;
+pub mod packed;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod packed_cpu;
 pub(crate) mod past;
+pub(crate) mod por;
 pub(crate) mod properties;
+mod rational;
 pub(crate) mod rt;
 pub(crate) mod search;
+pub mod seqfilter;
 pub(crate) mod split;
 pub(crate) mod symmetry;
+pub(crate) mod temporal_ext;
+mod text;
 pub(crate) mod threads;
 pub mod trace;
 pub(crate) mod types;
 pub(crate) mod vm;
 pub mod walk;
 
+pub use compile::CompileOptions;
+pub use live::{LiveAutomaton, LiveFair, LiveLiteral, LivePart, LivePlan, LivePred};
 pub use report::{
     Arm, ArmKind, Coverage, Ending, Options, Outcome, Report, SearchStats, State, Status, Value,
     Witness, WitnessKind,
 };
 pub use rt::{ErrorKind, MAX_ELEMENTS};
-pub use search::Seed;
+pub use symmetry::infer_symmetric_atom_types;
+
+pub use search::{RawScalar, RawSeed, RawSeedResult, Seed};
 
 /// What runs a model's compiled code (RFD0004, RFD0011). Both give the same answers; the
 /// machine code is faster.
@@ -75,12 +91,24 @@ impl Backend {
 /// Checks `program` on `options.workers` cores. Everything the engine can't do, from a
 /// construct it doesn't compile yet to an error while checking, is an [`Outcome::Error`].
 pub fn check(program: &spock_ir::Program, options: &Options) -> Report {
-    check_on(program, options, Backend::default())
+    search::check_tiered(program, options, Backend::default())
 }
 
 /// [`check`], with the code run by `backend`.
 pub fn check_on(program: &spock_ir::Program, options: &Options, backend: Backend) -> Report {
     search::check(program, options, backend)
+}
+
+/// Checks `program` on the bytecode VM (`Backend::Vm`) while recording AFL-style PC/opcode
+/// edge coverage into `bitmap`. Used by `spock x fuzz` for coverage-guided greybox fuzzing.
+pub fn check_vm_with_coverage(
+    program: &spock_ir::Program,
+    options: &Options,
+    bitmap: &mut [u8; cov::MAP_SIZE],
+) -> Report {
+    // Sleep sets run code of their own, and leave out what they skip (RFD0028).
+    let single_thread = Options { workers: 1, sleep: false, ..*options };
+    search::check_with_bitmap(program, &single_thread, bitmap)
 }
 
 /// [`check`], and then, if nothing was violated, the actions of `next` with a shortest
@@ -139,13 +167,23 @@ pub fn reach(program: &spock_ir::Program, options: &Options, reach: &walk::Reach
 pub fn replay(program: &spock_ir::Program, options: &Options, replay: &walk::Replay<'_>) -> Report {
     search::replay(program, options, Backend::default(), replay)
 }
-
 /// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,
 /// invariants, and state constraints on every initial state with full TLC parity), returning
 /// either a finished [`Report`] or the decoded constants and initial frontier states for an
 /// alternate backend (such as `spock_gpu`).
 pub fn seed(program: &spock_ir::Program, options: &Options) -> Seed {
     search::seed(program, options, Backend::default())
+}
+
+/// Like [`seed`], passing a read-only [`RawSeed`] view of the engine's initial frontier to `f`
+/// so callers (such as `spock_gpu`) can inspect and bit-pack states directly without
+/// materializing `Vec<Vec<spock_ir::Value>>`.
+pub fn seed_with<R: Send>(
+    program: &spock_ir::Program,
+    options: &Options,
+    f: impl FnOnce(RawSeedResult<'_>) -> R + Send,
+) -> R {
+    search::seed_with(program, options, Backend::default(), f)
 }
 
 /// Checks a trace of a system's run against `program`'s model (RFD0008): whether some
@@ -219,6 +257,27 @@ mod backend_tests {
     fn wasm_always_selects_vm() {
         for flag in [None, Some(""), Some("0"), Some("1")] {
             assert_eq!(Backend::automatic(true, flag.map(OsStr::new)), Backend::Vm);
+        }
+    }
+
+    #[test]
+    fn no_rewrites_flag_is_off_when_unset_empty_or_zero() {
+        for flag in [None, Some(""), Some("0")] {
+            assert!(crate::CompileOptions::rewrites_from_env(false, flag.map(OsStr::new)));
+        }
+    }
+
+    #[test]
+    fn no_rewrites_flag_disables_rewrites_on_nonempty_nonzero_values() {
+        for flag in ["1", "true", "yes", "00"] {
+            assert!(!crate::CompileOptions::rewrites_from_env(false, Some(OsStr::new(flag))));
+        }
+    }
+
+    #[test]
+    fn wasm_always_keeps_rewrites_enabled_by_default() {
+        for flag in [None, Some(""), Some("0"), Some("1")] {
+            assert!(crate::CompileOptions::rewrites_from_env(true, flag.map(OsStr::new)));
         }
     }
 }

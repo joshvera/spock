@@ -46,9 +46,26 @@ use spock_syntax::{
 /// lines of other logs (RFD0008, slice 3). See [`crate::logs`].
 pub(crate) const ORDER_KEYS: [&str; 3] = ["clock", "sends", "receives"];
 
+/// A parsed trace together with framing metadata (such as whether it ended with `{"end": true}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTrace {
+    pub trace: Trace,
+    /// `true` when the trace ended with an explicit `{"end": true}` marker line (issue #60).
+    pub ended: bool,
+}
+
 /// The trace `text`, of the file at `path`, read against `program`'s model.
 pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Diagnostic>> {
-    read_trace(program, path, text, false)
+    trace_with_meta(program, path, text).map(|parsed| parsed.trace)
+}
+
+/// Like [`trace`], also reporting whether the trace ended with an explicit `{"end": true}` marker.
+pub fn trace_with_meta(
+    program: &Program,
+    path: &str,
+    text: &str,
+) -> Result<ParsedTrace, Vec<Diagnostic>> {
+    read_trace_with_meta(program, path, text, false)
 }
 
 /// One JSON line of a trace, `text`, read as [`trace`] reads its `number`th line: the
@@ -61,7 +78,7 @@ pub fn trace_line(
     number: u32,
     first: bool,
 ) -> Result<Event, Diagnostic> {
-    let reader = Reader::new(program, false);
+    let reader = TraceReader::new(program);
     let text = text.trim();
     let line = Line { text, at: 0, number };
     if !text.starts_with('{') {
@@ -104,7 +121,7 @@ fn strict_read(
     text: &str,
     ordered: bool,
 ) -> Result<(Trace, Vec<Probe>), Vec<Diagnostic>> {
-    let reader = Reader::new(program, ordered);
+    let reader = TraceReader::with_ordered(program, ordered);
     let lines = lines(text);
     let json = lines.iter().find(|l| !l.ignored()).is_some_and(|l| l.text.starts_with('{'));
     if !json {
@@ -156,18 +173,40 @@ pub(crate) fn read_trace(
     text: &str,
     ordered: bool,
 ) -> Result<Trace, Vec<Diagnostic>> {
-    let reader = Reader::new(program, ordered);
+    read_trace_with_meta(program, path, text, ordered).map(|parsed| parsed.trace)
+}
+
+fn read_trace_with_meta(
+    program: &Program,
+    path: &str,
+    text: &str,
+    ordered: bool,
+) -> Result<ParsedTrace, Vec<Diagnostic>> {
+    let reader = TraceReader::with_ordered(program, ordered);
     let lines = lines(text);
     let json = lines.iter().find(|l| !l.ignored()).is_some_and(|l| l.text.starts_with('{'));
-    let read = if json { reader.json(&lines) } else { reader.spock(&lines) };
+    let read =
+        if json { reader.json(&lines) } else { reader.spock(&lines).map(|events| (events, false)) };
     let errors = match read {
-        Ok(events) if events.is_empty() => {
+        Ok((events, _)) if events.is_empty() => {
             vec![Diagnostic::new(Span::new(0, text.len()), "the trace has no states")]
         }
-        Ok(events) => return Ok(reader.trace(events)),
+        Ok((events, ended)) => return Ok(ParsedTrace { trace: reader.trace(events), ended }),
         Err(errors) => errors,
     };
     Err(errors.into_iter().map(|d| d.in_file(path)).collect())
+}
+
+/// Reads a single JSON trace event line in explicit initial (`initial == true`) or step
+/// (`initial == false`) context for live/streaming sessions (e.g. `spockd` `session.push`).
+pub fn trace_json_event(
+    program: &Program,
+    path: &str,
+    text: &str,
+    line_number: u32,
+    initial: bool,
+) -> Result<Event, Diagnostic> {
+    TraceReader::new(program).json_event(path, text, line_number, initial)
 }
 
 /// A line of a trace, trimmed, and where it is.
@@ -238,10 +277,12 @@ const WHOLE: &str =
 /// Where a leaf of what a trace saw comes from: a spock expression or a JSON value.
 enum Given<'g> {
     Expr(&'g Expr, At),
-    Json(&'g serde_json::Value, Span, String),
+    Json(&'g RawJson, Span, String),
 }
 
-struct Reader<'p> {
+/// Reads successive trace events against one model, caching parsed field paths.
+/// Use one reader per trace to release the cache at the end of the run.
+pub struct TraceReader<'p> {
     program: &'p Program,
     /// Whether a JSON line may have [`ORDER_KEYS`]: a log's, read with others.
     ordered: bool,
@@ -249,11 +290,24 @@ struct Reader<'p> {
     /// first is.
     mapped: Cell<bool>,
     first_mapped: Cell<bool>,
+    /// Memoized parsed JSON state field paths (`"x"`, `"pc[a]"`) reused across every event in a trace.
+    json_paths: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<[PathStep]>>>,
 }
 
-impl<'p> Reader<'p> {
-    fn new(program: &'p Program, ordered: bool) -> Self {
-        Reader { program, ordered, mapped: Cell::new(false), first_mapped: Cell::new(false) }
+impl<'p> TraceReader<'p> {
+    /// Starts a reader with an empty field path cache.
+    pub fn new(program: &'p Program) -> Self {
+        Self::with_ordered(program, false)
+    }
+
+    fn with_ordered(program: &'p Program, ordered: bool) -> Self {
+        Self {
+            program,
+            ordered,
+            mapped: Cell::new(false),
+            first_mapped: Cell::new(false),
+            json_paths: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
     }
 
     /// The trace of `events`, read by this reader.
@@ -263,6 +317,19 @@ impl<'p> Reader<'p> {
         }
         let mapped = self.mapped.get().then_some(self.program.model.log).flatten();
         Trace { events, unnamed_start: self.first_mapped.get(), mapped }
+    }
+
+    /// Like [`trace_json_event`], reusing parsed paths across events. The caller
+    /// supplies the line number and initial/step context, even after a rewind.
+    pub fn json_event(
+        &self,
+        path: &str,
+        text: &str,
+        line_number: u32,
+        initial: bool,
+    ) -> Result<Event, Diagnostic> {
+        let line = Line { text: text.trim(), at: 0, number: line_number };
+        self.json_line(&line, initial).map_err(|d| d.in_file(path))
     }
 
     /// A trace as spock writes it.
@@ -611,6 +678,47 @@ impl<'p> Reader<'p> {
                 }
                 whole(Value::BitVec(bits))
             }
+            (ExprKind::Char(c), Type::Char) => whole(Value::Char(*c)),
+            (ExprKind::Str(s), Type::String) => whole(Value::String(s.clone())),
+            (_, Type::Rational) => {
+                let r = parse_text_rational(e).ok_or_else(|| expected("a Rational"))?;
+                whole(Value::Rational(r))
+            }
+            (ExprKind::Float(raw), Type::Float(ft)) => {
+                let v = spock_ir::float::parse_literal(raw, *ft)
+                    .map_err(|err| at.error(e.span, err))?;
+                if v.ty != *ft {
+                    return Err(expected(&format!("`{raw}` of type {}", v.ty)));
+                }
+                whole(Value::Float(v))
+            }
+            (ExprKind::Path(p), Type::Float(ft)) if p.segments.len() == 1 => {
+                let name = &p.last().text;
+                match parse_text_special_float(name, *ft, false) {
+                    Some(v) => whole(Value::Float(v)),
+                    None => Err(expected(&format!("`{name}`"))),
+                }
+            }
+            (ExprKind::Unary { op: UnaryOp::Neg, operand }, Type::Float(ft)) => {
+                match &operand.kind {
+                    ExprKind::Float(raw) => {
+                        let v = spock_ir::float::parse_literal(raw, *ft)
+                            .map_err(|err| at.error(operand.span, err))?;
+                        if v.ty != *ft {
+                            return Err(expected(&format!("`{raw}` of type {}", v.ty)));
+                        }
+                        whole(Value::Float(v.negate()))
+                    }
+                    ExprKind::Path(p) if p.segments.len() == 1 => {
+                        let name = &p.last().text;
+                        match parse_text_special_float(name, *ft, true) {
+                            Some(v) => whole(Value::Float(v)),
+                            None => Err(expected(&format!("`-{name}`"))),
+                        }
+                    }
+                    _ => Err(expected("an expression")),
+                }
+            }
             (ExprKind::Unary { op: UnaryOp::Neg, operand }, Type::Int | Type::Range { .. }) => {
                 match operand.kind {
                     ExprKind::Int(n) => whole(Value::Int(-n)),
@@ -642,7 +750,7 @@ impl<'p> Reader<'p> {
                 let values: Vec<&Expr> = args.iter().map(|a| &a.value).collect();
                 self.payload(*id, ctor, &values, e, at)
             }
-            (ExprKind::Struct { path, fields, base }, Type::Def(id)) => {
+            (ExprKind::Struct { path, fields, base, .. }, Type::Def(id)) => {
                 if let Some(base) = base {
                     return Err(at.error(base.span, "a trace's struct has no `..base`"));
                 }
@@ -784,7 +892,9 @@ impl<'p> Reader<'p> {
     fn text_of(&self, e: &Expr) -> String {
         match &e.kind {
             ExprKind::Int(n) => n.to_string(),
-            ExprKind::BitVec(raw) => raw.clone(),
+            ExprKind::BitVec(raw) | ExprKind::Float(raw) => raw.clone(),
+            ExprKind::Char(c) => format!("{c:?}"),
+            ExprKind::Str(s) => format!("{s:?}"),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Path(p) => p.last().text.clone(),
             ExprKind::Set(_) | ExprKind::Map(_) => "a set or a map".to_owned(),
@@ -796,13 +906,22 @@ impl<'p> Reader<'p> {
     }
 
     /// A trace of JSON lines.
-    fn json(&self, lines: &[Line]) -> Result<Vec<Event>, Vec<Diagnostic>> {
+    fn json(&self, lines: &[Line]) -> Result<(Vec<Event>, bool), Vec<Diagnostic>> {
         let mut events = Vec::new();
         let mut errors = Vec::new();
+        let mut ended = false;
         for line in lines.iter().filter(|l| !l.ignored()) {
+            if ended {
+                errors.push(Diagnostic::new(
+                    line.span(),
+                    "trace event after end marker (`{\"end\": true}`)",
+                ));
+                continue;
+            }
             let first = events.is_empty();
-            match self.json_line(line, first) {
-                Ok(event) => events.push(event),
+            match self.json_line_or_end(line, first) {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => ended = true,
                 Err(e) => errors.push(e),
             }
         }
@@ -810,7 +929,7 @@ impl<'p> Reader<'p> {
             return Err(errors);
         }
         self.start_mapped(&mut events);
-        Ok(events)
+        Ok((events, ended))
     }
 
     /// The refused input on `line`, if it is one: `{"refused": true, "action": .., "args": ..}`.
@@ -843,13 +962,50 @@ impl<'p> Reader<'p> {
     }
 
     fn json_line(&self, line: &Line, first: bool) -> R<Event> {
+        match self.json_line_or_end(line, first)? {
+            Some(event) => Ok(event),
+            None => Err(Diagnostic::new(
+                line.span(),
+                "end marker (`{\"end\": true}`) is not a trace event",
+            )),
+        }
+    }
+
+    /// Parses one JSON trace line, returning `Ok(None)` for the explicit end marker
+    /// `{"end": true}` (issue #60).
+    fn json_line_or_end(&self, line: &Line, first: bool) -> R<Option<Event>> {
         let span = line.span();
         let fail = |m: String| Diagnostic::new(span, m);
-        let object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(line.text)
-            .map_err(|e| fail(format!("expected a JSON object on each line: {e}")))?;
-        check_no_duplicate_json_keys(line.text).map_err(fail)?;
-        let mapped = object.contains_key("line");
-        for key in object.keys() {
+        let object =
+            parse_raw_json_object(line.text).map_err(|e| match e {
+                RawJsonError::DuplicateKey(k) => fail(format!("duplicate JSON key `{k}`")),
+                RawJsonError::Syntax(msg) => {
+                    // Delegate invalid-JSON diagnostics to `serde_json` so column/token messages
+                    // stay identical to existing callers.
+                    let detail = match serde_json::from_str::<
+                        serde_json::Map<String, serde_json::Value>,
+                    >(line.text)
+                    {
+                        Err(err) => err.to_string(),
+                        Ok(_) => msg,
+                    };
+                    fail(format!("expected a JSON object on each line: {detail}"))
+                }
+            })?;
+        if let Some((_, end_val)) = object.iter().find(|(key, _)| key == "end") {
+            if object.len() > 1 {
+                return Err(fail(
+                    "`end` cannot be combined with `action`, `args`, or `state`".to_owned(),
+                ));
+            }
+            return match end_val {
+                RawJson::Bool(true) => Ok(None),
+                _ => Err(fail("`end` must be `true`".to_owned())),
+            };
+        }
+        let get = |k: &str| object.iter().find(|(key, _)| key == k).map(|(_, v)| v);
+        let mapped = get("line").is_some();
+        for (key, _) in &object {
             let order = self.ordered && ORDER_KEYS.contains(&key.as_str());
             let allowed: &[&str] =
                 if mapped { &["line", "state"] } else { &["action", "args", "state", "stutter"] };
@@ -863,16 +1019,16 @@ impl<'p> Reader<'p> {
             }
         }
         let mut event = self.event(None, line.number);
-        match object.get("stutter") {
+        match get("stutter") {
             None => {}
-            Some(serde_json::Value::Bool(true)) => {
+            Some(RawJson::Bool(true)) => {
                 if first {
                     return Err(fail(
                         "a stutter line can't be the first: the first line is the initial state"
                             .to_owned(),
                     ));
                 }
-                if object.contains_key("action") || object.contains_key("args") {
+                if get("action").is_some() || get("args").is_some() {
                     return Err(fail(
                         "a stutter line matches no step, so it has no `action` or `args`"
                             .to_owned(),
@@ -893,24 +1049,24 @@ impl<'p> Reader<'p> {
                 )));
             };
             let ty = self.params(log)[0];
-            let value = object.get("line").expect("a mapped line");
+            let value = get("line").expect("a mapped line");
             let value = self.json_value(value, ty, "line").map_err(fail)?;
             event.action = Some((log, vec![Seen::Is(value)]));
             self.mapped.set(true);
             self.first_mapped.set(self.first_mapped.get() || first);
         }
-        let args = match object.get("args") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::Array(args)) => Some(args),
+        let args = match get("args") {
+            None | Some(RawJson::Null) => None,
+            Some(RawJson::Array(args)) => Some(args),
             Some(_) => return Err(fail("`args` is an array".to_owned())),
         };
-        match object.get("action") {
-            None | Some(serde_json::Value::Null) => {
+        match get("action") {
+            None | Some(RawJson::Null) => {
                 if args.is_some_and(|a| !a.is_empty()) {
                     return Err(fail("`args` needs an `action`".to_owned()));
                 }
             }
-            Some(serde_json::Value::String(name)) => {
+            Some(RawJson::String(name)) => {
                 let id = self.find_action(name).map_err(fail)?;
                 self.check_place(id, first).map_err(fail)?;
                 let params = self.params(id);
@@ -939,9 +1095,9 @@ impl<'p> Reader<'p> {
             }
             Some(_) => return Err(fail("`action` is an action's name".to_owned())),
         }
-        match object.get("state") {
-            None | Some(serde_json::Value::Null) => {}
-            Some(serde_json::Value::Object(fields)) => {
+        match get("state") {
+            None | Some(RawJson::Null) => {}
+            Some(RawJson::Object(fields)) => {
                 for (key, value) in fields {
                     let steps = self.json_path(key, span)?;
                     let given = Given::Json(value, span, format!("state.{key}"));
@@ -956,13 +1112,19 @@ impl<'p> Reader<'p> {
             Some(_) => return Err(fail("`state` is an object of fields".to_owned())),
         }
         event.derived = derived::prune(std::mem::take(&mut event.derived));
-        Ok(event)
+        Ok(Some(event))
     }
 
     /// The path a key of a JSON state names: a field, `x`, or a path, `pc[a]`.
-    fn json_path(&self, key: &str, span: Span) -> R<Vec<PathStep>> {
-        parse_path(key)
-            .map_err(|_| Diagnostic::new(span, format!("`{key}` isn't a field or a path")))
+    fn json_path(&self, key: &str, span: Span) -> R<std::rc::Rc<[PathStep]>> {
+        if let Some(cached) = self.json_paths.borrow().get(key) {
+            return Ok(cached.clone());
+        }
+        let parsed: std::rc::Rc<[PathStep]> = parse_path(key)
+            .map_err(|_| Diagnostic::new(span, format!("`{key}` isn't a field or a path")))?
+            .into();
+        self.json_paths.borrow_mut().insert(key.to_owned(), parsed.clone());
+        Ok(parsed)
     }
 
     /// What the JSON value `j`, at `path` of its line, says of a value of type `ty`.
@@ -971,12 +1133,22 @@ impl<'p> Reader<'p> {
     /// upstream `NaN`/`Infinity` -> `null` serialization can never silently pass as a wildcard.
     fn seen_json(
         &self,
-        j: &serde_json::Value,
+        j: &RawJson,
         ty: Ty,
         path: &str,
         allow_null_unknown: bool,
     ) -> Result<Seen, String> {
-        use serde_json::Value as J;
+        crate::grow_stack(|| self.seen_json_inner(j, ty, path, allow_null_unknown))
+    }
+
+    fn seen_json_inner(
+        &self,
+        j: &RawJson,
+        ty: Ty,
+        path: &str,
+        allow_null_unknown: bool,
+    ) -> Result<Seen, String> {
+        use RawJson as J;
         let program = self.program;
         let expected = || format!("{path}: expected {}, found {j}", self.describe(ty));
         let whole = |v: Value| Ok(Seen::Is(v));
@@ -990,7 +1162,8 @@ impl<'p> Reader<'p> {
                 self.describe(ty)
             )),
             (_, Type::BitVec(width)) => {
-                let bits = serde_json::from_value::<BitVec>(j.clone())
+                let raw = j.to_string();
+                let bits = serde_json::from_str::<BitVec>(&raw)
                     .map_err(|err| format!("{path}: expected a tagged {width} value: {err}"))?;
                 if bits.ty() != *width {
                     return Err(format!("{path}: expected {width}, found {}", bits.ty()));
@@ -998,14 +1171,61 @@ impl<'p> Reader<'p> {
                 whole(Value::BitVec(bits))
             }
             (J::Bool(b), Type::Bool) => whole(Value::Bool(*b)),
-            (J::Number(n), Type::Int | Type::Range { .. }) => match n.as_i64() {
-                Some(n) => whole(Value::Int(n)),
-                None => Err(expected()),
+            (J::Number(raw), Type::Float(ft)) => match spock_ir::float::parse_literal(raw, *ft) {
+                Ok(v) => whole(Value::Float(v)),
+                Err(_) => Err(format!("{path}: expected {ft}, found {raw}")),
             },
-            (J::Number(n), Type::Nat) => match n.as_i64() {
-                Some(n) if n >= 0 => whole(Value::Int(n)),
-                Some(n) => Err(format!("{path}: expected Nat, found {n}: a Nat is never negative")),
-                None => Err(expected()),
+            (J::String(s), Type::Float(ft)) => match s.as_str() {
+                "NaN" => whole(Value::Float(spock_ir::float::FloatVal::nan(*ft))),
+                "Infinity" | "Inf" => {
+                    if *ft == spock_ir::float::FloatType::F8 {
+                        return Err(format!(
+                            "{path}: f8 (OCP E4M3FN) has no infinity representation"
+                        ));
+                    }
+                    whole(Value::Float(spock_ir::float::FloatVal::inf(*ft)))
+                }
+                "-Infinity" | "-Inf" => {
+                    if *ft == spock_ir::float::FloatType::F8 {
+                        return Err(format!(
+                            "{path}: f8 (OCP E4M3FN) has no infinity representation"
+                        ));
+                    }
+                    whole(Value::Float(spock_ir::float::FloatVal::neg_inf(*ft)))
+                }
+                _ => Err(format!("{path}: expected {ft}, found {s:?}")),
+            },
+            (J::String(s), Type::String) => whole(Value::String(s.clone())),
+            (J::String(s), Type::Rational) => {
+                let r = spock_ir::Rational::parse_decimal(s).ok_or_else(|| {
+                    format!("{path}: expected Rational (e.g. \"1/3\" or \"0.25\"), found {s:?}")
+                })?;
+                whole(Value::Rational(r))
+            }
+            (J::Number(raw), Type::Rational) => {
+                let r = if let Ok(i) = raw.parse::<i64>() {
+                    spock_ir::Rational::from_i64(i)
+                } else {
+                    spock_ir::Rational::parse_decimal(raw)
+                        .ok_or_else(|| format!("{path}: expected Rational, found {raw}"))?
+                };
+                whole(Value::Rational(r))
+            }
+            (J::String(s), Type::Char) => {
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => whole(Value::Char(c)),
+                    _ => Err(format!("{path}: expected a single Unicode scalar Char, found {s:?}")),
+                }
+            }
+            (J::Number(raw), Type::Int | Type::Range { .. }) => match raw.parse::<i64>() {
+                Ok(n) => whole(Value::Int(n)),
+                Err(_) => Err(expected()),
+            },
+            (J::Number(raw), Type::Nat) => match raw.parse::<i64>() {
+                Ok(n) if n >= 0 => whole(Value::Int(n)),
+                Ok(n) => Err(format!("{path}: expected Nat, found {n}: a Nat is never negative")),
+                Err(_) => Err(expected()),
             },
             (J::String(name), Type::Def(id)) => match &program.def(*id).kind {
                 TypeDefKind::Atoms(atoms) => match atoms.iter().position(|a| a == name) {
@@ -1045,7 +1265,7 @@ impl<'p> Reader<'p> {
                     Ok(settle_struct(*id, parts))
                 }
                 TypeDefKind::Variant(ctors) if object.len() == 1 => {
-                    let (name, payload) = object.iter().next().expect("one entry");
+                    let (name, payload) = &object[0];
                     let Some(c) = self.ctor(*id, name) else { return Err(expected()) };
                     let decl = &ctors[c as usize].fields;
                     let inner = format!("{path}.{name}");
@@ -1053,7 +1273,7 @@ impl<'p> Reader<'p> {
                         J::Object(fields) if !spock_ir::positional(decl) => {
                             let mut values = Vec::new();
                             for f in decl {
-                                let Some(v) = fields.get(&f.name) else {
+                                let Some((_, v)) = fields.iter().find(|(k, _)| k == &f.name) else {
                                     return Err(format!("{inner}: `{}` is missing", f.name));
                                 };
                                 values.push(self.json_value(
@@ -1140,12 +1360,7 @@ impl<'p> Reader<'p> {
 
     /// For an `Option`: `null` is None, and a value that isn't `"None"` or `{"Some": v}` is
     /// the payload of a Some, as serde writes a Rust `Option`.
-    fn json_option(
-        &self,
-        j: &serde_json::Value,
-        ty: Ty,
-        path: &str,
-    ) -> Result<Option<Seen>, String> {
+    fn json_option(&self, j: &RawJson, ty: Ty, path: &str) -> Result<Option<Seen>, String> {
         let Type::Def(id) = self.program.ty(ty) else { return Ok(None) };
         let def = self.program.def(*id);
         let TypeDefKind::Variant(ctors) = &def.kind else { return Ok(None) };
@@ -1156,9 +1371,9 @@ impl<'p> Reader<'p> {
             return Ok(None);
         }
         match j {
-            serde_json::Value::Null => Ok(Some(Seen::Is(Value::Ctor(*id, none, Vec::new())))),
-            serde_json::Value::String(s) if s == "None" => Ok(None),
-            serde_json::Value::Object(o) if o.len() == 1 && o.contains_key("Some") => Ok(None),
+            RawJson::Null => Ok(Some(Seen::Is(Value::Ctor(*id, none, Vec::new())))),
+            RawJson::String(s) if s == "None" => Ok(None),
+            RawJson::Object(o) if o.len() == 1 && o[0].0 == "Some" => Ok(None),
             _ => {
                 let payload = ctors[some as usize].fields[0].ty;
                 let v = self.json_value(j, payload, path)?;
@@ -1167,7 +1382,7 @@ impl<'p> Reader<'p> {
         }
     }
 
-    fn json_value(&self, j: &serde_json::Value, ty: Ty, path: &str) -> Result<Value, String> {
+    fn json_value(&self, j: &RawJson, ty: Ty, path: &str) -> Result<Value, String> {
         match self.seen_json(j, ty, path, false)? {
             Seen::Is(v) => Ok(v),
             _ => Err(format!("{path}: {WHOLE}")),
@@ -1238,6 +1453,37 @@ fn list_or(items: &[&str]) -> String {
     joined(items, "or")
 }
 
+fn parse_text_special_float(
+    name: &str,
+    ft: spock_ir::float::FloatType,
+    neg: bool,
+) -> Option<spock_ir::float::FloatVal> {
+    use spock_ir::float::{FloatType as FT, FloatVal};
+    let (kind, suffix) = if let Some(rest) = name.strip_prefix("NaN") {
+        ("NaN", rest)
+    } else if let Some(rest) = name.strip_prefix("Inf") {
+        ("Inf", rest)
+    } else {
+        ("Inf", name.strip_prefix("Infinity")?)
+    };
+    let parsed_ty = match suffix {
+        "" => ft,
+        "f8" => FT::F8,
+        "f16" => FT::F16,
+        "f32" => FT::F32,
+        "f64" => FT::F64,
+        _ => return None,
+    };
+    if parsed_ty != ft {
+        return None;
+    }
+    match kind {
+        "NaN" if !neg => Some(FloatVal::nan(ft)),
+        "Inf" if ft != FT::F8 => Some(if neg { FloatVal::neg_inf(ft) } else { FloatVal::inf(ft) }),
+        _ => None,
+    }
+}
+
 fn joined(items: &[&str], last: &str) -> String {
     let mut out = String::new();
     for (i, item) in items.iter().enumerate() {
@@ -1251,71 +1497,378 @@ fn joined(items: &[&str], last: &str) -> String {
     out
 }
 
-/// Rejects duplicate keys anywhere in a valid JSON text, since `serde_json::Map` silently
-/// keeps only the last value.
-fn check_no_duplicate_json_keys(text: &str) -> Result<(), String> {
+/// Strict RFC 8259 JSON value preserving exact decimal number tokens (so `f16`/`f8`/`f32`
+/// and `Rational` literals never double-round through `f64`) and parsed iteratively without
+/// a fixed recursion limit (so values nested 127+ deep round-trip from `spock check --json`).
+enum RawJson {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<RawJson>),
+    Object(Vec<(String, RawJson)>),
+}
+
+impl Drop for RawJson {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match self {
+            RawJson::Array(xs) => stack.append(xs),
+            RawJson::Object(xs) => stack.extend(xs.drain(..).map(|(_, v)| v)),
+            _ => return,
+        }
+        while let Some(mut v) = stack.pop() {
+            match &mut v {
+                RawJson::Array(xs) => stack.append(xs),
+                RawJson::Object(xs) => stack.extend(xs.drain(..).map(|(_, val)| val)),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for RawJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        enum Item<'a> {
+            Val(&'a RawJson),
+            Str(&'static str),
+            Key(&'a str),
+        }
+        let mut stack = vec![Item::Val(self)];
+        while let Some(item) = stack.pop() {
+            match item {
+                Item::Str(s) => f.write_str(s)?,
+                Item::Key(k) => {
+                    let encoded = serde_json::to_string(k).unwrap_or_else(|_| format!("{k:?}"));
+                    f.write_str(&encoded)?;
+                    f.write_str(":")?;
+                }
+                Item::Val(RawJson::Null) => f.write_str("null")?,
+                Item::Val(RawJson::Bool(b)) => f.write_str(if *b { "true" } else { "false" })?,
+                Item::Val(RawJson::Number(raw)) => f.write_str(raw)?,
+                Item::Val(RawJson::String(s)) => {
+                    let encoded = serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}"));
+                    f.write_str(&encoded)?;
+                }
+                Item::Val(RawJson::Array(xs)) => {
+                    f.write_str("[")?;
+                    stack.push(Item::Str("]"));
+                    for (i, x) in xs.iter().enumerate().rev() {
+                        stack.push(Item::Val(x));
+                        if i > 0 {
+                            stack.push(Item::Str(","));
+                        }
+                    }
+                }
+                Item::Val(RawJson::Object(entries)) => {
+                    f.write_str("{")?;
+                    stack.push(Item::Str("}"));
+                    for (i, (k, v)) in entries.iter().enumerate().rev() {
+                        stack.push(Item::Val(v));
+                        stack.push(Item::Key(k));
+                        if i > 0 {
+                            stack.push(Item::Str(","));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+enum RawJsonError {
+    DuplicateKey(String),
+    Syntax(String),
+}
+
+/// Parses a single JSON object line iteratively (no recursion limit), rejecting duplicate
+/// keys at every nesting level and preserving raw decimal number tokens verbatim.
+fn parse_raw_json_object(text: &str) -> Result<Vec<(String, RawJson)>, RawJsonError> {
     use std::collections::HashSet;
 
-    enum Frame {
-        Object { expect_key: bool, keys: HashSet<String> },
-        Array,
+    enum Container {
+        Object {
+            entries: Vec<(String, RawJson)>,
+            keys: HashSet<String>,
+            pending_key: Option<String>,
+        },
+        Array(Vec<RawJson>),
     }
 
     let bytes = text.as_bytes();
-    let mut stack: Vec<Frame> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'{' => {
-                stack.push(Frame::Object { expect_key: true, keys: HashSet::new() });
-                i += 1;
-            }
-            b'[' => {
-                stack.push(Frame::Array);
-                i += 1;
-            }
-            b'}' | b']' => {
-                stack.pop();
-                i += 1;
-            }
-            b':' => {
-                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
-                    *expect_key = false;
+    let skip_ws = |mut i: usize| -> usize {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    };
+
+    let parse_string = |start: usize| -> Result<(String, usize), RawJsonError> {
+        let mut i = start + 1;
+        let mut has_escape = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                has_escape = true;
+                i += 2;
+            } else if b == b'"' {
+                let end = i + 1;
+                if !has_escape {
+                    return Ok((text[start + 1..i].to_owned(), end));
                 }
+                let decoded: String = serde_json::from_str(&text[start..end])
+                    .map_err(|e| RawJsonError::Syntax(e.to_string()))?;
+                return Ok((decoded, end));
+            } else if b < 0x20 {
+                return Err(RawJsonError::Syntax("control character in string".to_owned()));
+            } else {
                 i += 1;
             }
-            b',' => {
-                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
-                    *expect_key = true;
-                }
+        }
+        Err(RawJsonError::Syntax("unterminated string".to_owned()))
+    };
+
+    let parse_number = |start: usize| -> Result<(String, usize), RawJsonError> {
+        let mut i = start;
+        if i < bytes.len() && bytes[i] == b'-' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err(RawJsonError::Syntax("invalid number".to_owned()));
+        }
+        if bytes[i] == b'0' {
+            i += 1;
+        } else if bytes[i].is_ascii_digit() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            b'"' => {
-                let start = i;
+        } else {
+            return Err(RawJsonError::Syntax("invalid number".to_owned()));
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            let frac_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
+            }
+            if i == frac_start {
+                return Err(RawJsonError::Syntax("invalid number fraction".to_owned()));
+            }
+        }
+        if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                i += 1;
+            }
+            let exp_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == exp_start {
+                return Err(RawJsonError::Syntax("invalid number exponent".to_owned()));
+            }
+        }
+        Ok((text[start..i].to_owned(), i))
+    };
+
+    let mut i = skip_ws(0);
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return Err(RawJsonError::Syntax("expected `{`".to_owned()));
+    }
+
+    let mut stack: Vec<Container> = Vec::new();
+    let mut expect_value = true;
+    let mut root: Option<RawJson> = None;
+
+    loop {
+        i = skip_ws(i);
+        if expect_value {
+            if i >= bytes.len() {
+                return Err(RawJsonError::Syntax("unexpected EOF".to_owned()));
+            }
+            let val = match bytes[i] {
+                b'{' => {
+                    i = skip_ws(i + 1);
+                    if i < bytes.len() && bytes[i] == b'}' {
                         i += 1;
-                        break;
+                        RawJson::Object(Vec::new())
                     } else {
+                        if i >= bytes.len() || bytes[i] != b'"' {
+                            return Err(RawJsonError::Syntax("expected object key".to_owned()));
+                        }
+                        let (key, next_i) = parse_string(i)?;
+                        i = skip_ws(next_i);
+                        if i >= bytes.len() || bytes[i] != b':' {
+                            return Err(RawJsonError::Syntax("expected `:`".to_owned()));
+                        }
                         i += 1;
+                        let mut keys = HashSet::new();
+                        keys.insert(key.clone());
+                        stack.push(Container::Object {
+                            entries: Vec::new(),
+                            keys,
+                            pending_key: Some(key),
+                        });
+                        continue;
                     }
                 }
-                if let Some(Frame::Object { expect_key, keys }) = stack.last_mut()
-                    && *expect_key
-                {
-                    let key: String = serde_json::from_str(&text[start..i])
-                        .map_err(|e| format!("invalid JSON key: {e}"))?;
-                    if !keys.insert(key.clone()) {
-                        return Err(format!("duplicate JSON key `{key}`"));
+                b'[' => {
+                    i = skip_ws(i + 1);
+                    if i < bytes.len() && bytes[i] == b']' {
+                        i += 1;
+                        RawJson::Array(Vec::new())
+                    } else {
+                        stack.push(Container::Array(Vec::new()));
+                        continue;
                     }
                 }
+                b'"' => {
+                    let (s, next_i) = parse_string(i)?;
+                    i = next_i;
+                    RawJson::String(s)
+                }
+                b'-' | b'0'..=b'9' => {
+                    let (raw, next_i) = parse_number(i)?;
+                    i = next_i;
+                    RawJson::Number(raw)
+                }
+                b't' if text[i..].starts_with("true") => {
+                    i += 4;
+                    RawJson::Bool(true)
+                }
+                b'f' if text[i..].starts_with("false") => {
+                    i += 5;
+                    RawJson::Bool(false)
+                }
+                b'n' if text[i..].starts_with("null") => {
+                    i += 4;
+                    RawJson::Null
+                }
+                _ => return Err(RawJsonError::Syntax("expected value".to_owned())),
+            };
+            if let Some(top) = stack.last_mut() {
+                match top {
+                    Container::Object { entries, pending_key, .. } => {
+                        let key = pending_key.take().expect("pending key");
+                        entries.push((key, val));
+                    }
+                    Container::Array(items) => items.push(val),
+                }
+                expect_value = false;
+            } else {
+                root = Some(val);
+                break;
             }
-            _ => i += 1,
+        } else {
+            // After a completed value inside a container: expect `,` or closing delimiter.
+            if i >= bytes.len() {
+                return Err(RawJsonError::Syntax("unexpected EOF".to_owned()));
+            }
+            match stack.last_mut() {
+                Some(Container::Object { keys, pending_key, .. }) => match bytes[i] {
+                    b',' => {
+                        i = skip_ws(i + 1);
+                        if i >= bytes.len() || bytes[i] != b'"' {
+                            return Err(RawJsonError::Syntax("expected object key".to_owned()));
+                        }
+                        let (key, next_i) = parse_string(i)?;
+                        if !keys.insert(key.clone()) {
+                            return Err(RawJsonError::DuplicateKey(key));
+                        }
+                        i = skip_ws(next_i);
+                        if i >= bytes.len() || bytes[i] != b':' {
+                            return Err(RawJsonError::Syntax("expected `:`".to_owned()));
+                        }
+                        i += 1;
+                        *pending_key = Some(key);
+                        expect_value = true;
+                    }
+                    b'}' => {
+                        i += 1;
+                        let Some(Container::Object { entries, .. }) = stack.pop() else {
+                            unreachable!();
+                        };
+                        let finished = RawJson::Object(entries);
+                        if let Some(parent) = stack.last_mut() {
+                            match parent {
+                                Container::Object { entries, pending_key, .. } => {
+                                    let key = pending_key.take().expect("pending key");
+                                    entries.push((key, finished));
+                                }
+                                Container::Array(items) => items.push(finished),
+                            }
+                        } else {
+                            root = Some(finished);
+                            break;
+                        }
+                    }
+                    _ => return Err(RawJsonError::Syntax("expected `,` or `}`".to_owned())),
+                },
+                Some(Container::Array(_)) => match bytes[i] {
+                    b',' => {
+                        i += 1;
+                        expect_value = true;
+                    }
+                    b']' => {
+                        i += 1;
+                        let Some(Container::Array(items)) = stack.pop() else {
+                            unreachable!();
+                        };
+                        let finished = RawJson::Array(items);
+                        if let Some(parent) = stack.last_mut() {
+                            match parent {
+                                Container::Object { entries, pending_key, .. } => {
+                                    let key = pending_key.take().expect("pending key");
+                                    entries.push((key, finished));
+                                }
+                                Container::Array(items) => items.push(finished),
+                            }
+                        } else {
+                            root = Some(finished);
+                            break;
+                        }
+                    }
+                    _ => return Err(RawJsonError::Syntax("expected `,` or `]`".to_owned())),
+                },
+                None => break,
+            }
         }
     }
-    Ok(())
+
+    i = skip_ws(i);
+    if i != bytes.len() {
+        return Err(RawJsonError::Syntax("trailing characters".to_owned()));
+    }
+    match root {
+        Some(RawJson::Object(ref mut entries)) => Ok(std::mem::take(entries)),
+        _ => Err(RawJsonError::Syntax("expected JSON object".to_owned())),
+    }
+}
+
+/// Parses a Spock text-trace expression as a `Rational` (`1/3`, `-1/3`, `-0.5`, `-2`, `0.25`, `42`).
+fn parse_text_rational(e: &Expr) -> Option<spock_ir::Rational> {
+    use spock_syntax::ast::BinaryOp;
+    fn parse_signed_int(e: &Expr) -> Option<i128> {
+        match &e.kind {
+            ExprKind::Int(n) => Some(*n as i128),
+            ExprKind::Unary { op: UnaryOp::Neg, operand } => {
+                parse_signed_int(operand)?.checked_neg()
+            }
+            _ => None,
+        }
+    }
+    match &e.kind {
+        ExprKind::Int(n) => Some(spock_ir::Rational::from_i64(*n)),
+        ExprKind::Float(raw) => spock_ir::Rational::parse_decimal(raw),
+        ExprKind::Unary { op: UnaryOp::Neg, operand } => {
+            parse_text_rational(operand)?.checked_neg()
+        }
+        ExprKind::Binary { op: BinaryOp::Div, lhs, rhs } => {
+            let num = parse_signed_int(lhs)?;
+            let den = parse_signed_int(rhs)?;
+            spock_ir::Rational::new(num, den)
+        }
+        _ => None,
+    }
 }

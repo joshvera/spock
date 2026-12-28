@@ -7,13 +7,25 @@ nvim-treesitter's `main` branch needs Neovim 0.12+. Older Neovim can use the reg
 
 ## Install with LazyVim / lazy.nvim
 
-Add one line to your plugin spec, for example in `~/.config/nvim/lua/plugins/spock.lua`:
+lazy.nvim does not have a built-in subdirectory option for monorepos, so point its
+`config` hook at `editors/spock.nvim`, for example in `~/.config/nvim/lua/plugins/spock.lua`:
 
 ```lua
-return { { "leostera/spock", lazy = false } }
+return {
+  {
+    "leostera/spock",
+    lazy = false,
+    config = function(plugin)
+      local dir = plugin.dir .. "/editors/spock.nvim"
+      vim.opt.rtp:append(dir)
+      dofile(dir .. "/plugin/spock.lua")
+    end,
+  },
+}
 ```
 
-Restart Neovim. lazy.nvim clones and updates the repository for you.
+Restart Neovim. lazy.nvim clones and updates the repository for you; `lazy = false`
+registers `*.spock` file detection, Tree-sitter and LSP before you open a `.spock` file.
 
 With [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter)'s `main`
 branch installed, the first `.spock` file you open builds the Spock parser in the
@@ -71,10 +83,10 @@ vim.api.nvim_create_autocmd("FileType", {
 
 ## Load a local checkout
 
-Point lazy.nvim at a checkout of the repository:
+Point lazy.nvim at the plugin directory in a checkout of the repository:
 
 ```lua
-{ dir = "/absolute/path/to/spock", lazy = false }
+{ dir = "/absolute/path/to/spock/editors/spock.nvim", lazy = false }
 ```
 
 Or link the plugin directory into Neovim's native startup packages:

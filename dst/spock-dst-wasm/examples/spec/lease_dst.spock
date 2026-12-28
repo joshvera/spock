@@ -1,0 +1,131 @@
+// Time-bounded lease manager verified across Rust, Go, Zig, and C guests
+// inside the universal deterministic WASI sandbox (`spock-dst-wasm`).
+//
+// Every guest uses its own standard library sleep (`std::thread::sleep`,
+// Go `time.Sleep`, C `nanosleep`) and CSPRNG (`crypto/rand`, `getentropy`,
+// WASI `random_get`) — intercepted 100% deterministically by `spock-dst-wasm`.
+
+const LEASE_TTL: Int;
+const MAX_STEP_SECS: Int;
+
+struct State {
+    holder: Int,
+    now: Int,
+    expires_at: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { holder: 0, now: 0, expires_at: 0 }
+    }
+
+    action acquire(self, node: Int) -> State {
+        require node == 1 || node == 2;
+        require self.holder == 0 || self.now >= self.expires_at;
+        State { holder: node, now: self.now, expires_at: self.now + LEASE_TTL }
+    }
+
+    action renew(self, node: Int) -> State {
+        require self.holder == node && node != 0;
+        require self.now < self.expires_at;
+        State { holder: self.holder, now: self.now, expires_at: self.now + LEASE_TTL }
+    }
+
+    action release(self, node: Int) -> State {
+        require self.holder == node && node != 0;
+        State { holder: 0, now: self.now, expires_at: 0 }
+    }
+
+    action tick(self, dt: Int) -> State {
+        require dt >= 1 && dt <= MAX_STEP_SECS;
+        State { ..self, now: self.now + dt }
+    }
+
+    action next(self) -> State {
+        any {
+            any node in 1..=2 {
+                self.acquire(node),
+                self.renew(node),
+                self.release(node),
+            },
+            any dt in 1..=MAX_STEP_SECS {
+                self.tick(dt),
+            },
+        }
+    }
+
+    fn valid_holder(self) -> Bool {
+        self.holder >= 0 && self.holder <= 2
+    }
+
+    fn monotonic_time(self, next: State) -> Bool {
+        next.now >= self.now
+    }
+
+    fn no_steal_before_expiry(self, next: State) -> Bool {
+        self.holder == 0
+            || next.holder == 0
+            || next.holder == self.holder
+            || self.now >= self.expires_at
+    }
+}
+
+model lease {
+    const LEASE_TTL = 10;
+    const MAX_STEP_SECS = 15;
+    init = State::init;
+    next = State::next;
+    invariants = [State::valid_holder];
+    step_properties = [State::monotonic_time, State::no_steal_before_expiry];
+    deadlock = false;
+}
+
+test wasm_rust {
+    model = lease;
+    mode = dst;
+    runtime = wasm;
+    entry = "build/lease_rust.wasm";
+    seeds = 50;
+    steps = 30;
+    faults = { drop: 20 };
+    coverage = strict;
+}
+
+test wasm_rust_buggy {
+    ..wasm_rust;
+    args = ["--buggy"];
+    expect = diverges;
+}
+
+test wasm_go {
+    ..wasm_rust;
+    entry = "build/lease_go.wasm";
+}
+
+test wasm_go_buggy {
+    ..wasm_go;
+    args = ["--buggy"];
+    expect = diverges;
+}
+
+test wasm_zig {
+    ..wasm_rust;
+    entry = "build/lease_zig.wasm";
+}
+
+test wasm_zig_buggy {
+    ..wasm_zig;
+    args = ["--buggy"];
+    expect = diverges;
+}
+
+test wasm_c {
+    ..wasm_rust;
+    entry = "build/lease_c.wasm";
+}
+
+test wasm_c_buggy {
+    ..wasm_c;
+    args = ["--buggy"];
+    expect = diverges;
+}

@@ -106,3 +106,72 @@ the run stops **incomplete**; the table refuses to use it. Do not infer checker 
 latency on a tiny model, or compare state counts from a BDD with explicitly enumerated states.
 The `fleet-repair-14` case is a useful contrast: repairing 14 independent sites in any order yields
 16,384 reachable subsets but a compact symbolic representation. It asks the same `AG EF` question.
+
+## Trait-aware engine optimizations (`75de712` vs `23e3ff2`)
+
+[`traits/run.py`](traits/run.py) compares the pre-optimization baseline (`75de712`) against
+`23e3ff2` across five trait-based models in `bench/traits/` exercising:
+
+- **SROA subfield flattening** (always on, exact parity): flattens linear opaque `any Trait`
+  fields on `State` into top-level scalar/map fields, eliminates temporary trait `Struct`
+  allocations (including partial `Update` over `Struct`), unlocks total-map GPU packing, and
+  unflattens counterexamples back to the original nested `State`.
+- **Commit-rule totality folding & pre-commit `enabled()` slicing** (always on, exact parity):
+  short-circuits `Yield::Flag` (`enabled()`, fairness, guard coverage) on provably total
+  error-free continuations, folds deterministic-total post-commit `if` trees into
+  `FieldWrite::Cond` on GPU and single `Branch` expressions in SMT.
+- **Cone-of-Influence dead-subfield projection (`--coi`)**: backward-slices provably dead,
+  range/eval-safe fields (e.g. diagnostic counters like `FlakyDb.flushes`, `LossyNet.dropped`,
+  `AuditedNet.sent_count`, `State.retries`) out of safety + deadlock BFS on CPU and Metal GPU,
+  replaying genuine concrete counterexamples on violation, and automatically unlocking the
+  in-process EPR prover in `spock prove`.
+- **BFS Ample-Set Partial-Order Reduction (`--por`)**: uses per-subfield `(reads, writes)`
+  independence over SROA-flattened `State` fields with static connected-component and
+  disabled-dependent Peled C1 + C3-BFS cycle proviso for safety + deadlock models. `--reduce`
+  enables `--coi --por`.
+
+Raw alternating samples (1 warmup + 5 repeats; 3 repeats for `--symbolic`, `--no-cache`,
+Apple M4 Pro, 12 cores): [`results/2026-12-10-23e3ff2-traits.json`](results/2026-12-10-23e3ff2-traits.json).
+Conformance against `75de712` on `specs/pairs.json`: 180/180 models `SAME` (`spock_oracle --baseline`).
+
+### Explicit CPU (1 worker, median engine ms & distinct states)
+
+| Model | Baseline `75de712` | SROA exact `23e3ff2` | `--coi` | `--por` | `--reduce` (`--coi --por`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ring_shitty` | 128 (4.25 ms) | 128 (3.45 ms, 1.23×) | 16 (3.16 ms, **8.0×** states) | 128 (3.47 ms) | 16 (3.19 ms, **8.0×** states) |
+| `ring_audited` | 177 (4.99 ms) | 177 (3.84 ms, 1.30×) | 16 (3.10 ms, **11.1×** states) | 177 (3.78 ms) | 16 (3.12 ms, **11.1×** states) |
+| `app_flaky_4` | 32,836 (39.00 ms) | 32,836 (23.69 ms, **1.65×**) | 7,732 (9.55 ms, **4.2×** states) | 8,212 (14.66 ms, **4.0×** states) | 1,936 (9.01 ms, **17.0×** states / **4.3×** faster) |
+| `app_flaky_5` | 166,996 (195.25 ms) | 166,996 (119.18 ms, **1.64×**) | 31,988 (27.67 ms, **5.2×** states) | 41,752 (42.36 ms, **4.0×** states) | 8,000 (14.38 ms, **20.9×** states / **13.6×** faster) |
+| `four_rms_audited` | 1,568 (6.91 ms) | 1,568 (6.08 ms, 1.14×) | 1,568 (5.45 ms) | 1,568 (6.07 ms) | 1,568 (5.48 ms) |
+| `kv_3` | 432 (5.82 ms) | 432 (4.62 ms, 1.26×) | 27 (3.42 ms, **16.0×** states) | 432 (4.55 ms) | 27 (3.41 ms, **16.0×** states) |
+| `kv_4` | 1,296 (7.24 ms) | 1,296 (6.04 ms, 1.20×) | 81 (3.67 ms, **16.0×** states) | 1,296 (5.89 ms) | 81 (3.66 ms, **16.0×** states) |
+| `dual_20` | 5,292 (4.70 ms) | 5,292 (3.47 ms, 1.35×) | 5,292 (3.41 ms) | 442 (2.99 ms, **12.0×** states) | 442 (3.02 ms, **12.0×** states) |
+| `dual_50` | 31,212 (11.02 ms) | 31,212 (7.42 ms, **1.49×**) | 31,212 (7.58 ms) | 1,072 (3.40 ms, **29.1×** states / **3.2×** faster) | 1,072 (3.35 ms, **29.1×** states / **3.3×** faster) |
+
+### Metal GPU (`--gpu` and `--gpu --coi`)
+
+| Model | Baseline `75de712` | SROA `23e3ff2` | `--gpu --coi` `23e3ff2` |
+| --- | --- | --- | --- |
+| `app_flaky_4` | 2 words, 16.3 ms BFS (32,836 states) | 2 words, 14.2 ms BFS (32,836 states) | **1 word**, **7.1 ms BFS** (7,732 states, **2.3×**) |
+| `app_flaky_5` | 2 words, 27.4 ms BFS (166,996 states) | 2 words, 20.9 ms BFS (166,996 states) | 2 words, **15.0 ms BFS** (31,988 states, **1.8×**) |
+| `kv_4` | 2 words, 5.6 ms BFS (1,296 states) | **1 word**, 5.9 ms BFS (1,296 states) | **1 word**, **4.8 ms BFS** (81 states) |
+| `ring_audited` | 1 word, 6.8 ms BFS (177 states) | 1 word, 6.8 ms BFS (177 states) | 1 word, **5.1 ms BFS** (16 states) |
+
+### SMT inductive proofs (`spock prove`) & bounded symbolic (`spock check --symbolic`)
+
+| Command / Model | Baseline `75de712` | Optimized `23e3ff2` | Speedup |
+| --- | ---: | ---: | ---: |
+| `prove` `two_phase_traits::prove_setnet` | 109 obl, 128.61 ms (Z3) | **41 obl, 4.99 ms (EPR)** | **25.8×** |
+| `prove` `two_phase_traits::prove_audited` | 117 obl, 123.16 ms (Z3) | **41 obl, 5.10 ms (COI → EPR)** | **24.1×** |
+| `check --symbolic --depth 6` `ring_shitty` | 3.367 s | **1.452 s** | **2.32×** |
+| `check --symbolic --depth 6` `app_flaky_4` | 18.178 s | **11.368 s** | **1.60×** |
+| `check --symbolic --depth 6` `kv_3` | 13.843 s | **12.673 s** | **1.09×** |
+
+Reproduce with:
+
+```sh
+python3 bench/traits/run.py \
+  --baseline ~/.cache/spock/spock-75de712 --baseline-commit 75de712 \
+  --spock ~/.cache/spock/spock-23e3ff2 --spock-commit 23e3ff2 \
+  --repeats 5 --symbolic-repeats 3 --out bench/results/my-traits-run.json
+```

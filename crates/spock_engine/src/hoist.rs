@@ -161,9 +161,84 @@ impl<'p> Hoist<'p> {
         wrap(out, Step::OneOf { local, domain: domain.clone(), then: Box::new(body) })
     }
 
+    /// Whether evaluating `step` (and any action it binds) can raise a runtime evaluation error.
+    /// Conservative: returns `false` only when every expression and domain in `step` is pure.
+    pub(crate) fn step_can_fail(&mut self, step: &Step) -> bool {
+        let mut todo = vec![step];
+        let mut seen_actions = HashSet::new();
+        while let Some(s) = todo.pop() {
+            match s {
+                Step::Yield(e) => {
+                    if self.can_fail(e) {
+                        return true;
+                    }
+                }
+                Step::Stop => {}
+                Step::Let { value, then, .. } => {
+                    if self.can_fail(value) {
+                        return true;
+                    }
+                    todo.push(then);
+                }
+                Step::OneOf { domain, then, .. } => {
+                    if let Domain::Set(e) = domain
+                        && self.can_fail(e)
+                    {
+                        return true;
+                    }
+                    todo.push(then);
+                }
+                Step::Random { domain, outcome, .. } => {
+                    if let Domain::Set(e) = domain
+                        && self.can_fail(e)
+                    {
+                        return true;
+                    }
+                    if self.can_fail(outcome) {
+                        return true;
+                    }
+                }
+                Step::Any(bs) => todo.extend(bs.iter()),
+                Step::If { cond, then, otherwise } => {
+                    if self.can_fail(cond) {
+                        return true;
+                    }
+                    todo.push(then);
+                    todo.push(otherwise);
+                }
+                Step::Match { scrutinee, arms } => {
+                    if self.can_fail(scrutinee) {
+                        return true;
+                    }
+                    for (_, arm) in arms {
+                        todo.push(arm);
+                    }
+                }
+                Step::Bind { action, args, then, .. } => {
+                    if args.iter().any(|a| self.can_fail(a)) {
+                        return true;
+                    }
+                    if seen_actions.insert(*action) {
+                        todo.push(&self.program.actions[action.index()].body);
+                    }
+                    todo.push(then);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether evaluating `d` can be an error.
+    pub(crate) fn domain_can_fail(&mut self, d: &Domain) -> bool {
+        match d {
+            Domain::Set(set) | Domain::Seq(set) => self.can_fail(set),
+            Domain::Type(_) => false,
+        }
+    }
+
     /// Whether evaluating `e` can be an error. False only when no operation in it can fail,
     /// whatever the values.
-    fn can_fail(&mut self, e: &Expr) -> bool {
+    pub(crate) fn can_fail(&mut self, e: &Expr) -> bool {
         let mut fails = false;
         let mut calls = Vec::new();
         e.visit(&mut |e| {
@@ -171,6 +246,10 @@ impl<'p> Hoist<'p> {
                 ExprKind::Bool(_)
                 | ExprKind::Int(_)
                 | ExprKind::BitVec(_)
+                | ExprKind::Float(_)
+                | ExprKind::Rational(_)
+                | ExprKind::Char(_)
+                | ExprKind::Str(_)
                 | ExprKind::Atom(..)
                 | ExprKind::Const(_)
                 | ExprKind::Local(_)
@@ -245,7 +324,10 @@ impl<'p> Hoist<'p> {
                     | Builtin::Min
                     | Builtin::Max
                     | Builtin::ToNat
-                    | Builtin::BitVec(_) => true,
+                    | Builtin::BitVec(_)
+                    | Builtin::Float(_)
+                    | Builtin::Rational(_)
+                    | Builtin::Text(_) => true,
                     // It catches only what is undefined: a limit inside it is still an error.
                     Builtin::Defined => true,
                 },
@@ -275,7 +357,7 @@ impl<'p> Hoist<'p> {
     }
 
     /// Whether a call of `f` can be an error: a recursive function can run out of depth.
-    fn function_fails(&mut self, f: FnId) -> bool {
+    pub(crate) fn function_fails(&mut self, f: FnId) -> bool {
         if let Some(fails) = self.fails.get(&f) {
             return *fails;
         }
