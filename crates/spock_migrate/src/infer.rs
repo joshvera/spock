@@ -4396,6 +4396,7 @@ fn infer_expr(
                         solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
                         return Ty::Set(Box::new(Ty::Seq(Box::new(solver.resolve(&e)))));
                     }
+                    "TLCSet" if !defs.contains_key(fname) => return Ty::Bool,
                     "TLCEval" if arg_tys.len() == 1 => return arg_tys[0].clone(),
                     "Assert" if arg_tys.len() == 2 => {
                         solver.unify(&arg_tys[0], &Ty::Bool);
@@ -4405,7 +4406,6 @@ fn infer_expr(
                     | "PrintT"
                     | "IsDyadicRational"
                     | "JsonSerialize"
-                    | "TLCSet"
                     | "IsInjective"
                     | "IsStrictlyTotallyOrderedUnder" => {
                         return Ty::Bool;

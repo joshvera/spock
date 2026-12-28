@@ -7009,13 +7009,18 @@ impl<'a> Emitter<'a> {
                 if let ExprKind::Apply { callee, args } = &base.kind
                     && let ExprKind::Ident(fn_n) = &callee.kind
                     && fn_n == "TLCGet"
+                    && !self.defs.contains_key(fn_n.as_str())
+                    && !self.env.cfg_overrides.contains_key(fn_n)
                     && args.len() == 1
                     && matches!(&args[0].kind, ExprKind::Str(s) if s == "config")
                 {
                     return match field.as_str() {
                         "mode" => "\"bfs\"".into(),
                         "worker" => "1".into(),
-                        _ => "0".into(),
+                        "depth" => "0".into(),
+                        _ => {
+                            self.unresolved_expr(format!("unsupported TLCGet config field {field}"))
+                        }
                     };
                 }
                 // Check destructured tagged-enum fields first!
@@ -9912,14 +9917,21 @@ impl<'a> Emitter<'a> {
                 let target_callee = Expr::new(ExprKind::Ident(target), callee.span);
                 return self.emit_apply(&target_callee, args, scope, expected);
             }
+            // TLC registers persist across evaluations. Neither a successful
+            // write nor a zero-valued read can stand in for that state.
+            if matches!(fname.as_str(), "TLCSet" | "TLCGet")
+                && !self.defs.contains_key(fname.as_str())
+            {
+                return self.unresolved_expr(format!(
+                    "unsupported TLC register or metadata call: {fname}"
+                ));
+            }
             // These ordinary lowerings use placeholders or predicates. They
             // cannot stand in for an evaluated TLC value or assertion here.
             if scope.in_print
                 && matches!(
                     fname.as_str(),
                     "Assert"
-                        | "TLCSet"
-                        | "TLCGet"
                         | "JsonSerialize"
                         | "IsFiniteSet"
                         | "PrettyPrint"
@@ -10016,11 +10028,8 @@ impl<'a> Emitter<'a> {
                 "IsStrictlyTotallyOrderedUnder" if args.len() == 2 => {
                     return "true".into();
                 }
-                "JsonSerialize" | "TLCSet" if args.len() == 2 => {
+                "JsonSerialize" if args.len() == 2 => {
                     return "true".into();
-                }
-                "TLCGet" if args.len() == 1 => {
-                    return "0".into();
                 }
                 "PrintT" if args.len() == 1 => {
                     return self.emit_print(&args[0], None, scope, expected);
