@@ -526,6 +526,14 @@ enum HiddenClosure {
     Shared(usize),
 }
 
+/// One block of hidden step labels. A false result is distinct from a
+/// pair that has not been visited, including after an evaluation error.
+#[derive(Default)]
+struct StepLabels {
+    known: u64,
+    positive: u64,
+}
+
 /// Lazily evaluates the stuttering-closed projected transition-based Büchi automaton `B_proj`
 /// over control states `p = q * K + x` (`0..Q_B * K`).
 struct ProjAutomaton<'p, 'v, 'a, 'c, 's> {
@@ -539,7 +547,9 @@ struct ProjAutomaton<'p, 'v, 'a, 'c, 's> {
     k: usize,
     n: usize,
     state_val_cache: FxHashMap<(u32, usize), bool>,
-    step_val_cache: FxHashMap<(u32, u32, usize, u32, usize), bool>,
+    /// Keyed by predicate, both outer states and block of hidden pairs.
+    step_val_cache: FxHashMap<(u32, u32, u32, u32), StepLabels>,
+    args: Vec<Word>,
     valid_cache: FxHashMap<u32, Rc<BeliefSet>>,
     hidden_cache: FxHashMap<(u32, usize), HiddenClosure>,
     post_cache: FxHashMap<(u32, u32, usize), (BeliefSet, BeliefSet)>,
@@ -588,6 +598,7 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
             n,
             state_val_cache: FxHashMap::default(),
             step_val_cache: FxHashMap::default(),
+            args: Vec::new(),
             valid_cache: FxHashMap::default(),
             hidden_cache: FxHashMap::default(),
             post_cache: FxHashMap::default(),
@@ -607,10 +618,11 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
             return Ok(v);
         }
         let pred = &self.state_preds[pred_id as usize].0;
-        let mut args = pred.args.clone();
-        self.view.fill_pre(u, &mut args);
-        self.dom.write_pre(x, &mut args);
-        let v = self.ctx.eval_state_bool(pred.f, self.view.visible_state(u), &args)?;
+        let args = &mut self.args;
+        args.clone_from(&pred.args);
+        self.view.fill_pre(u, args);
+        self.dom.write_pre(x, args);
+        let v = self.ctx.eval_state_bool(pred.f, self.view.visible_state(u), args)?;
         self.state_val_cache.insert((pred_id, x), v);
         Ok(v)
     }
@@ -623,22 +635,33 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         v: u32,
         x2: usize,
     ) -> Result<bool, Error> {
-        if let Some(&res) = self.step_val_cache.get(&(pred_id, u, x, v, x2)) {
-            return Ok(res);
+        // The same domain is used at both ends. Flatten it in traversal
+        // order so consecutive targets usually share a single table entry.
+        const { assert!(MAX_BELIEF_DOMAIN <= u16::MAX as usize) };
+        debug_assert!(x < self.k && x2 < self.k);
+        let pair = x * self.k + x2;
+        let bit = 1u64 << (pair % 64);
+        let labels = self.step_val_cache.entry((pred_id, u, v, (pair / 64) as u32)).or_default();
+        if labels.known & bit != 0 {
+            return Ok(labels.positive & bit != 0);
         }
         let pred = &self.step_preds[pred_id as usize].0;
-        let mut args = pred.args.clone();
-        self.view.fill_pre(u, &mut args);
-        self.view.fill_post(v, &mut args);
-        self.dom.write_pre(x, &mut args);
-        self.dom.write_post(x2, &mut args);
+        let args = &mut self.args;
+        args.clone_from(&pred.args);
+        self.view.fill_pre(u, args);
+        self.view.fill_post(v, args);
+        self.dom.write_pre(x, args);
+        self.dom.write_post(x2, args);
         let res = self.ctx.eval_step_bool(
             pred.f,
             self.view.visible_state(u),
             self.view.visible_state(v),
-            &args,
+            args,
         )?;
-        self.step_val_cache.insert((pred_id, u, x, v, x2), res);
+        if res {
+            labels.positive |= bit;
+        }
+        labels.known |= bit;
         Ok(res)
     }
 

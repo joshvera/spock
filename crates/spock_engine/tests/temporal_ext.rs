@@ -964,6 +964,37 @@ fn exists_var_hidden_closures_preserve_partitions_and_errors() {
 }
 
 #[test]
+fn hidden_step_labels_distinguish_blocks_and_both_endpoints() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { Self { x: 1 - self.x } }
+        }
+        fn crosses() -> Temporal {
+            exists_var h in 0..65 {
+                always(fn(s: State) { h == 0 || h == 64 }) &&
+                always(fn(s: State, t: State) { h != after(h) }) &&
+                eventually(fn(s: State) { h == 0 }) &&
+                eventually(fn(s: State) { h == 64 })
+            }
+        }
+        fn stays() -> Temporal {
+            exists_var h in 0..65 {
+                always(fn(s: State) { h == 0 || h == 64 }) &&
+                always(fn(s: State, t: State) { h == after(h) }) &&
+                eventually(fn(s: State) { h == 0 }) &&
+                eventually(fn(s: State) { h == 64 })
+            }
+        }
+        model ok { init = State::init; next = State::next; properties = [crosses]; }
+        model bad { ..ok; properties = [stays]; }
+    "#;
+    assert_eq!(run_both_backends(src, "ok").outcome, Outcome::Ok);
+    assert!(matches!(run_both_backends(src, "bad").outcome, Outcome::TemporalViolated { .. }));
+}
+
+#[test]
 fn exists_var_liveness_weak_eventually_phase2() {
     // Phase 2 weak NBA path (Miyano-Hayashi breakpoint complementation):
     // Hidden prophecy `target: Bool` is constant and must eventually match `s.out == Some(target)`.
