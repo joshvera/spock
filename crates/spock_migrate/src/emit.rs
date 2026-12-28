@@ -5554,7 +5554,7 @@ impl<'a> Emitter<'a> {
                 )
             } else {
                 let def_s = self.emit_default_val(&inner);
-                format!("(match {raw} {{ Some(_opt_v) => _opt_v, None => {def_s} }})")
+                format!("(match {raw} {{ Some(_opt_v) => _opt_v, None => ({def_s}) }})")
             };
             if let Ty::Sum(sn) = inner.as_ref()
                 && !matches!(exp_ty, Ty::Sum(_))
@@ -5612,7 +5612,7 @@ impl<'a> Emitter<'a> {
         {
             let def_s = self.emit_default_val(exp_elem);
             return format!(
-                "{{ (match _ov {{ Some(_v) => _v, None => {def_s} }}) for _ov in ({raw}) }}"
+                "{{ (match _ov {{ Some(_v) => _v, None => ({def_s}) }}) for _ov in ({raw}) }}"
             );
         }
         // Auto-wrap `Set<Member>` into `Set<Sum>` via `{ Ctor { val: _sv } for _sv in raw }`!
@@ -6057,7 +6057,10 @@ impl<'a> Emitter<'a> {
                     return self.emit_expr(else_br, scope, expected);
                 }
                 let c_raw = self.emit_expr(cond, scope, Some(&Ty::Bool));
-                let c = if expr_has_record_lit(cond) { format!("({c_raw})") } else { c_raw };
+                // Sum constructors can introduce a braced record even for a
+                // plain TLA+ identifier. Group the emitted condition so a
+                // constructor cannot be parsed as the beginning of the arm.
+                let c = if c_raw.contains('{') { format!("({c_raw})") } else { c_raw };
                 let inferred_exp = if expected.is_some() {
                     None
                 } else {
@@ -6434,7 +6437,7 @@ impl<'a> Emitter<'a> {
                     let def_s =
                         ts.get(idx).map(|t| self.emit_default_val(t)).unwrap_or_else(|| "0".into());
                     return format!(
-                        "(match {b_raw} {{ Some(_opt_v) => _opt_v.{idx}, None => {def_s} }})"
+                        "(match {b_raw} {{ Some(_opt_v) => _opt_v.{idx}, None => ({def_s}) }})"
                     );
                 }
                 if let Some(Ty::Option(inner)) = &b_ty
@@ -6648,7 +6651,7 @@ impl<'a> Emitter<'a> {
                                 self.emit_default_val(fty)
                             };
                             return format!(
-                                "(match {b} {{ Some(_ov) => _ov.{}, None => {def_s} }})",
+                                "(match {b} {{ Some(_ov) => _ov.{}, None => ({def_s}) }})",
                                 to_snake(field),
                             );
                         }
@@ -11772,31 +11775,6 @@ fn wrap_recv(rendered: &str, expr: &Expr) -> String {
                 | ExprKind::RecordLit(_)
         ) || (rendered.contains("..") && !rendered.starts_with('{')));
     if needs_wrap { format!("({rendered})") } else { rendered.to_string() }
-}
-
-fn expr_has_record_lit(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::RecordLit(_) => true,
-        ExprKind::Prefix(_, e) | ExprKind::Postfix(_, e) => expr_has_record_lit(e),
-        ExprKind::Infix(_, a, b) => expr_has_record_lit(a) || expr_has_record_lit(b),
-        ExprKind::FuncApply { base, args } => {
-            expr_has_record_lit(base) || args.iter().any(expr_has_record_lit)
-        }
-        ExprKind::FieldAccess(base, _) => expr_has_record_lit(base),
-        ExprKind::Apply { callee, args } => {
-            expr_has_record_lit(callee) || args.iter().any(expr_has_record_lit)
-        }
-        ExprKind::If { cond, then_br, else_br } => {
-            expr_has_record_lit(cond)
-                || expr_has_record_lit(then_br)
-                || expr_has_record_lit(else_br)
-        }
-        ExprKind::ConjList(xs)
-        | ExprKind::DisjList(xs)
-        | ExprKind::SetLit(xs)
-        | ExprKind::TupleLit(xs) => xs.iter().any(expr_has_record_lit),
-        _ => false,
-    }
 }
 
 fn is_comparison_expr(expr: &Expr) -> bool {

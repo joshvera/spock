@@ -42,3 +42,17 @@ Good == x = 2 /\ y = 3 /\ z = 9
         1,
     );
 }
+
+#[test]
+fn inline_record_conditions_are_not_parsed_as_blocks() {
+    verify(
+        r"---- MODULE Conditional ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = IF [a |-> x] = [a |-> 0] THEN 1 ELSE 0
+Good == x \in {0,1}
+====",
+        2,
+    );
+}
