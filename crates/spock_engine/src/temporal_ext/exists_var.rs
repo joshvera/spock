@@ -2,7 +2,7 @@
 //! and Phase 2 (NBA projection + Miyano–Hayashi weak & KV/Schewe rank-based Büchi complementation)
 //! checkers for `Temporal::ExistsVar` (`\EE x: T . F`, RFD0027).
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use rustc_hash::FxHashMap;
 use spock_ir::LocalId;
@@ -530,7 +530,7 @@ struct ProjAutomaton<'p, 'v, 'a, 'c, 's> {
     n: usize,
     state_val_cache: FxHashMap<(u32, usize), bool>,
     step_val_cache: FxHashMap<(u32, u32, usize, u32, usize), bool>,
-    valid_cache: FxHashMap<u32, Vec<bool>>,
+    valid_cache: FxHashMap<u32, Rc<BeliefSet>>,
     hidden_cache: FxHashMap<(u32, usize), (BeliefSet, BeliefSet)>,
     post_cache: FxHashMap<(u32, u32, usize), (BeliefSet, BeliefSet)>,
     /// Optional per-model-state mask of live `(u, p)` pairs in `M x B_proj`.
@@ -671,24 +671,27 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         Ok(true)
     }
 
-    fn valid_at(&mut self, u: u32) -> Result<Vec<bool>, Error> {
+    // Share a packed mask across incoming edges. Each label occupies one
+    // contiguous row of k controls, in the original tuple order.
+    fn valid_at(&mut self, u: u32) -> Result<Rc<BeliefSet>, Error> {
         if let Some(cached) = self.valid_cache.get(&u) {
             return Ok(cached.clone());
         }
-        let mut valid = vec![false; self.n];
+        let mut valid = BeliefSet::empty(self.n);
         for q in 0..self.nba.labels.len() {
             // All literals in the label must share one witness. Evaluate
             // all tuples in order so errors in partial predicates still surface.
             for x in 0..self.dom.len {
                 if self.state_lits_hold(&self.nba.labels[q], u, x)? {
                     let offset = if self.k == 1 { 0 } else { x };
-                    valid[q * self.k + offset] = true;
+                    valid.insert(q * self.k + offset);
                 }
             }
         }
         // Only the projected label mask is needed after leaving u.
         self.state_val_cache.clear();
-        self.valid_cache.insert(u, valid.clone());
+        let valid = Rc::new(valid);
+        self.valid_cache.insert(u, Rc::clone(&valid));
         Ok(valid)
     }
 
@@ -696,11 +699,9 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         let valid = self.valid_at(u0)?;
         let mut set = BeliefSet::empty(self.n);
         for &q in &self.nba.initial {
-            for x in 0..self.k {
-                let p = q as usize * self.k + x;
-                if valid[p] {
-                    set.insert(p);
-                }
+            let start = q as usize * self.k;
+            for p in valid.iter_ones_in(start..start + self.k) {
+                set.insert(p);
             }
         }
         Ok(set)
@@ -734,13 +735,11 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         while let Some((cur, seen_acc)) = queue.pop_front() {
             let q = cur / self.k;
             let x = cur % self.k;
-            let next_qs = self.nba.next[q].clone();
-            for q2 in next_qs {
-                for x2 in 0..self.k {
-                    let p2 = q2 as usize * self.k + x2;
-                    if !valid_u[p2] {
-                        continue;
-                    }
+            let nba = self.nba;
+            for &q2 in &nba.next[q] {
+                let start = q2 as usize * self.k;
+                for p2 in valid_u.iter_ones_in(start..start + self.k) {
+                    let x2 = p2 - start;
                     let next_acc = seen_acc || self.nba.accepting[q2 as usize];
                     let already =
                         if next_acc { reach_acc.contains(p2) } else { reach_plain.contains(p2) };
@@ -784,13 +783,11 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
             let qm = pm / self.k;
             let xm = pm % self.k;
             let m_acc = reach_acc.contains(pm);
-            let next_qs = self.nba.next[qm].clone();
-            for q2 in next_qs {
-                for x2 in 0..self.k {
-                    let p2 = q2 as usize * self.k + x2;
-                    if !valid_v[p2] {
-                        continue;
-                    }
+            let nba = self.nba;
+            for &q2 in &nba.next[qm] {
+                let start = q2 as usize * self.k;
+                for p2 in valid_v.iter_ones_in(start..start + self.k) {
+                    let x2 = p2 - start;
                     let edge_acc = m_acc || self.nba.accepting[q2 as usize];
                     if succ_acc.contains(p2) || (!edge_acc && succ_all.contains(p2)) {
                         continue;

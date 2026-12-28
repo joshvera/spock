@@ -886,6 +886,38 @@ fn exists_var_state_labels_share_one_tuple_per_letter() {
 }
 
 #[test]
+fn exists_var_sparse_step_targets_preserve_tuple_indices() {
+    let src = r#"
+        struct State { bit: Int }
+        impl State {
+            action init() -> State { Self { bit: 0 } }
+            action next(self) -> State { Self { bit: 1 - self.bit } }
+        }
+        fn tracks() -> Temporal {
+            exists_var h in 0..67 {
+                always(fn(s: State) { h == 65 + s.bit }) &&
+                always(fn(s: State, t: State) { after(h) == 131 - h }) &&
+                eventually(fn(s: State) { h == 66 })
+            }
+        }
+        model fair {
+            init = State::init;
+            next = State::next;
+            fairness = [weakly_fair(State::next)];
+            properties = [tracks];
+        }
+        model unfair { ..fair; fairness = []; }
+    "#;
+    assert_eq!(run_both_backends(src, "fair").outcome, Outcome::Ok);
+    match run_both_backends(src, "unfair").outcome {
+        Outcome::TemporalViolated { trace, ending: Ending::Stutters, .. } => {
+            assert_eq!(trace.len(), 1)
+        }
+        other => panic!("expected stuttering counterexample, got {other:?}"),
+    }
+}
+
+#[test]
 fn exists_var_liveness_weak_eventually_phase2() {
     // Phase 2 weak NBA path (Miyano-Hayashi breakpoint complementation):
     // Hidden prophecy `target: Bool` is constant and must eventually match `s.out == Some(target)`.
