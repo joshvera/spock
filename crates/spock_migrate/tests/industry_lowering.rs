@@ -56,3 +56,17 @@ Good == x \in {0,1}
         2,
     );
 }
+
+#[test]
+fn case_and_action_guards_can_construct_records() {
+    verify(
+        r"---- MODULE BracedGuard ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == IF [a |-> x].a = 0 THEN x' = 1 ELSE x' = 0
+Good == CASE [a |-> x].a = 0 -> TRUE [] OTHER -> x = 1
+====",
+        2,
+    );
+}

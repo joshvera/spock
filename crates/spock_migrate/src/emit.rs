@@ -4364,7 +4364,7 @@ impl<'a> Emitter<'a> {
 
         // `IF cond THEN Act1 ELSE Act2`
         if let ExprKind::If { cond, then_br, else_br } = &expr.kind {
-            let c = self.emit_expr(cond, scope, Some(&Ty::Bool));
+            let c = group_condition(self.emit_expr(cond, scope, Some(&Ty::Bool)));
             let t = self.emit_action_expr(then_br, scope);
             let e = self.emit_action_expr(else_br, scope);
             return format!("if {c} {{ {t} }} else {{ {e} }}");
@@ -4374,7 +4374,7 @@ impl<'a> Emitter<'a> {
         if let ExprKind::Case { arms, other } = &expr.kind {
             let mut out = String::new();
             for (i, (g, act)) in arms.iter().enumerate() {
-                let gs = self.emit_expr(g, scope, Some(&Ty::Bool));
+                let gs = group_condition(self.emit_expr(g, scope, Some(&Ty::Bool)));
                 let acts = self.emit_action_expr(act, scope);
                 if i == 0 {
                     out.push_str(&format!("if {gs} {{ {acts} }}"));
@@ -4807,7 +4807,7 @@ impl<'a> Emitter<'a> {
                 }
                 rest = kept_rest;
             }
-            let c_str = self.emit_expr(&cond, &if_scope, Some(&Ty::Bool));
+            let c_str = group_condition(self.emit_expr(&cond, &if_scope, Some(&Ty::Bool)));
             let then_comb = if rest.is_empty() {
                 *then_br
             } else {
@@ -4856,7 +4856,7 @@ impl<'a> Emitter<'a> {
             }
             let mut out = String::new();
             for (i, (g, act)) in arms.into_iter().enumerate() {
-                let gs = self.emit_expr(&g, scope, Some(&Ty::Bool));
+                let gs = group_condition(self.emit_expr(&g, scope, Some(&Ty::Bool)));
                 let comb = if rest.is_empty() {
                     act
                 } else {
@@ -6068,11 +6068,7 @@ impl<'a> Emitter<'a> {
                 {
                     return self.emit_expr(else_br, scope, expected);
                 }
-                let c_raw = self.emit_expr(cond, scope, Some(&Ty::Bool));
-                // Sum constructors can introduce a braced record even for a
-                // plain TLA+ identifier. Group the emitted condition so a
-                // constructor cannot be parsed as the beginning of the arm.
-                let c = if c_raw.contains('{') { format!("({c_raw})") } else { c_raw };
+                let c = group_condition(self.emit_expr(cond, scope, Some(&Ty::Bool)));
                 let inferred_exp = if expected.is_some() {
                     None
                 } else {
@@ -6104,7 +6100,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Case { arms, other } => {
                 let mut out = String::new();
                 for (i, (g, v)) in arms.iter().enumerate() {
-                    let gs = self.emit_expr(g, scope, Some(&Ty::Bool));
+                    let gs = group_condition(self.emit_expr(g, scope, Some(&Ty::Bool)));
                     let vs = self.emit_expr(v, scope, expected);
                     if i == 0 {
                         out.push_str(&format!("if {gs} {{ {vs} }}"));
@@ -11803,6 +11799,13 @@ fn wrap_recv(rendered: &str, expr: &Expr) -> String {
                 | ExprKind::RecordLit(_)
         ) || (rendered.contains("..") && !rendered.starts_with('{')));
     if needs_wrap { format!("({rendered})") } else { rendered.to_string() }
+}
+
+// Sum constructors can introduce a braced record even for a plain TLA+
+// identifier. Group the emitted guard so a constructor cannot be parsed
+// as the beginning of the arm.
+fn group_condition(guard: String) -> String {
+    if guard.contains('{') { format!("({guard})") } else { guard }
 }
 
 fn is_comparison_expr(expr: &Expr) -> bool {
