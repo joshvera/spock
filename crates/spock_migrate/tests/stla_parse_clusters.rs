@@ -105,16 +105,10 @@ Next == x' = x
 Inv == LET M == INSTANCE MissingMod IN M!xplus1 = 1
 ====
 "#;
-    let res =
+    let err =
         migrate_str(tla, Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"), &MigrateOptions::default())
-            .unwrap();
-    assert!(
-        res.typecheck_errors.iter().any(|e| e.contains("M!xplus1")),
-        "{:?}\n{}",
-        res.typecheck_errors,
-        res.code
-    );
-    assert!(!res.code.contains("!instance!"), "{}", res.code);
+            .unwrap_err();
+    assert!(err.contains("MissingMod") && err.contains("UnresolvedLetInst"), "{err}");
 }
 
 #[test]

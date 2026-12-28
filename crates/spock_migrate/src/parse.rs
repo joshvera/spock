@@ -1,7 +1,7 @@
 //! Lowering `tree-sitter-tlaplus` CST into our clean TLA+ AST, plus local module resolution.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tree_sitter::{Node, Parser};
 
@@ -214,95 +214,212 @@ pub fn parse_tla(source: &str) -> Result<TlaModule, String> {
 /// Load a `.tla` file and recursively load any non-stdlib `EXTENDS` modules from the same
 /// directory or embedded in the same `.tla` file (in topological dependency order).
 pub fn load_module_graph(entry_path: &Path) -> Result<Vec<TlaModule>, String> {
-    let dir = entry_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut visited = HashSet::new();
-    let mut ordered = Vec::new();
-    let mut inline_mods: HashMap<String, TlaModule> = HashMap::new();
-    load_rec(entry_path, dir, &mut visited, &mut ordered, &mut inline_mods)?;
-    Ok(ordered)
+    let (modules, root) = ModuleLoader::from_path(entry_path)?;
+    modules.graph(&root)
 }
 
-fn load_module_deps(
-    module: TlaModule,
-    dir: &Path,
-    visited: &mut HashSet<String>,
-    ordered: &mut Vec<TlaModule>,
-    inline_mods: &mut HashMap<String, TlaModule>,
-) -> Result<(), String> {
-    if !visited.insert(module.name.clone()) {
-        return Ok(());
+/// Load and validate the *declared* dependencies before expanding aliases. A
+/// module is visible from its own file or by its exact filename in the entry
+/// directory. Reading a different file to find an embedded module is unsound:
+/// it can silently import an unrelated definition of Init, Next or a property.
+#[derive(Default)]
+struct ModuleLoader {
+    modules: HashMap<String, TlaModule>,
+    let_imports: HashMap<String, Vec<String>>,
+}
+
+pub(crate) fn load_resolved_module(path: &Path) -> Result<TlaModule, String> {
+    let (modules, root) = ModuleLoader::from_path(path)?;
+    modules.expanded(&root)
+}
+
+pub(crate) fn resolve_source(source: &str) -> Result<TlaModule, String> {
+    let mut modules = ModuleLoader::default();
+    let root = modules.register(source, None)?;
+    modules.discover(&root, None)?;
+    // Preserve direct function lowering for standalone expressions, in
+    // particular recursive functions over Nat that cannot be materialized.
+    if modules.let_imports.is_empty() && modules.get(&root)?.instances.is_empty() {
+        let mut module = merge_extended_modules(modules.graph(&root)?);
+        inline_higher_order_ops(&mut module);
+        return Ok(module);
     }
-    // Both kinds of unqualified import contribute operators and assumptions.
-    // Dropping a missing module can give a seemingly complete, passing check.
-    let imports = module.extends.iter().map(|name| ("EXTENDS", name)).chain(
-        module
-            .instances
-            .iter()
-            .filter(|inst| inst.alias.is_none() && inst.substitutions.is_empty())
-            .map(|inst| ("INSTANCE", &inst.module)),
-    );
-    for (kind, name) in imports {
-        if is_stdlib_module(name) {
-            continue;
+    modules.expanded(&root)
+}
+
+impl ModuleLoader {
+    fn from_path(entry: &Path) -> Result<(Self, String), String> {
+        let mut loader = Self::default();
+        let root = loader.read(entry, None)?;
+        loader.discover(&root, entry.parent())?;
+        Ok((loader, root))
+    }
+
+    fn read(&mut self, path: &Path, expected: Option<&str>) -> Result<String, String> {
+        let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.register(&src, expected).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn register(&mut self, src: &str, expected: Option<&str>) -> Result<String, String> {
+        let modules = parse_tla_all(src)?;
+        let root = modules.first().ok_or("no root module")?.name.clone();
+        if let Some(expected) = expected
+            && root != expected
+        {
+            return Err(format!("expected MODULE {expected}, found {root}"));
         }
-        if visited.contains(name) {
-            if ordered.iter().any(|dep| dep.name == *name) {
+        // Qualify private declarations while the file and lexical scopes
+        // are still known. Two siblings can each have their own inner Helper.
+        let mut ancestors: Vec<(String, usize)> = Vec::new();
+        let mut declarations = HashMap::new();
+        for module in modules {
+            while ancestors.last().is_some_and(|(_, end)| *end <= module.span.start) {
+                ancestors.pop();
+            }
+            let id = match ancestors.last() {
+                Some((parent, _)) => format!("{parent}!{}", module.name),
+                None if declarations.is_empty() => root.clone(),
+                None => format!("{root}!{}", module.name),
+            };
+            ancestors.push((id.clone(), module.span.end));
+            if declarations.insert(id.clone(), module).is_some() {
+                return Err(format!("ambiguous module {id}"));
+            }
+        }
+        let ends: HashMap<_, _> =
+            declarations.iter().map(|(id, module)| (id.clone(), module.span.end)).collect();
+        for (id, mut module) in declarations {
+            let imports = module
+                .extends
+                .iter_mut()
+                .map(|dep| (dep, module.span.start))
+                .chain(module.instances.iter_mut().map(|i| (&mut i.module, i.span.start)));
+            let qualify = |dep: &mut String, at: usize| -> Result<(), String> {
+                let mut scope = id.as_str();
+                loop {
+                    let qualified = format!("{scope}!{dep}");
+                    if let Some(end) = ends.get(&qualified) {
+                        // An inner module only comes into scope after its declaration.
+                        // A later declaration cannot shadow an earlier file import.
+                        if *end > at {
+                            return Err(format!("{id} imports {dep} before its declaration"));
+                        }
+                        *dep = qualified;
+                        break;
+                    }
+                    let Some((parent, _)) = scope.rsplit_once('!') else { break };
+                    scope = parent;
+                }
+                Ok(())
+            };
+            for (dep, at) in imports {
+                qualify(dep, at)?;
+            }
+
+            // LET-local instances have a separate alias namespace but inherit
+            // the same module visibility as a top-level instance.
+            if src.contains("LET") && src.contains("INSTANCE") {
+                let mut deps = vec![];
+                for body in module
+                    .defs
+                    .iter_mut()
+                    .map(|d| &mut d.body)
+                    .chain(module.assumes.iter_mut().map(|a| &mut a.expr))
+                    .chain(
+                        module
+                            .instances
+                            .iter_mut()
+                            .flat_map(|i| i.substitutions.iter_mut().map(|(_, v)| v)),
+                    )
+                {
+                    *body = qualify_let_imports(body, &qualify, &mut deps)?;
+                }
+                if !deps.is_empty() {
+                    self.let_imports.insert(id.clone(), deps);
+                }
+            }
+            self.modules.insert(id, module);
+        }
+        Ok(root)
+    }
+
+    fn discover(&mut self, root: &str, dir: Option<&Path>) -> Result<(), String> {
+        let mut todo = vec![root.to_owned()];
+        let mut seen = HashSet::new();
+        while let Some(name) = todo.pop() {
+            if !seen.insert(name.clone()) {
                 continue;
             }
-            return Err(format!("cyclic import in {}: {kind} {name}", module.name));
-        }
-        if let Some(inline_m) = inline_mods.remove(name) {
-            load_module_deps(inline_m, dir, visited, ordered, inline_mods)?;
-        } else {
-            let sibling = dir.join(format!("{name}.tla"));
-            load_rec(&sibling, dir, visited, ordered, inline_mods)
-                .map_err(|e| format!("{}: {kind} {name}: {e}", module.name))?;
-            if !visited.contains(name) {
-                return Err(format!("{} does not declare module {name}", sibling.display()));
+            let module = self.get(&name)?;
+            let imports: Vec<_> = module
+                .extends
+                .iter()
+                .chain(module.instances.iter().map(|i| &i.module))
+                .chain(self.let_imports.get(&name).into_iter().flatten())
+                .cloned()
+                .collect();
+            for dep in imports {
+                if is_stdlib_module(&dep) {
+                    continue;
+                }
+                if !self.modules.contains_key(&dep) {
+                    let dir = dir.ok_or_else(|| format!("{name} imports missing module {dep}"))?;
+                    let external = dep.split_once('!').map_or(dep.as_str(), |(root, _)| root);
+                    self.read(&dir.join(format!("{external}.tla")), Some(external))
+                        .map_err(|e| format!("{name} imports {dep}: {e}"))?;
+                }
+                todo.push(dep);
             }
         }
+        Ok(())
     }
-    ordered.push(module);
-    Ok(())
-}
 
-fn load_rec(
-    path: &Path,
-    dir: &Path,
-    visited: &mut HashSet<String>,
-    ordered: &mut Vec<TlaModule>,
-    inline_mods: &mut HashMap<String, TlaModule>,
-) -> Result<(), String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut all_mods = parse_tla_all(&src)?;
-    let main_mod = all_mods.remove(0);
-    for m in all_mods {
-        inline_mods.entry(m.name.clone()).or_insert(m);
+    fn get(&self, name: &str) -> Result<&TlaModule, String> {
+        self.modules.get(name).ok_or_else(|| format!("missing module {name}"))
     }
-    load_module_deps(main_mod, dir, visited, ordered, inline_mods)
-}
 
-fn find_inline_module_in_dir(
-    mod_name: &str,
-    dir: &Path,
-) -> Option<(TlaModule, HashMap<String, TlaModule>)> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for ent in entries.flatten() {
-        let p = ent.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("tla") {
-            continue;
-        }
-        let Ok(src) = std::fs::read_to_string(&p) else { continue };
-        let Ok(mods) = parse_tla_all(&src) else { continue };
-        if let Some(pos) = mods.iter().position(|m| m.name == mod_name) {
-            let mut mods = mods;
-            let found = mods.remove(pos);
-            let rest: HashMap<String, TlaModule> =
-                mods.into_iter().map(|m| (m.name.clone(), m)).collect();
-            return Some((found, rest));
-        }
+    fn expanded(&self, root: &str) -> Result<TlaModule, String> {
+        let mut merged = merge_extended_modules(self.graph(root)?);
+        expand_aliased_instances_rec(&mut merged, self, &mut HashSet::new())?;
+        Ok(merged)
     }
-    None
+
+    fn graph(&self, root: &str) -> Result<Vec<TlaModule>, String> {
+        let mut ordered = Vec::new();
+        self.visit(root, &mut HashSet::new(), &mut HashSet::new(), &mut ordered)?;
+        Ok(ordered)
+    }
+
+    fn visit(
+        &self,
+        id: &str,
+        active: &mut HashSet<String>,
+        done: &mut HashSet<String>,
+        ordered: &mut Vec<TlaModule>,
+    ) -> Result<(), String> {
+        if done.contains(id) {
+            return Ok(());
+        }
+        if !active.insert(id.to_owned()) {
+            return Err(format!("cyclic module dependency on {id}"));
+        }
+        let module = self.get(id)?;
+        // Aliases and substitutions are expanded separately after merging ordinary imports.
+        let instances = module
+            .instances
+            .iter()
+            .filter(|i| i.alias.is_none() && i.substitutions.is_empty() && i.params.is_empty())
+            .map(|i| &i.module);
+        for name in module.extends.iter().chain(instances) {
+            if !is_stdlib_module(name) {
+                self.visit(name, active, done, ordered)?;
+            }
+        }
+        active.remove(id);
+        done.insert(id.to_owned());
+        ordered.push(module.clone());
+        Ok(())
+    }
 }
 
 /// Merge a dependency-ordered list of modules (e.g., `[Paxos, MCPaxos]`) into a single effective
@@ -437,41 +554,45 @@ fn strip_unexpanded_let_instances(module: &mut TlaModule) {
     }
 }
 
-fn load_instance_module(
-    inst_module: &str,
-    parent_name: &str,
-    dir: &Path,
-    visited: &mut HashSet<PathBuf>,
-) -> Result<TlaModule, String> {
-    if let Some(sub_path) = find_module_file(inst_module, dir) {
-        let sub_canon =
-            sub_path.canonicalize().map_err(|e| format!("{}: {e}", sub_path.display()))?;
-        if !visited.insert(sub_canon.clone()) {
-            return Err(format!("cyclic INSTANCE {inst_module}"));
+fn qualify_let_imports(
+    expr: &Expr,
+    qualify: &impl Fn(&mut String, usize) -> Result<(), String>,
+    deps: &mut Vec<String>,
+) -> Result<Expr, String> {
+    let mut result = Ok(());
+    let mut mapped =
+        map_expr_children_mut(expr, &mut |child| match qualify_let_imports(child, qualify, deps) {
+            Ok(value) => value,
+            Err(e) => {
+                result = Err(e);
+                child.clone()
+            }
+        });
+    result?;
+    if let ExprKind::Let { defs, .. } = &mut mapped.kind {
+        for def in defs {
+            if let Some(mut inst) = decode_let_instance(def) {
+                qualify(&mut inst.module, inst.span.start)?;
+                deps.push(inst.module.clone());
+                *def = encode_let_instance(inst);
+            }
         }
-        let sub_graph = load_module_graph(&sub_path)?;
-        if sub_graph.last().is_none_or(|m| m.name != inst_module) {
-            return Err(format!("{} does not declare module {inst_module}", sub_path.display()));
-        }
-        let mut m = merge_extended_modules(sub_graph);
-        expand_aliased_instances_rec(&mut m, sub_path.parent().unwrap_or(dir), visited)?;
-        visited.remove(&sub_canon);
-        Ok(m)
-    } else if let Some((found_mod, mut rest_inline)) = find_inline_module_in_dir(inst_module, dir) {
-        let marker = dir.join(format!("__inline__{inst_module}"));
-        if !visited.insert(marker.clone()) {
-            return Err(format!("cyclic INSTANCE {inst_module}"));
-        }
-        let mut v = HashSet::new();
-        let mut ord = Vec::new();
-        load_module_deps(found_mod, dir, &mut v, &mut ord, &mut rest_inline)?;
-        let mut m = merge_extended_modules(ord);
-        expand_aliased_instances_rec(&mut m, dir, visited)?;
-        visited.remove(&marker);
-        Ok(m)
-    } else {
-        Err(format!("{parent_name}: cannot resolve INSTANCE {inst_module}"))
     }
+    Ok(mapped)
+}
+
+fn load_instance_module(
+    name: &str,
+    loader: &ModuleLoader,
+    visited: &mut HashSet<String>,
+) -> Result<TlaModule, String> {
+    if !visited.insert(name.to_owned()) {
+        return Err(format!("cyclic INSTANCE {name}"));
+    }
+    let mut module = merge_extended_modules(loader.graph(name)?);
+    expand_aliased_instances_rec(&mut module, loader, visited)?;
+    visited.remove(name);
+    Ok(module)
 }
 
 struct ExpandedInstance {
@@ -643,12 +764,11 @@ fn collect_all_idents(expr: &Expr, out: &mut HashSet<String>) {
 #[allow(clippy::too_many_arguments)]
 fn expand_let_instances_in_expr(
     expr: &Expr,
-    parent_name: &str,
     parent_consts: &HashSet<String>,
     parent_vars: &HashSet<String>,
     parent_defs: &HashSet<String>,
-    dir: &Path,
-    visited: &mut HashSet<PathBuf>,
+    loader: &ModuleLoader,
+    visited: &mut HashSet<String>,
 ) -> Result<Expr, String> {
     if let ExprKind::Let { defs, body } = &expr.kind {
         let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
@@ -673,11 +793,10 @@ fn expand_let_instances_in_expr(
             };
             rew_body = expand_let_instances_in_expr(
                 &rew_body,
-                parent_name,
                 parent_consts,
                 parent_vars,
                 parent_defs,
-                dir,
+                loader,
                 visited,
             )?;
 
@@ -688,7 +807,7 @@ fn expand_let_instances_in_expr(
                 if is_stdlib_module(&inst.module) {
                     continue;
                 }
-                let sub = load_instance_module(&inst.module, parent_name, dir, visited)?;
+                let sub = load_instance_module(&inst.module, loader, visited)?;
                 let expanded = expand_single_instance(
                     &inst,
                     &sub,
@@ -719,11 +838,10 @@ fn expand_let_instances_in_expr(
         };
         new_body = expand_let_instances_in_expr(
             &new_body,
-            parent_name,
             parent_consts,
             parent_vars,
             parent_defs,
-            dir,
+            loader,
             visited,
         )?;
 
@@ -770,11 +888,10 @@ fn expand_let_instances_in_expr(
         }
         match expand_let_instances_in_expr(
             c,
-            parent_name,
             parent_consts,
             parent_vars,
             parent_defs,
-            dir,
+            loader,
             visited,
         ) {
             Ok(e) => e,
@@ -789,17 +906,19 @@ fn expand_let_instances_in_expr(
 
 /// Expand aliased `INSTANCE` declarations (e.g., `V == INSTANCE Voting`,
 /// `InChan == INSTANCE Channel WITH Data <- Message, chan <- in`) by loading the target module
-/// from `dir` (or sibling subdirectories under `dir.parent()`), substituting `WITH` bindings,
+/// from `dir`, substituting `WITH` bindings,
 /// prefixing its definitions as `{Alias}_{Op}`, and rewriting `Alias!Op` references.
 pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) -> Result<(), String> {
-    let mut visited = HashSet::new();
-    expand_aliased_instances_rec(merged, dir, &mut visited)
+    let mut loader = ModuleLoader::default();
+    loader.modules.insert(merged.name.clone(), merged.clone());
+    loader.discover(&merged.name, Some(dir))?;
+    expand_aliased_instances_rec(merged, &loader, &mut HashSet::new())
 }
 
 fn expand_aliased_instances_rec(
     merged: &mut TlaModule,
-    dir: &Path,
-    visited: &mut HashSet<PathBuf>,
+    loader: &ModuleLoader,
+    visited: &mut HashSet<String>,
 ) -> Result<(), String> {
     let instances = merged.instances.clone();
     let parent_consts: HashSet<String> = merged.constants.iter().map(|c| c.name.clone()).collect();
@@ -818,7 +937,7 @@ fn expand_aliased_instances_rec(
         if inst.alias.is_none() && inst.substitutions.is_empty() && inst.params.is_empty() {
             continue;
         }
-        let sub = load_instance_module(&inst.module, &merged.name, dir, visited)?;
+        let sub = load_instance_module(&inst.module, loader, visited)?;
         let expanded =
             expand_single_instance(inst, &sub, &parent_consts, &parent_vars, &parent_defs, false)?;
         alias_renames.extend(expanded.alias_renames);
@@ -854,27 +973,24 @@ fn expand_aliased_instances_rec(
     }
 
     // Expand `LET M == INSTANCE Mod [WITH ...] IN ...` bindings in defs and assumptions.
-    let parent_name = merged.name.clone();
     let all_parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
     for d in &mut merged.defs {
         d.body = expand_let_instances_in_expr(
             &d.body,
-            &parent_name,
             &parent_consts,
             &parent_vars,
             &all_parent_defs,
-            dir,
+            loader,
             visited,
         )?;
     }
     for a in &mut merged.assumes {
         a.expr = expand_let_instances_in_expr(
             &a.expr,
-            &parent_name,
             &parent_consts,
             &parent_vars,
             &all_parent_defs,
-            dir,
+            loader,
             visited,
         )?;
     }
@@ -2346,34 +2462,6 @@ pub(super) fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mu
         }
     };
     Expr::new(kind, sp)
-}
-
-fn find_module_file(mod_name: &str, dir: &Path) -> Option<PathBuf> {
-    let direct = dir.join(format!("{mod_name}.tla"));
-    if direct.exists() {
-        return Some(direct);
-    }
-    if let Some(parent) = dir.parent() {
-        let up = parent.join(format!("{mod_name}.tla"));
-        if up.exists() {
-            return Some(up);
-        }
-        if let Some(gp) = parent.parent() {
-            let up2 = gp.join(format!("{mod_name}.tla"));
-            if up2.exists() {
-                return Some(up2);
-            }
-        }
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for e in entries.flatten() {
-                let p = e.path().join(format!("{mod_name}.tla"));
-                if p.exists() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn rewrite_param_inst_internal(

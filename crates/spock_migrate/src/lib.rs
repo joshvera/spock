@@ -28,8 +28,7 @@ pub fn migrate_str(
     cfg_src: Option<&str>,
     opts: &MigrateOptions,
 ) -> Result<MigrateResult, String> {
-    let mut module = parse::parse_tla(tla_src)?;
-    parse::inline_higher_order_ops(&mut module);
+    let mut module = parse::resolve_source(tla_src)?;
     let cfg = match cfg_src {
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),
@@ -51,10 +50,7 @@ pub fn migrate_file(
     if tla_path.extension().and_then(|e| e.to_str()) == Some("qnt") {
         return quint::migrate_quint_file(tla_path, opts);
     }
-    let modules = parse::load_module_graph(tla_path)?;
-    let mut merged = parse::merge_extended_modules(modules);
-    let dir = tla_path.parent().unwrap_or_else(|| Path::new("."));
-    parse::expand_aliased_instances(&mut merged, dir)?;
+    let mut merged = parse::load_resolved_module(tla_path)?;
 
     let inferred_cfg = tla_path.with_extension("cfg");
     let cfg = if let Some(cp) = cfg_path {
