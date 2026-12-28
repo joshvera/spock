@@ -4,10 +4,31 @@
 
 use super::*;
 
+impl Scope {
+    pub(super) fn bind_let(&mut self, def: &OpDef, name: String) {
+        self.locals.insert(def.name.clone(), name);
+        let alias = if self.successor_aliases.is_empty() {
+            &def.body
+        } else {
+            &subst_expr(&def.body, &self.successor_aliases)
+        };
+        if expr_has_prime(alias) {
+            self.successor_aliases.insert(def.name.clone(), alias.clone());
+        }
+    }
+}
+
 impl Emitter<'_> {
     pub(super) fn explicit_enabled(&mut self, action: &Expr, scope: &Scope) -> String {
         let mut inner = scope.clone();
         inner.primed_locals.clear();
+        // A LET that refers to the outer n' is call-by-name. Its prior
+        // evaluation cannot supply n' to this independent witness search.
+        let action = if scope.successor_aliases.is_empty() {
+            action
+        } else {
+            &subst_expr(action, &scope.successor_aliases)
+        };
         inner.in_step_prop = false;
         let mut search = Search { emitter: self, remaining: 4096 };
         match search.visit(vec![action], &inner, 0) {

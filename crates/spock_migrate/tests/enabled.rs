@@ -99,3 +99,42 @@ fn enabled_subset_choices_and_bound_strings() {
     run(r"x' = {} /\ x' \subseteq {1}", Some(2));
     run(r#"x' = "a" /\ x' \in STRING"#, Some(2));
 }
+
+#[test]
+fn enabled_reevaluates_primed_let_aliases_in_its_own_successor() {
+    for optimize in [false, true] {
+        for (witness, expected) in [(r"x' = 7 /\ z = 7", true), (r"y' = 7 /\ z > 0", false)] {
+            let tla = format!(
+                r#"
+---- MODULE EnabledAlias ----
+EXTENDS Integers
+VARIABLES x,y
+D(arg) == LET k == arg IN LET z == k IN z >= 0 /\ ENABLED ({witness}) /\ z = 1
+Init == x = 0 /\ y = 0
+Next == x < 1 /\ x' = x + 1 /\ D(x') /\ y' = x
+====
+"#
+            );
+            let m = migrate_str(
+                &tla,
+                Some("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            if expected {
+                assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+                let p = spock_types::load("enabled.spock", &m.code, None).unwrap();
+                let r = check(&p, &Options::exact());
+                assert_eq!(r.outcome, Outcome::Ok, "{}", m.code);
+                assert_eq!(r.distinct, 2, "{}", m.code);
+            } else {
+                assert!(
+                    m.typecheck_errors.iter().any(|e| e.contains("read of x' before assignment")),
+                    "{:?}\n{}",
+                    m.typecheck_errors,
+                    m.code
+                );
+            }
+        }
+    }
+}

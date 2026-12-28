@@ -108,6 +108,8 @@ struct Scope {
     local_tys: HashMap<String, Ty>,
     /// Substitutions for primed variables that were bound via `let x_next = ...;` (topo-sort).
     primed_locals: HashMap<String, String>,
+    /// Primed LET aliases must be re-evaluated against the successor of ENABLED.
+    successor_aliases: HashMap<String, Expr>,
     /// Temporally-quantified variables (`exists_var` / `forall_var`) in scope:
     /// TLA+ name -> Spock local name. Inside step predicates (`in_step_prop`), `x'` -> `after(sp)`.
     temporal_vars: HashMap<String, String>,
@@ -146,6 +148,7 @@ impl Scope {
             locals: HashMap::new(),
             local_tys: HashMap::new(),
             primed_locals: HashMap::new(),
+            successor_aliases: HashMap::new(),
             temporal_vars: HashMap::new(),
             suffix_guard: None,
             at_expr: None,
@@ -3338,7 +3341,7 @@ impl<'a> Emitter<'a> {
                         if let Some(lt) = em.guess_expr_ty(&ld.body, &inner) {
                             inner.local_tys.insert(ld.name.clone(), lt);
                         }
-                        inner.locals.insert(ld.name.clone(), sp.clone());
+                        inner.bind_let(ld, sp.clone());
                         let next =
                             build_lazy_let(em, rest, still, rem_body, &inner, require_change);
                         format!("{{ let {sp} = {val}; {next} }}")
@@ -4315,7 +4318,7 @@ impl<'a> Emitter<'a> {
                 if let Some(lt) = self.guess_expr_ty(&ld.body, &inner) {
                     inner.local_tys.insert(ld.name.clone(), lt);
                 }
-                inner.locals.insert(ld.name.clone(), sp.clone());
+                inner.bind_let(ld, sp.clone());
                 stmts.push(format!("let {sp} = {val};"));
             }
             for (g, _) in pending_guards {
@@ -4729,7 +4732,7 @@ impl<'a> Emitter<'a> {
                                 if let Some(lt) = self.guess_expr_ty(&ld.body, &if_scope) {
                                     if_scope.local_tys.insert(ld.name.clone(), lt);
                                 }
-                                if_scope.locals.insert(ld.name.clone(), sp_n.clone());
+                                if_scope.bind_let(ld, sp_n.clone());
                                 stmts.push(format!("let {sp_n} = {lval};"));
                             }
                             expanded_rest.extend(lconjs.into_iter().cloned());
@@ -4961,7 +4964,7 @@ impl<'a> Emitter<'a> {
                 if let Some(lt) = self.guess_expr_ty(&ld.body, &inner) {
                     inner.local_tys.insert(ld.name.clone(), lt);
                 }
-                inner.locals.insert(ld.name.clone(), sp.clone());
+                inner.bind_let(ld, sp.clone());
                 stmts.push(format!("let {sp} = {val};"));
             }
             for (g, _) in pending_guards {
@@ -6135,7 +6138,7 @@ impl<'a> Emitter<'a> {
                         if let Some(lt) = self.guess_expr_ty(&ld.body, &inner) {
                             inner.local_tys.insert(ld.name.clone(), lt);
                         }
-                        inner.locals.insert(ld.name.clone(), sp.clone());
+                        inner.bind_let(ld, sp.clone());
                         stmts.push(format!("let {sp} = {val};"));
                     }
                 }
