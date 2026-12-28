@@ -195,6 +195,19 @@ fn int_literals_do_not_hide_missing_witnesses_or_eager_errors() {
 }
 
 #[test]
+fn an_unused_action_binder_cannot_hide_a_failing_int_literal() {
+    let src = int_model("true").replace(
+        "Self { ..self, k: self.k + 1 }",
+        "any x in { 10 / (self.b + 2) } { Self { ..self, k: self.k + 1 } }",
+    );
+    compare(&src, None);
+    let via_fn = src.replace("any x in { 10 / (self.b + 2) }", "any x in self.values()").replace(
+        "action next(self)",
+        "fn values(self) -> Set<Int> { { 10 / (self.b + 2) } } action next(self)",
+    );
+    compare(&via_fn, None);
+}
+#[test]
 fn largest_sorted_literal_and_the_next_size_use_the_expected_backends() {
     let source = int_model("{ 7, self.b, self.a, self.a, -2, -4, 1, 0 }.len() == 6");
     compare(&source, Some(3));

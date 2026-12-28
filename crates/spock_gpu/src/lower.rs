@@ -1961,40 +1961,6 @@ impl<'a> LowerCtx<'a> {
                             "OneOf over unbounded runtime range is not supported on GPU",
                         ));
                     }
-                    // Special case: `any x in {e0, e1, ...}` (runtime set literal, e.g. `Set<Int>`):
-                    // expand one branch per element with exact deduplication guards `item_j != item_k`
-                    // (`k < j`) so generated successor counts match `spock_engine` 1:1!
-                    if let ExprKind::Set(items) = &set_expr.kind {
-                        let Type::Set(elem_ty) = self.program.ty(set_expr.ty) else {
-                            return Err(Ineligible::new("Set literal without Set type"));
-                        };
-                        let mut lowered_items = Vec::with_capacity(items.len());
-                        for it in items {
-                            lowered_items.push(self.lower_expr(it, env, 0)?);
-                        }
-                        for (j, item_sym) in lowered_items.iter().enumerate() {
-                            let saved = guards.len();
-                            let mut dup = false;
-                            for prev in &lowered_items[..j] {
-                                if let (Sym::Const(a), Sym::Const(b)) = (item_sym, prev) {
-                                    if a == b {
-                                        dup = true;
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                let eq = self.lower_eq(item_sym, prev, *elem_ty)?;
-                                guards.push(PreStep::Guard(PExpr::Not(Box::new(eq))));
-                            }
-                            if !dup {
-                                let mut env2 = env.to_vec();
-                                env2[local.index()] = Some(Rc::new(item_sym.clone()));
-                                self.lower_step(then, &env2, action_name, guards, out)?;
-                            }
-                            guards.truncate(saved);
-                        }
-                        return Ok(());
-                    }
                     // Special case: `any s in subsets(base_set)` for small finite sets (`<= 6` elems).
                     if let ExprKind::Builtin(Builtin::Subsets, args) = &set_expr.kind {
                         let base_sym = self.lower_expr(&args[0], env, 0)?;
@@ -2053,7 +2019,20 @@ impl<'a> LowerCtx<'a> {
                             }
                         }
                     }
-                    let s = self.lower_expr(set_expr, env, 0)?;
+                    // Handle a literal directly, including Set<Int> with no
+                    // finite domain. Functions may return the same symbolic form.
+                    let s = if let ExprKind::Set(items) = &set_expr.kind {
+                        let Type::Set(elem_ty) = self.program.ty(set_expr.ty) else {
+                            return Err(Ineligible::new("Set literal without Set type"));
+                        };
+                        let elems = items
+                            .iter()
+                            .map(|e| self.lower_expr(e, env, 0))
+                            .collect::<Result<_, _>>()?;
+                        Sym::SetElems { elem_ty: *elem_ty, elems, ir_ty: set_expr.ty }
+                    } else {
+                        self.lower_expr(set_expr, env, 0)?
+                    };
                     match s {
                         Sym::Const(Value::Set(vals)) => {
                             debug_assert!(
@@ -2080,22 +2059,51 @@ impl<'a> LowerCtx<'a> {
                             if elems.is_empty() {
                                 emit_dead_end_if_fallible(guards, action_name, out);
                             }
-                            for (ei, elem) in elems.iter().enumerate() {
-                                // Deduplicate runtime elements so `generated` count matches
-                                // `spock_engine` exactly when two expressions evaluate equal.
-                                let mut pushed = 0usize;
-                                for prev in &elems[..ei] {
-                                    let eq = self.lower_eq(elem, prev, elem_ty)?;
-                                    guards.push(PreStep::Guard(PExpr::Not(Box::new(eq))));
-                                    pushed += 1;
-                                }
-                                let mut env2 = env.to_vec();
-                                env2[local.index()] = Some(Rc::new(elem.clone()));
-                                self.lower_step(then, &env2, action_name, guards, out)?;
-                                for _ in 0..pushed {
-                                    guards.pop();
-                                }
+                            // Evaluate the whole set before branching, even
+                            // if the action ignores its only member.
+                            let before = guards.len();
+                            let mut lowered_items = Vec::with_capacity(elems.len());
+                            for elem in elems {
+                                let item = match elem {
+                                    Sym::Expr(val, ty) if can_fail(&val) => {
+                                        let var = self.alloc_var();
+                                        guards.push(PreStep::Let { var, val });
+                                        Sym::Expr(PExpr::Var(var), ty)
+                                    }
+                                    other => {
+                                        guards.extend(
+                                            self.error_checks(&other)
+                                                .into_iter()
+                                                .map(PreStep::Guard),
+                                        );
+                                        other
+                                    }
+                                };
+                                lowered_items.push(item);
                             }
+                            // Emit exactly one successor per distinct member.
+                            for (j, item_sym) in lowered_items.iter().enumerate() {
+                                let saved = guards.len();
+                                let mut dup = false;
+                                for prev in &lowered_items[..j] {
+                                    if let (Sym::Const(a), Sym::Const(b)) = (item_sym, prev) {
+                                        if a == b {
+                                            dup = true;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    let eq = self.lower_eq(item_sym, prev, elem_ty)?;
+                                    guards.push(PreStep::Guard(PExpr::Not(Box::new(eq))));
+                                }
+                                if !dup {
+                                    let mut env2 = env.to_vec();
+                                    env2[local.index()] = Some(Rc::new(item_sym.clone()));
+                                    self.lower_step(then, &env2, action_name, guards, out)?;
+                                }
+                                guards.truncate(saved);
+                            }
+                            guards.truncate(before);
                             Ok(())
                         }
                         other => {
