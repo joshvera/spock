@@ -4700,7 +4700,7 @@ impl<'a> Emitter<'a> {
             }
             let mut stmts = Vec::new();
             let mut inner = scope.clone();
-            let (eager_defs, lazy_map) = self.action_let_bindings(&all_defs, cur_body);
+            let (eager_defs, lazy_map) = self.action_let_bindings(&all_defs);
             if !lazy_map.is_empty() {
                 for (g, refs) in &mut pending_guards {
                     *g = subst_expr(g, &lazy_map);
@@ -5795,7 +5795,7 @@ impl<'a> Emitter<'a> {
                 defs.extend(more);
                 cur_body = *body;
             }
-            let (zero_arg_defs, lazy) = self.action_let_bindings(&defs, &cur_body);
+            let (zero_arg_defs, lazy) = self.action_let_bindings(&defs);
             let body = if lazy.is_empty() { cur_body } else { subst_expr(&cur_body, &lazy) };
             let mut hoisted = Vec::new();
             let mut rest = Vec::new();
@@ -13716,25 +13716,21 @@ impl<'a> Emitter<'a> {
         out.push_str("}\n");
     }
 
-    /// An action LET is lazy even as a conjunct among sibling assignments.
-    /// Keep CHOOSE behind the IF or CASE that demands it, including aliases.
+    /// A CHOOSE may have no witness. Substitute it and dependent definitions
+    /// at their use sites, before lifting guards or combining sibling actions.
+    /// A sibling conjunct is outside the LET and must not be rewritten.
     fn action_let_bindings<'d>(
         &self,
         defs: &'d [OpDef],
-        body: &Expr,
     ) -> (Vec<&'d OpDef>, HashMap<String, Expr>) {
-        let conditional = expr_contains_if(body);
-        let mut lazy = HashMap::new();
         let mut eager = Vec::new();
+        let mut lazy = HashMap::new();
         for def in defs.iter().filter(|d| d.params.is_empty()) {
             let mut refs = HashSet::new();
             free_idents(&def.body, &mut refs);
-            if conditional
-                && (self.expr_may_choose(&def.body, 0)
-                    || refs.iter().any(|id| lazy.contains_key(id)))
+            if refs.iter().any(|name| lazy.contains_key(name)) || self.expr_may_choose(&def.body, 0)
             {
-                let rhs = subst_expr(&def.body, &lazy);
-                lazy.insert(def.name.clone(), rhs);
+                lazy.insert(def.name.clone(), subst_expr(&def.body, &lazy));
             } else {
                 eager.push(def);
             }
@@ -13746,6 +13742,7 @@ impl<'a> Emitter<'a> {
         if depth > 4 {
             return false;
         }
+        let nested = |e: &Expr| self.expr_may_choose(e, depth);
         match &expr.kind {
             ExprKind::Choose { .. } => true,
             ExprKind::Ident(n) => self
@@ -13760,32 +13757,58 @@ impl<'a> Emitter<'a> {
                         .is_some_and(|d| self.expr_may_choose(&d.body, depth + 1)),
                     _ => self.expr_may_choose(callee, depth + 1),
                 };
-                in_callee || args.iter().any(|a| self.expr_may_choose(a, depth))
+                in_callee || args.iter().any(nested)
             }
-            ExprKind::Prefix(_, e) | ExprKind::Postfix(_, e) | ExprKind::FieldAccess(e, _) => {
-                self.expr_may_choose(e, depth)
+            ExprKind::Prefix(_, e)
+            | ExprKind::Postfix(_, e)
+            | ExprKind::FieldAccess(e, _)
+            | ExprKind::ModuleRef { op: e, .. }
+            | ExprKind::UnboundedQuant { body: e, .. }
+            | ExprKind::TemporalQuant { body: e, .. }
+            | ExprKind::Lambda { body: e, .. } => nested(e),
+            ExprKind::Infix(_, a, b)
+            | ExprKind::FuncSet { domain: a, codomain: b }
+            | ExprKind::Fairness { vars: a, action: b, .. }
+            | ExprKind::Stutter { action: a, vars: b, .. } => nested(a) || nested(b),
+            ExprKind::Case { arms, other } => {
+                arms.iter().any(|(g, v)| nested(g) || nested(v))
+                    || other.as_deref().is_some_and(nested)
             }
-            ExprKind::Infix(_, a, b) => {
-                self.expr_may_choose(a, depth) || self.expr_may_choose(b, depth)
+            ExprKind::Quant { bounds, body, .. }
+            | ExprKind::SetMap { bounds, expr: body }
+            | ExprKind::FuncLit { bounds, body } => {
+                bounds.iter().any(|b| nested(&b.domain)) || nested(body)
+            }
+            ExprKind::SetFilter { bound, filter } => nested(&bound.domain) || nested(filter),
+            ExprKind::RecordLit(fields) | ExprKind::RecordSet(fields) => {
+                fields.iter().any(|(_, v)| nested(v))
+            }
+            ExprKind::Except { base, updates } => {
+                nested(base)
+                    || updates.iter().any(|u| {
+                        u.path.iter().any(
+                            |step| matches!(step, ExceptStep::Index(ix) if ix.iter().any(nested)),
+                        ) || nested(&u.value)
+                    })
             }
             ExprKind::If { cond, then_br, else_br } => {
-                self.expr_may_choose(cond, depth)
-                    || self.expr_may_choose(then_br, depth)
-                    || self.expr_may_choose(else_br, depth)
+                nested(cond) || nested(then_br) || nested(else_br)
             }
-            ExprKind::Let { defs, body } => {
-                defs.iter().any(|d| self.expr_may_choose(&d.body, depth))
-                    || self.expr_may_choose(body, depth)
-            }
-            ExprKind::FuncApply { base, args } => {
-                self.expr_may_choose(base, depth)
-                    || args.iter().any(|a| self.expr_may_choose(a, depth))
-            }
+            ExprKind::Let { defs, body } => defs.iter().any(|d| nested(&d.body)) || nested(body),
+            ExprKind::FuncApply { base, args } => nested(base) || args.iter().any(nested),
             ExprKind::TupleLit(xs)
             | ExprKind::SetLit(xs)
             | ExprKind::ConjList(xs)
-            | ExprKind::DisjList(xs) => xs.iter().any(|x| self.expr_may_choose(x, depth)),
-            _ => false,
+            | ExprKind::DisjList(xs) => xs.iter().any(nested),
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Str(_)
+            | ExprKind::NatSet
+            | ExprKind::IntSet
+            | ExprKind::BoolSet
+            | ExprKind::StrSet
+            | ExprKind::PrevFuncVal
+            | ExprKind::Unsupported(_) => false,
         }
     }
 
