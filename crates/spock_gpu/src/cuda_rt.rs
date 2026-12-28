@@ -732,7 +732,7 @@ const PTX_FOOTER: &str = "\n// spock-ptx-v3 ";
 
 fn prune_ptx_cache(dir: &Path, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<_> = entries
+    let candidates: Vec<_> = entries
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let name = entry.file_name();
@@ -740,6 +740,16 @@ fn prune_ptx_cache(dir: &Path, keep: usize) {
             if key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return None;
             }
+            Some(entry)
+        })
+        .collect();
+    // The common not-yet-full cache needs no per-file metadata or PTX I/O.
+    if candidates.len() <= keep {
+        return;
+    }
+    let mut files: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|entry| {
             let meta = entry.metadata().ok()?;
             if !meta.is_file() {
                 return None;
