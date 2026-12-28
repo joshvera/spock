@@ -715,6 +715,11 @@ impl StatePacker {
             }
         }
         let bit_words = bit.div_ceil(64);
+        // pack_runs starts in the last initialized word. When direct fields
+        // fill it exactly, initialize the first code word with zero instead.
+        if cur_shift == 64 && bit_words > words.len() {
+            words.push(WordPlan::default());
+        }
         let packed_words = bit_words + raw_slots.len();
         if packed_words + 2 > vars || packed_words * 4 > vars * 3 {
             return None;
@@ -1047,6 +1052,54 @@ mod tests {
             seen.push((state, packed));
         }
         (packer, coded)
+    }
+
+    #[test]
+    fn range_codes_after_direct_slots_roundtrip_across_word_boundaries() {
+        for n in [62, 63, 64, 127] {
+            let mut fields: String = (0..n).map(|i| format!("b{i}: Bool, ")).collect();
+            fields.push_str("counter: 0..=N");
+            let (_, coded) = roundtrip("", &fields, 1, |_, _| {
+                [0, 1, 5, 6]
+                    .into_iter()
+                    .map(|i| {
+                        let mut state = vec![Word::FALSE; n];
+                        state.push(Word::int(i));
+                        state
+                    })
+                    .collect()
+            });
+            assert_eq!(coded, [true, true, true, false], "{n} direct slots");
+        }
+    }
+
+    #[test]
+    fn a_range_update_after_a_full_word_reaches_the_violating_state() {
+        // The interned marker and 63 booleans fill one word. If the code
+        // for 2 is ORed into that word, it aliases the already true b0.
+        let fields: String = (0..63).map(|i| format!("b{i}: Bool, ")).collect();
+        let init: String = (0..63).map(|i| format!("b{i}: {}, ", i == 0)).collect();
+        let src = format!(
+            "const N: Int;
+             struct State {{ {fields} counter: 0..=N }}
+             impl State {{
+                 action init() -> State {{ State {{ {init} counter: 0 }} }}
+                 action next(self) -> State {{ Self {{ ..self, counter: 2 }} }}
+                 fn safe(self) -> Bool {{ self.counter != 2 }}
+             }}
+             model m {{ const N = 5; init = State::init; next = State::next;
+                        invariants = [State::safe]; }}"
+        );
+        let program = spock_types::load("boundary.spock", &src, None)
+            .unwrap_or_else(|d| panic!("{}", d.render("boundary.spock", &src)));
+        let report =
+            crate::check(&program, &crate::Options { workers: 1, ..crate::Options::exact() });
+        assert!(
+            matches!(&report.outcome, crate::Outcome::InvariantViolated { name, trace }
+            if name == "State::safe" && trace.len() == 2),
+            "{report:?}"
+        );
+        assert_eq!((report.distinct, report.generated), (2, 2));
     }
 
     #[test]
