@@ -10174,23 +10174,27 @@ impl<'a> Emitter<'a> {
                     if self.known_empty_set(&args[0]) == Some(true) {
                         return "0".into();
                     }
-                    if matches!(
-                        self.guess_expr_ty(&args[0], scope),
-                        Some(Ty::Map(_, _) | Ty::Seq(_) | Ty::Tuple(_) | Ty::Str)
-                    ) || matches!(
-                        args[0].kind,
-                        ExprKind::FuncLit { .. }
-                            | ExprKind::Str(_)
-                            | ExprKind::TupleLit(_)
-                            | ExprKind::Infix(
-                                InfixOp::MapTo | InfixOp::FuncOverride | InfixOp::Concat,
-                                _,
-                                _
-                            )
-                    ) {
+                    let ty = self.guess_expr_ty(&args[0], scope);
+                    if matches!(ty, Some(Ty::Map(_, _) | Ty::Seq(_) | Ty::Tuple(_) | Ty::Str))
+                        || matches!(
+                            args[0].kind,
+                            ExprKind::FuncLit { .. }
+                                | ExprKind::Str(_)
+                                | ExprKind::TupleLit(_)
+                                | ExprKind::Infix(
+                                    InfixOp::MapTo | InfixOp::FuncOverride | InfixOp::Concat,
+                                    _,
+                                    _
+                                )
+                        )
+                    {
                         return self.unresolved_expr("Cardinality requires a set".into());
                     }
                     let s = self.emit_expr(&args[0], scope, None);
+                    // Constrain unknown operands to sets, even through LET aliases.
+                    if !matches!(ty, Some(Ty::Set(_))) {
+                        return format!("({} | {{}}).len()", wrap_recv(&s, &args[0]));
+                    }
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
                 "RandomElement" if args.len() == 1 => {
@@ -10517,6 +10521,13 @@ impl<'a> Emitter<'a> {
                         );
                     }
                     let s = self.emit_sequence_operand(&args[0], scope);
+                    // Maps also have .len(). For an unresolved operand, require
+                    // sequence concatenation to typecheck before counting.
+                    if !matches!(ty, Some(Ty::Seq(_) | Ty::Tuple(_) | Ty::Str))
+                        && !matches!(args[0].kind, ExprKind::TupleLit(_) | ExprKind::Str(_))
+                    {
+                        return format!("({} ++ []).len()", wrap_recv(&s, &args[0]));
+                    }
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
                 "Head" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
@@ -12339,7 +12350,11 @@ impl<'a> Emitter<'a> {
                 .is_some_and(|d| d.params.is_empty() && self.expr_may_choose(&d.body, depth + 1)),
             ExprKind::Apply { callee, args } => {
                 let in_callee = match &callee.kind {
-                    ExprKind::Ident(n) if n == "Assert" && !self.defs.contains_key("Assert") => {
+                    // Len on a map lowers to a possibly failing domain choice.
+                    ExprKind::Ident(n)
+                        if matches!(n.as_str(), "Assert" | "Len")
+                            && !self.defs.contains_key(n.as_str()) =>
+                    {
                         true
                     }
                     ExprKind::Ident(n) => self
