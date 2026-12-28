@@ -186,6 +186,8 @@ pub struct TypeItem {
     pub name: Ident,
     pub type_params: Vec<Ident>,
     pub def: TypeDef,
+    /// A refinement on a type alias, checked on each direct state field of this type.
+    pub where_clause: Option<Expr>,
     pub span: Span,
 }
 
@@ -220,6 +222,8 @@ pub struct StructItem {
     pub name: Ident,
     pub type_params: Vec<Ident>,
     pub fields: Vec<FieldDecl>,
+    /// A cross-field predicate following the closing brace.
+    pub where_clause: Option<Expr>,
     pub span: Span,
 }
 
@@ -227,6 +231,8 @@ pub struct StructItem {
 pub struct FieldDecl {
     pub name: Ident,
     pub ty: TypeExpr,
+    /// A predicate on this field, only for struct declarations.
+    pub where_clause: Option<Expr>,
     pub span: Span,
 }
 

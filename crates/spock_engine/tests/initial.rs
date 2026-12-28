@@ -93,3 +93,104 @@ fn states_emitted_outside_any_choice_are_found_once_each() {
     // 1, 2, 1 again, then 3: three distinct states, four generated.
     assert_eq!((report.distinct, report.generated), (3, 4));
 }
+
+#[test]
+fn an_interrupted_initial_choice_exhausts_the_generated_state_budget() {
+    let source = "struct State { x: Int }
+        impl State {
+            action init() -> State {
+                let x = one_of(0..10);
+                State { x }
+            }
+            action next(self) -> State { require false; self }
+            fn small(self) -> Bool { self.x < 9 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::small];
+            deadlock = false;
+        }";
+    let program = load(source, "m");
+    for backend in [spock_engine::Backend::Vm, spock_engine::Backend::MachineCode] {
+        for workers in [1, 4] {
+            let mut options = spock_engine::Options { workers, ..spock_engine::Options::exact() };
+            let full = spock_engine::check_on(&program, &options, backend);
+            assert!(matches!(full.outcome, Outcome::InvariantViolated { .. }));
+            options.max_generated = Some(2);
+            let report = spock_engine::check_on(&program, &options, backend);
+            assert!(
+                matches!(&report.outcome, Outcome::Error { message, .. } if message.contains("generated states")),
+                "{report:?}"
+            );
+            assert_eq!(report.distinct, report.generated);
+            assert!(report.generated > 2);
+            if workers == 1 {
+                assert_eq!(report.generated, 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn excluded_initial_states_also_spend_the_generation_budget() {
+    let program = load(
+        "struct State { x: Int }
+        impl State {
+            action init() -> State { let x = one_of(0..10); State { x } }
+            action next(self) -> State { self }
+            fn never(self) -> Bool { false }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            constraints = [State::never];
+        }",
+        "m",
+    );
+    let options = spock_engine::Options {
+        workers: 1,
+        max_generated: Some(2),
+        ..spock_engine::Options::exact()
+    };
+    let report = spock_engine::check(&program, &options);
+    assert!(
+        matches!(&report.outcome, Outcome::Error { message, .. } if message.contains("generated states")),
+        "{report:?}"
+    );
+    assert_eq!((report.distinct, report.generated), (0, 3));
+}
+
+#[test]
+fn timed_out_search_never_passes_an_incomplete_graph() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { State { x: self.x + 1 } }
+            fn live() -> Temporal { eventually(fn (s: State) { s.x < 0 }) }
+        }
+        model m { init = State::init; next = State::next; properties = [State::live]; }
+    "#;
+    for (from, to) in [
+        ("x: self.x + 1", "x: self.x + 1"),
+        ("State { x: 0 }", "any i in 0..1000000000 { State { x: 0 } }"),
+        ("State { x: self.x + 1 }", "any i in 0..1000000000 { State { x: self.x } }"),
+    ] {
+        let p = spock_types::load("time.spock", &src.replace(from, to), None).unwrap();
+        for workers in [1, 4] {
+            let options = spock_engine::Options {
+                workers,
+                max_duration: Some(std::time::Duration::from_millis(50)),
+                max_distinct: Some(1_000_000),
+                ..spock_engine::Options::exact()
+            };
+            let report = spock_engine::check_on(&p, &options, spock_engine::Backend::Vm);
+            assert!(
+                matches!(&report.outcome,Outcome::Error{message,..} if message.contains("time limit")),
+                "{report:?}"
+            );
+            assert_eq!(report.unchecked, ["State::live"]);
+        }
+    }
+}

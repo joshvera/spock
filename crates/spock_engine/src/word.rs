@@ -173,6 +173,14 @@ impl Word {
         Word::ctor(ty, idx)
     }
 
+    /// Order by constructor, then by its payload, as in `order::cmp`.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn small_ctor1_order_key(self) -> u64 {
+        debug_assert_eq!(self.tag(), Tag::SmallCtor1);
+        self.small_ctor1_order()
+    }
+
     /// Extracts the payload `Word` of a `Tag::SmallCtor1` value.
     #[inline(always)]
     pub const fn small_ctor1_payload(self) -> Word {

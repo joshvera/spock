@@ -20,6 +20,15 @@ export interface CheckOptions {
   text?: boolean;
 }
 
+/** Shared options for selecting a model and formatting an inductive proof. */
+export type ProveOptions = Pick<CheckOptions, "path" | "model" | "files" | "text">;
+
+export interface SymbolicOptions extends ProveOptions {
+  symbolic: true;
+  /** Maximum transitions. Defaults to 10. Zero checks just the initial states. */
+  depth?: number;
+}
+
 export interface TraceOptions {
   /** The spec's path in the report: `spec.spock` unless given. */
   path?: string;
@@ -50,7 +59,10 @@ export type Report = Record<string, unknown> & { seconds: number; text?: string 
  * One that ran out of the JavaScript engine's stack, or of the 2 GiB of memory the module can
  * use, is a `RangeError` that says so, with the error it came from as its `cause`.
  */
-export function check(source: string, options?: CheckOptions): Report;
+export function check(source: string, options?: CheckOptions | SymbolicOptions): Report;
+
+/** Inductive safety proof with vacuity checking. Inspect `outcome.kind` and `unchecked`. */
+export function prove(source: string, options?: ProveOptions): Report;
 
 /**
  * Checks `trace`, JSON lines as `spock trace` reads them, against a model of `source`. Throws as

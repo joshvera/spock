@@ -8,12 +8,12 @@ mod lower;
 pub(crate) mod product;
 pub(crate) use lower::Properties;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct NodeId(pub(crate) usize);
 
 /// A pure-past formula DAG in dependency order. Leaves are state predicates,
 /// not action predicates or future formulas; lowering must reject those.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Node<A> {
     Atom(A),
     Not(NodeId),
@@ -66,15 +66,34 @@ pub(crate) enum UserStep {
 /// An opaque product-state component, comparable/hashable within one plan.
 /// Includes visible root labels and just the values needed by future steps.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct MonitorBits(Box<[u64]>);
+pub(crate) enum MonitorBits {
+    // Most plans fit in one word. Keep it in the history key itself
+    // instead of allocating a second object for every discovered pair.
+    Single(u64),
+    Multiple(Box<[u64]>),
+}
 
 impl MonitorBits {
+    fn words(&self) -> &[u64] {
+        match self {
+            Self::Single(word) => std::slice::from_ref(word),
+            Self::Multiple(words) => words,
+        }
+    }
+
+    fn words_mut(&mut self) -> &mut [u64] {
+        match self {
+            Self::Single(word) => std::slice::from_mut(word),
+            Self::Multiple(words) => words,
+        }
+    }
+
     fn get(&self, index: usize) -> bool {
-        self.0[index / 64] & (1 << (index % 64)) != 0
+        self.words()[index / 64] & (1 << (index % 64)) != 0
     }
 
     fn set(&mut self, index: usize) {
-        self.0[index / 64] |= 1 << (index % 64);
+        self.words_mut()[index / 64] |= 1 << (index % 64);
     }
 }
 
@@ -127,27 +146,37 @@ impl<A> MonitorPlan<A> {
         Ok(Self { nodes, slots, roots, bit_count })
     }
 
+    fn empty_bits(&self) -> MonitorBits {
+        match self.bit_count.div_ceil(64) {
+            1 => MonitorBits::Single(0),
+            n => MonitorBits::Multiple(vec![0; n].into_boxed_slice()),
+        }
+    }
+
     /// Observe index zero. `atom` evaluates leaves on this index's user state.
     /// Evaluation is eager, including operands whose values may be needed at
     /// later indices. A fallible leaf aborts rather than supplying a truth value.
-    pub(crate) fn initialize<E>(
-        &self,
-        atom: impl FnMut(&A) -> Result<bool, E>,
-    ) -> Result<MonitorBits, E> {
-        self.observe(None, atom)
+    #[cfg(test)]
+    fn initialize<E>(&self, atom: impl FnMut(&A) -> Result<bool, E>) -> Result<MonitorBits, E> {
+        let mut bits = self.empty_bits();
+        self.observe(None, atom, &mut Vec::new(), &mut bits)?;
+        Ok(bits)
     }
 
     /// Observe the next index. `previous` must come from this plan. Even a
     /// stutter must be supplied: `previously` can change its output on one,
     /// including when it occurs under another past operator.
-    pub(crate) fn advance<E>(
+    #[cfg(test)]
+    fn advance<E>(
         &self,
         previous: &MonitorBits,
         step: UserStep,
         atom: impl FnMut(&A) -> Result<bool, E>,
     ) -> Result<MonitorBits, E> {
-        assert_eq!(previous.0.len(), self.bit_count.div_ceil(64));
-        self.observe(Some((previous, step)), atom)
+        assert_eq!(previous.words().len(), self.bit_count.div_ceil(64));
+        let mut bits = self.empty_bits();
+        self.observe(Some((previous, step)), atom, &mut Vec::new(), &mut bits)?;
+        Ok(bits)
     }
 
     /// Read a designated root by its position in the plan's `roots` list.
@@ -160,9 +189,11 @@ impl<A> MonitorPlan<A> {
         &self,
         previous: Option<(&MonitorBits, UserStep)>,
         mut atom: impl FnMut(&A) -> Result<bool, E>,
-    ) -> Result<MonitorBits, E> {
-        let mut now: Vec<bool> = Vec::with_capacity(self.nodes.len());
-        let mut bits = MonitorBits(vec![0; self.bit_count.div_ceil(64)].into_boxed_slice());
+        now: &mut Vec<bool>,
+        bits: &mut MonitorBits,
+    ) -> Result<(), E> {
+        now.clear();
+        bits.words_mut().fill(0);
         let prior = |bits: &MonitorBits, node: NodeId| {
             let slot = self.slots[node.0].expect("`new` retains every node a past operator reads");
             bits.get(slot)
@@ -196,7 +227,7 @@ impl<A> MonitorPlan<A> {
                 bits.set(slot);
             }
         }
-        Ok(bits)
+        Ok(())
     }
 }
 

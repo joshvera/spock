@@ -156,8 +156,22 @@ fn walk_items(file: &ast::File, spans: &mut HashSet<(u32, u32)>) {
                 if let ast::TypeDef::Alias(target) = &ty.def {
                     walk_type(target, spans);
                 }
+                if let Some(clause) = &ty.where_clause {
+                    walk_expr(clause, spans);
+                }
             }
-            Item::Struct(_) | Item::Trait(_) => {}
+            Item::Struct(s) => {
+                for field in &s.fields {
+                    note(spans, field.name.span);
+                    if let Some(clause) = &field.where_clause {
+                        walk_expr(clause, spans);
+                    }
+                }
+                if let Some(clause) = &s.where_clause {
+                    walk_expr(clause, spans);
+                }
+            }
+            Item::Trait(_) => {}
             Item::Actor(actor) => {
                 walk_type(&actor.state, spans);
                 for hook in [&actor.init, &actor.done, &actor.loop_body].into_iter().flatten() {

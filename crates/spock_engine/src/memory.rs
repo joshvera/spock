@@ -39,11 +39,9 @@
 //! whole file cache, so on the way to it the kernel may compress some of other programs' memory.
 //! Memory that other programs free after a check starts does not raise that check's bound.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_family = "wasm"))]
+use std::{sync::Arc, time::Duration};
 
 /// Canonical error message returned when a check stops before exhausting host or configured RAM.
 pub const OUT_OF_MEMORY: &str = "Out of available memory";
@@ -142,10 +140,24 @@ impl DarwinPages {
     }
 }
 
+// A host reserve needs a fresh availability sample but no process footprint.
+// Keep these separate so a host-only check never returns an incomplete Snapshot.
+struct HostMemory {
+    total_bytes: u64,
+    available_bytes: u64,
+    pressure: Pressure,
+}
+
 impl Snapshot {
-    /// Samples the host's current memory state, or `None` on platforms without OS probes (e.g. wasm).
+    /// Samples the host's current memory state, or `None` on unsupported platforms.
     pub fn current() -> Option<Self> {
-        platform::snapshot()
+        let HostMemory { total_bytes, available_bytes, pressure } = platform::host_memory()?;
+        Some(Self {
+            total_bytes,
+            available_bytes,
+            process_bytes: platform::process_bytes(),
+            pressure,
+        })
     }
 }
 
@@ -174,7 +186,7 @@ pub fn parse_size(raw: &str) -> Result<u64, String> {
         if !(1.0..=99.0).contains(&pct) {
             return Err(format!("memory percentage `{raw}` must be between 1% and 99%"));
         }
-        let total = Snapshot::current()
+        let total = platform::host_memory()
             .map(|sn| sn.total_bytes)
             .ok_or_else(|| "cannot resolve percentage memory limit on this platform".to_owned())?;
         return Ok(((total as f64) * (pct / 100.0)) as u64);
@@ -238,10 +250,15 @@ impl Budget {
     /// automatic safety reserve.
     pub fn from_max(max_bytes: Option<u64>) -> Self {
         let max_bytes = max_bytes.or_else(env_max_memory);
-        let budget = Self::starting_at(max_bytes, Snapshot::current());
         // Only macOS needs to measure growth: its figure for available memory holds up while the
         // kernel compresses other programs to make room.
-        if cfg!(target_os = "macos") { budget } else { budget.without_start() }
+        if cfg!(target_os = "macos") {
+            Self::starting_at(max_bytes, Snapshot::current())
+        } else {
+            let min_free_bytes =
+                platform::host_memory().map(|s| default_min_free_bytes(s.total_bytes)).unwrap_or(0);
+            Self { max_bytes, min_free_bytes, start: None }
+        }
     }
 
     /// The budget of a check that starts when the host looks like `start`.
@@ -253,6 +270,7 @@ impl Budget {
     }
 
     /// The same budget, blind to how much this process has grown.
+    #[cfg(any(not(target_family = "wasm"), test))]
     fn without_start(self) -> Self {
         Self { start: None, ..self }
     }
@@ -265,13 +283,24 @@ impl Budget {
         if is_oom_tripped() {
             return Err(OUT_OF_MEMORY);
         }
-        let Some(snap) = Snapshot::current() else {
+        let Some(host) = platform::host_memory() else {
             if let Some(max) = self.max_bytes
                 && pending_bytes > max
             {
                 return Err(OUT_OF_MEMORY);
             }
             return Ok(());
+        };
+        let process_bytes = if self.max_bytes.is_some() || self.start.is_some() {
+            platform::process_bytes()
+        } else {
+            0
+        };
+        let snap = Snapshot {
+            total_bytes: host.total_bytes,
+            available_bytes: host.available_bytes,
+            process_bytes,
+            pressure: host.pressure,
         };
         self.judge(&snap, pending_bytes)
     }
@@ -331,10 +360,15 @@ impl Budget {
     /// Checks only whether the host itself is currently out of available memory (ignoring this
     /// process's footprint, useful when supervising external child processes in `spockd` mesh).
     pub fn check_host_available(&self) -> Result<(), &'static str> {
-        let Some(snap) = Snapshot::current() else {
+        let Some(host) = platform::host_memory() else {
             return Ok(());
         };
-        self.judge_host(&snap)
+        self.judge_host(&Snapshot {
+            total_bytes: host.total_bytes,
+            available_bytes: host.available_bytes,
+            process_bytes: 0,
+            pressure: host.pressure,
+        })
     }
 
     /// What [`Budget::check_host_available`] decides when the host looks like `snap`.
@@ -373,36 +407,14 @@ pub fn spawn_watchdog(
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{DarwinPages, Pressure, Snapshot};
-    use std::ffi::{CStr, c_void};
+    use super::{DarwinPages, HostMemory, Pressure};
+    use std::{
+        ffi::{CStr, c_void},
+        sync::OnceLock,
+    };
 
     unsafe extern "C" {
         fn host_page_size(host: u32, page_size: *mut usize) -> i32;
-        fn mach_port_deallocate(task: u32, name: u32) -> i32;
-    }
-
-    /// A send right to the host port. `mach_host_self` adds a reference to it at every call,
-    /// which stays until it is given back: a daemon that probes often would pile them up.
-    struct HostPort(libc::mach_port_t);
-
-    impl HostPort {
-        fn acquire() -> Self {
-            // libc points to the `mach2` crate for this, which is not worth a dependency.
-            #[allow(deprecated)]
-            // SAFETY: takes no arguments.
-            Self(unsafe { libc::mach_host_self() })
-        }
-    }
-
-    impl Drop for HostPort {
-        fn drop(&mut self) {
-            #[allow(deprecated)]
-            // SAFETY: gives back the one reference that `acquire` took. There is nothing to do
-            // if it fails.
-            unsafe {
-                mach_port_deallocate(libc::mach_task_self(), self.0);
-            }
-        }
     }
 
     /// Reads a fixed-size sysctl value, or `None` if the kernel does not give all of it.
@@ -422,15 +434,30 @@ mod platform {
         (rc == 0 && len == std::mem::size_of::<T>()).then_some(value)
     }
 
-    pub fn snapshot() -> Option<Snapshot> {
+    // The RAM and page sizes are fixed for this host. Retry on a failed probe.
+    fn sizes(host: libc::mach_port_t) -> Option<(u64, usize)> {
+        static SIZES: OnceLock<(u64, usize)> = OnceLock::new();
+        if let Some(&sizes) = SIZES.get() {
+            return Some(sizes);
+        }
         let total_bytes = sysctl::<u64>(c"hw.memsize").filter(|&bytes| bytes > 0)?;
-
-        let host = HostPort::acquire();
         let mut page_size: usize = 0;
         // SAFETY: `page_size` is writable.
-        if unsafe { host_page_size(host.0, &mut page_size) } != 0 || page_size == 0 {
+        if unsafe { host_page_size(host, &mut page_size) } != 0 || page_size == 0 {
             return None;
         }
+        Some(*SIZES.get_or_init(|| (total_bytes, page_size)))
+    }
+
+    pub(super) fn host_memory() -> Option<HostMemory> {
+        // Each mach_host_self call acquires a send right. Keep one for the process
+        // instead of leaking one per sample, even when workers sample concurrently.
+        static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
+        #[allow(deprecated)]
+        // SAFETY: takes no arguments.
+        let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+        let (total_bytes, page_size) = sizes(host)?;
+
         // SAFETY: a struct of integers, for which all zeroes is a value.
         let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
         let mut count = libc::HOST_VM_INFO64_COUNT;
@@ -438,7 +465,7 @@ mod platform {
         // fields fills fewer, and the rest stay zero.
         let rc = unsafe {
             libc::host_statistics64(
-                host.0,
+                host,
                 libc::HOST_VM_INFO64,
                 (&raw mut vm).cast::<libc::integer_t>(),
                 &mut count,
@@ -459,6 +486,10 @@ mod platform {
         let pressure = sysctl::<i32>(c"kern.memorystatus_vm_pressure_level")
             .map_or(Pressure::Normal, Pressure::from_darwin);
 
+        Some(HostMemory { total_bytes, available_bytes, pressure })
+    }
+
+    pub(super) fn process_bytes() -> u64 {
         // SAFETY: a struct of integers, for which all zeroes is a value.
         let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
         // SAFETY: `usage` is the struct that the `RUSAGE_INFO_V2` flavor fills.
@@ -469,15 +500,15 @@ mod platform {
                 (&raw mut usage).cast::<libc::rusage_info_t>(),
             )
         };
-        let process_bytes = if rc == 0 { usage.ri_phys_footprint } else { 0 };
-
-        Some(Snapshot { total_bytes, available_bytes, process_bytes, pressure })
+        if rc == 0 { usage.ri_phys_footprint } else { 0 }
     }
 }
 
 #[cfg(target_os = "linux")]
 mod platform {
+    #[cfg(target_arch = "x86_64")]
     use super::Snapshot;
+    use super::{HostMemory, Pressure};
 
     unsafe extern "C" {
         fn sysconf(name: i32) -> isize;
@@ -495,14 +526,43 @@ mod platform {
         statm.split_whitespace().nth(1)?.parse::<u64>().ok()
     }
 
-    pub fn snapshot() -> Option<Snapshot> {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let process_bytes = std::fs::read_to_string("/proc/self/statm")
+    pub(super) fn host_memory() -> Option<HostMemory> {
+        // procfs reports a zero file length. Buffer the header in one read instead
+        // of growing a string in small reads through the entire file on every poll.
+        let file = std::fs::File::open("/proc/meminfo").ok()?;
+        parse_meminfo(std::io::BufReader::with_capacity(512, file))
+    }
+
+    fn parse_meminfo(mut meminfo: impl std::io::BufRead) -> Option<HostMemory> {
+        let mut line = String::with_capacity(64);
+        let mut total_kib = None;
+        let mut avail_kib = None;
+        let mut free_kib = None;
+        while meminfo.read_line(&mut line).ok()? != 0 {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kib = rest.split_whitespace().next()?.parse::<u64>().ok();
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kib = rest.split_whitespace().next()?.parse::<u64>().ok();
+            } else if let Some(rest) = line.strip_prefix("MemFree:") {
+                free_kib = rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+            if total_kib.is_some() && avail_kib.is_some() {
+                break;
+            }
+            line.clear();
+        }
+        let total_bytes = total_kib?.saturating_mul(1024);
+        let available_bytes = avail_kib.or(free_kib)?.saturating_mul(1024).min(total_bytes);
+
+        Some(HostMemory { total_bytes, available_bytes, pressure: Pressure::Normal })
+    }
+
+    pub(super) fn process_bytes() -> u64 {
+        std::fs::read_to_string("/proc/self/statm")
             .ok()
             .and_then(|s| resident(&s))
-            .map(|n| n.saturating_mul(page_size()))
-            .unwrap_or(0);
-        parse(&meminfo, process_bytes)
+            .map(|pages| pages.saturating_mul(page_size()))
+            .unwrap_or(0)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -536,29 +596,23 @@ mod platform {
             if !row.ends_with('\n') {
                 return None;
             }
-            let bytes = resident(row)?.saturating_mul(self.size);
-            parse(info, bytes)
+            let process_bytes = resident(row)?.saturating_mul(self.size);
+            let HostMemory { total_bytes, available_bytes, pressure } =
+                parse_meminfo(info.as_bytes())?;
+            Some(Snapshot { total_bytes, available_bytes, process_bytes, pressure })
         }
     }
-    fn parse(meminfo: &str, process_bytes: u64) -> Option<Snapshot> {
-        let mut total_kib = None;
-        let mut avail_kib = None;
-        let mut free_kib = None;
-        for line in meminfo.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                total_kib = rest.split_whitespace().next()?.parse::<u64>().ok();
-            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                avail_kib = rest.split_whitespace().next()?.parse::<u64>().ok();
-            } else if let Some(rest) = line.strip_prefix("MemFree:") {
-                free_kib = rest.split_whitespace().next()?.parse::<u64>().ok();
-            }
-        }
-        let total_bytes = total_kib?.saturating_mul(1024);
-        let available_bytes = avail_kib.or(free_kib)?.saturating_mul(1024).min(total_bytes);
 
-        let pressure = super::Pressure::Normal;
-        Some(Snapshot { total_bytes, available_bytes, process_bytes, pressure })
+    #[test]
+    fn meminfo_prefers_available_and_falls_back_to_free() {
+        let input = b"MemFree: 2 kB\nMemTotal: 8 kB\nBuffers: 1 kB\nMemAvailable: 5 kB\n";
+        let snap = parse_meminfo(std::io::BufReader::with_capacity(4, &input[..])).unwrap();
+        assert_eq!((snap.total_bytes, snap.available_bytes), (8192, 5120));
+        let legacy = parse_meminfo(&b"MemTotal: 8 kB\nMemFree: 2 kB"[..]).unwrap();
+        assert_eq!(legacy.available_bytes, 2048);
+        assert!(parse_meminfo(&b"MemTotal: 8 kB\n"[..]).is_none());
     }
+
     #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn sampling_rereads_usage_and_declines_incomplete_proc_records() {
@@ -600,28 +654,29 @@ mod platform {
 
 #[cfg(target_arch = "wasm32")]
 mod platform {
-    use super::Snapshot;
+    use super::{HostMemory, Pressure};
 
-    /// On wasm32, linear memory size in bytes is directly readable via the single-cycle
-    /// `memory.size` instruction (64 KiB pages). `total_bytes` is 0 so host-reserve heuristics
-    /// stay disabled while explicit `max_memory_bytes` ceilings (issue #29) are enforced exactly.
-    pub fn snapshot() -> Option<Snapshot> {
-        let pages = core::arch::wasm32::memory_size(0) as u64;
-        Some(Snapshot {
-            total_bytes: 0,
-            available_bytes: 0,
-            process_bytes: pages.saturating_mul(65_536),
-            pressure: super::Pressure::Normal,
-        })
+    pub(super) fn host_memory() -> Option<HostMemory> {
+        // No host-reserve heuristics on wasm.
+        Some(HostMemory { total_bytes: 0, available_bytes: 0, pressure: Pressure::Normal })
+    }
+
+    pub(super) fn process_bytes() -> u64 {
+        // Linear memory size in 64 KiB pages enforces explicit ceilings (issue #29).
+        (core::arch::wasm32::memory_size(0) as u64).saturating_mul(65_536)
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_arch = "wasm32")))]
 mod platform {
-    use super::Snapshot;
+    use super::HostMemory;
 
-    pub fn snapshot() -> Option<Snapshot> {
+    pub(super) fn host_memory() -> Option<HostMemory> {
         None
+    }
+
+    pub(super) fn process_bytes() -> u64 {
+        0
     }
 }
 
@@ -830,6 +885,10 @@ mod tests {
         };
         assert!(snap.total_bytes > 0);
         assert!(snap.available_bytes <= snap.total_bytes);
+        // A host-only budget still enforces its reserve with no explicit process limit.
+        let reserve = Budget { max_bytes: None, min_free_bytes: u64::MAX, start: None };
+        assert_eq!(reserve.check(0), Err(OUT_OF_MEMORY));
+        assert_eq!(reserve.check_host_available(), Err(OUT_OF_MEMORY));
         // Tiny budget (1 byte) must fail immediately with OUT_OF_MEMORY.
         let tiny = Budget { max_bytes: Some(1), min_free_bytes: 0, start: None };
         assert_eq!(tiny.check(0), Err(OUT_OF_MEMORY));

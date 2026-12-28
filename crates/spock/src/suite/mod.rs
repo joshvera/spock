@@ -123,6 +123,11 @@ pub(crate) fn execute(args: SuiteArgs, engine: Engine, command: CommandKind) -> 
 /// unknown/incomplete work. Raw mode uses actual exits: 150 first, otherwise first failure in discovery order.
 fn exit_code(runs: &[CaseRun], grading: Grading) -> u8 {
     let grades: Vec<_> = runs.iter().map(|run| run.actual.assess()).collect();
+    // A suite of only trace models did no verification, including on cloud
+    // workers where the process exit is the caller's success signal.
+    if grades.iter().all(|grade| grade.verdict == Verdict::Skipped) {
+        return 15;
+    }
     if grading == Grading::ActualOutcomes {
         if grades.iter().any(|grade| grade.raw_exit == crate::SPEC_ERROR) {
             return crate::SPEC_ERROR;

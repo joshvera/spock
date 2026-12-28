@@ -5,6 +5,7 @@
 //! can evaluate an `enabled_mask(state)` bitmask followed by a single shared `build_and_emit`
 //! path (avoiding GPU I-cache blowup across many action branches).
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use spock_ir::{
@@ -48,6 +49,13 @@ const MAX_PROGRAM_NODES: usize = 1 << 20;
 /// 10-15 ns per node on an M4 Pro and on a 2080 Ti, the limit is about 50 ms per state; the
 /// corpus peaks at about 1.8M (`paxos three_ballots`).
 const MAX_THREAD_WORK: u64 = 1 << 22;
+
+/// A thread that processes several levels must stay inside the same watchdog
+/// budget as a single state.
+pub fn batch_work_limit(prog: &PackedProgram) -> usize {
+    (MAX_THREAD_WORK / program_work(prog).max(1)) as usize
+}
+
 /// Most `lower_expr` calls while lowering one program. A body re-lowered once per element of
 /// its domain (unrolled `choose`, set comprehensions, quantifiers) grows with the product of
 /// the domains it is nested in; this stops the lowering itself before it runs out of memory,
@@ -777,6 +785,7 @@ pub fn lower_with_total_maps_and_live(
         lower_calls: 0,
         nesting: 0,
         rec_stack: Vec::new(),
+        folded_calls: HashMap::new(),
     };
 
     // Lower `next` into flat ground actions.
@@ -1432,6 +1441,31 @@ fn rec_arg_sig(sym: &Sym) -> RecArgSig {
     }
 }
 
+/// Cache only completed pure calls with small, exact keys. In particular a
+/// runtime variable is never a key, even when its cycle signature matches.
+/// Both dimensions are bounded independently of the size of a user's model.
+const MAX_FOLDED_CALLS: usize = 4096;
+const MAX_FOLDED_ARGS: usize = 8;
+
+#[derive(PartialEq, Eq, Hash)]
+enum Scalar {
+    Bool(bool),
+    Int(i64),
+    Atom(spock_ir::TypeId, u32),
+    Char(char),
+}
+
+fn scalar(sym: &Sym) -> Option<Scalar> {
+    let Sym::Const(value) = sym else { return None };
+    match value {
+        Value::Bool(b) => Some(Scalar::Bool(*b)),
+        Value::Int(i) => Some(Scalar::Int(*i)),
+        Value::Atom(ty, i) => Some(Scalar::Atom(*ty, *i)),
+        Value::Char(c) => Some(Scalar::Char(*c)),
+        _ => None,
+    }
+}
+
 struct LowerCtx<'a> {
     program: &'a Program,
     consts: &'a [Value],
@@ -1447,6 +1481,8 @@ struct LowerCtx<'a> {
     nesting: usize,
     /// Active recursive calls' static-argument signatures for early cycle detection.
     rec_stack: Vec<(FnId, Vec<RecArgSig>)>,
+    /// One table per lowering, so model constants and definitions are fixed.
+    folded_calls: HashMap<(FnId, Vec<Scalar>), Value>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -3606,6 +3642,24 @@ impl<'a> LowerCtx<'a> {
                     )));
                 }
                 let (callee_env, bound, kept) = self.bind_args(args, f.locals.len(), env, depth)?;
+                // Always lower arguments first. A hit must never discard an
+                // evaluation error or reuse a binding to a caller's registers.
+                let key = if f.recursive
+                    && args.len() <= MAX_FOLDED_ARGS
+                    && bound.is_empty()
+                    && kept.is_empty()
+                {
+                    callee_env[..args.len()]
+                        .iter()
+                        .map(|binding| scalar(binding.as_deref()?))
+                        .collect::<Option<Vec<_>>>()
+                        .map(|args| (*fid, args))
+                } else {
+                    None
+                };
+                if let Some(value) = key.as_ref().and_then(|key| self.folded_calls.get(key)) {
+                    return Ok(Sym::Const(value.clone()));
+                }
                 let pushed_rec = if f.recursive {
                     let sig: Vec<RecArgSig> = callee_env
                         .iter()
@@ -3632,6 +3686,13 @@ impl<'a> LowerCtx<'a> {
                 let res = self.finish_args(out?, bound, &kept, expr.ty)?;
                 if f.recursive {
                     self.charge_sym_unroll(&res)?;
+                    if let Some(key) = key
+                        && self.folded_calls.len() < MAX_FOLDED_CALLS
+                        && let Sym::Const(value) = &res
+                        && scalar(&res).is_some()
+                    {
+                        self.folded_calls.insert(key, value.clone());
+                    }
                 }
                 Ok(res)
             }
@@ -5124,6 +5185,50 @@ impl<'a> LowerCtx<'a> {
                 let m = self.lower_expr(&args[0], env, depth)?;
                 let k = self.lower_expr(&args[1], env, depth)?;
                 match m {
+                    Sym::Const(Value::Map(entries)) => {
+                        if let Sym::Const(probe) = &k {
+                            let present = entries.iter().any(|(key, _)| key == probe);
+                            return Ok(Sym::Const(Value::Bool(present)));
+                        }
+                        if entries.is_empty() {
+                            // Even a miss evaluates its probe, which may fail.
+                            return self.keep_errors(&[&k], Sym::Const(Value::Bool(false)), ret_ty);
+                        }
+                        // Sparse keys need actual equality, not a dense domain index. Bind the
+                        // probe once and compare only scalars with an exact word representation.
+                        let scalar = match self.program.ty(args[1].ty) {
+                            Type::Int
+                            | Type::Nat
+                            | Type::Range { .. }
+                            | Type::Bool
+                            | Type::Char => true,
+                            Type::Def(id) => {
+                                matches!(self.program.def(*id).kind, TypeDefKind::Atoms(_))
+                            }
+                            _ => false,
+                        };
+                        if !scalar || entries.len() > crate::packed::layout::MAX_MAP_KEYS {
+                            return Err(Ineligible::new(
+                                "runtime contains_key on a large or composite-key constant map",
+                            ));
+                        }
+                        let var = self.alloc_var();
+                        let val = Box::new(self.sym_to_expr(&k)?);
+                        let mut found = PExpr::Bool(false);
+                        for (key, _) in entries {
+                            let eq = PExpr::Bin {
+                                op: PBinOp::Eq,
+                                lhs: Box::new(PExpr::Var(var)),
+                                rhs: Box::new(self.sym_to_expr(&Sym::Const(key))?),
+                            };
+                            found = PExpr::Bin {
+                                op: PBinOp::Or,
+                                lhs: Box::new(found),
+                                rhs: Box::new(eq),
+                            };
+                        }
+                        Ok(Sym::Expr(PExpr::Let { var, val, body: Box::new(found) }, ret_ty))
+                    }
                     Sym::Slice { ty: PackedTy::TotalMap { key_ty, keys, .. }, .. } => {
                         let idx = self.key_index_expr(&keys, key_ty, &k)?;
                         let in_lo = PExpr::Bin {
@@ -6235,6 +6340,20 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                     return Ok(Sym::Seq { elem_ty, len: new_len, elems: new_elems });
+                }
+                // A chain of constant writes stays canonical after each insertion. Dynamic
+                // writes can raise errors even when overwritten and must not be folded away.
+                if let Sym::Const(Value::Map(mut entries)) = base {
+                    let (Sym::Const(key), Sym::Const(value), []) = (k, val, rest) else {
+                        return Err(Ineligible::new("dynamic or nested update on constant map"));
+                    };
+                    match entries
+                        .binary_search_by(|(k, _)| crate::packed::layout::cmp_value(k, &key))
+                    {
+                        Ok(i) => entries[i].1 = value,
+                        Err(i) => entries.insert(i, (key, value)),
+                    }
+                    return Ok(Sym::Const(Value::Map(entries)));
                 }
                 // Map comprehension / literal update: `MapOf.update(k, v)`.
                 if let Sym::MapOf { key_ty, keys, mut entries } = base {

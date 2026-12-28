@@ -11,6 +11,189 @@ fn check_migrated(name: &str, code: &str) -> spock_engine::Report {
 }
 
 #[test]
+fn prime_reaches_free_state_variables_inside_a_function_constructor() {
+    // FuzzTLA manyan-018. Reading the old x instead of x' creates a
+    // third reachable state and reverses both invariant verdicts.
+    let tla = r#"
+---- MODULE PrimeProbe ----
+EXTENDS Integers
+VARIABLES x, y
+G == [t \in {1} |-> x]
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ y' = G'[1]
+Spec == Init /\ [][Next]_<<x, y>>
+Together == y = x
+NeverBoth == x = 0 \/ y = 0
+====
+"#;
+    for optimize in [true, false] {
+        let check = |inv: &str| {
+            let cfg = format!("SPECIFICATION Spec\nINVARIANT {inv}\n");
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(tla, Some(&cfg), &options).unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{:?}", migrated.typecheck_errors);
+            check_migrated("prime_probe.spock", &migrated.code)
+        };
+        let together = check("Together");
+        assert_eq!(together.outcome, Outcome::Ok);
+        assert_eq!(together.distinct, 2);
+        assert!(matches!(
+            check("NeverBoth").outcome,
+            Outcome::InvariantViolated { trace, .. } if trace.len() == 2
+        ));
+    }
+}
+
+#[test]
+fn finite_set_respects_symbolic_domains_and_empty_alphabets() {
+    // FuzzTLA ttla-007. The state guard forces the checker to decide the
+    // invariant on a successor, even for a constant argument.
+    let tla = r#"
+---- MODULE FiniteProbe ----
+EXTENDS Integers, FiniteSets, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == x = 0 \/ IsFiniteSet(ARG)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for optimize in [true, false] {
+        let check = |arg: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(&tla.replace("ARG", arg), Some(cfg), &options).unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{arg}: {:?}", migrated.typecheck_errors);
+            check_migrated("finite_probe.spock", &migrated.code).outcome
+        };
+        for infinite in ["Nat", "Int", "STRING", "SUBSET Nat", "Seq({1})"] {
+            assert!(
+                matches!(
+                    check(infinite),
+                    Outcome::InvariantViolated { trace, .. } if trace.len() == 2
+                ),
+                "{infinite}"
+            );
+        }
+        assert!(matches!(check(r"{1 \div (1 - x)}"), Outcome::Error { .. }));
+        for finite in ["1..3", "SUBSET BOOLEAN", "Seq({})", "Seq(2..1)"] {
+            assert_eq!(check(finite), Outcome::Ok, "{finite}");
+        }
+    }
+}
+
+#[test]
+fn collection_operators_keep_their_tla_domains() {
+    // sTLA+ KeptFunction, KeptParts02, KeptSeen and KeptOrder_M6.
+    // Spock offers len() on all three containers. TLC distinguishes them.
+    let tla = r#"
+---- MODULE Domains ----
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+VARIABLES x, f, s
+Size(arg) == IF arg = {1,2} THEN 2 ELSE 0
+Init == x = 0 /\ f = [i \in 1..2 |-> i] /\ s = {1,2}
+Next == x' = 1 - x /\ f' = f /\ s' = s
+Inv == x = 0 \/ (PRED)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrate = |pred: &str, cfg: &str| {
+            migrate_str(&tla.replace("PRED", pred), Some(cfg), &options).unwrap()
+        };
+        for pred in [
+            "IsFiniteSet(f)",
+            r"LET g == [i \in 1..3 |-> i] IN g[1] = 1 /\ IsFiniteSet(g)",
+            "Len(s) = 2",
+            "Len(1..2) = 2",
+            "Cardinality(f) = 2",
+            "Cardinality(3 :> 3) = 1",
+            "Cardinality((3 :> 3) @@ (1 :> 1)) = 2",
+            r"Cardinality(<<1,2>> \o <<3>>) = 3",
+            r"Cardinality([i \in 1..2 |-> i]) = 2",
+        ] {
+            let m = migrate(pred, cfg);
+            assert!(!m.typecheck_errors.is_empty(), "{pred}: {}", m.code);
+        }
+        let check = |pred: &str, cfg: &str| {
+            let m = migrate(pred, cfg);
+            assert!(m.typecheck_errors.is_empty(), "{pred}: {:?}", m.typecheck_errors);
+            check_migrated("domains.spock", &m.code).outcome
+        };
+        assert_eq!(check("IsFiniteSet(s) /\\ Cardinality(s) = 2", cfg), Outcome::Ok);
+        assert_eq!(check(r"Len([i \in {1,2} |-> i]) = 2", cfg), Outcome::Ok);
+        // sTLA+ KeptEmpty210 uses a state variable with an empty tuple domain.
+        for (lo, ok) in [(2, true), (1, false)] {
+            let src = format!(
+                r"---- MODULE TupleDomain ----
+EXTENDS Integers, Sequences
+VARIABLES n, v
+Init == n = 0 /\ v = <<>>
+Next == n' = 1 - n /\ v' = [a \in {lo}..1, b \in 1..2 |-> n]
+Inv == Len(v) = 0
+===="
+            );
+            let m = migrate_str(&src, Some(cfg), &options).unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{}", m.code);
+            let outcome = check_migrated("tuple_domain.spock", &m.code).outcome;
+            if ok {
+                assert_eq!(outcome, Outcome::Ok);
+            } else {
+                assert!(matches!(outcome, Outcome::Error { .. }));
+            }
+        }
+        assert!(matches!(check(r"Len([i \in {1,3} |-> i]) = 2", cfg), Outcome::Error { .. }));
+        assert!(matches!(check("Len(3 :> 3) = 1", cfg), Outcome::Error { .. }));
+        assert!(matches!(check("Len((3 :> 3) @@ (1 :> 1)) = 2", cfg), Outcome::Error { .. }));
+        assert_eq!(check("Len(1 :> 3) = 1", cfg), Outcome::Ok);
+        assert_eq!(check(r"Len(<<>>) = 0 /\ Cardinality({}) = 0", cfg), Outcome::Ok);
+        assert_eq!(check(r"Cardinality([Nat -> {}]) = 0", cfg), Outcome::Ok);
+        let overridden = format!("{cfg}CONSTANT Len <- Size\n");
+        assert_eq!(check("Len(s) = 2", &overridden), Outcome::Ok);
+    }
+}
+
+#[test]
+fn fairness_projects_both_enabled_and_taken_steps() {
+    // Next flips x but cannot change y. Fairness on y alone cannot
+    // exclude the infinite initial stutter. Compare FuzzTLA irontla-038-v10.
+    let tla = r#"
+---- MODULE Project ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ UNCHANGED y
+Plain == Init /\ [][Next]_<<x, y>>
+Hidden == Plain /\ WF_y(Next)
+Visible == Plain /\ WF_x(Next)
+Wake == <>(x = 1)
+HiddenFair == WF_y(Next)
+VisibleFair == WF_x(Next)
+NoChange == WF_FALSE(x < 1)
+Fault == WF_FALSE(1 \div x = 0)
+====
+"#;
+    for optimize in [true, false] {
+        for fairness in ["WF_", "SF_"] {
+            let source = tla.replace("WF_", fairness);
+            let check = |spec: &str, prop: &str| {
+                let cfg = format!("SPECIFICATION {spec}\nPROPERTY {prop}\n");
+                let options = MigrateOptions { optimize, ..Default::default() };
+                let migrated = migrate_str(&source, Some(&cfg), &options).unwrap();
+                assert!(migrated.typecheck_errors.is_empty(), "{:?}", migrated.typecheck_errors);
+                check_migrated("project.spock", &migrated.code).outcome
+            };
+            assert!(matches!(check("Hidden", "Wake"), Outcome::TemporalViolated { .. }));
+            assert_eq!(check("Visible", "Wake"), Outcome::Ok);
+            assert_eq!(check("Plain", "HiddenFair"), Outcome::Ok);
+            assert!(matches!(check("Plain", "VisibleFair"), Outcome::TemporalViolated { .. }));
+            assert_eq!(check("Plain", "NoChange"), Outcome::Ok);
+            assert!(matches!(check("Plain", "Fault"), Outcome::Error { .. }));
+        }
+    }
+}
+
+#[test]
 fn issue_87_range_cup_singleton_does_not_drop_extra_value() {
     // Reproducer #87 (Fork.tla): `Seats == 0..(Count - 1)`, `owner \in Seats \cup {Count}`,
     // `Init == owner = Count`. Typing `owner: Seats` drops `{Count}` and triggers a spurious
@@ -273,6 +456,92 @@ INVARIANT TypeOK
 }
 
 #[test]
+fn leads_to_accepts_temporal_formulas_on_either_side() {
+    // FuzzTLA irontla-005. Fair toggling always returns to zero,
+    // but there is no suffix on which it stays zero.
+    let tla = r#"
+---- MODULE Leads ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Return == <>(x = 1) ~> (x = 0)
+Settle == (x = 1) ~> [](x = 0)
+====
+"#;
+    for optimize in [true, false] {
+        let check = |property: &str| {
+            let cfg = format!("SPECIFICATION Spec\nPROPERTY {property}\n");
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(tla, Some(&cfg), &options).unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{:?}", migrated.typecheck_errors);
+            check_migrated("leads.spock", &migrated.code).outcome
+        };
+        assert_eq!(check("Return"), Outcome::Ok);
+        assert!(matches!(check("Settle"), Outcome::TemporalViolated { .. }));
+    }
+}
+
+#[test]
+fn while_plus_requires_progress_on_the_actual_behavior() {
+    // Every finite false prefix can be extended to satisfy <>x, but Next
+    // keeps x false. Specifying Systems §16.2.4 also requires E => M.
+    let tla = r#"
+---- MODULE NoProgress ----
+VARIABLE x
+TypeOK == x \in BOOLEAN
+Init == x = FALSE
+Next == x' = x
+Spec == Init /\ [][Next]_x
+Waiting == [](x = FALSE)
+Progress == <>(x = TRUE)
+Contract == Waiting -+-> Progress
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nPROPERTY Contract\n";
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrated = migrate_str(tla, Some(cfg), &options).unwrap();
+        assert!(migrated.typecheck_errors.is_empty(), "{:?}", migrated.typecheck_errors);
+        let report = check_migrated("no_progress.spock", &migrated.code);
+        assert!(
+            matches!(report.outcome, Outcome::TemporalViolated { .. }),
+            "{:?}\n{}",
+            report.outcome,
+            migrated.code
+        );
+        let negated = tla.replace("Waiting -+-> Progress", "Waiting -+-> ~Waiting");
+        let migrated = migrate_str(&negated, Some(cfg), &options).unwrap();
+        assert!(
+            matches!(
+                check_migrated("negated.spock", &migrated.code).outcome,
+                Outcome::TemporalViolated { .. }
+            ),
+            "{}",
+            migrated.code
+        );
+        let quantified = tla.replace(
+            "Waiting -+-> Progress",
+            r"\AA h : (h \in BOOLEAN /\ [](h' \in BOOLEAN)) => ([](h = FALSE) -+-> Progress)",
+        );
+        let migrated = migrate_str(&quantified, Some(cfg), &options).unwrap();
+        let report = check_migrated("quantified.spock", &migrated.code);
+        assert!(
+            matches!(report.outcome, Outcome::TemporalViolated { .. }),
+            "{:?}\n{}",
+            report.outcome,
+            migrated.code
+        );
+        // If Waiting is false the implication is vacuous. Requiring
+        // Progress unconditionally would now give a false violation.
+        let absent = tla.replace("Waiting == [](x = FALSE)", "Waiting == [](x = TRUE)");
+        let migrated = migrate_str(&absent, Some(cfg), &options).unwrap();
+        assert_eq!(check_migrated("absent.spock", &migrated.code).outcome, Outcome::Ok);
+    }
+}
+
+#[test]
 fn property_checks_a_state_predicate_at_the_initial_instant() {
     // FuzzTLA irontla-002-v8 and manyan-008-v11.
     let tla = r#"
@@ -345,6 +614,45 @@ Inv == PRED
             check(r"7 \in DOMAIN [[i \in {1,2} |-> i] EXCEPT ![7] = 1]"),
             Outcome::InvariantViolated { .. }
         ));
+    }
+}
+
+#[test]
+fn a_demanded_tlc_assertion_cannot_be_negated_into_success() {
+    // ValidationTestSuite Not/TlcAssert. TLC errors on a failed assertion,
+    // so a surrounding negation must never turn it into a passing check.
+    let tla = r#"
+---- MODULE AssertProbe ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = TRUE
+Next == x' = 1 - x /\ y' = (PRED)
+Inv == y
+====
+"#;
+    for optimize in [true, false] {
+        let check = |expr: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(
+                &tla.replace("PRED", expr),
+                Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(
+                migrated.typecheck_errors.is_empty(),
+                "{:?}\n{}",
+                migrated.typecheck_errors,
+                migrated.code
+            );
+            check_migrated("assert_probe.spock", &migrated.code).outcome
+        };
+        assert!(matches!(check(r#"~Assert(FALSE, "failure")"#), Outcome::Error { .. }));
+        assert!(matches!(check(r"Assert(TRUE, 1 \div x)"), Outcome::Error { .. }));
+        assert_eq!(check(r#"TRUE \/ Assert(FALSE, "skipped")"#), Outcome::Ok);
+        assert_eq!(check(r#"Assert(x >= 0, "ok")"#), Outcome::Ok);
+        assert_eq!(check("TLCEval(x + 1) > 0"), Outcome::Ok);
+        assert!(matches!(check("TLCEval(x = 0)"), Outcome::InvariantViolated { .. }));
     }
 }
 
@@ -561,6 +869,208 @@ Present == Missing \in Values
                 assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
             } else {
                 assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
+            }
+        }
+    }
+}
+
+#[test]
+fn leads_to_false_excludes_every_occurrence_of_the_antecedent() {
+    let tla = r#"
+---- MODULE Exclusion ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x
+Prop == PRED
+====
+"#;
+    let check = |pred: &str, optimize| {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrated = migrate_str(
+            &tla.replace("PRED", pred),
+            Some("SPECIFICATION Spec\nPROPERTY Prop\n"),
+            &options,
+        )
+        .unwrap();
+        assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+        check_migrated("exclusion.spock", &migrated.code).outcome
+    };
+    for optimize in [true, false] {
+        assert_eq!(check("(x = 2) ~> FALSE", optimize), Outcome::Ok);
+        assert!(matches!(check("(x = 1) ~> FALSE", optimize), Outcome::TemporalViolated { .. }));
+    }
+    // FuzzTLA manyan-014. The expanded tableau used to exhaust the CPU budget.
+    let mut nested = "(x = 1) ~> (x = 2)".to_string();
+    for _ in 0..7 {
+        nested = format!("({nested}) ~> FALSE");
+    }
+    assert!(matches!(check(&nested, true), Outcome::TemporalViolated { .. }));
+}
+
+#[test]
+fn temporal_actions_short_circuit_before_evaluating_their_view() {
+    let tla = r#"
+---- MODULE PartialView ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x
+vars == x % 1
+Prop == PRED
+====
+"#;
+    for optimize in [true, false] {
+        let check = |pred: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(
+                &tla.replace("PRED", pred),
+                Some("SPECIFICATION Spec\nPROPERTY Prop\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+            check_migrated("partial_view.spock", &migrated.code).outcome
+        };
+        for pred in [
+            "<>[][x >= 0]_(Head(<<>>))",
+            "[][x >= 0]_(Head(<<>>))",
+            "<>[][x >= 0]_(<<x, Head(<<>>)>>)",
+            "WF_(Head(<<>>))(FALSE)",
+            "[][FALSE]_vars",
+            "<>[][FALSE]_vars",
+        ] {
+            assert_eq!(check(pred), Outcome::Ok, "{pred}");
+        }
+        assert!(matches!(check("<>[][FALSE]_(Head(<<>>))"), Outcome::Error { .. }));
+    }
+}
+
+#[test]
+fn empty_function_spaces_and_products_do_not_enumerate_infinite_factors() {
+    let tla = r#"
+---- MODULE EmptySpaces ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == PRED
+====
+"#;
+    for optimize in [true, false] {
+        let check = |pred: &str| {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let migrated = migrate_str(
+                &tla.replace("PRED", pred),
+                Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{pred}: {}", migrated.code);
+            check_migrated("empty.spock", &migrated.code).outcome
+        };
+        for pred in [
+            r"{} \X Int = {}",
+            r"{} \subseteq Nat",
+            r"{} \X Int \subseteq {<<1, 1>>}",
+            "[a : {}, b : Int] = {}",
+            r"\A f \in [Nat -> {}] : FALSE",
+            r"{f[1] : f \in [Nat -> {}]} = {}",
+            r"{f \in [{1} -> {}] : TRUE} = {}",
+            r"\A a \in {} : \A b \in Int : FALSE",
+            "[{} -> {}] # {}",
+            "[{} -> Int] # {}",
+            "{} = {}",
+            "<<>> = <<>>",
+        ] {
+            assert_eq!(check(pred), Outcome::Ok, "{pred}");
+        }
+        for pred in [
+            r"Nat # {}",
+            r"{} # Int",
+            r"STRING # {}",
+            r"Nat \X Nat # {}",
+            "[a : Nat] # {}",
+            "[Nat -> {1}] # {}",
+        ] {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let m = migrate_str(
+                &tla.replace("PRED", pred),
+                Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+                &options,
+            )
+            .unwrap();
+            assert!(!m.typecheck_errors.is_empty(), "{pred}: {}", m.code);
+        }
+        for pred in [r"\E f \in [{1} -> {}] : TRUE", "[{} -> {1}] = {}"] {
+            assert!(matches!(check(pred), Outcome::InvariantViolated { .. }), "{pred}");
+        }
+        assert!(matches!(check(r"{1 \div x} = {}"), Outcome::Error { .. }));
+    }
+}
+
+#[test]
+fn interval_equality_compares_endpoints_and_preserves_partial_bounds() {
+    let tla = r#"
+---- MODULE Intervals ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == PRED
+====
+"#;
+    let check = |pred: &str, optimize| {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrated = migrate_str(
+            &tla.replace("PRED", pred),
+            Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+            &options,
+        )
+        .unwrap();
+        assert!(migrated.typecheck_errors.is_empty(), "{pred}: {}", migrated.code);
+        check_migrated("intervals.spock", &migrated.code).outcome
+    };
+    for optimize in [true, false] {
+        for pred in [
+            "(x..2) = (x..2)",
+            "(2..x) = (5..3)",
+            "(2..x) # (x..x)",
+            "(0..x) # (0..2)",
+            "((-1)..x) # (0..x)",
+        ] {
+            assert_eq!(check(pred, optimize), Outcome::Ok, "{pred}");
+        }
+        for pred in ["(0..x) = (0..0)", "(3..x) # (4..1)"] {
+            assert!(matches!(check(pred, optimize), Outcome::InvariantViolated { .. }), "{pred}");
+        }
+        assert!(matches!(check(r"(0..x) = (2..(1 \div x))", optimize), Outcome::Error { .. }));
+    }
+    // sTLA+ InitialStateAsked compares against an interval of this size per state.
+    assert_eq!(check("(0..(x * 400)) # (0..1600000)", true), Outcome::Ok);
+}
+
+#[test]
+fn user_defined_number_sets_do_not_fold_to_nonempty_infinite_domains() {
+    let tla = r#"
+---- MODULE Shadow ----
+VARIABLE x
+Nat == {1} \ {1}
+Init == x = 0
+Next == x' = x
+Inv == Nat # {}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        for name in ["Nat", "Int"] {
+            let m = migrate_str(&tla.replace("Nat", name), Some(cfg), &options).unwrap();
+            if m.typecheck_errors.is_empty() && !m.code.contains("TODO") {
+                let outcome = check_migrated("shadow.spock", &m.code).outcome;
+                assert!(matches!(outcome, Outcome::InvariantViolated { .. }), "{}", m.code);
             }
         }
     }
@@ -962,6 +1472,39 @@ Inv == TRUE
 }
 
 #[test]
+fn empty_subset_guard_preserves_domain_evaluation_and_later_uses() {
+    // FuzzTLA manyan-029. An unconstrained search here has 2^27 candidates.
+    let tla = r#"
+---- MODULE GuardedSubset ----
+EXTENDS Integers, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == \E s \in SUBSET S : GUARD /\ x' = 1 - x + Cardinality(s)
+Inv == x = 0
+====
+"#;
+    let run = |domain: &str, guard: &str, optimize| {
+        let src = tla.replace("SUBSET S", &format!("SUBSET ({domain})")).replace("GUARD", guard);
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let m = migrate_str(&src, Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"), &options).unwrap();
+        assert!(m.typecheck_errors.is_empty(), "{}", m.code);
+        if optimize && guard == "s = {}" {
+            assert!(!m.code.contains(".subsets()"), "{}", m.code);
+        }
+        check_migrated("subset.spock", &m.code).outcome
+    };
+    for optimize in [true, false] {
+        assert!(matches!(run("1..3", "s = {}", optimize), Outcome::InvariantViolated { .. }));
+        assert!(matches!(run(r"{1 \div x}", "s = {}", optimize), Outcome::Error { .. }));
+        assert!(matches!(run("1..2", "s # {}", optimize), Outcome::InvariantViolated { .. }));
+    }
+    assert!(matches!(
+        run("IF x = 0 THEN 1..27 ELSE {}", "s = {}", true),
+        Outcome::InvariantViolated { .. }
+    ));
+}
+
+#[test]
 fn a_set_the_importer_cannot_write_is_refused_not_left_empty_or_cut_short() {
     // TLC violates `Inv` in every case. `Nat` is written `0..=10`, which holds no record with 20
     // in it, and a set of an alias for `Nat` was written `{}`.
@@ -1112,6 +1655,42 @@ fn fairness_over_a_nested_choice_asks_for_one_change_not_one_at_each_level() {
         check("WF_xy(A) => <>(y = 1)", Tlc::Ok(8));
         check("WF_xy(A)", Tlc::Liveness);
         check("WF_x(A)", Tlc::Ok(8));
+    }
+}
+
+#[test]
+fn fairness_subscript_alias_to_vars_does_not_emit_dead_vars_helper() {
+    // Regression for PR #148 review finding 1: an alias `al == vars` used as a
+    // full-state fairness subscript must not mark `al` (and thus a nonexistent
+    // `State::vars` method) reachable.
+    let tla = r#"
+---- MODULE AliasSubscript ----
+EXTENDS Integers
+VARIABLES x, y
+vars == <<x, y>>
+al == vars
+Init == x = 0 /\ y = 0
+A == x < 2 /\ x' = x + 1 /\ UNCHANGED y
+B == y' = 1 - y /\ UNCHANGED x
+Next == A \/ B
+Spec == Init /\ [][Next]_vars /\ WF_al(A)
+Live == <>(x = 2)
+====
+"#;
+    let cfg = "CHECK_DEADLOCK FALSE\nSPECIFICATION Spec\nPROPERTY Live\n";
+    for optimize in [false, true] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let m = migrate_str(tla, Some(cfg), &options).unwrap();
+        assert!(
+            m.typecheck_errors.is_empty(),
+            "optimize={optimize}: {:?}\n{}",
+            m.typecheck_errors,
+            m.code
+        );
+        assert!(!m.code.contains("changes:"), "full-state alias needs no projection:\n{}", m.code);
+        let report = check_migrated("alias_subscript.spock", &m.code);
+        assert_eq!(report.outcome, Outcome::Ok, "optimize={optimize}");
+        assert_eq!(report.distinct, 6, "optimize={optimize}");
     }
 }
 
@@ -1313,5 +1892,154 @@ fn a_comparison_tested_against_a_set_is_parenthesized() {
              Next == owner' = owner\nInv == [n |-> owner = \"w1\"] \\in [n : {set}]\n====\n"
         );
         assert_ends_as_tlc(set, &tla, cfg, Tlc::Ok(1));
+    }
+}
+
+#[test]
+fn finite_set_accepts_compound_finite_shapes_and_rejects_infinite_or_unknown() {
+    // Regression for PR #148 review finding 2: compound finite sets (including
+    // `bcastByz`'s `Faulty \X M` and `DOMAIN h`) must be accepted without ever
+    // reporting an infinite or unknown set as finite.
+    let tla = r#"
+---- MODULE CompoundFinite ----
+EXTENDS Integers, FiniteSets, Sequences
+VARIABLES x, F, h, s
+Faulty == 1..2
+M == {"echo", "ready"}
+ByzMsgs == Faulty \X M
+InfFn == [n \in Nat |-> n]
+Init == x = 0 /\ F = {1} /\ h = [i \in 1..2 |-> 0] /\ s = <<1, 2>>
+Next == x' = 1 - x /\ F' = F \cup {2} /\ UNCHANGED <<h, s>>
+Inv == x = 0 \/ IsFiniteSet(ARG)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [false, true] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrate =
+            |arg: &str| migrate_str(&tla.replace("ARG", arg), Some(cfg), &options).unwrap();
+        let check = |arg: &str| {
+            let m = migrate(arg);
+            assert!(
+                m.typecheck_errors.is_empty(),
+                "{arg} (optimize={optimize}): {:?}\n{}",
+                m.typecheck_errors,
+                m.code
+            );
+            check_migrated("compound_finite.spock", &m.code).outcome
+        };
+
+        // Finite shapes accepted and verified true.
+        for finite in [
+            "F",
+            "ByzMsgs",
+            r"F \X {1}",
+            r"F \cup {1}",
+            r"F \ {1}",
+            r"F \cap {1, 2}",
+            r"F \ Nat",
+            r"F \cap Nat",
+            r"{x \in F : x > 0}",
+            r"{x + 1 : x \in F}",
+            r"[F -> {1}]",
+            r"[a : F, b : {1}]",
+            "DOMAIN h",
+            "DOMAIN s",
+            r"DOMAIN [i \in F |-> i]",
+            r"{} \X Nat",
+            r"Nat \X {}",
+            r"[{} -> Nat]",
+            r"F \X Seq({})",
+            r"F \cup Seq({})",
+        ] {
+            assert_eq!(check(finite), Outcome::Ok, "{finite} (optimize={optimize})");
+        }
+
+        // Negative controls: infinite sets MUST evaluate to false (InvariantViolated), never Ok.
+        for infinite in [
+            "Nat",
+            "Int",
+            "Seq({1})",
+            r"{1} \X Nat",
+            r"Nat \X {1}",
+            r"F \X Nat",
+            r"F \X Int",
+            r"F \X Seq({1})",
+            r"F \cup Nat",
+            r"Nat \cup F",
+            r"F \cup Int",
+            r"F \cup Seq({1})",
+            r"Nat \ {0}",
+            r"[{1} -> Nat]",
+            r"[F -> Nat]",
+            r"[F -> Seq({1})]",
+            r"[a : F, b : Nat]",
+            r"DOMAIN [n \in Nat |-> n]",
+        ] {
+            assert!(
+                matches!(
+                    check(infinite),
+                    Outcome::InvariantViolated { trace, .. } if trace.len() == 2
+                ),
+                "{infinite} (optimize={optimize})"
+            );
+        }
+
+        // Unknown / unprovable / non-set shapes MUST be refused, never reported as finite.
+        for refused in [
+            r"Nat \ Int",
+            r"Nat \cap Int",
+            r"{n \in Nat : n > 0}",
+            r"{n + 1 : n \in Nat}",
+            r"[Nat -> {1, 2}]",
+            r"[Nat -> {1}]",
+            r"F \X h",
+            r"F \cup h",
+            r"{} \X h",
+            "DOMAIN F",
+            "DOMAIN InfFn",
+        ] {
+            let m = migrate(refused);
+            assert!(
+                !m.typecheck_errors.is_empty(),
+                "{refused} (optimize={optimize}) should be refused:\n{}",
+                m.code
+            );
+        }
+
+        // Demanded errors inside filter/map bodies must remain errors.
+        for err in [r"{y \in {0} : 1 \div y = 1}", r"{1 \div y : y \in {0}}"] {
+            assert!(matches!(check(err), Outcome::Error { .. }), "{err} (optimize={optimize})");
+        }
+    }
+
+    // bcastByz pattern: ASSUME IsFiniteSet(ByzMsgs) with ByzMsgs == Faulty \X M.
+    let bcast = r#"
+---- MODULE BcastShape ----
+EXTENDS Integers, FiniteSets
+CONSTANTS N, F
+Corr == 1..(N - F)
+Faulty == (N - F + 1)..N
+M == {"ECHO"}
+ByzMsgs == Faulty \X M
+ASSUME IsFiniteSet(Corr) /\ IsFiniteSet(Faulty) /\ IsFiniteSet(ByzMsgs)
+VARIABLE rcvd
+Init == rcvd = {}
+Next == \E m \in ByzMsgs : rcvd' = rcvd \cup {m}
+====
+"#;
+    let bcast_cfg = "CONSTANT N = 3\nCONSTANT F = 1\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [false, true] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let m = migrate_str(bcast, Some(bcast_cfg), &options).unwrap();
+        assert!(
+            m.typecheck_errors.is_empty(),
+            "bcastByz shape (optimize={optimize}): {:?}\n{}",
+            m.typecheck_errors,
+            m.code
+        );
+        let report = check_migrated("bcast_shape.spock", &m.code);
+        assert_eq!(report.outcome, Outcome::Ok, "bcastByz shape (optimize={optimize})");
+        assert_eq!(report.distinct, 2, "bcastByz shape (optimize={optimize})");
     }
 }

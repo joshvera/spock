@@ -614,7 +614,31 @@ pub(crate) fn compile(
         heap,
         backend,
         CompileOptions::default(),
+        None,
     )
+    .map(|(compiled, _)| compiled)
+}
+
+/// Compile the regular entries and a second entry for a trace that supplies all of an
+/// action's parameters. The trace matcher proves when it may use that entry instead of next.
+pub(crate) fn compile_trace_action(
+    program: &Program,
+    initial: &[FnId],
+    action: ActionId,
+    heap: &mut Heap,
+    backend: Backend,
+) -> R<(Compiled, Param)> {
+    let (compiled, entry) = compile_with_options_extra(
+        program,
+        initial,
+        &[],
+        &[],
+        heap,
+        backend,
+        CompileOptions::default(),
+        Some(action),
+    )?;
+    Ok((compiled, entry.expect("requested an action entry")))
 }
 
 /// Like [`compile`], also compiling `extra` zero-arg state functions (`fn(self) -> T`) into
@@ -634,7 +658,9 @@ pub(crate) fn compile_with_extra(
         heap,
         backend,
         CompileOptions::default(),
+        None,
     )
+    .map(|(compiled, _)| compiled)
 }
 
 pub(crate) fn compile_with_options(
@@ -645,7 +671,8 @@ pub(crate) fn compile_with_options(
     backend: Backend,
     opts: CompileOptions,
 ) -> R<Compiled> {
-    compile_with_options_extra(program, initial, live, &[], heap, backend, opts)
+    compile_with_options_extra(program, initial, live, &[], heap, backend, opts, None)
+        .map(|(compiled, _)| compiled)
 }
 
 /// The CPU checker observes ordinary invariants first, then any
@@ -660,6 +687,7 @@ pub(crate) fn invariant_ids(model: &spock_ir::Model) -> Vec<FnId> {
     inv_ids
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_with_options_extra(
     program: &Program,
     initial: &[FnId],
@@ -668,7 +696,8 @@ fn compile_with_options_extra(
     heap: &mut Heap,
     backend: Backend,
     opts: CompileOptions,
-) -> R<Compiled> {
+    trace_action: Option<ActionId>,
+) -> R<(Compiled, Option<Param>)> {
     let CompileOptions { rewrites, por, arms, tiered } = opts;
     let model = &program.model;
     for def in &program.types {
@@ -701,13 +730,14 @@ fn compile_with_options_extra(
     types.constants(program, c.heap.store, &c.consts)?;
     c.splits = true;
     let init_start = c.code.insts.len();
-    let init = c.action_entry(model.init, false)?;
+    let init = c.action_entry(model.init, false)?.entry;
     let init_end = c.code.insts.len();
     c.splits = false;
     // Compile subroutines only called by init before enabling arm recording.
     c.functions()?;
     c.arms = arms.then(HashMap::new);
-    let next = c.action_entry(model.next, true)?;
+    let next = c.action_entry(model.next, true)?.entry;
+    let bound = trace_action.map(|id| c.action_entry(id, true)).transpose()?;
     // Compile subroutines called from `next` while arm recording is active, then turn it off
     // so invariants/predicates don't register arms.
     c.functions()?;
@@ -779,6 +809,7 @@ fn compile_with_options_extra(
         .chain(terminal.iter().map(|p| p.entry))
         .chain(view.iter().map(|p| p.entry))
         .chain(params.values().map(|p| p.entry))
+        .chain(bound.iter().map(|p| p.entry))
         .map(|e| c.code.pos(e.at))
         .collect::<Vec<_>>();
     c.code.wants_native = c.backend == Backend::MachineCode && c.fits_native();
@@ -789,7 +820,7 @@ fn compile_with_options_extra(
         c.code.promote_native(c.heap.store)?;
     }
     let vars = c.code.layout.slots;
-    Ok(Compiled {
+    let compiled = Compiled {
         code: std::sync::Arc::new(c.code),
         vars,
         init,
@@ -809,7 +840,8 @@ fn compile_with_options_extra(
         terminal,
         por_candidates,
         extra,
-    })
+    };
+    Ok((compiled, bound))
 }
 
 /// The sleep sets of `program` (RFD0028), which `compiled` is the code of, with its `next` unrolled
@@ -1483,7 +1515,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(())
     }
 
-    fn action_entry(&mut self, id: ActionId, has_self: bool) -> R<Entry> {
+    fn action_entry(&mut self, id: ActionId, has_self: bool) -> R<Param> {
         let p = self.p;
         let a = &p.actions[id.index()];
         self.start_unrolling();
@@ -1495,14 +1527,23 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if has_self {
             scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
         }
-        self.actions.push(Frame { action: id, args: Vec::new(), names: true });
+        // init and next have no extra parameters. A direct trace call takes its
+        // remaining arguments in registers, as a parametric predicate does.
+        let mut params = Vec::new();
+        for i in u32::from(has_self)..a.params {
+            let reg = self.reg();
+            scope.set_at(LocalId(i), Bind::Reg(reg), 0);
+            params.push(reg);
+        }
+        let args = params.iter().copied().map(Bind::Reg).collect();
+        self.actions.push(Frame { action: id, args, names: true });
         let body = self.body(id);
         self.step(&body, &mut scope, Yield::Emit)?;
         self.actions.pop();
         self.emit(Inst::Ret);
         self.end_cur_memo(memo)?;
         self.check_size()?;
-        Ok(Entry { at, result: 0 })
+        Ok(Param { entry: Entry { at, result: 0 }, params })
     }
 
     /// Compiles a standalone sub-step of `owner` (used for POR ample-set candidates).

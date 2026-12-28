@@ -1,0 +1,55 @@
+{
+  "node": "v26.13.1",
+  "moduleSha256": "48edad04d9950b663a0d5cf9508f7759daa034a8ead613c0f9c2c0ad37daaec1",
+  "stackBytes": 8388608,
+  "shapes": [
+    {
+      "name": "ifs in an expression",
+      "n": 55,
+      "acceptedBytes": 196880,
+      "refusedBytes": 110320
+    },
+    {
+      "name": "calls",
+      "n": 35,
+      "acceptedBytes": 160240,
+      "refusedBytes": 45288
+    },
+    {
+      "name": "anys in a step",
+      "n": 54,
+      "acceptedBytes": 117456,
+      "refusedBytes": 80912
+    },
+    {
+      "name": "a chain of ||",
+      "n": 492,
+      "acceptedBytes": 41412,
+      "refusedBytes": 7472
+    },
+    {
+      "name": "a chain of +",
+      "n": 483,
+      "acceptedBytes": 41412,
+      "refusedBytes": 19315
+    },
+    {
+      "name": "requires",
+      "n": 487,
+      "acceptedBytes": 94604,
+      "refusedBytes": 7408
+    },
+    {
+      "name": "else-ifs of steps with lets",
+      "n": 479,
+      "acceptedBytes": 93372,
+      "refusedBytes": 9280
+    },
+    {
+      "name": "lets and requires after a choice",
+      "n": 248,
+      "acceptedBytes": 41412,
+      "refusedBytes": 18096
+    }
+  ]
+}

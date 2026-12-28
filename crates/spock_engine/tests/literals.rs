@@ -118,6 +118,27 @@ fn arithmetic_on_literals_and_constants() {
     assert_eq!(v, Value::Int(9223372036854775807));
 }
 
+#[test]
+fn remainder_by_a_constant_power_of_two_keeps_the_dividends_sign() {
+    for (x, d, expected) in [
+        (-9i64, 8i64, -1i64),
+        (-8, 8, 0),
+        (-7, 8, -7),
+        (-1, -8, -1),
+        (9, -8, 1),
+        (-7, 1, 0),
+        (-(1 << 55), -1, 0),
+        (-(1 << 55) + 1, -(1 << 55), -(1 << 55) + 1),
+        (i64::MAX, 8, 7),
+        (i64::MIN, 8, 0),
+    ] {
+        let built = format!("(self.z + ({x})) % ({d})");
+        assert_eq!(same("Int", &expected.to_string(), &built), Value::Int(expected), "{built}");
+    }
+    assert_eq!(fails("n: (self.n + (-9223372036854775807 - 1)) % -1"), "integer overflow");
+    assert_eq!(fails("n: self.n % 0"), "division by zero");
+}
+
 /// Arithmetic that overflows or divides by zero is an error only where it is evaluated.
 #[test]
 fn arithmetic_that_fails_fails_only_when_evaluated() {

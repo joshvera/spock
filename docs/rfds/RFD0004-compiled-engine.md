@@ -345,7 +345,7 @@ Leaving out MCPaxos, whose 25 states leave only the start of each command:
 - **RFD0001's meaning, exactly**, including its errors and where they are reported.
 - **TLC's answers** on the ports in `specs/`, by RFD0003's parity rule, checked by the
   oracle.
-- **Deterministic reports.** A report depends only on the program and on the options that
+- **Deterministic reports.** Apart from resource stops, a report depends only on the program and on the options that
   change the answer, such as `--max-distinct`. It never depends on the number of workers
   or on scheduling, traces included. The cache (RFD0002) relies on it, and a report that
   changes between runs can't be trusted.
@@ -703,6 +703,20 @@ loop came back on those operations, for wasm, where no code may be made at run t
 (RFD0011). Machine code still runs everything wherever it can be made.
 
 ### The search
+
+The `spock check --max-seconds N` limit applies to each explicit search.
+The search starts the clock before compilation and polls it during initial
+state generation, frontier expansion and between levels. A stop returns an
+error with the state counts and depth. An incomplete graph never reaches
+the temporal checker. Passing zero stops before the first state.
+
+Timed searches use the CPU, bypass cached results and disable partial-order
+reduction so a replay cannot start another search with a fresh budget.
+The clock is cooperative. A long compilation or a single action that does
+not emit a state can overshoot the limit. It does not bound parsing, later
+temporal analysis or an automatic proof of an abstract model. For a hard
+deadline, put the process under an external supervisor. For symbolic search,
+`--timeout` sets the solver timeout per query and requires `--symbolic`.
 
 The search goes breadth first, one level at a time:
 

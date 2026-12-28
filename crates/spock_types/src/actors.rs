@@ -175,6 +175,7 @@ pub(crate) fn desugar<'a>(
                 name: ident(enum_name, info.span),
                 type_params: Vec::new(),
                 def: TypeDef::Variant(ctors),
+                where_clause: None,
                 span: info.span,
             }));
         }
@@ -674,12 +675,14 @@ fn desugar_actor_struct(
                     new_fields.push(FieldDecl {
                         name: f.name.clone(),
                         ty: info.state_ty.clone(),
+                        where_clause: f.where_clause.clone(),
                         span: f.span,
                     });
                     if let Some(msg_enum) = &info.msg_enum {
                         new_fields.push(FieldDecl {
                             name: ident(&af.inbox_field(), f.span),
                             ty: inbox_ty(msg_enum, mb, f.span),
+                            where_clause: None,
                             span: f.span,
                         });
                     }
@@ -688,12 +691,14 @@ fn desugar_actor_struct(
                     new_fields.push(FieldDecl {
                         name: f.name.clone(),
                         ty: map_ty(id_ty.clone(), info.state_ty.clone(), f.span),
+                        where_clause: f.where_clause.clone(),
                         span: f.span,
                     });
                     if let Some(msg_enum) = &info.msg_enum {
                         new_fields.push(FieldDecl {
                             name: ident(&af.inbox_field(), f.span),
                             ty: map_ty(id_ty.clone(), inbox_ty(msg_enum, mb, f.span), f.span),
+                            where_clause: None,
                             span: f.span,
                         });
                     }
@@ -708,6 +713,7 @@ fn desugar_actor_struct(
         name: s.name.clone(),
         type_params: s.type_params.clone(),
         fields: new_fields,
+        where_clause: s.where_clause.clone(),
         span: s.span,
     };
 

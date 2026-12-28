@@ -3340,6 +3340,7 @@ dependencies = [
  "spock_ir",
  "spock_lint",
  "spock_report",
+ "spock_smt",
  "spock_syntax",
  "spock_types",
  "wasm-bindgen",

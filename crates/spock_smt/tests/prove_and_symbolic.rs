@@ -3518,3 +3518,74 @@ model set_tup { init = State::init; next = State::set_tup; deadlock = false; }
         );
     }
 }
+
+#[test]
+fn vacuity_requires_an_enabled_initial_branch_but_preserves_real_failures() {
+    for (ty, value) in [("Bool", "false"), ("Int", "2")] {
+        let spec = |init: &str| {
+            format!(
+                r#"
+            const A: Bool = false;
+            struct State {{ x: {ty} }} where false
+            impl State {{
+                action init() -> State {{ {init} }}
+                action next(self) -> State {{ self }}
+            }}
+            model m {{ init = State::init; next = State::next; deadlock = false; }}
+        "#
+            )
+        };
+        let state = format!("State {{ x: {value} }}");
+        for init in [
+            format!("require false; {state}"),
+            format!("require true && A; {state}"),
+            format!("any i in 1..=0 {{ {state} }}"),
+        ] {
+            let p = load_inline(&spec(&init), None);
+            let options = ProveOptions { no_cache: true, ..Default::default() };
+            let report = prove(&p, &options);
+            assert_eq!(report.outcome.exit_code(), 10, "{ty} {init}: {report:#?}");
+            let ProveOutcome::Failed { failures } = report.outcome else { panic!() };
+            assert_eq!(failures[0].kind, ObligationKind::Vacuity);
+            assert_eq!(failures[0].target, "init");
+            assert_eq!(report.proved + report.failed, report.obligations);
+            let unchecked = prove(&p, &ProveOptions { check_vacuity: false, ..options });
+            assert_eq!(unchecked.outcome, ProveOutcome::Proved, "{unchecked:#?}");
+        }
+        let mixed = spec(&format!("any {{ {{ require A; {state} }}, {{ require !A; {state} }} }}"));
+        let report = prove(&load_inline(&mixed, None), &ProveOptions::default());
+        assert_eq!(report.outcome.exit_code(), 12, "{report:#?}");
+        let valid = mixed.replace("where false", "where true");
+        assert_eq!(
+            prove(&load_inline(&valid, None), &ProveOptions::default()).outcome,
+            ProveOutcome::Proved
+        );
+        let invalid = spec(&format!("let a = 1 / 0; require false; {state}"));
+        let report = prove(&load_inline(&invalid, None), &ProveOptions::default());
+        let ProveOutcome::Failed { failures } = report.outcome else { panic!("{report:#?}") };
+        assert!(failures.iter().any(|f| f.kind == ObligationKind::WellDefined), "{failures:#?}");
+    }
+}
+
+#[test]
+fn vacuity_survives_projection_of_the_last_range_obligation() {
+    let p = load_inline(
+        r#"
+        struct State { x: Bool, dead: 0..=2 }
+        impl State {
+            action init() -> State { require false; State { x: false, dead: 0 } }
+            action next(self) -> State { self }
+            fn ok(self) -> Bool { self.x }
+        }
+        model m {
+            init = State::init; next = State::next;
+            constraints = [State::ok]; deadlock = false;
+        }
+    "#,
+        None,
+    );
+    for dump_smt in [false, true] {
+        let report = prove(&p, &ProveOptions { dump_smt, ..Default::default() });
+        assert_eq!(report.outcome.exit_code(), 10, "{report:#?}");
+    }
+}

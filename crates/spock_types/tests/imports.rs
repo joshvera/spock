@@ -503,3 +503,13 @@ model m {
     let err = first_error(load("spec/app.spock", &root, &mem5));
     assert_eq!(err.message, "module base::net has no item `Nope`");
 }
+
+#[test]
+fn a_present_but_unreadable_module_does_not_fall_back_to_the_library() {
+    let scratch = Scratch::new("invalid-override");
+    let entry = scratch.write("spec/demo.spock", &format!("use spock::math;\n{MODEL}"));
+    let module = scratch.write("spec/spock/math.spock", "");
+    std::fs::write(module, [0xff]).unwrap();
+    let error = first_error(load_disk(&entry, &SourceRoot::infer(&entry)));
+    assert!(error.message.contains("can't be read"), "{error:?}");
+}

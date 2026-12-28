@@ -118,7 +118,7 @@ impl Cache {
 
     /// Writes the answers, with those another run saved since this one loaded, so that runs
     /// side by side keep each other's answers.
-    pub fn save(&self, path: &Path) {
+    fn save(&self, path: &Path) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -131,8 +131,9 @@ impl Cache {
 
     /// The checker's answer for the model, from what it printed before if the cache has that.
     /// A run without a verdict, which the checker didn't finish, isn't kept.
-    pub fn answer(&mut self, checker: &dyn Checker, model: &Model) -> Answer {
-        let key = key(checker, model);
+    pub fn answer(&mut self, checker: &dyn Checker, model: &Model, path: Option<&Path>) -> Answer {
+        // A disabled cache should neither read the model's dependencies nor reuse a run.
+        let key = path.and_then(|_| key(checker, model));
         if let Some(output) = key.as_ref().and_then(|k| self.runs.get(k)) {
             return checker.parse(output);
         }
@@ -141,10 +142,12 @@ impl Cache {
             Err(why) => return Answer::not_run(why),
         };
         let answer = checker.parse(&output);
-        if let Some(key) = key
+        // Merging and rewriting the entire cache on every hit is quadratic in the suite size.
+        if let (Some(path), Some(key)) = (path, key)
             && !matches!(answer.kind, Kind::NotRun)
         {
             self.runs.insert(key, output);
+            self.save(path);
         }
         answer
     }
@@ -170,24 +173,37 @@ fn key(checker: &dyn Checker, model: &Model) -> Option<String> {
     if let Some(properties) = &model.properties {
         ("with the properties", properties).hash(&mut hasher);
     }
-    let dir = model.tla.parent()?;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "tla" || e == "cfg"))
-        .collect();
-    files.sort();
-    for file in files {
-        file.hash(&mut hasher);
-        std::fs::read(&file).ok()?.hash(&mut hasher);
-    }
+    hash_modules(model.tla.parent()?, &mut hasher)?;
     for tool in checker.tools() {
         tool.hash(&mut hasher);
         let meta = std::fs::metadata(tool).ok()?;
-        meta.len().hash(&mut hasher);
-        meta.modified().ok()?.hash(&mut hasher);
+        if meta.is_dir() {
+            // A class path directory's timestamp misses edits to existing library modules.
+            hash_modules(tool, &mut hasher)?;
+        } else {
+            meta.len().hash(&mut hasher);
+            meta.modified().ok()?.hash(&mut hasher);
+        }
     }
     Some(format!("{:016x}", hasher.finish()))
+}
+
+/// Hash the modules, configs and Java overrides in a lookup directory. Never use a
+/// partial directory listing as a cache key.
+fn hash_modules(dir: &Path, hasher: &mut impl Hasher) -> Option<()> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        if path.extension().is_some_and(|ext| ext == "tla" || ext == "cfg" || ext == "class") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    for file in files {
+        file.hash(hasher);
+        std::fs::read(file).ok()?.hash(hasher);
+    }
+    Some(())
 }
 
 /// The words that start a statement of a TLC config.
@@ -323,6 +339,24 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_class_path_module_invalidates_the_answer() {
+        let scratch = Scratch::new("class-path").unwrap();
+        let dir = scratch.path();
+        let library = dir.join("library");
+        std::fs::create_dir(&library).unwrap();
+        let checker = Absent { tool: library.clone() };
+        let model = Model { tla: dir.join("M.tla"), cfg: dir.join("M.cfg"), ..model(true) };
+        std::fs::write(&model.tla, "---- MODULE M ----\nEXTENDS Aux\n====\n").unwrap();
+        std::fs::write(&model.cfg, "SPECIFICATION Spec\n").unwrap();
+        let aux = library.join("Aux.tla");
+        std::fs::write(&aux, "---- MODULE Aux ----\nGood == TRUE \n====\n").unwrap();
+        let first = key(&checker, &model).unwrap();
+        // Overwriting a file leaves its containing directory's modification time unchanged.
+        std::fs::write(&aux, "---- MODULE Aux ----\nGood == FALSE\n====\n").unwrap();
+        assert_ne!(first, key(&checker, &model).unwrap());
+    }
+
+    #[test]
     fn the_cache_reads_what_a_checker_printed_again() {
         let dir = std::env::temp_dir().join(format!("spock-oracle-cache-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -332,11 +366,14 @@ mod tests {
         let checker = Absent { tool: dir.join("checker") };
         let model = Model { tla: dir.join("M.tla"), cfg: dir.join("M.cfg"), ..model(true) };
         let mut cache = Cache::default();
-        assert_eq!(cache.answer(&checker, &model).kind, Kind::NotRun);
+        let file = dir.join("answers.json");
+        assert_eq!(cache.answer(&checker, &model, Some(&file)).kind, Kind::NotRun);
         let printed =
             "Error: Action property line 3, col 1 to line 3, col 9 of module M is violated.";
         cache.runs.insert(key(&checker, &model).unwrap(), printed.into());
-        let answer = cache.answer(&checker, &model);
+        assert_eq!(cache.answer(&checker, &model, None).kind, Kind::NotRun);
+        let answer = cache.answer(&checker, &model, Some(&file));
+        assert!(!file.exists(), "a hit must not write the cache");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((answer.kind, answer.name), (Kind::StepProperty, None));
     }

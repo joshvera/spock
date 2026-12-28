@@ -388,3 +388,22 @@ model m{init=State::init;next=State::next;refines=[abs::main via State::as_abs h
     assert!(out.contains("abs::main via State::as_abs hiding guess: Val"), "{out}");
     assert!(out.contains("abs2::main via State::as_abs2 hiding (h1: Bool, h2: 0..=2)"), "{out}");
 }
+
+#[test]
+fn trailing_line_comments_do_not_break_the_preceding_type() {
+    let comment = format!("// {}", "a long explanation λ ".repeat(8).trim_end());
+    let source = format!(
+        "type Mistake;\n\nconst BROKEN: Set<Mistake>; {comment}\n\nstruct State {{\n    broken: Set<Mistake>, {comment}\n}}\n"
+    );
+    assert_eq!(stable(&source), source);
+    // A type that really exceeds the code width must still break. The
+    // separator before the comment must not push a 100-column line over.
+    for width in 98..=102 {
+        let name = "A".repeat(width - "const X: Set<>;".len());
+        let code = format!("const X: Set<{name}>;");
+        let plain = stable(&code);
+        let annotated = stable(&format!("{code} {comment}"));
+        assert_eq!(annotated, format!("{} {comment}\n", plain.trim_end()));
+        assert_eq!(plain.lines().count() > 1, width > 100);
+    }
+}

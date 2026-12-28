@@ -76,6 +76,8 @@ fn err<T>(message: impl Into<String>) -> Result<T> {
 pub const MAX_ELEMENTS: usize = 1 << 24;
 /// The most elements of a set whose subsets the runtime builds.
 const MAX_SUBSETS_OF: usize = 20;
+/// Streaming only needs an index for each subset, all of which must be small integers.
+const MAX_STREAMED_SUBSET_BITS: usize = 54;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SetOp {
@@ -251,6 +253,9 @@ impl<'s> Heap<'s> {
 
     /// `a op b`: overflow and division by zero are errors, and `/` and `%` round toward
     /// zero, as in Rust.
+    // Each VM opcode supplies a known operation. Specialize here so the
+    // interpreter does not dispatch a second time for every integer op.
+    #[inline(always)]
     pub fn arith(&mut self, op: Arith, a: Word, b: Word) -> Result<Word> {
         let (x, y) = (self.as_int(a), self.as_int(b));
         if matches!(op, Arith::Div | Arith::Rem) && y == 0 {
@@ -684,7 +689,7 @@ impl<'s> Heap<'s> {
     /// coefficients `C(n, k)` never overflow `u64`.
     pub fn subsets_count(&self, s: Word) -> Result<usize> {
         let n = set_len(self.store, s);
-        if n > 54 || (1u64 << n) > usize::MAX as u64 {
+        if n > MAX_STREAMED_SUBSET_BITS || (1u64 << n) > usize::MAX as u64 {
             return err(format!(
                 "the subsets of a set of {n} elements are more than spock builds (2^{MAX_SUBSETS_OF})"
             ));
@@ -707,34 +712,22 @@ impl<'s> Heap<'s> {
     /// The `idx`-th subset of `s` in Spock's canonical set order (shorter first, then
     /// lexicographical), matching `self.subsets(s)[idx]` without building the powerset.
     pub fn subset_at(&mut self, s: Word, idx: Word) -> Word {
-        let store = self.store;
-        let mut buf = [Word::FALSE; 56];
-        let elements = set_words(store, s, &mut buf);
-        let n = elements.len();
-        let mut rem = self.as_int(idx) as u64;
-        let mut k = 0usize;
-        loop {
-            let count = binom(n, k);
-            if rem < count {
-                break;
-            }
-            rem -= count;
-            k += 1;
+        let rank = self.as_int(idx) as u64;
+        if rank == 0 {
+            return Word::EMPTY_SET;
         }
+        if let Some((mask, _, _)) = s.small_set_parts() {
+            // A nonempty subset has the same tag and type as the original set.
+            let selected = subset_mask(mask, rank);
+            return Word::from_bits((s.raw() & !mask) | selected);
+        }
+        let elements = self.store.words(s);
+        let mut selected = subset_mask((1u64 << elements.len()) - 1, rank);
         let mut out = self.take_scratch();
-        out.reserve(k);
-        let mut left = k;
-        for (i, &el) in elements.iter().enumerate() {
-            if left == 0 {
-                break;
-            }
-            let with_el = binom(n - 1 - i, left - 1);
-            if rem < with_el {
-                out.push(el);
-                left -= 1;
-            } else {
-                rem -= with_el;
-            }
+        out.reserve(selected.count_ones() as usize);
+        while selected != 0 {
+            out.push(elements[selected.trailing_zeros() as usize]);
+            selected &= selected - 1;
         }
         self.intern_scratch(Kind::Set, out)
     }
@@ -1616,17 +1609,49 @@ impl<'s> Heap<'s> {
     }
 }
 
-/// Binomial coefficient `C(n, k)`, exact without `u64` overflow for all `n <= 54`.
-fn binom(n: usize, k: usize) -> u64 {
-    if k > n {
-        return 0;
+/// Pascal's triangle for the streamed powerset. Each row sums to at most 2^54.
+static BINOM: [[u64; MAX_STREAMED_SUBSET_BITS + 1]; MAX_STREAMED_SUBSET_BITS + 1] = {
+    let mut rows = [[0; MAX_STREAMED_SUBSET_BITS + 1]; MAX_STREAMED_SUBSET_BITS + 1];
+    let mut n = 0;
+    while n <= MAX_STREAMED_SUBSET_BITS {
+        rows[n][0] = 1;
+        let mut k = 1;
+        while k <= n {
+            rows[n][k] = rows[n - 1][k - 1] + rows[n - 1][k];
+            k += 1;
+        }
+        n += 1;
     }
-    let k = k.min(n - k);
-    let mut c: u64 = 1;
-    for i in 0..k {
-        c = c * (n - i) as u64 / (i + 1) as u64;
+    rows
+};
+
+/// Select a subset of the set bits, in cardinality then lexicographic order.
+/// IterSubsets checks the cardinality and supplies ranks below 2^n.
+fn subset_mask(mut available: u64, mut rank: u64) -> u64 {
+    let mut n = available.count_ones() as usize;
+    let row = &BINOM[n];
+    let mut k = 0;
+    while rank >= row[k] {
+        rank -= row[k];
+        k += 1;
     }
-    c
+    let mut selected = 0;
+    while k != 0 {
+        if k == n {
+            return selected | available;
+        }
+        // The first C(n-1,k-1) subsets of this size include the least element.
+        n -= 1;
+        let with_least = BINOM[n][k - 1];
+        if rank < with_least {
+            selected |= available & available.wrapping_neg();
+            k -= 1;
+        } else {
+            rank -= with_least;
+        }
+        available &= available - 1;
+    }
+    selected
 }
 
 #[cfg(test)]
@@ -1636,6 +1661,53 @@ mod tests {
 
     fn int(n: i32) -> Word {
         Word::int(n)
+    }
+
+    #[test]
+    fn packed_constructor_search_agrees_with_sorted_set_and_map_order() {
+        // #90. Include the signed endpoints and their heap-backed neighbors.
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let bound = 1i64 << 33;
+        let key = |heap: &mut Heap, n| heap.data(Word::ctor(1, 0), &[Word::small(n).unwrap()]);
+        let minus_one = key(&mut heap, -1);
+        let zero = key(&mut heap, 0);
+        let pair = heap.set(&mut vec![minus_one, zero]);
+        let singleton = heap.set(&mut vec![minus_one]);
+        assert_eq!(heap.set_op(SetOp::Union, pair, singleton), pair);
+        let map = heap.map(&mut [(minus_one, int(1)), (zero, int(2))]).unwrap();
+        let updated = heap.put(map, minus_one, int(9));
+        assert_eq!(heap.get(updated, minus_one).unwrap(), int(9));
+        assert_eq!(heap.remove(updated, minus_one), heap.remove(map, minus_one));
+
+        let mut keys = (-32..=32)
+            .chain([-bound - 1, -bound, bound - 1, bound])
+            .map(|n| key(&mut heap, n))
+            .collect::<Vec<_>>();
+        let set = heap.set(&mut keys);
+        for &k in &keys {
+            assert!(heap.contains(set, k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn packed_constructor_sort_keys_preserve_constructor_and_unsigned_payload_order() {
+        let store = Store::new(8, 1);
+        for (a, b) in [
+            (Word::atom(0, 0), Word::atom(8192, 1)),
+            (Word::ctor(0, 0), Word::ctor(8192, 1)),
+            (int(-1), int(0)),
+            (int(0), int(-1)),
+        ] {
+            let pack =
+                |index, payload| Word::try_small_ctor1(Word::ctor(1, index), payload).unwrap();
+            for (x, y) in [(pack(0, a), pack(0, b)), (pack(0, b), pack(1, a))] {
+                assert_eq!(
+                    x.small_ctor1_order_key().cmp(&y.small_ctor1_order_key()),
+                    cmp(&store, x, y)
+                );
+            }
+        }
     }
 
     #[test]
@@ -1818,6 +1890,36 @@ mod tests {
                 assert_eq!(heap.subset_at(s, int(i as i32)), sub, "n={n}, idx={i}");
             }
         }
+    }
+
+    #[test]
+    fn streamed_subsets_preserve_sparse_masks_tags_and_heap_order() {
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        for set in [
+            Word::small_int_set((1 << 55) | 0b10110101),
+            Word::small_atom_set(42, (1 << 31) | 0b10110101),
+            Word::small_ctor_set(77, (1 << 31) | 0b10110101),
+            heap.set_sorted(&[int(-1), int(0), int(2), int(84)]),
+        ] {
+            let built = heap.subsets(set).unwrap();
+            for (i, &expected) in store.words(built).iter().enumerate() {
+                assert_eq!(heap.subset_at(set, int(i as i32)), expected, "set={set:?}, rank={i}");
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_subset_rank_at_the_limit() {
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let all = Word::small_int_set((1 << 54) - 1);
+        let last = heap.int((1 << 54) - 1);
+        let before = heap.int((1 << 54) - 2);
+        assert_eq!(heap.subset_at(all, last), all);
+        assert_eq!(heap.subset_at(all, before), Word::small_int_set((1 << 54) - 2));
+        assert_eq!(heap.subset_at(all, int(55)), Word::small_int_set(3));
+        assert!(heap.subsets_count(Word::small_int_set((1 << 55) - 1)).is_err());
     }
 
     #[test]

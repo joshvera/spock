@@ -16,7 +16,7 @@ syntax match spockBuiltin "\<\%(always\|eventually\|leads_to\|guarantees\|after\
 syntax match spockControl "\<receive\>\ze\s*{"
 syntax match spockControl "\<\%(send\|send_all\)\>\ze\s*("
 syntax match spockControl "\<\%(exists_var\|forall_var\)\>\ze\s\+[A-Za-z_][A-Za-z0-9_]*\s*\%(:\|\<in\>\)"
-syntax match spockSetting "\<\%(init\|next\|assumptions\|invariants\|inductive\|step_properties\|constraints\|step_constraints\|properties\|fairness\|symmetry\|view\|deadlock\|terminal\|hidden\|expect\|mailbox\|faults\)\>\ze\s*=\%([=>]\)\@!"
+syntax match spockSetting "\<\%(init\|next\|assumptions\|invariants\|inductive\|step_properties\|constraints\|step_constraints\|properties\|fairness\|symmetry\|view\|deadlock\|terminal\|hidden\|check\|expect\|mailbox\|faults\)\>\ze\s*=\%([=>]\)\@!"
 syntax match spockNumber "\<[0-9][0-9_]*\%([iu]\%(8\|16\|32\|64\)\)\?\>"
 syntax match spockDelimiter "[{}()\[\],;:.]"
 syntax match spockOperator "\v(\.\.\=|\=\=\>|\:\:|\.\.|\-\>|\=\>|\=\=|\!\=|\<\=|\>\=|\&\&|\|\||\+\+|\<|\>|\=|\!|\||\&|\^|\+|\-|\*|\/|\%|\?|\#)"

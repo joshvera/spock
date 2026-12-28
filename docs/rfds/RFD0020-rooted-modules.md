@@ -221,6 +221,39 @@ names it from the root.
 - **TLA+** finds `EXTENDS` and `INSTANCE` modules by name in the spec's directory and a
   library path, the search this RFD avoids.
 
+## Bundled modules
+
+The checker includes six source modules. They use the same Spock parser, type checker
+and evaluators as project code. The CLI, trace tools and in-memory wasm reader resolve
+the same imports without installing or fetching files.
+
+```rust
+use spock::quorum;
+use spock::math::clamp;
+
+fn elected(members: Set<Int>, votes: Set<Int>) -> Bool {
+    quorum::quorum(members, votes)
+}
+```
+
+A project file such as `spock/quorum.spock` under the source root takes precedence.
+A syntax error in that file is reported to the caller. The embedded fallback applies
+only to known module names. Ordinary project files still use the root and cycle checks
+above. Selective and glob imports work as for any source module.
+
+| Module | Operations |
+| --- | --- |
+| `spock::quorum` | `majority(members)` gives the threshold. `count(members, votes)` and `quorum(members, votes)` ignore outsiders. `at_least(votes, k)` counts distinct votes. |
+| `spock::graph` | Use a set of directed edges. `reachable(edges, x)` includes x. `shortest_path(edges, x, y)` gives the hop count or `None`. `acyclic(edges)`, `connected(nodes, edges)` and `component(nodes, edges, x)` use positive-length paths for cycle detection and mutual reachability for strong connectivity. |
+| `spock::clock` | `tick` and `receive` advance a Lamport clock. `before` compares vector clocks strictly on the same domain. |
+| `spock::bag` | `count` treats absent keys as zero. `add` returns the map with one more occurrence. |
+| `spock::math` | Integer `min`, `max` and `clamp(x, lo, hi)` for ordered bounds. |
+| `spock::random` | `coin()`, `peers(nodes, me)` and `backoff(ceiling)` build finite domains. Backoff includes both zero and the ceiling. |
+
+A random choice stays visible in the action. For example, after `use spock::random;`,
+write `random bit in random::coin() { State { bit } }`. The standard random-model
+restrictions and checks apply.
+
 ## Unresolved questions
 
 1. Should an entry outside an explicit root be an error, so that every file of a graph is

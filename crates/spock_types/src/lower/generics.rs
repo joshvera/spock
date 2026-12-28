@@ -186,7 +186,7 @@ impl<'a> Lowerer<'a> {
                                 for f in fields {
                                     this.forbid_any_trait_nested(&f.ty, "a variant payload")?;
                                 }
-                                this.fields(fields)?
+                                this.fields(fields, None)?
                             }
                             ast::Payload::Positional(types) => {
                                 let mut fields = Vec::new();
@@ -281,7 +281,7 @@ impl<'a> Lowerer<'a> {
                 let ty = this.intern(Type::Def(id));
                 this.mono_types.insert(cache_key.clone(), ty);
                 this.mono_origin.insert(id, (key.to_owned(), arg_tys.to_vec()));
-                let fields = this.fields(&item.fields)?;
+                let fields = this.fields(&item.fields, None)?;
                 for (idx, decl) in item.fields.iter().enumerate() {
                     if let TypeExprKind::AnyTrait(path, targs) = &decl.ty.kind {
                         let trait_key = if targs.is_empty() {

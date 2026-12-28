@@ -42,6 +42,7 @@ fn step_predicate(span: Span, around: Around) -> R<()> {
 
 mod bitvec;
 mod branching;
+mod clauses;
 mod defunc;
 mod generics;
 mod ghost;
@@ -204,10 +205,12 @@ fn lower_prepared(
         allow_abstract,
         program,
         expect: crate::Expect::Ok,
+        check: true,
         specs: HashMap::new(),
         types: HashMap::new(),
         alias_stack: HashSet::new(),
         alias_tys: HashMap::new(),
+        refined_aliases: Vec::new(),
         ctors: HashMap::new(),
         consts: HashMap::new(),
         const_items: HashMap::new(),
@@ -275,7 +278,7 @@ fn lower_prepared(
         let d = Diagnostic::new(span, format!("internal error: {invalid}")).in_file(&file);
         return Err(vec![d]);
     }
-    Ok(crate::Loaded { program: lowerer.program, expect: lowerer.expect })
+    Ok(crate::Loaded { program: lowerer.program, expect: lowerer.expect, check: lowerer.check })
 }
 
 /// Which structs' `impl Trait` blocks in a unit are activated for automatic model expansion.
@@ -687,6 +690,19 @@ enum TypeName<'a> {
     Def(TypeId),
     /// A type alias, or a type a `use` gives, with the unit whose names its target means.
     Alias(&'a TypeExpr, usize),
+    /// Only the direct-field path can lower this to its base. Ordinary alias expansion
+    /// must never erase a predicate in a constant, generic instance, or collection.
+    Refined(usize),
+}
+
+/// A refined alias has one predicate in the declaring unit, and a check at each
+/// field using its base type. Keeping the uses with the declaration preserves order.
+struct RefinedAlias<'a> {
+    key: String,
+    unit: usize,
+    base: &'a TypeExpr,
+    clause: &'a Expr,
+    fields: Vec<(TypeId, usize)>,
 }
 
 #[derive(Clone)]
@@ -723,6 +739,7 @@ struct Lowerer<'a> {
     allow_abstract: bool,
     program: ir::Program,
     expect: crate::Expect,
+    check: bool,
     /// Every unit's specs, by qualified name, with their units.
     specs: HashMap<String, (&'a ast::SpecItem, usize)>,
     /// Types, constants, constructors and callables are by qualified name: `State`,
@@ -732,6 +749,7 @@ struct Lowerer<'a> {
     /// What each alias names, lowered once: a range's bounds are new constants each time
     /// they're lowered, and `Option<Node>` must be one type wherever it's written.
     alias_tys: HashMap<String, Ty>,
+    refined_aliases: Vec<RefinedAlias<'a>>,
     /// Constructor names and the variants that have them.
     ctors: HashMap<String, Vec<(TypeId, u32)>>,
     consts: HashMap<String, (ConstId, Ty)>,
@@ -986,6 +1004,7 @@ const SETTINGS: &[&str] = &[
     "deadlock",
     "terminal",
     "hidden",
+    "check",
     "expect",
 ];
 
@@ -1101,13 +1120,14 @@ impl<'a> Lowerer<'a> {
             });
             return Err(errors);
         }
+        let clauses = self.where_clauses().map_err(one)?;
         if self.model.is_some() {
-            self.in_unit(0, |this| this.lower_model()).map_err(one)?;
-            if !self.pending_mono_bodies.is_empty() {
-                let more = self.drain_pending_mono_bodies();
-                if !more.is_empty() {
-                    return Err(more);
-                }
+            self.in_unit(0, |this| this.lower_model(&clauses)).map_err(one)?;
+        }
+        if !self.pending_mono_bodies.is_empty() {
+            let more = self.drain_pending_mono_bodies();
+            if !more.is_empty() {
+                return Err(more);
             }
         }
         self.finalize_fn_types();
@@ -1238,6 +1258,9 @@ impl<'a> Lowerer<'a> {
                 }
                 Item::Struct(s) => (&s.name, TypeDefKind::Struct(Vec::new()), s.span),
                 Item::Type(t) if !t.type_params.is_empty() => {
+                    if let Some(clause) = &t.where_clause {
+                        return err(clause.span, "`where` is not supported on generic aliases");
+                    }
                     let key = self.q(&t.name.text);
                     if self.types.contains_key(&key)
                         || self.generic_structs.contains_key(&key)
@@ -1259,7 +1282,29 @@ impl<'a> Lowerer<'a> {
                 }
                 Item::Type(t) => match &t.def {
                     ast::TypeDef::Alias(target) => {
-                        self.declare_type_name(&t.name, TypeName::Alias(target, self.cur))?;
+                        let def = if let Some(clause) = &t.where_clause {
+                            if t.name.text.parse::<ir::bitvec::BitVecType>().is_ok()
+                                || t.name.text.parse::<ir::float::FloatType>().is_ok()
+                                || t.name.text == "Self"
+                            {
+                                return err(
+                                    t.name.span,
+                                    "a refined alias cannot shadow a built-in type",
+                                );
+                            }
+                            let index = self.refined_aliases.len();
+                            self.refined_aliases.push(RefinedAlias {
+                                key: self.q(&t.name.text),
+                                unit: self.cur,
+                                base: target,
+                                clause,
+                                fields: Vec::new(),
+                            });
+                            TypeName::Refined(index)
+                        } else {
+                            TypeName::Alias(target, self.cur)
+                        };
+                        self.declare_type_name(&t.name, def)?;
                         continue;
                     }
                     ast::TypeDef::Variant(_) => (&t.name, TypeDefKind::Variant(Vec::new()), t.span),
@@ -1462,7 +1507,7 @@ impl<'a> Lowerer<'a> {
                     else {
                         continue;
                     };
-                    let fields = self.fields(&s.fields)?;
+                    let fields = self.fields(&s.fields, Some(id))?;
                     for (idx, decl) in s.fields.iter().enumerate() {
                         if let TypeExprKind::AnyTrait(path, targs) = &decl.ty.kind {
                             let trait_key = if targs.is_empty() {
@@ -1504,7 +1549,7 @@ impl<'a> Lowerer<'a> {
                                 for f in fields {
                                     self.forbid_any_trait_nested(&f.ty, "a variant payload")?;
                                 }
-                                self.fields(fields)?
+                                self.fields(fields, None)?
                             }
                             ast::Payload::Positional(types) => {
                                 let mut fields = Vec::new();
@@ -1532,8 +1577,17 @@ impl<'a> Lowerer<'a> {
                     }
                     self.program.types[id.index()].kind = TypeDefKind::Variant(ctors);
                 }
-                Item::Type(ast::TypeItem { name, def: ast::TypeDef::Alias(_), .. }) => {
-                    self.named_type(name)?;
+                Item::Type(ast::TypeItem {
+                    name,
+                    def: ast::TypeDef::Alias(base),
+                    where_clause,
+                    ..
+                }) => {
+                    if where_clause.is_some() {
+                        self.refined_base(&self.q(&name.text), base, self.cur)?;
+                    } else {
+                        self.named_type(name)?;
+                    }
                 }
                 _ => {}
             }
@@ -1541,7 +1595,7 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    fn fields(&mut self, decls: &[ast::FieldDecl]) -> R<Vec<ir::Field>> {
+    fn fields(&mut self, decls: &[ast::FieldDecl], owner: Option<TypeId>) -> R<Vec<ir::Field>> {
         let mut fields: Vec<ir::Field> = Vec::new();
         for decl in decls {
             if fields.iter().any(|f| f.name == decl.name.text) {
@@ -1554,7 +1608,19 @@ impl<'a> Lowerer<'a> {
                     format!("struct cannot declare both `{bare}` and `#{bare}`"),
                 );
             }
-            let ty = self.ty(&decl.ty)?;
+            let ty = if let Some(owner) = owner
+                && !self.refined_aliases.is_empty()
+                && let TypeExprKind::Path(path, args) = &decl.ty.kind
+                && args.is_empty()
+                && let Some(TypeName::Refined(index)) = self.types.get(&self.qualify(path)).copied()
+            {
+                let alias = &mut self.refined_aliases[index];
+                alias.fields.push((owner, fields.len()));
+                let (key, base, unit) = (alias.key.clone(), alias.base, alias.unit);
+                self.refined_base(&key, base, unit)?
+            } else {
+                self.ty(&decl.ty)?
+            };
             fields.push(ir::Field { name: decl.name.text.clone(), ty, span: self.sp(decl.span) });
         }
         Ok(fields)
@@ -1575,6 +1641,14 @@ impl<'a> Lowerer<'a> {
         let res = (|| loop {
             match self.types.get(&cur_key).copied() {
                 Some(TypeName::Def(id)) => return Ok(self.intern(Type::Def(id))),
+                Some(TypeName::Refined(..)) => {
+                    return err(
+                        cur_name.span,
+                        format!(
+                            "refined alias {cur_key} is only supported as the direct type of a state field"
+                        ),
+                    );
+                }
                 Some(TypeName::Alias(target, unit)) => {
                     if let Some(ty) = self.alias_tys.get(&cur_key) {
                         return Ok(*ty);
@@ -2882,7 +2956,7 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Call { callee, args } => self.call_expr(b, callee, args, want, span),
             ExprKind::Method { receiver, method, args } => {
-                self.method_expr(b, receiver, method, args, span)
+                self.method_expr(b, receiver, method, args, want, span)
             }
             ExprKind::Field { base, field } => {
                 let base = self.expr(b, base, None)?;
@@ -2918,7 +2992,11 @@ impl<'a> Lowerer<'a> {
                 Ok(self.mk(K::Component(Box::new(base), *index), ty, span))
             }
             ExprKind::Index { base, index } => {
-                let base = self.expr(b, base, None)?;
+                // An empty sequence has no element from which to learn the result type.
+                // An empty map would also need a key type, which the result cannot supply.
+                let base_want =
+                    if empty_seq(base) { want.map(|t| self.intern(Type::Seq(t))) } else { None };
+                let base = self.expr(b, base, base_want)?;
                 match self.program.ty(base.ty).clone() {
                     Type::Map(k, v) => {
                         let index = self.expr(b, index, Some(k))?;
@@ -3199,7 +3277,16 @@ impl<'a> Lowerer<'a> {
                 }
                 b.enter();
                 let result = (|| {
-                    let Bound { binders: lowered, parts } = self.binders(b, binders)?;
+                    let choice = if *quant == Quant::Choose
+                        && matches!(binders.as_slice(),
+                        [ast::Binder {domain: ast::Domain::In(set), ..}] if empty_set(set))
+                    {
+                        want
+                    } else {
+                        None
+                    };
+                    let Bound { binders: lowered, parts } =
+                        self.binders_with_hint(b, binders, choice)?;
                     let bool_ty = self.bool_ty();
                     let body = with_lets(parts, self.block(b, body, Some(bool_ty))?);
                     match quant {
@@ -3463,7 +3550,7 @@ impl<'a> Lowerer<'a> {
                 let id = match self.types.get(&key).copied() {
                     Some(TypeName::Def(id)) => id,
                     // `Color::Black`, where `type Color = lib::Color;`.
-                    Some(TypeName::Alias(..)) => {
+                    Some(TypeName::Alias(..) | TypeName::Refined(..)) => {
                         let aliased = self.type_named(&key, &ty_ident)?;
                         match *self.program.ty(aliased) {
                             Type::Def(id) => id,
@@ -3928,8 +4015,23 @@ impl<'a> Lowerer<'a> {
                 let [keys, values] = args else {
                     return err(span, "maps takes a set of keys and a set of values");
                 };
-                let keys = self.expr(b, &keys.value, None)?;
-                let values = self.expr(b, &values.value, None)?;
+                // maps(K, V) returns Set<Map<K, V>>. Pass context only to an
+                // ambiguous domain. A typed domain keeps its own range and Nat checks.
+                let domains = want.and_then(|t| match self.program.ty(t) {
+                    Type::Set(map) => match *self.program.ty(*map) {
+                        Type::Map(k, v) => Some((k, v)),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let keys_want = domains
+                    .filter(|_| empty_set(&keys.value))
+                    .map(|(k, _)| self.intern(Type::Set(k)));
+                let values_want = domains
+                    .filter(|_| empty_set(&values.value))
+                    .map(|(_, v)| self.intern(Type::Set(v)));
+                let keys = self.expr(b, &keys.value, keys_want)?;
+                let values = self.expr(b, &values.value, values_want)?;
                 let (Type::Set(k), Type::Set(v)) =
                     (self.program.ty(keys.ty).clone(), self.program.ty(values.ty).clone())
                 else {
@@ -4121,11 +4223,32 @@ impl<'a> Lowerer<'a> {
         receiver: &Expr,
         method: &ast::Ident,
         args: &[ast::Arg],
+        want: Option<Ty>,
         span: Span,
     ) -> R<ir::Expr> {
         use ir::{Builtin as B, ExprKind as K};
-        let recv = self.expr(b, receiver, None)?;
         let name = method.text.as_str();
+        if empty_seq(receiver)
+            && name == "push"
+            && want.is_none()
+            && let [arg] = args
+        {
+            self.positional(args)?;
+            let item = self.expr(b, &arg.value, None)?;
+            let ty = self.intern(Type::Seq(item.ty));
+            let recv = self.expr(b, receiver, Some(ty))?;
+            return Ok(self.mk(K::Builtin(B::Push, vec![recv, item]), ty, span));
+        }
+        let recv_want = if empty_seq(receiver) {
+            match name {
+                "head" => want.map(|t| self.intern(Type::Seq(t))),
+                "tail" | "slice" | "push" | "update" => want,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let recv = self.expr(b, receiver, recv_want)?;
         // Opaque `any Trait` receiver: dispatch strictly through the trait's declared methods.
         if let Opaque::Trait(trait_key) = self.expr_opaque(b, &recv) {
             let Some(sig) =
@@ -4968,7 +5091,17 @@ impl<'a> Lowerer<'a> {
             ExprKind::Set(items) | ExprKind::Seq(items) => {
                 items.iter().all(|item| self.needs_context(b, item))
             }
+            ExprKind::Index { base, .. } => empty_seq(base),
+            ExprKind::Method { receiver, method, .. } => {
+                matches!(method.text.as_str(), "head" | "tail" | "slice" | "push" | "update")
+                    && empty_seq(receiver)
+            }
+            ExprKind::Quant { quant: Quant::Choose, binders, .. } => matches!(binders.as_slice(),
+                [ast::Binder {domain: ast::Domain::In(set), ..}] if empty_set(set)),
             ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Path(p) if p.text() == "maps" => {
+                    args.iter().any(|arg| empty_set(&arg.value))
+                }
                 ExprKind::Path(p) if p.text() == "Some" => {
                     matches!(args.as_slice(), [arg] if self.needs_context(b, &arg.value))
                 }
@@ -5308,6 +5441,15 @@ impl<'a> Lowerer<'a> {
     /// takes a tuple apart, `(a, b) in s`, binds the whole tuple, and the `let`s of its parts
     /// go around what the binders scope.
     fn binders(&mut self, b: &mut Body, binders: &[ast::Binder]) -> R<Bound> {
+        self.binders_with_hint(b, binders, None)
+    }
+
+    fn binders_with_hint(
+        &mut self,
+        b: &mut Body,
+        binders: &[ast::Binder],
+        choice: Option<Ty>,
+    ) -> R<Bound> {
         if self.depth + binders.len() > MAX_EXPR_DEPTH
             && let Some(first) = binders.first()
         {
@@ -5315,7 +5457,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut out = Bound { binders: Vec::new(), parts: Vec::new() };
         for binder in binders {
-            let (domain, ty) = self.domain(b, &binder.domain)?;
+            let (domain, ty) = self.domain_want(b, &binder.domain, choice)?;
             if let ir::Domain::Set(set) = &domain
                 && out.parts.iter().any(|(part, _)| mentions(set, *part))
             {
@@ -6599,7 +6741,9 @@ impl<'a> Lowerer<'a> {
             let model = self.require_model()?;
             (model.name.text.clone(), model.span)
         };
-        for key in SETTINGS.iter().filter(|key| **key != "assumptions" && **key != "expect") {
+        for key in
+            SETTINGS.iter().filter(|key| !matches!(**key, "assumptions" | "check" | "expect"))
+        {
             if let Some(e) = settings.get(key) {
                 return err(
                     e.span,
@@ -6667,7 +6811,7 @@ impl<'a> Lowerer<'a> {
         Ok(fairness)
     }
 
-    fn lower_model(&mut self) -> R<()> {
+    fn lower_model(&mut self, clauses: &[(TypeId, FnId)]) -> R<()> {
         let (model_name, model_span, entries) = {
             let model = self.require_model()?;
             (model.name, model.span, model.entries.clone())
@@ -6797,7 +6941,18 @@ impl<'a> Lowerer<'a> {
             }
             Ok(ids)
         };
-        m.invariants = predicates(self, "invariants", 1)?;
+        m.invariants = self.state_clauses(clauses)?;
+        if no_states && let Some(check) = m.invariants.first() {
+            return err(
+                model_name.span,
+                format!(
+                    "model {} has no states without init and next, so `{}` would check nothing",
+                    m.name,
+                    self.program.fns[check.index()].name
+                ),
+            );
+        }
+        m.invariants.extend(predicates(self, "invariants", 1)?);
         m.inductive = predicates(self, "inductive", 1)?;
         m.constraints = predicates(self, "constraints", 1)?;
         m.step_properties = predicates(self, "step_properties", 2)?;
@@ -6823,6 +6978,12 @@ impl<'a> Lowerer<'a> {
                     _ => return err(e.span, format!("{} isn't an abstract type", p.text())),
                 }
             }
+        }
+        if let Some(value) = settings.get("check") {
+            let ExprKind::Bool(v) = value.kind else {
+                return err(value.span, "check is `true` or `false`");
+            };
+            self.check = v;
         }
         if let Some(value) = settings.get("deadlock") {
             let ExprKind::Bool(v) = value.kind else {
@@ -7094,10 +7255,11 @@ impl<'a> Lowerer<'a> {
                     return err(e.span, "not a temporal formula");
                 };
                 let name = path.text();
-                // A fairness also takes `changes:`, and reads its own arguments.
-                if !matches!(name.as_str(), "weakly_fair" | "strongly_fair") {
-                    self.positional(args)?;
+                // Fairness validates its own optional named `changes` argument.
+                if matches!(name.as_str(), "weakly_fair" | "strongly_fair") {
+                    return self.fair(b, e, state, depth);
                 }
+                self.positional(args)?;
                 let arg = |this: &mut Self, b: &mut Body, i: usize| {
                     this.temporal_in(b, &args[i].value, state, depth, Around::Operator, changes)
                 };
@@ -7219,7 +7381,6 @@ impl<'a> Lowerer<'a> {
                         err(e.span, format!("{name} takes one formula"))
                     }
                     ("leads_to", _) => err(e.span, "leads_to takes two formulas"),
-                    ("weakly_fair" | "strongly_fair", _) => self.fair(b, e, state, depth),
                     _ => match self.callables.get(&self.qualify(path)).cloned() {
                         Some(Callable::Formula { item, fairness: false, unit })
                             if args.is_empty() =>
@@ -7976,6 +8137,16 @@ fn mentions(e: &ir::Expr, local: LocalId) -> bool {
     let mut found = false;
     e.visit(&mut |e| found |= matches!(e.kind, ir::ExprKind::Local(l) if l == local));
     found
+}
+
+// A literal without elements has no independent type. Do not treat a
+// nonempty literal of unsuffixed floats this way: it can still supply F64.
+fn empty_seq(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Seq(items) if items.is_empty())
+}
+
+fn empty_set(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Set(items) if items.is_empty())
 }
 
 fn reaches_itself(edges: &[Vec<usize>]) -> Vec<bool> {

@@ -288,3 +288,15 @@ fn fairness_in_a_formula_takes_changes() {
     );
     assert!(program.is_ok(), "{:?}", program.err());
 }
+
+#[test]
+fn temporal_fairness_accepts_only_the_changes_view() {
+    for kind in ["weakly_fair", "strongly_fair"] {
+        let call = format!("{kind}(State::next, changes: fn(s: State) {{ s.done }})");
+        let property = format!("properties = [{call} ==> eventually(fn(s: State) {{ s.done }})];");
+        let program = load_model("", &property).unwrap();
+        program.validate().unwrap();
+        let err = load_model("", &property.replace("changes:", "view:")).unwrap_err();
+        assert!(err.contains("changes:"), "{err}");
+    }
+}

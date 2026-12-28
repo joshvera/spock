@@ -313,11 +313,12 @@ lines, and the `State N:` lines of the trace.
 
 What TLC prints is cached in `target/spock-oracle/tlc.json`, and the oracle reads TLC's
 answer from it each time, so reading TLC's output better needs no new run. The key is a
-digest of the spec and config paths, the contents of every `.tla` and `.cfg` file in the
-spec's directory, whether the config's symmetry is dropped and action composition is on,
-the spec and properties a pair checks instead of the config's, and the jar's and class
-path's sizes and times. A run without a verdict (TLC didn't run, or didn't finish) isn't
-cached. `--no-cache` ignores the cache.
+digest of the spec and config paths, the config's contents, whether the config's
+symmetry is dropped and action composition is on, the spec and properties a pair
+checks instead of the config's, and jar sizes and times. For each class path directory
+and the spec's directory it includes the names and contents of the `.tla`, `.cfg` and
+`.class` files directly in that directory. An unfinished TLC run isn't cached.
+`--no-cache` ignores the cache.
 
 ### Running everystate
 

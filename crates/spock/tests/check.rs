@@ -438,3 +438,26 @@ fn check_gpu_matches_cpu_and_falls_back_when_ineligible() {
     assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(run.stderr.contains("falling back to CPU engine"), "stderr:\n{}", run.stderr);
 }
+
+#[test]
+fn explicit_wall_time_limits_are_distinct_from_symbolic_timeouts() {
+    let model = "specs/two_phase.spock";
+    let bad = spock(&["check", model, "--timeout", "2"]);
+    assert_ne!(bad.code, 0);
+    assert!(bad.stderr.contains("--symbolic"), "{}", bad.stderr);
+    let both = spock(&["check", model, "--max-seconds", "1", "--symbolic"]);
+    assert_ne!(both.code, 0);
+    assert!(both.stderr.contains("--max-seconds"), "{}", both.stderr);
+    // A cached success cannot answer a zero-budget run, and a timeout
+    // cannot poison the unbounded cache.
+    assert_eq!(json(&["check", model]).0, 0);
+    for flag in ["--gpu", "--no-gpu"] {
+        let (code, report) = json(&["check", model, "--max-seconds", "0", flag]);
+        assert_ne!(code, 0);
+        assert_eq!(report["outcome"]["kind"], "error", "{report}");
+        assert!(report["outcome"]["message"].as_str().unwrap().contains("time limit"));
+        assert_eq!(report["depth"], 0);
+        assert_eq!(report["distinct"], 0);
+    }
+    assert_eq!(json(&["check", model]).0, 0);
+}
