@@ -154,6 +154,35 @@ Inv == Len(v) = 0
 }
 
 #[test]
+fn overlapping_action_bindings_must_all_hold() {
+    let tla = r#"
+---- MODULE Intersect ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == ACTION
+Spec == Init /\ [][Next]_x
+Safe == x = 0
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [true, false] {
+        for action in [
+            r"x' = 1 /\ UNCHANGED x",
+            r"x' = x /\ x' = 1",
+            r"x' = 1 /\ x' = x",
+            r"x' \in {0, 1} /\ UNCHANGED x",
+            r"x' \in {0} /\ x' \in {0, 1}",
+        ] {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let m = migrate_str(&tla.replace("ACTION", action), Some(cfg), &options).unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{action}: {:?}", m.typecheck_errors);
+            assert_eq!(check_migrated("intersect.spock", &m.code).outcome, Outcome::Ok, "{action}");
+        }
+    }
+}
+
+#[test]
 fn fairness_projects_both_enabled_and_taken_steps() {
     // Next flips x but cannot change y. Fairness on y alone cannot
     // exclude the infinite initial stutter. Compare FuzzTLA irontla-038-v10.

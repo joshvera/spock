@@ -4887,14 +4887,24 @@ impl<'a> Emitter<'a> {
             primed_assigns.iter().map(|(v, _)| v.clone()).collect();
         let mut choice_post_guards: Vec<(String, Expr)> = Vec::new();
         let mut kept_choices: Vec<(String, Expr)> = Vec::new();
+        let mut choice_vars = HashSet::new();
         for (v, dom) in primed_choices {
-            if assigned_vars.contains(&v) {
+            // A second choice for the same field restricts the first.
+            if assigned_vars.contains(&v) || !choice_vars.insert(v.clone()) {
                 needed_as_let.insert(v.clone());
                 choice_post_guards.push((v, dom));
             } else {
                 kept_choices.push((v, dom));
             }
         }
+
+        // UNCHANGED is an equality, even if another conjunct also
+        // binds the field. This includes an optimized identity assignment.
+        let unchanged_updates: BTreeSet<_> = unchanged
+            .iter()
+            .filter(|v| assigned_vars.contains(*v) || choice_vars.contains(*v))
+            .collect();
+        needed_as_let.extend(unchanged_updates.iter().copied().cloned());
 
         // Collect primed dependencies across choices & deterministic assigns (including primed 0-arg ops).
         let ordered = topo_sort_primed_assigns(&primed_assigns);
@@ -4907,8 +4917,6 @@ impl<'a> Emitter<'a> {
         // Any state var referenced primed in a post-guard (e.g. `fd'[p] = TRUE` inside a `WF_vars`
         // subaction) that is neither assigned, chosen, nor UNCHANGED is existentially quantified over
         // its full type domain in TLA+!
-        let mut choice_vars: HashSet<String> =
-            kept_choices.iter().map(|(v, _)| v.clone()).collect();
         let unconstrained_primed: Vec<String> = needed_as_let
             .iter()
             .filter(|v| {
@@ -5007,6 +5015,11 @@ impl<'a> Emitter<'a> {
         }
 
         // Emit post-assignment guards referencing primed variables (`!self.flag[nxt_next[p]]`).
+        for v in unchanged_updates {
+            let value = &local_scope.primed_locals[v];
+            let field = &self.var_names[v];
+            stmts.push(format!("require {value} == self.{field};"));
+        }
         for (v, dom) in choice_post_guards {
             if let Some(next_local) = local_scope.primed_locals.get(&v) {
                 let dom_s = self.emit_set_value(&dom, &local_scope);
