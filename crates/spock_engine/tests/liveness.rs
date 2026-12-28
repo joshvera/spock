@@ -826,3 +826,38 @@ fn later_parts_can_need_new_fairness_labels_on_the_same_states() {
         assert_eq!(message, "evaluating the fairness: division by zero", "{model}");
     }
 }
+
+#[test]
+fn named_atoms_share_columns_across_parts_but_keep_property_order() {
+    use spock_engine::{Options, RawSeedResult, seed_with};
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { Self { x: 1 - self.x } }
+            fn zero(self) -> Bool { self.x == 0 }
+            fn moved(self, t: State) -> Bool { self.x != t.x }
+            fn partial(self) -> Bool { 1 / self.x == 1 }
+        }
+        fn first() -> Temporal { eventually(State::zero) || eventually(State::moved) }
+        fn second() -> Temporal { eventually(State::moved) && always(eventually(State::zero)) }
+        fn bad() -> Temporal { eventually(State::partial) }
+        fn later() -> Temporal { always(eventually(State::partial)) }
+        model m { init = State::init; next = State::next; properties = [first, second]; }
+        model err { ..m; properties = [first, second, bad, later]; }
+    "#;
+    let program = load(src, "m");
+    seed_with(&program, &Options::default(), |seed| {
+        let RawSeedResult::Ready(seed) = seed else { panic!("missing seed") };
+        let plan = seed.live_plan().unwrap();
+        assert_eq!((plan.parts.len(), plan.states.len(), plan.steps.len()), (3, 1, 1));
+    });
+    let report = check_both(&program);
+    assert_eq!(lasso(&report), (vec![0], 0));
+    assert!(
+        matches!(report.outcome, Outcome::TemporalViolated { ref name, .. } if name == "second")
+    );
+    let report = check_both(&load(src, "err"));
+    assert!(matches!(report.outcome, Outcome::Error { ref message, .. }
+        if message == "evaluating bad: division by zero"));
+}
