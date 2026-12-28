@@ -960,3 +960,50 @@ Inv == TRUE
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     assert_ends_as_tlc("inline", inline, cfg, Tlc::Ok(4));
 }
+
+#[test]
+fn a_set_the_importer_cannot_write_is_refused_not_left_empty_or_cut_short() {
+    // TLC violates `Inv` in every case. `Nat` is written `0..=10`, which holds no record with 20
+    // in it, and a set of an alias for `Nat` was written `{}`.
+    let model = r#"
+---- MODULE T ----
+EXTENDS Integers
+Ballot == Nat
+Positive == Nat \ {0}
+Workers == {"w1"}
+Msg == {msg}
+VARIABLES msgs
+Init == msgs = {}
+Next == msgs = {} /\ msgs' = {[type |-> "a", b |-> 20]}
+Inv == {inv}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let disjoint = r"msgs \cap Msg = {}";
+    let empty_alias = r"\A m \in msgs : {m.b} \cap Ballot = {}";
+    let mut cases = vec![(r#"[type : {"a"}, b : {20}]"#.to_string(), empty_alias)];
+    for field in ["Nat", "Positive", r"Nat \ {0}", r"{n \in Nat : n > 5}"] {
+        let single = format!(r#"[type : {{"a"}}, b : {field}]"#);
+        let other = r#"[type : {"c"}, o : Workers]"#;
+        cases.push((format!(r"{single} \cup {other}"), disjoint));
+        cases.push((single, disjoint));
+    }
+    for (msg, inv) in cases {
+        let tla = model.replace("{msg}", &msg).replace("{inv}", inv);
+        for optimize in [false, true] {
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let result = migrate_str(&tla, Some(cfg), &opts).unwrap();
+            assert!(
+                !result.typecheck_errors.is_empty(),
+                "{msg}, {inv}, optimize={optimize}:\n{}",
+                result.code
+            );
+        }
+    }
+
+    // A field whose set the model bounds keeps its records.
+    let tla = model.replace("{msg}", r#"[type : {"a"}, b : Ballot]"#).replace("{inv}", disjoint);
+    let bounded = format!("CONSTANT Ballot <- Small\n{cfg}");
+    let tla = tla.replace("Workers ==", "Small == 0..20\nWorkers ==");
+    assert_ends_as_tlc("Ballot <- Small", &tla, &bounded, Tlc::Invariant);
+}

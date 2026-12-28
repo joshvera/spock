@@ -989,6 +989,37 @@ impl<'a> Emitter<'a> {
         reachable
     }
 
+    /// A record set's field, which decides which records exist. `Nat` is written `0..=10`
+    /// elsewhere; here that would silently drop the records past ten.
+    fn record_field_set(&self, set: String, domain: &Expr) -> String {
+        if self.built_from_nat(domain, &mut HashSet::new()) {
+            "/* TODO(migrate): unbounded record field */ _unresolved_tla_expression()".into()
+        } else {
+            set
+        }
+    }
+
+    /// Whether the set `expr` is built from `Nat`, here or in a definition it names.
+    fn built_from_nat(&self, expr: &Expr, seen: &mut HashSet<String>) -> bool {
+        match &expr.kind {
+            ExprKind::NatSet => return self.env.nat_override.is_none(),
+            ExprKind::Ident(name) => {
+                let name = self.env.cfg_overrides.get(name).unwrap_or(name);
+                return seen.insert(name.clone())
+                    && self
+                        .defs
+                        .get(name.as_str())
+                        .is_some_and(|d| self.built_from_nat(&d.body, seen));
+            }
+            _ => {}
+        }
+        let mut found = false;
+        visit_expr_children(expr, &mut |child| {
+            found = found || self.built_from_nat(child, seen);
+        });
+        found
+    }
+
     fn defs_owned(&self) -> HashMap<String, &'a OpDef> {
         self.defs.iter().map(|(&k, &v)| (k.to_string(), v)).collect()
     }
@@ -6463,6 +6494,7 @@ impl<'a> Emitter<'a> {
                                     finits.push(format!("{sp_f}: {val_s}"));
                                 } else {
                                     let ds = self.emit_set_value(vdom, scope);
+                                    let ds = self.record_field_set(ds, vdom);
                                     binders.push(format!("{sp_f} in {ds}"));
                                     finits.push(sp_f);
                                 }
@@ -6521,6 +6553,7 @@ impl<'a> Emitter<'a> {
                             } else {
                                 self.emit_set_value(fdom, scope)
                             };
+                            let ds = self.record_field_set(ds, fdom);
                             binders.push(format!("{sp_f} in {ds}"));
                             if let Some(Ty::Sum(sum_n)) = fty
                                 && let Some(Ty::Set(dom_et)) = self.guess_expr_ty(fdom, scope)
@@ -7200,7 +7233,7 @@ impl<'a> Emitter<'a> {
                         .collect();
                     format!("{{ {sn} {{ {} }} for {} }}", fnames.join(", "), binders.join(", "))
                 } else {
-                    format!("/* TODO: set of {sn} */ {{}}")
+                    unwritten_set(sn)
                 }
             }
             Ty::TaggedEnum(tn) => {
@@ -7235,25 +7268,25 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     if arms.is_empty() {
-                        format!("/* TODO: set of {tn} */ {{}}")
+                        unwritten_set(tn)
                     } else if arms.len() == 1 {
                         arms.remove(0)
                     } else {
                         format!("({})", arms.join(" | "))
                     }
                 } else {
-                    format!("/* TODO: set of {tn} */ {{}}")
+                    unwritten_set(tn)
                 }
             }
             Ty::Set(inner) => {
                 let inner_s = self.set_expr_for_type(inner);
                 if inner_s.contains("TODO") {
-                    format!("/* TODO: set of Set<{}> */ {{}}", inner.render())
+                    unwritten_set(&format!("Set<{}>", inner.render()))
                 } else {
                     format!("({inner_s}).subsets()")
                 }
             }
-            other => format!("/* TODO: set of {} */ {{}}", other.render()),
+            other => unwritten_set(&other.render()),
         }
     }
 
@@ -11238,6 +11271,12 @@ impl<'a> Emitter<'a> {
         };
         format!(", changes: fn(st: State) {{ {view} }}")
     }
+}
+
+/// Stands for a set the importer cannot write. It does not typecheck, so no model is checked with
+/// the set left empty, and code that tries a set before using it can see the TODO.
+fn unwritten_set(what: &str) -> String {
+    format!("/* TODO: set of {what} */ _unresolved_tla_expression()")
 }
 
 fn replace_standalone_self(src: &str) -> String {
