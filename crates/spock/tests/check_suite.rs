@@ -130,6 +130,123 @@ model every {
     expect = ok;
 }";
 
+const TRACE_ONLY: &str = "
+const EXTRA: Bool;
+struct State { n: Int }
+impl State {
+    action init() -> State { State { n: 0 } }
+    action advance(self) -> State { require self.n < 2; State { n: self.n + 1 } }
+    action extra(self) -> State { require EXTRA && self.n == 2; State { n: 3 } }
+    action next(self) -> State { any { self.advance(), self.extra() } }
+}
+model small {
+    const EXTRA = false;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+model logs { ..small; const EXTRA = true; check = false; }
+model more_logs { ..logs; }
+model enabled { ..more_logs; check = true; const EXTRA = false; }
+";
+
+#[test]
+fn trace_only_models_are_selected_but_never_count_as_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("events.spock"), TRACE_ONLY).unwrap();
+
+    let full = spock(dir.path(), &["check", "."]);
+    assert_eq!(full.code, 0, "{}{}", full.stdout, full.stderr);
+    assert!(full.stdout.contains("logs: not checked (check = false)"), "{}", full.stdout);
+    assert!(full.stdout.contains("4 models: 2 passed, 0 failed, 2 skipped"), "{}", full.stdout);
+    let json = spock(dir.path(), &["events.spock", "--ignore-expect", "--json"]);
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    let reports = rows(&json.stdout);
+    assert_eq!(reports.len(), 4);
+    for (row, name) in reports.iter().zip(["small", "logs", "more_logs", "enabled"]) {
+        assert_eq!(row["model"], name);
+        if name.ends_with("logs") {
+            assert_eq!(row["outcome"]["kind"], "skipped");
+            assert_eq!(row["outcome"]["reason"], "check = false");
+            assert_eq!(row["passed"], false);
+            assert_eq!(row["expectation_matched"], false);
+            assert!(row.get("distinct").is_none());
+        } else {
+            assert_eq!(row["passed"], true);
+            assert_eq!(row["distinct"], 3);
+        }
+    }
+
+    let quiet = spock(dir.path(), &["check", ".", "--filter", "logs", "--quiet"]);
+    assert_eq!(quiet.code, 15, "{}{}", quiet.stdout, quiet.stderr);
+    assert!(quiet.stdout.starts_with("SS\n"), "{}", quiet.stdout);
+    assert!(quiet.stdout.contains("2 models: 0 passed, 0 failed, 2 skipped"), "{}", quiet.stdout);
+    for args in [
+        &["check", "--max-distinct", "1"][..],
+        &["check", "--symbolic"],
+        &["prove", "--ignore-expect"],
+    ] {
+        let run =
+            spock(dir.path(), &[args, &["events.spock", "--model", "logs", "--json"]].concat());
+        assert_eq!(run.code, 15, "{args:?}: {}{}", run.stdout, run.stderr);
+        assert_eq!(rows(&run.stdout)[0]["outcome"]["kind"], "skipped");
+    }
+    let abstract_model = UNCHECKED_SPEC.replace("expect = ok;", "check = false;");
+    fs::write(dir.path().join("events.spock"), abstract_model).unwrap();
+    let abstract_run = spock(dir.path(), &["check", ".", "--json"]);
+    assert_eq!(abstract_run.code, 15, "{}", abstract_run.stdout);
+    assert_eq!(rows(&abstract_run.stdout)[0]["outcome"]["kind"], "skipped");
+
+    let bad = TRACE_ONLY.replace("check = false;", "check = false; invariants = [missing];");
+    fs::write(dir.path().join("events.spock"), bad).unwrap();
+    let invalid = spock(dir.path(), &["check", ".", "--model", "logs", "--json"]);
+    assert_eq!(invalid.code, 150, "{}", invalid.stdout);
+    assert_eq!(rows(&invalid.stdout)[0]["outcome"]["kind"], "error");
+}
+
+#[test]
+fn trace_only_models_still_validate_traces_and_never_supply_lint_searches() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("events.spock"), TRACE_ONLY).unwrap();
+    let trace = r#"{"state":{"n":0}}
+{"action":"advance","state":{"n":1}}
+{"action":"advance","state":{"n":2}}
+{"action":"extra","state":{"n":3}}
+"#;
+    fs::write(dir.path().join("run.jsonl"), trace).unwrap();
+    for (model, code) in [("logs", 0), ("more_logs", 0), ("small", 14)] {
+        let run = spock(
+            dir.path(),
+            &["trace", "events.spock", "run.jsonl", "--model", model, "--no-daemon"],
+        );
+        assert_eq!(run.code, code, "{model}: {}{}", run.stdout, run.stderr);
+    }
+    let selected =
+        spock(dir.path(), &["lint", "events.spock", "--model", "logs", "--max-distinct", "1"]);
+    assert_eq!(selected.code, 0, "{}", selected.stderr);
+    assert!(selected.stdout.contains("static only"), "{}", selected.stdout);
+    assert!(!selected.stdout.contains("coverage-incomplete"), "{}", selected.stdout);
+    let run = spock(dir.path(), &["lint", "events.spock", "--measure", "10", "--json"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let reports = rows(&run.stdout);
+    assert_eq!(reports.len(), 4);
+    for row in &reports {
+        let findings = row["lints"].as_array().unwrap();
+        if row["model"].as_str().unwrap().ends_with("logs") {
+            assert!(
+                findings.iter().all(|f| f["code"] != "dead-action" && f.get("measured").is_none()),
+                "{row}"
+            );
+        } else {
+            // Searching a trace-only sibling would turn this into a note naming that model.
+            assert!(
+                findings.iter().any(|f| f["code"] == "dead-action" && f["severity"] == "warning"),
+                "{row}"
+            );
+        }
+    }
+}
+
 #[test]
 fn check_passes_when_every_model_matches_its_expect() {
     let dir = tempfile::tempdir().unwrap();

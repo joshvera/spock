@@ -455,6 +455,9 @@ struct ReachabilityWitness<'a> {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Kind<'a> {
+    Skipped {
+        reason: &'a str,
+    },
     Ok,
     /// TLA+'s `ASSUME`.
     Assumption {
@@ -546,6 +549,27 @@ pub fn report_assessed(
         assessment,
     };
     to_string(&json)
+}
+
+/// A selected model explicitly excluded from search. There are no engine
+/// statistics or traces for it.
+pub fn skipped(spec: &str, model: Option<&str>, assessment: Option<&Assessment>) -> String {
+    #[derive(Serialize)]
+    struct Skipped<'a> {
+        version: u32,
+        spec: &'a str,
+        model: Option<&'a str>,
+        outcome: Kind<'a>,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        assessment: Option<&'a Assessment>,
+    }
+    to_string(&Skipped {
+        version: 1,
+        spec,
+        model,
+        outcome: Kind::Skipped { reason: "check = false" },
+        assessment,
+    })
 }
 
 /// One line, or indented for a terminal.

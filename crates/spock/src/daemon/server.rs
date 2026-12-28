@@ -879,8 +879,9 @@ impl EngineState {
         }
 
         let started = Instant::now();
-        let (source, program, dep_paths) =
+        let (source, loaded, dep_paths) =
             load_program_with_deps(&spec_path, model, root_path.as_deref())?;
+        let program = loaded.program;
         let mut dependencies = Vec::with_capacity(dep_paths.len());
         for dep in &dep_paths {
             let fp = file_fingerprint(dep)?;
@@ -942,7 +943,22 @@ impl EngineState {
                 });
             }
         }
-        let (source, program) = load_program(&spec_path, p.model.as_deref(), root_path.as_deref())?;
+        let (source, loaded, _) =
+            load_program_with_deps(&spec_path, p.model.as_deref(), root_path.as_deref())?;
+        let program = loaded.program;
+        if !loaded.check {
+            return Ok(CheckResult {
+                spec: spec_path.display().to_string(),
+                model: program.model.name.clone(),
+                status: "skipped".into(),
+                passed: false,
+                distinct_states: 0,
+                generated_states: 0,
+                depth: 0,
+                elapsed_ms: 0.0,
+                report: Some("not checked (check = false)".into()),
+            });
+        }
         let mut opts = spock_engine::Options::default();
         if let Some(max) = p.max_states {
             opts.max_distinct = Some(max);
@@ -1015,8 +1031,9 @@ impl EngineState {
             }
             None => None,
         };
-        let (_source, program) =
-            load_program(&spec_path, p.model.as_deref(), root_path.as_deref())?;
+        let (_, loaded, _) =
+            load_program_with_deps(&spec_path, p.model.as_deref(), root_path.as_deref())?;
+        let program = loaded.program;
         let solver = match p.solver.as_deref().unwrap_or("native") {
             "native" => Solver::Native,
             "z3" => Solver::Z3,
@@ -1027,6 +1044,17 @@ impl EngineState {
                 ));
             }
         };
+        if !loaded.check {
+            return Ok(ProveResult {
+                spec: spec_path.display().to_string(),
+                model: program.model.name.clone(),
+                verdict: "skipped".into(),
+                proved: false,
+                solver: p.solver.unwrap_or_else(|| "native".into()),
+                elapsed_ms: 0.0,
+                summary: "not checked (check = false)".into(),
+            });
+        }
         let opts = ProveOptions {
             solver,
             timeout: Duration::from_secs(p.timeout_secs.unwrap_or(10).clamp(1, 300)),
@@ -2134,20 +2162,11 @@ fn dependencies_unchanged(entry: &CachedModel) -> bool {
             .all(|(path, expected)| file_fingerprint(path).ok().as_ref() == Some(expected))
 }
 
-fn load_program(
-    spec_path: &Path,
-    model: Option<&str>,
-    root: Option<&Path>,
-) -> Result<(String, Program), String> {
-    let (source, program, _deps) = load_program_with_deps(spec_path, model, root)?;
-    Ok((source, program))
-}
-
 fn load_program_with_deps(
     spec_path: &Path,
     model: Option<&str>,
     root: Option<&Path>,
-) -> Result<(String, Program, Vec<PathBuf>), String> {
+) -> Result<(String, spock_types::Loaded, Vec<PathBuf>), String> {
     let spec_str = spec_path.to_string_lossy().to_string();
     let source =
         fs::read_to_string(spec_path).map_err(|e| format!("failed to read `{spec_str}`: {e}"))?;
@@ -2168,7 +2187,7 @@ fn load_program_with_deps(
         spock_types::Constants::Bound,
     )
     .map_err(|diags| spock_report::diagnostics(&diags, &spec_str, &source, false))?;
-    Ok((source, loaded.program, recorder.into_deps()))
+    Ok((source, loaded, recorder.into_deps()))
 }
 
 fn file_fingerprint(path: &Path) -> Result<[u8; 32], String> {

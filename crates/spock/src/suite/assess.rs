@@ -21,6 +21,8 @@ use super::select::FileProblem;
 
 /// What running one case gave.
 pub(crate) enum Actual {
+    /// A trace-only model loaded successfully. No engine ran.
+    Skipped { expect: Expect },
     /// The model loaded, and an engine answered.
     Answered { program: Box<Program>, expect: Expect, answer: Answer },
     /// Nothing answered: the file or the model has an error, or the run itself failed.
@@ -58,6 +60,8 @@ pub(crate) enum Answer {
 /// How an actual answer measures up to the model's expectation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
+    /// Excluded by the model itself, independent of expectation grading.
+    Skipped,
     /// A complete answer that is what the model expects.
     Matched,
     /// A definite answer other than the expected one.
@@ -94,7 +98,7 @@ impl Assessment {
     pub(crate) fn passed(&self, grading: Grading) -> bool {
         match grading {
             Grading::Expectations => self.verdict == Verdict::Matched,
-            Grading::ActualOutcomes => self.raw_exit == 0,
+            Grading::ActualOutcomes => self.verdict != Verdict::Skipped && self.raw_exit == 0,
         }
     }
 
@@ -111,6 +115,11 @@ impl Assessment {
 impl Actual {
     pub(crate) fn assess(&self) -> Assessment {
         match self {
+            Actual::Skipped { expect } => Assessment {
+                expected: Some(expect.clone()),
+                verdict: Verdict::Skipped,
+                raw_exit: 0,
+            },
             Actual::NotRun(_) => {
                 Assessment { expected: None, verdict: Verdict::Error, raw_exit: SPEC_ERROR }
             }
@@ -125,6 +134,7 @@ impl Actual {
     /// The actual outcome in a few words, as a suite's `ok`/`FAIL` line writes it.
     pub(crate) fn describe(&self) -> String {
         match self {
+            Actual::Skipped { .. } => "not checked (check = false)".into(),
             Actual::NotRun(not) => {
                 let kind = match not.cause {
                     NotRunCause::Source => "error",

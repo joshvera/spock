@@ -551,6 +551,41 @@ model m {
         lint_val["lints"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
     assert!(codes.contains(&"dead-action"), "expected dead-action lint via MCP, got: {lint_val}");
 
+    // Model selection over MCP must not bypass the search opt-out.
+    let source = std::fs::read_to_string(&lint_spec).unwrap();
+    std::fs::write(&lint_spec, format!("{source}\nmodel logs {{ ..m; check = false; }}")).unwrap();
+    for (id, tool) in [(101, "spock_check"), (102, "spock_prove"), (103, "spock_lint")] {
+        let reply = rpc(
+            &mut stdin,
+            &mut stdout,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": { "spec": "lint_dead.spock", "model": "logs" }
+                }
+            }),
+        );
+        assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
+        let result: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        match tool {
+            "spock_check" => {
+                assert_eq!(result["status"], "skipped");
+                assert_eq!(result["passed"], false);
+            }
+            "spock_prove" => {
+                assert_eq!(result["verdict"], "skipped");
+                assert_eq!(result["proved"], false);
+            }
+            _ => assert!(
+                result["lints"].as_array().unwrap().iter().all(|l| l["code"] != "dead-action")
+            ),
+        }
+    }
+
     // 7. Security: `spock_lint` must also enforce workspace root containment.
     let lint_escape = rpc(
         &mut stdin,

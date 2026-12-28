@@ -119,7 +119,7 @@ pub fn lint(spec: &str, source: &str, program: &Program, options: &LintOptions) 
     }
 }
 
-/// Loads a sibling model in the same file, honoring `root` (or the inferred spec root on disk)
+/// Loads a searchable sibling in the same file, honoring `root` (or the inferred spec root on disk)
 /// so `use` blocks resolve identically to the primary model.
 pub(crate) fn load_sibling(
     spec: &str,
@@ -143,13 +143,14 @@ pub(crate) fn load_sibling(
             if let Ok(loaded) =
                 spock_types::load_entry(entry, Some(model), spock_types::Constants::Bound)
             {
-                return Some(loaded.program);
+                return loaded.check.then_some(loaded.program);
             }
         }
     }
     #[cfg(target_arch = "wasm32")]
     let _ = root;
-    spock_types::load(spec, source, Some(model)).ok()
+    let loaded = spock_types::load_with_expect(spec, source, Some(model)).ok()?;
+    loaded.check.then_some(loaded.program)
 }
 
 /// Serialize `report` to the stable JSON schema (`version: 1`).

@@ -81,6 +81,9 @@ impl fmt::Display for Expect {
 pub struct Loaded {
     pub program: spock_ir::Program,
     pub expect: Expect,
+    /// Whether suites and lints should explore this model. `check = false` keeps
+    /// it available to `spock trace` without changing the transition system.
+    pub check: bool,
 }
 
 /// The names of the file's models, in order. Models with unpinned `any Trait` fields expand

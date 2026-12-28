@@ -205,6 +205,7 @@ fn lower_prepared(
         allow_abstract,
         program,
         expect: crate::Expect::Ok,
+        check: true,
         specs: HashMap::new(),
         types: HashMap::new(),
         alias_stack: HashSet::new(),
@@ -277,7 +278,7 @@ fn lower_prepared(
         let d = Diagnostic::new(span, format!("internal error: {invalid}")).in_file(&file);
         return Err(vec![d]);
     }
-    Ok(crate::Loaded { program: lowerer.program, expect: lowerer.expect })
+    Ok(crate::Loaded { program: lowerer.program, expect: lowerer.expect, check: lowerer.check })
 }
 
 /// Which structs' `impl Trait` blocks in a unit are activated for automatic model expansion.
@@ -738,6 +739,7 @@ struct Lowerer<'a> {
     allow_abstract: bool,
     program: ir::Program,
     expect: crate::Expect,
+    check: bool,
     /// Every unit's specs, by qualified name, with their units.
     specs: HashMap<String, (&'a ast::SpecItem, usize)>,
     /// Types, constants, constructors and callables are by qualified name: `State`,
@@ -1002,6 +1004,7 @@ const SETTINGS: &[&str] = &[
     "deadlock",
     "terminal",
     "hidden",
+    "check",
     "expect",
 ];
 
@@ -6738,7 +6741,9 @@ impl<'a> Lowerer<'a> {
             let model = self.require_model()?;
             (model.name.text.clone(), model.span)
         };
-        for key in SETTINGS.iter().filter(|key| **key != "assumptions" && **key != "expect") {
+        for key in
+            SETTINGS.iter().filter(|key| !matches!(**key, "assumptions" | "check" | "expect"))
+        {
             if let Some(e) = settings.get(key) {
                 return err(
                     e.span,
@@ -6973,6 +6978,12 @@ impl<'a> Lowerer<'a> {
                     _ => return err(e.span, format!("{} isn't an abstract type", p.text())),
                 }
             }
+        }
+        if let Some(value) = settings.get("check") {
+            let ExprKind::Bool(v) = value.kind else {
+                return err(value.span, "check is `true` or `false`");
+            };
+            self.check = v;
         }
         if let Some(value) = settings.get("deadlock") {
             let ExprKind::Bool(v) = value.kind else {

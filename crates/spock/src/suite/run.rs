@@ -247,6 +247,11 @@ fn run_case(
             Ok(loaded) => loaded,
             Err(problem) => return CaseRun::not_run(problem, NotRunCause::Source),
         };
+    // Resolve inheritance and validate the whole model first. The flag applies
+    // to every suite engine, including automatic proofs of abstract models.
+    if !loaded.check {
+        return CaseRun { actual: Actual::Skipped { expect: loaded.expect }, notes: Vec::new() };
+    }
     match &config.engine {
         Engine::Proof(settings) => prove(loaded, workers, settings, config, context),
         Engine::Symbolic(settings) => symbolic(loaded, settings, &config.cache),
@@ -317,7 +322,7 @@ fn explicit(
             (checked.report, matches!(checked.source, Source::Cache { .. }))
         }
     };
-    let Loaded { program, expect } = loaded;
+    let Loaded { program, expect, .. } = loaded;
     CaseRun {
         actual: Actual::Answered {
             program: Box::new(program),
@@ -396,7 +401,7 @@ fn symbolic(loaded: Loaded, settings: &SymbolicSettings, cache: &CacheSettings) 
         cache.dir.as_deref(),
     );
     let unchecked = spock_report::symbolic_unchecked(&loaded.program, &report);
-    let Loaded { program, expect } = loaded;
+    let Loaded { program, expect, .. } = loaded;
     let answer = Answer::Symbolic { report, unchecked };
     CaseRun {
         actual: Actual::Answered { program: Box::new(program), expect, answer },
@@ -424,7 +429,7 @@ fn prove(
     let report = spock_smt::prove_with_progress(&loaded.program, &options, &progress);
     let triage = triage(&loaded.program, &report, settings, context);
     let unchecked = spock_report::prove_unchecked(&loaded.program, &report);
-    let Loaded { program, expect } = loaded;
+    let Loaded { program, expect, .. } = loaded;
     let answer =
         Answer::Proved { report, triage, unchecked, checked_vacuity: settings.check_vacuity };
     CaseRun {

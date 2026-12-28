@@ -732,16 +732,17 @@ impl SpockMcpServer {
                             Err(_) => return Err(concrete_err.detail),
                         },
                     };
-                    let is_negative_test = loaded.expect != spock_types::Expect::Ok;
+                    let static_only =
+                        unbounded || !loaded.check || loaded.expect != spock_types::Expect::Ok;
                     let model_opts = spock_lint::LintOptions {
-                        measure: if unbounded || is_negative_test { None } else { options.measure },
+                        measure: if static_only { None } else { options.measure },
                         max_distinct: options.max_distinct,
-                        no_search: options.no_search || unbounded || is_negative_test,
+                        no_search: options.no_search || static_only,
                         root: options.root.clone(),
                     };
                     let mut report =
                         spock_lint::lint(&case.spec, &case.source, &loaded.program, &model_opts);
-                    if is_negative_test || unbounded {
+                    if static_only {
                         report.lints.retain(|l| l.code != "symmetry-undeclared");
                     }
                     reports.push(spock_lint::to_json(&report));

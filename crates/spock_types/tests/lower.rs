@@ -480,9 +480,10 @@ fn errors_say_what_is_wrong() {
         ),
         "`|...|` closure syntax was replaced by `fn(...) { ... }`; run `spock fmt` to migrate automatically"
     );
+    assert_eq!(error("", "check = 0;"), "check is `true` or `false`");
     assert_eq!(
         error("", "colour = 3;"),
-        "a model has no setting colour; it has init, next, assumptions, invariants, inductive, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, terminal, hidden, expect, spec and refines"
+        "a model has no setting colour; it has init, next, assumptions, invariants, inductive, step_properties, constraints, step_constraints, properties, fairness, symmetry, view, deadlock, terminal, hidden, check, expect, spec and refines"
     );
 }
 
