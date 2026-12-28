@@ -5,8 +5,9 @@
 use std::{collections::BTreeSet, fmt};
 
 use crate::{
-    Action, ActionId, BranchFormula, ConstId, Domain, Expr, ExprKind, FnId, Function, Local,
-    LocalId, PathStep, Pattern, Program, Span, Step, Temporal, Ty, Type, TypeDefKind, TypeId,
+    Action, ActionId, BranchFormula, ConstId, ContractOwner, Domain, Expr, ExprKind, FnId,
+    Function, Local, LocalId, PathStep, Pattern, Program, Span, Step, Temporal, Ty, Type,
+    TypeDefKind, TypeId,
 };
 
 /// What is wrong with a program, and where.
@@ -43,6 +44,7 @@ struct Validator<'p> {
 struct Scope<'a> {
     locals: &'a [Local],
     what: &'a str,
+    owner: Option<ContractOwner>,
 }
 
 fn invalid(span: Span, message: impl Into<String>) -> Invalid {
@@ -78,18 +80,18 @@ impl<'p> Validator<'p> {
             self.ty(c.ty, c.span)?;
             self.locals(&c.locals)?;
             if let Some(value) = &c.value {
-                let scope = Scope { locals: &c.locals, what: &c.name };
+                let scope = Scope { owner: None, locals: &c.locals, what: &c.name };
                 self.expr(value, &scope)?;
             } else if !c.locals.is_empty() {
                 return Err(invalid(c.span, "an abstract constant has no locals"));
             }
         }
-        for f in &p.fns {
-            self.function(f)?;
+        for (index, f) in p.fns.iter().enumerate() {
+            self.function(FnId(index as u32), f)?;
         }
         self.const_order()?;
-        for a in &p.actions {
-            self.action(a)?;
+        for (index, a) in p.actions.iter().enumerate() {
+            self.action(ActionId(index as u32), a)?;
         }
         if let Some(id) = p.recursive_action() {
             let action = &p.actions[id.index()];
@@ -265,21 +267,27 @@ impl<'p> Validator<'p> {
         locals.iter().try_for_each(|l| self.ty(l.ty, l.span))
     }
 
-    fn function(&self, f: &Function) -> Result {
+    fn function(&self, id: FnId, f: &Function) -> Result {
         self.ty(f.ret, f.span)?;
         self.locals(&f.locals)?;
         if f.params as usize > f.locals.len() {
             return Err(invalid(f.span, format!("{} has more parameters than locals", f.name)));
         }
-        self.expr(&f.body, &Scope { locals: &f.locals, what: &f.name })
+        self.expr(
+            &f.body,
+            &Scope { owner: Some(ContractOwner::Function(id)), locals: &f.locals, what: &f.name },
+        )
     }
 
-    fn action(&self, a: &Action) -> Result {
+    fn action(&self, id: ActionId, a: &Action) -> Result {
         self.locals(&a.locals)?;
         if a.params as usize > a.locals.len() {
             return Err(invalid(a.span, format!("{} has more parameters than locals", a.name)));
         }
-        self.step(&a.body, &Scope { locals: &a.locals, what: &a.name })
+        self.step(
+            &a.body,
+            &Scope { owner: Some(ContractOwner::Action(id)), locals: &a.locals, what: &a.name },
+        )
     }
 
     fn local(&self, id: LocalId, span: Span, scope: &Scope) -> Result {
@@ -555,6 +563,52 @@ impl<'p> Validator<'p> {
                         "fixed-width literal has a different type from its expression",
                     ));
                 }
+                Ok(())
+            }
+            ExprKind::Builtin(crate::Builtin::Contract { owner, post }, args) => {
+                if scope.owner != Some(*owner) {
+                    return Err(invalid(span, "contract belongs to a different callable"));
+                }
+                let (params, result) = match *owner {
+                    ContractOwner::Function(id) => {
+                        let f = self.fn_id(id, span)?;
+                        (f.params, Some(f.ret))
+                    }
+                    ContractOwner::Action(id) => {
+                        let a = self.action_id(id, span)?;
+                        (
+                            a.params,
+                            a.body.nodes().find_map(|step| match step {
+                                Step::Yield(e) | Step::Random { outcome: e, .. } => Some(e.ty),
+                                _ => None,
+                            }),
+                        )
+                    }
+                };
+                if args.len() != 1 + params as usize + usize::from(*post) {
+                    return Err(invalid(span, "wrong number of contract arguments"));
+                }
+                self.ty(args[0].ty, span)?;
+                if self.program.ty(expr.ty) != &Type::Bool
+                    || self.program.ty(args[0].ty) != &Type::Bool
+                {
+                    return Err(invalid(span, "contract predicate and assertion must be Boolean"));
+                }
+                for (index, arg) in args[1..].iter().enumerate() {
+                    let ExprKind::Local(local) = arg.kind else {
+                        return Err(invalid(span, "a contract argument must refer to a local"));
+                    };
+                    self.local(local, span, scope)?;
+                    let position_ok = if index < params as usize {
+                        local.index() == index
+                    } else {
+                        local.0 >= params && result.is_none_or(|ty| ty == arg.ty)
+                    };
+                    if !position_ok || scope.locals[local.index()].ty != arg.ty {
+                        return Err(invalid(span, "invalid parameter or result in contract"));
+                    }
+                }
+                todo.extend(args.iter().rev());
                 Ok(())
             }
             ExprKind::Builtin(crate::Builtin::BitVec(op), args) => {
@@ -884,7 +938,7 @@ impl<'p> Validator<'p> {
         }
         for property in &m.properties {
             self.locals(&property.locals)?;
-            let scope = Scope { locals: &property.locals, what: &property.name };
+            let scope = Scope { owner: None, locals: &property.locals, what: &property.name };
             if let Temporal::Probability(_, target) = &property.formula {
                 predicate(*target, 1, "probability target")?;
             } else if let Temporal::Branch(tree) = &property.formula {
@@ -928,7 +982,7 @@ impl<'p> Validator<'p> {
         }
         for fairness in &m.fairness {
             self.locals(&fairness.locals)?;
-            let scope = Scope { locals: &fairness.locals, what: "fairness" };
+            let scope = Scope { owner: None, locals: &fairness.locals, what: "fairness" };
             self.binders(&fairness.binders, fairness.span, &scope)?;
             let action = self.action_id(fairness.action, fairness.span)?;
             if action.params as usize != fairness.args.len() + 1 || !is_state(action.locals.first())

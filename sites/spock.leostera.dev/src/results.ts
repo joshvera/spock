@@ -30,7 +30,7 @@ const COMPARED: Compared[] = [
 const fmtTime = (secs: number): string => {
   if (secs < 1) return `${Math.round(secs * 1000)} ms`;
   if (secs >= 100) return `${Math.round(secs).toLocaleString('en-US')} s`;
-  return `${secs.toFixed(2)} s`;
+  return `${secs.toFixed(secs < 10 ? 2 : 1)} s`;
 };
 
 function buildNiceAxis(rawMax: number): { axisMax: number; ticks: number[] } {
@@ -56,24 +56,30 @@ function fmtTick(v: number, isLast: boolean): string {
 const HERO_TABS: readonly HeroTab[] = MATRIX.heroTabs;
 
 /** AlloyKit-style shared-scale animated benchmark chart (zero height shift across tabs). */
-export function heroBenchChart(): string {
-  const tabButtons = HERO_TABS.map(
+export function heroBenchChart(tabs: readonly HeroTab[] = HERO_TABS): string {
+  const tabButtons = tabs.map(
     (t, i) =>
       `<button type="button" class="hero-chart-tab" role="tab" id="hchart-tab-${t.id}" aria-controls="hchart-${t.id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}">${esc(t.label)}</button>`,
   ).join('\n        ');
 
-  const panels = HERO_TABS.map((t, i) => {
-    const rawMax = Math.max(...t.bars.map((b) => b.secs));
-    const { axisMax, ticks } = buildNiceAxis(rawMax);
-    const spockBest = Math.min(...t.bars.filter((b) => b.kind !== 'other').map((b) => b.secs));
-    const slowest = rawMax;
+  const panels = tabs.map((t, i) => {
+    // A timeout or an old null sample has no duration. Keep it out of the scale and the replay.
+    const times = t.bars.flatMap(({ secs }) =>
+      typeof secs === 'number' && Number.isFinite(secs) && secs > 0 ? [secs] : [],
+    );
+    const { axisMax, ticks } = buildNiceAxis(times.length ? Math.max(...times) : 1);
+    const fastest = Math.min(...times);
 
     const rows = t.bars
       .map((b) => {
-        const w = Math.max(14, (b.secs / axisMax) * 1000);
-        const ratio = slowest / b.secs;
-        const showBadge = b.kind !== 'other' && b.secs === spockBest && ratio >= 2;
-        const badge = ratio >= 10 ? `${Math.round(ratio)}×` : `${ratio.toFixed(1)}×`;
+        if (typeof b.secs !== 'number' || !Number.isFinite(b.secs) || b.secs <= 0) {
+          return `<div class="hero-bar-row">
+            <div class="hero-bar-label"><span class="hero-bar-done" aria-hidden="true"></span><strong>${esc(b.checker)}</strong></div>
+            <span></span><span class="hero-bar-val">${esc(b.status ?? 'no run')}</span>
+          </div>`;
+        }
+        const w = Math.max(6, (b.secs / axisMax) * 1000);
+        const showBadge = times.length > 1 && b.secs === fastest;
         const fillClass =
           b.kind === 'gpu'
             ? 'bench-fill is-gpu'
@@ -81,7 +87,7 @@ export function heroBenchChart(): string {
               ? 'bench-fill is-spock'
               : 'bench-fill is-other';
         const rowClass = `hero-bar-row is-done${b.kind !== 'other' ? ' is-ours' : ''}`;
-        return `<div class="${rowClass}" data-bench-row data-secs="${b.secs}" data-axis-max="${axisMax}" data-max-secs="${slowest}">
+        return `<div class="${rowClass}" data-bench-row data-secs="${b.secs}">
             <div class="hero-bar-label"><span class="hero-bar-done" aria-hidden="true">✓</span><strong>${esc(b.checker)}</strong></div>
             <div class="hero-bar-track">
               <svg class="bench-bar-svg" viewBox="0 0 1000 22" preserveAspectRatio="none" aria-hidden="true">
@@ -90,7 +96,7 @@ export function heroBenchChart(): string {
               </svg>
             </div>
             <span class="hero-bar-val">
-              <span data-bar-val>${esc(fmtTime(b.secs))}</span>${showBadge ? `<em class="hero-speedup" data-bar-badge>${esc(badge)}</em>` : ''}
+              <span data-bar-val>${esc(fmtTime(b.secs))}</span>${showBadge ? `<em class="hero-speedup" data-bar-badge>best</em>` : ''}
             </span>
           </div>`;
       })
@@ -109,7 +115,7 @@ export function heroBenchChart(): string {
             </div>
             <div class="hero-chart-controls">
               <span class="hero-warp-pill" data-bench-warp hidden aria-hidden="true"></span>
-              <button type="button" class="hero-replay-btn" data-bench-replay aria-label="Replay ${esc(t.title)} benchmark">▶ replay</button>
+              <button type="button" class="hero-replay-btn" data-bench-replay${times.length ? '' : ' disabled'} aria-label="Replay ${esc(t.title)} benchmark">▶ replay</button>
             </div>
           </div>
           <div class="hero-bar-list">
@@ -118,7 +124,7 @@ export function heroBenchChart(): string {
         </div>
         <div class="hero-axis-row" aria-hidden="true">
           <span></span>
-          <div class="bench-axis-ticks">${axisTicks}</div>
+          <div class="bench-axis-ticks">${times.length ? axisTicks : ''}</div>
           <span></span>
         </div>
       </div>`;
@@ -132,7 +138,7 @@ export function heroBenchChart(): string {
         ${panels}
       </div>
       <div class="hero-chart-foot">
-        <span class="hero-chart-meta">Apple M4 Pro · 12 workers</span>
+        <span class="hero-chart-meta">Spock v${esc(MATRIX.version)} · Best time per tool</span>
         <a class="hero-repro-link" href="/benchmarks">All benchmarks →</a>
       </div>
     </div>`;

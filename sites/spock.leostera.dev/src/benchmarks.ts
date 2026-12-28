@@ -164,7 +164,7 @@ function renderBarPanel(title: string, bars: readonly BarEntry[], caption?: stri
   const maxSecs = Math.max(...bars.map((b) => b.secs), 0.001);
   const rows = bars
     .map((b) => {
-      const pct = Math.max(4, Math.min(100, (b.secs / maxSecs) * 100));
+      const pct = Math.min(100, (b.secs / maxSecs) * 100);
       const fillClass = b.ours ? 'umatrix-bar-ours' : 'umatrix-bar-base';
       const w = (pct * 2.2).toFixed(1);
       return `<div class="umatrix-bar-row">
@@ -323,6 +323,7 @@ function renderDrawer(opts: {
   sourceLabel: string;
   reproduceCmd: string;
   telemetry: DrawerTelemetry;
+  machine?: string;
 }): string {
   const { telemetry } = opts;
   const factsHtml = telemetry.facts
@@ -364,7 +365,7 @@ function renderDrawer(opts: {
         <div class="umatrix-facts">${factsHtml}</div>
         ${vizHtml}
         <div class="umatrix-card-foot">
-          <span class="umatrix-env">${esc(MATRIX.machine)}</span>
+          <span class="umatrix-env">${esc(opts.machine ?? MATRIX.archiveMachine)}</span>
           <code class="umatrix-cmd">${esc(opts.reproduceCmd)}</code>
         </div>
       </div>
@@ -409,6 +410,7 @@ function renderArenaTable(openSlug?: string): string {
   }).join('');
 
   return `<section class="umatrix-section" id="arena" data-bench-panel="arena">
+    <div class="umatrix-section-head"><h2>158 Real-Specs Arena · Spock v0.18</h2></div>
     <div class="umatrix-wrap">
       <table class="umatrix-table">
         <thead>
@@ -433,7 +435,7 @@ function renderMatrixCell(cell: MatrixCell, bestSecs: number, isSpock: boolean):
   if (cell.kind === 'na') {
     return `<td class="umatrix-col-cell is-na"><span class="umatrix-cell-na">${esc(cell.label ?? '—')}</span></td>`;
   }
-  const isBest = !cell.excludedFromBest && cell.secs <= bestSecs * 1.001;
+  const isBest = !cell.excludedFromBest && cell.secs === bestSecs;
   const ratio = cell.secs / bestSecs;
   const sub =
     cell.sub ??
@@ -448,9 +450,10 @@ function renderMatrixCell(cell: MatrixCell, bestSecs: number, isSpock: boolean):
   </td>`;
 }
 
-function renderMatrixRow(row: CheckerMatrixRow, openSlug?: string): string {
+function renderMatrixRow(row: CheckerMatrixRow, openSlug?: string, showStla = false): string {
   const open = openSlug === row.slug;
-  const allCells = [row.spock, row.warpspec, row.manyan, row.everystate, row.tlc, row.quint];
+  const stla = row.stla ?? { kind: 'na', label: '—' };
+  const allCells = [row.spock, stla, row.warpspec, row.manyan, row.everystate, row.tlc, row.quint];
   const validSecs = allCells
     .filter((c): c is Extract<MatrixCell, { kind: 'ok' }> => c.kind === 'ok' && !c.excludedFromBest)
     .map((c) => c.secs);
@@ -465,6 +468,7 @@ function renderMatrixRow(row: CheckerMatrixRow, openSlug?: string): string {
       <span class="umatrix-caret" aria-hidden="true"></span>
     </td>
     ${renderMatrixCell(row.spock, bestSecs, true)}
+    ${showStla ? renderMatrixCell(stla, bestSecs, false) : ''}
     ${renderMatrixCell(row.warpspec, bestSecs, false)}
     ${renderMatrixCell(row.manyan, bestSecs, false)}
     ${renderMatrixCell(row.everystate, bestSecs, false)}
@@ -472,7 +476,8 @@ function renderMatrixRow(row: CheckerMatrixRow, openSlug?: string): string {
     ${renderMatrixCell(row.quint, bestSecs, false)}
   </tr>${renderDrawer({
     slug: row.slug,
-    colSpan: 7,
+    machine: row.stla ? MATRIX.machine : MATRIX.archiveMachine,
+    colSpan: showStla ? 8 : 7,
     open,
     summary: row.summary,
     sourcePath: row.specPath,
@@ -484,13 +489,17 @@ function renderMatrixRow(row: CheckerMatrixRow, openSlug?: string): string {
 
 function renderCheckerMatrix(openSlug?: string): string {
   const body = MATRIX_GROUPS.map(
-    (g) => `<tr class="umatrix-group-row"><th colspan="7">${esc(g.title)}</th></tr>${g.rows.map((r) => renderMatrixRow(r, openSlug)).join('')}`,
+    (g) => `<tr class="umatrix-group-row"><th colspan="8">${esc(g.title)}</th></tr>${g.rows.map((r) => renderMatrixRow(r, openSlug, true)).join('')}`,
   ).join('');
 
   return `<section class="umatrix-section" id="checkers" data-bench-panel="checkers">
     <div class="umatrix-section-head">
       <h2>Model checkers</h2>
-      <p>Click any protocol row for worker scaling (1w → 12w / Metal GPU), live RSS memory curve, throughput, and repro commands.</p>
+      <p>For the first four models, we show each tool’s fastest verified time from launch to exit.
+        Both generated and distinct state counts must match. We ran all seven tools on a Threadripper 2990WX
+        and also timed Spock and sTLA+ on an Apple M1 Ultra. Each run used 12 workers and a 120-second limit.
+        <a class="inline-link" href="${REPO_BLOB}bench/featured/README.md">Method and versions</a> ·
+        <a class="inline-link" href="${REPO_BLOB}bench/results/v0.21-checkers.json">Raw timings</a></p>
     </div>
     <div class="umatrix-wrap">
       <table class="umatrix-table umatrix-table-checkers">
@@ -498,6 +507,7 @@ function renderCheckerMatrix(openSlug?: string): string {
           <tr>
             <th>Protocol / Scope</th>
             <th class="is-spock">Spock</th>
+            <th>sTLA+</th>
             <th>warpspec</th>
             <th>manyan</th>
             <th>everystate</th>
@@ -863,15 +873,15 @@ export function benchmarksPage(openSlug?: string): string {
   const head = pageHead({
     id: 'bench-title',
     title: 'Benchmarks',
-    lede: `Spock v${esc(MATRIX.version)} vs. ttla, warpspec, manyan, everystate, TLC, Apalache, Quint, Dafny, and CBMC. Click any row for live RSS memory, worker scaling, throughput, empirical TLC rejections, and repro commands.`,
+    lede: `Compare Spock v${esc(MATRIX.version)} with sTLA+, warpspec, manyan, everystate, TLC and Quint on four protocols. Open a row to see what each tool checked and how to reproduce the run.`,
   });
 
   const tabs = pillBar({
     ariaLabel: 'Benchmark category',
     items: [
       { label: 'All', active: true, dataAttr: 'data-bench-tab="all"' },
-      { label: '158-Spec Arena', dataAttr: 'data-bench-tab="arena"' },
       { label: 'Model Checkers', dataAttr: 'data-bench-tab="checkers"' },
+      { label: '158-Spec Arena', dataAttr: 'data-bench-tab="arena"' },
       { label: 'Beyond TLC', dataAttr: 'data-bench-tab="exclusives"' },
       { label: 'Unbounded Proofs', dataAttr: 'data-bench-tab="proofs"' },
       { label: 'Numeric & GPU', dataAttr: 'data-bench-tab="numeric"' },
@@ -881,8 +891,8 @@ export function benchmarksPage(openSlug?: string): string {
   const body = pageBand(
     `${head}
     ${tabs}
-    ${renderArenaTable(effectiveOpen)}
     ${renderCheckerMatrix(effectiveOpen)}
+    ${renderArenaTable(effectiveOpen)}
     ${renderExclusivesSection(effectiveOpen)}
     ${renderProofsSection(effectiveOpen)}
     ${renderNumericSection(effectiveOpen)}`,
@@ -896,7 +906,7 @@ export function benchmarksPage(openSlug?: string): string {
       ? `https://spock.leostera.dev/benchmarks/${effectiveOpen}`
       : 'https://spock.leostera.dev/benchmarks',
     description:
-      'Spock v0.18 benchmarks: #1 on the 158 Real-Specs TLA+ Arena (21.33 s auto, 89.23 s 1w), live memory & worker scaling telemetry, up to 562M exact states on Metal GPU.',
+      `Model checking benchmarks for Spock v${MATRIX.version}, sTLA+, warpspec, manyan, everystate, TLC and Quint, plus earlier Metal GPU and 158-spec arena results.`,
     body,
   });
 }

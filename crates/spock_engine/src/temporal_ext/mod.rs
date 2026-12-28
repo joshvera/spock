@@ -166,6 +166,16 @@ impl BeliefSet {
         }
     }
 
+    /// Visit only the set bits in a nonempty range of the domain.
+    #[inline]
+    fn iter_ones_in(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        debug_assert!(range.start < range.end);
+        let words = &self.words()[..range.end.div_ceil(64)];
+        let word_idx = range.start / 64;
+        let cur = words[word_idx] & (u64::MAX << (range.start % 64));
+        BeliefOnes { words, word_idx, cur }.take_while(move |&p| p < range.end)
+    }
+
     pub(crate) fn iter_ones(&self) -> BeliefOnes<'_> {
         let words = self.words();
         let cur = words.first().copied().unwrap_or(0);
@@ -362,7 +372,7 @@ impl ModelFair<'_> {
         let succs = base_graph.successors(vis_s);
         let pos = succs.binary_search(&vis_t).expect("visible edge in base graph");
         let e = (edges.start + pos) as u32;
-        v.step(f.taken, e) == f.taken_positive
+        v.step(f.taken, vis_s, e) == f.taken_positive
     }
 }
 
@@ -532,6 +542,25 @@ pub(crate) fn check_property(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_rows_do_not_leak_adjacent_controls() {
+        for n in [1, 64, 65, 128, 129, 192] {
+            let mut set = BeliefSet::empty(n);
+            for p in 0..n {
+                if p % 5 == 0 || matches!(p % 64, 0 | 63) {
+                    set.insert(p);
+                }
+            }
+            for start in 0..n {
+                for end in start + 1..=n {
+                    assert!(
+                        set.iter_ones_in(start..end).eq((start..end).filter(|&p| set.contains(p)))
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn implicit_product_enumerates_sorted_visible_and_hidden_steps() {

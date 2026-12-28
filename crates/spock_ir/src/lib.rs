@@ -574,9 +574,32 @@ pub enum BinOp {
     Concat,
 }
 
+/// The callable whose entry or return is checked by a contract.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContractOwner {
+    Function(FnId),
+    Action(ActionId),
+}
+
+impl ContractOwner {
+    pub fn name(self, program: &Program) -> &str {
+        match self {
+            Self::Function(id) => &program.fns[id.index()].name,
+            Self::Action(id) => &program.actions[id.index()].name,
+        }
+    }
+}
+
 /// The built-in functions. Each lists its arguments.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Builtin {
+    /// Strict assertion returning true on success. The first argument is the
+    /// predicate, followed by the original parameters and (for an ensures
+    /// clause) the result local. A false predicate is a violation, never a guard.
+    Contract {
+        owner: ContractOwner,
+        post: bool,
+    },
     /// `(set | seq | map) -> Int`: the number of elements or keys.
     Len,
     /// `map -> Set<K>`.
@@ -1102,6 +1125,21 @@ impl Program {
                 a.body.visit(&mut |e| found |= is_fold(e), &mut |_| {});
                 found
             })
+    }
+
+    /// Used to exclude rewrites and backends that cannot preserve failing calls.
+    pub fn has_contracts(&self) -> bool {
+        let mut found = false;
+        let mut visit = |e: &Expr| {
+            found |= matches!(e.kind, ExprKind::Builtin(Builtin::Contract { .. }, _));
+        };
+        for f in &self.fns {
+            f.body.visit(&mut visit);
+        }
+        for a in &self.actions {
+            a.body.visit(&mut visit, &mut |_| {});
+        }
+        found
     }
 
     pub fn ty(&self, ty: Ty) -> &Type {

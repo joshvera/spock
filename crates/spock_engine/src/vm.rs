@@ -533,8 +533,21 @@ impl<'c, 's> Vm<'c, 's> {
 
     /// `Fail`: the instruction's error.
     fn fail(&self, message: u32) -> Error {
-        let (message, kind) = &self.code.messages[message as usize];
-        Error { kind: *kind, ..Error::new(message.clone()) }
+        match &self.code.messages[message as usize] {
+            crate::code::Failure::Message(text, kind) => {
+                Error { kind: *kind, ..Error::new(text.clone()) }
+            }
+            crate::code::Failure::Contract { name, post, values } => {
+                let clause = if *post { "ensures" } else { "requires" };
+                let mut err = Error::new(format!("{clause} clause of {name} failed"));
+                err.contract = Some(Box::new(crate::rt::ContractFault {
+                    name: name.clone(),
+                    post: *post,
+                    values: values.iter().map(|&(reg, ty)| (self.regs[reg as usize], ty)).collect(),
+                }));
+                err
+            }
+        }
     }
 
     /// `Fresh`: the next state holds no map field whole.

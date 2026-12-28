@@ -1490,7 +1490,7 @@ fn expand_lets(sexp: &Sexp, env: &FxHashMap<String, Sexp>) -> Sexp {
     }
 }
 
-fn format_sexp(sexp: &Sexp) -> String {
+pub(crate) fn format_sexp(sexp: &Sexp) -> String {
     match sexp {
         Sexp::Atom(s) => {
             if s.contains('!') || s.contains(' ') {

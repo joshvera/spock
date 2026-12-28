@@ -2,15 +2,18 @@
 //!
 //! Lowers typed `spock_ir::Program` into a fixed-width bit-packed state machine (`PackedProgram`)
 //! with 100% exact states (zero lossy fingerprints), verifies semantics via a packed CPU oracle,
-//! and JIT-compiles directly to Apple Silicon Metal Shading Language (MSL 3.2) compute kernels.
+//! and JIT-compiles compute kernels for Metal on macOS and NVIDIA CUDA on Linux.
 
 pub mod cuda;
 pub mod eval;
+mod initial;
 // Keep the original GPU API while sharing the representation with the CPU compiler.
 pub use spock_engine::packed::{layout, lower};
 pub mod msl;
 mod source;
 
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+mod live_scc;
 #[cfg(target_os = "macos")]
 mod metal_live;
 #[cfg(target_os = "macos")]
@@ -27,6 +30,7 @@ use spock_ir::Program;
 
 use crate::{
     eval::{PackedOutcome, run_packed_cpu},
+    initial::Initial,
     layout::{Ineligible, PackError},
 };
 
@@ -52,6 +56,9 @@ pub struct GpuStats {
     pub max_tg_expand: usize,
 }
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+const CUDA_GLIBC_HINT: &str = "CUDA requires a Linux glibc build. On glibc, use SPOCK_CUDA=1 with install.sh for releases with CUDA support, or run `cargo install spock-cli`.";
+
 /// Which execution backend to use for `PackedProgram`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -73,30 +80,35 @@ pub fn run_native_gpu(
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
-    run_native_gpu_with_memory(prog, init_packed, init_generated, max_distinct, None)
+    run_native_gpu_with_memory(
+        prog,
+        &Initial::Rows(init_packed.into()),
+        init_generated,
+        max_distinct,
+        None,
+    )
 }
 
 fn run_native_gpu_with_memory(
     prog: &lower::PackedProgram,
-    init_packed: &[Vec<u32>],
+    init_packed: &Initial<'_>,
     init_generated: u64,
     max_distinct: Option<u64>,
     max_memory_bytes: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
     #[cfg(target_os = "macos")]
     {
-        metal_rt::run_metal(prog, init_packed, init_generated, max_distinct, max_memory_bytes)
+        metal_rt::run_metal_init(prog, init_packed, init_generated, max_distinct, max_memory_bytes)
     }
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     {
         let _ = max_memory_bytes;
-        cuda_rt::run_cuda(prog, init_packed, init_generated, max_distinct)
+        cuda_rt::run_cuda_init(prog, init_packed, init_generated, max_distinct)
     }
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     {
         let _ = (prog, init_packed, init_generated, max_distinct, max_memory_bytes);
-        Err("CUDA requires a dynamically linked Linux (glibc) build; install via `cargo install spock-cli`"
-            .to_owned())
+        Err(CUDA_GLIBC_HINT.to_owned())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -298,6 +310,11 @@ pub fn check_with_options(
     backend: Backend,
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
+    if program.has_contracts() {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "contract diagnostics require the CPU engine",
+        )));
+    }
     // Skip seeding as well as driver calls once CUDA requires a process restart.
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     if matches!(backend, Backend::Auto | Backend::Cuda)
@@ -367,6 +384,11 @@ pub fn check_with_options(
     let active = flat.as_ref().map_or(program, |f| &f.program);
     let coi = if options.coi { spock_ir::coi::project_dead_fields(active) } else { None };
     let gpu_program = coi.as_ref().map_or(active, |c| &c.program);
+    let use_live_plan = !gpu_options.skip_liveness
+        && options.max_distinct.is_none()
+        && ((cfg!(target_os = "macos") && matches!(backend, Backend::Auto | Backend::Metal))
+            || (cfg!(all(target_os = "linux", not(target_env = "musl")))
+                && matches!(backend, Backend::Auto | Backend::Cuda)));
     let seed_opts = Options { por: false, ..*options };
     const INT_WIDTHS_SIGNED: &[u32] = &[6, 8, 16, 32];
     const INT_WIDTHS_U3: &[u32] = &[3, 6, 8, 16, 32];
@@ -375,6 +397,17 @@ pub fn check_with_options(
         Ok(early) => early,
         Err(reason) => return Ok(GpuCheckResult::Ineligible(reason)),
     };
+
+    // Overlap first-use driver discovery with CPU seeding and lowering.
+    // Failed or unavailable worker threads leave the synchronous path intact.
+    #[cfg(target_os = "macos")]
+    if matches!(backend, Backend::Auto | Backend::Metal) {
+        metal_rt::warm_up();
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if matches!(backend, Backend::Auto | Backend::Cuda) {
+        cuda_rt::warm_up();
+    }
 
     // Seed initial states and bit-pack straight from the engine's raw `Seen`/`Store` words
     // without allocating `Vec<Vec<spock_ir::Value>>` or per-state `BTreeMap`s. Returning
@@ -396,15 +429,7 @@ pub fn check_with_options(
         };
         let total_maps = lower::infer_total_map_fields_raw(gpu_program, &consts, &raw);
         let seq_caps = layout::initial_seq_caps(gpu_program, &consts, &total_maps, int_widths[0]);
-        let gpu_live_plan = if cfg!(target_os = "macos")
-            && matches!(backend, Backend::Auto | Backend::Metal)
-            && !gpu_options.skip_liveness
-            && options.max_distinct.is_none()
-        {
-            raw.live_plan()
-        } else {
-            None
-        };
+        let gpu_live_plan = if use_live_plan { raw.live_plan() } else { None };
         // The seed splits temporal conjunctions into initial, state, step and
         // live parts. Even a safety-only run needs the synthesized predicates.
         let lower_program = raw.lowered_program();
@@ -437,64 +462,7 @@ pub fn check_with_options(
                     gpu_live_plan,
                 )?,
             };
-            let direct_maps = prog.layout.direct_total_map_fields(&raw);
-            let n_states = raw.len();
-            let pack_res: Result<Vec<Vec<u32>>, PackError> =
-                if n_states >= 4_096 && raw.workers() > 1 {
-                    let n_threads = raw.workers().min(12);
-                    let chunk_size = n_states.div_ceil(n_threads).max(1);
-                    let layout = &prog.layout;
-                    let chunks: Vec<Result<Vec<Vec<u32>>, PackError>> = std::thread::scope(|s| {
-                        let mut handles = Vec::new();
-                        let mut start = 0usize;
-                        while start < n_states {
-                            let end = (start + chunk_size).min(n_states);
-                            let raw_ref = &raw;
-                            let dm = &direct_maps;
-                            handles.push(s.spawn(move || {
-                                let mut out = Vec::with_capacity(end - start);
-                                for idx in start..end {
-                                    out.push(layout.pack_state_raw(raw_ref, idx, dm)?);
-                                }
-                                Ok(out)
-                            }));
-                            start = end;
-                        }
-                        handles.into_iter().map(|h| h.join().expect("pack worker")).collect()
-                    });
-                    let mut merged = Vec::with_capacity(n_states);
-                    let mut err: Option<PackError> = None;
-                    for c in chunks {
-                        match c {
-                            Ok(mut v) => merged.append(&mut v),
-                            Err(e) => {
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    match err {
-                        Some(e) => Err(e),
-                        None => Ok(merged),
-                    }
-                } else {
-                    let mut out = Vec::with_capacity(n_states);
-                    let mut err: Option<PackError> = None;
-                    for idx in 0..n_states {
-                        match prog.layout.pack_state_raw(&raw, idx, &direct_maps) {
-                            Ok(words) => out.push(words),
-                            Err(e) => {
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    match err {
-                        Some(e) => Err(e),
-                        None => Ok(out),
-                    }
-                };
-            match pack_res {
+            match initial::pack(&prog, &raw) {
                 Ok(init_packed) => {
                     return Ok((
                         consts,
@@ -566,15 +534,7 @@ pub fn check_with_options(
                     }
                     spock_engine::RawSeedResult::Ready(raw) => raw,
                 };
-                let gpu_live_plan = if cfg!(target_os = "macos")
-                    && matches!(backend, Backend::Auto | Backend::Metal)
-                    && !gpu_options.skip_liveness
-                    && options.max_distinct.is_none()
-                {
-                    raw.live_plan()
-                } else {
-                    None
-                };
+                let gpu_live_plan = if use_live_plan { raw.live_plan() } else { None };
                 let lower_program = raw.lowered_program();
                 let prog = lower_on_stack(
                     lower_program,
@@ -585,15 +545,8 @@ pub fn check_with_options(
                     gpu_options.skip_liveness,
                     gpu_live_plan,
                 )?;
-                let direct_maps = prog.layout.direct_total_map_fields(&raw);
-                let mut out = Vec::with_capacity(raw.len());
-                for idx in 0..raw.len() {
-                    out.push(
-                        prog.layout
-                            .pack_state_raw(&raw, idx, &direct_maps)
-                            .map_err(|e| Ineligible::new(format!("{e:?}")))?,
-                    );
-                }
+                let out =
+                    initial::pack(&prog, &raw).map_err(|e| Ineligible::new(format!("{e:?}")))?;
                 Ok((prog, out))
             });
             match repacked {
@@ -606,7 +559,7 @@ pub fn check_with_options(
         }
         first_iter = false;
 
-        let compacted_bits = compact::compact_packed_program(&mut prog, &mut init_packed);
+        let compacted_bits = init_packed.compact(&mut prog);
         if compacted_bits > 0 && std::env::var_os("SPOCK_GPU_DEBUG").is_some() {
             eprintln!(
                 "spock_gpu compact: eliminated {} constant bits -> total_bits={} words={}",
@@ -617,7 +570,12 @@ pub fn check_with_options(
         let (outcome, stats) = match backend {
             Backend::PackedCpu => {
                 let t = Instant::now();
-                let out = run_packed_cpu(&prog, &init_packed, init_generated, options.max_distinct);
+                let out = run_packed_cpu(
+                    &prog,
+                    init_packed.rows()?,
+                    init_generated,
+                    options.max_distinct,
+                );
                 let st = GpuStats {
                     bfs_ms: t.elapsed().as_secs_f64() * 1000.0,
                     state_words: prog.layout.words,
@@ -668,7 +626,7 @@ pub fn check_with_options(
             Backend::Metal => {
                 #[cfg(target_os = "macos")]
                 {
-                    match metal_rt::run_metal(
+                    match metal_rt::run_metal_init(
                         &prog,
                         &init_packed,
                         init_generated,
@@ -716,7 +674,7 @@ pub fn check_with_options(
             Backend::Cuda => {
                 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
                 {
-                    match cuda_rt::run_cuda(
+                    match cuda_rt::run_cuda_init(
                         &prog,
                         &init_packed,
                         init_generated,
@@ -732,9 +690,7 @@ pub fn check_with_options(
                 }
                 #[cfg(all(target_os = "linux", target_env = "musl"))]
                 {
-                    return Ok(GpuCheckResult::Ineligible(Ineligible::new(
-                        "CUDA requires a dynamically linked Linux (glibc) build; install via `cargo install spock-cli`",
-                    )));
+                    return Ok(GpuCheckResult::Ineligible(Ineligible::new(CUDA_GLIBC_HINT)));
                 }
                 #[cfg(not(target_os = "linux"))]
                 {

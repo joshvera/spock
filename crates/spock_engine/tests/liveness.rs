@@ -790,3 +790,134 @@ model m {
         .collect();
     assert!(xs.contains(&3), "strong fairness on `b` must be taken in cycle: {xs:?}, {ending:?}");
 }
+
+#[test]
+fn later_parts_can_need_new_fairness_labels_on_the_same_states() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { any x in 0..=2 { Self { x } } }
+            action advance(self) -> State { Self { x: (self.x + 1) % 3 } }
+            action reverse(self) -> State { Self { x: (self.x + 2) % 3 } }
+            action partial(self) -> State {
+                require 1 / self.x == 1;
+                Self { x: 0 }
+            }
+            action reverse_or_partial(self) -> State { any { self.reverse(), self.partial() } }
+            action to_two(self) -> State {
+                require 1 / (2 - self.x) >= 0;
+                Self { x: 2 }
+            }
+        }
+        fn forward() -> Temporal {
+            always(eventually(fn(s: State, t: State) { t.x == (s.x + 1) % 3 }))
+        }
+        fn backward() -> Temporal {
+            always(eventually(fn(s: State, t: State) { t.x == (s.x + 2) % 3 }))
+        }
+        fn twice() -> Temporal { forward() && forward() }
+        fn both() -> Temporal { forward() && backward() }
+        fn seen_two() -> Temporal { always(eventually(fn(s: State) { s.x == 2 })) }
+        fn seen_zero() -> Temporal { always(eventually(fn(s: State) { s.x == 0 })) }
+        model early {
+            init = State::init;
+            next = State::next;
+            fairness = [strongly_fair(State::advance), weakly_fair(State::reverse_or_partial)];
+            properties = [twice];
+        }
+        model late_edge { ..early; properties = [forward, backward]; }
+        model late_part { ..early; properties = [both]; }
+        model forward_only { ..late_edge; fairness = [strongly_fair(State::advance)]; }
+        model states {
+            ..early;
+            fairness = [weakly_fair(State::to_two)];
+            properties = [seen_two];
+        }
+        model late_state { ..states; properties = [seen_two, seen_zero]; }
+    "#;
+    let run = |model| check_both(&load(src, model));
+
+    // The candidates for !forward and !backward both visit all three states, but
+    // use opposite edges. A reverse step witnesses reverse_or_partial before
+    // partial is tried. A forward step from 0 needs the second arm and fails.
+    assert_eq!(run("early").outcome, Outcome::Ok);
+    assert_eq!(lasso(&run("forward_only")), (vec![0, 1, 2], 0));
+
+    // !seen_two only needs enabledness on {0, 1}. !seen_zero adds state 2.
+    assert_eq!(run("states").outcome, Outcome::Ok);
+    for (model, unchecked) in
+        [("late_edge", "backward"), ("late_part", "both"), ("late_state", "seen_zero")]
+    {
+        let report = run(model);
+        assert_eq!(report.unchecked, [unchecked], "{model}");
+        let Outcome::Error { message, .. } = &report.outcome else {
+            panic!("{model}: {:?}", report.outcome);
+        };
+        assert_eq!(message, "evaluating the fairness: division by zero", "{model}");
+    }
+}
+
+#[test]
+fn named_atoms_share_columns_across_parts_but_keep_property_order() {
+    use spock_engine::{Options, RawSeedResult, seed_with};
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { Self { x: 1 - self.x } }
+            fn zero(self) -> Bool { self.x == 0 }
+            fn moved(self, t: State) -> Bool { self.x != t.x }
+            fn partial(self) -> Bool { 1 / self.x == 1 }
+        }
+        fn first() -> Temporal { eventually(State::zero) || eventually(State::moved) }
+        fn second() -> Temporal { eventually(State::moved) && always(eventually(State::zero)) }
+        fn bad() -> Temporal { eventually(State::partial) }
+        fn later() -> Temporal { always(eventually(State::partial)) }
+        model m { init = State::init; next = State::next; properties = [first, second]; }
+        model err { ..m; properties = [first, second, bad, later]; }
+    "#;
+    let program = load(src, "m");
+    seed_with(&program, &Options::default(), |seed| {
+        let RawSeedResult::Ready(seed) = seed else { panic!("missing seed") };
+        let plan = seed.live_plan().unwrap();
+        assert_eq!((plan.parts.len(), plan.states.len(), plan.steps.len()), (3, 1, 1));
+    });
+    let report = check_both(&program);
+    assert_eq!(lasso(&report), (vec![0], 0));
+    assert!(
+        matches!(report.outcome, Outcome::TemporalViolated { ref name, .. } if name == "second")
+    );
+    let report = check_both(&load(src, "err"));
+    assert!(matches!(report.outcome, Outcome::Error { ref message, .. }
+        if message == "evaluating bad: division by zero"));
+}
+
+#[test]
+fn direct_labels_distinguish_step_ends_and_never_hide_partial_entries() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { Self { x: 1 } }
+        }
+        fn source() -> Temporal { eventually(fn(s: State, t: State) { 0 == s.x }) }
+        fn target() -> Temporal { eventually(fn(s: State, t: State) { t.x == 0 }) }
+        fn visits() -> Temporal { all i in 0..=1 { eventually(fn(s: State) { i == s.x }) } }
+        fn changed() -> Temporal { eventually(fn(s: State, t: State) { t.x != 0 }) }
+        fn partial() -> Temporal { eventually(fn(s: State) { 1 / (1 - s.x) == 1 }) }
+        model good {
+            init = State::init;
+            next = State::next;
+            fairness = [weakly_fair(State::next)];
+            properties = [visits, source, changed];
+        }
+        model wrong_end { ..good; properties = [target]; }
+        model late { ..good; fairness = []; properties = [visits, partial]; }
+    "#;
+    assert_eq!(check_both(&load(src, "good")).outcome, Outcome::Ok);
+    assert_eq!(lasso(&check_both(&load(src, "wrong_end"))), (vec![0, 1], 1));
+    let report = check_both(&load(src, "late"));
+    assert!(matches!(report.outcome, Outcome::Error { ref message, .. }
+        if message == "evaluating partial: division by zero"));
+}

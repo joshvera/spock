@@ -219,6 +219,8 @@ pub struct TypeEnv {
     pub vars: BTreeMap<String, Ty>,
     /// How many memberships of a state variable the type invariants the `.cfg` doesn't check have.
     pub hints: usize,
+    /// State variables with a domain in a configured type invariant.
+    pub typeok_covered_vars: HashSet<String>,
     /// Operator signatures (keyed by TLA+ operator name).
     pub ops: HashMap<String, OpSig>,
     /// Duplicate enum constructor names across all enums/tagged enums (need `Enum::Ctor`).
@@ -379,6 +381,10 @@ struct Solver {
     next_var: usize,
     subst: HashMap<usize, Ty>,
     pass: usize,
+    /// Parameter positions that have received a signed integer argument.
+    signed_args: HashMap<String, HashSet<usize>>,
+    /// Records inferred from literal expressions have no declared field domains.
+    literal_structs: HashSet<String>,
     /// Distinct `Ty::Struct(a)` vs `Ty::Struct(b)` pairs unified during inference (candidates
     /// for synthesizing a `TaggedEnum` when they share a string-literal tag field, e.g. EWD998PCal).
     struct_clashes: Vec<(String, String)>,
@@ -398,6 +404,8 @@ impl Solver {
             next_var: 0,
             subst: HashMap::new(),
             pass: 0,
+            signed_args: HashMap::new(),
+            literal_structs: HashSet::new(),
             struct_clashes: Vec::new(),
             value_set_clashes: Vec::new(),
             widen_payloads: false,
@@ -945,7 +953,15 @@ pub(crate) fn infer_with_strings(
         }
     }
     for def in type_inv_defs {
-        extract_typeok_constraints(&def.body, None, &defs_by_name, &var_set, &mut env, &mut solver);
+        extract_typeok_constraints(
+            &def.body,
+            None,
+            &defs_by_name,
+            &var_set,
+            &mut env,
+            &mut solver,
+            cfg.invariants.contains(&def.name),
+        );
     }
     let checked_domains: HashSet<_> = env
         .vars
@@ -968,6 +984,7 @@ pub(crate) fn infer_with_strings(
                 &var_set,
                 &mut env,
                 &mut solver,
+                false,
             );
         }
     }
@@ -1217,7 +1234,10 @@ pub(crate) fn infer_with_strings(
     let var_names: Vec<_> = env.vars.keys().cloned().collect();
     for v in var_names {
         let resolved = solver.resolve(&env.vars[&v]);
-        let final_ty = finalize_ty(resolved, &format!("var {v}"), &mut env.diagnostics);
+        let mut final_ty = finalize_ty(resolved, &format!("var {v}"), &mut env.diagnostics);
+        if !env.typeok_covered_vars.contains(&v) {
+            widen_inferred_numbers(&mut final_ty, &env.aliases);
+        }
         env.vars.insert(v, final_ty);
     }
 
@@ -1237,6 +1257,9 @@ pub(crate) fn infer_with_strings(
             for (fk, ft) in &mut sd.fields {
                 let resolved = solver.resolve(ft);
                 *ft = finalize_ty(resolved, &format!("field {fk} of {sn}"), &mut env.diagnostics);
+                if solver.literal_structs.contains(&sn) {
+                    widen_inferred_numbers(ft, &env.aliases);
+                }
             }
             env.structs.insert(sn, sd);
         }
@@ -1324,6 +1347,16 @@ pub(crate) fn infer_with_strings(
 
     // 11. Detect total maps (initialized over full key type & only updated via domain-preserving ops).
     detect_total_maps(module, cfg, &defs_by_name, &mut env);
+    // A partial map may use keys outside an unconfigured TypeOK range.
+    // Keep finite domains for proven total maps and explicit invariants.
+    for (name, ty) in &mut env.vars {
+        if !env.typeok_covered_vars.contains(name)
+            && !env.total_maps.contains(name)
+            && let Ty::Map(key, _) = ty
+        {
+            widen_inferred_numbers(key, &env.aliases);
+        }
+    }
 
     // 12. Classify every operator (action / temporal / step_prop / uses_state) & finalize sigs.
     let classifications = classify_operators(module, &var_set);
@@ -1358,12 +1391,20 @@ pub(crate) fn infer_with_strings(
         let diag_sink = if is_meta_op { &mut quiet } else { &mut env.diagnostics };
         let mut params: Vec<(String, Ty)> = params
             .into_iter()
-            .map(|(n, t)| {
-                let ft = finalize_ty(
+            .enumerate()
+            .map(|(i, (n, t))| {
+                let mut ft = finalize_ty(
                     unwrap_opt_map_key(solver.resolve(&t), &env.vars),
                     &format!("param {n} of {}", def.name),
                     diag_sink,
                 );
+                // Unification prefers Nat for state-domain inference. A helper
+                // must also accept every signed value supplied by its callers.
+                if ft == Ty::Nat
+                    && solver.signed_args.get(&def.name).is_some_and(|seen| seen.contains(&i))
+                {
+                    ft = Ty::Int;
+                }
                 (n, ft)
             })
             .collect();
@@ -1456,6 +1497,28 @@ pub(crate) fn infer_with_strings(
     }
 
     env
+}
+
+/// A bound discovered in a generator, an initial value or a guard only
+/// describes that expression. Emitting it on a field would check it on
+/// every state, including inside sets, tuples and sequences. Keep map
+/// domains intact for total-map enumeration and widen only their values.
+fn widen_inferred_numbers(ty: &mut Ty, aliases: &BTreeMap<String, Ty>) {
+    match ty {
+        Ty::Range { .. } | Ty::Nat => *ty = Ty::Int,
+        Ty::Alias(name) if matches!(aliases.get(name), Some(Ty::Range { .. } | Ty::Nat)) => {
+            *ty = Ty::Int;
+        }
+        Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) | Ty::Map(_, t) => {
+            widen_inferred_numbers(t, aliases);
+        }
+        Ty::Tuple(fields) => {
+            for field in fields {
+                widen_inferred_numbers(field, aliases);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn finalize_ty(ty: Ty, context: &str, diags: &mut Vec<Diagnostic>) -> Ty {
@@ -2496,7 +2559,15 @@ fn discover_named_types(
             let sname = to_pascal(&def.name);
             let mut sfields = Vec::new();
             for (fname, fset) in fields {
-                let fty = type_from_set_expr(fset, fname, defs_by_name, env, solver);
+                // A named record is reused by shape, even for values outside this
+                // set. Keep the Nat override on membership and enumeration only.
+                let fty = if env.nat_override.is_some()
+                    && matches!(unfold_expr(fset, defs_by_name, env).kind, ExprKind::NatSet)
+                {
+                    Ty::Int
+                } else {
+                    type_from_set_expr(fset, fname, defs_by_name, env, solver)
+                };
                 sfields.push((fname.clone(), fty));
             }
             env.structs.insert(sname.clone(), StructDef { name: sname.clone(), fields: sfields });
@@ -3769,6 +3840,7 @@ fn extract_typeok_constraints(
     var_set: &HashSet<String>,
     env: &mut TypeEnv,
     solver: &mut Solver,
+    checked: bool,
 ) {
     for c in split_conjuncts(expr) {
         match &c.kind {
@@ -3777,7 +3849,15 @@ fn extract_typeok_constraints(
                 if let Some(sub_def) = defs.get(name)
                     && sub_def.params.is_empty()
                 {
-                    extract_typeok_constraints(&sub_def.body, ignored, defs, var_set, env, solver);
+                    extract_typeok_constraints(
+                        &sub_def.body,
+                        ignored,
+                        defs,
+                        var_set,
+                        env,
+                        solver,
+                        checked,
+                    );
                 }
             }
             ExprKind::Infix(op @ (InfixOp::In | InfixOp::SubsetEq), lhs, rhs) => {
@@ -3786,6 +3866,9 @@ fn extract_typeok_constraints(
                 {
                     let is_subset = matches!(op, InfixOp::SubsetEq);
                     seed_variable(v, rhs, is_subset, ignored, defs, env, solver);
+                    if checked && env.vars.contains_key(v) {
+                        env.typeok_covered_vars.insert(v.clone());
+                    }
                 }
             }
             _ => {}
@@ -4205,7 +4288,9 @@ fn infer_expr(
                         }
                         return Ty::Int;
                     }
-                    "RandomElement" | "Max" | "Min" if arg_tys.len() == 1 => {
+                    "RandomElement" | "Max" | "Min"
+                        if arg_tys.len() == 1 && !defs.contains_key(fname.as_str()) =>
+                    {
                         let e = solver.fresh();
                         let s = solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
                         return match solver.resolve(&s) {
@@ -4472,7 +4557,14 @@ fn infer_expr(
                             );
                         }
                         if let Some((params, ret)) = op_sigs.get(&eff_name) {
-                            for ((_, pt), at) in params.iter().zip(&arg_tys) {
+                            for (i, ((_, pt), at)) in params.iter().zip(&arg_tys).enumerate() {
+                                if matches!(solver.resolve_head(at), Ty::Int) {
+                                    solver
+                                        .signed_args
+                                        .entry(eff_name.clone())
+                                        .or_default()
+                                        .insert(i);
+                                }
                                 solver.unify(pt, at);
                             }
                             return ret.clone();
@@ -4816,6 +4908,7 @@ fn infer_expr(
                 for ((_, ft), (_, et)) in sfields.iter().zip(field_tys.iter()) {
                     solver.unify(ft, et);
                 }
+                solver.literal_structs.insert(sname.clone());
                 env.structs
                     .insert(sname.clone(), StructDef { name: sname.clone(), fields: sfields });
                 return Ty::Struct(sname);

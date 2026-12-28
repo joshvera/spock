@@ -14,8 +14,8 @@
 //!   enabled (Emerson and Lei).
 //!
 //! It runs in steps: [`plan`] finds the predicates the parts and the fairness need, on one
-//! thread; the workers evaluate the parts' on every state and step of the graph, as TLC does
-//! during its search ([`Job`]); then, for each part, [`PartSearch`] finds the components that
+//! thread. Workers check all potentially partial predicates in graph order ([`Job`]).
+//! The product reads simple word comparisons on demand. For each part, [`PartSearch`] finds the components that
 //! violate it if fair, the workers evaluate the fairness's predicates in those, and it looks
 //! for a fair one.
 //!
@@ -42,7 +42,7 @@ use rustc_hash::FxHashMap;
 use spock_ir::FnId;
 
 use crate::{
-    code::Param,
+    code::{Compiled, Inst, Op2, Param},
     properties::{Fair, Formula, Live},
     rt::{Error, Heap},
     store::Store,
@@ -199,21 +199,22 @@ impl Graph {
             .chain((at..edges.end).map(step))
     }
 
-    /// The `k`th of [`Graph::steps`], if there are that many.
-    fn step(&self, s: u32, k: u32) -> Option<(u32, u32)> {
+    /// Resume [`Graph::steps`] at step `k`. After the first step, `previous` is the
+    /// target of step `k - 1`, even when the automaton rejected it. The targets are
+    /// sorted, so it tells us whether the walk already passed the implicit stutter.
+    fn step(&self, s: u32, k: u32, previous: u32) -> Option<(u32, u32)> {
         let edges = self.edges(s);
         let k = k as usize;
         if k > edges.len() {
             return None;
         }
-        let below = self.succ[edges.clone()].partition_point(|t| *t < s);
-        Some(match k.cmp(&below) {
-            std::cmp::Ordering::Less => (self.succ[edges.start + k], (edges.start + k) as u32),
-            std::cmp::Ordering::Equal => (s, STUTTER),
-            std::cmp::Ordering::Greater => {
-                (self.succ[edges.start + k - 1], (edges.start + k - 1) as u32)
-            }
-        })
+        let passed = k != 0 && previous >= s;
+        let e = edges.start + k - usize::from(passed);
+        if !passed && (e == edges.end || self.succ[e] > s) {
+            Some((s, STUTTER))
+        } else {
+            Some((self.succ[e], e as u32))
+        }
     }
 }
 
@@ -266,6 +267,8 @@ struct Part {
     owner: usize,
     name: String,
     automaton: Automaton,
+    /// The first clauses are common to every part. The rest already have formula labels.
+    model_clauses: usize,
     /// Model fairness plus any fairness conjuncts extracted from the negated property.
     fair: Vec<FairInstance>,
 }
@@ -363,7 +366,13 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
             let mut part_fair = fair.clone();
             part_fair.extend(extracted);
             let automaton = Automaton::new(&body).map_err(context)?;
-            parts.push(Part { owner, name: property.name.clone(), automaton, fair: part_fair });
+            parts.push(Part {
+                owner,
+                name: property.name.clone(),
+                automaton,
+                model_clauses: fair.len(),
+                fair: part_fair,
+            });
         }
     }
     Ok(planner.finish(parts))
@@ -971,20 +980,60 @@ impl Pending {
     }
 }
 
-/// A bit for each state or step.
-struct Bits(Vec<AtomicU64>);
+/// A formula label can be read on demand when its entire compiled entry
+/// is a load, a word comparison, and a return. Both backends compare words
+/// directly for Eq and Ne. Everything else keeps the full error-ordered pass.
+enum Column {
+    Packed(Vec<AtomicU64>),
+    Compare { slot: usize, next: bool, value: Word, equal: bool },
+}
 
-impl Bits {
-    fn new(len: usize) -> Bits {
-        Bits((0..len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+impl Column {
+    fn new(len: usize) -> Self {
+        Self::Packed((0..len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn comparison(p: &Pred, step: bool, compiled: &Compiled) -> Option<Self> {
+        let param = compiled.params.get(&p.f)?;
+        let code = &compiled.code;
+        let [load, Inst::Op2 { op: op @ (Op2::Eq | Op2::Ne), dst, a, b }, Inst::Ret, ..] =
+            &code.insts[code.pos(param.entry.at)..]
+        else {
+            return None;
+        };
+        let (field, slot, next) = match *load {
+            Inst::LoadCur { dst, var } => (dst, var as usize, false),
+            Inst::LoadNext { dst, var } if step => (dst, var as usize, true),
+            _ => return None,
+        };
+        if slot >= compiled.vars || *dst != param.entry.result || param.params.len() != p.args.len()
+        {
+            return None;
+        }
+        let other = match (*a == field, *b == field) {
+            (true, false) => b,
+            (false, true) => a,
+            _ => return None,
+        };
+        let value = match param.params.iter().position(|r| r == other) {
+            Some(i) => p.args[i],
+            None => {
+                // Compiler::konst appends fresh registers in increasing order.
+                // An unknown operand keeps the normal worker evaluation.
+                let i = code.consts.binary_search_by_key(other, |(reg, _)| *reg).ok()?;
+                code.consts[i].1
+            }
+        };
+        Some(Self::Compare { slot, next, value, equal: *op == Op2::Eq })
+    }
+
+    fn packed(&self) -> &[AtomicU64] {
+        let Self::Packed(bits) = self else { unreachable!("worker and CTL columns are packed") };
+        bits
     }
 
     fn set_word(&self, word: usize, mask: u64) {
-        self.0[word].fetch_or(mask, Ordering::Relaxed);
-    }
-
-    fn get(&self, i: usize) -> bool {
-        self.0[i / 64].load(Ordering::Relaxed) & (1 << (i % 64)) != 0
+        self.packed()[word].fetch_or(mask, Ordering::Relaxed);
     }
 }
 
@@ -995,33 +1044,80 @@ pub(crate) struct Eval {
     steps: Vec<Pred>,
     /// What each predicate is for, to say where an error is: the states', then the steps'.
     what: Vec<String>,
-    state_bits: Vec<Bits>,
-    step_bits: Vec<Bits>,
+    state_bits: Vec<Column>,
+    step_bits: Vec<Column>,
 }
 
 /// The values of a plan's predicates on a graph.
 pub(crate) struct Values<'e> {
     graph: &'e Graph,
-    states: &'e [Bits],
-    steps: &'e [Bits],
+    states: &'e [Column],
+    steps: &'e [Column],
+    read: Option<&'e dyn Fn(u32, usize) -> Word>,
 }
 
 impl Eval {
     pub fn new(plan: &Plan, graph: Arc<Graph>) -> Eval {
+        Self::build(plan, graph, |_, _, _| None)
+    }
+
+    /// Only LTL formula predicates can use direct reads. Fairness jobs
+    /// retain their candidate-specific demand, and coverage traces the VM.
+    pub fn ltl(plan: &Plan, graph: Arc<Graph>, compiled: &Compiled) -> (Self, Option<Job>) {
+        if crate::cov::enabled() {
+            return (Self::new(plan, graph), Some(Job::formulas(plan)));
+        }
+        let mut states = Vec::new();
+        let mut steps = Vec::new();
+        let eval = Self::build(plan, graph, |p, step, id| {
+            let (ids, eager) = if step {
+                (&plan.formula_steps, &mut steps)
+            } else {
+                (&plan.formula_states, &mut states)
+            };
+            if ids.binary_search(&id).is_err() {
+                return None;
+            }
+            let column = Column::comparison(p, step, compiled);
+            if column.is_none() {
+                eager.push(id);
+            }
+            column
+        });
+        let job = (!states.is_empty() || !steps.is_empty())
+            .then(|| Job::new(Work::Formulas { states, steps }));
+        (eval, job)
+    }
+
+    fn build(
+        plan: &Plan,
+        graph: Arc<Graph>,
+        mut column: impl FnMut(&Pred, bool, u32) -> Option<Column>,
+    ) -> Self {
         let (n, e) = (graph.states(), graph.succ.len());
         let what = plan.states.iter().chain(&plan.steps).map(|(_, what)| what.clone());
         Eval {
             states: plan.states.iter().map(|(p, _)| p.clone()).collect(),
             steps: plan.steps.iter().map(|(p, _)| p.clone()).collect(),
             what: what.collect(),
-            state_bits: plan.states.iter().map(|_| Bits::new(n)).collect(),
-            step_bits: plan.steps.iter().map(|_| Bits::new(e)).collect(),
+            state_bits: plan
+                .states
+                .iter()
+                .enumerate()
+                .map(|(i, (p, _))| column(p, false, i as u32).unwrap_or_else(|| Column::new(n)))
+                .collect(),
+            step_bits: plan
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(i, (p, _))| column(p, true, i as u32).unwrap_or_else(|| Column::new(e)))
+                .collect(),
             graph,
         }
     }
 
     /// The bits of predicate `k`: the states', then the steps', as in `what`.
-    fn bits(&self, k: usize) -> &Bits {
+    fn bits(&self, k: usize) -> &Column {
         match k.checked_sub(self.state_bits.len()) {
             None => &self.state_bits[k],
             Some(k) => &self.step_bits[k],
@@ -1030,7 +1126,7 @@ impl Eval {
 
     /// The values found so far.
     pub fn values(&self) -> Values<'_> {
-        Values { graph: &self.graph, states: &self.state_bits, steps: &self.step_bits }
+        Values { read: None, graph: &self.graph, states: &self.state_bits, steps: &self.step_bits }
     }
 }
 
@@ -1221,16 +1317,35 @@ impl Run<'_, '_, '_> {
     }
 }
 
-impl Values<'_> {
+impl<'e> Values<'e> {
+    pub fn with_reader(mut self, read: &'e dyn Fn(u32, usize) -> Word) -> Self {
+        self.read = Some(read);
+        self
+    }
+
+    #[inline]
+    fn label(&self, column: &Column, s: u32, index: usize) -> bool {
+        match *column {
+            Column::Packed(ref bits) => {
+                bits[index / 64].load(Ordering::Relaxed) & (1 << (index % 64)) != 0
+            }
+            Column::Compare { slot, next, value, equal } => {
+                let state = if next { self.graph.succ[index] } else { s };
+                let read = self.read.expect("LTL state reader");
+                (read(state, slot) == value) == equal
+            }
+        }
+    }
+
     pub fn state(&self, predicate: u32, s: u32) -> bool {
-        self.states[predicate as usize].get(s as usize)
+        self.label(&self.states[predicate as usize], s, s as usize)
     }
 
     /// CTL needs a whole column. After workers flush their labels, load
     /// each packed word once and ignore the unused bits of the last word.
     pub fn state_mask(&self, predicate: u32) -> Vec<bool> {
         let mut mask = vec![false; self.graph.states()];
-        for (chunk, word) in mask.chunks_mut(64).zip(&self.states[predicate as usize].0) {
+        for (chunk, word) in mask.chunks_mut(64).zip(self.states[predicate as usize].packed()) {
             let bits = word.load(Ordering::Relaxed);
             for (bit, value) in chunk.iter_mut().enumerate() {
                 *value = bits & (1 << bit) != 0;
@@ -1239,16 +1354,52 @@ impl Values<'_> {
         mask
     }
 
-    pub fn step(&self, predicate: u32, e: u32) -> bool {
-        self.steps[predicate as usize].get(e as usize)
+    pub fn step(&self, predicate: u32, s: u32, e: u32) -> bool {
+        self.label(&self.steps[predicate as usize], s, e as usize)
+    }
+
+    /// Whether literal `l` holds on state `s`, or its step `e`.
+    fn literal(&self, l: &Literal, s: u32, e: u32) -> bool {
+        match l.stutter {
+            Some(value) if l.atom.step && e == STUTTER => value,
+            _ => self.holds(l.atom, s, e) == l.positive,
+        }
     }
 
     /// Whether `atom` holds on state `s`, or on its step `e`, which isn't a stutter.
     pub(crate) fn holds(&self, atom: Atom, s: u32, e: u32) -> bool {
         match (atom.step, e) {
-            (false, _) => self.states[atom.pred as usize].get(s as usize),
+            (false, _) => self.state(atom.pred, s),
             (true, STUTTER) => unreachable!("a stutter's value is its literal's"),
-            (true, e) => self.steps[atom.pred as usize].get(e as usize),
+            (true, e) => self.step(atom.pred, s, e),
+        }
+    }
+}
+
+/// Within one plan every part uses the same model fairness predicates. Each
+/// job runs to completion before the next part, or the check stops at its error.
+/// Track scheduled inputs separately from their values: false is a result too.
+#[derive(Default)]
+pub(crate) struct FairCoverage {
+    states: Vec<u64>,
+    steps: Vec<u64>,
+}
+
+impl FairCoverage {
+    fn new_state(&mut self, s: u32) -> bool {
+        let word = &mut self.states[s as usize / 64];
+        let mask = 1 << (s % 64);
+        let new = *word & mask == 0;
+        *word |= mask;
+        new
+    }
+
+    /// Different products on the same states can admit different internal edges.
+    fn new_edges(&mut self, edges: &mut [u64]) {
+        self.steps.resize(edges.len(), 0);
+        for (word, seen) in edges.iter_mut().zip(&mut self.steps) {
+            *word &= !*seen;
+            *seen |= *word;
         }
     }
 }
@@ -1257,6 +1408,7 @@ impl Values<'_> {
 pub(crate) struct PartSearch<'v> {
     name: &'v str,
     product: Product<'v>,
+    model_clauses: usize,
     roots: Vec<u32>,
     /// The components that have a cycle that meets every acceptance set.
     candidates: Vec<Vec<u32>>,
@@ -1269,12 +1421,19 @@ impl<'v> PartSearch<'v> {
         let mut product = Product::new(values, &part.automaton, &part.fair);
         let roots = product.roots(initial);
         let candidates = product.candidates(&roots);
-        PartSearch { name: &part.name, product, roots, candidates }
+        PartSearch {
+            name: &part.name,
+            product,
+            model_clauses: part.model_clauses,
+            roots,
+            candidates,
+        }
     }
 
     /// The fairness's predicates to evaluate in the candidates, if any.
-    pub fn fairness(&self) -> Option<Job> {
-        let fair = self.product.fair;
+    pub fn fairness(&self, mut seen: Option<&mut FairCoverage>) -> Option<Job> {
+        // Extracted fairness was evaluated with the formula, including any errors.
+        let fair = &self.product.fair[..self.model_clauses];
         if fair.is_empty() || self.candidates.is_empty() {
             return None;
         }
@@ -1283,7 +1442,14 @@ impl<'v> PartSearch<'v> {
             self.candidates.iter().flatten().map(|n| product.state(*n)).collect();
         states.sort_unstable();
         states.dedup();
-        let steps = self.internal_steps(&states);
+        let steps = self.internal_steps(&states, seen.as_deref_mut());
+        if let Some(seen) = seen {
+            seen.states.resize(product.graph.states().div_ceil(64), 0);
+            states.retain(|&s| seen.new_state(s));
+            if states.is_empty() && steps.is_empty() {
+                return None;
+            }
+        }
         let enabled = fair.iter().map(|f| f.enabled).collect();
         let taken = fair.iter().map(|f| f.taken).collect();
         Some(Job::new(Work::Fairness { states, steps, enabled, taken }))
@@ -1292,7 +1458,7 @@ impl<'v> PartSearch<'v> {
     /// Distinct non-stuttering graph edges internal to at least one accepting
     /// product component. Mark base edges directly: many product edges can
     /// represent a single step, especially when the tableau branches.
-    fn internal_steps(&self, states: &[u32]) -> Vec<(u32, u32)> {
+    fn internal_steps(&self, states: &[u32], seen: Option<&mut FairCoverage>) -> Vec<(u32, u32)> {
         // A singleton has only stutters as internal edges.
         if self.candidates.iter().all(|component| component.len() == 1) {
             return Vec::new();
@@ -1316,8 +1482,14 @@ impl<'v> PartSearch<'v> {
             }
         }
 
+        if let Some(seen) = seen {
+            seen.new_edges(&mut edges);
+        }
         // Keep worker units in (state, edge) order for deterministic errors.
         let count = edges.iter().map(|word| word.count_ones() as usize).sum();
+        if count == 0 {
+            return Vec::new();
+        }
         let mut steps = Vec::with_capacity(count);
         for &s in states {
             for e in product.graph.edges(s) {
@@ -1347,8 +1519,39 @@ impl<'v> PartSearch<'v> {
 }
 
 impl Plan {
+    /// A violation already witnessed by stuttering forever at the first product root.
+    /// BFS picks that root before all other ties, and a loop meeting every acceptance
+    /// set there is exactly the cycle lasso construction would pick without fairness.
+    /// Only use this for one witness: continuations need *all* accepting components.
+    pub fn initial_stutter(&self, k: usize, values: &Values<'_>, initial: &[u32]) -> Option<Lasso> {
+        let part = &self.parts[k];
+        let automaton = &part.automaton;
+        let s = *initial.first()?;
+        let q = *automaton.initial.first()?;
+        if part.fair.is_empty()
+            && automaton.accepting.iter().all(|set| set[q as usize])
+            && automaton.stutters(values, s, q)
+        {
+            Some(Lasso { name: part.name.clone(), states: vec![s], back_to: 0 })
+        } else {
+            None
+        }
+    }
+
+    pub fn fair_coverage(&self) -> Option<FairCoverage> {
+        (self.parts.len() > 1).then(FairCoverage::default)
+    }
+
     pub fn part_owners(&self) -> impl Iterator<Item = usize> + '_ {
         self.parts.iter().map(|part| part.owner)
+    }
+}
+
+impl Automaton {
+    /// The only graph step back to the same state is the implicit stutter.
+    fn stutters(&self, values: &Values<'_>, s: u32, q: u32) -> bool {
+        self.next[q as usize].contains(&q)
+            && self.labels[q as usize].iter().all(|l| values.literal(l, s, STUTTER))
     }
 }
 
@@ -1522,20 +1725,14 @@ impl<'v> Product<'v> {
         id
     }
 
-    /// Whether literal `l` holds on state `s`, or its step `e`.
-    fn holds(&self, l: &Literal, s: u32, e: u32) -> bool {
-        match l.stutter {
-            Some(value) if l.atom.step && e == STUTTER => value,
-            _ => self.values.holds(l.atom, s, e) == l.positive,
-        }
-    }
-
     /// Whether node `n` has successors at all: whether its automaton state's literals on
     /// states hold on its state.
     #[inline(always)]
     fn open(&self, n: u32) -> bool {
         let (s, q) = self.nodes[n as usize];
-        self.automaton.labels[q as usize].iter().all(|l| l.atom.step || self.holds(l, s, STUTTER))
+        self.automaton.labels[q as usize]
+            .iter()
+            .all(|l| l.atom.step || self.values.literal(l, s, STUTTER))
     }
 
     /// A walk through expanded node `n`'s successors, from the first.
@@ -1587,9 +1784,10 @@ impl<'v> Product<'v> {
         let label = &self.automaton.labels[q as usize];
         let &first = self.automaton.next[q as usize].first()?;
         loop {
-            let (t, e) = self.graph.step(s, at.k)?;
-            if label.iter().all(|l| !l.atom.step || self.holds(l, s, e)) {
-                (at.t, at.e, at.r) = (t, e, 1);
+            let (t, e) = self.graph.step(s, at.k, at.t)?;
+            at.t = t;
+            if label.iter().all(|l| !l.atom.step || self.values.literal(l, s, e)) {
+                (at.e, at.r) = (e, 1);
                 return Some((t, first, e));
             }
             at.k += 1;
@@ -1610,29 +1808,33 @@ impl<'v> Product<'v> {
         let (s, q) = self.nodes[n as usize];
         let (graph, automaton) = (self.graph, self.automaton);
         let label = &automaton.labels[q as usize];
+        let mut dropped = None;
         let from = self.kept.as_ref().map_or(0, |kept| kept.succ.len());
         if self.open(n) {
             for (t, e) in graph.steps(s) {
-                if label.iter().all(|l| !l.atom.step || self.holds(l, s, e)) {
+                if label.iter().all(|l| !l.atom.step || self.values.literal(l, s, e)) {
                     for &r in &automaton.next[q as usize] {
                         let m = self.node(t, r);
                         if let Some(kept) = &mut self.kept {
-                            kept.succ.push((m, e));
+                            if kept.succ.len() == self.most {
+                                // One push past the default limit can grow the buffer from
+                                // 1 GiB to 2 GiB just to discard it at the end of this row.
+                                // Only walks already in progress need their old ranges.
+                                dropped = self.kept.take().map(|kept| kept.ranges);
+                            } else {
+                                kept.succ.push((m, e));
+                            }
                         }
                     }
                 }
             }
         }
         self.expanded[n as usize] = true;
-        let kept = self.kept.as_mut()?;
-        match u32::try_from(kept.succ.len()) {
-            // `from` is no more than `most`, which fits a `u32` too.
-            Ok(to) if kept.succ.len() <= self.most => {
-                kept.ranges[n as usize] = (from as u32, to);
-                None
-            }
-            _ => self.kept.take().map(|kept| kept.ranges),
+        if let Some(kept) = &mut self.kept {
+            // Both offsets are at most `most`, which fits a `u32`.
+            kept.ranges[n as usize] = (from as u32, kept.succ.len() as u32);
         }
+        dropped
     }
 
     /// The walk through expanded node `n`'s successors that has passed `passed` of them, for
@@ -1710,10 +1912,7 @@ impl<'v> Product<'v> {
             return kept.of(n).iter().any(|(m, _)| *m == n);
         }
         let (s, q) = self.nodes[n as usize];
-        let label = &self.automaton.labels[q as usize];
-        self.open(n)
-            && self.automaton.next[q as usize].contains(&q)
-            && label.iter().all(|l| !l.atom.step || self.holds(l, s, STUTTER))
+        self.automaton.stutters(self.values, s, q)
     }
 
     /// The lasso to the fair component nearest `roots`, if any. Tarjan's algorithm finds the
@@ -1820,11 +2019,11 @@ impl<'v> Product<'v> {
         let values = self.values;
         let mut pending: Vec<_> = self.fair.iter().collect();
         if !pending.is_empty() && component.len() > 1 {
-            for (_, _, e) in self.inside(&component) {
+            for (n, _, e) in self.inside(&component) {
                 if e == STUTTER {
                     continue;
                 }
-                pending.retain(|f| values.step(f.taken, e) != f.taken_positive);
+                pending.retain(|f| values.step(f.taken, self.state(n), e) != f.taken_positive);
                 if pending.is_empty() {
                     break;
                 }
@@ -2165,6 +2364,9 @@ struct FairCycle {
 /// Unbound quantifier-local slots that the predicate never reads are `None`.
 #[derive(Clone, Debug)]
 pub struct LivePred {
+    /// Used by a property, even if extracted as fairness or simplified away.
+    /// Only predicates exclusive to model fairness can wait for candidate cycles.
+    pub formula: bool,
     pub f: FnId,
     pub args: Vec<Option<crate::report::Value>>,
     pub label: String,
@@ -2217,25 +2419,33 @@ pub struct LivePlan {
 impl Plan {
     /// Exports this liveness plan with decoded constant arguments for external backends.
     pub(crate) fn export(&self, program: &spock_ir::Program, store: &Store) -> LivePlan {
-        let decode_pred = |(pred, label): &(Pred, String), state_params: usize| -> LivePred {
-            let f = &program.fns[pred.f.index()];
-            let args = pred
-                .args
+        let decode_pred =
+            |(pred, label): &(Pred, String), state_params: usize, formula| -> LivePred {
+                let f = &program.fns[pred.f.index()];
+                let args = pred
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &w)| {
+                        if w == Word::ABSENT {
+                            None
+                        } else {
+                            let ty = f.locals[state_params + i].ty;
+                            Some(crate::report::decode(program, store, w, ty))
+                        }
+                    })
+                    .collect();
+                LivePred { formula, f: pred.f, args, label: label.clone() }
+            };
+        let decode = |preds: &[(Pred, String)], formula: &[u32], arity| {
+            preds
                 .iter()
                 .enumerate()
-                .map(|(i, &w)| {
-                    if w == Word::ABSENT {
-                        None
-                    } else {
-                        let ty = f.locals[state_params + i].ty;
-                        Some(crate::report::decode(program, store, w, ty))
-                    }
-                })
-                .collect();
-            LivePred { f: pred.f, args, label: label.clone() }
+                .map(|(i, p)| decode_pred(p, arity, formula.binary_search(&(i as u32)).is_ok()))
+                .collect()
         };
-        let states = self.states.iter().map(|p| decode_pred(p, 1)).collect();
-        let steps = self.steps.iter().map(|p| decode_pred(p, 2)).collect();
+        let states = decode(&self.states, &self.formula_states, 1);
+        let steps = decode(&self.steps, &self.formula_steps, 2);
         let parts = self
             .parts
             .iter()
@@ -2312,20 +2522,171 @@ mod tests {
 
     #[test]
     fn state_masks_match_individual_labels_across_word_boundaries() {
-        use super::{Bits, Values};
+        use super::{Column, Values};
 
         for n in [0, 1, 63, 64, 65, 127, 128, 129] {
             let graph = Graph::new(n, &[]);
-            let states = [Bits::new(n), Bits::new(n)];
+            let states = [Column::new(n), Column::new(n)];
             for i in 0..n.div_ceil(64) {
                 states[1].set_word(i, 0xa507_80fd_912d_f803u64.rotate_left(i as u32));
             }
-            let values = Values { graph: &graph, states: &states, steps: &[] };
+            let values = Values { read: None, graph: &graph, states: &states, steps: &[] };
             for pred in [0, 1] {
                 let expected: Vec<_> = (0..n as u32).map(|s| values.state(pred, s)).collect();
                 assert_eq!(values.state_mask(pred), expected);
             }
         }
+    }
+
+    #[test]
+    fn direct_step_labels_read_only_the_requested_endpoint_and_skip_stutters() {
+        use super::{Atom, Column, Literal, STUTTER, Values, Word};
+        use std::cell::Cell;
+        let graph = Graph::new(2, &[(1, 0)]);
+        let steps = [true, false].map(|next| Column::Compare {
+            slot: 3,
+            next,
+            value: Word::TRUE,
+            equal: true,
+        });
+        let reads = Cell::new(0);
+        let read = |s, slot| {
+            assert_eq!(slot, 3);
+            reads.set(reads.get() + 1);
+            Word::bool(s == 1)
+        };
+        let values = Values { read: Some(&read), graph: &graph, states: &[], steps: &steps };
+        let mut label =
+            Literal { atom: Atom { step: true, pred: 0 }, positive: true, stutter: Some(true) };
+        assert!(values.literal(&label, 1, STUTTER));
+        assert_eq!(reads.get(), 0);
+        assert!(!values.literal(&label, 1, 0));
+        assert_eq!(reads.get(), 1);
+        label.atom.pred = 1;
+        assert!(values.literal(&label, 1, 0));
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn initial_stutter_agrees_with_search_and_requires_an_accepting_first_root() {
+        use super::{
+            Atom, Automaton, Column, FairInstance, Literal, Part, PartSearch, Planner, Values,
+        };
+
+        let graph = Graph::new(2, &[(0, 1), (1, 0)]);
+        let states = [Column::new(2)];
+        states[0].set_word(0, 2);
+        let steps = [Column::new(2)];
+        let values = Values { read: None, graph: &graph, states: &states, steps: &steps };
+        let state = Literal { atom: Atom { step: false, pred: 0 }, positive: true, stutter: None };
+        let step =
+            Literal { atom: Atom { step: true, pred: 0 }, positive: false, stutter: Some(true) };
+        let automaton = Automaton {
+            initial: vec![0],
+            labels: vec![vec![state, step]],
+            next: vec![vec![0]],
+            accepting: vec![vec![true], vec![true]],
+        };
+        let part =
+            Part { name: "live".into(), owner: 0, automaton, model_clauses: 0, fair: vec![] };
+        let mut plan = Planner::default().finish(vec![part]);
+        let witness = plan.initial_stutter(0, &values, &[1, 0]).unwrap();
+        let full = PartSearch::new(&plan, 0, &values, &[1, 0]).finish().unwrap();
+        assert_eq!((witness.states, witness.back_to), (full.states, full.back_to));
+
+        // A later root also has a zero-length prefix. Let BFS break ties.
+        assert!(plan.initial_stutter(0, &values, &[0, 1]).is_none());
+        let initial = &[1];
+        plan.parts[0].automaton.labels[0][1].stutter = Some(false);
+        assert!(plan.initial_stutter(0, &values, initial).is_none());
+        plan.parts[0].automaton.labels[0][1].stutter = Some(true);
+        plan.parts[0].automaton.accepting[1][0] = false;
+        assert!(plan.initial_stutter(0, &values, initial).is_none());
+        plan.parts[0].automaton.accepting[1][0] = true;
+        plan.parts[0].automaton.next[0].clear();
+        assert!(plan.initial_stutter(0, &values, initial).is_none());
+        plan.parts[0].automaton.next[0].push(0);
+        plan.parts[0].fair.push(FairInstance {
+            strong: false,
+            enabled: 0,
+            enabled_positive: true,
+            taken: 0,
+            taken_positive: true,
+        });
+        assert!(plan.initial_stutter(0, &values, initial).is_none());
+        assert!(PartSearch::new(&plan, 0, &values, initial).finish().is_none());
+    }
+
+    #[test]
+    fn rewalking_filtered_steps_resumes_on_either_side_of_stutter() {
+        use super::{Atom, Automaton, Column, Literal, Product, STUTTER, Values};
+
+        let edges: Vec<_> = (0..4).flat_map(|s| (0..4).map(move |t| (s, t))).collect();
+        let graph = Graph::new(5, &edges);
+        for stutter in [false, true] {
+            let step = Literal {
+                atom: Atom { step: true, pred: 0 },
+                positive: true,
+                stutter: Some(stutter),
+            };
+            let automaton = Automaton {
+                initial: vec![0],
+                labels: vec![vec![step], vec![]],
+                next: vec![vec![1, 0], vec![1]],
+                accepting: vec![],
+            };
+            for mask in [0, 0x5a5, 0xfff] {
+                let steps = [Column::new(graph.succ.len())];
+                steps[0].set_word(0, mask);
+                let values = Values { read: None, graph: &graph, states: &[], steps: &steps };
+                let mut product = Product::new(&values, &automaton, &[]);
+                product.kept = None;
+                for s in 0..5 {
+                    let n = product.node(s, 0);
+                    let _ = product.expand(n);
+                    let expected: Vec<_> = graph
+                        .steps(s)
+                        .filter(|&(_, e)| if e == STUTTER { stutter } else { values.step(0, s, e) })
+                        .flat_map(|(t, e)| [(t, 1, e), (t, 0, e)])
+                        .collect();
+                    for passed in 0..=expected.len() {
+                        let mut at = product.rewalk(n, passed as u32);
+                        let remaining: Vec<_> =
+                            std::iter::from_fn(|| product.walk(n, &mut at)).collect();
+                        assert_eq!(remaining, &expected[passed..]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_the_edge_limit_drops_storage_before_finishing_the_row() {
+        use super::{Automaton, Kept, Product, Values};
+
+        let graph = Graph::new(8, &[(0, 1), (0, 2), (0, 3), (1, 4), (1, 5), (1, 6), (1, 7)]);
+        let values = Values { read: None, graph: &graph, states: &[], steps: &[] };
+        let automaton = Automaton {
+            initial: vec![0],
+            labels: vec![vec![]],
+            next: vec![vec![0]],
+            accepting: vec![],
+        };
+        let mut product = Product::new(&values, &automaton, &[]);
+        product.most = 4;
+        product.kept = Some(Kept::default());
+        let root = product.node(0, 0);
+        assert!(product.expand(root).is_none());
+        assert_eq!(product.kept.as_ref().unwrap().succ.len(), 4);
+
+        // The stutter crosses the limit. New nodes from the rest of this row
+        // must still be numbered, but must not need entries in the old ranges.
+        let one = product.id(1, 0);
+        let old = product.expand(one).unwrap();
+        assert!(product.kept.is_none());
+        assert_eq!(old.len(), 4);
+        assert_eq!(old[root as usize], (0, 4));
+        assert_eq!(product.successors(one).collect::<Vec<_>>(), graph.steps(1).collect::<Vec<_>>());
     }
 
     /// The graph `Graph::new` should build: every state's successors sorted and unique,

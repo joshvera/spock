@@ -391,6 +391,8 @@ fn binding(program: &Program, local: &ir::Local) -> Resolved {
 fn builtin_name(builtin: &ir::Builtin) -> &str {
     use ir::Builtin as B;
     match builtin {
+        B::Contract { post: false, .. } => "requires",
+        B::Contract { post: true, .. } => "ensures",
         B::Len => "len",
         B::Keys => "keys",
         B::HasKey => "contains_key",

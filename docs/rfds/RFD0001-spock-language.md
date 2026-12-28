@@ -495,14 +495,15 @@ item        = const | type | struct | impl | fn | action | model ;
 const       = "const" IDENT ":" type_expr [ "=" expr ] ";" ;
 type        = "type" IDENT ";"                                   (* atoms *)
             | "type" IDENT "=" [ "|" ] ctor { "|" ctor } [ ";" ] (* variant *)
-            | "type" IDENT "=" type_expr ";" ;                   (* alias *)
+            | "type" IDENT "=" type_expr [ "where" expr ] ";" ;   (* alias *)
 ctor        = IDENT [ "{" fields "}" | "(" type_expr { "," type_expr } ")" ] ;
-struct      = "struct" IDENT "{" fields "}" ;
+struct      = "struct" IDENT "{" fields "}" [ "where" expr ] ;
 fields      = [ field { "," field } [ "," ] ] ;
-field       = IDENT ":" type_expr ;
+field       = IDENT ":" type_expr [ "where" expr ] ;
 impl        = "impl" IDENT "{" { fn | action } "}" ;
-fn          = "fn" IDENT "(" params ")" "->" type_expr block ;
-action      = "action" IDENT "(" params ")" "->" type_expr step_block ;
+fn          = "fn" IDENT "(" params ")" "->" type_expr { clause } block ;
+action      = "action" IDENT "(" params ")" "->" type_expr { clause } step_block ;
+clause      = ( "requires" | "ensures" ) expr ;
 params      = [ "self" [ "," ] ] [ param { "," param } [ "," ] ] ;
 param       = IDENT ":" type_expr ;
 type_expr   = path [ "<" type_expr { "," type_expr } ">" ]
@@ -587,6 +588,21 @@ may call functions and actions. Functions may be recursive; actions may not, sin
 that takes a step of itself has no end. `one_of`, `require` and `any` with steps appear
 only in actions; `always`, `eventually`, `leads_to` and closures only in temporal
 properties and fairness.
+
+A type alias or struct may end with `where` and a Boolean expression over
+`self`. A struct field may refer to its own name in its predicate. The model
+checks each occurrence in its constants and reachable states, including
+nested values. A concrete function signature that names a refined alias
+checks that predicate at the corresponding call boundary.
+
+A function or action may declare Boolean `requires` and `ensures` clauses
+after its return type. A call checks every precondition in order, before
+any action guards. Each returned value is bound once as `result` for the
+postconditions. They see the original parameters, even if the body shadowed
+a name. A disabled action has no return to check. A false clause produces
+a contract violation with the clause's source location. See
+[RFD0009](RFD0009-contracts-and-proofs.md) for the proof obligations and
+the distinction between a guard and a contract.
 
 The checker reports the first error in each constant's value and in each function's and
 action's body, so one run shows them all, in the order the file has them. An error in a

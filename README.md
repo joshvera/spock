@@ -150,19 +150,19 @@ See [RFD0024](docs/rfds/RFD0024-project-configuration.md).
 
 ## Install
 
-Install **0.20.0** and keep its examples at the same tag:
+Install **0.21.0** and keep its examples at the same tag:
 
 ```sh
-cargo install --locked spock-cli --version 0.20.0
-# npm alternative: npm install -D spock-cli@0.20.0
-git clone --branch v0.20.0 https://github.com/leostera/spock && cd spock
+cargo install --locked spock-cli --version 0.21.0
+# npm alternative: npm install -D spock-cli@0.21.0
+git clone --branch v0.21.0 https://github.com/leostera/spock && cd spock
 spock examples/
 ```
 
 To build from source, use that same release checkout:
 
 ```sh
-git clone --branch v0.20.0 https://github.com/leostera/spock spock-source && cd spock-source
+git clone --branch v0.21.0 https://github.com/leostera/spock spock-source && cd spock-source
 cargo gc build --release -p spock-cli
 ./target/release/spock check examples/natural_stock.spock
 ./target/release/spock prove examples/natural_stock.spock --model two_units
@@ -170,6 +170,36 @@ cargo gc build --release -p spock-cli
 
 The repository uses the `cargo gc` build wrapper.
 See [moving from 0.13.0 to 0.14.0](docs/migration.md) before upgrading syntax or automation.
+
+### NVIDIA GPUs on Linux
+
+CUDA needs a glibc build, the NVIDIA driver (`libcuda.so.1`) and a `clang++`
+with NVPTX support. The default Linux installer and npm package use portable
+musl binaries for CPU checks. If the [release](https://github.com/leostera/spock/releases)
+lists a `linux-gnu.tar.gz` archive for your x64 or arm64 system, request it
+with `SPOCK_CUDA=1`. Run this from a Spock checkout to try the included example.
+
+```sh
+curl -fsSL https://spock.leostera.dev/install.sh | SPOCK_CUDA=1 sh
+"$HOME/.local/bin/spock" check specs/tcommit.spock --gpu --no-cache
+```
+
+Look for `checked on CUDA GPU`. Spock reports a CPU fallback when the
+model or host cannot use CUDA. To pin a release, pass its tag to
+`SPOCK_CUDA=1 sh -s -- "$TAG"`. If the release only ships musl binaries
+(as in v0.21.0), use the Cargo install above on a glibc host instead.
+
+The development branch also checks eligible temporal properties with weak
+and strong fairness on NVIDIA GPUs. For example, from a checkout of `main`,
+check that a six-node ring eventually settles on one token and keeps it.
+
+```sh
+cargo gc build --release -p spock-cli
+./target/release/spock check specs/token_ring.spock --model six --gpu
+```
+
+The first check compiles CUDA kernels. Later runs can reuse the compiled
+kernels. A liveness violation triggers CPU replay to produce a concrete trace.
 
 ## Go deeper
 

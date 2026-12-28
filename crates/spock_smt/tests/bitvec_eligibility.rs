@@ -180,3 +180,38 @@ fn bitvec_unbounded_inductive_proof_over_wrapping_ring_counter() {
         );
     }
 }
+
+#[test]
+fn checked_operations_are_observable_only_on_evaluated_paths() {
+    let source = ERRORS.replace(
+        "fn test(",
+        "action over(self) -> State { Self { ..self, x: self.x - 1i8 } }\n        fn test(",
+    );
+    let enabled =
+        spock_types::load("enabled.spock", &source.replace("BODY", "enabled(self.over())"), None)
+            .unwrap();
+    let short_circuit = spock_types::load(
+        "quant.spock",
+        &ERRORS.replace("BODY", "exists i in {0u8,1u8} { 255u8 + i == 255u8 }"),
+        None,
+    )
+    .unwrap();
+    for solver in solvers() {
+        let bmc = SymbolicOptions { solver, depth: 1, ..Default::default() };
+        let options = ProveOptions { solver, no_cache: true, workers: 1, ..Default::default() };
+        // enabled() evaluates this step even though its result isn't consumed.
+        let bounded = check_symbolic(&enabled, &bmc).outcome;
+        assert!(
+            matches!(bounded, SymbolicOutcome::Error { ref message, .. } if message.contains("overflow")),
+            "{solver:?}: {bounded:?}"
+        );
+        let proof = prove(&enabled, &options).outcome;
+        assert!(
+            matches!(proof, ProveOutcome::Failed { ref failures } if failures.iter().any(|f| f.kind == spock_smt::ObligationKind::WellDefined)),
+            "{solver:?}: {proof:?}"
+        );
+        // The first witness terminates the quantifier before evaluating 255 + 1.
+        assert_eq!(check_symbolic(&short_circuit, &bmc).outcome, SymbolicOutcome::Ok);
+        assert_eq!(prove(&short_circuit, &options).outcome, ProveOutcome::Proved);
+    }
+}

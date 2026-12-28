@@ -668,7 +668,7 @@ pub(crate) fn compile(
         heap,
         backend,
         CompileOptions { arms, gates, ..CompileOptions::default() },
-        None,
+        Entries::Regular,
     )
     .map(|(compiled, _)| compiled)
 }
@@ -692,7 +692,7 @@ pub(crate) fn compile_trace_action(
         heap,
         backend,
         CompileOptions { gates, ..CompileOptions::default() },
-        Some(action),
+        Entries::Trace(action),
     )?;
     Ok((compiled, entry.expect("requested an action entry")))
 }
@@ -714,7 +714,7 @@ pub(crate) fn compile_with_extra(
         heap,
         backend,
         CompileOptions::default(),
-        None,
+        Entries::Regular,
     )
     .map(|(compiled, _)| compiled)
 }
@@ -727,8 +727,52 @@ pub(crate) fn compile_with_options(
     backend: Backend,
     opts: CompileOptions,
 ) -> R<Compiled> {
-    compile_with_options_extra(program, initial, live, &[], heap, backend, opts, None)
+    compile_with_options_extra(program, initial, live, &[], heap, backend, opts, Entries::Regular)
         .map(|(compiled, _)| compiled)
+}
+
+enum Entries {
+    Regular,
+    Trace(ActionId),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Compact,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn compile_compact(
+    program: &Program,
+    initial: &[FnId],
+    live: &[(FnId, usize, usize)],
+    heap: &mut Heap,
+    backend: Backend,
+    opts: CompileOptions,
+) -> R<Compiled> {
+    compile_with_options_extra(program, initial, live, &[], heap, backend, opts, Entries::Compact)
+        .map(|(compiled, _)| compiled)
+}
+
+/// Stay within the compact queue's limit on independent input tables.
+pub(crate) const MAX_MEMO_PREDICATES: usize = 16;
+
+/// Keep the left-to-right short circuit of an invariant. Separate entries
+/// let the queue reuse a quantified check when only a sibling's inputs
+/// changed. Never flatten inside a binder, disjunction or implication.
+fn invariant_parts(body: &Expr, spare: usize) -> Vec<&Expr> {
+    let mut parts = Vec::new();
+    let mut left = body;
+    while let ExprKind::Binary(BinOp::And, a, b) = &left.kind {
+        if parts.len() == spare {
+            return vec![body];
+        }
+        parts.push(b.as_ref());
+        left = a;
+    }
+    parts.push(left);
+    if parts.len() < 2 || !parts.iter().any(|p| matches!(p.kind, ExprKind::Quant { .. })) {
+        return vec![body];
+    }
+    parts.reverse();
+    parts
 }
 
 /// The CPU checker observes ordinary invariants first, then any
@@ -752,7 +796,7 @@ fn compile_with_options_extra(
     heap: &mut Heap,
     backend: Backend,
     opts: CompileOptions,
-    trace_action: Option<ActionId>,
+    entries: Entries,
 ) -> R<(Compiled, Option<Param>)> {
     let CompileOptions { rewrites, por, arms, tiered, gates } = opts;
     let model = &program.model;
@@ -796,7 +840,10 @@ fn compile_with_options_extra(
     let next = c.action_entry(model.next, true)?.entry;
     c.gates = None;
     let arms = c.arms.take();
-    let bound = trace_action.map(|id| c.action_entry(id, true)).transpose()?;
+    let bound = match entries {
+        Entries::Trace(id) => Some(c.action_entry(id, true)?),
+        _ => None,
+    };
     let log = model.log.map(|id| c.log_entry(id)).transpose()?;
     let mut por_candidates = Vec::new();
     if por {
@@ -809,7 +856,21 @@ fn compile_with_options_extra(
             por_candidates.push(PorCandidate { ample, guard_disabled });
         }
     }
-    let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<Predicate>> {
+    let mut checks = |fns: &[FnId], srcs: &[Src], split: bool| -> R<Vec<Predicate>> {
+        if split {
+            let mut spare = MAX_MEMO_PREDICATES.saturating_sub(fns.len());
+            let mut out = Vec::new();
+            for &f in fns {
+                let func = &program.fns[f.index()];
+                let parts = invariant_parts(&func.body, spare);
+                spare -= parts.len() - 1;
+                for part in parts {
+                    let (entry, reads) = c.predicate_body(f, srcs, part)?;
+                    out.push(Predicate { name: func.name.clone(), entry, reads });
+                }
+            }
+            return Ok(out);
+        }
         fns.iter()
             .map(|f| {
                 let (entry, reads) = c.predicate(*f, srcs)?;
@@ -817,14 +878,18 @@ fn compile_with_options_extra(
             })
             .collect()
     };
-    let assumptions = checks(&model.assumptions, &[])?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let split = matches!(entries, Entries::Compact) && rewrites;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let split = false;
+    let assumptions = checks(&model.assumptions, &[], false)?;
     let inv_ids = invariant_ids(model);
-    let invariants = checks(&inv_ids, &[Src::Cur])?;
-    let initial = checks(initial, &[Src::Cur])?;
-    let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
-    let constraints = checks(&model.constraints, &[Src::Cur])?;
-    let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next])?;
-    let extra = checks(extra_fns, &[Src::Cur])?;
+    let invariants = checks(&inv_ids, &[Src::Cur], split)?;
+    let initial = checks(initial, &[Src::Cur], false)?;
+    let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next], false)?;
+    let constraints = checks(&model.constraints, &[Src::Cur], false)?;
+    let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next], false)?;
+    let extra = checks(extra_fns, &[Src::Cur], false)?;
     let terminal = model
         .terminal
         .map(|f| {
@@ -1228,7 +1293,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     fn fail(&mut self, message: &str, kind: ErrorKind) {
-        self.code.messages.push((message.to_string(), kind));
+        self.code.messages.push(crate::code::Failure::Message(message.to_string(), kind));
         let message = self.code.messages.len() as u32 - 1;
         self.emit(Inst::Fail { message });
     }
@@ -1739,6 +1804,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// A predicate's code, and the fields of the state it reads: all of them for one on a
     /// step.
     fn predicate(&mut self, f: FnId, srcs: &[Src]) -> R<(Entry, Fields)> {
+        self.predicate_body(f, srcs, &self.p.fns[f.index()].body)
+    }
+
+    fn predicate_body(&mut self, f: FnId, srcs: &[Src], body: &Expr) -> R<(Entry, Fields)> {
         self.start_unrolling();
         let p = self.p;
         let func = &p.fns[f.index()];
@@ -1751,7 +1820,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             scope.set(LocalId(i as u32), Bind::State(*src));
         }
         self.reads = (srcs == [Src::Cur]).then_some(Fields::NONE);
-        let result = self.expr(&func.body, &mut scope)?;
+        let result = self.expr(body, &mut scope)?;
         self.emit(Inst::Ret);
         self.end_cur_memo(memo)?;
         let reads = self.reads.take().unwrap_or(Fields::ALL);
@@ -3049,7 +3118,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let out = self.label();
                 let exists = *exists;
                 let every = binders.iter().any(|(_, d)| self.atom_ordered(d));
-                let body_can_fail = self.hoist.can_fail(body);
+                // A domain is evaluated in full before the quantifier starts.
+                // A failing body also observes the canonical order of a set.
+                let ordered = self.hoist.can_fail(body);
                 if every {
                     self.nest(binders, scope, &mut |c, scope| {
                         let b = c.expr(body, scope)?;
@@ -3061,7 +3132,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         Ok(())
                     })?;
                 } else {
-                    self.nest_unordered(binders, body_can_fail, scope, &mut |c, scope| {
+                    let mut test = |c: &mut Self, scope: &mut Scope| {
                         let b = c.expr(body, scope)?;
                         let skip = c.label();
                         // `all` goes on while its body holds, `any` while it doesn't.
@@ -3070,7 +3141,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         c.emit(Inst::Jump { to: out });
                         c.place(skip);
                         Ok(())
-                    })?;
+                    };
+                    if ordered {
+                        self.nest(binders, scope, &mut test)?;
+                    } else {
+                        self.nest_unordered(binders, false, scope, &mut test)?;
+                    }
                 }
                 self.place(out);
                 dst
@@ -3084,7 +3160,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let found = self.label();
                 self.each(domain, scope, |c, scope, elem| {
                     scope.set(*local, Bind::Reg(elem));
-                    let b = c.expr(body, scope)?;
+                    let b = c.where_bound(*local, scope, |c, scope| c.expr(body, scope))?;
                     let (skip, first) = (c.label(), c.label());
                     c.emit(Inst::Test { cond: b, when: false, to: skip });
                     c.emit(Inst::Test { cond: have, when: false, to: first });
@@ -3742,6 +3818,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     && binders.iter().enumerate().all(|(idx, (_, dom))| {
                         let prev = &binders[..idx];
                         let Domain::Set(ds) = dom else { return false };
+                        // An early mismatch must not skip a later domain's error.
+                        if self.hoist.can_fail(ds) {
+                            return false;
+                        }
                         let mut dep = false;
                         ds.visit(&mut |n| {
                             if let ExprKind::Local(l) = n.kind
@@ -3767,6 +3847,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.place(done);
                     return Ok(dst);
                 }
+                // Membership consumes the completed set. Short circuit only
+                // when all its elements and filters are total.
                 if self.is_closed_const_root(s) || self.hoist.can_fail(s) {
                     let sv = self.expr(s, scope)?;
                     return Ok(self.op2(Op2::In, x_reg, sv));
@@ -3902,6 +3984,24 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 _ => {}
             }
         }
+        if let Builtin::Contract { owner, post } = b {
+            let cond = self.expr(&args[0], scope)?;
+            let passed = self.label();
+            self.emit(Inst::Test { cond, when: true, to: passed });
+            // Only materialize the receiver and other diagnostic values on failure.
+            // The validation pass restricts these arguments to already bound locals.
+            let values =
+                args[1..].iter().map(|a| Ok((self.expr(a, scope)?, a.ty))).collect::<R<_>>()?;
+            let message = self.code.messages.len() as u32;
+            self.code.messages.push(crate::code::Failure::Contract {
+                name: owner.name(self.p).to_owned(),
+                post,
+                values,
+            });
+            self.emit(Inst::Fail { message });
+            self.place(passed);
+            return Ok(cond);
+        }
         // A comprehension that is only counted, or whose least or greatest element is all that
         // is wanted, is a loop that keeps a count or the best so far: no set is built,
         // sorted or interned, as GameOfLife's neighbour count was, once for each cell of each
@@ -3927,6 +4027,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let arg = |i: usize| regs[i];
         Ok(match b {
             Builtin::Defined => unreachable!("compiled above"),
+            Builtin::Contract { .. } => unreachable!(),
             Builtin::Len => {
                 let dom = self.set_dom_of(args[0].ty);
                 self.op1_hint(Op1::Len, arg(0), dom)
@@ -5728,6 +5829,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             && let Domain::Set(set) = domain
             && !self.is_closed_const_root(set)
             && mentions_active(set, &self.active_quant_locals)
+            && !self.hoist.can_fail(set)
         {
             if let ExprKind::SetOf { binders: inner_binders, filter, value } = &set.kind
                 && inner_binders.len() == 1

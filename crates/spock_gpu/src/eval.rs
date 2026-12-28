@@ -14,7 +14,7 @@ use spock_ir::{
 
 use crate::{
     layout::{pack_rational_u64, read_bits, unpack_rational_u64, write_bits},
-    lower::{FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef},
+    lower::{FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, SetFold, StateRef},
 };
 
 /// Result of running a packed BFS (either on CPU or on GPU).
@@ -446,12 +446,13 @@ fn eval_expr(
             let idx = if *is_max { 63 - bits.leading_zeros() } else { bits.trailing_zeros() };
             Ok(*domain_lo + i64::from(idx))
         }
-        PExpr::QuantBits { exists, var, words, domain_lo, domain_len, body } => {
+        PExpr::QuantBits { fold, var, words, domain_lo, domain_len, body } => {
             // Every word is evaluated before the first body, as the generated code does.
             let mut sets = Vec::with_capacity(words.len());
             for w in words {
                 sets.push(eval_expr(w, cur, next, vars)? as u64);
             }
+            let mut union = 0;
             for (w, mut bits) in (0u32..).zip(sets) {
                 while bits != 0 {
                     let idx = 64 * w + bits.trailing_zeros();
@@ -459,19 +460,27 @@ fn eval_expr(
                     if idx >= *domain_len {
                         break;
                     }
-                    vars.push((*var, *domain_lo + i64::from(idx)));
+                    let member = *domain_lo + i64::from(idx);
+                    vars.push((*var, member));
                     let res = eval_expr(body, cur, next, vars);
                     vars.pop();
-                    let truth = res? != 0;
-                    if *exists && truth {
-                        return Ok(1);
-                    }
-                    if !*exists && !truth {
-                        return Ok(0);
+                    let value = res?;
+                    match fold {
+                        SetFold::Any if value != 0 => return Ok(1),
+                        SetFold::All if value == 0 => return Ok(0),
+                        SetFold::Choose if value != 0 => return Ok(member),
+                        SetFold::Filter if value != 0 => union |= 1i64 << idx,
+                        SetFold::Union => union |= value,
+                        _ => {}
                     }
                 }
             }
-            Ok(i64::from(!*exists))
+            match fold {
+                SetFold::Any => Ok(0),
+                SetFold::All => Ok(1),
+                SetFold::Choose => Err(EvalFault::EvalError),
+                SetFold::Filter | SetFold::Union => Ok(union),
+            }
         }
         PExpr::CheckSeqCap { len, cap } => {
             let n = eval_expr(len, cur, next, vars)?;

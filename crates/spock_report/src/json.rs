@@ -484,6 +484,14 @@ enum Kind<'a> {
     Invariant {
         name: &'a str,
     },
+    Contract {
+        name: &'a str,
+        clause: &'static str,
+        args: Vec<JsonValue<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<JsonValue<'a>>,
+        location: Option<Location>,
+    },
     StepProperty {
         name: &'a str,
     },
@@ -549,6 +557,13 @@ fn reported(
         Outcome::Ok => Kind::Ok,
         Outcome::AssumptionViolated { name } => Kind::Assumption { name },
         Outcome::InvariantViolated { name, .. } => Kind::Invariant { name },
+        Outcome::ContractViolated { name, post, args, result, .. } => Kind::Contract {
+            name,
+            clause: if *post { "ensures" } else { "requires" },
+            args: each(program, args).collect(),
+            result: result.as_ref().map(|value| JsonValue { program, value }),
+            location,
+        },
         Outcome::PropertyViolated { name, .. } => Kind::StepProperty { name },
         Outcome::TemporalViolated { name, .. } => Kind::Property { name },
         Outcome::Deadlock { .. } => Kind::Deadlock,
@@ -953,6 +968,7 @@ pub fn symbolic_report_assessed(
         Ok,
         Assumption { name: &'a str },
         Invariant { name: &'a str },
+        Contract { name: &'a str, clause: &'static str, location: Option<Location> },
         StepProperty { name: &'a str },
         Unknown { depth: usize, reason: &'a str },
         Error { message: &'a str, location: Option<Location> },
@@ -977,6 +993,14 @@ pub fn symbolic_report_assessed(
         SymbolicOutcome::InvariantViolated { name, trace } => {
             (SymKind::Invariant { name }, trace.iter().map(decoded_state).collect())
         }
+        SymbolicOutcome::ContractViolated { name, post, trace, .. } => (
+            SymKind::Contract {
+                name,
+                clause: if *post { "ensures" } else { "requires" },
+                location,
+            },
+            trace.iter().map(decoded_state).collect(),
+        ),
         SymbolicOutcome::PropertyViolated { name, trace } => {
             (SymKind::StepProperty { name }, trace.iter().map(decoded_state).collect())
         }

@@ -926,6 +926,12 @@ fn checked(
     tier: &mut Tier,
     bitmap: Option<&mut [u8; crate::cov::MAP_SIZE]>,
 ) -> (Report, Option<Coverage>) {
+    // A failed call is observable even when its result is never read.
+    // Keep the original call arguments, field layout and all transition branches.
+    if program.has_contracts() {
+        let exact = Options { coi: false, por: false, auto_symmetry: false, ..*options };
+        return checked_inner(program, &exact, backend, mode, arms, tier, bitmap);
+    }
     let exact_mode = !matches!(mode, Mode::Check) || arms.is_some();
     let flat = spock_ir::sroa::flatten_opaque_fields(program);
     let active = flat.as_ref().map_or(program, |f| &f.program);
@@ -985,6 +991,7 @@ fn replay_coi_trace(
         Outcome::InvariantViolated { trace, .. }
         | Outcome::PropertyViolated { trace, .. }
         | Outcome::Deadlock { trace }
+        | Outcome::ContractViolated { trace, .. }
         | Outcome::Error { trace, .. } => {
             if trace.is_empty() {
                 return;
@@ -1155,6 +1162,7 @@ fn unflatten_report(report: &mut Report, plan: &spock_ir::sroa::UnflattenPlan) {
         }
         Outcome::PropertyViolated { trace, .. }
         | Outcome::Deadlock { trace }
+        | Outcome::ContractViolated { trace, .. }
         | Outcome::Error { trace, .. } => {
             remap_trace(trace);
         }
@@ -1234,6 +1242,7 @@ fn checked_inner(
 
 /// Result of [`crate::seed`]: evaluated constants and initial states, or a finished report
 /// when assumptions, compilation, or initial states already decided the check.
+#[allow(clippy::large_enum_variant)]
 pub enum Seed {
     Done(Report),
     Ready {
@@ -1664,16 +1673,11 @@ fn seed_here<R: Send>(
     ) {
         Ok(compiled) => compiled,
         Err(err) => {
-            let outcome = Outcome::Error {
-                message: err.message,
-                span: err.span,
-                trace: Vec::new(),
-                kind: err.kind,
-            };
+            let outcome = evaluation_error(&err, program, &store, Vec::new());
             return f(RawSeedResult::Done(report(0, 0, 0, outcome)));
         }
     };
-    if let Some(outcome) = assumptions(&compiled, &mut heap) {
+    if let Some(outcome) = assumptions(program, &compiled, &mut heap) {
         return f(RawSeedResult::Done(report(0, 0, 0, outcome)));
     }
     let consts: Vec<spock_ir::Value> = compiled
@@ -1844,6 +1848,30 @@ fn panic_why(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "a panic".to_string())
 }
 
+/// Decode saved words before the store is dropped. The failing register frame
+/// itself may already be gone, particularly for recursive functions.
+fn evaluation_error(err: &Error, p: &Program, store: &Store, trace: Vec<State>) -> Outcome {
+    let Some(fault) = &err.contract else {
+        return Outcome::Error {
+            message: err.message.clone(),
+            span: err.span,
+            trace,
+            kind: err.kind,
+        };
+    };
+    let mut args: Vec<_> =
+        fault.values.iter().map(|&(word, ty)| crate::report::decode(p, store, word, ty)).collect();
+    let result = if fault.post { args.pop() } else { None };
+    Outcome::ContractViolated {
+        name: fault.name.clone(),
+        post: fault.post,
+        span: err.span,
+        args,
+        result,
+        trace,
+    }
+}
+
 fn temporal_error(err: Error) -> Outcome {
     Outcome::Error { message: err.message, span: err.span, trace: Vec::new(), kind: err.kind }
 }
@@ -1914,7 +1942,12 @@ fn run(
     };
     // POR preserves unbounded safety & deadlock reachability (TypedTLA/POR.lean),
     // not bounded exploration budgets because delaying an independent action can lengthen paths.
-    let mut compiled = match compile_with_options(
+    let compile = match tier {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Tier::Packed(_) => crate::compile::compile_compact,
+        _ => compile_with_options,
+    };
+    let mut compiled = match compile(
         program,
         initial,
         &fns,
@@ -1935,18 +1968,13 @@ fn run(
     ) {
         Ok(compiled) => compiled,
         Err(err) => {
-            let outcome = Outcome::Error {
-                message: err.message,
-                span: err.span,
-                trace: Vec::new(),
-                kind: err.kind,
-            };
+            let outcome = evaluation_error(&err, program, &store, Vec::new());
             return (report(0, 0, 0, outcome), false, None);
         }
     };
     // BFS C3-BFS proviso requires deterministic single-worker SeenSet lookups.
     let workers = if compiled.por_candidates.is_empty() { workers } else { 1 };
-    if let Some(outcome) = assumptions(&compiled, &mut heap) {
+    if let Some(outcome) = assumptions(program, &compiled, &mut heap) {
         return (report(0, 0, 0, outcome), false, None);
     }
     // The symmetry checks that no renaming changes a constant, which TLC doesn't. It comes
@@ -1969,12 +1997,7 @@ fn run(
     ) {
         Ok(symmetry) => symmetry,
         Err(err) => {
-            let outcome = Outcome::Error {
-                message: err.message,
-                span: err.span,
-                trace: Vec::new(),
-                kind: err.kind,
-            };
+            let outcome = evaluation_error(&err, program, &store, Vec::new());
             return (report(0, 0, 0, outcome), false, None);
         }
     };
@@ -2261,7 +2284,7 @@ fn walk_outcome(walked: Result<Option<Outcome>, String>) -> Outcome {
 
 /// The first of the model's assumptions that is false or fails, in order. TLC checks them
 /// before the initial states, and so does this, before the workers start.
-fn assumptions<'s>(compiled: &Compiled, heap: &mut Heap<'s>) -> Option<Outcome> {
+fn assumptions<'s>(program: &Program, compiled: &Compiled, heap: &mut Heap<'s>) -> Option<Outcome> {
     let mut vm = Vm::new(&compiled.code, compiled.vars);
     for assumption in &compiled.assumptions {
         // An assumption reads no state, so it runs in none.
@@ -2272,12 +2295,12 @@ fn assumptions<'s>(compiled: &Compiled, heap: &mut Heap<'s>) -> Option<Outcome> 
             }
             Err(err) => {
                 let message = format!("evaluating {}: {}", assumption.name, err.message);
-                return Some(Outcome::Error {
-                    message,
-                    span: err.span,
-                    trace: Vec::new(),
-                    kind: err.kind,
-                });
+                return Some(evaluation_error(
+                    &Error { message, ..err },
+                    program,
+                    heap.store,
+                    Vec::new(),
+                ));
             }
         }
     }
@@ -2495,11 +2518,10 @@ impl<'a> Search<'a, '_> {
             let earlier = units.iter().take_while(|(unit, _)| *unit < pos >> 32);
             earlier.map(|(_, n)| n).sum::<u64>() + (pos & 0xffff_ffff)
         };
-        let error = |err: &Error, trace| Outcome::Error {
-            message: format!("computing the initial states: {}", err.message),
-            span: err.span,
-            kind: err.kind,
-            trace,
+        let error = |err: &Error, trace| {
+            let mut err = err.clone();
+            err.message = format!("computing the initial states: {}", err.message);
+            evaluation_error(&err, self.shared.program, self.shared.store, trace)
         };
         if let Some((mark, id, result)) = violation
             && event.is_none_or(|(pos, _)| mark <= *pos)
@@ -2978,7 +3000,12 @@ impl<'a> Search<'a, '_> {
         };
         let graph = match self.graph(&ids) {
             Ok(graph) => Arc::new(graph),
-            Err(err) => return (temporal_error(err), remaining(0)),
+            Err(err) => {
+                return (
+                    evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                    remaining(0),
+                );
+            }
         };
         let initial: Vec<u32> = (0..self.frontiers[0].len() as u32).collect();
         if self.shared.compiled.code.wants_native
@@ -2996,7 +3023,10 @@ impl<'a> Search<'a, '_> {
                 && self.started.elapsed().as_millis() >= min_ms
                 && let Err(err) = self.shared.compiled.code.promote_native(self.shared.store)
             {
-                return (temporal_error(err), remaining(0));
+                return (
+                    evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                    remaining(0),
+                );
             }
         }
         if !live.properties.is_empty() {
@@ -3049,7 +3079,12 @@ impl<'a> Search<'a, '_> {
                 .temporal_plan(ids[0], |env| live::model_fairness(fairness, &mut planner, env))
             {
                 Ok(instances) => fair_instances = instances,
-                Err(err) => return (temporal_error(err), ext.names.clone()),
+                Err(err) => {
+                    return (
+                        evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                        ext.names.clone(),
+                    );
+                }
             }
             let plan = live::Continuations::from_instances(planner, fair_instances.clone());
             let eval = Arc::new(live::Eval::new(&plan.predicates, graph.clone()));
@@ -3060,7 +3095,10 @@ impl<'a> Search<'a, '_> {
                 ids,
                 live::Job::formulas(&plan.predicates),
             ) {
-                return (temporal_error(err), ext.names.clone());
+                return (
+                    evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                    ext.names.clone(),
+                );
             }
             if !fair_instances.is_empty() && ext.needs_fair_prefixes() {
                 let seeds = plan.evaluated_cycle_seeds(&eval.values(), initial);
@@ -3112,7 +3150,10 @@ impl<'a> Search<'a, '_> {
                 Err(err) => {
                     let mut unchecked = vec![prop.name.clone()];
                     unchecked.extend(remaining());
-                    return (temporal_error(err), unchecked);
+                    return (
+                        evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                        unchecked,
+                    );
                 }
             };
             let states: Vec<StateId> = failure.states.iter().map(|&s| ids[s as usize]).collect();
@@ -3190,22 +3231,41 @@ impl<'a> Search<'a, '_> {
         let shared = self.shared;
         let plan = match self.temporal_plan(ids[0], |env| live::plan(live, env)) {
             Ok(plan) => plan,
-            Err(err) => return (temporal_error(err), 0),
+            Err(err) => {
+                return (
+                    evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                    0,
+                );
+            }
         };
-        let eval = Arc::new(live::Eval::new(&plan, graph));
-        if let Some(err) =
-            run_live(shared, self.crew.as_mut(), &eval, ids, live::Job::formulas(&plan))
+        let (eval, job) = live::Eval::ltl(&plan, graph, shared.compiled);
+        let eval = Arc::new(eval);
+        if let Some(job) = job
+            && let Some(err) = run_live(shared, self.crew.as_mut(), &eval, ids, job)
         {
-            return (temporal_error(err), 0);
+            return (evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()), 0);
         }
-        let values = eval.values();
+        let read = |s: u32, slot: usize| {
+            // SAFETY: these ids are from this set. Product traversal runs
+            // between worker jobs and retains no references across them.
+            unsafe { shared.read_state(ids[s as usize], &mut Vec::new())[slot] }
+        };
+        let values = eval.values().with_reader(&read);
         let mut found = None;
+        let mut coverage = plan.fair_coverage();
         for (k, owner) in plan.part_owners().enumerate() {
+            if let Some(lasso) = plan.initial_stutter(k, &values, initial) {
+                found = Some((lasso, owner + 1));
+                break;
+            }
             let part = live::PartSearch::new(&plan, k, &values, initial);
-            if let Some(job) = part.fairness()
+            if let Some(job) = part.fairness(coverage.as_mut())
                 && let Some(err) = run_live(shared, self.crew.as_mut(), &eval, ids, job)
             {
-                return (temporal_error(err), owner);
+                return (
+                    evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                    owner,
+                );
             }
             if let Some(lasso) = part.finish() {
                 found = Some((lasso, owner + 1));
@@ -3241,7 +3301,10 @@ impl<'a> Search<'a, '_> {
         if let Some(err) =
             run_live(self.shared, self.crew.as_mut(), &eval, ids, live::Job::formulas(&plan))
         {
-            return (temporal_error(err), past.names.clone());
+            return (
+                evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                past.names.clone(),
+            );
         }
         let values = eval.values();
         let failure = match past::product::check(
@@ -3254,7 +3317,12 @@ impl<'a> Search<'a, '_> {
         ) {
             Ok(None) => return (Outcome::Ok, Vec::new()),
             Ok(Some(failure)) => failure,
-            Err(err) => return (temporal_error(err), past.names.clone()),
+            Err(err) => {
+                return (
+                    evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                    past.names.clone(),
+                );
+            }
         };
         let states: Vec<_> = failure.states.iter().map(|&state| ids[state as usize]).collect();
         let mut trace = vec![self.values(states[0])];
@@ -3293,7 +3361,12 @@ impl<'a> Search<'a, '_> {
             let seeds = self.fair_cycle_seeds(fairness, ids, graph.clone(), initial);
             match seeds {
                 Ok(seeds) => check = check.with_fair_cycles(&seeds),
-                Err(err) => return (temporal_error(err), remaining(0)),
+                Err(err) => {
+                    return (
+                        evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                        remaining(0),
+                    );
+                }
             }
         }
         let plan = live::state_plan(&branch.predicates);
@@ -3301,7 +3374,10 @@ impl<'a> Search<'a, '_> {
         if let Some(err) =
             run_live(self.shared, self.crew.as_mut(), &eval, ids, live::Job::formulas(&plan))
         {
-            return (temporal_error(err), remaining(0));
+            return (
+                evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()),
+                remaining(0),
+            );
         }
         let values = eval.values();
         for (k, (name, formula)) in branch.formulas.iter().enumerate() {
@@ -3311,7 +3387,17 @@ impl<'a> Search<'a, '_> {
                     branch::Decision::Witness { kind, states } => {
                         let trace = match self.witness_trace(ids, &states) {
                             Ok(trace) => trace,
-                            Err(err) => return (temporal_error(err), remaining(k)),
+                            Err(err) => {
+                                return (
+                                    evaluation_error(
+                                        &err,
+                                        self.shared.program,
+                                        self.shared.store,
+                                        Vec::new(),
+                                    ),
+                                    remaining(k),
+                                );
+                            }
                         };
                         witnesses.push(Witness { name: (*name).to_owned(), kind, trace });
                         continue;
@@ -4252,12 +4338,7 @@ impl<'a> Search<'a, '_> {
             trace.push(self.step_at(&level.frontier, mark, Some(&words), fields));
             let outcome = match result {
                 Ok(violation) => violation.outcome(trace),
-                Err(err) => Outcome::Error {
-                    message: err.message.clone(),
-                    span: err.span,
-                    trace,
-                    kind: err.kind,
-                },
+                Err(err) => evaluation_error(err, self.shared.program, self.shared.store, trace),
             };
             return Some((outcome, true));
         }
@@ -4293,12 +4374,9 @@ impl<'a> Search<'a, '_> {
                 Outcome::PropertyViolated { name: name.clone(), trace }
             }
             Problem::Deadlock => Outcome::Deadlock { trace },
-            Problem::Error(err) => Outcome::Error {
-                message: err.message.clone(),
-                span: err.span,
-                trace,
-                kind: err.kind,
-            },
+            Problem::Error(err) => {
+                evaluation_error(err, self.shared.program, self.shared.store, trace)
+            }
         };
         Some((outcome, found_before > 0))
     }

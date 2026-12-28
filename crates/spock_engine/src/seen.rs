@@ -47,6 +47,25 @@ const INDEX_BITS: u32 = 40;
 const WORKER_BITS: u32 = 8;
 const TAG_SHIFT: u32 = INDEX_BITS + WORKER_BITS;
 
+// On targets without a hint, skip even the speculative table lookup.
+const PREFETCH: bool =
+    cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse")));
+
+#[inline(always)]
+fn prefetch_read<T>(_address: *const T) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: the target has SSE. The hint reads no value at the address.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(_address.cast()) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the hint reads no value at the address.
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) _address, options(nostack, preserves_flags, readonly));
+    }
+}
+
 /// Fast inline equality on `&[u32]`, comparing 64-bit words when even-length and 8-aligned
 /// to avoid libc `memcmp` PLT overhead on hot 8–64 word state comparisons.
 #[inline(always)]
@@ -172,7 +191,9 @@ impl Writer<'_> {
                 if slot == 0 {
                     self.append(state, mark);
                     let id = StateId::new(self.worker, self.len);
-                    slots[i].store((tag << TAG_SHIFT) | id.0, Ordering::Relaxed);
+                    // One writer can still have readers. A matching Acquire in
+                    // find or prefetch_arena must see the new chunk and entry.
+                    slots[i].store((tag << TAG_SHIFT) | id.0, Ordering::Release);
                     self.len += 1;
                     set.arenas[self.worker].published.store(self.len, Ordering::Relaxed);
                     return Inserted::New(id);
@@ -548,17 +569,10 @@ impl SeenSet {
     /// Loads the slot `hash` starts probing at into the cache, ahead of an insert.
     #[inline(always)]
     pub fn prefetch(&self, hash: u64) {
-        #[cfg(target_arch = "aarch64")]
-        {
+        if PREFETCH {
             let (slots, mask) = self.table();
-            let slot = &slots[hash as usize & mask];
-            // SAFETY: a prefetch reads nothing and can't fault.
-            unsafe {
-                std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) slot as *const AtomicU64, options(nostack, preserves_flags, readonly));
-            }
+            prefetch_read(&slots[hash as usize & mask]);
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        let _ = hash;
     }
 
     /// Stage-2 prefetch: given that `slots[hash & mask]` was prefetched earlier, peeks the
@@ -566,25 +580,22 @@ impl SeenSet {
     /// DRAM latency across a batch. Without a prefetch instruction, skip the lookup too.
     #[inline(always)]
     pub fn prefetch_arena(&self, hash: u64) {
-        #[cfg(target_arch = "aarch64")]
-        {
+        if PREFETCH {
             let (slots, mask) = self.table();
             // As in find, acquire the published slot before following its arena pointer.
             let slot = slots[hash as usize & mask].load(Ordering::Acquire);
             if slot != 0 && slot >> TAG_SHIFT == ((hash >> TAG_SHIFT) | 1) {
                 let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
                 let ptr = self.entry(id);
-                // SAFETY: a prefetch reads nothing and can't fault.
-                unsafe {
-                    std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
-                    if self.width > 32 {
-                        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr.add(32), options(nostack, preserves_flags, readonly));
-                    }
+                prefetch_read(ptr);
+                // Keep the existing 128-byte lookahead on Arm. On x86 the
+                // second hint is 64 bytes in, only if that word exists.
+                const AHEAD: usize = if cfg!(target_arch = "aarch64") { 32 } else { 16 };
+                if self.width > AHEAD {
+                    prefetch_read(ptr.wrapping_add(AHEAD));
                 }
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        let _ = hash;
     }
 
     /// The state stored under `id`.
@@ -684,6 +695,8 @@ impl SeenSet {
                     let hash = hash::words(&self.published(id)[self.key_at..]);
                     let tag = (hash >> TAG_SHIFT) | 1;
                     *entry = (hash, (tag << TAG_SHIFT) | id.0);
+                    #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+                    prefetch_read(slice.as_ptr().wrapping_add(hash as usize & mask));
                     #[cfg(target_arch = "aarch64")]
                     // SAFETY: write prefetch of destination slot in the new table.
                     unsafe {
@@ -766,6 +779,52 @@ mod tests {
         assert_eq!(w.insert(&a, hash::words(&a), 0), Inserted::Seen(id));
         // SAFETY: `id` came from this set.
         assert_eq!(unsafe { set.get(id) }, &a);
+    }
+
+    #[test]
+    fn lookahead_preserves_keys_and_marks_across_growth() {
+        for width in [16, 17, 33] {
+            let set = SeenSet::keyed(width, width - 1, 4, 1);
+            let mut w = set.writer(0);
+            let mut state = vec![7; width];
+            let hash = hash::words(&state[width - 1..]);
+            set.prefetch(hash);
+            set.prefetch_arena(hash); // empty slot
+            let Inserted::New(id) = w.insert(&state, hash, 42) else { panic!() };
+            set.prefetch_arena(hash ^ (1 << 63)); // same slot, different tag
+            set.prefetch_arena(hash);
+            // SAFETY: no other thread uses the set.
+            unsafe { set.grow(1) };
+            set.prefetch(hash);
+            set.prefetch_arena(hash);
+            state[0] = 9; // different representative, same key
+            assert_eq!(w.insert(&state, hash, 0), Inserted::Seen(id));
+            assert_eq!(set.mark(id), 42);
+            assert_eq!(set.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_single_writer_can_publish_new_chunks_to_a_prefetch_reader() {
+        let set = SeenSet::new(1, CHUNK.trailing_zeros() + 2, 1);
+        // Use the index as the hash so each entry occupies its first slot.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut w = set.writer(0);
+                for i in 0..=CHUNK {
+                    w.insert(&[i as u32], i as u64, 0);
+                }
+            });
+            for i in 0..=CHUNK {
+                set.prefetch(i as u64);
+                set.prefetch_arena(i as u64);
+                if let Some(id) = set.find(&[i as u32], i as u64) {
+                    assert_eq!(id.index(), i);
+                }
+            }
+        });
+        set.prefetch_arena(CHUNK as u64);
+        assert_eq!(set.find(&[CHUNK as u32], CHUNK as u64), Some(StateId::new(0, CHUNK)));
     }
 
     #[test]

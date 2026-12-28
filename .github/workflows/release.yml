@@ -64,6 +64,18 @@ jobs:
             bin: spock
             arch: ARM64
             musl: true
+          # CUDA loads libcuda.so.1 at run time. These glibc builds are
+          # separate downloads, keeping the npm Linux binaries portable.
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bin: spock
+            arch: X64
+            cuda: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin: spock
+            arch: ARM64
+            cuda: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: spock.exe
@@ -113,13 +125,33 @@ jobs:
             second_err="$(SPOCK_CACHE_DIR="$cache_dir" "./target/$TARGET/release/$BIN" check specs/tcommit.spock 2>&1 >/dev/null)"
             [[ "$second_err" == *"answered from the cache"* ]]
           fi
-      - name: Stage vendor slice and archive without version overrides
+      - name: Check the GNU build can load the CUDA driver dynamically
+        if: matrix.cuda
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          binary="target/$TARGET/release/spock"
+          readelf -lW "$binary" | grep -F 'Requesting program interpreter:'
+          readelf -dW "$binary" | grep -F 'Shared library: [libc.so.6]'
+          # Hosted runners have no GPU. Require evidence of a driver lookup
+          # or a real GPU check, never a successful musl CPU fallback.
+          result="$("$binary" check specs/tcommit.spock --gpu --no-cache --json 2>&1)"
+          echo "$result"
+          [[ "$result" == *"libcuda.so.1 not found"* || "$result" == *"checked on CUDA GPU"* ]]
+      - name: Stage npm vendor slice
+        if: ${{ !matrix.cuda }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: node npm/scripts/stage.mjs --target "$TARGET" --binary "target/$TARGET/release/$BIN" --out target/release-ci/npm
+      - name: Archive the tested binary
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           BIN: ${{ matrix.bin }}
         run: |
-          node npm/scripts/stage.mjs --target "$TARGET" --binary "target/$TARGET/release/$BIN" --out target/release-ci/npm
           mkdir -p target/release-ci/archives
           archive="$PWD/target/release-ci/archives/spock-$TARGET"
           if [[ "$TARGET" == *windows* ]]; then
@@ -128,6 +160,7 @@ jobs:
             tar -czf "$archive.tar.gz" -C "target/$TARGET/release" "$BIN"
           fi
       - uses: actions/upload-artifact@v4
+        if: ${{ !matrix.cuda }}
         with:
           name: npm-${{ matrix.target }}
           path: target/release-ci/npm

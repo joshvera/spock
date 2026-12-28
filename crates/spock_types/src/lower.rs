@@ -43,6 +43,7 @@ fn step_predicate(span: Span, around: Around) -> R<()> {
 mod bitvec;
 mod branching;
 mod clauses;
+mod contracts;
 mod defunc;
 mod derived;
 mod generics;
@@ -52,11 +53,13 @@ mod hofs;
 mod make;
 mod nat;
 mod probability;
+mod projections;
 mod refine;
 pub(crate) mod traits;
 mod try_op;
 
 use generics::MonoBody;
+use projections::{FieldOwner, Pick, Site, Slot};
 use traits::{Opaque, TraitDef, parse_model_spec, trait_impl_key};
 
 /// Lowers `model` (or the file's only model) and everything it uses to a program, or gives
@@ -211,8 +214,10 @@ fn lower_prepared(
         specs: HashMap::new(),
         types: HashMap::new(),
         alias_stack: HashSet::new(),
-        alias_tys: HashMap::new(),
-        refined_aliases: Vec::new(),
+        aliases: Vec::new(),
+        guarded_aliases: Vec::new(),
+        has_refinements: false,
+        signature_checks: HashMap::new(),
         ctors: HashMap::new(),
         consts: HashMap::new(),
         const_items: HashMap::new(),
@@ -785,23 +790,21 @@ fn choose_model<'a>(models: &[&'a ast::ModelItem], model: Option<&str>) -> R<&'a
 }
 
 #[derive(Clone, Copy)]
-enum TypeName<'a> {
+enum TypeName {
     Def(TypeId),
-    /// A type alias, or a type a `use` gives, with the unit whose names its target means.
-    Alias(&'a TypeExpr, usize),
-    /// Only the direct-field path can lower this to its base. Ordinary alias expansion
-    /// must never erase a predicate in a constant, generic instance, or collection.
-    Refined(usize),
+    Alias(usize),
 }
 
-/// A refined alias has one predicate in the declaring unit, and a check at each
-/// field using its base type. Keeping the uses with the declaration preserves order.
-struct RefinedAlias<'a> {
+/// An alias keeps the type of its target and all uses of its own and inherited
+/// predicates. An alias chain shares its range bounds and its predicate bodies.
+struct Alias<'a> {
     key: String,
     unit: usize,
     base: &'a TypeExpr,
-    clause: &'a Expr,
-    fields: Vec<(TypeId, usize)>,
+    clause: Option<&'a Expr>,
+    ty: Option<Ty>,
+    guarded: bool,
+    sites: Vec<Slot>,
 }
 
 #[derive(Clone)]
@@ -843,12 +846,13 @@ struct Lowerer<'a> {
     specs: HashMap<String, (&'a ast::SpecItem, usize)>,
     /// Types, constants, constructors and callables are by qualified name: `State`,
     /// `consensus::State`.
-    types: HashMap<String, TypeName<'a>>,
+    types: HashMap<String, TypeName>,
     alias_stack: HashSet<String>,
-    /// What each alias names, lowered once: a range's bounds are new constants each time
-    /// they're lowered, and `Option<Node>` must be one type wherever it's written.
-    alias_tys: HashMap<String, Ty>,
-    refined_aliases: Vec<RefinedAlias<'a>>,
+    aliases: Vec<Alias<'a>>,
+    /// Only aliases carrying a predicate, in dependency order.
+    guarded_aliases: Vec<usize>,
+    has_refinements: bool,
+    signature_checks: HashMap<ir::ContractOwner, Vec<contracts::SignatureCheck>>,
     /// Constructor names and the variants that have them.
     ctors: HashMap<String, Vec<(TypeId, u32)>>,
     consts: HashMap<String, (ConstId, Ty)>,
@@ -1216,6 +1220,13 @@ impl<'a> Lowerer<'a> {
         self.check_trait_impls().map_err(one)?;
         self.declare_specs().map_err(one)?;
         let mut errors = self.define_consts();
+        // Aliases may use constants and call declared functions. Resolve their
+        // predicates before wrapping the bodies of the functions they guard.
+        let aliases = if errors.is_empty() {
+            self.alias_clauses().map_err(one)?
+        } else {
+            clauses::Clauses::default()
+        };
         errors.extend(self.define_callables());
         if !errors.is_empty() {
             let files = &self.program.files;
@@ -1225,9 +1236,9 @@ impl<'a> Lowerer<'a> {
             });
             return Err(errors);
         }
-        let clauses = self.where_clauses().map_err(one)?;
+        let clauses = self.where_clauses(aliases).map_err(one)?;
         if self.model.is_some() {
-            self.in_unit(0, |this| this.lower_model(&clauses)).map_err(one)?;
+            self.in_unit(0, |this| this.lower_model(clauses)).map_err(one)?;
             self.observe_derived().map_err(one)?;
         }
         if !self.pending_mono_bodies.is_empty() {
@@ -1388,35 +1399,13 @@ impl<'a> Lowerer<'a> {
                 }
                 Item::Type(t) => match &t.def {
                     ast::TypeDef::Alias(target) => {
-                        let def = if let Some(clause) = &t.where_clause {
-                            if t.name.text.parse::<ir::bitvec::BitVecType>().is_ok()
-                                || t.name.text.parse::<ir::float::FloatType>().is_ok()
-                                || t.name.text == "Self"
-                            {
-                                return err(
-                                    t.name.span,
-                                    "a refined alias cannot shadow a built-in type",
-                                );
-                            }
-                            let index = self.refined_aliases.len();
-                            self.refined_aliases.push(RefinedAlias {
-                                key: self.q(&t.name.text),
-                                unit: self.cur,
-                                base: target,
-                                clause,
-                                fields: Vec::new(),
-                            });
-                            TypeName::Refined(index)
-                        } else {
-                            TypeName::Alias(target, self.cur)
-                        };
-                        self.declare_type_name(&t.name, def)?;
+                        self.declare_alias(&t.name, target, self.cur, t.where_clause.as_ref())?;
                         continue;
                     }
                     ast::TypeDef::Variant(_) => (&t.name, TypeDefKind::Variant(Vec::new()), t.span),
                     ast::TypeDef::Atoms if self.cur != 0 => {
                         let (ty, parent) = self.given_type(&t.name)?;
-                        self.declare_type_name(&t.name, TypeName::Alias(ty, parent))?;
+                        self.declare_alias(&t.name, ty, parent, None)?;
                         continue;
                     }
                     ast::TypeDef::Atoms => {
@@ -1584,7 +1573,28 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    fn declare_type_name(&mut self, name: &ast::Ident, def: TypeName<'a>) -> R<()> {
+    fn declare_alias(
+        &mut self,
+        name: &ast::Ident,
+        base: &'a TypeExpr,
+        unit: usize,
+        clause: Option<&'a Expr>,
+    ) -> R<()> {
+        self.declare_type_name(name, TypeName::Alias(self.aliases.len()))?;
+        self.has_refinements |= clause.is_some();
+        self.aliases.push(Alias {
+            key: self.q(&name.text),
+            base,
+            unit,
+            clause,
+            ty: None,
+            guarded: clause.is_some(),
+            sites: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn declare_type_name(&mut self, name: &ast::Ident, def: TypeName) -> R<()> {
         const BUILTIN: &[&str] =
             &["Bool", "Int", "Nat", "Set", "Map", "Seq", "Option", "Temporal", "Fairness"];
         if BUILTIN.contains(&name.text.as_str()) {
@@ -1613,7 +1623,7 @@ impl<'a> Lowerer<'a> {
                     else {
                         continue;
                     };
-                    let fields = self.fields(&s.fields, Some(id))?;
+                    let fields = self.fields(&s.fields, Some(FieldOwner::Struct(id)))?;
                     for (idx, decl) in s.fields.iter().enumerate() {
                         if let TypeExprKind::AnyTrait(path, targs) = &decl.ty.kind {
                             let trait_key = if targs.is_empty() {
@@ -1655,13 +1665,13 @@ impl<'a> Lowerer<'a> {
                                 for f in fields {
                                     self.forbid_any_trait_nested(&f.ty, "a variant payload")?;
                                 }
-                                self.fields(fields, None)?
+                                self.fields(fields, Some(FieldOwner::Variant(id, index)))?
                             }
                             ast::Payload::Positional(types) => {
                                 let mut fields = Vec::new();
                                 for (i, t) in types.iter().enumerate() {
                                     self.forbid_any_trait_nested(t, "a variant payload")?;
-                                    let ty = self.ty(t)?;
+                                    let ty = self.stored_ty(t, Site::Payload(id, index, i))?;
                                     fields.push(ir::Field {
                                         name: i.to_string(),
                                         ty,
@@ -1683,17 +1693,8 @@ impl<'a> Lowerer<'a> {
                     }
                     self.program.types[id.index()].kind = TypeDefKind::Variant(ctors);
                 }
-                Item::Type(ast::TypeItem {
-                    name,
-                    def: ast::TypeDef::Alias(base),
-                    where_clause,
-                    ..
-                }) => {
-                    if where_clause.is_some() {
-                        self.refined_base(&self.q(&name.text), base, self.cur)?;
-                    } else {
-                        self.named_type(name)?;
-                    }
+                Item::Type(ast::TypeItem { name, def: ast::TypeDef::Alias(_), .. }) => {
+                    self.resolve_type(&self.q(&name.text), name)?;
                 }
                 _ => {}
             }
@@ -1701,7 +1702,7 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    fn fields(&mut self, decls: &[ast::FieldDecl], owner: Option<TypeId>) -> R<Vec<ir::Field>> {
+    fn fields(&mut self, decls: &[ast::FieldDecl], owner: Option<FieldOwner>) -> R<Vec<ir::Field>> {
         let mut fields: Vec<ir::Field> = Vec::new();
         for decl in decls {
             if fields.iter().any(|f| f.name == decl.name.text) {
@@ -1714,18 +1715,14 @@ impl<'a> Lowerer<'a> {
                     format!("struct cannot declare both `{bare}` and `#{bare}`"),
                 );
             }
-            let ty = if let Some(owner) = owner
-                && !self.refined_aliases.is_empty()
-                && let TypeExprKind::Path(path, args) = &decl.ty.kind
-                && args.is_empty()
-                && let Some(TypeName::Refined(index)) = self.types.get(&self.qualify(path)).copied()
-            {
-                let alias = &mut self.refined_aliases[index];
-                alias.fields.push((owner, fields.len()));
-                let (key, base, unit) = (alias.key.clone(), alias.base, alias.unit);
-                self.refined_base(&key, base, unit)?
-            } else {
-                self.ty(&decl.ty)?
+            let ty = match owner {
+                Some(FieldOwner::Struct(id)) => {
+                    self.stored_ty(&decl.ty, Site::Field(id, fields.len()))?
+                }
+                Some(FieldOwner::Variant(id, ctor)) => {
+                    self.stored_ty(&decl.ty, Site::Payload(id, ctor, fields.len()))?
+                }
+                None => self.ty(&decl.ty)?,
             };
             fields.push(ir::Field { name: decl.name.text.clone(), ty, span: self.sp(decl.span) });
         }
@@ -1740,37 +1737,64 @@ impl<'a> Lowerer<'a> {
 
     /// The type of the qualified name `key`, written `name`.
     fn type_named(&mut self, key: &str, name: &ast::Ident) -> R<Ty> {
+        self.named_at(key, name, None)
+    }
+
+    /// Apply alias checks after normal name resolution. In particular an
+    /// unrelated refinement must not give aliases precedence over builtins.
+    fn named_at(&mut self, key: &str, name: &ast::Ident, slot: Option<&Slot>) -> R<Ty> {
+        let ty = self.resolve_type(key, name)?;
+        if let Some(TypeName::Alias(index)) = self.types.get(key).copied()
+            && self.aliases[index].guarded
+        {
+            let Some(slot) = slot else {
+                return err(
+                    name.span,
+                    format!(
+                        "refined alias {key} is only supported in a state field, constant or concrete callable signature"
+                    ),
+                );
+            };
+            self.record_alias(index, slot.clone());
+        }
+        Ok(ty)
+    }
+
+    fn record_alias(&mut self, index: usize, slot: Slot) {
+        if let Site::Alias(parent) = slot.site {
+            self.aliases[parent].guarded = true;
+        }
+        self.aliases[index].sites.push(slot);
+    }
+
+    /// Resolve the target even for a declaration, which has no storage site.
+    /// Walk bare aliases iteratively. While unwinding, link a guarded alias
+    /// to its immediate parent, so a shared alias graph stays shared.
+    fn resolve_type(&mut self, key: &str, name: &ast::Ident) -> R<Ty> {
         let mut cur_key = key.to_owned();
         let mut cur_name = name.clone();
-        let mut visited: Vec<String> = Vec::new();
+        let mut visited = Vec::new();
         let saved_depth = self.depth;
         let res = (|| loop {
             match self.types.get(&cur_key).copied() {
-                Some(TypeName::Def(id)) => return Ok(self.intern(Type::Def(id))),
-                Some(TypeName::Refined(..)) => {
-                    return err(
-                        cur_name.span,
-                        format!(
-                            "refined alias {cur_key} is only supported as the direct type of a state field"
-                        ),
-                    );
-                }
-                Some(TypeName::Alias(target, unit)) => {
-                    if let Some(ty) = self.alias_tys.get(&cur_key) {
-                        return Ok(*ty);
+                Some(TypeName::Def(id)) => return Ok((self.intern(Type::Def(id)), None)),
+                Some(TypeName::Alias(index)) => {
+                    let alias = &self.aliases[index];
+                    if let Some(ty) = alias.ty {
+                        return Ok((ty, alias.guarded.then_some(index)));
                     }
-                    if self.alias_stack.contains(&cur_key) {
+                    let (target, unit) = (alias.base, alias.unit);
+                    if !self.alias_stack.insert(cur_key.clone()) {
                         return err(
                             cur_name.span,
                             format!("type {} is defined in terms of itself", cur_name.text),
                         );
                     }
+                    visited.push((index, cur_name.clone()));
                     if self.depth + COST_CHAIN > MAX_EXPR_DEPTH {
                         return err(target.span, too_deep_kind("type"));
                     }
                     self.depth += COST_CHAIN;
-                    self.alias_stack.insert(cur_key.clone());
-                    visited.push(cur_key.clone());
                     if let Some((next_key, next_name)) =
                         self.in_unit(unit, |this| Ok(this.bare_alias_step(target)))?
                     {
@@ -1778,18 +1802,35 @@ impl<'a> Lowerer<'a> {
                         cur_name = next_name;
                         continue;
                     }
-                    return self.in_unit(unit, |this| this.ty(target));
+                    let ty =
+                        self.in_unit(unit, |this| this.stored_ty(target, Site::Alias(index)))?;
+                    return Ok((ty, None));
                 }
                 None => return err(cur_name.span, format!("there's no type {}", cur_name.text)),
             }
         })();
         self.depth = saved_depth;
-        for k in &visited {
-            self.alias_stack.remove(k);
+        for &(index, _) in &visited {
+            self.alias_stack.remove(&self.aliases[index].key);
         }
-        let ty = res?;
-        for k in visited {
-            self.alias_tys.insert(k, ty);
+        let (ty, mut inner) = res?;
+        for (index, name) in visited.into_iter().rev() {
+            if let Some(child) = inner {
+                self.record_alias(child, Slot { site: Site::Alias(index), path: Vec::new() });
+            }
+            let alias = &mut self.aliases[index];
+            if alias.guarded {
+                let bare = alias.key.rsplit("::").next().unwrap();
+                if bare.parse::<ir::bitvec::BitVecType>().is_ok()
+                    || bare.parse::<ir::float::FloatType>().is_ok()
+                    || bare == "Self"
+                {
+                    return err(name.span, "a refined alias cannot shadow a built-in type");
+                }
+                self.guarded_aliases.push(index);
+            }
+            alias.ty = Some(ty);
+            inner = alias.guarded.then_some(index);
         }
         Ok(ty)
     }
@@ -1815,6 +1856,9 @@ impl<'a> Lowerer<'a> {
             name.text.as_str(),
             "Bool" | "Int" | "Nat" | "Set" | "Seq" | "Option" | "Map" | "Temporal" | "Fairness"
         ) || name.text.parse::<ir::bitvec::BitVecType>().is_ok()
+            || name.text.parse::<ir::float::FloatType>().is_ok()
+            || (matches!(name.text.as_str(), "Char" | "String" | "Rational")
+                && !self.types.contains_key(&self.q(&name.text)))
         {
             return None;
         }
@@ -1822,20 +1866,43 @@ impl<'a> Lowerer<'a> {
     }
 
     fn ty(&mut self, t: &TypeExpr) -> R<Ty> {
+        self.ty_at(t, None)
+    }
+
+    fn stored_ty(&mut self, t: &TypeExpr, site: Site) -> R<Ty> {
+        if !self.has_refinements {
+            return self.ty(t);
+        }
+        self.ty_at(t, Some(&mut Slot { site, path: Vec::new() }))
+    }
+
+    fn part_ty(&mut self, t: &TypeExpr, slot: Option<&mut Slot>, pick: Pick) -> R<Ty> {
+        let Some(slot) = slot else { return self.ty(t) };
+        slot.path.push(pick);
+        let ty = self.ty_at(t, Some(slot));
+        slot.path.pop();
+        ty
+    }
+
+    fn ty_at(&mut self, t: &TypeExpr, slot: Option<&mut Slot>) -> R<Ty> {
         if self.depth + COST_EXPR > MAX_EXPR_DEPTH {
             return err(t.span, too_deep_kind("type"));
         }
         self.depth += COST_EXPR;
-        let res = crate::grow_stack(|| self.ty_inner(t));
+        let res = crate::grow_stack(|| self.ty_inner(t, slot));
         self.depth -= COST_EXPR;
         res
     }
 
-    fn ty_inner(&mut self, t: &TypeExpr) -> R<Ty> {
+    fn ty_inner(&mut self, t: &TypeExpr, mut slot: Option<&mut Slot>) -> R<Ty> {
         match &t.kind {
             TypeExprKind::AnyTrait(path, args) => self.resolve_any_trait(path, args, t.span),
             TypeExprKind::Tuple(items) => {
-                let items = items.iter().map(|i| self.ty(i)).collect::<R<Vec<_>>>()?;
+                let items = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| self.part_ty(t, slot.as_deref_mut(), Pick::Tuple(i)))
+                    .collect::<R<Vec<_>>>()?;
                 Ok(self.intern(Type::Tuple(items)))
             }
             TypeExprKind::Range { lo, hi, inclusive } => {
@@ -1880,7 +1947,7 @@ impl<'a> Lowerer<'a> {
                         return err(t.span, format!("{} takes no type arguments", path.text()));
                     }
                     let written = ast::Ident { text: path.text(), span: path.span };
-                    return self.type_named(&qkey, &written);
+                    return self.named_at(&qkey, &written, slot.as_deref());
                 }
                 let name = path.last();
                 let arity = |n: usize| -> R<()> {
@@ -1912,7 +1979,12 @@ impl<'a> Lowerer<'a> {
                     "Set" | "Seq" | "Option" => {
                         arity(1)?;
                         self.forbid_any_trait_nested(&args[0], &format!("`{}`", name.text))?;
-                        let inner = self.ty(&args[0])?;
+                        let pick = match name.text.as_str() {
+                            "Set" => Pick::Element,
+                            "Seq" => Pick::Index,
+                            _ => Pick::Variant(1, 0),
+                        };
+                        let inner = self.part_ty(&args[0], slot, pick)?;
                         Ok(match name.text.as_str() {
                             "Set" => self.intern(Type::Set(inner)),
                             "Seq" => self.intern(Type::Seq(inner)),
@@ -1923,16 +1995,17 @@ impl<'a> Lowerer<'a> {
                         arity(2)?;
                         self.forbid_any_trait_nested(&args[0], "`Map`")?;
                         self.forbid_any_trait_nested(&args[1], "`Map`")?;
-                        let k = self.ty(&args[0])?;
-                        let v = self.ty(&args[1])?;
+                        let k = self.part_ty(&args[0], slot.as_deref_mut(), Pick::Key)?;
+                        let v = self.part_ty(&args[1], slot, Pick::Value)?;
                         Ok(self.intern(Type::Map(k, v)))
                     }
                     "Result" if !self.types.contains_key(&qkey) => {
                         arity(2)?;
                         self.forbid_any_trait_nested(&args[0], "`Result`")?;
                         self.forbid_any_trait_nested(&args[1], "`Result`")?;
-                        let ok = self.ty(&args[0])?;
-                        let err = self.ty(&args[1])?;
+                        let ok =
+                            self.part_ty(&args[0], slot.as_deref_mut(), Pick::Variant(0, 0))?;
+                        let err = self.part_ty(&args[1], slot, Pick::Variant(1, 0))?;
                         Ok(self.result(ok, err))
                     }
                     "Temporal" | "Fairness" => err(
@@ -1944,7 +2017,7 @@ impl<'a> Lowerer<'a> {
                     ),
                     _ => {
                         arity(0)?;
-                        self.named_type(name)
+                        self.named_at(&qkey, name, slot.as_deref())
                     }
                 }
             }
@@ -2461,7 +2534,7 @@ impl<'a> Lowerer<'a> {
         }
         self.const_stack.push(name.to_owned());
         let def = self.const_items[name];
-        let ty = self.in_unit(def.unit, |this| this.ty(&def.item.ty));
+        let ty = self.in_unit(def.unit, |this| this.stored_ty(&def.item.ty, Site::Const(id)));
         self.const_stack.pop();
         let ty = ty?;
         self.consts.insert(name.to_owned(), (id, ty));
@@ -2589,6 +2662,13 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    fn signature_ty(&mut self, ty: &TypeExpr, key: &str, param: Option<LocalId>) -> R<Ty> {
+        if !self.has_refinements {
+            return self.ty(ty);
+        }
+        self.stored_ty(ty, Site::Signature(key.to_owned(), param, ty.span))
+    }
+
     fn declare_unit_callables(&mut self) -> R<()> {
         for (owner, trait_path, f) in self.fn_items() {
             let key = self.callable_key(owner, trait_path, f);
@@ -2606,6 +2686,9 @@ impl<'a> Lowerer<'a> {
                 _ => None,
             };
             if let Some(fairness) = formula {
+                if let Some(clause) = f.contracts.first() {
+                    return err(clause.span, "a temporal formula cannot have contracts");
+                }
                 if f.kind == FnKind::Action || f.self_param.is_some() || !f.params.is_empty() {
                     return err(
                         f.name.span,
@@ -2642,9 +2725,10 @@ impl<'a> Lowerer<'a> {
                     params.push(ty);
                 }
                 for p in &f.params {
-                    params.push(self.ty(&p.ty)?);
+                    let local = LocalId(params.len() as u32);
+                    params.push(self.signature_ty(&p.ty, &key, Some(local))?);
                 }
-                let ret = self.ty(&f.ret)?;
+                let ret = self.signature_ty(&f.ret, &key, None)?;
                 Ok((params, ret))
             })();
             self.self_ty = prev_self;
@@ -2727,17 +2811,20 @@ impl<'a> Lowerer<'a> {
         f: &'a FnItem,
     ) -> R<()> {
         let key = self.callable_key(owner, trait_path, f);
-        let callable = self.callables[&key].clone();
+        let owner_ty = owner.map(|name| self.named_type(name)).transpose()?;
+        self.define_body(&key, owner_ty, f)
+    }
+
+    /// Normal and monomorphized callables share the same contract boundaries.
+    fn define_body(&mut self, key: &str, owner_ty: Option<Ty>, f: &'a FnItem) -> R<()> {
+        let callable = self.callables[key].clone();
         let (params, kind) = match &callable {
             Callable::Fn { params, .. } => (params.clone(), Ctx::Fn),
             Callable::Action { params, .. } => (params.clone(), Ctx::Action),
             Callable::Formula { .. } => return Ok(()),
         };
         let mut body = self.body(kind);
-        body.owner = match owner {
-            Some(owner) => Some(self.named_type(owner)?),
-            None => None,
-        };
+        body.owner = owner_ty;
         let mut types = params.iter();
         if let Some(sp) = f.self_param {
             body.has_self = true;
@@ -2756,7 +2843,7 @@ impl<'a> Lowerer<'a> {
         body.param_count = body.locals.len();
         let prev_self = self.self_ty;
         self.self_ty = body.owner;
-        let result = match callable {
+        let result = (|| match callable {
             Callable::Fn { id, ret, .. } => {
                 let value = if try_op::block_has_try(&f.body) {
                     let body_expr =
@@ -2765,8 +2852,10 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.block(&mut body, &f.body, Some(ret))?
                 };
+                let checks =
+                    self.contracts(&mut body, &f.contracts, ir::ContractOwner::Function(id), ret)?;
                 let function = &mut self.program.fns[id.index()];
-                function.body = value;
+                function.body = checks.function(value);
                 function.locals = body.locals;
                 Ok(())
             }
@@ -2775,14 +2864,16 @@ impl<'a> Lowerer<'a> {
                 if let Some(span) = body.trait_ctor_span {
                     self.trait_ctor_actions.insert(id, span);
                 }
-                self.check_action_linearity(id, &key, f.self_param.map(|s| s.mode), &body, &step)?;
+                self.check_action_linearity(id, key, f.self_param.map(|s| s.mode), &body, &step)?;
+                let checks =
+                    self.contracts(&mut body, &f.contracts, ir::ContractOwner::Action(id), ret)?;
                 let action = &mut self.program.actions[id.index()];
-                action.body = step;
+                action.body = checks.action(step);
                 action.locals = body.locals;
                 Ok(())
             }
             Callable::Formula { .. } => Ok(()),
-        };
+        })();
         self.self_ty = prev_self;
         result
     }
@@ -3721,7 +3812,7 @@ impl<'a> Lowerer<'a> {
                 let id = match self.types.get(&key).copied() {
                     Some(TypeName::Def(id)) => id,
                     // `Color::Black`, where `type Color = lib::Color;`.
-                    Some(TypeName::Alias(..) | TypeName::Refined(..)) => {
+                    Some(TypeName::Alias(..)) => {
                         let aliased = self.type_named(&key, &ty_ident)?;
                         match *self.program.ty(aliased) {
                             Type::Def(id) => id,
@@ -7120,7 +7211,7 @@ impl<'a> Lowerer<'a> {
         Ok(fairness)
     }
 
-    fn lower_model(&mut self, clauses: &[(TypeId, FnId)]) -> R<()> {
+    fn lower_model(&mut self, clauses: clauses::Clauses) -> R<()> {
         let (model_name, model_span, entries) = {
             let model = self.require_model()?;
             (model.name, model.span, model.entries.clone())
@@ -7283,7 +7374,7 @@ impl<'a> Lowerer<'a> {
             }
             Ok(ids)
         };
-        m.invariants = self.state_clauses(clauses)?;
+        m.invariants = self.state_clauses(clauses, &mut m.assumptions)?;
         if no_states && let Some(check) = m.invariants.first() {
             return err(
                 model_name.span,
@@ -7435,9 +7526,9 @@ impl<'a> Lowerer<'a> {
     }
 
     /// `expect = ok | deadlock | assumption[(f)] | invariant[(f)] | step_property[(f)]
-    /// | property[(f)]`: what a suite (`spock check`, `spock prove`) expects the model to produce.
+    /// | property[(f)] | contract[(f)]`: what a suite (`spock check`, `spock prove`) expects the model to produce.
     fn expect_setting(&self, value: &Expr, m: &ir::Model) -> R<crate::Expect> {
-        let help = "expect is `ok`, `deadlock`, `assumption`, `invariant`, `step_property` or \
+        let help = "expect is `ok`, `deadlock`, `assumption`, `invariant`, `contract`, `step_property` or \
                     `property`";
         let (kind, arg) = match &value.kind {
             ExprKind::Path(p) if p.segments.len() == 1 => (p.segments[0].text.as_str(), None),
@@ -7447,7 +7538,10 @@ impl<'a> Lowerer<'a> {
                     if matches!(kind, "ok" | "deadlock") {
                         return err(value.span, format!("`{kind}` takes no name"));
                     }
-                    if !matches!(kind, "assumption" | "invariant" | "step_property" | "property") {
+                    if !matches!(
+                        kind,
+                        "assumption" | "invariant" | "contract" | "step_property" | "property"
+                    ) {
                         return err(value.span, help);
                     }
                     if args.len() != 1 || args[0].name.is_some() {
@@ -7496,6 +7590,19 @@ impl<'a> Lowerer<'a> {
                     format!("{} isn't one of the model's assumptions", target.text()),
                 ),
             },
+            ("contract", None) => {
+                if !self.program.has_contracts() {
+                    return err(value.span, "the model has no contracts");
+                }
+                Ok(crate::Expect::Contract(None))
+            }
+            ("contract", Some(target)) => {
+                let name = self.qualify(target);
+                if !self.declares_contract(&name) {
+                    return err(target.span, format!("{} has no contract", target.text()));
+                }
+                Ok(crate::Expect::Contract(Some(name)))
+            }
             ("invariant", None) => Ok(crate::Expect::Invariant(None)),
             ("invariant", Some(target)) => {
                 match has_fn(&m.invariants, target).or_else(|| has_fn(&m.inductive, target)) {

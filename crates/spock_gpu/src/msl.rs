@@ -17,8 +17,8 @@ use crate::source::Source;
 use crate::{
     cuda::CUDA_PREAMBLE,
     lower::{
-        FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef, VarRanges,
-        count_action_nodes, value_range,
+        FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, SetFold, StateRef,
+        VarRanges, count_action_nodes, value_range,
     },
 };
 
@@ -135,46 +135,68 @@ pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> Result<String, SourceT
 
 /// Emits complete Metal Shading Language source for GPU recording BFS + LTL/fairness SCC checking.
 pub fn emit_msl_liveness(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
-    let live = prog.liveness.as_ref().expect("emit_msl_liveness requires PackedProgram::liveness");
+    let mut s = emit_liveness_body(prog, CodegenTarget::Msl)?;
+    s.push_str(LIVE_REC_KERNELS);
+    if prog.liveness.as_ref().is_some_and(|live| live.defers_fairness()) {
+        s.push_str(scc_helpers());
+        s.push_str(include_str!("metal_fair_edges.metal"));
+        s.push_str(include_str!("metal_fair_states.metal"));
+        s.push_str(include_str!("metal_recurrence.metal"));
+    }
+    within_cap(s, CodegenTarget::Msl)
+}
+
+/// Both backends use exactly the same predicate order, arithmetic and fault mapping.
+pub(crate) fn emit_liveness_body(
+    prog: &PackedProgram,
+    target: CodegenTarget,
+) -> Result<String, SourceTooLarge> {
+    let live = prog.liveness.as_ref().expect("GPU liveness requires PackedProgram::liveness");
+    let (device, thread) = match target {
+        CodegenTarget::Msl => ("", "thread "),
+        CodegenTarget::Cuda => ("__device__ ", ""),
+    };
     let use_i32 = prog.layout.int_bits <= 16 && program_fits_i32(prog);
-    let mut s = emit_body(prog, CodegenTarget::Msl, true)?;
+    let mut s = emit_body(prog, target, true)?;
     let mut live_src = Source::default();
 
-    // Evaluate all state liveness predicates into a 32-bit bitmask.
-    writeln!(
-        live_src,
-        "__attribute__((noinline)) uint live_eval_state(thread const uint* cur, thread uint& flags) {{"
-    );
-    writeln!(live_src, "    uint bits = 0u;");
-    for (i, pred) in live.state_preds.iter().enumerate() {
-        let mut eg = ExprGen::new(use_i32);
-        writeln!(live_src, "    {{ // state_pred {i}");
-        let v = eg.emit(&mut live_src, pred, false, "        ");
-        writeln!(live_src, "        if (flags != 0u) return 0u;");
-        writeln!(live_src, "        if ({v} != Val(0)) bits |= (1u << {i}u);");
-        writeln!(live_src, "    }}");
+    for (kind, preds, deferred, step) in [
+        ("state", &live.state_preds, live.deferred_states, false),
+        ("step", &live.step_preds, live.deferred_steps, true),
+    ] {
+        let next = if step { format!(", {thread}const uint* next") } else { String::new() };
+        for (name, mask) in [("", !deferred), ("fair_", deferred)] {
+            if !name.is_empty() && !live.defers_fairness() {
+                continue;
+            }
+            writeln!(
+                live_src,
+                "{device}__attribute__((noinline)) uint live_eval_{name}{kind}({thread}const uint* cur{next}, {thread}uint& flags) {{"
+            );
+            writeln!(live_src, "    uint bits = 0u;");
+            for (i, pred) in preds.iter().enumerate() {
+                if mask & (1u32 << i) == 0 {
+                    continue;
+                }
+                let mut eg = ExprGen::new(use_i32);
+                writeln!(live_src, "    {{ // {kind}_pred {i}");
+                let v = eg.emit(&mut live_src, pred, step, "        ");
+                writeln!(live_src, "        if (flags != 0u) return 0u;");
+                writeln!(live_src, "        if ({v} != Val(0)) bits |= (1u << {i}u);");
+                writeln!(live_src, "    }}");
+            }
+            writeln!(live_src, "    return bits;\n}}\n");
+        }
     }
-    writeln!(live_src, "    return bits;\n}}\n");
-
-    // Evaluate all step liveness predicates into a 32-bit bitmask.
-    writeln!(
-        live_src,
-        "__attribute__((noinline)) uint live_eval_step(thread const uint* cur, thread const uint* next, thread uint& flags) {{"
-    );
-    writeln!(live_src, "    uint bits = 0u;");
-    for (i, pred) in live.step_preds.iter().enumerate() {
-        let mut eg = ExprGen::new(use_i32);
-        writeln!(live_src, "    {{ // step_pred {i}");
-        let v = eg.emit(&mut live_src, pred, true, "        ");
-        writeln!(live_src, "        if (flags != 0u) return 0u;");
-        writeln!(live_src, "        if ({v} != Val(0)) bits |= (1u << {i}u);");
-        writeln!(live_src, "    }}");
+    if live.defers_fairness() {
+        let ready = if live.state_preds.len() < 32 { 1u32 << 31 } else { 0 };
+        writeln!(live_src, "#define LIVE_FAIR_STATES 1\n#define LIVE_STATE_READY {ready}u");
+        let ready = if live.step_preds.len() < 32 { 1u32 << 31 } else { 0 };
+        writeln!(live_src, "#define LIVE_FAIR_STEPS 1\n#define LIVE_STEP_READY {ready}u");
     }
-    writeln!(live_src, "    return bits;\n}}\n");
 
     s.push_str(&live_src.into_string());
-    s.push_str(LIVE_REC_KERNELS);
-    within_cap(s, CodegenTarget::Msl)
+    within_cap(s, target)
 }
 
 /// Model-independent Metal kernels for GPU product-graph reachability, trimming, Orzan coloring
@@ -182,6 +204,17 @@ pub fn emit_msl_liveness(prog: &PackedProgram) -> Result<String, SourceTooLarge>
 /// liveness models).
 pub fn emit_msl_liveness_scc() -> &'static str {
     LIVE_SCC_MSL
+}
+
+/// Helpers shared by the cached SCC library and model-specific fairness kernels.
+pub(crate) fn scc_helpers() -> &'static str {
+    LIVE_SCC_MSL
+        .split_once("\nkernel void ")
+        .unwrap()
+        .0
+        .split_once("using namespace metal;")
+        .unwrap()
+        .1
 }
 
 /// The shared body (helpers, predicates, actions, `run_actions`) of every MSL and CUDA source.
@@ -670,53 +703,55 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
     let total_action_nodes: usize = prog.actions.iter().map(count_action_nodes).sum();
     let outline_actions =
         target == CodegenTarget::Msl || total_action_nodes > 8000 || prog.actions.len() > 64;
-    for (ai, act) in prog.actions.iter().enumerate() {
-        let mut eg = ExprGen::new(use_i32);
-        let is_dead_end = action_is_dead_end(act);
-        let fn_attr = if outline_actions || is_dead_end { q_noinline } else { q_fn };
+    // A flattened `any k in 0..N` often has N copies of the same
+    // action. On Metal keep it outlined, but share one function with a
+    // parameter for k. Compare the *emitted* bodies to include all the
+    // specialized range checks, error paths and field offsets.
+    let mut bodies = prog
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(ai, act)| (ai, act, emit_action_body(prog, act, use_i32)))
+        .peekable();
+    let mut runs = Vec::new();
+    while let Some((ai, act, body)) = bodies.next() {
+        check_cap(&body, target)?;
+        let mut len = 1;
+        let mut param = None;
+        if target == CodegenTarget::Msl
+            && num_actions >= 8
+            && let Some((_, next, second)) = bodies.peek()
+            && act.name == next.name
+            && let Some((prefix, suffix)) = action_parameter(&body, second)
+        {
+            bodies.next();
+            len = 2;
+            while bodies
+                .next_if(|(_, next, candidate)| {
+                    act.name == next.name
+                        && candidate
+                            .strip_prefix(prefix)
+                            .and_then(|s| s.strip_suffix(suffix))
+                            .is_some_and(|k| k == len.to_string())
+                })
+                .is_some()
+            {
+                len += 1;
+            }
+            param = Some((prefix, suffix));
+        }
+        runs.push((ai, len));
+        let fn_attr = if outline_actions || action_is_dead_end(act) { q_noinline } else { q_fn };
+        let arg = if param.is_some() { ", Val _choice" } else { "" };
         writeln!(
             s,
-            "// action {ai}: {}\n{fn_attr} bool try_action_{ai}({q_thread}const uint* cur, {q_thread}uint* next, {q_thread}uint& flags, {q_thread}uint& range_id) {{",
+            "// action {ai}: {}\n{fn_attr} bool try_action_{ai}({q_thread}const uint* cur, {q_thread}uint* next, {q_thread}uint& flags, {q_thread}uint& range_id{arg}) {{",
             act.name
         );
-        let pre_slice = if matches!(act.pre.last(), Some(PreStep::Guard(PExpr::Bool(false)))) {
-            &act.pre[..act.pre.len() - 1]
+        if let Some((prefix, suffix)) = param {
+            write!(s, "{prefix}_choice{suffix}");
         } else {
-            &act.pre[..]
-        };
-        let mut let_ranges = VarRanges::new();
-        for step in pre_slice {
-            match step {
-                PreStep::Guard(g) => {
-                    let v = eg.emit(&mut s, g, false, "    ");
-                    if !expr_is_pure(g, use_i32) {
-                        writeln!(
-                            s,
-                            "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}"
-                        );
-                    }
-                    writeln!(s, "    if ({v} == Val(0)) return false;");
-                }
-                PreStep::Let { var, val } => {
-                    let v = eg.emit(&mut s, val, false, "    ");
-                    if !expr_is_pure(val, use_i32) {
-                        writeln!(
-                            s,
-                            "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}"
-                        );
-                    }
-                    writeln!(s, "    Val _v{var} = {v};");
-                    let r = value_range(val, &mut let_ranges);
-                    let_ranges.push((*var, r));
-                }
-            }
-        }
-        if is_dead_end {
-            writeln!(s, "    (void)next; (void)range_id;\n    return false;\n}}\n");
-        } else {
-            writeln!(s, "    for (uint _i = 0u; _i < STATE_WORDS; ++_i) next[_i] = cur[_i];");
-            emit_writes_msl(&mut s, &mut eg, prog, &act.writes, use_i32, "    ", &mut let_ranges);
-            writeln!(s, "    return true;\n}}\n");
+            s.push_str(&body);
         }
         check_cap(&s, target)?;
     }
@@ -790,12 +825,25 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
         );
         writeln!(s, "        uint range_id = 0u;");
         writeln!(s, "        bool _fired = false;");
-        writeln!(s, "        switch (_act) {{");
-        for ai in 0..prog.actions.len() {
-            writeln!(
-                s,
-                "            case {ai}u: _fired = try_action_{ai}(cur, next, flags, range_id); break;"
-            );
+        let stride = runs.first().map_or(1, |&(_, len)| len);
+        let uniform = stride > 1 && runs.iter().all(|&(_, len)| len == stride);
+        if uniform {
+            writeln!(s, "        switch (_act / {stride}u) {{");
+        } else {
+            writeln!(s, "        switch (_act) {{");
+        }
+        for (first, len) in runs {
+            // Consecutive labels select one outlined call. The loop still
+            // visits every ground action in order, including duplicates.
+            if uniform {
+                write!(s, "            case {}u:", first / stride);
+            } else {
+                for ai in first..first + len {
+                    write!(s, "            case {ai}u:");
+                }
+            }
+            let arg = if len == 1 { String::new() } else { format!(", Val(_act - {first}u)") };
+            writeln!(s, " _fired = try_action_{first}(cur, next, flags, range_id{arg}); break;");
         }
         writeln!(s, "        }}");
         writeln!(s, "        if (flags != 0u) {{");
@@ -871,6 +919,66 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
     writeln!(s, "}}\n");
 
     within_cap(s.into_string(), target)
+}
+
+/// Recognize exactly one `Val(0)` becoming `Val(1)`, with the rest of
+/// both bodies byte-identical. If emission changes shape, keep separate
+/// functions. A changed bit offset, identifier or narrower check cannot
+/// become a runtime argument.
+fn action_parameter<'a>(first: &'a str, second: &str) -> Option<(&'a str, &'a str)> {
+    let at = first.bytes().zip(second.bytes()).position(|(a, b)| a != b)?;
+    let prefix = first.get(..at)?;
+    let suffix = first.get(at..)?.strip_prefix('0')?;
+    (prefix.strip_suffix("Val(")?.ends_with(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        && suffix.starts_with(')')
+        && second.strip_prefix(prefix)?.strip_prefix('1')? == suffix)
+        .then_some((prefix, suffix))
+}
+
+fn emit_action_body(prog: &PackedProgram, act: &crate::lower::FlatAction, use_i32: bool) -> Source {
+    let mut s = Source::default();
+    let mut eg = ExprGen::new(use_i32);
+    let is_dead_end = action_is_dead_end(act);
+    let pre_slice = if matches!(act.pre.last(), Some(PreStep::Guard(PExpr::Bool(false)))) {
+        &act.pre[..act.pre.len() - 1]
+    } else {
+        &act.pre[..]
+    };
+    let mut let_ranges = VarRanges::new();
+    for step in pre_slice {
+        match step {
+            PreStep::Guard(g) => {
+                let v = eg.emit(&mut s, g, false, "    ");
+                if !expr_is_pure(g, use_i32) {
+                    writeln!(
+                        s,
+                        "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}"
+                    );
+                }
+                writeln!(s, "    if ({v} == Val(0)) return false;");
+            }
+            PreStep::Let { var, val } => {
+                let v = eg.emit(&mut s, val, false, "    ");
+                if !expr_is_pure(val, use_i32) {
+                    writeln!(
+                        s,
+                        "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}"
+                    );
+                }
+                writeln!(s, "    Val _v{var} = {v};");
+                let r = value_range(val, &mut let_ranges);
+                let_ranges.push((*var, r));
+            }
+        }
+    }
+    if is_dead_end {
+        writeln!(s, "    (void)next; (void)range_id;\n    return false;\n}}\n");
+    } else {
+        writeln!(s, "    for (uint _i = 0u; _i < STATE_WORDS; ++_i) next[_i] = cur[_i];");
+        emit_writes_msl(&mut s, &mut eg, prog, &act.writes, use_i32, "    ", &mut let_ranges);
+        writeln!(s, "    return true;\n}}\n");
+    }
+    s
 }
 
 /// Emits the inline62 MSL explicitly (used as the rare fallback if QUOT32 overflows probe/frontier).
@@ -2606,8 +2714,8 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                 res?;
                 1
             }
-            PExpr::QuantBits { var, words, domain_lo, domain_len, body, .. } => {
-                if *domain_len > 30 {
+            PExpr::QuantBits { fold, var, words, domain_lo, domain_len, body } => {
+                if *domain_len > 30 || matches!(fold, SetFold::Filter | SetFold::Union) {
                     return None;
                 }
                 for w in words {
@@ -2621,7 +2729,7 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                 let res = expr_bound(body, vars);
                 vars.pop();
                 res?;
-                1
+                if matches!(fold, SetFold::Choose) { vb } else { 1 }
             }
             PExpr::CheckSeqCap { len, cap } => {
                 expr_bound(len, vars)?;
@@ -2984,6 +3092,7 @@ fn expr_is_pure(e: &PExpr, use_i32: bool) -> bool {
                 && expr_is_pure(hi, use_i32)
                 && expr_is_pure(body, use_i32)
         }
+        PExpr::QuantBits { fold: SetFold::Choose, .. } => false,
         PExpr::QuantBits { words, body, .. } => {
             words.iter().all(|w| expr_is_pure(w, use_i32)) && expr_is_pure(body, use_i32)
         }
@@ -3473,64 +3582,64 @@ impl ExprGen {
                 writeln!(out, "{ind}}}");
                 dst
             }
-            PExpr::QuantBits { exists, var, words, domain_lo, domain_len, body }
-                if words.len() > 1 =>
-            {
-                // Multi-word set (P1-V): one loop over the words around the one-word loop, so
-                // the body is emitted once. Words are evaluated up front, in order.
+            PExpr::QuantBits { fold, var, words, domain_lo, domain_len, body } => {
+                // Set construction is eager. Evaluate every input word once,
+                // then visit occupied bits in the engine's ascending order.
                 let wv: Vec<String> =
                     words.iter().map(|w| self.emit(out, w, has_next, ind)).collect();
                 let dst = self.fresh("qb");
                 let n = wv.len();
-                let init_val = if *exists { "Val(0)" } else { "Val(1)" };
-                let hit_cond = if *exists { "!= Val(0)" } else { "== Val(0)" };
-                let hit_val = if *exists { "Val(1)" } else { "Val(0)" };
+                let init = u8::from(*fold == SetFold::All);
                 let ws = wv.iter().map(|v| format!("uint64_t({v})")).collect::<Vec<_>>().join(", ");
-                writeln!(out, "{ind}Val {dst} = {init_val};");
+                writeln!(out, "{ind}Val {dst} = Val({init});");
                 writeln!(out, "{ind}uint64_t {dst}_w[{n}] = {{{ws}}};");
+                let done = if matches!(fold, SetFold::Filter | SetFold::Union) {
+                    String::new()
+                } else {
+                    writeln!(out, "{ind}bool {dst}_done = false;");
+                    format!(" && !{dst}_done")
+                };
                 writeln!(
                     out,
-                    "{ind}for (uint {dst}_k = 0u; {dst}_k < {n}u && flags == 0u && {dst} == {init_val}; ++{dst}_k) {{"
+                    "{ind}for (uint {dst}_k = 0u; {dst}_k < {n}u && flags == 0u{done}; ++{dst}_k) {{"
                 );
                 writeln!(out, "{ind}    uint64_t {dst}_s = {dst}_w[{dst}_k];");
-                // The CUDA preamble is header-free (no `min`), so the last word's length is
-                // folded here.
-                let last = *domain_len as usize - 64 * (n - 1);
-                writeln!(out, "{ind}    uint {dst}_n = ({dst}_k + 1u < {n}u) ? 64u : {last}u;");
+                writeln!(out, "{ind}    while ({dst}_s != 0ULL && flags == 0u) {{");
+                writeln!(out, "{ind}        uint _lo = uint({dst}_s);");
                 writeln!(
                     out,
-                    "{ind}    for (uint {dst}_i = 0u; {dst}_i < {dst}_n && flags == 0u; ++{dst}_i) {{"
+                    "{ind}        uint _idx = 64u * {dst}_k + ((_lo != 0u) ? ctz(_lo) : (32u + ctz(uint({dst}_s >> 32u))));"
                 );
-                writeln!(out, "{ind}        if ((({dst}_s >> {dst}_i) & 1ULL) == 0ULL) continue;");
-                writeln!(
-                    out,
-                    "{ind}        Val _v{var} = Val({domain_lo}) + Val(64u * {dst}_k + {dst}_i);"
-                );
+                writeln!(out, "{ind}        {dst}_s &= {dst}_s - 1ULL;");
+                writeln!(out, "{ind}        if (_idx >= {domain_len}u) break;");
+                let lo = self.emit(out, &PExpr::Int(*domain_lo), has_next, ind);
+                writeln!(out, "{ind}        Val _v{var} = {lo} + Val(_idx);");
                 let bv = self.emit(out, body, has_next, &format!("{ind}        "));
                 writeln!(out, "{ind}        if (flags != 0u) break;");
-                writeln!(out, "{ind}        if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}");
+                match fold {
+                    SetFold::Any => writeln!(
+                        out,
+                        "{ind}        if ({bv} != Val(0)) {{ {dst} = Val(1); {dst}_done = true; break; }}"
+                    ),
+                    SetFold::All => writeln!(
+                        out,
+                        "{ind}        if ({bv} == Val(0)) {{ {dst} = Val(0); {dst}_done = true; break; }}"
+                    ),
+                    SetFold::Choose => writeln!(
+                        out,
+                        "{ind}        if ({bv} != Val(0)) {{ {dst} = _v{var}; {dst}_done = true; break; }}"
+                    ),
+                    SetFold::Filter => writeln!(
+                        out,
+                        "{ind}        if ({bv} != Val(0)) {dst} |= Val(1ULL << _idx);"
+                    ),
+                    SetFold::Union => writeln!(out, "{ind}        {dst} |= {bv};"),
+                }
                 writeln!(out, "{ind}    }}");
                 writeln!(out, "{ind}}}");
-                dst
-            }
-            PExpr::QuantBits { exists, var, words, domain_lo, domain_len, body } => {
-                let sv = self.emit(out, &words[0], has_next, ind);
-                let dst = self.fresh("qb");
-                let init_val = if *exists { "Val(0)" } else { "Val(1)" };
-                let hit_cond = if *exists { "!= Val(0)" } else { "== Val(0)" };
-                let hit_val = if *exists { "Val(1)" } else { "Val(0)" };
-                writeln!(out, "{ind}Val {dst} = {init_val};");
-                writeln!(out, "{ind}uint64_t {dst}_s = uint64_t({sv});");
-                writeln!(
-                    out,
-                    "{ind}for (uint {dst}_i = 0u; {dst}_i < {domain_len}u && flags == 0u; ++{dst}_i) {{"
-                );
-                writeln!(out, "{ind}    if ((({dst}_s >> {dst}_i) & 1ULL) == 0ULL) continue;");
-                writeln!(out, "{ind}    Val _v{var} = Val({domain_lo}) + Val({dst}_i);");
-                let bv = self.emit(out, body, has_next, &format!("{ind}    "));
-                writeln!(out, "{ind}    if (flags != 0u) break;");
-                writeln!(out, "{ind}    if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}");
-                writeln!(out, "{ind}}}");
+                if *fold == SetFold::Choose {
+                    writeln!(out, "{ind}if (flags == 0u && !{dst}_done) flags |= FLAG_EVAL_ERR;");
+                }
                 dst
             }
             PExpr::CheckSeqCap { len, cap } => {
@@ -4702,7 +4811,8 @@ kernel void live_eval_all_states(
 
 "#;
 
-const LIVE_SCC_MSL: &str = r#"
+const LIVE_SCC_MSL: &str = concat!(
+    r#"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -5321,56 +5431,9 @@ kernel void live_scc_check_verts(
     }
 }
 
-kernel void live_scc_check_edges(
-    device const uint*     act_edges  [[buffer(0)]],
-    device const uint*     edge_src   [[buffer(1)]],
-    device const uint*     edge_dst   [[buffer(2)]],
-    device const uint*     edge_bits  [[buffer(3)]],
-    device const uint*     state_bits [[buffer(4)]],
-    device const uint*     active     [[buffer(5)]],
-    device const uint*     color      [[buffer(6)]],
-    device const uint*     rev_mark   [[buffer(7)]],
-    device atomic_uint*    scc_wf_tk  [[buffer(8)]],
-    device atomic_uint*    scc_sf_tk  [[buffer(9)]],
-    device atomic_uint*    scc_cycle  [[buffer(10)]],
-    constant LiveSccParams& sp        [[buffer(11)]],
-    uint                   gid        [[thread_position_in_grid]])
-{
-    if (gid >= sp.n_active_edges) return;
-    uint e = act_edges[gid];
-    uint s = edge_src[e];
-    uint t = edge_dst[e];
-    uint sb = state_bits[s];
-    uint eb = edge_bits[e];
-    uint K = sp.n_auto;
-    uint su = s * K;
-    uint tv = t * K;
-    uint wf_tk = (sp.n_wf > 0u) ? live_wf_taken_mask(sp, eb) : 0u;
-    uint sf_tk = (sp.n_sf > 0u) ? live_sf_taken_mask(sp, eb) : 0u;
-    for (uint q = 0u; q < K; ++q) {
-        uint u = su + q;
-        if (active[u] == 0u || rev_mark[u] == 0u) continue;
-        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
-        uint cu = color[u];
-        uint nm = sp.q_next_mask[q];
-        while (nm != 0u) {
-            uint q2 = ctz(nm);
-            nm &= nm - 1u;
-            uint v = tv + q2;
-            if (active[v] == 0u || rev_mark[v] == 0u || color[v] != cu) continue;
-            uint r = cu - 1u;
-            if (atomic_load_explicit(&scc_cycle[r], memory_order_relaxed) == 0u) {
-                atomic_store_explicit(&scc_cycle[r], 1u, memory_order_relaxed);
-            }
-            if (wf_tk != 0u && (atomic_load_explicit(&scc_wf_tk[r], memory_order_relaxed) & wf_tk) != wf_tk) {
-                atomic_fetch_or_explicit(&scc_wf_tk[r], wf_tk, memory_order_relaxed);
-            }
-            if (sf_tk != 0u && (atomic_load_explicit(&scc_sf_tk[r], memory_order_relaxed) & sf_tk) != sf_tk) {
-                atomic_fetch_or_explicit(&scc_sf_tk[r], sf_tk, memory_order_relaxed);
-            }
-        }
-    }
-}
+"#,
+    include_str!("metal_fair_edges.metal"),
+    r#"
 
 kernel void live_scc_decide(
     device const uint*     active       [[buffer(0)]],
@@ -5440,4 +5503,5 @@ kernel void live_scc_advance(
         atomic_store_explicit(&ctrl[1], 1u, memory_order_relaxed);
     }
 }
-"#;
+"#
+);

@@ -22,7 +22,13 @@ impl Continuations {
             next: vec![vec![0]],
             accepting: vec![],
         };
-        let part = Part { owner: 0, name: "fair continuation".into(), automaton, fair };
+        let part = Part {
+            owner: 0,
+            name: "fair continuation".into(),
+            automaton,
+            model_clauses: fair.len(),
+            fair,
+        };
         Self { predicates: planner.finish(vec![part]) }
     }
 
@@ -35,7 +41,7 @@ impl Continuations {
         evaluate: impl FnOnce(Job) -> Result<(), Error>,
     ) -> Result<Vec<bool>, Error> {
         let search = PartSearch::new(&self.predicates, 0, values, initial);
-        if let Some(job) = search.fairness() {
+        if let Some(job) = search.fairness(None) {
             evaluate(job)?;
         }
         Ok(Self::mark_seeds(search, values.graph.states()))
