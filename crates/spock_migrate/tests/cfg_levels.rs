@@ -107,3 +107,43 @@ fn a_recursive_override_is_rejected_before_expanding_the_model() {
     let err = migrate_str(&src, Some(cfg), &MigrateOptions::default()).unwrap_err();
     assert!(err.contains("recursive"), "{err}");
 }
+
+#[test]
+fn ordinary_temporal_modalities_require_stutter_invariant_actions() {
+    let cfg = "INIT Init NEXT Next PROPERTY Live";
+    for (body, required) in [
+        ("[]<>([](x' = 1))", "[A]_v"),
+        ("[]Next", "[A]_v"),
+        ("[](ENABLED Next => x' = 1)", "[A]_v"),
+        ("<>Changes(1)", "<<A>>_v"),
+        ("<>UNCHANGED x", "<<A>>_v"),
+        ("[]<<Next>>_x", "[A]_v"),
+        ("<>[Next]_x", "<<A>>_v"),
+    ] {
+        let src = MODEL.replace("====", &format!("Changes(v) == x' = v\nLive == {body}\n===="));
+        let err = migrate_str(&src, Some(cfg), &MigrateOptions::default()).unwrap_err();
+        assert!(err.contains("PROPERTY Live") && err.contains(required), "{body}: {err}");
+    }
+}
+
+#[test]
+fn state_and_temporal_operands_do_not_expose_nested_actions() {
+    let cfg = "INIT Init NEXT Next PROPERTY Live";
+    for body in [
+        "[]<>(Named = 0)",
+        "[]ENABLED (x' = 1)",
+        "[]Alias",
+        "[]WF_x(Next)",
+        "<>SF_x(Next)",
+        "[][Next]_x",
+        "<><<Next>>_x",
+        "[]Can(Next)",
+    ] {
+        let src = MODEL.replace(
+            "====",
+            &format!("Alias == <>Init\nCan(a) == ENABLED a\nLive == {body}\n===="),
+        );
+        migrate_str(&src, Some(cfg), &MigrateOptions::default())
+            .unwrap_or_else(|err| panic!("{body}: {err}"));
+    }
+}

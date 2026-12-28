@@ -1,7 +1,7 @@
 use crate::action::free_idents;
-use crate::ast::{Expr, ExprKind, TlaModule};
+use crate::ast::{Expr, ExprKind, InfixOp, PrefixOp, TlaModule};
 use crate::cfg::{AssignKind, CfgVal, TlcConfig};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Follow nullary aliases without trying to evaluate arbitrary TLA+.
 fn resolve<'a>(module: &'a TlaModule, mut expr: &'a Expr) -> &'a Expr {
@@ -19,6 +19,99 @@ fn scalar(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_))
 }
 
+/// Return whether a property operand is action-level. A prime inside ENABLED,
+/// fairness or another modality does not make the surrounding formula an action.
+/// The RFD0027 extensions use explicit step predicates in their own scopes.
+struct PropertyLevels<'a> {
+    module: &'a TlaModule,
+    cache: HashMap<(&'a str, Vec<bool>), bool>,
+}
+
+impl<'a> PropertyLevels<'a> {
+    fn operator(&mut self, name: &str, args: Vec<bool>) -> Result<bool, &'static str> {
+        let Some(def) = self.module.defs.iter().find(|d| d.name == name) else {
+            return Ok(args.contains(&true));
+        };
+        let key = (def.name.as_str(), args);
+        if let Some(&level) = self.cache.get(&key) {
+            return Ok(level);
+        }
+        // Break recursive calls and share results across aliases and properties.
+        self.cache.insert(key.clone(), false);
+        let params =
+            def.params.iter().map(|p| p.name.as_str()).zip(key.1.iter().copied()).collect();
+        let level = self.action(&def.body, &params)?;
+        self.cache.insert(key, level);
+        Ok(level)
+    }
+
+    fn action(
+        &mut self,
+        e: &'a Expr,
+        params: &HashMap<&'a str, bool>,
+    ) -> Result<bool, &'static str> {
+        use ExprKind::*;
+        use PrefixOp::*;
+        let mut child = |x| self.action(x, params);
+        Ok(match &e.kind {
+            Postfix(..) | Prefix(Unchanged, _) | Stutter { .. } => true,
+            Prefix(Enabled, _)
+            | Fairness { .. }
+            | TemporalQuant { .. }
+            | Infix(InfixOp::Guarantees, _, _) => false,
+            Prefix(op @ (Always | Eventually), body) => {
+                let diamond = *op == Eventually;
+                if child(body)?
+                    && !matches!(body.kind, Stutter { no_stutter, .. } if no_stutter == diamond)
+                {
+                    return Err(if diamond { "<> requires <<A>>_v" } else { "[] requires [A]_v" });
+                }
+                false
+            }
+            Ident(name) => match params.get(name.as_str()) {
+                Some(&level) => level,
+                None => self.operator(name, Vec::new())?,
+            },
+            Apply { callee, args } => {
+                let levels = args.iter().map(child).collect::<Result<Vec<_>, _>>()?;
+                if let Ident(name) = &callee.kind {
+                    self.operator(name, levels)?
+                } else {
+                    levels.contains(&true)
+                }
+            }
+            Prefix(_, x)
+            | FieldAccess(x, _)
+            | Quant { body: x, .. }
+            | UnboundedQuant { body: x, .. } => child(x)?,
+            // Visit both sides even when the first already has action level.
+            Infix(_, a, b) => child(a)? | child(b)?,
+            If { cond, then_br, else_br } => child(cond)? | child(then_br)? | child(else_br)?,
+            ConjList(xs) | DisjList(xs) | SetLit(xs) | TupleLit(xs) => {
+                xs.iter().try_fold(false, |level, x| child(x).map(|v| level | v))?
+            }
+            FuncApply { base, args } => {
+                args.iter().try_fold(child(base)?, |level, x| child(x).map(|v| level | v))?
+            }
+            Case { arms, other } => {
+                let mut level = false;
+                for (guard, body) in arms {
+                    level |= child(guard)? | child(body)?;
+                }
+                level | other.as_deref().map(child).transpose()?.unwrap_or(false)
+            }
+            Let { defs, body } => {
+                let mut local = params.clone();
+                for def in defs {
+                    local.insert(&def.name, self.action(&def.body, &local)?);
+                }
+                self.action(body, &local)?
+            }
+            _ => false,
+        })
+    }
+}
+
 pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), String> {
     // TLC checks the level of explicitly configured roots before exploring any
     // states, even when deadlocks are allowed. A disabled branch of a larger
@@ -30,6 +123,12 @@ pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), 
         {
             return Err(format!("{kind} operator `{name}` in .cfg cannot be a constant"));
         }
+    }
+    let mut levels = PropertyLevels { module, cache: HashMap::new() };
+    for name in &cfg.properties {
+        levels
+            .operator(name, Vec::new())
+            .map_err(|msg| format!("PROPERTY {name} in .cfg: {msg} for an action operand"))?;
     }
     let Some(name) = &cfg.symmetry else { return Ok(()) };
     let Some(sym) = module.defs.iter().find(|op| op.name == *name) else { return Ok(()) };
