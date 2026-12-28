@@ -49,3 +49,25 @@ fn case_needs_a_matching_arm_only_when_evaluated() {
         evaluate(INIT, next, false);
     }
 }
+
+#[test]
+fn only_generated_successors_must_assign_every_variable() {
+    for next in [
+        r"x' = 1",
+        r"x = 0",
+        r"x' = x \/ UNCHANGED vars",
+        r"x' \in {0, 1}",
+        r"IF x = 0 THEN x' = 1 ELSE UNCHANGED vars",
+    ] {
+        evaluate(INIT, next, true);
+    }
+    for next in [
+        r"UNCHANGED vars",
+        r"x' = 1 /\ UNCHANGED y",
+        r"x = 1 /\ x' = 1",
+        r"x' \in 1..0 /\ y = 0",
+        r"IF x = 1 THEN x' = 1 ELSE UNCHANGED vars",
+    ] {
+        evaluate(INIT, next, false);
+    }
+}

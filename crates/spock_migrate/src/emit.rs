@@ -4848,7 +4848,40 @@ impl<'a> Emitter<'a> {
             match &c.kind {
                 ExprKind::Bool(true) if self.opts.optimize => {}
                 ExprKind::Prefix(PrefixOp::Unchanged, inner) => {
-                    collect_unchanged_vars(inner, &self.var_set, &mut unchanged);
+                    // A named tuple such as “vars” binds its individual fields.
+                    // A computed projection constrains a successor but does not bind it.
+                    let mut pending = vec![inner.as_ref()];
+                    let mut expanded = HashSet::new();
+                    while let Some(view) = pending.pop() {
+                        match &view.kind {
+                            ExprKind::TupleLit(xs) => pending.extend(xs.iter().rev()),
+                            ExprKind::Ident(name) if self.var_set.contains(name.as_str()) => {
+                                unchanged.insert(name.clone());
+                            }
+                            ExprKind::Ident(name)
+                                if !scope.locals.contains_key(name)
+                                    && self
+                                        .defs
+                                        .get(name.as_str())
+                                        .is_some_and(|d| d.params.is_empty()) =>
+                            {
+                                if expanded.insert(name) {
+                                    pending.push(&self.defs[name.as_str()].body);
+                                }
+                            }
+                            _ => {
+                                let after = prime_state_vars(view, &self.var_set);
+                                guards.push(Expr::new(
+                                    ExprKind::Infix(
+                                        InfixOp::Eq,
+                                        Box::new(after),
+                                        Box::new(view.clone()),
+                                    ),
+                                    view.span,
+                                ));
+                            }
+                        }
+                    }
                 }
                 ExprKind::Infix(InfixOp::Eq, lhs, rhs) => {
                     if let ExprKind::Postfix(PostfixOp::Prime, var_e) = &lhs.kind
@@ -5076,6 +5109,18 @@ impl<'a> Emitter<'a> {
             if !field_updates.iter().any(|(ef, _)| ef == &f) {
                 field_updates.push((f, val));
             }
+        }
+        // Spock's struct update copies omitted fields. TLC instead reports an
+        // incomplete successor. Demand the error only after choices and guards
+        // succeed, so a disabled branch cannot make exploration fail.
+        if let Some(missing) = self.module.variables.iter().find(|v| {
+            !assigned_vars.contains(*v)
+                && !choice_vars.contains(*v)
+                && !unchanged.contains(*v)
+                && !scope.primed_locals.contains_key(*v)
+        }) {
+            let field = &self.var_names[missing];
+            stmts.push(format!("require (choose _missing_next_{field}: Bool {{ false }});"));
         }
         let state_expr = if field_updates.is_empty() {
             "self".to_string()
