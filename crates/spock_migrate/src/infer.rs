@@ -199,10 +199,9 @@ pub struct TypeEnv {
     /// `Color` -> `Ty::Enum("Color")`, `Message` -> `Ty::TaggedEnum("Message")`).
     pub set_def_types: HashMap<String, Ty>,
     pub enums: BTreeMap<String, EnumDef>,
-    /// Enums created from `.cfg` CONSTANT domains (e.g. `Node <- N1 == {"a", "b", "c"}`) that
-    /// must NOT be expanded in-place when an unrelated inline string set coincidentally shares
-    /// a literal (like `{"m", "c"}` in Echo).
-    pub cfg_domain_enums: HashSet<String>,
+    /// Enums whose full variant set represents a named or configured TLA+ set.
+    /// Widening one also changes every binder and membership check on that set.
+    pub closed_domain_enums: HashSet<String>,
     pub tagged_enums: BTreeMap<String, TaggedEnumDef>,
     pub sums: BTreeMap<String, SumDef>,
     pub structs: BTreeMap<String, StructDef>,
@@ -1461,7 +1460,7 @@ fn add_string_domain(
             })
             .collect();
         env.enums.insert(ename.clone(), EnumDef { name: ename.clone(), variants });
-        env.cfg_domain_enums.insert(ename.clone());
+        env.closed_domain_enums.insert(ename.clone());
         env.set_def_types.insert(name.into(), Ty::Enum(ename.clone()));
         if let Some(target) = target {
             env.set_def_types.insert(target.into(), Ty::Enum(ename));
@@ -2048,6 +2047,7 @@ fn discover_named_types(
         for &i in &group {
             let dset: BTreeSet<&str> = string_set_defs[i].1.iter().map(String::as_str).collect();
             if dset == full_set {
+                env.closed_domain_enums.insert(ename.clone());
                 env.set_def_types.insert(string_set_defs[i].0.clone(), Ty::Enum(ename.clone()));
             }
         }
@@ -2333,7 +2333,7 @@ fn type_from_set_expr(
                     }
                 }
                 let overlap_enum = env.enums.iter().find_map(|(ename, edef)| {
-                    (!env.cfg_domain_enums.contains(ename)
+                    (!env.closed_domain_enums.contains(ename)
                         && !edef.variants.is_empty()
                         && edef.variants.iter().any(|(s, _)| strs.contains(s)))
                     .then(|| ename.clone())
@@ -2513,7 +2513,7 @@ fn type_from_set_expr(
                 // followed by `Chan2.cmd = {"Empty","Inv","GntS","GntE"}`), expand it in-place rather
                 // than creating a conflicting second enum!
                 let overlap_enum = env.enums.iter().find_map(|(ename, edef)| {
-                    (!env.cfg_domain_enums.contains(ename)
+                    (!env.closed_domain_enums.contains(ename)
                         && !edef.variants.is_empty()
                         && edef.variants.iter().any(|(s, _)| strs.contains(s)))
                     .then(|| ename.clone())
@@ -6254,7 +6254,8 @@ fn expand_enum_variants_from_struct_uses(module: &TlaModule, env: &mut TypeEnv) 
         walk(&a.expr, &combined_enum, &mut additions);
     }
     for (en, raw) in additions {
-        if let Some(ed) = env.enums.get_mut(&en)
+        if !env.closed_domain_enums.contains(&en)
+            && let Some(ed) = env.enums.get_mut(&en)
             && !ed.variants.iter().any(|(r, _)| r == &raw)
         {
             let vname = to_variant_name(&raw);

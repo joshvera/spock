@@ -43,3 +43,39 @@ Bad == m.kind = "none" \/ m.kind \in Kinds
         }
     }
 }
+
+#[test]
+fn another_assignment_cannot_widen_an_initial_domain_or_an_invariant() {
+    // Enlarging the enum to include purple would admit an extra initial state
+    // and silently turn the false invariant into a tautology.
+    let tla = r#"
+---- MODULE Palette ----
+SOURCE
+VARIABLE color
+Init == color \in Colors
+Next == color' CHOICE
+Safe == color = "purple" \/ color \in Colors
+Bad == color \in Colors
+====
+"#;
+    for (source, cfg) in [
+        (r#"Colors == {"red","blue"}"#, ""),
+        ("CONSTANT Colors", r#"CONSTANT Colors = {"red","blue"}"#),
+    ] {
+        for choice in [r#"= "purple""#, r#"\in {"red","blue","purple"}"#] {
+            let tla = tla.replace("SOURCE", source).replace("CHOICE", choice);
+            for optimize in [false, true] {
+                let safe = run(&tla, cfg, "Safe", optimize);
+                assert_eq!(safe.outcome, Outcome::Ok);
+                assert_eq!(safe.distinct, 3);
+                assert!(
+                    matches!(
+                        run(&tla, cfg, "Bad", optimize).outcome,
+                        Outcome::InvariantViolated { trace, .. } if trace.len() == 2
+                    ),
+                    "{tla}"
+                );
+            }
+        }
+    }
+}
