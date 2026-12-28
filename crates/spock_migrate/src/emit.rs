@@ -8170,9 +8170,8 @@ impl<'a> Emitter<'a> {
                 _ => unreachable!(),
             };
             let needs_set_parens = |e: &Expr, s: &str| -> bool {
-                if s.starts_with('(') {
-                    return false;
-                }
+                // A leading parenthesis may cover just the first operand, e.g.
+                // (A | B) | C. The whole expression must stay under a difference.
                 if s.contains("..") && !s.starts_with('{') {
                     return true;
                 }
