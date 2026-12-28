@@ -214,7 +214,7 @@ pub struct TypeEnv {
     pub nat_override: Option<Ty>,
     /// State variable types (keyed by TLA+ variable name).
     pub vars: BTreeMap<String, Ty>,
-    /// State variables that have a tight range or enum enforced statically by `TypeOK`.
+    /// State variables with a domain in a configured type invariant.
     pub typeok_covered_vars: HashSet<String>,
     /// Operator signatures (keyed by TLA+ operator name).
     pub ops: HashMap<String, OpSig>,
@@ -364,6 +364,8 @@ struct Solver {
     next_var: usize,
     subst: HashMap<usize, Ty>,
     pass: usize,
+    /// Records inferred from literal expressions have no declared field domains.
+    literal_structs: HashSet<String>,
     /// Distinct `Ty::Struct(a)` vs `Ty::Struct(b)` pairs unified during inference (candidates
     /// for synthesizing a `TaggedEnum` when they share a string-literal tag field, e.g. EWD998PCal).
     struct_clashes: Vec<(String, String)>,
@@ -378,6 +380,7 @@ impl Solver {
             next_var: 0,
             subst: HashMap::new(),
             pass: 0,
+            literal_structs: HashSet::new(),
             struct_clashes: Vec::new(),
             value_set_clashes: Vec::new(),
         }
@@ -910,7 +913,14 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         }
     }
     for def in type_inv_defs {
-        extract_typeok_constraints(&def.body, &defs_by_name, &var_set, &mut env, &mut solver);
+        extract_typeok_constraints(
+            &def.body,
+            &defs_by_name,
+            &var_set,
+            &mut env,
+            &mut solver,
+            cfg.invariants.contains(&def.name),
+        );
     }
 
     // 8. Initialize operator signatures and detect action/temporal/state-usage classification.
@@ -1155,7 +1165,10 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     let var_names: Vec<_> = env.vars.keys().cloned().collect();
     for v in var_names {
         let resolved = solver.resolve(&env.vars[&v]);
-        let final_ty = finalize_ty(resolved, &format!("var {v}"), &mut env.diagnostics);
+        let mut final_ty = finalize_ty(resolved, &format!("var {v}"), &mut env.diagnostics);
+        if !env.typeok_covered_vars.contains(&v) {
+            widen_inferred_numbers(&mut final_ty, &env.aliases);
+        }
         env.vars.insert(v, final_ty);
     }
 
@@ -1175,6 +1188,9 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
             for (fk, ft) in &mut sd.fields {
                 let resolved = solver.resolve(ft);
                 *ft = finalize_ty(resolved, &format!("field {fk} of {sn}"), &mut env.diagnostics);
+                if solver.literal_structs.contains(&sn) {
+                    widen_inferred_numbers(ft, &env.aliases);
+                }
             }
             env.structs.insert(sn, sd);
         }
@@ -1336,6 +1352,28 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     }
 
     env
+}
+
+/// A bound discovered in a generator, an initial value or a guard only
+/// describes that expression. Emitting it on a field would check it on
+/// every state, including inside sets, tuples and sequences. Keep map
+/// domains intact for total-map enumeration and widen only their values.
+fn widen_inferred_numbers(ty: &mut Ty, aliases: &BTreeMap<String, Ty>) {
+    match ty {
+        Ty::Range { .. } | Ty::Nat => *ty = Ty::Int,
+        Ty::Alias(name) if matches!(aliases.get(name), Some(Ty::Range { .. } | Ty::Nat)) => {
+            *ty = Ty::Int;
+        }
+        Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) | Ty::Map(_, t) => {
+            widen_inferred_numbers(t, aliases);
+        }
+        Ty::Tuple(fields) => {
+            for field in fields {
+                widen_inferred_numbers(field, aliases);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn finalize_ty(ty: Ty, context: &str, diags: &mut Vec<Diagnostic>) -> Ty {
@@ -2894,6 +2932,7 @@ fn extract_typeok_constraints(
     var_set: &HashSet<String>,
     env: &mut TypeEnv,
     solver: &mut Solver,
+    checked: bool,
 ) {
     for c in split_conjuncts(expr) {
         match &c.kind {
@@ -2902,7 +2941,7 @@ fn extract_typeok_constraints(
                 if let Some(sub_def) = defs.get(name)
                     && sub_def.params.is_empty()
                 {
-                    extract_typeok_constraints(&sub_def.body, defs, var_set, env, solver);
+                    extract_typeok_constraints(&sub_def.body, defs, var_set, env, solver, checked);
                 }
             }
             ExprKind::Infix(InfixOp::In, lhs, rhs) => {
@@ -2913,7 +2952,9 @@ fn extract_typeok_constraints(
                     if let Some(vt) = env.vars.get(v).cloned() {
                         let u = solver.unify(&vt, &ty);
                         env.vars.insert(v.clone(), u);
-                        env.typeok_covered_vars.insert(v.clone());
+                        if checked {
+                            env.typeok_covered_vars.insert(v.clone());
+                        }
                     }
                 }
             }
@@ -2926,7 +2967,9 @@ fn extract_typeok_constraints(
                     if let Some(vt) = env.vars.get(v).cloned() {
                         let u = solver.unify(&vt, &set_ty);
                         env.vars.insert(v.clone(), u);
-                        env.typeok_covered_vars.insert(v.clone());
+                        if checked {
+                            env.typeok_covered_vars.insert(v.clone());
+                        }
                     }
                 }
             }
@@ -3878,6 +3921,7 @@ fn infer_expr(
                 for ((_, ft), (_, et)) in sfields.iter().zip(field_tys.iter()) {
                     solver.unify(ft, et);
                 }
+                solver.literal_structs.insert(sname.clone());
                 env.structs
                     .insert(sname.clone(), StructDef { name: sname.clone(), fields: sfields });
                 return Ty::Struct(sname);
