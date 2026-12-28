@@ -105,6 +105,26 @@ on the product of the graph and its generalized Büchi automaton. Stutters are i
 The two backends share the automaton layout, product transitions, acceptance and fairness
 rules. The CPU reconstructs a trace for a reported violation.
 
+The planner marks predicates used in a property before simplifying the formula or
+extracting fairness clauses. Both devices evaluate those predicates during recording
+and state labeling. A predicate used only by model fairness waits until the component
+check knows which states and transitions can matter. This keeps a partial predicate
+outside the relevant components from causing an unnecessary CPU replay.
+
+For each component, first collect its acceptance sets, size and stutter loops. Evaluate
+enabledness on the concrete states of accepting cyclic components. Evaluate taken
+actions on real edges only when an allowed automaton transition joins vertices of the
+same such component. A real internal edge already proves a cycle because the recorder
+omits self-loops. Strong fairness pruning reuses the enabledness bits. A later part
+can demand a new edge between two already checked states.
+
+This keeps the packed state buffer alive during the product search. When a label word
+uses fewer than 32 bits, bit 31 marks the complete fairness result across parts and
+pruning rounds. A full word keeps all 32 predicates and permits recomputation. One
+thread owns each concrete state or compacted edge in the corresponding pass. Deferred
+faults take precedence over a lasso in the same round and follow the usual width retry
+and CPU replay rules.
+
 For a large graph where every reachable state is initial, a bounded scan can sometimes
 prove that a fair accepting cycle is impossible before allocating the product. Starting
 with all states, each pass marks destinations of paths one edge longer. Every state
@@ -114,6 +134,10 @@ disable every fairness action for its stuttering suffix to be fair. Include both
 of states, then take the union of acceptance sets allowed by their state labels.
 Ignoring step conditions and automaton reachability here can only enlarge that union.
 
+In this scan, only a short incoming path to a state that contributes an acceptance set
+requires a speculative enabledness check. A fault here makes the scan inconclusive.
+The component check determines whether the predicate is actually required.
+
 If an acceptance set is missing, no fair accepting run exists. Otherwise Spock runs
 the full SCC check on the original graph. The 64-pass limit affects the cost and
 the number of inconclusive scans. It never bounds the behaviors that Spock checks.
@@ -122,7 +146,7 @@ The Linux hardware tests require an NVIDIA GPU and NVPTX-capable `clang++`.
 
 ```sh
 cargo gc test -p spock_gpu --lib cuda_rt::live::scc -- --include-ignored --test-threads=1
-cargo gc test -p spock_gpu --test parity native_liveness_parity -- --ignored
+cargo gc test -p spock_gpu --test parity native_liveness -- --ignored --test-threads=1
 ```
 
 On macOS the parity test runs by default. Both devices must match the CPU verdict,

@@ -3834,7 +3834,7 @@ fn native_liveness_fairness_demand() {
             eval::PackedOutcome, lower::lower_with_total_maps_and_live, run_native_gpu,
         };
         if !matches!(cpu.outcome, Outcome::Ok) {
-            let (packed, init, generated) = spock_engine::seed_with(&prog, &opts, |seed| {
+            let (mut packed, init, generated) = spock_engine::seed_with(&prog, &opts, |seed| {
                 let spock_engine::RawSeedResult::Ready(raw) = seed else {
                     panic!("{model}: missing live seed");
                 };
@@ -3853,6 +3853,13 @@ fn native_liveness_fairness_demand() {
                     .collect();
                 (packed, init, raw.init_generated())
             });
+            // With 32 predicates bit 31 is a real value. Set it eagerly:
+            // treating it as "ready" would skip the demanded partial labels.
+            if matches!(model, "late_state" | "late_edge") {
+                let live = packed.liveness.as_mut().unwrap();
+                live.state_preds.resize(32, spock_gpu::lower::PExpr::Bool(true));
+                live.step_preds.resize(32, spock_gpu::lower::PExpr::Bool(true));
+            }
             let (outcome, _) = run_native_gpu(&packed, &init, generated, None).unwrap();
             match cpu.outcome {
                 Outcome::Error { .. } => assert_eq!(outcome, PackedOutcome::EvalError, "{model}"),
@@ -3891,4 +3898,46 @@ fn native_liveness_fairness_demand() {
         run("forward_only").outcome,
         Outcome::TemporalViolated { name, .. } if name == "backward"
     ));
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg_attr(target_os = "linux", ignore = "requires an NVIDIA GPU and CUDA-capable clang++")]
+#[test]
+fn native_liveness_recurrence_respects_fairness_demand() {
+    // All states are initial. The only accepting stutter for !stable is
+    // at zero, where the non-stuttering action is required for fairness.
+    let src = r#"
+        struct State { x: 0..4096 }
+        impl State {
+            action init() -> State { any x in 0..4096 { State { x } } }
+            action next(self) -> State { require self.x < 4095; Self { x: self.x + 1 } }
+            action partial(self) -> State {
+                require 1 / (BAD - self.x) != 0;
+                self.next()
+            }
+            fn good(self) -> Bool { self.x != 0 }
+            fn stable() -> Temporal { eventually(always(State::good)) }
+        }
+        model m {
+            init = State::init; next = State::next; deadlock = false;
+            fairness = [weakly_fair(State::partial)]; properties = [State::stable];
+        }
+    "#;
+    let opts = Options { workers: 1, por: false, ..Options::default() };
+    for bad in ["1", "0"] {
+        let p = load_src(&src.replace("BAD", bad), "m");
+        let cpu = cpu_check(&p, &opts);
+        if bad == "1" {
+            assert_eq!(cpu.outcome, Outcome::Ok);
+        } else {
+            assert!(matches!(cpu.outcome, Outcome::Error { .. }));
+        }
+        let GpuCheckResult::Checked { report, replayed_on_cpu, .. } =
+            gpu_check(&p, &opts, Backend::Auto).unwrap()
+        else {
+            panic!("expected native liveness")
+        };
+        assert_eq!(report.outcome, cpu.outcome);
+        assert_eq!(replayed_on_cpu, bad == "0");
+    }
 }
