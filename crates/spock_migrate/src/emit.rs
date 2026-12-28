@@ -4536,6 +4536,66 @@ impl<'a> Emitter<'a> {
         constraints
     }
 
+    // A function on 1..n is a sequence when its consumer requires one.
+    // Infer its element with the index in scope, separately from its key.
+    fn sequence_type(&self, e: &Expr, scope: &Scope) -> Option<Ty> {
+        let (index, body) = one_based_function(e)?;
+        let mut inner = scope.clone();
+        inner.local_tys.insert(index.into(), Ty::Int);
+        let elem = match &body.kind {
+            ExprKind::Str(_) => Ty::Str,
+            ExprKind::Infix(InfixOp::Add | InfixOp::Sub | InfixOp::Mul, _, _) => Ty::Int,
+            ExprKind::Infix(
+                InfixOp::Eq | InfixOp::Neq | InfixOp::Lt | InfixOp::Le | InfixOp::Gt | InfixOp::Ge,
+                _,
+                _,
+            ) => Ty::Bool,
+            _ => self.guess_expr_ty(body, &inner)?,
+        };
+        Some(Ty::Seq(Box::new(elem)))
+    }
+
+    fn emit_sequence_operand(&mut self, operand: &Expr, scope: &Scope) -> String {
+        let hint = if matches!(operand.kind, ExprKind::TupleLit(_)) {
+            Some(Ty::Seq(Box::new(Ty::Unknown("seq_elem".into()))))
+        } else {
+            self.sequence_type(operand, scope)
+        };
+        self.emit_expr(operand, scope, hint.as_ref())
+    }
+
+    // A LET-bound function normally stays a map. For a sequence consumer,
+    // carry its representation back to the definition, including local indexing.
+    fn emit_local_value(
+        &mut self,
+        def: &OpDef,
+        context: &Expr,
+        scope: &mut Scope,
+        mut hint: Option<Ty>,
+    ) -> String {
+        if let Some((_, body)) = one_based_function(&def.body) {
+            if contains_division(body) {
+                return self.unresolved_expr(format!(
+                    "cannot eagerly evaluate division in the lazy function {}",
+                    def.name
+                ));
+            }
+            if needs_sequence(context, &def.name) {
+                hint = self.sequence_type(&def.body, scope);
+            }
+        }
+        let value = self.emit_expr(&def.body, scope, hint.as_ref());
+        if let Some(ty) = hint.clone().or_else(|| self.guess_let_ty(&def.body, scope)) {
+            scope.local_tys.insert(def.name.clone(), ty);
+        }
+        if value == "[]"
+            && let Some(ty) = hint
+        {
+            return format!("{{ let _empty: {} = []; _empty }}", ty.render());
+        }
+        value
+    }
+
     fn emit_action_expr(&mut self, expr: &Expr, scope: &Scope) -> String {
         // Unwrap single-element ConjList/DisjList (e.g. `Next == \/ \E t \in Threads : ...`).
         if let ExprKind::DisjList(xs) | ExprKind::ConjList(xs) = &expr.kind
@@ -4726,10 +4786,7 @@ impl<'a> Emitter<'a> {
                 }
                 pending_guards = still_pending;
                 let sp = fresh_local_name(&ld.name, &inner);
-                let val = self.emit_expr(&ld.body, &inner, None);
-                if let Some(lt) = self.guess_let_ty(&ld.body, &inner) {
-                    inner.local_tys.insert(ld.name.clone(), lt);
-                }
+                let val = self.emit_local_value(ld, expr, &mut inner, None);
                 inner.bind_let(ld, sp.clone());
                 stmts.push(format!("let {sp} = {val};"));
             }
@@ -5897,10 +5954,7 @@ impl<'a> Emitter<'a> {
                 } else {
                     None
                 };
-                let val = self.emit_expr(&ld.body, &inner, as_seq.as_ref());
-                if let Some(lt) = as_seq.or_else(|| self.guess_let_ty(&ld.body, &inner)) {
-                    inner.local_tys.insert(ld.name.clone(), lt);
-                }
+                let val = self.emit_local_value(ld, expr, &mut inner, as_seq);
                 inner.bind_let(ld, sp.clone());
                 stmts.push(format!("let {sp} = {val};"));
             }
@@ -7249,11 +7303,7 @@ impl<'a> Emitter<'a> {
                 for (ld, is_live) in eff_defs.iter().zip(keep) {
                     if is_live {
                         let sp = fresh_local_name(&ld.name, &inner);
-                        let val = self.emit_expr(&ld.body, &inner, None);
-                        // Track local set type if SetFilter over split tag-set!
-                        if let Some(lt) = self.guess_let_ty(&ld.body, &inner) {
-                            inner.local_tys.insert(ld.name.clone(), lt);
-                        }
+                        let val = self.emit_local_value(ld, expr, &mut inner, None);
                         inner.bind_let(ld, sp.clone());
                         stmts.push(format!("let {sp} = {val};"));
                     }
@@ -9881,6 +9931,21 @@ impl<'a> Emitter<'a> {
                 return format!("{ls} {sym} {rs}");
             }
             let unified = match (&lty, &rty) {
+                _ if matches!(rhs.kind, ExprKind::TupleLit(_))
+                    && one_based_function(lhs).is_some() =>
+                {
+                    self.sequence_type(lhs, scope)
+                }
+                _ if matches!(lhs.kind, ExprKind::TupleLit(_))
+                    && one_based_function(rhs).is_some() =>
+                {
+                    self.sequence_type(rhs, scope)
+                }
+                (Some(Ty::Tuple(_)), Some(Ty::Seq(_)))
+                    if matches!(lhs.kind, ExprKind::TupleLit(_)) =>
+                {
+                    rty.clone()
+                }
                 (Some(Ty::Option(_)), _) => lty.clone(),
                 (_, Some(Ty::Option(_))) => rty.clone(),
                 (Some(Ty::Str), _) if matches!(rhs.kind, ExprKind::Str(_)) => Some(Ty::Str),
@@ -11520,7 +11585,10 @@ impl<'a> Emitter<'a> {
                     return format!("_bitxor({a}, {b})");
                 }
                 "SelectSeq" if args.len() == 2 => {
-                    let elem_ty = match self.guess_expr_ty(&args[0], scope) {
+                    let elem_ty = match self
+                        .sequence_type(&args[0], scope)
+                        .or_else(|| self.guess_expr_ty(&args[0], scope))
+                    {
                         Some(Ty::Seq(et)) => *et,
                         Some(Ty::Tuple(ts)) if !ts.is_empty() && ts.iter().all(|t| t == &ts[0]) => {
                             ts[0].clone()
@@ -11738,21 +11806,15 @@ impl<'a> Emitter<'a> {
                             "({{ let _f = {f}; choose _n in {{_f.len()}} {{ {domain} }} }})"
                         );
                     }
-                    let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
-                    let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
-                    let s = self.emit_expr(&args[0], scope, exp);
+                    let s = self.emit_sequence_operand(&args[0], scope);
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
                 "Head" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
-                    let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
-                    let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
-                    let s = self.emit_expr(&args[0], scope, exp);
+                    let s = self.emit_sequence_operand(&args[0], scope);
                     return format!("{}.head()", wrap_recv(&s, &args[0]));
                 }
                 "Tail" if args.len() == 1 => {
-                    let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
-                    let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
-                    let s = self.emit_expr(&args[0], scope, exp);
+                    let s = self.emit_sequence_operand(&args[0], scope);
                     return format!("{}.tail()", wrap_recv(&s, &args[0]));
                 }
                 "Append" if args.len() == 2 => {
@@ -11760,9 +11822,7 @@ impl<'a> Emitter<'a> {
                         let value = self.emit_expr(&args[1], scope, None);
                         return format!("[{value}]");
                     }
-                    let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
-                    let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
-                    let s = self.emit_expr(&args[0], scope, exp);
+                    let s = self.emit_sequence_operand(&args[0], scope);
                     let recv = wrap_recv(&s, &args[0]);
                     let seq_elem_ty = match self.guess_expr_ty(&args[0], scope) {
                         Some(Ty::Seq(e)) => Some(*e),
@@ -11796,9 +11856,7 @@ impl<'a> Emitter<'a> {
                     return format!("{helper}({s_str}, {hi_s})");
                 }
                 "SubSeq" if args.len() == 3 => {
-                    let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
-                    let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
-                    let s = self.emit_expr(&args[0], scope, exp);
+                    let s = self.emit_sequence_operand(&args[0], scope);
                     let m = self.emit_expr(&args[1], scope, Some(&Ty::Int));
                     let lo = self.emit_seq_index(&args[1], scope);
                     let hi = self.emit_expr(&args[2], scope, Some(&Ty::Int));
@@ -13136,6 +13194,11 @@ impl<'a> Emitter<'a> {
                                     .guess_expr_ty(&args[1], scope)
                                     .map(|t| Ty::Seq(Box::new(t))),
                             };
+                        }
+                        "SelectSeq"
+                            if args.len() == 2 && one_based_function(&args[0]).is_some() =>
+                        {
+                            return self.sequence_type(&args[0], scope);
                         }
                         "Tail" | "Append" | "SelectSeq" | "SubSeq" if !args.is_empty() => {
                             return match self.guess_expr_ty(&args[0], scope) {
@@ -14753,6 +14816,150 @@ fn first_value_read(mut expr: &Expr) -> Option<&str> {
             ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => xs.first()?,
             _ => return None,
         };
+    }
+}
+
+fn one_based_function(e: &Expr) -> Option<(&str, &Expr)> {
+    if let ExprKind::FuncLit { bounds, body } = &e.kind
+        && let [bound] = bounds.as_slice()
+        && let [BoundPat::Ident(index)] = bound.pats.as_slice()
+        && let ExprKind::Infix(InfixOp::Range, lo, _) = &bound.domain.kind
+        && matches!(lo.kind, ExprKind::Int(1))
+    {
+        return Some((index, body));
+    }
+    None
+}
+
+fn contains_division(e: &Expr) -> bool {
+    let mut found = matches!(e.kind, ExprKind::Infix(InfixOp::Div | InfixOp::Mod, _, _));
+    visit_expr_children(e, &mut |c| found |= contains_division(c));
+    found
+}
+
+fn needs_sequence(e: &Expr, name: &str) -> bool {
+    let local = |x: &Expr| matches!(&x.kind, ExprKind::Ident(n) if n == name);
+    let target =
+        |x: &Expr| local(x) || matches!(&x.kind, ExprKind::Except { base, .. } if local(base));
+    let mut found = match &e.kind {
+        ExprKind::Infix(InfixOp::Concat, a, b) => local(a) || local(b),
+        ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "SelectSeq" | "Tail" | "Head" | "Append" | "SubSeq" | "Len")) => {
+            args.first().is_some_and(local)
+        }
+        ExprKind::Infix(InfixOp::Eq | InfixOp::Neq, a, b) => {
+            (target(a) && matches!(b.kind, ExprKind::TupleLit(_)))
+                || (target(b) && matches!(a.kind, ExprKind::TupleLit(_)))
+        }
+        _ => false,
+    };
+    visit_expr_children(e, &mut |c| found |= needs_sequence(c, name));
+    found
+}
+
+fn visit_expr_children(expr: &Expr, f: &mut impl FnMut(&Expr)) {
+    match &expr.kind {
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Str(_)
+        | ExprKind::NatSet
+        | ExprKind::IntSet
+        | ExprKind::BoolSet
+        | ExprKind::StrSet
+        | ExprKind::Ident(_)
+        | ExprKind::PrevFuncVal
+        | ExprKind::Unsupported(_) => {}
+        ExprKind::Apply { callee, args } => {
+            f(callee);
+            for a in args {
+                f(a);
+            }
+        }
+        ExprKind::ModuleRef { op, .. } => f(op),
+        ExprKind::Prefix(_, e) | ExprKind::Postfix(_, e) | ExprKind::FieldAccess(e, _) => f(e),
+        ExprKind::Infix(_, a, b)
+        | ExprKind::FuncSet { domain: a, codomain: b }
+        | ExprKind::Fairness { vars: a, action: b, .. }
+        | ExprKind::Stutter { action: a, vars: b, .. } => {
+            f(a);
+            f(b);
+        }
+        ExprKind::ConjList(xs)
+        | ExprKind::DisjList(xs)
+        | ExprKind::SetLit(xs)
+        | ExprKind::TupleLit(xs) => {
+            for x in xs {
+                f(x);
+            }
+        }
+        ExprKind::Quant { bounds, body, .. } | ExprKind::FuncLit { bounds, body } => {
+            for b in bounds {
+                f(&b.domain);
+            }
+            f(body);
+        }
+        ExprKind::UnboundedQuant { body, .. }
+        | ExprKind::TemporalQuant { body, .. }
+        | ExprKind::Lambda { body, .. } => f(body),
+        ExprKind::Choose { domain, body, .. } => {
+            if let Some(d) = domain {
+                f(d);
+            }
+            f(body);
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            f(cond);
+            f(then_br);
+            f(else_br);
+        }
+        ExprKind::Case { arms, other } => {
+            for (g, v) in arms {
+                f(g);
+                f(v);
+            }
+            if let Some(o) = other {
+                f(o);
+            }
+        }
+        ExprKind::Let { defs, body } => {
+            for d in defs {
+                f(&d.body);
+            }
+            f(body);
+        }
+        ExprKind::SetFilter { bound, filter } => {
+            f(&bound.domain);
+            f(filter);
+        }
+        ExprKind::SetMap { expr: e, bounds } => {
+            for b in bounds {
+                f(&b.domain);
+            }
+            f(e);
+        }
+        ExprKind::FuncApply { base, args } => {
+            f(base);
+            for a in args {
+                f(a);
+            }
+        }
+        ExprKind::RecordLit(fs) | ExprKind::RecordSet(fs) => {
+            for (_, v) in fs {
+                f(v);
+            }
+        }
+        ExprKind::Except { base, updates } => {
+            f(base);
+            for u in updates {
+                for step in &u.path {
+                    if let ExceptStep::Index(idxs) = step {
+                        for i in idxs {
+                            f(i);
+                        }
+                    }
+                }
+                f(&u.value);
+            }
+        }
     }
 }
 
