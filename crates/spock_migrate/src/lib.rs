@@ -88,10 +88,16 @@ fn validate_cfg(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> 
     if let Some(post) = &cfg.postcondition {
         return Err(format!("unsupported TLC POSTCONDITION `{post}`"));
     }
-    let require = |kind: &str, name: &str| match module.defs.iter().find(|op| op.name == name) {
-        Some(op) if op.params.is_empty() => Ok(()),
-        Some(_) => Err(format!("{kind} `{name}` in .cfg requires an operator with no arguments")),
-        None => Err(format!("unknown {kind} operator `{name}` in .cfg")),
+    let mut configured = false;
+    let mut require = |kind: &str, name: &str| {
+        configured = true;
+        match module.defs.iter().find(|op| op.name == name) {
+            Some(op) if op.params.is_empty() => Ok(()),
+            Some(_) => {
+                Err(format!("{kind} `{name}` in .cfg requires an operator with no arguments"))
+            }
+            None => Err(format!("unknown {kind} operator `{name}` in .cfg")),
+        }
     };
     for (kind, op) in [
         ("SPECIFICATION", &cfg.specification),
@@ -113,6 +119,16 @@ fn validate_cfg(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> 
         for name in names {
             require(kind, name)?;
         }
+    }
+    // The unreachable dummy state only models assumptions. Never let it
+    // discard a configured check or an implicit temporal specification.
+    if module.variables.is_empty()
+        && (configured
+            || module.defs.iter().any(|def| {
+                def.params.is_empty() && matches!(def.name.as_str(), "Spec" | "Init" | "Next")
+            }))
+    {
+        return Err("cannot migrate state checks on a variable-free module".into());
     }
     cfg_checks::validate_roots(module, cfg)
 }
