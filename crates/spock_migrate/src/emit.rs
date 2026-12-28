@@ -183,6 +183,35 @@ pub fn emit_spock(
     env: &TypeEnv,
     opts: &EmitOptions,
 ) -> EmitOutput {
+    // Option has only one None. Even sentinels introduced in separate domains
+    // can meet later through state equality or assignment. Until we preserve
+    // their identities, refuse before producing a runnable, lossy model.
+    if env.sentinels.len() > 1 {
+        let mut used = HashSet::new();
+        for def in &module.defs {
+            collect_non_callee_idents(&def.body, &mut used);
+        }
+        for assumption in &module.assumes {
+            collect_non_callee_idents(&assumption.expr, &mut used);
+        }
+        used.extend(env.cfg_overrides.values().cloned());
+        let mut names: Vec<_> =
+            used.into_iter().filter(|n| env.sentinels.contains_key(n)).collect();
+        if names.len() > 1 {
+            names.sort();
+            return EmitOutput {
+                code: String::new(),
+                formatted: false,
+                typecheck_errors: vec![format!(
+                    "cannot distinguish multiple sentinels ({}) as Option::None",
+                    names.join(", ")
+                )],
+                diagnostics: env.diagnostics.clone(),
+                optimizations_applied: vec![],
+            };
+        }
+    }
+
     let defs: HashMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
     let var_set: HashSet<&str> = module.variables.iter().map(String::as_str).collect();
     let spec = unpack_spec(module, cfg);
