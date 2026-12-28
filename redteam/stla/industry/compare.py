@@ -46,6 +46,198 @@ def _invalid_number(value):
     raise ValueError(f"non-finite report number {value}")
 
 
+# Keep this recognizer deliberately narrow. JSON alone cannot distinguish
+# sets, tuples, maps or enum labels, so use the generated State field types.
+# A concrete path proves witness agreement, never exhaustive search parity.
+FAILURE = re.compile(
+    r"^Error: (?:Invariant ([A-Za-z_]\w*) is violated\.|Deadlock reached\.)\n"
+    r"Error: The behavior up to this point is:\n",
+    re.MULTILINE,
+)
+STATE = re.compile(
+    r"^State (\d+): <(Initial predicate|[^\n]+ line \d+, col \d+ to line \d+, "
+    r"col \d+ of module \w+)>$", re.MULTILINE
+)
+
+
+def _snake(name: str) -> str:
+    # Match the importer's ASCII casing rules, including CASBeforeWrite.
+    return re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
+
+
+def _literal(value, ty: str) -> str | None:
+    """Exact TLC rendering for scalar values with unambiguous types."""
+    if ty == "Bool" and type(value) is bool:
+        return "TRUE" if value else "FALSE"
+    if ty == "String" and type(value) is str and re.fullmatch(r'[^"\\\x00-\x1f]*', value):
+        return '"' + value + '"'
+    if type(value) is int and (
+        ty == "Int"
+        or (ty == "Nat" and value >= 0)
+        or re.fullmatch(r"[-+\w ]+\.\.=?[-+\w ]+", ty)
+    ):
+        return str(value)
+    return None
+
+
+def _same_value(text: str, value, ty: str) -> bool:
+    if type(value) is not list:
+        return text == _literal(value, ty)
+    collection = re.fullmatch(r"(Set|Seq)<(Int|Bool|String|Nat)>", ty)
+    if collection is None:
+        return False
+    items = [_literal(v, collection[2]) for v in value]
+    if None in items:
+        return False
+    if collection[1] == "Seq":
+        return text == "<<" + ", ".join(items) + ">>"
+    if not (text.startswith("{") and text.endswith("}")):
+        return False
+    # Never split through a string element, or silently collapse duplicates.
+    if any("," in item for item in items):
+        return False
+    members = text[1:-1].split(", ") if text != "{}" else []
+    return len(set(items)) == len(items) and sorted(members) == sorted(items)
+
+
+def _configured(target, config: str, code: str) -> bool:
+    """Exclude projections, overrides, symmetry and ambiguous target names."""
+    cfg = re.sub(r"\\\*.*", "", config)
+    if not cfg.strip() or re.search(r"\b(?:SYMMETRY|VIEW|ALIAS)\b|<-|\(\*", cfg):
+        return False
+    if re.search(r"\bsymmetry\b", code):
+        return False
+    if target is None:
+        return not re.search(r"\bCHECK_DEADLOCK\s+FALSE\b", cfg)
+
+    # Only accept the ordinary ASCII case conversion, with a unique inverse
+    # among the configured names. Do not guess at prefixed or renamed targets.
+    name = _snake(target)
+    names = re.findall(r"\b[A-Za-z_]\w*\b", cfg)
+    if [n for n in names if _snake(n) == name] != [target]:
+        return False
+    declarations = re.split(
+        r"\b(?:INIT|NEXT|SPECIFICATION|CONSTANTS?|PROPERT(?:Y|IES)|"
+        r"CHECK_DEADLOCK|(?:ACTION_)?CONSTRAINTS?)\b", cfg
+    )
+    if not any(
+        re.search(r"\bINVARIANTS?\s+(?:\w+\s+)*" + target + r"\b", d)
+        for d in declarations
+    ):
+        return False
+    invariants = re.findall(r"\binvariants\s*=\s*\[([^\]]*)\]", code)
+    if len(invariants) != 1:
+        return False
+    entries = [i.strip() for i in invariants[0].split(",")]
+    return entries.count("State::" + name) == 1
+
+
+def _compare_states(body, headers, trace, code) -> str | None:
+    declarations = re.findall(r"^struct State\s*\{([^{}]*)\}", code, re.MULTILINE)
+    if len(declarations) != 1:
+        return "state-schema"
+    fields = {}
+    for declaration in declarations[0].strip().removesuffix(",").split(","):
+        name, _, ty = declaration.strip().partition(":")
+        if not name or not ty or name in fields:
+            return "state-schema"
+        fields[name] = ty.strip()
+
+    raw_names = None
+    for i, (ref, frame) in enumerate(zip(headers, trace)):
+        if ref[1] != str(i + 1) or (ref[2] == "Initial predicate") != (i == 0):
+            return "numbering"
+        if (
+            not isinstance(frame, dict)
+            or set(frame) != {"state", "action", "args"}
+            or not isinstance(frame["args"], list)
+            or (i == 0 and (frame["action"] is not None or frame["args"]))
+            or (i and (not isinstance(frame["action"], str) or not frame["action"]))
+            or not isinstance(frame["state"], dict)
+            or frame["state"].keys() != fields.keys()
+        ):
+            return "state-schema"
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(body)
+        lines = body[ref.end():end].strip("\n").split("\n")
+        seen = {}
+        for line in lines:
+            entry = re.fullmatch(r"(?:/\\ )?([A-Za-z_]\w*) = (.+)", line)
+            if not entry:
+                return "state-format"
+            field = _snake(entry[1])
+            if field in seen or field not in fields:
+                return "state-schema"
+            seen[field] = entry[1]
+            if not _same_value(entry[2], frame["state"][field], fields[field]):
+                return "state-value"
+        if seen.keys() != fields.keys() or (raw_names is not None and raw_names != seen):
+            return "state-schema"
+        raw_names = seen
+    return None
+
+
+def _finite_witness(result, report, reference, migration, code, config) -> str | None:
+    """Return a reason for manual review, or None for an identical finite trace."""
+    trace = report["trace"]
+    result["trace_length"] = len(trace)
+    if result["kind"] not in ("deadlock", "invariant"):
+        return "temporal"
+    header = FAILURE.search(reference)
+    if header is None or len(re.findall(r"^Error:", reference, re.MULTILINE)) != 2:
+        return "failure-header"
+    target = header[1]
+    result["ref_target"] = target
+    expected = {"kind": "deadlock"}
+    if target:
+        expected = {"kind": "invariant", "name": "State::" + _snake(target)}
+    result["target_match"] = report["outcome"] == expected
+    if not result["target_match"]:
+        return "target"
+    if (
+        "Warning:" in reference
+        or "diagnostics:" in migration
+        or "TODO" in code
+        or SUCCESS in reference
+        or "Exception " in reference
+        or "string-set enums:" in migration
+        or "\ufffd" in reference
+    ):
+        return "diagnostics"
+    if not _configured(target, config, code):
+        return "configuration"
+    if (
+        report.get("passed") is not False
+        or report.get("expectation_matched") is not False
+        or report.get("expected") != "ok"
+        or "back_to" in report
+        or "back_step" in report
+        or "ref_depth" not in result
+    ):
+        return "incomplete"
+    # In BFS an invariant fails on discovery. A deadlock fails on expansion,
+    # by which time siblings may already have generated one more level.
+    max_depth = len(trace) + (result["kind"] == "deadlock")
+    for prefix in ("", "ref_"):
+        level = result[prefix + "depth"]
+        if not len(trace) <= level <= max_depth:
+            return "incomplete"
+        if not level <= result[prefix + "distinct"] <= result[prefix + "generated"]:
+            return "incomplete"
+    summary = COUNTS.search(reference)
+    depth = DEPTH.search(reference)
+    if (
+        reference[summary.end():depth.start()] != "\n"
+        or not re.fullmatch(r"\nFinished in [^\n]+ at \([^\n]+\)\n?", reference[depth.end():])
+    ):
+        return "incomplete"
+    body = reference[header.end():summary.start()]
+    headers = list(STATE.finditer(body))
+    result["ref_trace_length"] = len(headers)
+    if len(headers) != len(trace) or headers[0].start() != 0:
+        return "length"
+    return _compare_states(body, headers, trace, code)
+
+
 def classify(
     stla_exit: int,
     reference: str,
@@ -54,12 +246,14 @@ def classify(
     *,
     migration: str = "",
     code: str = "",
+    config: str = "",
 ) -> dict:
     """Return a verdict and graph counts for one model named probe.
 
     Call after successful import. Pass the importer log and generated source to
     quarantine diagnostics and placeholders. Both streams must be from the same
-    configuration. Matching counts alone cannot validate a counterexample.
+    configuration. Supply the original TLC config for finite trace checks.
+    Only complete matching searches can enter timings.
     """
     reference = reference.replace("\r\n", "\n")
     result = _summary(reference)
@@ -108,6 +302,10 @@ def classify(
             return verdict("different-failure")
         if not isinstance(report.get("trace"), list) or not report["trace"]:
             return verdict("missing-witness")
+        reason = _finite_witness(result, report, reference, migration, code, config)
+        if reason is None:
+            return verdict("witness-match")
+        result["witness_review"] = reason
         return verdict("same-failure-class-review")
 
     if (
