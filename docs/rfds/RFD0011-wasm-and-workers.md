@@ -659,6 +659,38 @@ The Linux host ran other jobs. Its one-minute load average went from 27.78 to
 including other work. The sibling had substantial activity during Huang. Repeat
 on an idle machine with matched revisions before drawing speed conclusions.
 
+## Quiet-core repeat, 2026-12-28
+
+The [raw results](data/0011-v8-quiet.json) cover the same seven searches
+with both binaries built from `e36c6b81`. The native release again used
+16 codegen units with LTO off. The Wasm package used the `wasm-release` profile.
+After building, run the [Linux harness](../../redteam/wasm/timing.mjs) at the
+repository root with the CLI path, Wasm package directory and output JSON path.
+
+The host had 64 logical CPUs. One-minute load averaged 4.53 at the start
+and 6.54 at the end, with a maximum sample of 6.54 during the recorded
+runs. Node and every child process ran on CPU 12. The other hardware thread on
+the core, CPU 44, accumulated one busy tick (0.01 s) across
+the 63 timed samples. The harness checks report equality before recording a
+sample. Every search agreed across all three backends, including state counts
+and depth.
+
+| Spec | Model | JIT (s) | VM (s) | V8 (s) | V8 / JIT |
+| --- | --- | ---: | ---: | ---: | ---: |
+| token_ring | six | 0.159 | 0.269 | 0.292 | 1.84× |
+| acp_sb | valid | 0.156 | 0.275 | 0.372 | 2.38× |
+| dijkstra_mutex | three | 1.216 | 1.854 | 2.601 | 2.14× |
+| huang | five | 4.808 | 11.866 | 15.108 | 3.14× |
+| simple_regular | eight | 0.356 | 1.119 | 1.487 | 4.17× |
+| multi_paxos | small | 1.104 | 2.311 | 2.974 | 2.69× |
+| btree | mc | 2.339 | 4.062 | 6.532 | 2.79× |
+
+The median of the seven per-model ratios was 2.69× for V8 and 1.76× for
+the native VM relative to the native JIT. These are checker times after a
+warm-up and three rotated rounds. They describe these seven finite models
+on one Threadripper host. The earlier 31-model study used a different set.
+No Worker CPU time is inferred from these Node measurements.
+
 ## Unresolved questions
 
 ### Before acceptance (for Leo)
@@ -670,7 +702,7 @@ on an idle machine with matched revisions before drawing speed conclusions.
 
 - **The loop's speed in V8.** Under node, at a load of about 11, the module took 2.97 times
   as long as native machine code at the median, and 1.41 to 4.73 times, on the 31 models
-  native takes 0.5 s or more for (54ea5af). A measurement on a quiet machine is to come.
+  native takes 0.5 s or more for (54ea5af). See the seven-model quiet-core repeat above.
 - **The `.wasm`'s size** with `opt-level = "z"`, against release's 1.88 MB.
 - **A memory budget (for Leo).** The module stops at 2 GiB (Memory), which a browser's tab
   holds, and a Worker's 128 MB doesn't. `max_distinct` doesn't bound a liveness check's
