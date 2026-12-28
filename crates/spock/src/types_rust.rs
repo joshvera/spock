@@ -33,6 +33,7 @@ const RESERVED_TYPES: &[&str] = &[
     "Driver",
     "Map",
     "BitVec",
+    "SpockFloat",
     "SpockOption",
     "Serialize",
     "Deserialize",
@@ -97,6 +98,7 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
         emitted: BTreeSet::new(),
         uses_map: false,
         uses_bitvec: false,
+        uses_float: false,
     };
     let state = g.reference(program.state);
     let mut out = String::from(
@@ -421,6 +423,9 @@ pub fn generate(program: &Program, lanes: bool) -> Result<String, String> {
              pub struct BitVec { #[serde(rename = \"type\")] pub ty: String, pub value: String }\n\n",
         );
     }
+    if g.uses_float {
+        out.push_str(FLOAT_HELPER);
+    }
     out.push_str(OPTION_HELPER);
     Ok(out)
 }
@@ -605,6 +610,22 @@ impl<K: Ord + Serialize, V: Serialize> Serialize for Map<K, V> {\n    fn seriali
 impl<'de, K: Ord + Deserialize<'de>, V: Deserialize<'de>> Deserialize<'de> for Map<K, V> {\n    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {\n        let pairs: Vec<(K, V)> = Vec::deserialize(d)?;\n        Ok(Map(pairs.into_iter().collect()))\n    }\n}\n\n\
 impl<K: Ord, V> FromIterator<(K, V)> for Map<K, V> {\n    fn from_iter<I: IntoIterator<Item = (K, V)>>(i: I) -> Self {\n        Map(i.into_iter().collect())\n    }\n}\n\n";
 
+const FLOAT_HELPER: &str = "/// A model's IEEE-754 float, as the trace writes one: a JSON number when finite, or\n\
+/// `\"NaN\"`, `\"Infinity\"`, `\"-Infinity\"`. Ordered by IEEE total order (with all NaNs equal)\n\
+/// so generated structs, sets, and maps implement `Eq`, `Ord`, and `Hash`.\n\
+#[derive(Clone, Copy, Debug, Default)]\n\
+pub struct SpockFloat(pub f64);\n\n\
+impl SpockFloat {\n    fn canonical_bits(self) -> u64 {\n        if self.0.is_nan() { f64::NAN.to_bits() } else { self.0.to_bits() }\n    }\n}\n\n\
+impl PartialEq for SpockFloat {\n    fn eq(&self, other: &Self) -> bool {\n        self.canonical_bits() == other.canonical_bits()\n    }\n}\n\n\
+impl Eq for SpockFloat {}\n\n\
+impl PartialOrd for SpockFloat {\n    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {\n        Some(self.cmp(other))\n    }\n}\n\n\
+impl Ord for SpockFloat {\n    fn cmp(&self, other: &Self) -> std::cmp::Ordering {\n        f64::from_bits(self.canonical_bits()).total_cmp(&f64::from_bits(other.canonical_bits()))\n    }\n}\n\n\
+impl std::hash::Hash for SpockFloat {\n    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {\n        self.canonical_bits().hash(state);\n    }\n}\n\n\
+impl From<f64> for SpockFloat {\n    fn from(v: f64) -> Self { Self(v) }\n}\n\n\
+impl From<SpockFloat> for f64 {\n    fn from(v: SpockFloat) -> Self { v.0 }\n}\n\n\
+impl Serialize for SpockFloat {\n    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {\n        if self.0.is_nan() {\n            s.serialize_str(\"NaN\")\n        } else if self.0.is_infinite() {\n            s.serialize_str(if self.0.is_sign_negative() { \"-Infinity\" } else { \"Infinity\" })\n        } else {\n            s.serialize_f64(self.0)\n        }\n    }\n}\n\n\
+impl<'de> Deserialize<'de> for SpockFloat {\n    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {\n        struct Visitor;\n        impl<'de> serde::de::Visitor<'de> for Visitor {\n            type Value = SpockFloat;\n            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n                f.write_str(\"a float or \\\"NaN\\\", \\\"Infinity\\\", \\\"-Infinity\\\"\")\n            }\n            fn visit_f64<E>(self, v: f64) -> Result<SpockFloat, E> { Ok(SpockFloat(v)) }\n            fn visit_i64<E>(self, v: i64) -> Result<SpockFloat, E> { Ok(SpockFloat(v as f64)) }\n            fn visit_u64<E>(self, v: u64) -> Result<SpockFloat, E> { Ok(SpockFloat(v as f64)) }\n            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<SpockFloat, E> {\n                match v {\n                    \"NaN\" => Ok(SpockFloat(f64::NAN)),\n                    \"Infinity\" => Ok(SpockFloat(f64::INFINITY)),\n                    \"-Infinity\" => Ok(SpockFloat(f64::NEG_INFINITY)),\n                    other => Err(E::custom(format!(\"unexpected float string {other:?}\"))),\n                }\n            }\n        }\n        d.deserialize_any(Visitor)\n    }\n}\n\n";
+
 struct Gen<'p> {
     program: &'p Program,
     names: Vec<String>,
@@ -612,6 +633,7 @@ struct Gen<'p> {
     emitted: BTreeSet<TypeId>,
     uses_map: bool,
     uses_bitvec: bool,
+    uses_float: bool,
 }
 
 impl Gen<'_> {
@@ -645,7 +667,10 @@ impl Gen<'_> {
             Type::Bool => "bool".into(),
             // A `Nat` is an `Int` the engine holds in 64 bits and never negative (RFD0018).
             Type::Int | Type::Nat | Type::Range { .. } => "i64".into(),
-            Type::Float(_) => "f64".into(),
+            Type::Float(_) => {
+                self.uses_float = true;
+                "SpockFloat".into()
+            }
             Type::Rational => "String".into(),
             Type::Char => "char".into(),
             Type::String => "String".into(),

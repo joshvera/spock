@@ -16,14 +16,21 @@ import re
 
 KEYWORDS = {"action", "all", "any", "as", "choose", "const", "else", "exists", "false", "fn",
             "for", "if", "impl", "in", "let", "match", "model", "require", "self", "spec",
-            "struct", "true", "type", "use"}
-ITEM_KEYWORDS = {"use", "const", "type", "struct", "impl", "fn", "action", "spec", "model"}
+            "struct", "trait", "true", "type", "use"}
+ITEM_KEYWORDS = {"use", "const", "type", "struct", "trait", "impl", "fn", "action", "spec", "model"}
 PUNCTS = sorted(["{", "}", "(", ")", "[", "]", "<", ">", ",", ";", ":", "::", ".", "..", "..=",
                  "->", "=>", "==>", "==", "!=", "<=", ">=", "=", "!", "&&", "||", "|", "&",
-                 "^", "+", "++", "-", "*", "/", "%", "_"], key=len, reverse=True)
-_SIMPLE = re.compile(r"(?P<ws>[ \t\n\x0C\r]+)|(?P<line>//[^\n]*)"
-                     r"|(?P<bv>[0-9][0-9_]*[iu](?:8|16|32|64))"
-                     r"|(?P<int>[0-9][0-9_]*)|(?P<word>[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+)")
+                 "^", "+", "++", "-", "*", "/", "%", "?", "#", "_"], key=len, reverse=True)
+_SIMPLE = re.compile(
+    r"(?P<ws>[ \t\n\x0C\r]+)|(?P<line>//[^\n]*)"
+    r'|(?P<str>"(?:\\.|[^"\\])*")'
+    r"|(?P<char>'(?:\\(?:u\{[0-9a-fA-F]+\}|.)|[^'\\])')"
+    r"|(?P<float>[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?(?:f8|f16|f32|f64)?"
+    r"|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*(?:f8|f16|f32|f64)?"
+    r"|[0-9][0-9_]*(?:f8|f16|f32|f64))"
+    r"|(?P<bv>[0-9][0-9_]*[iu](?:8|16|32|64))"
+    r"|(?P<int>[0-9][0-9_]*)|(?P<word>[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+)"
+)
 OPEN = {"{": "}", "(": ")", "[": "]"}
 
 
@@ -72,7 +79,7 @@ def lex(src):
         m = _SIMPLE.match(src, i)
         if m:
             kind = m.lastgroup
-            kind = {"line": "comment", "bv": "int"}.get(kind, kind)
+            kind = {"line": "comment", "bv": "int", "float": "int"}.get(kind, kind)
             out.append(Tok(kind, m.group(), i))
             i = m.end()
             continue
@@ -318,6 +325,9 @@ def reserved(root):
     bv = {f"{s}{n}" for s in "uUiI" for n in (8, 16, 32, 64)}
     out |= bv | {f"to_{t}" for t in bv}
     out |= {f"{m}_{op}" for m in ("wrapping", "saturating") for op in ("add", "sub", "mul", "shl", "shr")}
+    # `init` appears in parser.rs (contextual actor hook) and lower/traits.rs (model setting
+    # key); model setting keys are skipped by position so actions named `init` stay renamable.
+    out.discard("init")
     return out
 
 

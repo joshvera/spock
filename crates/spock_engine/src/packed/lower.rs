@@ -1742,7 +1742,7 @@ impl<'a> LowerCtx<'a> {
         fid: FnId,
         cur: StateRef,
         next: Option<StateRef>,
-        extra_args: &[Value],
+        extra_args: &[Option<Value>],
     ) -> Result<PExpr, Ineligible> {
         let f = &self.program.fns[fid.index()];
         let state_params = if next.is_some() { 2 } else { 1 };
@@ -1760,7 +1760,9 @@ impl<'a> LowerCtx<'a> {
             env[1] = Some(Rc::new(Sym::State(n)));
         }
         for (i, val) in extra_args.iter().enumerate() {
-            env[state_params + i] = Some(Rc::new(Sym::Const(val.clone())));
+            if let Some(val) = val {
+                env[state_params + i] = Some(Rc::new(Sym::Const(val.clone())));
+            }
         }
         let sym = self.lower_expr(&f.body, &env, 0)?;
         self.sym_to_expr(&sym)

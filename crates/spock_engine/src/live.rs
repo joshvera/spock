@@ -217,147 +217,6 @@ impl Graph {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Atom, Automaton, Budget, Graph, Ltl, Tableau, and, eventually, or};
-
-    #[test]
-    fn tableau_work_is_bounded_before_searching_the_graph() {
-        use super::{Atom, Automaton, Ltl, and, eventually};
-
-        let formula = and((0..4)
-            .map(|pred| {
-                eventually(Ltl::Lit {
-                    atom: Atom { pred, step: false },
-                    positive: true,
-                    stutter: None,
-                })
-            })
-            .collect());
-        let Err(e) = Automaton::build(&formula, 128) else { panic!("expected a work limit") };
-        assert!(e.message.contains("tableau"), "{e}");
-        assert_eq!(Automaton::new(&formula).unwrap().accepting.len(), 4);
-
-        // A single wide conjunction does not branch or copy its leaves.
-        let wide = and((0..1024)
-            .map(|pred| Ltl::Lit {
-                atom: Atom { pred, step: false },
-                positive: true,
-                stutter: None,
-            })
-            .collect());
-        assert!(Automaton::build(&wide, 2048).is_ok());
-    }
-
-    #[test]
-    fn state_masks_match_individual_labels_across_word_boundaries() {
-        use super::{Bits, Values};
-
-        for n in [0, 1, 63, 64, 65, 127, 128, 129] {
-            let graph = Graph::new(n, &[]);
-            let states = [Bits::new(n), Bits::new(n)];
-            for i in 0..n.div_ceil(64) {
-                states[1].set_word(i, 0xa507_80fd_912d_f803u64.rotate_left(i as u32));
-            }
-            let values = Values { graph: &graph, states: &states, steps: &[] };
-            for pred in [0, 1] {
-                let expected: Vec<_> = (0..n as u32).map(|s| values.state(pred, s)).collect();
-                assert_eq!(values.state_mask(pred), expected);
-            }
-        }
-    }
-
-    /// The graph `Graph::new` should build: every state's successors sorted and unique,
-    /// without the state itself.
-    fn obvious(states: usize, steps: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
-        let mut start = vec![0];
-        let mut succ = Vec::new();
-        for s in 0..states as u32 {
-            let mut next: Vec<u32> =
-                steps.iter().filter(|(a, b)| *a == s && *b != s).map(|(_, b)| *b).collect();
-            next.sort_unstable();
-            next.dedup();
-            succ.extend(next);
-            start.push(succ.len() as u32);
-        }
-        (start, succ)
-    }
-
-    fn holds(pred: u32) -> Ltl {
-        Ltl::Lit { atom: Atom { step: false, pred }, positive: true, stutter: None }
-    }
-
-    fn within(formula: &Ltl, t: &mut Tableau, budget: &mut Budget) -> Option<String> {
-        Automaton::within(formula, t, budget).err().map(|error| error.message)
-    }
-
-    #[test]
-    fn the_tableau_stops_at_its_limit_of_work() {
-        // `eventually(p_i)` for seven cases that must all hold at independent instants (unlike
-        // `eventually(always(p_i))`, which `junction` collapses to a single cutoff): ~24k units.
-        let case = |pred| eventually(holds(pred));
-        let formula = and((0..7).map(case).collect());
-        let error = within(&formula, &mut Tableau::default(), &mut Budget::new(10_000));
-        let error = error.expect("over the limit");
-        assert!(error.contains("too large to build (more than 10000 units"), "{error}");
-        assert!(Automaton::new(&formula).is_ok());
-    }
-
-    #[test]
-    fn nodes_waiting_to_be_expanded_count_toward_the_limit() {
-        // `all i in 0..10 { exists j in 0..100 { p(i, j) } }`: each disjunction leaves 99 copies
-        // waiting while the next is expanded, far more than has been expanded by then.
-        let cases = |i: u32| or((0..100).map(|j| holds(100 * i + j)).collect());
-        let formula = and((0..10).map(cases).collect());
-        let mut budget = Budget::new(5_000);
-        assert!(within(&formula, &mut Tableau::default(), &mut budget).is_some());
-        let Budget { spent, waiting, .. } = budget;
-        assert!(spent + waiting <= 5_000, "{spent} expanded and {waiting} waiting");
-    }
-
-    #[test]
-    fn a_junction_too_wide_for_the_limit_is_not_taken_in() {
-        let operands = || (0..1_000).map(holds).collect();
-        // The formula itself, and for a conjunction the operands that had room.
-        for (formula, most) in [(or(operands()), 1), (and(operands()), 50)] {
-            let mut t = Tableau::default();
-            assert!(within(&formula, &mut t, &mut Budget::new(50)).is_some());
-            assert!(t.forms.len() <= most, "{} formulas taken in", t.forms.len());
-        }
-    }
-
-    #[test]
-    fn the_acceptance_flags_have_the_same_limit() {
-        // `eventually(exists i in 0..100 { eventually(p_i) })`: little work, but 101
-        // `eventually`s by hundreds of states.
-        let formula = eventually(or((0..100).map(|i| eventually(holds(i))).collect()));
-        let mut budget = Budget::new(20_000);
-        let error = within(&formula, &mut Tableau::default(), &mut budget).expect("too many");
-        assert!(error.contains("acceptance flags: 402 states by 101"), "{error}");
-        assert!(Automaton::new(&formula).is_ok());
-    }
-
-    #[test]
-    fn a_graph_has_each_states_successors_sorted_once_without_stutters() {
-        // A small generator, so the steps come in every order, with repeats and stutters,
-        // and some states have none.
-        let mut seed = 7u64;
-        let mut next = |n: u64| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((seed >> 33) % n) as u32
-        };
-        for states in [1, 2, 5, 40] {
-            for _ in 0..50 {
-                let count = next(4 * states as u64 + 1) as usize;
-                let steps: Vec<(u32, u32)> =
-                    (0..count).map(|_| (next(states as u64), next(states as u64))).collect();
-                let graph = Graph::new(states, &steps);
-                assert_eq!((graph.start, graph.succ), obvious(states, &steps), "{steps:?}");
-            }
-        }
-    }
-}
-
 /// A behavior that violates a part: `states` from an initial state, the last of which steps
 /// back to `states[back_to]` forever.
 pub(crate) struct Lasso {
@@ -466,7 +325,7 @@ pub(crate) fn model_fairness(
     planner.what = "the fairness".to_owned();
     let mut fair = Vec::new();
     for f in clauses {
-        let mut args = vec![Word::FALSE; f.locals];
+        let mut args = vec![Word::ABSENT; f.locals];
         let mut all = Vec::new();
         combinations(&f.binders, &mut args, env, &mut all)?;
         for args in all {
@@ -493,7 +352,7 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
     for (owner, property) in live.properties.iter().enumerate() {
         planner.what = property.name.clone();
         let mut instances = Vec::new();
-        let mut args = vec![Word::FALSE; property.locals];
+        let mut args = vec![Word::ABSENT; property.locals];
         let context = |e: Error| e.context(&property.name);
         for part in &property.parts {
             split(part, &mut args, env, &mut instances).map_err(context)?;
@@ -553,10 +412,12 @@ pub(crate) fn combinations(
         out.push(args.clone());
         return Ok(());
     };
+    let prev = args[local.index()];
     for value in domain(env, *d, args)? {
         args[local.index()] = value;
         combinations(rest, args, env, out)?;
     }
+    args[local.index()] = prev;
     Ok(())
 }
 
@@ -574,10 +435,12 @@ fn split<'f>(
             }
         }
         Formula::Quant { exists: false, local, domain: d, body } => {
+            let prev = args[local.index()];
             for value in domain(env, *d, args)? {
                 args[local.index()] = value;
                 split(body, args, env, out)?;
             }
+            args[local.index()] = prev;
         }
         _ => out.push((formula, args.clone())),
     }
@@ -744,10 +607,12 @@ fn nnf(
         Formula::Quant { exists, local, domain: d, body } => {
             let values = domain(env, *d, args)?;
             let mut parts = Vec::with_capacity(values.len());
+            let prev = args[local.index()];
             for value in values {
                 args[local.index()] = value;
                 parts.push(go(body, negated, under, args, env)?);
             }
+            args[local.index()] = prev;
             junction(parts, *exists == negated)
         }
     })
@@ -2297,10 +2162,11 @@ struct FairCycle {
 
 /// Exported liveness predicate for external backends (e.g. `spock_gpu`): a function `f`
 /// together with its decoded constant binder arguments (after the state/next parameters).
+/// Unbound quantifier-local slots that the predicate never reads are `None`.
 #[derive(Clone, Debug)]
 pub struct LivePred {
     pub f: FnId,
-    pub args: Vec<crate::report::Value>,
+    pub args: Vec<Option<crate::report::Value>>,
     pub label: String,
 }
 
@@ -2358,8 +2224,12 @@ impl Plan {
                 .iter()
                 .enumerate()
                 .map(|(i, &w)| {
-                    let ty = f.locals[state_params + i].ty;
-                    crate::report::decode(program, store, w, ty)
+                    if w == Word::ABSENT {
+                        None
+                    } else {
+                        let ty = f.locals[state_params + i].ty;
+                        Some(crate::report::decode(program, store, w, ty))
+                    }
                 })
                 .collect();
             LivePred { f: pred.f, args, label: label.clone() }
@@ -2405,5 +2275,146 @@ impl Plan {
             })
             .collect();
         LivePlan { states, steps, parts }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Atom, Automaton, Budget, Graph, Ltl, Tableau, and, eventually, or};
+
+    #[test]
+    fn tableau_work_is_bounded_before_searching_the_graph() {
+        use super::{Atom, Automaton, Ltl, and, eventually};
+
+        let formula = and((0..4)
+            .map(|pred| {
+                eventually(Ltl::Lit {
+                    atom: Atom { pred, step: false },
+                    positive: true,
+                    stutter: None,
+                })
+            })
+            .collect());
+        let Err(e) = Automaton::build(&formula, 128) else { panic!("expected a work limit") };
+        assert!(e.message.contains("tableau"), "{e}");
+        assert_eq!(Automaton::new(&formula).unwrap().accepting.len(), 4);
+
+        // A single wide conjunction does not branch or copy its leaves.
+        let wide = and((0..1024)
+            .map(|pred| Ltl::Lit {
+                atom: Atom { pred, step: false },
+                positive: true,
+                stutter: None,
+            })
+            .collect());
+        assert!(Automaton::build(&wide, 2048).is_ok());
+    }
+
+    #[test]
+    fn state_masks_match_individual_labels_across_word_boundaries() {
+        use super::{Bits, Values};
+
+        for n in [0, 1, 63, 64, 65, 127, 128, 129] {
+            let graph = Graph::new(n, &[]);
+            let states = [Bits::new(n), Bits::new(n)];
+            for i in 0..n.div_ceil(64) {
+                states[1].set_word(i, 0xa507_80fd_912d_f803u64.rotate_left(i as u32));
+            }
+            let values = Values { graph: &graph, states: &states, steps: &[] };
+            for pred in [0, 1] {
+                let expected: Vec<_> = (0..n as u32).map(|s| values.state(pred, s)).collect();
+                assert_eq!(values.state_mask(pred), expected);
+            }
+        }
+    }
+
+    /// The graph `Graph::new` should build: every state's successors sorted and unique,
+    /// without the state itself.
+    fn obvious(states: usize, steps: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
+        let mut start = vec![0];
+        let mut succ = Vec::new();
+        for s in 0..states as u32 {
+            let mut next: Vec<u32> =
+                steps.iter().filter(|(a, b)| *a == s && *b != s).map(|(_, b)| *b).collect();
+            next.sort_unstable();
+            next.dedup();
+            succ.extend(next);
+            start.push(succ.len() as u32);
+        }
+        (start, succ)
+    }
+
+    fn holds(pred: u32) -> Ltl {
+        Ltl::Lit { atom: Atom { step: false, pred }, positive: true, stutter: None }
+    }
+
+    fn within(formula: &Ltl, t: &mut Tableau, budget: &mut Budget) -> Option<String> {
+        Automaton::within(formula, t, budget).err().map(|error| error.message)
+    }
+
+    #[test]
+    fn the_tableau_stops_at_its_limit_of_work() {
+        // `eventually(p_i)` for seven cases that must all hold at independent instants (unlike
+        // `eventually(always(p_i))`, which `junction` collapses to a single cutoff): ~24k units.
+        let case = |pred| eventually(holds(pred));
+        let formula = and((0..7).map(case).collect());
+        let error = within(&formula, &mut Tableau::default(), &mut Budget::new(10_000));
+        let error = error.expect("over the limit");
+        assert!(error.contains("too large to build (more than 10000 units"), "{error}");
+        assert!(Automaton::new(&formula).is_ok());
+    }
+
+    #[test]
+    fn nodes_waiting_to_be_expanded_count_toward_the_limit() {
+        // `all i in 0..10 { exists j in 0..100 { p(i, j) } }`: each disjunction leaves 99 copies
+        // waiting while the next is expanded, far more than has been expanded by then.
+        let cases = |i: u32| or((0..100).map(|j| holds(100 * i + j)).collect());
+        let formula = and((0..10).map(cases).collect());
+        let mut budget = Budget::new(5_000);
+        assert!(within(&formula, &mut Tableau::default(), &mut budget).is_some());
+        let Budget { spent, waiting, .. } = budget;
+        assert!(spent + waiting <= 5_000, "{spent} expanded and {waiting} waiting");
+    }
+
+    #[test]
+    fn a_junction_too_wide_for_the_limit_is_not_taken_in() {
+        let operands = || (0..1_000).map(holds).collect();
+        // The formula itself, and for a conjunction the operands that had room.
+        for (formula, most) in [(or(operands()), 1), (and(operands()), 50)] {
+            let mut t = Tableau::default();
+            assert!(within(&formula, &mut t, &mut Budget::new(50)).is_some());
+            assert!(t.forms.len() <= most, "{} formulas taken in", t.forms.len());
+        }
+    }
+
+    #[test]
+    fn the_acceptance_flags_have_the_same_limit() {
+        // `eventually(exists i in 0..100 { eventually(p_i) })`: little work, but 101
+        // `eventually`s by hundreds of states.
+        let formula = eventually(or((0..100).map(|i| eventually(holds(i))).collect()));
+        let mut budget = Budget::new(20_000);
+        let error = within(&formula, &mut Tableau::default(), &mut budget).expect("too many");
+        assert!(error.contains("acceptance flags: 402 states by 101"), "{error}");
+        assert!(Automaton::new(&formula).is_ok());
+    }
+
+    #[test]
+    fn a_graph_has_each_states_successors_sorted_once_without_stutters() {
+        // A small generator, so the steps come in every order, with repeats and stutters,
+        // and some states have none.
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % n) as u32
+        };
+        for states in [1, 2, 5, 40] {
+            for _ in 0..50 {
+                let count = next(4 * states as u64 + 1) as usize;
+                let steps: Vec<(u32, u32)> =
+                    (0..count).map(|_| (next(states as u64), next(states as u64))).collect();
+                let graph = Graph::new(states, &steps);
+                assert_eq!((graph.start, graph.succ), obvious(states, &steps), "{steps:?}");
+            }
+        }
     }
 }

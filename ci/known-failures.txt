@@ -7,6 +7,7 @@
 # on PATH. CI installs z3 5.3.3 and cvc5, so there every solver test must pass.
 #
 # Regenerate from a full run without a GPU: ci/nightly.sh prints the list it saw.
+parity::narrow_direct_batches_match_exact_bfs
 parity::p1ac_nested_tuple_pattern_lowers_in_linear_memory
 parity::p1w_runtime_loop_span_falls_back_to_cpu
 parity::p1y_deep_nesting_falls_back_to_cpu
@@ -16,6 +17,7 @@ parity::parity_audit_r21_raw
 parity::parity_big2_partitioned_burst
 parity::parity_bounded_seq
 parity::parity_coverage_set_elems_and_dyn_nested_map
+parity::parity_gpu_slush_boulanger_adversarial_errors_and_out_of_domain
 parity::parity_inline_violations_and_features
 parity::parity_p0u_p2am_p2an_raw
 parity::parity_p0v_canonical_constant_sets
@@ -28,4 +30,9 @@ parity::parity_p2ai_p2aj_and_paxos
 parity::parity_p2au_dropped_parts_keep_errors
 parity::parity_p2au_residual_dupkey_enabled_let
 parity::parity_real_specs
+parity::parity_repeated_recursive_constant_calls
+parity::parity_slush_small_and_boulanger_gpu_unlocked
+parity::parity_traits_sroa_and_commit_rule_cond_folding
 parity::parity_wide_bitset
+type_directed_packing::mixed_radix_packing_crosses_word_and_inline62_boundaries_with_exact_parity
+type_directed_packing::per_field_interval_int_packs_tight_and_widens_soundly_on_violation

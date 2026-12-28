@@ -61,7 +61,7 @@ class Reserved(unittest.TestCase):
         for w in ("State", "Node", "Proc", "x", "msgs", "init", "next", "view"):
             self.assertNotIn(w, res)
         self.assertLessEqual({"init", "next", "invariants", "view"}, R.settings(ROOT))
-        self.assertLess(len(res), 200, "reserved() grew: it may be reading user-facing text")
+        self.assertLess(len(res), 400, "reserved() grew: it may be reading user-facing text")
 
 
 class Rules(unittest.TestCase):

@@ -4306,6 +4306,7 @@ impl<'a> Search<'a, '_> {
 
 /// A worker's own writers and VMs.
 struct Worker<'c, 's> {
+    id: usize,
     heap: Heap<'s>,
     writer: crate::seen::Writer<'s>,
     walk: Vm<'c, 's>,
@@ -4318,6 +4319,7 @@ struct Worker<'c, 's> {
 impl<'c, 's> Worker<'c, 's> {
     fn new(shared: &'c Shared<'s>, w: usize) -> Self {
         Worker {
+            id: w,
             heap: Heap::new(shared.store.writer(w + 1)),
             writer: shared.seen.writer(w),
             walk: Vm::new(&shared.compiled.code, shared.compiled.vars),
@@ -4331,9 +4333,18 @@ impl<'c, 's> Worker<'c, 's> {
     /// the others, and its panic is the task's first problem.
     fn perform(&mut self, shared: &'c Shared<'s>, task: &Task) -> Found {
         let mut found = Found::default();
-        let Worker { heap, writer, walk, sleeper, checks, keys } = self;
+        let Worker { id, heap, writer, walk, sleeper, checks, keys } = self;
         let done = std::panic::catch_unwind(AssertUnwindSafe(|| match task {
-            Task::Init => find_initial(shared, heap, writer, walk, checks, keys, &mut found),
+            Task::Init => {
+                // Early state-budget cutoffs in `init` race across workers on the shared
+                // counter and produce non-deterministic `distinct`/`generated` counts.
+                // Run `init` on worker 0 when a state budget is active; BFS levels still
+                // run across all workers and enforce `max_distinct` deterministically.
+                if (shared.max_distinct.is_some() || shared.max_generated.is_some()) && *id != 0 {
+                    return;
+                }
+                find_initial(shared, heap, writer, walk, checks, keys, &mut found);
+            }
             Task::Level(level) => {
                 expand_level(shared, level, heap, writer, walk, sleeper, checks, keys, &mut found)
             }
@@ -4412,7 +4423,12 @@ fn find_initial<'c, 's>(
     found: &mut Found,
 ) {
     let (compiled, seen, cut) = (shared.compiled, shared.seen, &shared.init.cut);
-    walk.split = Some(Splitter::new(&shared.init.next, cut, shared.workers));
+    let init_workers = if shared.max_distinct.is_some() || shared.max_generated.is_some() {
+        1
+    } else {
+        shared.workers
+    };
+    walk.split = Some(Splitter::new(&shared.init.next, cut, init_workers));
     let mut emitted = 0u64;
     let result = walk.run(heap, &compiled.init, &[], &mut |heap, state, emit| {
         emitted += 1;

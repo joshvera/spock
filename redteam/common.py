@@ -59,8 +59,12 @@ def raw_command(cmd):
     binary = cmd[0]
     if binary not in _RAW:
         try:
-            probe = subprocess.run([binary, "check", "--help"], capture_output=True, text=True, timeout=30)
-            _RAW[binary] = probe.returncode == 0 and "--ignore-expect" in probe.stdout
+            # `--ignore-expect` is hidden from `--help` text, so pass it with `--help`:
+            # clap accepts known hidden flags before printing help (rc 0) and rejects
+            # unknown flags on older pre-RFD0021 binaries (rc 2).
+            probe = subprocess.run([binary, "check", "--ignore-expect", "--help"],
+                                   capture_output=True, text=True, timeout=30)
+            _RAW[binary] = probe.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             _RAW[binary] = False
     return [*cmd, "--ignore-expect"] if _RAW[binary] else cmd
