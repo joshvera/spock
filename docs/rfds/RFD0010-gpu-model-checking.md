@@ -97,10 +97,43 @@ CPU runner nor the GPU kernels store parent pointers. When the GPU reports an in
 step-property violation, or deadlock at depth `D`, the host replays a bounded CPU search (or
 invokes `spock_engine`) up to depth `D` to reconstruct Spock's exact shortest counterexample diff.
 
+### Recorded graphs and temporal checks on Metal and CUDA
+
+Both devices can record the exact graph during BFS. Edges carry step predicate bits.
+After recording, the device evaluates state predicates and checks each negated property
+on the product of the graph and its generalized Büchi automaton. Stutters are implicit.
+The two backends share the automaton layout, product transitions, acceptance and fairness
+rules. The CPU reconstructs a trace for a reported violation.
+
+For a large graph where every reachable state is initial, a bounded scan can sometimes
+prove that a fair accepting cycle is impossible before allocating the product. Starting
+with all states, each pass marks destinations of paths one edge longer. Every state
+visited infinitely often along an infinite sequence of real edges has incoming paths
+of every finite length. If only finitely many real edges occur, the final state must
+disable every fairness action for its stuttering suffix to be fair. Include both groups
+of states, then take the union of acceptance sets allowed by their state labels.
+Ignoring step conditions and automaton reachability here can only enlarge that union.
+
+If an acceptance set is missing, no fair accepting run exists. Otherwise Spock runs
+the full SCC check on the original graph. The 64-pass limit affects the cost and
+the number of inconclusive scans. It never bounds the behaviors that Spock checks.
+
+The Linux hardware tests require an NVIDIA GPU and NVPTX-capable `clang++`.
+
+```sh
+cargo gc test -p spock_gpu --lib cuda_rt::live::scc -- --include-ignored --test-threads=1
+cargo gc test -p spock_gpu --test parity native_liveness_parity -- --ignored
+```
+
+On macOS the parity test runs by default. Both devices must match the CPU verdict,
+including failing properties, fair stutters and duplicate successors in multiword states.
+
 ### 4. Eligibility and Graceful Fallback
 
-GPU acceleration targets safety checking (`invariants`, `step_properties`, `deadlock`, `terminal`,
-`constraints`, `step_constraints`). Models with temporal `properties`/`fairness`, `symmetry`,
+GPU acceleration covers safety checking (`invariants`, `step_properties`, `deadlock`, `terminal`,
+`constraints`, `step_constraints`) and eligible LTL properties with fairness. The packed
+temporal plan allows up to 32 state predicates and 32 step predicates. Each part supports
+up to 32 automaton states, 32 acceptance sets and 32 fairness obligations. Models with `symmetry`,
 `view`, unbounded `Seq`, variable-domain nested maps, or non-constant recursive functions report
 their exact reason for ineligibility, and `spock check --gpu` then falls back to the Cranelift CPU
 engine, saying why on stderr. A program that uses `Nat` (RFD0018) is ineligible, even in
