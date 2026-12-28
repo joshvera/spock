@@ -1550,3 +1550,188 @@ Inv == {inv}
     let tla = tla.replace("Workers ==", "Small == 0..20\nWorkers ==");
     assert_ends_as_tlc("Ballot <- Small", &tla, &bounded, Tlc::Invariant);
 }
+
+#[test]
+fn fairness_subscript_alias_to_vars_does_not_emit_dead_vars_helper() {
+    // Regression for PR #148 review finding 1: an alias `al == vars` used as a
+    // full-state fairness subscript must not mark `al` (and thus a nonexistent
+    // `State::vars` method) reachable.
+    let tla = r#"
+---- MODULE AliasSubscript ----
+EXTENDS Integers
+VARIABLES x, y
+vars == <<x, y>>
+al == vars
+Init == x = 0 /\ y = 0
+A == x < 2 /\ x' = x + 1 /\ UNCHANGED y
+B == y' = 1 - y /\ UNCHANGED x
+Next == A \/ B
+Spec == Init /\ [][Next]_vars /\ WF_al(A)
+Live == <>(x = 2)
+====
+"#;
+    let cfg = "CHECK_DEADLOCK FALSE\nSPECIFICATION Spec\nPROPERTY Live\n";
+    for optimize in [false, true] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let m = migrate_str(tla, Some(cfg), &options).unwrap();
+        assert!(
+            m.typecheck_errors.is_empty(),
+            "optimize={optimize}: {:?}\n{}",
+            m.typecheck_errors,
+            m.code
+        );
+        assert!(!m.code.contains("changes:"), "full-state alias needs no projection:\n{}", m.code);
+        let report = check_migrated("alias_subscript.spock", &m.code);
+        assert_eq!(report.outcome, Outcome::Ok, "optimize={optimize}");
+        assert_eq!(report.distinct, 6, "optimize={optimize}");
+    }
+}
+
+#[test]
+fn finite_set_accepts_compound_finite_shapes_and_rejects_infinite_or_unknown() {
+    // Regression for PR #148 review finding 2: compound finite sets (including
+    // `bcastByz`'s `Faulty \X M` and `DOMAIN h`) must be accepted without ever
+    // reporting an infinite or unknown set as finite.
+    let tla = r#"
+---- MODULE CompoundFinite ----
+EXTENDS Integers, FiniteSets, Sequences
+VARIABLES x, F, h, s
+Faulty == 1..2
+M == {"echo", "ready"}
+ByzMsgs == Faulty \X M
+InfFn == [n \in Nat |-> n]
+Init == x = 0 /\ F = {1} /\ h = [i \in 1..2 |-> 0] /\ s = <<1, 2>>
+Next == x' = 1 - x /\ F' = F \cup {2} /\ UNCHANGED <<h, s>>
+Inv == x = 0 \/ IsFiniteSet(ARG)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [false, true] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let migrate =
+            |arg: &str| migrate_str(&tla.replace("ARG", arg), Some(cfg), &options).unwrap();
+        let check = |arg: &str| {
+            let m = migrate(arg);
+            assert!(
+                m.typecheck_errors.is_empty(),
+                "{arg} (optimize={optimize}): {:?}\n{}",
+                m.typecheck_errors,
+                m.code
+            );
+            check_migrated("compound_finite.spock", &m.code).outcome
+        };
+
+        // Finite shapes accepted and verified true.
+        for finite in [
+            "F",
+            "ByzMsgs",
+            r"F \X {1}",
+            r"F \cup {1}",
+            r"F \ {1}",
+            r"F \cap {1, 2}",
+            r"F \ Nat",
+            r"F \cap Nat",
+            r"{x \in F : x > 0}",
+            r"{x + 1 : x \in F}",
+            r"[F -> {1}]",
+            r"[a : F, b : {1}]",
+            "DOMAIN h",
+            "DOMAIN s",
+            r"DOMAIN [i \in F |-> i]",
+            r"{} \X Nat",
+            r"Nat \X {}",
+            r"[{} -> Nat]",
+            r"F \X Seq({})",
+            r"F \cup Seq({})",
+        ] {
+            assert_eq!(check(finite), Outcome::Ok, "{finite} (optimize={optimize})");
+        }
+
+        // Negative controls: infinite sets MUST evaluate to false (InvariantViolated), never Ok.
+        for infinite in [
+            "Nat",
+            "Int",
+            "Seq({1})",
+            r"{1} \X Nat",
+            r"Nat \X {1}",
+            r"F \X Nat",
+            r"F \X Int",
+            r"F \X Seq({1})",
+            r"F \cup Nat",
+            r"Nat \cup F",
+            r"F \cup Int",
+            r"F \cup Seq({1})",
+            r"Nat \ {0}",
+            r"[{1} -> Nat]",
+            r"[F -> Nat]",
+            r"[F -> Seq({1})]",
+            r"[a : F, b : Nat]",
+            r"DOMAIN [n \in Nat |-> n]",
+        ] {
+            assert!(
+                matches!(
+                    check(infinite),
+                    Outcome::InvariantViolated { trace, .. } if trace.len() == 2
+                ),
+                "{infinite} (optimize={optimize})"
+            );
+        }
+
+        // Unknown / unprovable / non-set shapes MUST be refused, never reported as finite.
+        for refused in [
+            r"Nat \ Int",
+            r"Nat \cap Int",
+            r"{n \in Nat : n > 0}",
+            r"{n + 1 : n \in Nat}",
+            r"[Nat -> {1, 2}]",
+            r"[Nat -> {1}]",
+            r"F \X h",
+            r"F \cup h",
+            r"{} \X h",
+            "DOMAIN F",
+            "DOMAIN InfFn",
+        ] {
+            let m = migrate(refused);
+            assert!(
+                !m.typecheck_errors.is_empty(),
+                "{refused} (optimize={optimize}) should be refused:\n{}",
+                m.code
+            );
+        }
+
+        // Demanded errors inside filter/map bodies must remain errors.
+        for err in [r"{y \in {0} : 1 \div y = 1}", r"{1 \div y : y \in {0}}"] {
+            assert!(matches!(check(err), Outcome::Error { .. }), "{err} (optimize={optimize})");
+        }
+    }
+
+    // bcastByz pattern: ASSUME IsFiniteSet(ByzMsgs) with ByzMsgs == Faulty \X M.
+    let bcast = r#"
+---- MODULE BcastShape ----
+EXTENDS Integers, FiniteSets
+CONSTANTS N, F
+Corr == 1..(N - F)
+Faulty == (N - F + 1)..N
+M == {"ECHO"}
+ByzMsgs == Faulty \X M
+ASSUME IsFiniteSet(Corr) /\ IsFiniteSet(Faulty) /\ IsFiniteSet(ByzMsgs)
+VARIABLE rcvd
+Init == rcvd = {}
+Next == \E m \in ByzMsgs : rcvd' = rcvd \cup {m}
+====
+"#;
+    let bcast_cfg = "CONSTANT N = 3\nCONSTANT F = 1\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [false, true] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let m = migrate_str(bcast, Some(bcast_cfg), &options).unwrap();
+        assert!(
+            m.typecheck_errors.is_empty(),
+            "bcastByz shape (optimize={optimize}): {:?}\n{}",
+            m.typecheck_errors,
+            m.code
+        );
+        let report = check_migrated("bcast_shape.spock", &m.code);
+        assert_eq!(report.outcome, Outcome::Ok, "bcastByz shape (optimize={optimize})");
+        assert_eq!(report.distinct, 2, "bcastByz shape (optimize={optimize})");
+    }
+}

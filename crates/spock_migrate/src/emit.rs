@@ -951,7 +951,6 @@ impl<'a> Emitter<'a> {
         for f in &self.spec.fairness {
             let mut ids = HashSet::new();
             free_idents(&f.action, &mut ids);
-            free_idents(&f.vars, &mut ids);
             for b in &f.binders {
                 free_idents(&b.domain, &mut ids);
             }
@@ -9271,6 +9270,280 @@ impl<'a> Emitter<'a> {
         format!("{{ let {name} = {logged}; {ret} }}")
     }
 
+    /// True only when `set` is structurally guaranteed finite in every state
+    /// and contains no symbolic infinite sub-sets (so `emit_set_value` can
+    /// materialize it when needed, e.g. for `SetFilter`, `SetMap`, or `Empty`).
+    fn definitely_finite(&self, set: &Expr, scope: &Scope, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match &set.kind {
+            ExprKind::NatSet | ExprKind::IntSet | ExprKind::StrSet => {
+                let name = match set.kind {
+                    ExprKind::NatSet => "Nat",
+                    ExprKind::IntSet => "Int",
+                    _ => "STRING",
+                };
+                let Some(binding) = self.cfg.constants.iter().find(|c| c.name == name) else {
+                    return false;
+                };
+                match &binding.kind {
+                    crate::cfg::AssignKind::Value(crate::cfg::CfgVal::Set(_)) => true,
+                    crate::cfg::AssignKind::Override(target) => {
+                        self.defs.get(target.as_str()).is_some_and(|d| {
+                            d.params.is_empty() && self.definitely_finite(&d.body, scope, depth + 1)
+                        })
+                    }
+                    _ => false,
+                }
+            }
+            ExprKind::BoolSet | ExprKind::SetLit(_) | ExprKind::Infix(InfixOp::Range, _, _) => true,
+            ExprKind::Ident(name) if !scope.locals.contains_key(name) => {
+                if let Some(target) = self.env.cfg_overrides.get(name) {
+                    if matches!(target.as_str(), "Nat" | "Int" | "STRING") {
+                        let kind = match target.as_str() {
+                            "Nat" => ExprKind::NatSet,
+                            "Int" => ExprKind::IntSet,
+                            _ => ExprKind::StrSet,
+                        };
+                        return self.definitely_finite(
+                            &Expr::new(kind, set.span),
+                            scope,
+                            depth + 1,
+                        );
+                    }
+                    return self.defs.get(target.as_str()).is_some_and(|d| {
+                        d.params.is_empty() && self.definitely_finite(&d.body, scope, depth + 1)
+                    });
+                }
+                if let Some(def) = self.defs.get(name.as_str()) {
+                    return def.params.is_empty()
+                        && self.definitely_finite(&def.body, scope, depth + 1);
+                }
+                matches!(self.guess_expr_ty(set, scope), Some(Ty::Set(_)))
+            }
+            ExprKind::Ident(_) => matches!(self.guess_expr_ty(set, scope), Some(Ty::Set(_))),
+            ExprKind::Prefix(PrefixOp::Powerset, inner) => {
+                self.definitely_finite(inner, scope, depth + 1)
+            }
+            ExprKind::Prefix(PrefixOp::Domain, inner) => {
+                self.has_finite_domain(inner, scope, depth + 1)
+            }
+            ExprKind::Infix(
+                InfixOp::CartProd | InfixOp::Cup | InfixOp::Cap | InfixOp::SetMinus,
+                a,
+                b,
+            ) => {
+                self.definitely_finite(a, scope, depth + 1)
+                    && self.definitely_finite(b, scope, depth + 1)
+            }
+            ExprKind::SetFilter { bound, .. } => {
+                self.definitely_finite(&bound.domain, scope, depth + 1)
+            }
+            ExprKind::SetMap { bounds, .. } => {
+                !bounds.is_empty()
+                    && !bounds_have_dependent_domain(bounds)
+                    && bounds.iter().all(|b| self.definitely_finite(&b.domain, scope, depth + 1))
+            }
+            ExprKind::FuncSet { domain, codomain } => {
+                self.definitely_finite(domain, scope, depth + 1)
+                    && self.definitely_finite(codomain, scope, depth + 1)
+            }
+            ExprKind::RecordSet(fields) => {
+                fields.iter().all(|(_, dom)| self.definitely_finite(dom, scope, depth + 1))
+            }
+            ExprKind::If { then_br, else_br, .. } => {
+                self.definitely_finite(then_br, scope, depth + 1)
+                    && self.definitely_finite(else_br, scope, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// True only when `func` is a function/sequence/tuple/record whose `DOMAIN`
+    /// is structurally guaranteed finite and lowerable by `emit_set_value`.
+    fn has_finite_domain(&self, func: &Expr, scope: &Scope, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match &func.kind {
+            ExprKind::Ident(name) if !scope.locals.contains_key(name) => {
+                if let Some(target) = self.env.cfg_overrides.get(name) {
+                    return self.defs.get(target.as_str()).is_some_and(|d| {
+                        d.params.is_empty() && self.has_finite_domain(&d.body, scope, depth + 1)
+                    });
+                }
+                if let Some(def) = self.defs.get(name.as_str()) {
+                    return def.params.is_empty()
+                        && self.has_finite_domain(&def.body, scope, depth + 1);
+                }
+                matches!(
+                    self.domain_operand_ty(func, scope),
+                    Some(Ty::Map(_, _) | Ty::Seq(_) | Ty::Tuple(_) | Ty::Struct(_))
+                )
+            }
+            ExprKind::FuncLit { bounds, .. } => {
+                !bounds.is_empty()
+                    && !bounds_have_dependent_domain(bounds)
+                    && bounds.iter().all(|b| self.definitely_finite(&b.domain, scope, depth + 1))
+            }
+            ExprKind::RecordLit(_) => {
+                matches!(self.domain_operand_ty(func, scope), Some(Ty::Struct(_)))
+            }
+            ExprKind::TupleLit(_) => {
+                matches!(self.domain_operand_ty(func, scope), Some(Ty::Seq(_) | Ty::Tuple(_)))
+            }
+            ExprKind::Infix(InfixOp::MapTo, _, _) => true,
+            ExprKind::Infix(InfixOp::FuncOverride, a, b) => {
+                self.has_finite_domain(a, scope, depth + 1)
+                    && self.has_finite_domain(b, scope, depth + 1)
+            }
+            ExprKind::Infix(InfixOp::Concat, _, _) => {
+                matches!(self.domain_operand_ty(func, scope), Some(Ty::Seq(_)))
+            }
+            ExprKind::Except { base, .. } => self.has_finite_domain(base, scope, depth + 1),
+            ExprKind::If { then_br, else_br, .. } => {
+                self.has_finite_domain(then_br, scope, depth + 1)
+                    && self.has_finite_domain(else_br, scope, depth + 1)
+            }
+            ExprKind::Ident(_)
+            | ExprKind::FuncApply { .. }
+            | ExprKind::FieldAccess(..)
+            | ExprKind::Apply { .. } => matches!(
+                self.domain_operand_ty(func, scope),
+                Some(Ty::Map(_, _) | Ty::Seq(_) | Ty::Tuple(_) | Ty::Struct(_))
+            ),
+            _ => false,
+        }
+    }
+
+    /// Finiteness or emptiness of a Cartesian product `f_1 \X ... \X f_k` (and
+    /// record sets / multi-bound function domains), without materializing it.
+    fn emit_product_test(
+        &mut self,
+        factors: &[&Expr],
+        scope: &Scope,
+        test: SetTest,
+        depth: usize,
+    ) -> Option<String> {
+        if factors.is_empty() {
+            return Some(matches!(test, SetTest::Finite).to_string());
+        }
+        match test {
+            SetTest::Empty => {
+                let empties: Option<Vec<String>> = factors
+                    .iter()
+                    .map(|f| self.emit_set_test(f, scope, SetTest::Empty, depth + 1))
+                    .collect();
+                let empties = empties?;
+                Some(format!(
+                    "({})",
+                    empties.iter().map(|e| format!("({e})")).collect::<Vec<_>>().join(" || ")
+                ))
+            }
+            SetTest::Finite => {
+                if factors.iter().all(|f| self.definitely_finite(f, scope, depth + 1)) {
+                    let finites: Option<Vec<String>> = factors
+                        .iter()
+                        .map(|f| self.emit_set_test(f, scope, SetTest::Finite, depth + 1))
+                        .collect();
+                    let finites = finites?;
+                    return Some(format!(
+                        "({})",
+                        finites.iter().map(|f| format!("({f})")).collect::<Vec<_>>().join(" && ")
+                    ));
+                }
+                let finites: Option<Vec<String>> = factors
+                    .iter()
+                    .map(|f| self.emit_set_test(f, scope, SetTest::Finite, depth + 1))
+                    .collect();
+                let empties: Option<Vec<String>> = factors
+                    .iter()
+                    .map(|f| self.emit_set_test(f, scope, SetTest::Empty, depth + 1))
+                    .collect();
+                let (finites, empties) = (finites?, empties?);
+                let all_finite =
+                    finites.iter().map(|f| format!("({f})")).collect::<Vec<_>>().join(" && ");
+                let any_empty =
+                    empties.iter().map(|e| format!("({e})")).collect::<Vec<_>>().join(" || ");
+                Some(format!("(({all_finite}) || ({any_empty}))"))
+            }
+        }
+    }
+
+    /// Finiteness or emptiness of `DOMAIN func`.
+    fn emit_domain_test(
+        &mut self,
+        func: &Expr,
+        scope: &Scope,
+        test: SetTest,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 32 {
+            return None;
+        }
+        match &func.kind {
+            ExprKind::Ident(name) if !scope.locals.contains_key(name) => {
+                if let Some(target) = self.env.cfg_overrides.get(name).cloned() {
+                    let def = *self.defs.get(target.as_str())?;
+                    if !def.params.is_empty() {
+                        return None;
+                    }
+                    return self.emit_domain_test(&def.body, scope, test, depth + 1);
+                }
+                if let Some(&def) = self.defs.get(name.as_str()) {
+                    if !def.params.is_empty() {
+                        return None;
+                    }
+                    return self.emit_domain_test(&def.body, scope, test, depth + 1);
+                }
+            }
+            ExprKind::FuncLit { bounds, .. } => {
+                if bounds.is_empty() || bounds_have_dependent_domain(bounds) {
+                    return None;
+                }
+                let mut factors = Vec::new();
+                for b in bounds {
+                    for _ in &b.pats {
+                        factors.push(&b.domain);
+                    }
+                }
+                if factors.is_empty() {
+                    return None;
+                }
+                if factors.len() == 1 {
+                    return self.emit_set_test(factors[0], scope, test, depth + 1);
+                }
+                return self.emit_product_test(&factors, scope, test, depth + 1);
+            }
+            ExprKind::Infix(InfixOp::FuncOverride, a, b) => {
+                let ta = self.emit_domain_test(a, scope, test, depth + 1)?;
+                let tb = self.emit_domain_test(b, scope, test, depth + 1)?;
+                return Some(format!("(({ta}) && ({tb}))"));
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                let condition = self.emit_expr(cond, scope, Some(&Ty::Bool));
+                let yes = self.emit_domain_test(then_br, scope, test, depth + 1)?;
+                let no = self.emit_domain_test(else_br, scope, test, depth + 1)?;
+                return Some(format!("(if {condition} {{ {yes} }} else {{ {no} }})"));
+            }
+            ExprKind::Except { base, .. } if !self.has_finite_domain(base, scope, depth + 1) => {
+                return self.emit_domain_test(base, scope, test, depth + 1);
+            }
+            _ => {}
+        }
+        if !self.has_finite_domain(func, scope, depth + 1) {
+            return None;
+        }
+        let dom_expr =
+            Expr::new(ExprKind::Prefix(PrefixOp::Domain, Box::new(func.clone())), func.span);
+        let value = self.emit_set_value(&dom_expr, scope);
+        Some(match test {
+            SetTest::Finite => format!("(({value}).len() >= 0)"),
+            SetTest::Empty => format!("({value}).is_empty()"),
+        })
+    }
+
     /// Decide finiteness before materializing TLA+'s symbolic sets. The
     /// one extra question needed for Seq(S) is whether S is empty.
     fn emit_set_test(
@@ -9300,32 +9573,191 @@ impl<'a> Emitter<'a> {
                     }
                     crate::cfg::AssignKind::Override(target) => {
                         let def = *self.defs.get(target.as_str())?;
+                        if !def.params.is_empty() {
+                            return None;
+                        }
                         self.emit_set_test(&def.body, scope, test, depth + 1)
                     }
                     _ => None,
                 }
             }
-            ExprKind::Prefix(PrefixOp::Powerset, inner) if finite => {
-                self.emit_set_test(inner, scope, test, depth + 1)
+            ExprKind::Prefix(PrefixOp::Powerset, inner) => match test {
+                SetTest::Finite => self.emit_set_test(inner, scope, SetTest::Finite, depth + 1),
+                // SUBSET S always contains {}. Evaluate inner to preserve demanded errors
+                // and reject non-sets or unknown domains.
+                SetTest::Empty => {
+                    let e = self.emit_set_test(inner, scope, SetTest::Empty, depth + 1)?;
+                    Some(format!("(({e}) && false)"))
+                }
+            },
+            ExprKind::Prefix(PrefixOp::Domain, inner) => {
+                self.emit_domain_test(inner, scope, test, depth + 1)
             }
-            ExprKind::Ident(name)
-                if !scope.locals.contains_key(name) && self.defs.contains_key(name.as_str()) =>
-            {
-                let def = self.defs[name.as_str()];
-                self.emit_set_test(&def.body, scope, test, depth + 1)
+            ExprKind::Ident(name) if !scope.locals.contains_key(name) => {
+                if let Some(target) = self.env.cfg_overrides.get(name).cloned() {
+                    if matches!(target.as_str(), "Nat" | "Int" | "STRING") {
+                        let kind = match target.as_str() {
+                            "Nat" => ExprKind::NatSet,
+                            "Int" => ExprKind::IntSet,
+                            _ => ExprKind::StrSet,
+                        };
+                        return self.emit_set_test(
+                            &Expr::new(kind, set.span),
+                            scope,
+                            test,
+                            depth + 1,
+                        );
+                    }
+                    let def = *self.defs.get(target.as_str())?;
+                    if !def.params.is_empty() {
+                        return None;
+                    }
+                    return self.emit_set_test(&def.body, scope, test, depth + 1);
+                }
+                if let Some(&def) = self.defs.get(name.as_str()) {
+                    if !def.params.is_empty() {
+                        return None;
+                    }
+                    return self.emit_set_test(&def.body, scope, test, depth + 1);
+                }
+                // TLC can keep a function unevaluated. IsFiniteSet then raises
+                // an error even when the materialized map would have a length.
+                if !matches!(self.guess_expr_ty(set, scope), Some(Ty::Set(_))) {
+                    return None;
+                }
+                let value = self.emit_set_value(set, scope);
+                Some(match test {
+                    SetTest::Finite => format!("(({value}).len() >= 0)"),
+                    SetTest::Empty => format!("({value}).is_empty()"),
+                })
             }
             ExprKind::Apply { callee, args }
                 if matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq") && args.len() == 1 =>
             {
                 // Seq({}) contains only the empty sequence. With any
                 // element there is a sequence of every length.
-                if self.env.cfg_overrides.contains_key("Seq")
-                    || self.defs.contains_key("Seq")
-                    || !finite
+                if self.env.cfg_overrides.contains_key("Seq") || self.defs.contains_key("Seq") {
+                    return None;
+                }
+                match test {
+                    SetTest::Finite => {
+                        self.emit_set_test(&args[0], scope, SetTest::Empty, depth + 1)
+                    }
+                    // Seq(S) always contains <<>>.
+                    SetTest::Empty => {
+                        let e = self.emit_set_test(&args[0], scope, SetTest::Empty, depth + 1)?;
+                        Some(format!("(({e}) && false)"))
+                    }
+                }
+            }
+            ExprKind::Infix(InfixOp::CartProd, a, b) => {
+                let mut factors = Vec::new();
+                flatten_cart_prod(a, &mut factors);
+                flatten_cart_prod(b, &mut factors);
+                self.emit_product_test(&factors, scope, test, depth + 1)
+            }
+            ExprKind::Infix(InfixOp::Cup, a, b) => {
+                let ta = self.emit_set_test(a, scope, test, depth + 1)?;
+                let tb = self.emit_set_test(b, scope, test, depth + 1)?;
+                Some(format!("(({ta}) && ({tb}))"))
+            }
+            ExprKind::Infix(InfixOp::Cap, a, b) => {
+                let a_fin = self.definitely_finite(a, scope, depth + 1);
+                let b_fin = self.definitely_finite(b, scope, depth + 1);
+                match test {
+                    SetTest::Finite if a_fin && b_fin => {
+                        let fa = self.emit_set_test(a, scope, SetTest::Finite, depth + 1)?;
+                        let fb = self.emit_set_test(b, scope, SetTest::Finite, depth + 1)?;
+                        Some(format!("(({fa}) && ({fb}))"))
+                    }
+                    SetTest::Finite if a_fin || b_fin => {
+                        let fa = self.emit_set_test(a, scope, SetTest::Finite, depth + 1)?;
+                        let fb = self.emit_set_test(b, scope, SetTest::Finite, depth + 1)?;
+                        Some(format!("(({fa}) || ({fb}))"))
+                    }
+                    SetTest::Empty if a_fin && b_fin => {
+                        let value = self.emit_set_value(set, scope);
+                        Some(format!("({value}).is_empty()"))
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::Infix(InfixOp::SetMinus, a, b) => {
+                let a_fin = self.definitely_finite(a, scope, depth + 1);
+                let b_fin = self.definitely_finite(b, scope, depth + 1);
+                match test {
+                    SetTest::Finite if a_fin && b_fin => {
+                        let fa = self.emit_set_test(a, scope, SetTest::Finite, depth + 1)?;
+                        let fb = self.emit_set_test(b, scope, SetTest::Finite, depth + 1)?;
+                        Some(format!("(({fa}) && ({fb}))"))
+                    }
+                    SetTest::Finite if a_fin => {
+                        let fa = self.emit_set_test(a, scope, SetTest::Finite, depth + 1)?;
+                        let fb = self.emit_set_test(b, scope, SetTest::Finite, depth + 1)?;
+                        Some(format!("(({fa}) && (({fb}) || true))"))
+                    }
+                    SetTest::Finite if b_fin => {
+                        let fa = self.emit_set_test(a, scope, SetTest::Finite, depth + 1)?;
+                        let fb = self.emit_set_test(b, scope, SetTest::Finite, depth + 1)?;
+                        Some(format!("(({fa}) && ({fb}))"))
+                    }
+                    SetTest::Empty if a_fin && b_fin => {
+                        let value = self.emit_set_value(set, scope);
+                        Some(format!("({value}).is_empty()"))
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::SetFilter { bound, .. } => {
+                if !self.definitely_finite(&bound.domain, scope, depth + 1) {
+                    return None;
+                }
+                let value = self.emit_set_value(set, scope);
+                Some(match test {
+                    SetTest::Finite => format!("(({value}).len() >= 0)"),
+                    SetTest::Empty => format!("({value}).is_empty()"),
+                })
+            }
+            ExprKind::SetMap { bounds, .. } => {
+                if bounds.is_empty()
+                    || bounds_have_dependent_domain(bounds)
+                    || !bounds.iter().all(|b| self.definitely_finite(&b.domain, scope, depth + 1))
                 {
                     return None;
                 }
-                self.emit_set_test(&args[0], scope, SetTest::Empty, depth + 1)
+                let value = self.emit_set_value(set, scope);
+                Some(match test {
+                    SetTest::Finite => format!("(({value}).len() >= 0)"),
+                    SetTest::Empty => format!("({value}).is_empty()"),
+                })
+            }
+            ExprKind::FuncSet { domain, codomain } => {
+                let d_fin = self.definitely_finite(domain, scope, depth + 1);
+                let c_fin = self.definitely_finite(codomain, scope, depth + 1);
+                match test {
+                    SetTest::Empty => {
+                        let ed = self.emit_set_test(domain, scope, SetTest::Empty, depth + 1)?;
+                        let ec = self.emit_set_test(codomain, scope, SetTest::Empty, depth + 1)?;
+                        Some(format!("(!({ed}) && ({ec}))"))
+                    }
+                    SetTest::Finite if d_fin && c_fin => {
+                        let fd = self.emit_set_test(domain, scope, SetTest::Finite, depth + 1)?;
+                        let fc = self.emit_set_test(codomain, scope, SetTest::Finite, depth + 1)?;
+                        Some(format!("(({fd}) && ({fc}))"))
+                    }
+                    SetTest::Finite if d_fin => {
+                        let fd = self.emit_set_test(domain, scope, SetTest::Finite, depth + 1)?;
+                        let ed = self.emit_set_test(domain, scope, SetTest::Empty, depth + 1)?;
+                        let fc = self.emit_set_test(codomain, scope, SetTest::Finite, depth + 1)?;
+                        let ec = self.emit_set_test(codomain, scope, SetTest::Empty, depth + 1)?;
+                        Some(format!("((({fd}) && ({fc})) || ({ed}) || ({ec}))"))
+                    }
+                    SetTest::Finite => None,
+                }
+            }
+            ExprKind::RecordSet(fields) => {
+                let factors: Vec<&Expr> = fields.iter().map(|(_, dom)| dom).collect();
+                self.emit_product_test(&factors, scope, test, depth + 1)
             }
             ExprKind::If { cond, then_br, else_br } => {
                 let condition = self.emit_expr(cond, scope, Some(&Ty::Bool));
@@ -12310,6 +12742,25 @@ fn flatten_cart_prod<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     } else {
         out.push(expr);
     }
+}
+
+fn bounds_have_dependent_domain(bounds: &[QuantBound]) -> bool {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for b in bounds {
+        if !seen.is_empty() {
+            let mut ids = HashSet::new();
+            free_idents(&b.domain, &mut ids);
+            if ids.iter().any(|id| seen.contains(id.as_str())) {
+                return true;
+            }
+        }
+        for pat in &b.pats {
+            for name in pat.names() {
+                seen.insert(name);
+            }
+        }
+    }
+    false
 }
 
 fn collect_referenced_ops(expr: &Expr, defs: &HashMap<String, &OpDef>, out: &mut HashSet<String>) {
