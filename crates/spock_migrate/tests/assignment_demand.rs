@@ -71,3 +71,19 @@ fn only_generated_successors_must_assign_every_variable() {
         evaluate(INIT, next, false);
     }
 }
+
+#[test]
+fn binding_order_in_init_and_next_is_observable() {
+    evaluate(r"x = y /\ y = 1", r"UNCHANGED vars", true);
+    evaluate(r"y = 1 /\ x = y", r"UNCHANGED vars", false);
+    evaluate(INIT, r"x' = y' /\ y' = 1", true);
+    evaluate(INIT, r"y' = 1 /\ x' = y'", false);
+    evaluate(INIT, r"UNCHANGED y /\ x' = y'", false);
+    evaluate(INIT, r"x = 1 /\ x' = y' /\ y' = 1", false);
+}
+
+#[test]
+fn init_guards_see_previous_bindings() {
+    evaluate(r"x = 0 /\ ENABLED (x' = x) /\ y = 0", r"UNCHANGED vars", false);
+    evaluate(r"x \in {0,1} /\ x = 1 /\ y = x", r"IF x = 0 THEN x' = 42 ELSE UNCHANGED vars", false);
+}

@@ -3582,6 +3582,17 @@ impl<'a> Emitter<'a> {
         out.push_str("    }\n\n");
     }
 
+    fn unbound_read(name: &str, span: Span) -> Expr {
+        Expr::new(
+            ExprKind::Choose {
+                pat: BoundPat::Ident(format!("_unbound_{name}")),
+                domain: Some(Box::new(Expr::new(ExprKind::BoolSet, span))),
+                body: Box::new(Expr::new(ExprKind::Bool(false), span)),
+            },
+            span,
+        )
+    }
+
     fn emit_init_owned(&mut self, expr: &Expr, outer_scope: &Scope) -> String {
         let mut scope = outer_scope.clone();
         let mut any_wrappers: Vec<String> = Vec::new();
@@ -3643,12 +3654,29 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        // TLC binds variables as conjuncts are encountered. A direct read of an
+        // unbound variable is an evaluation error, even if a later conjunct
+        // would supply it. Keep the failure behind preceding guards.
         for c in flat_conjs {
             match &c.kind {
                 ExprKind::Infix(InfixOp::Eq, lhs, rhs) => {
                     if let ExprKind::Ident(v) = &lhs.kind
                         && self.var_set.contains(v.as_str())
                     {
+                        let bound = |name: &str| {
+                            assigns.contains_key(name) || choices.iter().any(|(cv, _)| cv == name)
+                        };
+                        if let ExprKind::Ident(name) = &rhs.kind
+                            && self.var_set.contains(name.as_str())
+                            && !bound(name)
+                            && !scope.locals.contains_key(name)
+                        {
+                            guards.push(Self::unbound_read(name, rhs.span));
+                        }
+                        if bound(v) {
+                            guards.push(c);
+                            continue;
+                        }
                         assigns.insert(v.clone(), (**rhs).clone());
                         continue;
                     }
@@ -3658,6 +3686,10 @@ impl<'a> Emitter<'a> {
                     if let ExprKind::Ident(v) = &lhs.kind
                         && self.var_set.contains(v.as_str())
                     {
+                        if assigns.contains_key(v) || choices.iter().any(|(cv, _)| cv == v) {
+                            guards.push(c);
+                            continue;
+                        }
                         if let ExprKind::SetLit(items) = &rhs.kind
                             && items.len() == 1
                         {
@@ -3679,8 +3711,6 @@ impl<'a> Emitter<'a> {
                                 rhs.span,
                             );
                             assigns.insert(v.clone(), fl);
-                        } else if choices.iter().any(|(cv, _)| cv == v) {
-                            guards.push(c);
                         } else {
                             choices.push((v.clone(), (**rhs).clone()));
                         }
@@ -3786,7 +3816,7 @@ impl<'a> Emitter<'a> {
         // referenced by `f = [index \in 0..(2*n) |-> Nil]` in LeastCircularSubstring!) after
         // `choices` are bound so dependent `State { ... }` fields see `n` in scope!
         let mut assign_rhs_refs: HashSet<String> = HashSet::new();
-        for rhs in assigns.values() {
+        for rhs in assigns.values().chain(&guards) {
             free_idents(rhs, &mut assign_rhs_refs);
         }
         // Transitively expand helper defs (e.g. `ChooseFreeNode` -> `IsFree` -> `isLeaf`, `keysOf` in btree)
@@ -5002,6 +5032,15 @@ impl<'a> Emitter<'a> {
                         && let ExprKind::Ident(v) = &var_e.kind
                         && self.var_set.contains(v.as_str())
                     {
+                        if let ExprKind::Postfix(PostfixOp::Prime, read) = &rhs.kind
+                            && let ExprKind::Ident(name) = &read.kind
+                            && self.var_set.contains(name.as_str())
+                            && !unchanged.contains(name)
+                            && !scope.primed_locals.contains_key(name)
+                            && !primed_assigns.iter().chain(&primed_choices).any(|(v, _)| v == name)
+                        {
+                            guards.push(Self::unbound_read(name, rhs.span));
+                        }
                         // Identity elision: `turn' = turn` -> UNCHANGED!
                         if self.opts.optimize && matches!(&rhs.kind, ExprKind::Ident(rv) if rv == v)
                         {
