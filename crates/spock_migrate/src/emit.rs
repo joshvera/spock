@@ -18,6 +18,10 @@ use crate::infer::{
     try_range_type,
 };
 
+// As for value CASE, demand an impossible choice only on the no-match path.
+// A false requirement would silently disable the step instead of raising an error.
+const NO_CASE_MATCH: &str = " else { require (choose _case_none: Bool { false }); self }";
+
 #[derive(Clone, Debug)]
 pub struct EmitOptions {
     /// Model name to emit in `model <name> { .. }`.
@@ -4906,7 +4910,7 @@ impl<'a> Emitter<'a> {
                 let os = self.emit_action_expr(o, scope);
                 out.push_str(&format!(" else {{ {os} }}"));
             } else {
-                out.push_str(" else { require false; self }");
+                out.push_str(NO_CASE_MATCH);
             }
             return out;
         }
@@ -5347,8 +5351,8 @@ impl<'a> Emitter<'a> {
             return stmts.join("\n        ");
         }
 
-        // If one of the conjuncts is an action-carrying `CASE g1 -> Act1 [] g2 -> Act2`, emit pure
-        // guards first and push remaining conjuncts into each arm!
+        // Only guards preceding an action CASE can short-circuit its evaluation.
+        // Keep later guards in the arms so they cannot hide a missing OTHER.
         if let Some(case_idx) = flat.iter().position(|e| {
             matches!(&e.kind, ExprKind::Case { arms, other }
                 if arms.iter().any(|(_, a)| is_action_expr(a, self.env))
@@ -5358,8 +5362,8 @@ impl<'a> Emitter<'a> {
             let ExprKind::Case { arms, other } = case_e.kind else { unreachable!() };
             let mut hoisted = Vec::new();
             let mut rest = Vec::new();
-            for c in flat {
-                if !is_action_expr(&c, self.env) {
+            for (idx, c) in flat.into_iter().enumerate() {
+                if idx < case_idx && !is_action_expr(&c, self.env) {
                     hoisted.push(c);
                 } else {
                     rest.push(c);
@@ -5401,7 +5405,7 @@ impl<'a> Emitter<'a> {
                 let os = self.emit_action_expr(&comb, scope);
                 out.push_str(&format!(" else {{ {os} }}"));
             } else {
-                out.push_str(" else { require false; self }");
+                out.push_str(NO_CASE_MATCH);
             }
             stmts.push(out);
             return stmts.join("\n        ");
