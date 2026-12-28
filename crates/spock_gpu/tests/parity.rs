@@ -3718,3 +3718,45 @@ model m { init = State::init; next = State::next; invariants = [State::valid]; }
     eprintln!("constant tree lowered in {elapsed:?}");
     assert_parity("recursive constant calls", &load_src(src, "m"));
 }
+
+#[test]
+fn fairness_extracted_from_a_property_is_not_deferred() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { Self { x: 1 - self.x } }
+            fn progress() -> Temporal { eventually(fn(s: State) { s.x == 1 }) }
+            fn guarded() -> Temporal { weakly_fair(State::next) ==> State::progress() }
+        }
+        model declared {
+            init = State::init; next = State::next;
+            fairness = [weakly_fair(State::next)]; properties = [State::progress];
+        }
+        model extracted {
+            init = State::init; next = State::next;
+            properties = [State::guarded];
+        }
+    "#;
+    for (model, deferred) in [("declared", true), ("extracted", false)] {
+        let program = load_src(src, model);
+        spock_engine::seed_with(&program, &Options::default(), |seed| {
+            let spock_engine::RawSeedResult::Ready(raw) = seed else { panic!("no live plan") };
+            let packed = spock_gpu::lower::lower_with_total_maps_and_live(
+                raw.lowered_program(),
+                raw.consts(),
+                vec![false],
+                8,
+                3,
+                false,
+                raw.live_plan(),
+            )
+            .unwrap();
+            let live = packed.liveness.unwrap();
+            let [fair] = &live.parts[0].fair[..] else { panic!("expected one fairness clause") };
+            let mask = u32::from(deferred);
+            assert_eq!(live.deferred_states, mask << fair.enabled, "{model}");
+            assert_eq!(live.deferred_steps, mask << fair.taken, "{model}");
+        });
+    }
+}

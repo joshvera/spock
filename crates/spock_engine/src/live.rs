@@ -2468,6 +2468,9 @@ struct FairCycle {
 /// together with its decoded constant binder arguments (after the state/next parameters).
 #[derive(Clone, Debug)]
 pub struct LivePred {
+    /// Used by a property, even if extracted as fairness or simplified away.
+    /// Only predicates exclusive to model fairness can wait for candidate cycles.
+    pub formula: bool,
     pub f: FnId,
     pub args: Vec<crate::report::Value>,
     pub label: String,
@@ -2520,21 +2523,29 @@ pub struct LivePlan {
 impl Plan {
     /// Exports this liveness plan with decoded constant arguments for external backends.
     pub(crate) fn export(&self, program: &spock_ir::Program, store: &Store) -> LivePlan {
-        let decode_pred = |(pred, label): &(Pred, String), state_params: usize| -> LivePred {
-            let f = &program.fns[pred.f.index()];
-            let args = pred
-                .args
+        let decode_pred =
+            |(pred, label): &(Pred, String), state_params: usize, formula| -> LivePred {
+                let f = &program.fns[pred.f.index()];
+                let args = pred
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &w)| {
+                        let ty = f.locals[state_params + i].ty;
+                        crate::report::decode(program, store, w, ty)
+                    })
+                    .collect();
+                LivePred { formula, f: pred.f, args, label: label.clone() }
+            };
+        let decode = |preds: &[(Pred, String)], formula: &[u32], arity| {
+            preds
                 .iter()
                 .enumerate()
-                .map(|(i, &w)| {
-                    let ty = f.locals[state_params + i].ty;
-                    crate::report::decode(program, store, w, ty)
-                })
-                .collect();
-            LivePred { f: pred.f, args, label: label.clone() }
+                .map(|(i, p)| decode_pred(p, arity, formula.binary_search(&(i as u32)).is_ok()))
+                .collect()
         };
-        let states = self.states.iter().map(|p| decode_pred(p, 1)).collect();
-        let steps = self.steps.iter().map(|p| decode_pred(p, 2)).collect();
+        let states = decode(&self.states, &self.formula_states, 1);
+        let steps = decode(&self.steps, &self.formula_steps, 2);
         let parts = self
             .parts
             .iter()

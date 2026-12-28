@@ -56,7 +56,13 @@ fn accepting(
         depth: 1,
         generated: 1 + edges.len() as u64,
     };
-    let live = PackedLiveness { state_preds: vec![], step_preds: vec![], parts: vec![part] };
+    let live = PackedLiveness {
+        state_preds: vec![],
+        step_preds: vec![],
+        deferred_states: 0,
+        deferred_steps: 0,
+        parts: vec![part],
+    };
     match check_graph(ctx, module, &live, graph).unwrap() {
         Some(PackedOutcome::LivenessViolation { .. }) => true,
         None => false,

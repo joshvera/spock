@@ -472,6 +472,10 @@ pub struct PackedLiveness {
     pub state_preds: Vec<PExpr>,
     /// Lowered `fn(self, next) -> Bool` expressions for each step atom (len <= 32).
     pub step_preds: Vec<PExpr>,
+    /// Predicate masks exclusive to model fairness. Property predicates
+    /// (including extracted fairness) are always evaluated up front.
+    pub deferred_states: u32,
+    pub deferred_steps: u32,
     /// Negated GBA automata and fairness instances for every liveness part.
     pub parts: Vec<spock_engine::LivePart>,
 }
@@ -867,7 +871,23 @@ pub fn lower_with_total_maps_and_live(
                 &p.args,
             )?);
         }
-        Some(PackedLiveness { state_preds, step_preds, parts: plan.parts.clone() })
+        // Use planner provenance, not reachability from the final tableau.
+        // Extraction and simplification can remove a demanded formula atom.
+        let deferred = |preds: &[spock_engine::LivePred]| {
+            preds.iter().enumerate().fold(
+                0,
+                |bits, (i, p)| {
+                    if p.formula { bits } else { bits | (1u32 << i) }
+                },
+            )
+        };
+        Some(PackedLiveness {
+            state_preds,
+            step_preds,
+            deferred_states: deferred(&plan.states),
+            deferred_steps: deferred(&plan.steps),
+            parts: plan.parts.clone(),
+        })
     } else {
         None
     };
