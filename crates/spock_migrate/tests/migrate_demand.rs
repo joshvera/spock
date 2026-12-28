@@ -72,3 +72,59 @@ fn unused_choice_inside_case_is_not_evaluated() {
         .replace(r"CHOOSE n \in S : TRUE", r"CASE TRUE -> (CHOOSE n \in S : TRUE) [] OTHER -> 0");
     verify_source(&template, "0", "1..0", false);
 }
+
+fn check_assert_let(next_body: &str, expect_error: bool) {
+    let source = format!(
+        r#"---- MODULE AssertDemand ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == {next_body}
+====
+"#
+    );
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [true, false] {
+        let r = migrate_str(&source, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+            .unwrap();
+        assert!(
+            r.typecheck_errors.is_empty(),
+            "optimize={optimize}: {:?}\n{}",
+            r.typecheck_errors,
+            r.code
+        );
+        let p = spock_types::load("assert_demand.spock", &r.code, None).unwrap();
+        let report = check(
+            &p,
+            &Options { workers: 1, max_memory_bytes: Some(256 * 1024 * 1024), ..Options::exact() },
+        );
+        assert!(report.unchecked.is_empty());
+        if expect_error {
+            assert!(
+                matches!(report.outcome, Outcome::Error { .. }),
+                "optimize={optimize}: expected Error, got {:?}\n{}",
+                report.outcome,
+                r.code
+            );
+        } else {
+            assert_eq!(report.outcome, Outcome::Ok, "optimize={optimize}:\n{}", r.code);
+            assert_eq!(report.distinct, 2, "optimize={optimize}:\n{}", r.code);
+        }
+    }
+}
+
+#[test]
+fn unused_or_untaken_assert_in_action_let_is_not_evaluated() {
+    // Fails without the `Assert` arm in `expr_may_choose`.
+    check_assert_let(r#"LET a == Assert(FALSE, "m") IN x' = 1 /\ y' = y"#, false);
+    check_assert_let(
+        r#"LET a == Assert(FALSE, "m") IN IF y = 1 THEN a /\ x' = 1 /\ y' = y ELSE x' = 1 /\ y' = y"#,
+        false,
+    );
+}
+
+#[test]
+fn used_assert_in_action_let_still_errors() {
+    check_assert_let(r#"LET a == Assert(FALSE, "m") IN a /\ x' = 1 /\ y' = y"#, true);
+    check_assert_let(r#"LET a == Assert(FALSE, "m") IN a /\ x = 5 /\ x' = 1 /\ y' = y"#, true);
+}
