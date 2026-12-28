@@ -24,7 +24,7 @@ use crate::{
     lower::PackedProgram,
     metal_rt::{
         GpuStats, StatusWords, compile_library_with_deadline, decode_fault, try_alloc_uninit,
-        try_alloc_zeroed, try_alloc_zeroed_gpu,
+        try_alloc_zeroed, try_alloc_zeroed_gpu, wait_cmd,
     },
     msl::{emit_msl_liveness, emit_msl_liveness_scc},
 };
@@ -165,8 +165,7 @@ fn grow_buffer_blit(
             let blit = cb.new_blit_command_encoder();
             blit.copy_from_buffer(old, 0, &next, 0, copy_bytes as u64);
             blit.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
     }
     Ok(next)
@@ -275,8 +274,7 @@ pub(crate) fn run_metal_liveness(
             blit.copy_from_buffer(dst, 0, &n_dst, 0, copy_bytes);
             blit.copy_from_buffer(bits, 0, &n_bits, 0, copy_bytes);
             blit.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
         Ok((n_src, n_dst, n_bits))
     };
@@ -312,8 +310,7 @@ pub(crate) fn run_metal_liveness(
             enc.set_bytes(2, mem::size_of::<LiveRecParams>() as u64, &rp as *const _ as *const _);
             dispatch_1d(enc, p_rehash, n_init);
             enc.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
     }
 
@@ -414,8 +411,7 @@ pub(crate) fn run_metal_liveness(
                 );
                 dispatch_1d(enc, p_expand, chunk_len);
                 enc.end_encoding();
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
             t_expand_ms += te.elapsed().as_secs_f64() * 1000.0;
 
@@ -429,14 +425,13 @@ pub(crate) fn run_metal_liveness(
                     0,
                 );
                 blit.end_encoding();
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)
             };
             if st.fault_kind == 11 {
                 // Direct-hit edge buffer overflow: clear partial claims, grow `edge_*`
                 // (preserving committed `0..edge_count`), and retry this chunk cleanly.
                 let tg = Instant::now();
-                clear_slot_claim();
+                clear_slot_claim()?;
                 let est_needed = edge_count
                     .saturating_add(st.next_count as usize)
                     .saturating_add(st.cand_count as usize)
@@ -462,7 +457,7 @@ pub(crate) fn run_metal_liveness(
             if st.fault_kind == 6 {
                 // Candidate buffer overflow: clear partial claims, then split chunk to stay
                 // SLC-resident (growing `cand_cap` only if a small chunk still overflows).
-                clear_slot_claim();
+                clear_slot_claim()?;
                 if chunk_len > 4_096 {
                     chunk_limit = chunk_len / 2;
                     max_out_deg = (max_out_deg * 2).min(256);
@@ -630,8 +625,7 @@ pub(crate) fn run_metal_liveness(
                             dispatch_1d(enc, p_resolve, cand_count);
                             enc.end_encoding();
                         }
-                        cb.commit();
-                        cb.wait_until_completed();
+                        wait_cmd(cb)?;
                     }
                     t_claim_ms += tc.elapsed().as_secs_f64() * 1000.0;
                 } else {
@@ -659,8 +653,7 @@ pub(crate) fn run_metal_liveness(
                             );
                             dispatch_1d(enc, p_claim, cand_count);
                             enc.end_encoding();
-                            cb.commit();
-                            cb.wait_until_completed();
+                            wait_cmd(cb)?;
                         }
                         t_claim_ms += tc.elapsed().as_secs_f64() * 1000.0;
                     }
@@ -717,8 +710,7 @@ pub(crate) fn run_metal_liveness(
                             );
                             dispatch_1d(enc, p_rehash, seen_count);
                             enc.end_encoding();
-                            cb.commit();
-                            cb.wait_until_completed();
+                            wait_cmd(cb)?;
                         }
                         t_rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
                         continue;
@@ -771,8 +763,7 @@ pub(crate) fn run_metal_liveness(
                             dispatch_1d(enc, p_resolve, cand_count);
                             enc.end_encoding();
                         }
-                        cb.commit();
-                        cb.wait_until_completed();
+                        wait_cmd(cb)?;
                     }
                     t_commit_ms += tcm.elapsed().as_secs_f64() * 1000.0;
                 }
@@ -831,8 +822,7 @@ pub(crate) fn run_metal_liveness(
             enc.set_bytes(3, mem::size_of::<LiveRecParams>() as u64, &erp as *const _ as *const _);
             dispatch_1d(enc, p_eval_states, seen_count);
             enc.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
     }
     let eval_st = unsafe { *(status_buf.contents() as *const StatusWords) };
@@ -905,8 +895,7 @@ pub(crate) fn run_metal_liveness(
             blit.fill_buffer(&active_buf, metal::NSRange::new(0, (n_verts * 4) as u64), 0);
             blit.fill_buffer(&label_buf, metal::NSRange::new(0, (n_verts * 4) as u64), 0);
             blit.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
         unsafe {
             let act = active_buf.contents() as *mut u32;
@@ -948,8 +937,7 @@ pub(crate) fn run_metal_liveness(
                 dispatch_1d(enc, p_reach_edges, e_hi - e_lo);
                 enc.end_encoding();
             }
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
         sp.n_active_edges = 0;
         sp.n_edges = edge_count as u32;
@@ -983,8 +971,7 @@ pub(crate) fn run_metal_liveness(
                         enc.end_encoding();
                     }
                 }
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
             let changed = unsafe { *(scc_ctrl_buf.contents() as *const u32).add(0) };
             if changed == 0 {
@@ -1041,8 +1028,7 @@ pub(crate) fn run_metal_liveness(
                     dispatch_1d(enc, p_trim_apply, n_verts);
                     enc.end_encoding();
                 }
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
             let (changed, active) = unsafe {
                 let c = scc_ctrl_buf.contents() as *const u32;
@@ -1080,8 +1066,7 @@ pub(crate) fn run_metal_liveness(
                 enc.set_bytes(8, sp_size, &sp as *const _ as *const _);
                 dispatch_1d(enc, p_compact_edges_init, edge_count);
                 enc.end_encoding();
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
             unsafe { *(scc_ctrl_buf.contents() as *const u32).add(3) as usize }
         } else {
@@ -1147,8 +1132,7 @@ pub(crate) fn run_metal_liveness(
                         }
                     }
                 }
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
 
             while unsafe { *(scc_ctrl_buf.contents() as *const u32).add(0) } != 0 {
@@ -1185,8 +1169,7 @@ pub(crate) fn run_metal_liveness(
                             enc.end_encoding();
                         }
                     }
-                    cb.commit();
-                    cb.wait_until_completed();
+                    wait_cmd(cb)?;
                 }
             }
 
@@ -1235,8 +1218,7 @@ pub(crate) fn run_metal_liveness(
                         }
                     }
                 }
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
 
             while unsafe { *(scc_ctrl_buf.contents() as *const u32).add(0) } != 0 {
@@ -1273,8 +1255,7 @@ pub(crate) fn run_metal_liveness(
                             enc.end_encoding();
                         }
                     }
-                    cb.commit();
-                    cb.wait_until_completed();
+                    wait_cmd(cb)?;
                 }
             }
 
@@ -1376,8 +1357,7 @@ pub(crate) fn run_metal_liveness(
                     dispatch_1d(enc, p_compact_edges, n_act_edges);
                     enc.end_encoding();
                 }
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
 
             let (any_active, found_violation, next_edges) = unsafe {

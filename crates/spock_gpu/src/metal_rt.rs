@@ -162,7 +162,7 @@ fn hash_state64_cpu(s: &[u32]) -> u64 {
     h
 }
 
-fn wait_cmd(cmd: &metal::CommandBufferRef) -> Result<(), String> {
+pub(crate) fn wait_cmd(cmd: &metal::CommandBufferRef) -> Result<(), String> {
     cmd.commit();
     cmd.wait_until_completed();
     if cmd.status() != MTLCommandBufferStatus::Completed {
