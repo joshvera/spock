@@ -151,3 +151,27 @@ Next == active' \in [{23, 42, 56} -> BOOLEAN]
     run(tla, "", 8, false);
     run(tla, "INVARIANT TypeOK\n", 0, true);
 }
+
+#[test]
+fn a_product_union_keeps_the_sentinel_and_checks_the_full_domain() {
+    let tla = r#"
+---- MODULE ProductIds ----
+EXTENDS Naturals
+CONSTANT Files
+VARIABLE reads
+Epochs == 1..2
+Ids == Epochs \X Files
+NoId == <<0, CHOOSE f \in Files: TRUE>>
+EmptyReads == [id |-> NoId]
+Init == reads = EmptyReads
+Next == \E i \in Ids: reads' = [id |-> i]
+TypeOK == reads \in [id: DOMAIN_IDS]
+====
+"#;
+    let cfg = "CONSTANT Files = {A,B}\nINVARIANT TypeOK\n";
+    for domain in [r"Ids \cup {NoId}", r"{NoId} \cup Ids"] {
+        let source = tla.replace("DOMAIN_IDS", domain);
+        run(&source, cfg, 5, false);
+        run(&source.replace("id |-> i]", "id |-> <<3, i[2]>>]"), cfg, 0, true);
+    }
+}

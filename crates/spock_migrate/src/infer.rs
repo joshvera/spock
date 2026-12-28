@@ -2447,7 +2447,15 @@ fn type_from_set_expr(
             if is_heterogeneous_pair(&lt, &rt) {
                 return find_or_create_sum_type(&lt, &rt, hint_name, env);
             }
-            solver.unify(&lt, &rt)
+            // Unification prefers a specific range over Int or an unresolved
+            // arm. In a product union such as (Epochs \X Files) \cup {NoId},
+            // that range need not contain the sentinel's epoch. Keep the
+            // exact membership check and widen numeric storage for the union.
+            let mut merged = solver.unify(&lt, &rt);
+            if lt != rt && matches!(merged, Ty::Tuple(_)) {
+                widen_inferred_numbers(&mut merged, &env.aliases);
+            }
+            merged
         }
         ExprKind::FuncSet { domain, codomain } => {
             let kt = type_from_set_expr(domain, &format!("{hint_name}_key"), defs, env, solver);
