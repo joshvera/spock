@@ -28,7 +28,7 @@ def run_one(case, root, opts, folder, reverse):
         if action == "check" and code is None:
             continue
         exe = opts.stla if action == "reference" else opts.spock
-        status, elapsed, log, generated = execute(case, root, exe, action, opts.seconds, code)
+        status, elapsed, log, generated = execute(case, root, exe, action, opts.seconds, code, workers=opts.workers)
         (folder / f"{action}.log").write_text(log)
         logs[action] = log
         result[action] = status
@@ -69,6 +69,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for flag in ("--spock", "--stla", "--output"):
         p.add_argument(flag, type=Path, required=True)
+    p.add_argument("--workers", type=int, default=1, help="same checker worker count for both tools")
     p.add_argument("--seconds", type=float, default=30)
     p.add_argument("--repeats", type=int, default=0, help="0 for audit, or at least 3 after one warm-up")
     p.add_argument("--sources", type=Path, help="local root for the projects without archived bytes")
@@ -77,7 +78,9 @@ def main():
     p.add_argument("--project", action="append", default=[])
     p.add_argument("--keys", type=Path, help="one case key per line")
     opts = p.parse_args()
-    if opts.repeats not in (0,) and opts.repeats < 3 or opts.seconds <= 0:
+    if opts.workers < 1:
+        p.error("expected a positive worker count")
+    if (opts.repeats != 0 and opts.repeats < 3) or opts.seconds <= 0:
         p.error("expected 0 or >=3 repetitions and a positive timeout")
     opts.spock = opts.spock.resolve(strict=True)
     opts.stla = opts.stla.resolve(strict=True)
@@ -95,7 +98,7 @@ def main():
     (opts.output / "run.json").write_text(json.dumps(dict(
         spock=digest(opts.spock), stla=digest(opts.stla), corpus=digest(BASE / "models.json"),
         system=platform.platform(), cpus=sorted(os.sched_getaffinity(0)),
-        repeats=opts.repeats, seconds=opts.seconds, count=len(selected), workers=1,
+        repeats=opts.repeats, seconds=opts.seconds, count=len(selected), workers=opts.workers,
     ), indent=2))
     counts = collections.Counter()
     passed = 0

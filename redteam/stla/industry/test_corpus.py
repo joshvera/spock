@@ -1,10 +1,11 @@
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from corpus import cases, read_manifest, verify
 from run import summarize
-from runner import key, populate, relative
+from runner import execute, key, populate, relative
 
 
 class IndustryInputs(unittest.TestCase):
@@ -32,6 +33,16 @@ class IndustryInputs(unittest.TestCase):
                         files={"File.tla": "wrong", "File.cfg": "wrong"})
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 populate(case, root, root)
+
+    def test_both_checkers_get_the_same_budget(self):
+        model = dict(module="M.tla", config="M.cfg")
+        with patch("runner.populate"), patch("runner.invoke", return_value=(0, 5, "")) as call:
+            for action, flag in (("reference", "-workers"), ("check", "--workers")):
+                execute(model, Path("."), Path("/tool"), action, 30, "", workers=8)
+                args = call.call_args.args[1]
+                self.assertEqual(args[args.index(flag) + 1], "8")
+            with self.assertRaises(ValueError):
+                execute(model, Path("."), Path("/tool"), "check", 30, "", workers=0)
 
     def test_performance_gate(self):
         good = dict(eligible=True, distinct=5, generated=8, depth=2,

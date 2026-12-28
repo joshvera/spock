@@ -82,19 +82,21 @@ def populate(case, root, work):
         target.write_bytes(data)
 
 
-def execute(case, root, exe, stage, seconds, code=None, *, sandbox=True):
+def execute(case, root, exe, stage, seconds, code=None, *, sandbox=True, workers=1):
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers must be a positive integer")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         if stage == "check":
             (work / "probe.spock").write_text(code)
             args = ["check", "--json", "--no-cache", "--no-config", "--ignore-expect",
-                    "--exact", "--workers", "1", "probe.spock"]
+                    "--exact", "--workers", str(workers), "probe.spock"]
         else:
             populate(case, root, work)
             module = Path(case["module"]).name
             config = Path(case["config"]).name
             if stage == "reference":
-                args = ["-Xmx4096m", "-Xss16m", "tlc", "-workers", "1", "-seed", "1",
+                args = ["-Xmx4096m", "-Xss16m", "tlc", "-workers", str(workers), "-seed", "1",
                         "-fp", "1", "-noTE", "-config", config, module]
             elif stage == "migrate":
                 args = ["migrate", module, config, "--model", "probe", "-o", "probe.spock"]
