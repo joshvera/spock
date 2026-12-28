@@ -6890,7 +6890,7 @@ impl<'a> Emitter<'a> {
                         return self.emit_expr(&primed_inner, scope, expected);
                     }
                 }
-                format!("/* TODO: prime {} */ false", self.emit_expr(inner, scope, None))
+                self.unresolved_expr("cannot translate this primed expression".into())
             }
             ExprKind::Prefix(op, rhs) => match op {
                 PrefixOp::Not => {
@@ -7081,16 +7081,15 @@ impl<'a> Emitter<'a> {
                         _ => None,
                     }
                 };
-                let dom_str = domain
-                    .as_deref()
-                    .map(|d| {
-                        if exp_seq_dom.is_some() && matches!(d.kind, ExprKind::FuncSet { .. }) {
-                            self.emit_expr(d, scope, exp_seq_dom.as_ref())
-                        } else {
-                            self.emit_set_value(d, scope)
-                        }
-                    })
-                    .unwrap_or_else(|| "/* TODO: choose domain */ {}".into());
+                let Some(d) = domain.as_deref() else {
+                    return self.unresolved_expr("cannot evaluate unbounded CHOOSE".into());
+                };
+                let dom_str = if exp_seq_dom.is_some() && matches!(d.kind, ExprKind::FuncSet { .. })
+                {
+                    self.emit_expr(d, scope, exp_seq_dom.as_ref())
+                } else {
+                    self.emit_set_value(d, scope)
+                };
                 let p_str = if let Some(ref et) = elem_ty {
                     bind_pat_typed(pat, et, &mut inner)
                 } else {
