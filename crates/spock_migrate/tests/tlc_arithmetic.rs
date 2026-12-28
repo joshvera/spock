@@ -110,3 +110,51 @@ fn small_positive_literal_moduli_need_no_dynamic_domain_check() {
     assert_eq!(r.outcome, spock_engine::Outcome::Ok);
     assert_eq!(r.distinct, 2);
 }
+
+#[test]
+fn nat_differences_test_members_without_enumerating_nat() {
+    for predicate in [
+        r"x + 2 \in Nat \ {0,1}",
+        r"x \notin Nat \ {0,1}",
+        r"x \in Nat \ {}",
+        r"x - 2 \notin Nat",
+        r"x - 2 \notin Nat \ {0,2}",
+        r"x + 2 \in Nat \ {0,1,1,5}",
+        r"x \notin Nat \ {2,x}",
+        r"x + 1 \in Nat \ {x}",
+        r"x + 3 \in Nat \ (0..2)",
+    ] {
+        check_expr(predicate, false);
+    }
+}
+
+#[test]
+fn nat_differences_preserve_demanded_errors() {
+    for expr in [r"(1 \div x) \in Nat \ {0,1}", r"(x-2) \in Nat \ {1 \div x}"] {
+        check_expr(expr, true);
+        check_expr(&format!(r"x = 0 \/ ({expr}) \/ x = 1"), false);
+    }
+}
+
+#[test]
+fn nat_membership_respects_a_finite_cfg_override() {
+    let source = r#"---- MODULE Limited ----
+EXTENDS Integers
+VARIABLE x
+Limit == 0..2
+Init == x = 3
+Next == UNCHANGED x
+Inv == x \notin Nat /\ x \notin Nat \ {0,1} /\ 2 \in Nat \ {0,1}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Nat <- Limit\n";
+    for optimize in [false, true] {
+        let m = migrate_str(source, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+            .unwrap();
+        assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+        let p = spock_types::load("limited.spock", &m.code, None).unwrap();
+        let r = check(&p, &Options::exact());
+        assert_eq!(r.outcome, Outcome::Ok, "{}", m.code);
+        assert!(r.unchecked.is_empty());
+    }
+}

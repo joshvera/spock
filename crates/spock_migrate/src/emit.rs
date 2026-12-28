@@ -7726,19 +7726,35 @@ impl<'a> Emitter<'a> {
             let test = format!("{{ let {v} = {value}; {v} >= 0 || {v} < 0 }}");
             return if matches!(op, InfixOp::NotIn) { format!("!({test})") } else { test };
         }
-        if matches!(op, InfixOp::In) {
+        if matches!(op, InfixOp::In | InfixOp::NotIn)
+            && self.builtin_domain("Nat")
+            && !self.cfg.constants.iter().any(|c| c.name == "Nat")
+        {
+            let cmp = if matches!(op, InfixOp::In) { ">=" } else { "<" };
             if matches!(rhs.kind, ExprKind::NatSet) {
-                let l = self.emit_expr(lhs, scope, Some(&Ty::Int));
-                return format!("{l} >= 0");
+                let value = self.emit_expr(lhs, scope, Some(&Ty::Int));
+                return format!("{value} {cmp} 0");
             }
             if let ExprKind::Infix(InfixOp::SetMinus, base, sub) = &rhs.kind
                 && matches!(base.kind, ExprKind::NatSet)
-                && let ExprKind::SetLit(xs) = &sub.kind
-                && xs.len() == 1
-                && matches!(xs[0].kind, ExprKind::Int(0))
             {
-                let l = self.emit_expr(lhs, scope, Some(&Ty::Int));
-                return format!("{l} >= 1");
+                let value = self.emit_expr(lhs, scope, Some(&Ty::Int));
+                // Removing exactly the prefix 0, 1, ... only moves the lower bound.
+                if let ExprKind::SetLit(xs) = &sub.kind
+                    && xs
+                        .iter()
+                        .enumerate()
+                        .all(|(i, x)| matches!(x.kind, ExprKind::Int(n) if n == i as i64))
+                {
+                    return format!("{value} {cmp} {}", xs.len());
+                }
+                // Both operands are demanded even for a negative candidate.
+                let removed = self.emit_set_value(sub, scope);
+                let pair = fresh_local_name("_nat_diff", scope);
+                let check = format!(
+                    "({{ let {pair} = ({value}, {removed}); {pair}.0 >= 0 && !({pair}.0 in {pair}.1) }})"
+                );
+                return if matches!(op, InfixOp::NotIn) { format!("!{check}") } else { check };
             }
         }
 
