@@ -5,6 +5,7 @@
 //! can evaluate an `enabled_mask(state)` bitmask followed by a single shared `build_and_emit`
 //! path (avoiding GPU I-cache blowup across many action branches).
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use spock_ir::{
@@ -778,6 +779,7 @@ pub fn lower_with_total_maps_and_live(
         lower_calls: 0,
         nesting: 0,
         rec_stack: Vec::new(),
+        folded_calls: HashMap::new(),
     };
 
     // Lower `next` into flat ground actions.
@@ -1429,6 +1431,31 @@ fn rec_arg_sig(sym: &Sym) -> RecArgSig {
     }
 }
 
+/// Cache only completed pure calls with small, exact keys. In particular a
+/// runtime variable is never a key, even when its cycle signature matches.
+/// Both dimensions are bounded independently of the size of a user's model.
+const MAX_FOLDED_CALLS: usize = 4096;
+const MAX_FOLDED_ARGS: usize = 8;
+
+#[derive(PartialEq, Eq, Hash)]
+enum Scalar {
+    Bool(bool),
+    Int(i64),
+    Atom(spock_ir::TypeId, u32),
+    Char(char),
+}
+
+fn scalar(sym: &Sym) -> Option<Scalar> {
+    let Sym::Const(value) = sym else { return None };
+    match value {
+        Value::Bool(b) => Some(Scalar::Bool(*b)),
+        Value::Int(i) => Some(Scalar::Int(*i)),
+        Value::Atom(ty, i) => Some(Scalar::Atom(*ty, *i)),
+        Value::Char(c) => Some(Scalar::Char(*c)),
+        _ => None,
+    }
+}
+
 struct LowerCtx<'a> {
     program: &'a Program,
     consts: &'a [Value],
@@ -1444,6 +1471,8 @@ struct LowerCtx<'a> {
     nesting: usize,
     /// Active recursive calls' static-argument signatures for early cycle detection.
     rec_stack: Vec<(FnId, Vec<RecArgSig>)>,
+    /// One table per lowering, so model constants and definitions are fixed.
+    folded_calls: HashMap<(FnId, Vec<Scalar>), Value>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -3603,6 +3632,24 @@ impl<'a> LowerCtx<'a> {
                     )));
                 }
                 let (callee_env, bound, kept) = self.bind_args(args, f.locals.len(), env, depth)?;
+                // Always lower arguments first. A hit must never discard an
+                // evaluation error or reuse a binding to a caller's registers.
+                let key = if f.recursive
+                    && args.len() <= MAX_FOLDED_ARGS
+                    && bound.is_empty()
+                    && kept.is_empty()
+                {
+                    callee_env[..args.len()]
+                        .iter()
+                        .map(|binding| scalar(binding.as_deref()?))
+                        .collect::<Option<Vec<_>>>()
+                        .map(|args| (*fid, args))
+                } else {
+                    None
+                };
+                if let Some(value) = key.as_ref().and_then(|key| self.folded_calls.get(key)) {
+                    return Ok(Sym::Const(value.clone()));
+                }
                 let pushed_rec = if f.recursive {
                     let sig: Vec<RecArgSig> = callee_env
                         .iter()
@@ -3629,6 +3676,13 @@ impl<'a> LowerCtx<'a> {
                 let res = self.finish_args(out?, bound, &kept, expr.ty)?;
                 if f.recursive {
                     self.charge_sym_unroll(&res)?;
+                    if let Some(key) = key
+                        && self.folded_calls.len() < MAX_FOLDED_CALLS
+                        && let Sym::Const(value) = &res
+                        && scalar(&res).is_some()
+                    {
+                        self.folded_calls.insert(key, value.clone());
+                    }
                 }
                 Ok(res)
             }

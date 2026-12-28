@@ -151,6 +151,13 @@ Compiler & codegen highlights:
   capacities (`3 -> 7 -> 15 -> 31`) with canonical zero-padding.
 - Multi-word `WideSet` (`65..=512` elements) with sound per-chunk `possible` bitmasks,
   `{ m for m in S if static_pred(m) } -> S & mask` folding, and bitmask-collapsed quantifiers.
+- Constant calls and maps. Each lowering can reuse up to 4,096 completed pure recursive
+  calls with at most eight scalar constant arguments and a scalar constant result. The key
+  includes the function and all argument values. Arguments are always evaluated first.
+  Integer, Boolean, character and atom constants qualify. A runtime variable never does.
+  The compiler also folds chains of constant map writes and compares a runtime scalar
+  `contains_key` probe against the actual keys in a constant map of up to 64 entries.
+  A missing key differs from one holding `false`. Even an empty map evaluates its probe.
 - Bounded lowering (P1-V). A quantifier over a multi-word set of a linear domain lowers to one
   runtime loop over the words (`QuantBits` with `words`), in ascending order, under the same
   per-thread trip budget as `QuantRange`; it used to unroll one body per element, so nesting cost

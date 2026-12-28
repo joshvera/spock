@@ -3613,3 +3613,28 @@ fn automatic_symmetry_uses_the_cpu_orbit_table() {
     assert!(matches!(report.outcome, Outcome::Ok));
     assert_eq!(report.distinct, 5);
 }
+
+#[test]
+fn parity_repeated_recursive_constant_calls() {
+    // A naive tree exceeds the lowering visit budget even though each
+    // function takes only twelve distinct argument lists.
+    let src = r#"
+fn leaves(n: Int) -> Int {
+    if n == 0 { 1 } else { leaves(n - 1) + leaves(n - 1) + leaves(n - 1) }
+}
+fn twice(n: Int) -> Int {
+    if n == 0 { 2 } else { twice(n - 1) + twice(n - 1) + twice(n - 1) }
+}
+struct State { done: Bool }
+impl State {
+    action init() -> State { State { done: false } }
+    action next(self) -> State { State { done: leaves(11) == 177147 && twice(11) == 354294 } }
+    fn valid(self) -> Bool { !self.done || leaves(2) == 9 }
+}
+model m { init = State::init; next = State::next; invariants = [State::valid]; }
+"#;
+    let (elapsed, reason) = lower_only(src, "m");
+    assert!(reason.is_none(), "{reason:?}");
+    eprintln!("constant tree lowered in {elapsed:?}");
+    assert_parity("recursive constant calls", &load_src(src, "m"));
+}
