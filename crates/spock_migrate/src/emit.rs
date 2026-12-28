@@ -2012,8 +2012,10 @@ impl<'a> Emitter<'a> {
                 &inner_scope,
                 depth + 1,
             );
+            // Even when the element type guarantees membership, evaluating
+            // the sequence itself can fail (for example, an invalid index).
             return if check == "true" {
-                "true".into()
+                format!("({lhs_recv}.len() >= 0)")
             } else {
                 format!("(all {ev} in {lhs_recv}.elements() {{ {check} }})")
             };
@@ -8395,13 +8397,14 @@ impl<'a> Emitter<'a> {
                 );
                 return if matches!(op, InfixOp::NotIn) { format!("!({check})") } else { check };
             }
-            // Optimization (and avoids 2^N powerset blowup!):
-            // `x \in Seq(S)` -> `all _e in x.elements() { _e in S }` (when `Seq` is not overridden)!
+            // Typed sequences use recursive structural membership below. Enumerating
+            // the element domain fails for Seq(Nat) and records containing Nat.
             if let ExprKind::Apply { callee, args } = &rhs.kind
                 && args.len() == 1
                 && let ExprKind::Ident(sn) = &callee.kind
                 && sn == "Seq"
                 && !self.env.cfg_overrides.contains_key("Seq")
+                && !matches!(self.guess_expr_ty(lhs, scope), Some(Ty::Seq(_)))
             {
                 let l = self.emit_expr(lhs, scope, None);
                 let l_recv = wrap_recv(&l, lhs);
