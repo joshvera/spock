@@ -1007,3 +1007,117 @@ Inv == {inv}
     let tla = tla.replace("Workers ==", "Small == 0..20\nWorkers ==");
     assert_ends_as_tlc("Ballot <- Small", &tla, &bounded, Tlc::Invariant);
 }
+
+/// A model of two variables where \`A\` steps \`y\` and \`T\` flips \`x\`, with \`live\` as its property.
+fn fairness_model(a: &str, next: &str, live: &str) -> String {
+    format!(
+        "---- MODULE T ----\nEXTENDS Integers\nVARIABLES x, y\nvars == <<x, y>>\n\
+         Init == x = 0 /\\ y = 0\nA == {a}\nT == x' = 1 - x /\\ UNCHANGED y\n\
+         B(i) == y < i /\\ y' = i /\\ UNCHANGED x\nNext == {next}\n\
+         Abs == [][Next]_vars /\\ WF_x(A)\nSpec == Init /\\ [][Next]_vars\nLive == {live}\n====\n"
+    )
+}
+
+const LIVE_CFG: &str = "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+const CYCLE: &str = "y' = (y + 1) % 3 /\\ UNCHANGED x";
+
+#[test]
+fn fairness_in_a_property_counts_only_steps_that_change_its_subscript() {
+    let check = |name: &str, next: &str, live: &str, tlc: Tlc| {
+        assert_ends_as_tlc(name, &fairness_model(CYCLE, next, live), LIVE_CFG, tlc);
+    };
+    // No step of \`A\` changes \`x\`, so \`WF_x(A)\` says nothing.
+    let stutter = "A \\/ UNCHANGED vars";
+    check("WF_x(A)", stutter, "WF_x(A) => <>(y = 1)", Tlc::Liveness);
+    check("WF_x(Next)", "A", "WF_x(Next) => <>(y = 1)", Tlc::Liveness);
+    check("bare WF_x(A)", stutter, "WF_x(A)", Tlc::Ok(3));
+    check("in a definition", "A \\/ T", "Abs", Tlc::Ok(6));
+    check("WF_vars(A)", stutter, "WF_vars(A) => <>(y = 1)", Tlc::Ok(3));
+}
+
+#[test]
+fn fairness_in_a_property_is_enabled_only_where_its_action_can_be_taken() {
+    let check = |name: &str, a: &str, live: &str, tlc: Tlc| {
+        assert_ends_as_tlc(name, &fairness_model(a, "A \\/ T", live), LIVE_CFG, tlc);
+    };
+    // Past \`y = 2\` no step satisfies the condition on \`y'\`, so fairness asks for nothing.
+    let bounded = "y' = y + 1 /\\ y' < 3 /\\ UNCHANGED x";
+    check("primed condition", bounded, "SF_vars(A) => []<>(y = 1)", Tlc::Liveness);
+    let filtered = "y' \\in {w \\in {0, 1, 2} : w > y} /\\ x' = x";
+    check("empty choice", filtered, "WF_vars(A) => <>(y = 1)", Tlc::Liveness);
+}
+
+#[test]
+fn fairness_in_a_property_may_be_quantified() {
+    let check = |name: &str, next: &str, live: &str, tlc: Tlc| {
+        assert_ends_as_tlc(name, &fairness_model(CYCLE, next, live), LIVE_CFG, tlc);
+    };
+    let each = "\\A i \\in {1, 2} : (WF_x(B(i)) => <>(y = i))";
+    check("bound action", "A \\/ T \\/ B(1)", each, Tlc::Liveness);
+    let all = "(\\A i \\in {1, 2} : SF_vars(B(i))) => <>(y = 1)";
+    check("quantified fairness", "T \\/ B(1) \\/ B(2)", all, Tlc::Ok(6));
+}
+
+#[test]
+fn fairness_in_a_property_that_cannot_be_written_is_refused() {
+    let refused = |a: &str, next: &str, live: &str| {
+        let tla = fairness_model(a, next, live);
+        let result = migrate_str(&tla, Some(LIVE_CFG), &MigrateOptions::default()).unwrap();
+        assert!(!result.typecheck_errors.is_empty(), "{live}:\n{}", result.code);
+    };
+    // The subscript names what the property binds.
+    refused(CYCLE, "A \\/ T", "\\A i \\in {1, 2} : (WF_(<<x, i>>)(A) => <>(y = i))");
+    // \`A\` lets \`y\` be anything, and \`Next\` steps it both ways.
+    let next = "(A /\\ y' = y) \\/ (A /\\ y' = 1 - y)";
+    refused("x' = 1 - x", next, "WF_x(A) => <>(x = 1)");
+}
+
+#[test]
+fn record_built_in_place_is_tested_field_by_field() {
+    let model = r#"
+---- MODULE T ----
+EXTENDS Integers
+Workers == {"w1", "w2"}
+Mk(w) == [type |-> "a", o |-> w]
+Locks == [type : {"a"}, o : Workers]
+Msg == Locks \cup [type : {"b"}, n : {0, 1}]
+VARIABLE owner
+Init == owner = {init}
+Next == owner' = owner
+Inv == {inv}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let values = [
+        r#"[type |-> "a", o |-> owner]"#,
+        r#"[[type |-> "a", o |-> "w1"] EXCEPT !.o = owner]"#,
+        r#"Mk(owner)"#,
+        r#"(IF owner = "zz" THEN [type |-> "b", n |-> 0] ELSE [type |-> "a", o |-> owner])"#,
+        r#"(CASE owner = "zz" -> [type |-> "b", n |-> 0] [] OTHER -> Mk(owner))"#,
+        r#"(LET m == Mk(owner) IN m)"#,
+    ];
+    let sets = ["Msg", "Locks", r#"UNION {Locks, [type : {"b"}, n : {0, 1}]}"#];
+    for value in values {
+        for set in sets {
+            for (init, member) in [(r#""w1""#, true), (r#""none""#, false)] {
+                for (op, holds) in [(r"\in", member), (r"\notin", !member)] {
+                    let inv = format!("{value} {op} {set}");
+                    let tla = model.replace("{init}", init).replace("{inv}", &inv);
+                    let tlc = if holds { Tlc::Ok(1) } else { Tlc::Invariant };
+                    assert_ends_as_tlc(&format!("{inv} with {init}"), &tla, cfg, tlc);
+                }
+            }
+        }
+    }
+    // Field names must be the set's, and a set-valued field is a subset.
+    for (inv, holds) in [
+        (r#"[o |-> owner, n |-> 0] \in Locks"#, false),
+        (r#"[held |-> {owner}] \in [held : SUBSET Workers]"#, false),
+        (r#"[by |-> [o |-> owner]] \in [by : [o : Workers]]"#, false),
+        (r#"[o |-> owner] \in {m \in [o : {"none", "w1"}] : m.o \in Workers}"#, false),
+    ] {
+        let tla = model.replace("{init}", r#""none""#).replace("{inv}", inv);
+        let tlc = if holds { Tlc::Ok(1) } else { Tlc::Invariant };
+        assert_ends_as_tlc(inv, &tla, cfg, tlc);
+    }
+}

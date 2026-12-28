@@ -7,6 +7,7 @@ pub mod cfg;
 pub mod emit;
 pub mod export;
 pub mod infer;
+mod membership;
 pub mod parse;
 pub mod quint;
 
@@ -35,6 +36,7 @@ pub fn migrate_str(
     };
     validate_behavior(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
+    membership::expand_record_membership(&mut module, &cfg);
     Ok(infer_and_emit(&module, &cfg, opts))
 }
 
@@ -173,6 +175,7 @@ pub fn migrate_file(
 
     validate_behavior(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
+    membership::expand_record_membership(&mut merged, &cfg);
 
     let mut effective_opts = opts.clone();
     if effective_opts.source_name.is_none() {

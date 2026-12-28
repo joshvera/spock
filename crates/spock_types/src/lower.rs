@@ -7094,7 +7094,10 @@ impl<'a> Lowerer<'a> {
                     return err(e.span, "not a temporal formula");
                 };
                 let name = path.text();
-                self.positional(args)?;
+                // A fairness also takes `changes:`, and reads its own arguments.
+                if !matches!(name.as_str(), "weakly_fair" | "strongly_fair") {
+                    self.positional(args)?;
+                }
                 let arg = |this: &mut Self, b: &mut Body, i: usize| {
                     this.temporal_in(b, &args[i].value, state, depth, Around::Operator, changes)
                 };

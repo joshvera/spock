@@ -604,6 +604,12 @@ impl<'a> Emitter<'a> {
         for f in &self.spec.fairness {
             free_idents(&f.action, &mut next_reachable);
         }
+        // A property's fairness names its action as the model's does.
+        for name in self.compute_reachable_ops(&skip_ops) {
+            if let Some(&d) = self.defs.get(name.as_str()) {
+                fairness_action_names(&d.body, &mut next_reachable);
+            }
+        }
         nr_work.extend(next_reachable.iter().cloned());
         while let Some(cur) = nr_work.pop() {
             if let Some(&d) = self.defs.get(cur.as_str()) {
@@ -2443,36 +2449,24 @@ impl<'a> Emitter<'a> {
             ExprKind::Stutter { no_stutter, action, vars } => {
                 self.emit_step_temporal_arg_in(action, vars, *no_stutter, tscope)
             }
+            // The engine decides `ENABLED <<A>>_v` by running the action, so a fairness in a
+            // property is written as the model's own fairness is. Running it keeps what it leaves
+            // unsaid, where TLA+ lets that be anything, so it has to say what every variable is.
             ExprKind::Fairness { strong, vars, action } => {
-                let kw = if *strong { "strongly_fair" } else { "weakly_fair" };
-                if let ExprKind::Ident(n) = &action.kind
-                    && let Some(sp) = self.op_names.get(n)
-                    && self.env.ops.get(n).is_some_and(|s| s.is_action)
-                    && self.spec.next_op.as_deref() == Some(n.as_str())
-                {
-                    format!("{kw}(State::{sp})")
-                } else {
-                    // Exact TLA+ fairness expansion for abstract refinement actions (e.g. `EWD840`'s
-                    // `TD!Spec` with `WF_vars(DetectTermination)`):
-                    //   WF_v(A) == ◇□(Enabled(A)) => □◇<<A>>_v
-                    //   SF_v(A) == □◇(Enabled(A)) => □◇<<A>>_v
-                    let expanded = self.inline_step_action(action, 8);
-                    let mut scope = tscope.clone();
-                    scope.in_state_method = true;
-                    scope.in_step_prop = false;
-                    let guard_body = self.emit_enabled_body(&expanded, &scope, true);
-                    let guard_str = format!("fn(st: State) {{ {guard_body} }}");
-                    let step_str = self.emit_step_temporal_arg_in(action, vars, true, tscope);
-                    if *strong {
-                        format!(
-                            "(always(eventually({guard_str})) ==> always(eventually({step_str})))"
-                        )
-                    } else {
-                        format!(
-                            "(eventually(always({guard_str})) ==> always(eventually({step_str})))"
-                        )
-                    }
+                let assigned = self.assigned_variables(action, 32);
+                if let Some(name) = self.module.variables.iter().find(|v| !assigned.contains(*v)) {
+                    let what = format!(
+                        "unsupported fairness in a property: its action leaves `{name}` unsaid"
+                    );
+                    return self.unresolved_expr(what);
                 }
+                let fairness = FairnessSpec {
+                    strong: *strong,
+                    binders: Vec::new(),
+                    action: (**action).clone(),
+                    subscript: (**vars).clone(),
+                };
+                self.emit_fairness(&fairness, tscope)
             }
             ExprKind::Ident(n) => {
                 // Inline referenced temporal formulas (e.g. `Refinement == Abstract_Spec`).
@@ -11085,8 +11079,13 @@ impl<'a> Emitter<'a> {
 
         // Fairness from SPECIFICATION.
         if !self.spec.fairness.is_empty() {
-            let f_strs: Vec<String> =
-                self.spec.fairness.clone().iter().map(|f| self.emit_fairness(f)).collect();
+            let f_strs: Vec<String> = self
+                .spec
+                .fairness
+                .clone()
+                .iter()
+                .map(|f| self.emit_fairness(f, &Scope::new(false)))
+                .collect();
             out.push_str(&format!("    fairness = [{}];\n", f_strs.join(", ")));
         }
 
@@ -11186,21 +11185,24 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_fairness(&mut self, f: &FairnessSpec) -> String {
+    /// `outer` holds what the property around the fairness binds.
+    fn emit_fairness(&mut self, f: &FairnessSpec, outer: &Scope) -> String {
         let kw = if f.strong { "strongly_fair" } else { "weakly_fair" };
-        let changes = self.emit_fairness_changes(f);
+        let changes = self.emit_fairness_changes(f, outer);
         if f.binders.is_empty()
             && let ExprKind::Ident(n) = &f.action.kind
             && let Some(sp) = self.op_names.get(n)
         {
             return format!("{kw}(State::{sp}{changes})");
         }
-        let mut scope = Scope::new(true);
-        if f.binders.is_empty() {
+        let mut scope = outer.clone();
+        scope.in_state_method = true;
+        scope.in_step_prop = false;
+        if f.binders.is_empty() && outer.locals.is_empty() {
             let act = replace_standalone_self(&self.emit_action_expr(&f.action, &scope));
             format!("{kw}(fn(st: State) {{ {act} }}{changes})")
         } else {
-            let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
+            let bs = self.emit_binders_into(&f.binders, outer, &mut scope);
             // Action helpers can introduce an existential binder with the same TLA+ name as a
             // surrounding fairness binder. Expand first, then alpha-rename those inner binders
             // before action lowering combines them with the fairness predicate. For example,
@@ -11213,7 +11215,62 @@ impl<'a> Emitter<'a> {
                 .collect();
             let action = subst_expr(&expanded, &outer_bindings);
             let act = replace_standalone_self(&self.emit_action_expr(&action, &scope));
-            format!("all {bs} {{ {kw}(fn(st: State) {{ {act} }}{changes}) }}")
+            let fair = format!("{kw}(fn(st: State) {{ {act} }}{changes})");
+            if f.binders.is_empty() { fair } else { format!("all {bs} {{ {fair} }}") }
+        }
+    }
+
+    /// The variables that every way of taking the action `expr` gives a next value to.
+    fn assigned_variables(&self, expr: &Expr, depth: usize) -> HashSet<String> {
+        let all = || self.module.variables.iter().cloned().collect::<HashSet<_>>();
+        if depth == 0 {
+            return HashSet::new();
+        }
+        let of = |e: &Expr| self.assigned_variables(e, depth - 1);
+        let every = |mut es: std::slice::Iter<'_, Expr>| {
+            es.next().map_or_else(all, |first| {
+                es.fold(of(first), |mut acc, e| {
+                    let also = of(e);
+                    acc.retain(|v| also.contains(v));
+                    acc
+                })
+            })
+        };
+        match &expr.kind {
+            ExprKind::Bool(false) => all(),
+            ExprKind::ConjList(es) => es.iter().flat_map(of).collect(),
+            ExprKind::DisjList(es) => every(es.iter()),
+            ExprKind::Infix(InfixOp::And, a, b) => of(a).into_iter().chain(of(b)).collect(),
+            ExprKind::Infix(InfixOp::Or, a, b) => every([(**a).clone(), (**b).clone()].iter()),
+            ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _) => {
+                let mut primed = HashSet::new();
+                primed_assignees(lhs, &mut primed);
+                primed
+            }
+            ExprKind::Prefix(PrefixOp::Unchanged, subscript) => {
+                let mut parts = Vec::new();
+                self.subscript_parts(subscript, 32, &mut parts);
+                let names = parts.into_iter().filter_map(|p| match &p.kind {
+                    ExprKind::Ident(n) => Some(n.clone()),
+                    _ => None,
+                });
+                names.collect()
+            }
+            ExprKind::If { then_br, else_br, .. } => {
+                every([(**then_br).clone(), (**else_br).clone()].iter())
+            }
+            ExprKind::Case { arms, other } => {
+                let values = arms.iter().map(|(_, v)| v).chain(other.as_deref());
+                every(values.cloned().collect::<Vec<_>>().iter())
+            }
+            ExprKind::Quant { kind: QuantKind::Exists, body, .. } | ExprKind::Let { body, .. } => {
+                of(body)
+            }
+            ExprKind::Ident(name) => {
+                self.defs.get(name.as_str()).map_or_else(HashSet::new, |d| of(&d.body))
+            }
+            ExprKind::Apply { callee, .. } => of(callee),
+            _ => HashSet::new(),
         }
     }
 
@@ -11253,7 +11310,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The `changes:` argument that keeps a fairness to the steps that change its subscript.
-    fn emit_fairness_changes(&mut self, f: &FairnessSpec) -> String {
+    fn emit_fairness_changes(&mut self, f: &FairnessSpec, outer: &Scope) -> String {
         let Some(parts) = self.partial_subscript(&f.subscript) else {
             return String::new();
         };
@@ -11263,7 +11320,8 @@ impl<'a> Emitter<'a> {
             free_idents(part, &mut refs);
         }
         let bound = f.binders.iter().flat_map(|b| &b.pats).flat_map(BoundPat::names);
-        if let Some(name) = bound.into_iter().find(|n| refs.contains(*n)) {
+        let mut bound = bound.chain(outer.locals.keys().map(String::as_str));
+        if let Some(name) = bound.find(|n| refs.contains(*n)) {
             let message = format!("unsupported fairness subscript that depends on `{name}`");
             return format!(", changes: fn(st: State) {{ {} }}", self.unresolved_expr(message));
         }
@@ -11772,6 +11830,27 @@ fn ty_has_unknown(t: &Ty) -> bool {
         Ty::Map(k, v) => ty_has_unknown(k) || ty_has_unknown(v),
         Ty::Tuple(ts) => ts.iter().any(ty_has_unknown),
         _ => false,
+    }
+}
+
+/// The names in the actions of the fairness written in `expr`.
+fn fairness_action_names(expr: &Expr, out: &mut HashSet<String>) {
+    if let ExprKind::Fairness { action, .. } = &expr.kind {
+        free_idents(action, out);
+    }
+    visit_expr_children(expr, &mut |child| fairness_action_names(child, out));
+}
+
+/// The variables `x` of the `x'` on the left of an assignment, which may be a tuple of them.
+fn primed_assignees(lhs: &Expr, out: &mut HashSet<String>) {
+    match &lhs.kind {
+        ExprKind::Postfix(PostfixOp::Prime, var) => {
+            if let ExprKind::Ident(name) = &var.kind {
+                out.insert(name.clone());
+            }
+        }
+        ExprKind::TupleLit(items) => items.iter().for_each(|item| primed_assignees(item, out)),
+        _ => {}
     }
 }
 
