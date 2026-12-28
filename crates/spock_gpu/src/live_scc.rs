@@ -31,6 +31,23 @@ pub(crate) fn build_scc_params(
 ) -> Result<LiveSccParams, String> {
     let auto = &part.automaton;
     let k = auto.labels.len();
+    // Packed programs can also come from callers of the public raw GPU APIs.
+    // Validate the automaton before seeding vertices or forming bit masks.
+    if !(1..=32).contains(&k)
+        || auto.next.len() != k
+        || auto.initial.iter().chain(auto.next.iter().flatten()).any(|&q| q as usize >= k)
+        || auto.accepting.len() > 32
+        || auto.accepting.iter().any(|set| set.len() != k)
+        || auto
+            .labels
+            .iter()
+            .flatten()
+            .any(|lit| lit.pred >= 32 || (lit.step && lit.stutter.is_none()))
+        || part.fair.len() > 32
+        || part.fair.iter().any(|f| f.enabled >= 32 || f.taken >= 32)
+    {
+        return Err("invalid GPU liveness automaton or predicate index".to_owned());
+    }
     let n_verts = (n_states as u64)
         .checked_mul(k as u64)
         .filter(|&v| v < (1u64 << 31))
@@ -146,4 +163,45 @@ pub(crate) fn recurrence_params(
         }
     }
     Ok((unconditional != sp.all_acc_mask).then_some(sp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spock_engine::{LiveAutomaton, LiveLiteral, LivePart};
+
+    #[test]
+    fn validate_product_indices_before_packing_masks() {
+        let part = LivePart {
+            name: "progress".into(),
+            automaton: LiveAutomaton {
+                initial: vec![0],
+                labels: vec![vec![]],
+                next: vec![vec![0]],
+                accepting: vec![vec![true]; 32],
+            },
+            fair: vec![],
+        };
+        let build = |part: &LivePart| build_scc_params(part, 2, 1);
+        assert_eq!(build(&part).unwrap().all_acc_mask, u32::MAX);
+        for change in [
+            (|a: &mut LiveAutomaton| a.initial[0] = 1) as fn(&mut LiveAutomaton),
+            |a| a.next[0].push(1),
+            |a| a.next.clear(),
+            |a| a.accepting[0].clear(),
+            |a| a.accepting.push(vec![false]),
+            |a| {
+                a.labels[0].push(LiveLiteral {
+                    pred: 32,
+                    step: false,
+                    positive: true,
+                    stutter: None,
+                })
+            },
+        ] {
+            let mut bad = part.clone();
+            change(&mut bad.automaton);
+            assert!(build(&bad).is_err());
+        }
+    }
 }
