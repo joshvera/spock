@@ -419,6 +419,17 @@ fn expand_aliased_instances_rec(
             }
         }
 
+        // The current values of two formals may coincide without their
+        // existentially bound successors being the same variable.
+        let mut targets = HashSet::new();
+        let shared_target = sub.variables.iter().any(|v| {
+            let target = match sub_map.get(v).map(|e| &e.kind) {
+                Some(ExprKind::Ident(name)) => name,
+                None => v,
+                _ => return false,
+            };
+            !targets.insert(target)
+        });
         for (prefixed, mut d) in to_emit {
             let mut local_map = sub_map.clone();
             for p in &d.params {
@@ -428,6 +439,9 @@ fn expand_aliased_instances_rec(
             if !inst.params.is_empty() && !internal_param_ops.is_empty() {
                 let pnames: Vec<String> = inst.params.iter().map(|p| p.name.clone()).collect();
                 d.body = rewrite_param_inst_internal(&d.body, &internal_param_ops, &pnames);
+            }
+            if shared_target {
+                d.body = separate_witnesses(&d.body, &sub, false, &mut 4096, 0)?;
             }
             d.body = crate::action::subst_expr(&d.body, &local_map);
             added_defs.push(d);
@@ -476,6 +490,103 @@ pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConf
     for d in &mut module.defs {
         d.body = expand_primed_arg_calls(&d.body, &op_defs, &overrides, 0);
     }
+}
+
+// '!' cannot occur inside a source identifier. These names are confined to
+// primed occurrences bound by ENABLED and never become fields of State.
+pub(crate) const INSTANCE_WITNESS: &str = "!witness!";
+
+fn separate_witnesses(
+    e: &Expr,
+    module: &TlaModule,
+    active: bool,
+    remaining: &mut usize,
+    depth: usize,
+) -> Result<Expr, String> {
+    if active {
+        if *remaining == 0 || depth > 64 {
+            return Err("recursive or oversized ENABLED in a non-injective INSTANCE".into());
+        }
+        *remaining -= 1;
+        let witness =
+            |name: &str| Expr::new(ExprKind::Ident(format!("{INSTANCE_WITNESS}{name}")), e.span);
+        match &e.kind {
+            ExprKind::Postfix(PostfixOp::Prime, a)
+                if let ExprKind::Ident(n) = &a.kind
+                    && module.variables.contains(n) =>
+            {
+                return Ok(Expr::new(
+                    ExprKind::Postfix(PostfixOp::Prime, Box::new(witness(n))),
+                    e.span,
+                ));
+            }
+            ExprKind::Prefix(PrefixOp::Unchanged, a)
+                if let ExprKind::Ident(n) = &a.kind
+                    && module.variables.contains(n) =>
+            {
+                let prime =
+                    Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(witness(n))), e.span);
+                return Ok(Expr::new(
+                    ExprKind::Infix(InfixOp::Eq, Box::new(prime), a.clone()),
+                    e.span,
+                ));
+            }
+            ExprKind::Prefix(PrefixOp::Unchanged, a) if let ExprKind::TupleLit(items) = &a.kind => {
+                let parts = items
+                    .iter()
+                    .map(|item| {
+                        Expr::new(
+                            ExprKind::Prefix(PrefixOp::Unchanged, Box::new(item.clone())),
+                            item.span,
+                        )
+                    })
+                    .collect();
+                return separate_witnesses(
+                    &Expr::new(ExprKind::ConjList(parts), e.span),
+                    module,
+                    true,
+                    remaining,
+                    depth + 1,
+                );
+            }
+            ExprKind::Apply { callee, args }
+                if let ExprKind::Ident(n) = &callee.kind
+                    && let Some(def) = module.defs.iter().find(|d| {
+                        d.name == *n
+                            && d.params.len() == args.len()
+                            && d.params.iter().all(|p| p.arity == 0)
+                    }) =>
+            {
+                let bindings =
+                    def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
+                let expanded = crate::action::subst_expr(&def.body, &bindings);
+                return separate_witnesses(&expanded, module, true, remaining, depth + 1);
+            }
+            ExprKind::Ident(n)
+                if let Some(def) =
+                    module.defs.iter().find(|d| d.name == *n && d.params.is_empty()) =>
+            {
+                return separate_witnesses(&def.body, module, true, remaining, depth + 1);
+            }
+            _ => {}
+        }
+    }
+    let child_active = active || matches!(&e.kind, ExprKind::Prefix(PrefixOp::Enabled, _));
+    let mut error = None;
+    let result = map_expr_children_mut(e, &mut |child| match separate_witnesses(
+        child,
+        module,
+        child_active,
+        remaining,
+        depth + 1,
+    ) {
+        Ok(mapped) => mapped,
+        Err(err) => {
+            error = Some(err);
+            child.clone()
+        }
+    });
+    error.map_or(Ok(result), Err)
 }
 
 fn expand_primed_arg_calls(

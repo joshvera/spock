@@ -28,7 +28,8 @@ impl Search<'_, '_> {
         let mut reads = HashSet::new();
         primed_refs(expr, &mut reads);
         for name in reads {
-            if self.emitter.var_set.contains(name.as_str())
+            if (self.emitter.var_set.contains(name.as_str())
+                || name.starts_with(crate::parse::INSTANCE_WITNESS))
                 && !scope.primed_locals.contains_key(&name)
             {
                 return Err(format!("read of {name}' before assignment"));
@@ -244,7 +245,8 @@ impl Search<'_, '_> {
             ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::In | InfixOp::SubsetEq), lhs, rhs)
                 if let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
                     && let ExprKind::Ident(name) = &inner.kind
-                    && self.emitter.var_set.contains(name.as_str())
+                    && (self.emitter.var_set.contains(name.as_str())
+                        || name.starts_with(crate::parse::INSTANCE_WITNESS))
                     && !scope.primed_locals.contains_key(name) =>
             {
                 self.check_reads(rhs, scope)?;
