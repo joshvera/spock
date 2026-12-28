@@ -908,3 +908,48 @@ Inv == {inv}
         format!(r#"\E s \in SUBSET Msg : (\E m \in s : m.type = "a" /\ m.o = owner) /\ {stay}"#);
     check("subsets", &pick, "TRUE", Tlc::Deadlock);
 }
+
+#[test]
+fn a_record_set_with_several_tags_keeps_its_members_in_a_union() {
+    // Each of these makes the message type hold more than `Msg`, so `Msg` is written as a set,
+    // and only a set with a single tag can be written as one variant's set.
+    let model = r#"
+---- MODULE T ----
+EXTENDS Integers, FiniteSets
+Workers == {"w1", "w2"}
+Kinds == {"lock", "steal"}
+Msg == {msg}
+VARIABLES owner, held
+vars == <<owner, held>>
+TypeOK == owner \in {owners} /\ held \in 0..2
+Init == owner = {init} /\ held = 0
+Handle(m) == \/ m.type = "lock" /\ held < 2 /\ owner' = m.o /\ held' = held + 1
+             \/ m.type = "tick" /\ UNCHANGED vars
+Next == \E m \in Msg : Handle(m)
+Inv == {inv}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let sets = [
+        r#"[type : {"lock", "steal"}, o : Workers] \cup [type : {"tick"}, n : {ns}]"#,
+        r#"[type : Kinds, o : Workers] \cup [type : {"tick"}, n : {ns}]"#,
+        r#"[type : {"tick"}, n : {ns}] \cup [type : {"lock", "steal"}, o : Workers]"#,
+    ];
+    let sentinel = (r#"{"none"} \cup Workers"#, r#""none""#, "{0, 1}");
+    let gap = (r#"Workers \cup {"w1"}"#, r#""w1""#, "{0, 2}");
+    for (at, msg) in sets.iter().enumerate() {
+        for (wider, (owners, init, ns)) in [("sentinel", sentinel), ("gap", gap)] {
+            let tla = model
+                .replace("{msg}", &msg.replace("{ns}", ns))
+                .replace("{owners}", owners)
+                .replace("{init}", init);
+            let check = |part: &str, inv: &str, tlc: Tlc| {
+                let name = format!("set {at}, {wider}, {part}");
+                assert_ends_as_tlc(&name, &tla.replace("{inv}", inv), cfg, tlc);
+            };
+            check("mutex", "held < 2", Tlc::Invariant);
+            check("graph", "TRUE", Tlc::Ok(5));
+            check("size", "Cardinality(Msg) = 6", Tlc::Ok(5));
+        }
+    }
+}

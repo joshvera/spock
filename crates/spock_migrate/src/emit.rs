@@ -1283,6 +1283,49 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// `[type : {"a", "b"}, ..]` as one record set for each tag, when each tag names a variant of a
+    /// tagged enum: only a set with a single tag can be written as that variant's set.
+    fn split_record_set_by_tag(&self, set: &Expr, fields: &[(String, Expr)]) -> Option<Vec<Expr>> {
+        let defs: HashMap<String, &OpDef> =
+            self.defs.iter().map(|(name, def)| (name.to_string(), *def)).collect();
+        let (at, tags) = fields.iter().enumerate().find_map(|(at, (field, dom))| {
+            let tags: Vec<String> = match &dom.kind {
+                ExprKind::SetLit(items) if items.len() == 1 => return None,
+                ExprKind::SetLit(items) => items
+                    .iter()
+                    .map(|item| match &item.kind {
+                        ExprKind::Str(tag) => Some(tag.clone()),
+                        ExprKind::Ident(n) => self.env.str_const_ops.get(n).cloned(),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?,
+                _ => extract_string_set(dom, &defs)?,
+            };
+            let names_variants = self.env.tagged_enums.values().any(|te| {
+                te.tag_field == *field
+                    && tags.iter().all(|tag| {
+                        te.variants.iter().any(|v| {
+                            v.tla_tag == *tag
+                                && v.fields.len() + 1 == fields.len()
+                                && v.fields.iter().all(|(k, _)| fields.iter().any(|(f, _)| f == k))
+                        })
+                    })
+            });
+            (!tags.is_empty() && names_variants).then_some((at, tags))
+        })?;
+        let span = fields[at].1.span;
+        Some(
+            tags.into_iter()
+                .map(|tag| {
+                    let tag = Expr::new(ExprKind::Str(tag), span);
+                    let mut fields = fields.to_vec();
+                    fields[at].1 = Expr::new(ExprKind::SetLit(vec![tag]), span);
+                    Expr::new(ExprKind::RecordSet(fields), set.span)
+                })
+                .collect(),
+        )
+    }
+
     fn resolve_record_set_arms(&self, expr: &Expr) -> Option<Vec<Vec<(String, Expr)>>> {
         let mut out = Vec::new();
         for arm in flatten_cup(expr) {
@@ -6305,6 +6348,11 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::RecordLit(fields) => self.emit_record_lit(fields, scope, expected),
             ExprKind::RecordSet(fields) => {
+                if let Some(arms) = self.split_record_set_by_tag(expr, fields) {
+                    let sets: Vec<String> =
+                        arms.iter().map(|arm| self.emit_expr_inner(arm, scope, expected)).collect();
+                    return format!("({})", sets.join(" | "));
+                }
                 // Check if this RecordSet matches a single variant of a `TaggedEnum`
                 // (e.g. `TerminationMessage == [type : {TerminationMessageType}, pid : SlushLoopProcess]`).
                 let fkeys: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
@@ -6428,7 +6476,12 @@ impl<'a> Emitter<'a> {
                         format!("{{ {elem_expr} for {} }}", binders.join(", "))
                     }
                 } else {
-                    "/* TODO(migrate): record set */ {}".into()
+                    // Never `{}`: that typechecks, and its members would silently be gone.
+                    let names: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+                    self.unresolved_expr(format!(
+                        "cannot translate the record set with fields {}",
+                        names.join(", ")
+                    ))
                 }
             }
             ExprKind::FieldAccess(base, field) => {
