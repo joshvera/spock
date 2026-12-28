@@ -1140,21 +1140,21 @@ fn fairness_compares_what_an_action_keeps_wherever_its_binders_are_written() {
 
 #[test]
 fn fairness_compares_what_an_action_keeps_under_any_binder_names() {
-    // Passing `s` to `Set` renames the comprehension's own `s` in the action and not in the
-    // subscript.
+    // `c` stands for a comprehension. Passing `s` to `Set` renames the comprehension's own `s`
+    // in the action and not in the subscript.
     let check = |live: &str, tlc: Tlc| {
         let tla = format!(
             "---- MODULE T ----\nEXTENDS Integers\n\
              ---- MODULE Low ----\nEXTENDS Integers\nVARIABLES c, d, y\n\
-             Set(v) == y' = v /\\ c' = c /\\ UNCHANGED {{c + s : s \\in {{0}}}}\n\
+             Set(v) == y' = v /\\ d' = d /\\ UNCHANGED c\n\
              A == \\E s \\in {{1 - y}} : Set(s)\n\
-             Fair == WF_<<{{c + s : s \\in {{0}}}}, y>>(A)\n====\n\
-             VARIABLES x, s, z\n\
-             L == INSTANCE Low WITH c <- x, d <- s, y <- z\n\
-             Init == x = 0 /\\ s = 0 /\\ z = 0\n\
-             W == \\/ s' = 1 - s /\\ UNCHANGED <<x, z>>\n     \
-             \\/ z' = 1 - z /\\ UNCHANGED <<x, s>>\n\
-             Spec == Init /\\ [][W]_<<x, s, z>>\nLive == {live}\n====\n"
+             Fair == WF_<<c, y>>(A)\n====\n\
+             VARIABLES x, w, z\n\
+             L == INSTANCE Low WITH c <- {{x + s : s \\in {{0}}}}, d <- w, y <- z\n\
+             Init == x = 0 /\\ w = 0 /\\ z = 0\n\
+             V == \\/ w' = 1 - w /\\ UNCHANGED <<x, z>>\n     \
+             \\/ z' = 1 - z /\\ UNCHANGED <<x, w>>\n\
+             Spec == Init /\\ [][V]_<<x, w, z>>\nLive == {live}\n====\n"
         );
         assert_ends_as_tlc(live, &tla, LIVE_CFG, tlc);
     };
@@ -1185,6 +1185,8 @@ Inv == {inv}
         r#"(IF owner = "zz" THEN [type |-> "b", n |-> 0] ELSE [type |-> "a", o |-> owner])"#,
         r#"(CASE owner = "zz" -> [type |-> "b", n |-> 0] [] OTHER -> Mk(owner))"#,
         r#"(LET m == Mk(owner) IN m)"#,
+        // A definition may use the ones before it.
+        r#"(LET a == owner b == Mk(a) IN b)"#,
     ];
     let sets = ["Msg", "Locks", r#"UNION {Locks, [type : {"b"}, n : {0, 1}]}"#];
     for value in values {
@@ -1209,5 +1211,107 @@ Inv == {inv}
         let tla = model.replace("{init}", r#""none""#).replace("{inv}", inv);
         let tlc = if holds { Tlc::Ok(1) } else { Tlc::Invariant };
         assert_ends_as_tlc(inv, &tla, cfg, tlc);
+    }
+}
+
+/// `T` with the one variable `x`, where `L` is `Low`, whose variables are `c` and `d`, under
+/// `with`. Running an action of `Low` says all there is of `T`'s state.
+fn instanced_model(a: &str, sub: &str, with: &str, next: &str, live: &str) -> String {
+    format!(
+        "---- MODULE T ----\nEXTENDS Integers\n\
+         ---- MODULE Low ----\nEXTENDS Integers\nVARIABLES c, d\nA == {a}\n\
+         Fair == WF_{sub}(A)\n====\n\
+         VARIABLE x\nL == INSTANCE Low WITH {with}\nInit == x = 0\nNext == {next}\n\
+         Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == {live}\n====\n"
+    )
+}
+
+/// Asserts that the fairness of `tla`'s property is refused, saying `why`.
+fn assert_refuses_fairness(tla: &str, why: &str) {
+    for optimize in [false, true] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let result = migrate_str(tla, Some(LIVE_CFG), &opts).unwrap();
+        assert!(
+            result.typecheck_errors.iter().any(|e| e.contains(why)),
+            "optimize={optimize}: expected a refusal saying {why:?}, got {:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+    }
+}
+
+#[test]
+fn an_instance_takes_its_variables_for_independent_in_its_own_fairness() {
+    let flip = r"d' = 1 - d /\ UNCHANGED c";
+    let check = |sub: &str, next: &str, live: &str, tlc: Tlc| {
+        let tla = instanced_model(flip, sub, "c <- x + 0, d <- x", next, live);
+        assert_ends_as_tlc(&format!("WF_{sub}, {next}: {live}"), &tla, LIVE_CFG, tlc);
+    };
+    // `A` flips `d` and keeps `c`, which no step of `T` can do to `x` and `x + 0`: it is enabled
+    // all the same, and no step is one.
+    check("<<c, d>>", "x' = 1 - x", "L!Fair", Tlc::Liveness);
+    // No step of `A` changes `c`, so `WF_c(A)` says nothing, though `x` does change.
+    check("c", "x' = x", "L!Fair", Tlc::Ok(1));
+    check("c", "x' = x", "~L!Fair", Tlc::Liveness);
+    // Two variables that stand for one would pass for one.
+    let one = instanced_model(flip, "<<c, d>>", "c <- x, d <- x", "UNCHANGED x", "L!Fair");
+    assert_refuses_fairness(&one, "don't each stand for one of the model's");
+}
+
+#[test]
+fn fairness_in_a_property_refuses_a_next_value_for_more_than_a_variable() {
+    // Written in `T`, `ENABLED` is over `T`'s variables, so these next values rule each other out.
+    let why = "gives a next value to something that isn't a variable";
+    let next = r"y' = 1 - y /\ x' = x";
+    for a in [
+        r"x' = 1 - x /\ UNCHANGED (x + 0)",
+        r"x' = 1 - x /\ (x % 2)' = x % 2",
+        r"x' = 1 - x /\ {x}' = {x}",
+    ] {
+        // With `y` unsaid, and with every variable said.
+        for a in [a.to_string(), format!(r"{a} /\ y' = y")] {
+            assert_refuses_fairness(&fairness_model(&a, next, "WF_x(A) => <>(x = 1)"), why);
+        }
+    }
+    let flip = r"d' = 1 - d /\ UNCHANGED c";
+    let outer = instanced_model(flip, "d", "c <- x + 0, d <- x", "x' = 1 - x", "WF_x(L!A)");
+    assert_refuses_fairness(&outer, why);
+}
+
+#[test]
+fn fairness_in_a_property_keeps_a_variable_a_temporal_quantifier_binds() {
+    // The fairness says nothing of `y`, so it is written out, over `x` and `s`.
+    let tla = "---- MODULE T ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\n\
+         Next == x' = 1 - x /\\ y' = y\nSpec == Init /\\ [][Next]_<<x, y>> /\\ WF_x(Next)\n\
+         Live == \\EE s : /\\ s \\in 0..1\n                /\\ s = 0\n\
+         \x20               /\\ [][s' = s /\\ x' = 1 - x]_<<x, s>>\n\
+         \x20               /\\ WF_<<x, s>>(s' = s /\\ x' = 1 - x)\n====\n";
+    let result = migrate_str(tla, Some(LIVE_CFG), &MigrateOptions::default()).unwrap();
+    assert!(result.typecheck_errors.is_empty(), "{:?}\n{}", result.typecheck_errors, result.code);
+    let report = check_migrated("migrated.spock", &result.code);
+    assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+}
+
+#[test]
+fn a_parameter_named_as_a_variable_gives_it_no_next_value() {
+    // `Flip`'s `y` is whatever it is applied to, so `A` leaves the variable `y` unsaid. TLA+ lets
+    // that be anything, so `A` can always change `y`, where running it would keep `y`.
+    let tla = "---- MODULE T ----\nEXTENDS Integers\n\
+         ---- MODULE Lib ----\nEXTENDS Integers\nFlip(y) == y' = 1 - y\n====\n\
+         INSTANCE Lib\nVARIABLES x, y\nvars == <<x, y>>\nInit == x = 0 /\\ y = 0\n\
+         A == Flip(x) /\\ x' = 1 - x\nNext == x' = 1 - x /\\ y' = y\n\
+         Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\nLive == WF_y(A)\n====\n";
+    assert_refuses_fairness(tla, "leaves `y` unsaid");
+}
+
+#[test]
+fn a_comparison_tested_against_a_set_is_parenthesized() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for set in ["BOOLEAN", "{TRUE}"] {
+        let tla = format!(
+            "---- MODULE T ----\nEXTENDS Integers\nVARIABLE owner\nInit == owner = \"w1\"\n\
+             Next == owner' = owner\nInv == [n |-> owner = \"w1\"] \\in [n : {set}]\n====\n"
+        );
+        assert_ends_as_tlc(set, &tla, cfg, Tlc::Ok(1));
     }
 }

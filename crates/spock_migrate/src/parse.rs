@@ -413,6 +413,7 @@ fn expand_aliased_instances_rec(
                 let pnames: Vec<String> = inst.params.iter().map(|p| p.name.clone()).collect();
                 d.body = rewrite_param_inst_internal(&d.body, &internal_param_ops, &pnames);
             }
+            d.body = written_in(&d.body, &sub.variables);
             d.body = crate::action::subst_expr(&d.body, &local_map);
             added_defs.push(d);
         }
@@ -441,6 +442,19 @@ fn expand_aliased_instances_rec(
     inline_let_op_defs(merged);
     hoist_recursive_let_funcs(merged);
     Ok(())
+}
+
+/// Records in each fairness of `expr` the variables of the module it is written in, for a
+/// substitution to carry along. One that came from an inner `INSTANCE` has its own already.
+fn written_in(expr: &Expr, variables: &[String]) -> Expr {
+    let mut expr = map_expr_children_mut(expr, &mut |child| written_in(child, variables));
+    if let ExprKind::Fairness { instance, .. } = &mut expr.kind
+        && instance.is_empty()
+    {
+        let ident = |v: &String| Expr::new(ExprKind::Ident(v.clone()), expr.span);
+        *instance = variables.iter().map(ident).collect();
+    }
+    expr
 }
 
 /// Inline non-recursive operator calls whose arguments contain primed expressions (e.g.
@@ -1409,10 +1423,11 @@ pub(crate) fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mu
             action: Box::new(f(action)),
             vars: Box::new(f(vars)),
         },
-        ExprKind::Fairness { strong, vars, action } => ExprKind::Fairness {
+        ExprKind::Fairness { strong, vars, action, instance } => ExprKind::Fairness {
             strong: *strong,
             vars: Box::new(f(vars)),
             action: Box::new(f(action)),
+            instance: instance.iter().map(f).collect(),
         },
         ExprKind::Lambda { params, body } => {
             ExprKind::Lambda { params: params.clone(), body: Box::new(f(body)) }
@@ -2559,6 +2574,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                         strong,
                         vars: Box::new(lower_expr(kids[0], src)),
                         action: Box::new(lower_expr(kids[1], src)),
+                        instance: Vec::new(),
                     },
                     sp,
                 )

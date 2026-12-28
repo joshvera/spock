@@ -157,8 +157,12 @@ impl Expander {
                 self.member(&def.body, set, depth + 1)
             }
             ExprKind::Let { defs, body } => {
-                let values = defs.iter().filter(|d| d.params.is_empty() && !d.is_recursive);
-                let values = values.map(|d| (d.name.clone(), d.body.clone())).collect();
+                // In order: a definition may use the ones before it.
+                let mut values = HashMap::new();
+                for def in defs.iter().filter(|d| d.params.is_empty() && !d.is_recursive) {
+                    let value = subst_expr(&def.body, &values);
+                    values.insert(def.name.clone(), value);
+                }
                 self.member(&subst_expr(body, &values), set, depth + 1)
             }
             _ => None,

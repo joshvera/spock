@@ -116,7 +116,7 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                     out.next_expr = Some((**action).clone());
                 }
             }
-            ExprKind::Fairness { strong, vars, action } => {
+            ExprKind::Fairness { strong, vars, action, .. } => {
                 out.fairness.push(FairnessSpec {
                     subscript: (**vars).clone(),
                     strong: *strong,
@@ -142,7 +142,7 @@ fn collect_quantified_fairness(expr: &Expr, binders: Vec<QuantBound>, out: &mut 
     }
     for conjunct in split_conjuncts(expr) {
         match &conjunct.kind {
-            ExprKind::Fairness { strong, vars, action } => out.fairness.push(FairnessSpec {
+            ExprKind::Fairness { strong, vars, action, .. } => out.fairness.push(FairnessSpec {
                 subscript: (**vars).clone(),
                 strong: *strong,
                 action: (**action).clone(),
@@ -701,10 +701,11 @@ fn subst_expr_inner(
             action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
             vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
         },
-        ExprKind::Fairness { strong, vars, action } => ExprKind::Fairness {
+        ExprKind::Fairness { strong, vars, action, instance } => ExprKind::Fairness {
             strong: *strong,
             vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
             action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
+            instance: instance.iter().map(|e| subst_expr_inner(e, bindings, rhs_frees)).collect(),
         },
         ExprKind::Lambda { params, body } => {
             let mut inner = bindings.clone();
