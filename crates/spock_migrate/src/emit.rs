@@ -4214,7 +4214,8 @@ impl<'a> Emitter<'a> {
                 let os = self.emit_action_expr(o, scope);
                 out.push_str(&format!(" else {{ {os} }}"));
             } else {
-                out.push_str(" else { require false; self }");
+                // An unmatched CASE is undefined, even when deadlocks are allowed.
+                out.push_str(" else { require (choose _case_none: Bool { false }); self }");
             }
             return out;
         }
@@ -4709,7 +4710,8 @@ impl<'a> Emitter<'a> {
                 let os = self.emit_action_expr(&comb, scope);
                 out.push_str(&format!(" else {{ {os} }}"));
             } else {
-                out.push_str(" else { require false; self }");
+                // An unmatched CASE is undefined, even when deadlocks are allowed.
+                out.push_str(" else { require (choose _case_none: Bool { false }); self }");
             }
             stmts.push(out);
             return stmts.join("\n        ");
