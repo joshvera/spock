@@ -10,7 +10,7 @@ use crate::action::{
     free_idents, is_action_disjunction, is_action_expr, primed_refs, subst_expr, unpack_spec,
 };
 use crate::ast::*;
-use crate::cfg::TlcConfig;
+use crate::cfg::{CfgVal, TlcConfig};
 use crate::infer::{
     Diagnostic, Ty, TypeEnv, eval_const_int_str, extract_string_set, flatten_cup,
     is_type_invariant_name, split_conjuncts, split_disjuncts, to_snake, try_range_extend_cup,
@@ -7278,6 +7278,49 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    // A configured string domain and a literal set can be represented
+    // by unrelated enums. Compare the original strings, never constructor
+    // names or the widened domains inferred from other uses.
+    fn configured_string_subset(&self, lhs: &Expr, rhs: &Expr, scope: &Scope) -> Option<bool> {
+        let ExprKind::Ident(name) = &lhs.kind else { return None };
+        if !matches!(self.env.set_def_types.get(name), Some(Ty::Enum(_))) {
+            return None;
+        }
+        let CfgVal::Set(items) = self.configured_value(lhs, scope)? else { return None };
+        let domain = match &rhs.kind {
+            ExprKind::Ident(n) => {
+                if scope.locals.contains_key(n)
+                    || scope.state_var_locals.contains_key(n)
+                    || scope.temporal_vars.contains_key(n)
+                    || self.cfg.constants.iter().any(|c| c.name == *n)
+                {
+                    return None;
+                }
+                let def = self.defs.get(n.as_str())?;
+                if !def.params.is_empty() {
+                    return None;
+                }
+                &def.body
+            }
+            _ => rhs,
+        };
+        let ExprKind::SetLit(values) = &domain.kind else { return None };
+        let allowed: Option<HashSet<_>> = values
+            .iter()
+            .map(|e| match &e.kind {
+                ExprKind::Str(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let allowed = allowed?;
+        let mut subset = true;
+        for item in items {
+            let CfgVal::Str(s) = item else { return None };
+            subset &= allowed.contains(s.as_str());
+        }
+        Some(subset)
+    }
+
     fn emit_infix(
         &mut self,
         op: &InfixOp,
@@ -7834,6 +7877,12 @@ impl<'a> Emitter<'a> {
             let rs = if needs_eq_p(rhs) { format!("({rs})") } else { rs };
             let sym = if matches!(op, InfixOp::Eq) { "==" } else { "!=" };
             return format!("{ls} {sym} {rs}");
+        }
+
+        if matches!(op, InfixOp::SubsetEq)
+            && let Some(subset) = self.configured_string_subset(lhs, rhs, scope)
+        {
+            return subset.to_string();
         }
 
         // Subset of Int / Nat (`S \subseteq Int` -> `true`, `S \subseteq Nat` -> `all _x in S { _x >= 0 }`)
