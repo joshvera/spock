@@ -31,6 +31,13 @@
       "status": "clean-match",
       "reference": 0
     },
+    "8e825ec9c6aeb133c5af": {
+      "project": "cloudflare/agents",
+      "module": "design/models/ReplyEnd.tla",
+      "config": "design/models/ReplyEndFacet.cfg",
+      "status": "clean-match",
+      "reference": 0
+    },
     "8793544ba64753e10480": {
       "project": "github/gh-aw",
       "module": "specs/advisory-handoff/AdvisoryHandoff.tla",
@@ -161,6 +168,13 @@
       "project": "github/gh-aw",
       "module": "specs/webhook-gateway/WebhookGateway.tla",
       "config": "specs/webhook-gateway/WebhookGateway.cfg",
+      "status": "clean-match",
+      "reference": 0
+    },
+    "af3d9f0d21ea998bb869": {
+      "project": "github/gh-aw",
+      "module": "specs/workflow-security/AdmissionConclusion.tla",
+      "config": "specs/workflow-security/AdmissionConclusion.cfg",
       "status": "clean-match",
       "reference": 0
     },
@@ -640,6 +654,13 @@
       "status": "witness-match",
       "reference": 12
     },
+    "8dcc09f46cb346ee86d7": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutPipeline.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4b_design.cfg",
+      "status": "clean-match",
+      "reference": 0
+    },
     "1275bf85170059f3e047": {
       "project": "seaweedfs/seaweedfs",
       "module": "seaweed-block/docs/spec/RetentionGCTiming.tla",
@@ -766,6 +787,13 @@
       "status": "witness-match",
       "reference": 11
     },
+    "7d08b2f2e21d4086f99c": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence1.tla",
+      "config": "rollcall/tla/Presence1.cfg",
+      "status": "clean-match",
+      "reference": 0
+    },
     "176038217db22d9e2f49": {
       "project": "supabase/realtime",
       "module": "rollcall/tla/Presence2.tla",
@@ -777,6 +805,20 @@
       "project": "supabase/realtime",
       "module": "rollcall/tla/Presence4.tla",
       "config": "rollcall/tla/Presence4.cfg",
+      "status": "clean-match",
+      "reference": 0
+    },
+    "134d4b92040b1188883d": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence5.tla",
+      "config": "rollcall/tla/Presence5.cfg",
+      "status": "clean-match",
+      "reference": 0
+    },
+    "e822010460b5c14534ca": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence5.tla",
+      "config": "rollcall/tla/Presence5_stable.cfg",
       "status": "clean-match",
       "reference": 0
     }
