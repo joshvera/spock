@@ -548,7 +548,7 @@ async function runCheckersTrack(): Promise<void> {
       else if (qSpec.inv) qArgs.push('--invariant', qSpec.inv);
       qArgs.push(qSpec.file);
       const qr = await measureWarm(tools.quint, qArgs, WORK);
-      quintVal = typeof qr.wall_s === 'number' && qr.distinct === m.distinct ? qr.wall_s : qr.wall_s;
+      quintVal = cell(qr);
       console.log(`    Quint:      ${quintVal}s  distinct=${qr.distinct} ${qr.distinct === m.distinct ? '✓' : '✗'}`);
     } else if (doc.specs[m.key]?.wall_s?.Quint !== undefined) {
       quintVal = doc.specs[m.key]!.wall_s.Quint;

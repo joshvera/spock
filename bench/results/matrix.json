@@ -151,7 +151,7 @@
         },
         {
           "checker": "Quint",
-          "secs": null,
+          "status": "error",
           "kind": "other"
         }
       ]

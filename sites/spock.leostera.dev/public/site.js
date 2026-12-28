@@ -51,6 +51,7 @@ const HERO_WARP_SECS = 2.0;
 // - t <= 4 s (or totalSecs <= 6 s): exact 1:1 wall-clock time.
 // - t in (4 s, 6 s] when totalSecs > 6 s: smooth cubic acceleration from 1× up to finish at 6 s.
 function benchSimState(wallSecs, totalSecs) {
+  if (wallSecs >= HERO_REALTIME_SECS + HERO_WARP_SECS) return { simSecs: totalSecs, speed: 1 };
   const needsWarp = totalSecs > HERO_REALTIME_SECS + HERO_WARP_SECS;
   if (!needsWarp || wallSecs <= HERO_REALTIME_SECS) {
     return { simSecs: Math.min(totalSecs, wallSecs), speed: 1 };
@@ -70,11 +71,24 @@ function replayPanel(panel) {
   const prev = activeFrames.get(panel);
   if (prev) cancelAnimationFrame(prev);
 
-  const rows = [...panel.querySelectorAll('[data-bench-row]')];
+  const rows = [...panel.querySelectorAll('[data-bench-row]')].flatMap((row) => {
+    const secs = Number(row.dataset.secs);
+    const rect = row.querySelector('[data-bar-rect]');
+    const targetW = Number(rect?.dataset.targetW);
+    const val = row.querySelector('[data-bar-val]');
+    if (!rect || !val) return [];
+    if (!Number.isFinite(secs) || secs <= 0 || !Number.isFinite(targetW) || targetW <= 0) {
+      val.textContent = 'no run';
+      rect.setAttribute('width', '0');
+      row.classList.remove('is-done');
+      return [];
+    }
+    return [{ row, secs, rect, targetW, val, badge: row.querySelector('[data-bar-badge]') }];
+  });
   if (rows.length === 0) return;
 
   const warpPill = panel.querySelector('[data-bench-warp]');
-  const totalSecs = Math.max(...rows.map((r) => Number(r.dataset.secs || 0)), 0.001);
+  const totalSecs = Math.max(...rows.map((r) => r.secs));
 
   const setWarp = (speed, done) => {
     if (!warpPill) return;
@@ -88,14 +102,7 @@ function replayPanel(panel) {
   };
 
   const renderAt = (elapsedSecs) => {
-    for (const row of rows) {
-      const secs = Math.max(Number(row.dataset.secs || 0), 0.001);
-      const rect = row.querySelector('[data-bar-rect]');
-      const badge = row.querySelector('[data-bar-badge]');
-      const val = row.querySelector('[data-bar-val]');
-      if (!rect || !val) continue;
-
-      const targetW = Number(rect.dataset.targetW || 0);
+    for (const { row, secs, rect, targetW, val, badge } of rows) {
       const p = Math.min(1, elapsedSecs / secs);
       const curW = p <= 0 ? 0 : Math.max(6, targetW * p);
       rect.setAttribute('width', curW.toFixed(1));
@@ -120,7 +127,7 @@ function replayPanel(panel) {
       activeFrames.delete(panel);
       return;
     }
-    const wallSecs = (now - start) / 1000;
+    const wallSecs = Math.max(0, (now - start) / 1000);
     const { simSecs, speed } = benchSimState(wallSecs, totalSecs);
     const done = simSecs >= totalSecs;
     renderAt(simSecs);

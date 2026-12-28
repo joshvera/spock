@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { OUT, render } from '../scripts/examples.ts';
 import { EXAMPLES } from '../src/try/examples.ts';
+import { heroBenchChart } from '../src/results.ts';
 import { handle } from '../src/worker.ts';
 import { paint } from '../src/sessions.ts';
 
@@ -548,6 +549,27 @@ describe('spock.leostera.dev worker', () => {
         expect(html).toContain(needle);
       }
     }
+  });
+
+  test('a missing result never enters the benchmark scale, ranking or replay', () => {
+    const tab = { id: 'tokenring', label: 'Ring', title: 'Token Ring', states: '823,543 states' };
+    // Earlier matrix snapshots serialized Number('error') as null.
+    const untimed = [
+      { checker: 'Quint', kind: 'other' as const, status: 'error' },
+      ...[null, 'error', 0, -1, NaN, Infinity].map((secs) => ({ checker: 'invalid', kind: 'other' as const, secs: secs as number })),
+    ];
+    const html = heroBenchChart([{ ...tab, bars: [
+      { checker: 'other', kind: 'other', secs: 0.25 },
+      { checker: 'spock', kind: 'spock', secs: 0.5 },
+      ...untimed,
+    ] }]);
+    expect(html.match(/data-secs="[^"]*"/g)).toEqual(['data-secs="0.25"', 'data-secs="0.5"']);
+    expect(html).toContain('>error</span>');
+    expect(html).not.toMatch(/NaN|Infinity|null/);
+    expect(html.match(/data-bar-badge/g)).toHaveLength(1);
+    const empty = heroBenchChart([{ ...tab, bars: untimed }]);
+    expect(empty).toContain('data-bench-replay disabled');
+    expect(empty).not.toMatch(/data-bench-row|NaN|Infinity|null/);
   });
 
   test('landing hero benchmark replay runs 1:1 for 4s then time-warps remaining work into 2s', async () => {

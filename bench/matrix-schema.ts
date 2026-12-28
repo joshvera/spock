@@ -58,11 +58,13 @@ export interface DrawerTelemetry {
   readonly gpuPlot?: SeriesPlot;
 }
 
-export interface HeroBar {
+export type HeroBar = {
   readonly checker: string;
-  readonly secs: number;
   readonly kind: 'spock' | 'gpu' | 'other';
-}
+} & (
+  | { readonly secs: number; readonly status?: never }
+  | { readonly status: string; readonly secs?: never }
+);
 
 export interface HeroTab {
   readonly id: string;

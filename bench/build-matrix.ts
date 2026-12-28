@@ -18,6 +18,7 @@ import type {
   CheckerMatrixGroup,
   CheckerMatrixRow,
   DrawerTelemetry,
+  HeroBar,
   HeroTab,
   MatrixCell,
   NumericBenchRow,
@@ -72,7 +73,7 @@ function rawToCell(
   raw: number | string | null | undefined,
   opts?: { sub?: string; excludedFromBest?: boolean; errLabel?: string; naLabel?: string },
 ): MatrixCell {
-  if (typeof raw === 'number') return ok(raw, opts?.sub, opts?.excludedFromBest ?? false);
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return ok(raw, opts?.sub, opts?.excludedFromBest ?? false);
   if (raw === 'timeout') return err('timeout >2m');
   if (raw === 'error') return err(opts?.errLabel ?? 'TLC error');
   return na(opts?.naLabel ?? 'no port');
@@ -455,14 +456,14 @@ const heroSpec = (
   key: keyof CheckersJson['specs'],
 ): HeroTab => {
   const s = checkers.specs[key]!;
-  const entries: { checker: string; secs: number; kind: 'spock' | 'other' }[] = [
-    { checker: 'spock', secs: Number(s.wall_s.spock), kind: 'spock' },
-    { checker: 'warpspec', secs: Number(s.wall_s.warpspec), kind: 'other' },
-    { checker: 'manyan', secs: Number(s.wall_s.manyan), kind: 'other' },
-    { checker: 'everystate', secs: Number(s.wall_s.everystate), kind: 'other' },
-    { checker: 'TLC', secs: Number(s.wall_s.TLC), kind: 'other' },
-    { checker: 'Quint', secs: Number(s.wall_s.Quint), kind: 'other' },
-  ].sort((a, b) => a.secs - b.secs);
+  const entries = ['spock', 'warpspec', 'manyan', 'everystate', 'TLC', 'Quint'].map((checker): HeroBar => {
+    const kind = checker === 'spock' ? 'spock' : 'other';
+    const cell = rawToCell(s.wall_s[checker], { errLabel: 'error' });
+    return cell.kind === 'ok'
+      ? { checker, secs: cell.secs, kind }
+      : { checker, status: cell.label ?? 'no run', kind };
+  });
+  entries.sort((a, b) => (a.secs ?? Infinity) - (b.secs ?? Infinity));
   return {
     id,
     label,
