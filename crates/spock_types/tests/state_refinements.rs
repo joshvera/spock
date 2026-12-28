@@ -136,3 +136,34 @@ fn assumptions_alone_cannot_check_state_refinements() {
     assert_eq!(p.model.assumptions.len(), 1);
     assert!(p.model.invariants.is_empty());
 }
+
+#[test]
+fn a_checked_field_does_not_excuse_unchecked_occurrences_of_its_type() {
+    let source = r#"
+type Positive = Int where self > 0;
+struct Record { n: Positive }
+struct State { item: Record }
+impl State {
+    action init() -> State { State { item: Record { n: 1 } } }
+    action next(self) -> State { self }
+}
+model m { init = State::init; next = State::next; }
+"#;
+    let p = load("m.spock", source, None).unwrap();
+    let clauses = &p.model.invariants;
+    assert_eq!(clauses.len(), 1);
+    let f = &p.fns[clauses[0].index()];
+    assert_eq!(f.name, "where State.item (Record.n (Positive))");
+    assert_eq!(&source[f.span.lo as usize..f.span.hi as usize], "self > 0");
+    rejects(&format!("const BAD: Record = Record {{ n: 0 }};\n{source}"), "constant");
+    for (ty, value) in [
+        ("Seq<Record>", "[]"),
+        ("Option<Record>", "None"),
+        ("Outer", "Outer { hidden: Record { n: 0 } }"),
+    ] {
+        let input = source
+            .replace("struct State { item: Record }", &format!("struct Outer {{ hidden: Record }}\nstruct State {{ item: Record, other: {ty} }}"))
+            .replace("item: Record { n: 1 }", &format!("item: Record {{ n: 1 }}, other: {value}"));
+        rejects(&input, "container or deeper");
+    }
+}

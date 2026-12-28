@@ -28,7 +28,8 @@ building a proof assistant:
 
 Implementation status: step 2 is implemented: `spock prove`, `spock check --symbolic`,
 abstract types and constants in proof models, `inductive = [..]`, CTIs, vacuity checks and
-CTI triage. Step 1 supports `where` on the model state, its fields and their direct aliases.
+CTI triage. Step 1 supports `where` on the model state, structs stored directly
+in it, their fields and direct aliases of field types.
 General type refinements, function contracts, a dedicated contract outcome and step 3
 remain proposals. Suite selection, `expect` grading, exit codes and proof
 progress follow [RFD0021](RFD0021-unified-suites-and-proof-progress.md), and `Nat` follows
@@ -123,11 +124,19 @@ and give each relevant state field the type `Positive`. Here `self` means the va
 of that field. Each use has a separate check. For example, the field `limit: Positive`
 gets the invariant `where State.limit (Positive)`.
 
-Only the selected model's non-generic state struct can have these fields. A refined
-state cannot appear inside a constant or one of its own fields. A refined alias
-must be the direct type of a state field. The front end rejects other uses such as
-`Seq<Positive>`, alias chains, generic parameters and constants. There are no checks
-on intermediate helper values.
+A state can hold a refined struct directly. Given `struct Account { balance: Int }
+where self.balance >= 0` and `struct State { debit: Account, credit: Account }`,
+the checker creates two invariants, `where State.debit (Account)` and
+`where State.credit (Account)`. Both point to the original predicate. A clause
+on the balance field itself gives the name `where State.debit (Account.balance)`
+for the first account.
+
+Refined structs must be non-generic. The front end rejects constants, containers
+and deeper nesting that would put another occurrence outside these checks.
+A refined alias must be the direct type of a field of the state or of a struct
+stored directly in it. Uses such as `Seq<Positive>`, alias chains, generic
+parameters and constants are rejected. These predicates apply to model states.
+There are no checks on intermediate helper values.
 The word `where` remains available as an identifier outside these clauses.
 
 #### Proposed extensions

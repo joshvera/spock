@@ -65,22 +65,28 @@ impl Lowerer<'_> {
             let check = self.in_unit(alias.unit, |this| {
                 this.where_clause(ty, format!("where {key}"), None, alias.clause)
             })?;
-            let make = Make { bool_ty: self.bool_ty(), at: self.program.fns[check.index()].span };
             for (owner, index) in alias.fields {
-                let state_ty = self.intern(Type::Def(owner));
-                let def = self.program.def(owner);
-                let TypeDefKind::Struct(fields) = &def.kind else { unreachable!("struct field") };
-                let field = &fields[index];
-                let name = format!("where {}.{} ({key})", def.name, field.name);
-                let mut frame = Frame::new(make);
-                let state = frame.add("self", state_ty);
-                let value = make.expr(K::Field(Box::new(frame.get(state)), index as u32), ty);
-                let body = make.bool(K::Call(check, vec![value]));
-                let projection = self.add_fn(make, name, 1, frame, body);
+                let projection = self.field_clause(owner, index, check, &key);
                 clauses.push((owner, projection));
             }
         }
         Ok(clauses)
+    }
+
+    /// Lift a predicate on a field's value into a named predicate on its owner.
+    /// Keep the original clause span even when the owner is in a different file.
+    fn field_clause(&mut self, owner: TypeId, index: usize, check: FnId, label: &str) -> FnId {
+        let make = Make { bool_ty: self.bool_ty(), at: self.program.fns[check.index()].span };
+        let state_ty = self.intern(Type::Def(owner));
+        let def = self.program.def(owner);
+        let TypeDefKind::Struct(fields) = &def.kind else { unreachable!("struct field") };
+        let field = &fields[index];
+        let name = format!("where {}.{} ({label})", def.name, field.name);
+        let mut frame = Frame::new(make);
+        let state = frame.add("self", state_ty);
+        let value = make.expr(K::Field(Box::new(frame.get(state)), index as u32), field.ty);
+        let body = make.bool(K::Call(check, vec![value]));
+        self.add_fn(make, name, 1, frame, body)
     }
 
     fn where_clause(
@@ -131,42 +137,68 @@ impl Lowerer<'_> {
         Ok(check)
     }
 
-    /// Reject other positions until they have their own type checks. An invariant on the
-    /// outer state alone would silently miss a refined constant or a nested copy of it.
-    pub(super) fn state_clauses(&self, clauses: &[(TypeId, FnId)]) -> R<Vec<FnId>> {
+    /// Each refined struct must be the state or a direct field of it. Reject
+    /// unsupported uses before lifting any predicates, even if the same type
+    /// also appears at a supported position.
+    pub(super) fn state_clauses(&mut self, clauses: &[(TypeId, FnId)]) -> R<Vec<FnId>> {
         if clauses.is_empty() {
             return Ok(Vec::new());
         }
+        self.validate_clause_uses(clauses)?;
+        let mut checks = Vec::new();
+        let state = self.program.state;
+        for &(owner, check) in clauses {
+            if owner == state {
+                checks.push(check);
+                continue;
+            }
+            let label =
+                self.program.fns[check.index()].name.trim_start_matches("where ").to_owned();
+            for index in 0..self.program.state_fields().len() {
+                let field = &self.program.state_fields()[index];
+                if self.program.ty(field.ty) == &Type::Def(owner) {
+                    checks.push(self.field_clause(state, index, check, &label));
+                }
+            }
+        }
+        Ok(checks)
+    }
+
+    fn validate_clause_uses(&self, clauses: &[(TypeId, FnId)]) -> R<()> {
         let p = &self.program;
         let diagnostic = |at: ir::Span, message: &str| {
             Diagnostic::new(Span { lo: at.lo, hi: at.hi }, message)
                 .in_file(&p.files[at.file as usize])
         };
-        for &(id, check) in clauses {
-            if id != p.state {
-                return Err(diagnostic(
-                    p.fns[check.index()].span,
-                    "`where` is currently supported only on the model's state struct and its fields",
-                ));
+        let refined: HashSet<_> = clauses.iter().map(|&(id, _)| id).collect();
+        let mut checked = HashSet::from([p.state]);
+        let mut roots: Vec<_> = p.consts.iter().map(|c| (c.ty, c.span)).collect();
+        for field in p.state_fields() {
+            if let Type::Def(id) = *p.ty(field.ty)
+                && id != p.state
+                && refined.contains(&id)
+                && let TypeDefKind::Struct(fields) = &p.def(id).kind
+            {
+                // Only this occurrence is covered by field_clause. Starting the
+                // walk at its children keeps other occurrences visible.
+                checked.insert(id);
+                roots.extend(fields.iter().map(|f| (f.ty, f.span)));
+            } else {
+                roots.push((field.ty, field.span));
             }
         }
         let mut seen = HashSet::new();
-        for (ty, span) in p
-            .consts
-            .iter()
-            .map(|c| (c.ty, c.span))
-            .chain(p.state_fields().iter().map(|f| (f.ty, f.span)))
-        {
+        for (ty, span) in roots {
             let mut pending = vec![ty];
             while let Some(ty) = pending.pop() {
                 if !seen.insert(ty) {
                     continue;
                 }
                 match p.ty(ty) {
-                    Type::Def(id) if *id == p.state => {
+                    Type::Def(id) if refined.contains(id) => {
                         return Err(diagnostic(
                             span,
-                            "a state with a `where` clause cannot also occur in a constant or nested state field",
+                            "a struct with a `where` clause cannot occur in a constant, container or deeper nested field",
                         ));
                     }
                     Type::Def(id) => match &p.def(*id).kind {
@@ -183,6 +215,14 @@ impl Lowerer<'_> {
                 }
             }
         }
-        Ok(clauses.iter().map(|&(_, check)| check).collect())
+        for &(id, check) in clauses {
+            if !checked.contains(&id) {
+                return Err(diagnostic(
+                    p.fns[check.index()].span,
+                    "`where` requires the model's state struct or a struct used directly as a state field",
+                ));
+            }
+        }
+        Ok(())
     }
 }

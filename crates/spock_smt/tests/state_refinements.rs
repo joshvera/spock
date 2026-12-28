@@ -86,3 +86,29 @@ model m { init = State::init; next = State::next; deadlock = false; }
     violation(source, "where State.y (Small)", 1);
     violation(&source.replace("x: 0", "x: 2"), "where State.x (Small)", 0);
 }
+
+#[test]
+fn each_refined_record_field_is_checked_even_when_another_copy_is_valid() {
+    let source = r#"
+struct Account { balance: Int where balance >= 0, limit: Int } where self.balance <= self.limit
+struct State { left: Account, right: Account }
+impl State {
+    action init() -> State {
+        State { left: Account { balance: 0, limit: 0 }, right: Account { balance: 0, limit: 1 } }
+    }
+    action next(self) -> State {
+        Self { ..self, right: Account { balance: self.right.balance + 1, limit: self.right.limit } }
+    }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+    violation(source, "where State.right (Account)", 2);
+    violation(
+        &source.replace("balance: 0, limit: 0", "balance: -1, limit: 0"),
+        "where State.left (Account.balance)",
+        0,
+    );
+    let guarded = source.replace("Self {", "require self.right.balance < self.right.limit; Self {");
+    let p = spock_types::load("account.spock", &guarded, None).unwrap();
+    assert_eq!(prove(&p, &Default::default()).outcome, ProveOutcome::Proved);
+}
