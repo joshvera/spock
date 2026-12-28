@@ -8,6 +8,7 @@ fn check_expr(expr: &str, error: bool) {
 ---- MODULE Arithmetic ----
 EXTENDS Integers, TLC
 VARIABLE x
+Records == [a:1..3, b:{{TRUE,FALSE}}]
 Init == x = 0
 Next == x' = 1 - x
 Safe == {expr}
@@ -69,5 +70,27 @@ fn powers_are_exact_beyond_tlc_integer_width() {
         ["2 ^ 31 = 2147483648", "1 ^ 1000000 = 1", "(-3) ^ 3 = -27", "2 ^ x = x + 1", "0 ^ 1 = 0"]
     {
         check_expr(expr, false);
+    }
+}
+
+#[test]
+fn integer_comparisons_and_record_fields_check_their_value_types_on_demand() {
+    for comparison in [
+        r#""a" < "b""#,
+        r#"[a |-> "q"] \in [a:Nat]"#,
+        r#"[b |-> 1, a |-> TRUE] \in [a:1..3,b:{TRUE,FALSE}]"#,
+        r#"[b |-> 1, a |-> TRUE] \in Records"#,
+        r#"[a |-> 1 \div x] \in [a:Int]"#,
+    ] {
+        check_expr(&format!("PrintT({comparison})"), true);
+        check_expr(&format!(r"x >= 0 \/ PrintT({comparison})"), false);
+    }
+    for comparison in [
+        r#"[a |-> x + 1, b |-> TRUE] \in Records"#,
+        r#"[a |-> x - 2] \notin [a:Nat]"#,
+        r#"[a |-> "q"] \notin [b:Nat]"#,
+        r#"[a |-> 2, b |-> "q"] \notin [b:Nat,a:0..1]"#,
+    ] {
+        check_expr(comparison, false);
     }
 }

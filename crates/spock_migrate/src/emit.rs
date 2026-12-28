@@ -1569,6 +1569,107 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    // Record literal types are inferred by field names, so a matching
+    // struct name alone cannot establish membership. Check scalar fields
+    // against the domains by name in TLC's canonical order. This also
+    // avoids constructing a struct with the wrong field types.
+    fn literal_record_membership(
+        &mut self,
+        values: &[(String, Expr)],
+        rhs: &Expr,
+        scope: &Scope,
+    ) -> Option<String> {
+        let target = if let ExprKind::Ident(name) = &rhs.kind
+            && !scope.locals.contains_key(name)
+            && !self.env.cfg_overrides.contains_key(name)
+            && let Some(&def) = self.defs.get(name.as_str())
+            && def.params.is_empty()
+        {
+            &def.body
+        } else {
+            rhs
+        };
+        let ExprKind::RecordSet(fields) = &target.kind else { return None };
+        let scalar = |e: &Expr| match e.kind {
+            ExprKind::Str(_) => Some(Ty::Str),
+            ExprKind::Prefix(PrefixOp::Neg, _)
+            | ExprKind::Infix(
+                InfixOp::Add
+                | InfixOp::Sub
+                | InfixOp::Mul
+                | InfixOp::Div
+                | InfixOp::Mod
+                | InfixOp::Pow,
+                _,
+                _,
+            ) => Some(Ty::Int),
+            _ => match self.guess_expr_ty(e, scope)? {
+                Ty::Bool => Some(Ty::Bool),
+                Ty::Str => Some(Ty::Str),
+                Ty::Int | Ty::Nat | Ty::Range { .. } => Some(Ty::Int),
+                _ => None,
+            },
+        };
+        let types = values.iter().map(|(_, v)| scalar(v)).collect::<Option<Vec<_>>>()?;
+        let domains = fields
+            .iter()
+            .map(|(key, set)| {
+                let ty = match &set.kind {
+                    ExprKind::NatSet if self.env.nat_override.is_none() => Ty::Int,
+                    ExprKind::IntSet | ExprKind::Infix(InfixOp::Range, _, _) => Ty::Int,
+                    ExprKind::BoolSet => Ty::Bool,
+                    ExprKind::StrSet => Ty::Str,
+                    ExprKind::SetLit(items) => {
+                        let first = scalar(items.first()?)?;
+                        if !items.iter().all(|v| scalar(v).as_ref() == Some(&first)) {
+                            return None;
+                        }
+                        first
+                    }
+                    _ => return None,
+                };
+                Some((key, (set, ty)))
+            })
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        let mut body = String::from("{ ");
+        let mut bindings = BTreeMap::new();
+        for (i, ((key, value), ty)) in values.iter().zip(&types).enumerate() {
+            let local = fresh_local_name(&format!("_field_{i}"), scope);
+            let val = self.emit_expr(value, scope, Some(ty));
+            body.push_str(&format!("let {local} = {val}; "));
+            bindings.insert(key, (local, ty));
+        }
+        let same_keys = bindings.keys().eq(domains.keys());
+        let mut checks = Vec::new();
+        for (i, (key, (set, ty))) in domains.into_iter().enumerate() {
+            let domain = fresh_local_name(&format!("_domain_{i}"), scope);
+            if matches!(set.kind, ExprKind::SetLit(_) | ExprKind::Infix(InfixOp::Range, _, _)) {
+                let src = self.emit_expr(set, scope, Some(&Ty::Set(Box::new(ty.clone()))));
+                body.push_str(&format!("let {domain} = {src}; "));
+            }
+            if !same_keys {
+                continue;
+            }
+            let (local, actual) = &bindings[key];
+            let check = if **actual != ty {
+                "(choose _compatible_field in {false} { false })".to_string()
+            } else {
+                match set.kind {
+                    ExprKind::NatSet => format!("{local} >= 0"),
+                    ExprKind::IntSet | ExprKind::BoolSet | ExprKind::StrSet => continue,
+                    _ => format!("{local} in {domain}"),
+                }
+            };
+            checks.push(check);
+        }
+        if !same_keys {
+            checks.push("false".into());
+        }
+        body.push_str(&if checks.is_empty() { "true".to_string() } else { checks.join(" && ") });
+        body.push_str(" }");
+        Some(body)
+    }
+
     fn try_emit_structural_membership(
         &mut self,
         lhs: &Expr,
@@ -7218,6 +7319,26 @@ impl<'a> Emitter<'a> {
         scope: &Scope,
         expected: Option<&Ty>,
     ) -> String {
+        if matches!(op, InfixOp::In | InfixOp::NotIn)
+            && let ExprKind::RecordLit(fields) = &lhs.kind
+            && let Some(check) = self.literal_record_membership(fields, rhs, scope)
+        {
+            return if matches!(op, InfixOp::NotIn) { format!("!({check})") } else { check };
+        }
+        // Spock orders strings, while the imported integer operators only
+        // accept numbers. Keep the error under the original demand guard.
+        if matches!(op, InfixOp::Lt | InfixOp::Le | InfixOp::Gt | InfixOp::Ge)
+            && [lhs, rhs].iter().any(|e| {
+                matches!(e.kind, ExprKind::Str(_) | ExprKind::Bool(_))
+                    || matches!(self.guess_expr_ty(e, scope), Some(Ty::Str | Ty::Bool))
+            })
+        {
+            let left = self.emit_expr(lhs, scope, None);
+            let right = self.emit_expr(rhs, scope, None);
+            return format!(
+                "{{ let _args = ({left}, {right}); choose _integer_args in {{false}} {{ false }} }}"
+            );
+        }
         // Resolve empty products and function spaces before constructing
         // their factors. A factor such as Int cannot be enumerated.
         match op {
