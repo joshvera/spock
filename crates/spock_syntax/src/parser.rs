@@ -915,6 +915,7 @@ impl Parser {
             self_param,
             params,
             ret,
+            contracts: Vec::new(),
             span: start.to(body.span),
             body,
         })
@@ -967,6 +968,23 @@ impl Parser {
     fn fn_item(&mut self) -> Result<FnItem> {
         let start = self.span();
         let h = self.fn_header()?;
+        let mut contracts = Vec::new();
+        // As for `if`, an unparenthesized brace after a name starts the body.
+        // Outside this position both words remain ordinary identifiers.
+        while let Tok::Ident(word) = self.peek() {
+            let kind = match word.as_str() {
+                "requires" => ContractKind::Requires,
+                "ensures" => ContractKind::Ensures,
+                _ => break,
+            };
+            let keyword = self.bump().span;
+            if contracts.len() >= MAX_EXPR_DEPTH {
+                return Err(self.too_deep(keyword, "contract"));
+            }
+            let predicate = self.expr_restricted(NO_STRUCT)?;
+            let span = keyword.to(predicate.span);
+            contracts.push(ContractClause { kind, predicate, span });
+        }
         let body = self.block()?;
         Ok(FnItem {
             is_spec: h.is_spec,
@@ -976,6 +994,7 @@ impl Parser {
             self_param: h.self_param,
             params: h.params,
             ret: h.ret,
+            contracts,
             span: start.to(body.span),
             body,
         })

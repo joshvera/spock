@@ -2449,6 +2449,16 @@ impl<'a> Lowerer<'a> {
             self.in_unit(unit, |this| {
                 let file = this.unit().file;
                 for item in &file.items {
+                    let declarations = match item {
+                        Item::Fn(f) => std::slice::from_ref(f),
+                        Item::Impl(i) => &i.items[..],
+                        _ => &[],
+                    };
+                    for f in declarations {
+                        if let Some(clause) = f.contracts.first() {
+                            return err(clause.span, "contract checking is not available yet");
+                        }
+                    }
                     if let Item::Fn(f) = item
                         && !f.type_params.is_empty()
                     {

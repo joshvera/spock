@@ -990,6 +990,18 @@ impl<'a> Annotator<'a> {
                 {
                     self.unary(sp.span, Punct::Amp)?;
                 }
+                for clause in &f.contracts {
+                    if let Some(first) = self.index(clause.span.lo) {
+                        let last = self.tokens.partition_point(|t| t.span.lo < clause.span.hi) - 1;
+                        self.layout.tokens[first].group_end = Some(last);
+                        self.layout.tokens[first].group_break = true;
+                        self.layout.tokens[first].space_right = true;
+                    }
+                    self.work.push(Visit::Expr(&clause.predicate));
+                }
+                if !f.contracts.is_empty() {
+                    self.boundary(f.body.span.lo, Break::Line);
+                }
                 self.work.push(Visit::Block(&f.body));
                 self.work.push(Visit::Type(&f.ret));
                 self.work.extend(f.params.iter().map(|p| Visit::Type(&p.ty)));
