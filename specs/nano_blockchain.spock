@@ -1,0 +1,247 @@
+// Andrew Helwer's NanoBlockchain/MCNano in tlaplus/Examples. Both keys of an
+// account and the node owning it use the same index. In all three configs,
+// KeyPair and Ownership are bijections between the two-element domains.
+// A missing map entry represents NoBlock. Hashes are opaque slots, assigned
+// in order of first use, exactly as in MCNano's finite CalculateHashImpl.
+
+const HASHES: Int;
+const GENESIS_BALANCE: Int = 3;
+
+type Hash = 0..HASHES;
+
+type Account = 0..2;
+
+type Balance = 0..=GENESIS_BALANCE;
+
+type Block =
+    | Genesis(Account)
+    | Open(Account, Hash, Account)
+    | Send(Hash, Balance, Account)
+    | Receive(Hash, Hash)
+    | Change(Hash, Account)
+
+struct Signed {
+    block: Block,
+    signer: Account,
+    data: Hash,
+}
+
+type Ledger = Map<Hash, Signed>;
+
+type Ledgers = Map<Account, Ledger>;
+
+type Inboxes = Map<Account, Set<Signed>>;
+
+struct State {
+    hashes: Map<Hash, Block>,
+    last: Option<Hash>,
+    ledgers: Ledgers,
+    received: Inboxes,
+}
+
+fn owner(ledger: Ledger, hash: Hash) -> Account {
+    match ledger[hash].block {
+        Genesis(a) => a,
+        Open(a, _, _) => a,
+        Send(previous, _, _) => owner(ledger, previous),
+        Receive(previous, _) => owner(ledger, previous),
+        Change(previous, _) => owner(ledger, previous),
+    }
+}
+
+fn balance(ledger: Ledger, hash: Hash) -> Int {
+    match ledger[hash].block {
+        Genesis(_) => GENESIS_BALANCE,
+        Open(_, source, _) => value_sent(ledger, source),
+        Send(_, amount, _) => amount,
+        Receive(previous, source) => balance(ledger, previous) + value_sent(ledger, source),
+        Change(previous, _) => balance(ledger, previous),
+    }
+}
+
+fn value_sent(ledger: Ledger, hash: Hash) -> Int {
+    match ledger[hash].block {
+        Send(previous, amount, _) => balance(ledger, previous) - amount,
+        _ => 0,
+    }
+}
+
+fn addressed_to(ledger: Ledger, hash: Hash, account: Account) -> Bool {
+    hash in ledger.keys()
+    && match ledger[hash].block {
+        Send(_, _, dest) => dest == account,
+        _ => false,
+    }
+}
+
+fn is_open(ledger: Ledger, account: Account) -> Bool {
+    exists h in ledger.keys() {
+        match ledger[h].block {
+            Genesis(a) => a == account,
+            Open(a, _, _) => a == account,
+            _ => false,
+        }
+    }
+}
+
+fn was_received(ledger: Ledger, source: Hash) -> Bool {
+    exists h in ledger.keys() {
+        match ledger[h].block {
+            Open(_, from, _) => from == source,
+            Receive(_, from) => from == source,
+            _ => false,
+        }
+    }
+}
+
+fn valid(ledger: Ledger, block: Block, signer: Account) -> Bool {
+    match block {
+        Genesis(_) => false,
+        Open(a, src, _) => signer == a && addressed_to(ledger, src, a),
+        Send(prev, amount, _) => prev in ledger.keys()
+        && signer == owner(ledger, prev)
+        && amount <= balance(ledger, prev),
+        Receive(prev, src) => prev in ledger.keys()
+        && signer == owner(ledger, prev)
+        && addressed_to(ledger, src, signer),
+        Change(prev, _) => prev in ledger.keys() && signer == owner(ledger, prev),
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            hashes: {},
+            last: None,
+            ledgers: {n -> {} for n in 0..2},
+            received: {n -> {} for n in 0..2},
+        }
+    }
+
+    fn hash_of(self, block: Block) -> Hash {
+        if exists h in self.hashes.keys() {
+            self.hashes[h] == block
+        } {
+            choose h in self.hashes.keys() {
+                self.hashes[h] == block
+            }
+        } else {
+            choose h in 0..HASHES {
+                !(h in self.hashes.keys())
+            }
+        }
+    }
+
+    action genesis(self, signer: Account) -> State {
+        require self.last == None;
+        let block = Genesis(signer);
+        let data = self.hash_of(block);
+        let msg = Signed { block, signer, data };
+        Self {
+            ..self,
+            hashes: self.hashes.update(data, block),
+            last: Some(data),
+            ledgers: {n -> self.ledgers[n].update(data, msg) for n in 0..2},
+        }
+    }
+
+    action broadcast(self, signer: Account, block: Block) -> State {
+        require valid(self.ledgers[signer], block, signer);
+        let data = self.hash_of(block);
+        let msg = Signed { block, signer, data };
+        Self {
+            ..self,
+            hashes: self.hashes.update(data, block),
+            last: Some(data),
+            received: {n -> self.received[n] | {msg} for n in 0..2},
+        }
+    }
+
+    action create(self, n: Account) -> State {
+        let ledger = self.ledgers[n];
+        any {
+            any src in ledger.keys(),
+            rep in 0..2 {
+                self.broadcast(n, Open(n, src, rep))
+            },
+            any prev in ledger.keys() {
+                any amount in 0..=GENESIS_BALANCE,
+                dest in 0..2 {
+                    self.broadcast(n, Send(prev, amount, dest))
+                },
+                any src in ledger.keys() {
+                    self.broadcast(n, Receive(prev, src))
+                },
+                any rep in 0..2 {
+                    self.broadcast(n, Change(prev, rep))
+                },
+            },
+        }
+    }
+
+    action process(self, n: Account, msg: Signed) -> State {
+        let ledger = self.ledgers[n];
+        require valid(ledger, msg.block, msg.signer);
+        require match msg.block {
+            Open(a, _, _) => !is_open(ledger, a),
+            Receive(_, src) => !was_received(ledger, src),
+            _ => true,
+        };
+        let h = self.hash_of(msg.block);
+        require msg.data == h;
+        Self {
+            ..self,
+            hashes: self.hashes.update(h, msg.block),
+            last: Some(h),
+            ledgers: self.ledgers.update(n, ledger.update(h, msg)),
+            received: self.received.update(n, self.received[n] - {msg}),
+        }
+    }
+
+    action next(self) -> State {
+        if self.hashes.len() == HASHES {
+            self
+        } else {
+            any n in 0..2 {
+                self.genesis(n),
+                self.create(n),
+                any msg in self.received[n] {
+                    self.process(n, msg)
+                },
+            }
+        }
+    }
+
+    // MCNano's SafetyInvariant checks signatures. BalanceInvariant is
+    // defined separately in Nano but is not requested by these configs.
+    fn safety(self) -> Bool {
+        all n in 0..2 {
+            let ledger = self.ledgers[n];
+            all h in ledger.keys() {
+                ledger[h].signer == owner(ledger, h) && ledger[h].data == h
+            }
+        }
+    }
+
+    fn view(self) -> (Ledgers, Inboxes) {
+        (self.ledgers, self.received)
+    }
+}
+
+model small {
+    const HASHES = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [State::safety];
+    view = State::view;
+}
+
+model medium {
+    ..small;
+    const HASHES = 4;
+}
+
+model large {
+    ..small;
+    const HASHES = 5;
+}

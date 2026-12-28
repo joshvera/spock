@@ -147,10 +147,11 @@ struct Found {
 }
 
 impl Found {
-    /// `at` starts over on every parent. Count earlier parents in this worker's level too.
+    /// Count every generated successor, including duplicates. `at` starts at zero for
+    /// each parent. `generated` already counts the earlier parents on this worker.
     #[inline]
     fn memory_sample_due(&self, at: u32) -> bool {
-        self.generated.wrapping_add(u64::from(at)) & 255 == 255
+        self.generated.wrapping_add(u64::from(at)) & 0xff == 0xff
     }
 
     /// Notes that `id`, a state new in this level, was found at `pos`, for the tests.
@@ -159,6 +160,21 @@ impl Found {
         #[cfg(test)]
         self.arrivals.push((_id, _pos));
     }
+}
+
+#[test]
+fn memory_sampling_counts_successors_across_parents() {
+    let mut found = Found::default();
+    let mut samples = Vec::new();
+    for count in [1u32, 253, 3, 600] {
+        for at in 0..count {
+            if found.memory_sample_due(at) {
+                samples.push(found.generated + u64::from(at) + 1);
+            }
+        }
+        found.generated += u64::from(count);
+    }
+    assert_eq!(samples, [256, 512, 768]);
 }
 
 /// A worker's way to a state's seen-set entry: the state itself, or under a symmetry the
@@ -324,6 +340,7 @@ struct Shared<'a> {
     /// How a test breaks the search.
     #[cfg(test)]
     fault: Option<Fault>,
+    clock: Option<(Instant, Duration)>,
 }
 
 impl<'s> Shared<'s> {
@@ -363,6 +380,11 @@ impl<'s> Shared<'s> {
     /// The fields of the state whose slots are `slots`.
     fn fields(&self, store: &Store, slots: &[Word]) -> Vec<Value> {
         decode_fields(self.program, &self.compiled.code.layout, store, slots)
+    }
+
+    fn expired(&self) -> Option<Duration> {
+        let (start, limit) = self.clock?;
+        (start.elapsed() >= limit).then_some(limit)
     }
 
     fn needs_growth(&self) -> bool {
@@ -585,12 +607,20 @@ fn overflowing(
 /// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
 /// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
-    checked(program, options, backend, false, None, &mut Tier::Eager).0
+    checked(program, options, backend, false, None, &mut Tier::Eager, None).0
+}
+
+pub(crate) fn check_with_bitmap(
+    program: &Program,
+    options: &Options,
+    bitmap: &mut [u8; crate::cov::MAP_SIZE],
+) -> Report {
+    checked(program, options, Backend::Vm, false, None, &mut Tier::Eager, Some(bitmap)).0
 }
 
 /// Like [`check`], using tiered execution (Tier 0 VM -> Tier 1 Cranelift JIT once hot).
 pub(crate) fn check_tiered(program: &Program, options: &Options, backend: Backend) -> Report {
-    checked(program, options, backend, false, None, &mut Tier::Adaptive).0
+    checked(program, options, backend, false, None, &mut Tier::Adaptive, None).0
 }
 
 /// [`check`], then the coverage of `next`'s actions when nothing was violated
@@ -600,7 +630,7 @@ pub(crate) fn cover_actions(
     options: &Options,
     backend: Backend,
 ) -> (Report, Option<Coverage>) {
-    checked(program, options, backend, true, None, &mut Tier::Adaptive)
+    checked(program, options, backend, true, None, &mut Tier::Adaptive, None)
 }
 
 /// [`check`], recording which arms of the model's decisions some reachable state's successors
@@ -611,7 +641,8 @@ pub(crate) fn check_arms(
     backend: Backend,
 ) -> (Report, Vec<(Arm, bool)>) {
     let mut arms = Vec::new();
-    let report = checked(program, options, backend, false, Some(&mut arms), &mut Tier::Adaptive).0;
+    let report =
+        checked(program, options, backend, false, Some(&mut arms), &mut Tier::Adaptive, None).0;
     (report, arms)
 }
 
@@ -629,7 +660,7 @@ pub(crate) fn check_packed(
     request: crate::packed_cpu::Request,
 ) -> Result<crate::packed_cpu::Run, String> {
     let mut tier = Tier::Packed(request);
-    let report = checked(program, options, Backend::MachineCode, false, None, &mut tier).0;
+    let report = checked(program, options, Backend::MachineCode, false, None, &mut tier, None).0;
     match tier {
         Tier::Packed(req) => req.finish(report),
         _ => Err("packed CPU configuration lost".into()),
@@ -643,6 +674,7 @@ fn checked(
     cover: bool,
     arms: Option<&mut Vec<(Arm, bool)>>,
     tier: &mut Tier,
+    bitmap: Option<&mut [u8; crate::cov::MAP_SIZE]>,
 ) -> (Report, Option<Coverage>) {
     let flat = spock_ir::sroa::flatten_opaque_fields(program);
     let active = flat.as_ref().map_or(program, |f| &f.program);
@@ -656,7 +688,7 @@ fn checked(
         if !cover && arms.is_none() { crate::seqfilter::rewrite(search_prog) } else { None };
     let search_prog = seq_opt.as_ref().unwrap_or(search_prog);
     let (mut report, mut coverage) =
-        checked_inner(search_prog, options, backend, cover, arms, tier);
+        checked_inner(search_prog, options, backend, cover, arms, tier, bitmap);
     if let Some(c) = &coi {
         replay_coi_trace(active, &c.live_fields, &mut report, backend, options.rewrites);
     }
@@ -892,6 +924,7 @@ fn checked_inner(
     cover: bool,
     arms: Option<&mut Vec<(Arm, bool)>>,
     tier: &mut Tier,
+    bitmap: Option<&mut [u8; crate::cov::MAP_SIZE]>,
 ) -> (Report, Option<Coverage>) {
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
@@ -916,8 +949,14 @@ fn checked_inner(
                 return (report, None);
             }
         };
-        let (mut report, reached_graph_checks, coverage) =
-            run(&lowered, options, backend, cover, arms, tier);
+        // The single VM worker runs here, on the coordinator's big stack.
+        // Installing a thread-local bitmap on the calling thread loses every
+        // edge on platforms where on_big_stack spawns a scoped thread.
+        let search = || run(&lowered, options, backend, cover, arms, tier);
+        let (mut report, reached_graph_checks, coverage) = match bitmap {
+            Some(map) => crate::cov::with_coverage_map(map, search),
+            None => search(),
+        };
         if !reached_graph_checks {
             report.unchecked = lowered.unchecked;
         } else if lowered.past.plan.is_some() || !lowered.temporal_ext.is_empty() {
@@ -1427,6 +1466,7 @@ fn seed_here<R: Send>(
         sleep: OnceLock::new(),
         #[cfg(test)]
         fault: options.probe.and_then(|p| p.fault),
+        clock: options.max_duration.map(|limit| (started, limit)),
     };
     std::thread::scope(|s| {
         let mut search = Search {
@@ -1592,7 +1632,8 @@ fn run(
                 && !cover
                 && arms.is_none()
                 && options.max_distinct.is_none()
-                && options.max_generated.is_none(),
+                && options.max_generated.is_none()
+                && options.max_duration.is_none(),
             arms: arms.is_some(),
             tiered: !matches!(tier, Tier::Eager),
         },
@@ -1680,6 +1721,7 @@ fn run(
         && !arming
         && options.max_distinct.is_none()
         && options.max_generated.is_none()
+        && options.max_duration.is_none()
         && !options.auto_symmetry
         && fns.is_empty()
         && !record
@@ -1728,6 +1770,7 @@ fn run(
         sleep: OnceLock::new(),
         #[cfg(test)]
         fault: options.probe.and_then(|p| p.fault),
+        clock: options.max_duration.map(|limit| (started, limit)),
     };
     let por_active = !compiled.por_candidates.is_empty();
     let result = std::thread::scope(|s| {
@@ -1880,10 +1923,35 @@ struct Search<'a, 'm> {
 }
 
 impl Search<'_, '_> {
+    // Called only at barriers, where even a partially explored level is
+    // accounted for and no worker is using the tables. Never run temporal
+    // checks or report a deadlock on that incomplete graph.
+    fn timeout(&self, limit: Duration, depth: u32) -> (Outcome, u32) {
+        let message = format!(
+            "time limit {limit:?} reached after {} distinct states, {} generated, depth {depth}",
+            self.distinct, self.generated
+        );
+        (Outcome::Error { message, span: None, trace: Vec::new() }, depth)
+    }
+
     /// Finds the initial states on every worker, in the order one worker running `init`
     /// alone would find them. Returns the outcome if the check stops there.
     fn initial(&mut self) -> Option<(Outcome, u32)> {
         let shared = self.shared;
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        if shared.clock.is_some() {
+            return Some((
+                Outcome::Error {
+                    message: "time limits require an engine with a monotonic clock".to_owned(),
+                    span: None,
+                    trace: Vec::new(),
+                },
+                0,
+            ));
+        }
+        if let Some(limit) = shared.expired() {
+            return Some(self.timeout(limit, 0));
+        }
         if shared.compiled.code.init_heavy
             && shared.compiled.code.wants_native
             && shared.compiled.code.native.get().is_none()
@@ -1921,6 +1989,11 @@ impl Search<'_, '_> {
             ));
         }
         let mut found = std::mem::take(&mut *shared.found.lock().expect("found"));
+        if let Some(limit) = shared.expired() {
+            self.distinct = found.iter().map(|f| f.new.len()).sum();
+            self.generated = found.iter().flat_map(|f| &f.units).map(|(_, n)| n).sum();
+            return Some(self.timeout(limit, u32::from(self.distinct > 0)));
+        }
         self.keep(&mut found, None);
         let seen = shared.seen;
         let mut new: Vec<(u64, StateId)> =
@@ -2166,6 +2239,9 @@ impl Search<'_, '_> {
         let mut inline_keys = Keys::default();
         let mut inline_sleeper = None;
         loop {
+            if let Some(limit) = shared.expired() {
+                return self.timeout(limit, depth);
+            }
             let frontier = self.frontiers.last().expect("a frontier").clone();
             if frontier.is_empty() {
                 self.sleep_summary();
@@ -2248,6 +2324,12 @@ impl Search<'_, '_> {
                     },
                     depth,
                 );
+            }
+            if let Some(limit) = shared.expired() {
+                let new = found.iter().map(|f| f.new.len()).sum::<usize>();
+                self.distinct += new;
+                self.generated += found.iter().map(|f| f.generated).sum::<u64>();
+                return self.timeout(limit, depth + u32::from(new > 0));
             }
             self.keep(&mut found, Some(&level.frontier));
             if let Some((outcome, deeper)) = self.problem(&level, &found) {
@@ -2381,19 +2463,18 @@ impl Search<'_, '_> {
         if ids.is_empty() {
             return (Outcome::Ok, Vec::new());
         }
+        let remaining = |checked: usize| -> Vec<String> {
+            live.properties[checked..]
+                .iter()
+                .map(|p| p.name.clone())
+                .chain(branch.formulas.iter().map(|(name, _)| (*name).to_owned()))
+                .chain(past.names.iter().cloned())
+                .chain(temporal_ext.names.iter().cloned())
+                .collect()
+        };
         let graph = match self.graph(&ids) {
             Ok(graph) => Arc::new(graph),
-            Err(err) => {
-                let unchecked = live
-                    .properties
-                    .iter()
-                    .map(|p| p.name.clone())
-                    .chain(branch.formulas.iter().map(|(name, _)| (*name).to_owned()))
-                    .chain(past.names.iter().cloned())
-                    .chain(temporal_ext.names.iter().cloned())
-                    .collect();
-                return (temporal_error(err), unchecked);
-            }
+            Err(err) => return (temporal_error(err), remaining(0)),
         };
         let initial: Vec<u32> = (0..self.frontiers[0].len() as u32).collect();
         if self.shared.compiled.code.wants_native
@@ -2411,19 +2492,18 @@ impl Search<'_, '_> {
                 && self.started.elapsed().as_millis() >= min_ms
                 && let Err(err) = self.shared.compiled.code.promote_native(self.shared.store)
             {
-                return (temporal_error(err), Vec::new());
+                return (temporal_error(err), remaining(0));
             }
         }
         if !live.properties.is_empty() {
-            let outcome = self.liveness(live, &ids, graph.clone(), &initial);
+            let (outcome, checked) = self.liveness(live, &ids, graph.clone(), &initial);
             if outcome != Outcome::Ok {
-                let unchecked = branch
-                    .formulas
-                    .iter()
-                    .map(|(name, _)| (*name).to_owned())
-                    .chain(past.names.iter().cloned())
-                    .chain(temporal_ext.names.iter().cloned())
-                    .collect();
+                let mut unchecked = remaining(checked);
+                // A failed conjunct decides the whole property, even when another
+                // conjunct was sent to the extension checker.
+                if let Outcome::TemporalViolated { name, .. } = &outcome {
+                    unchecked.retain(|other| other != name);
+                }
                 return (outcome, unchecked);
             }
         }
@@ -2458,6 +2538,7 @@ impl Search<'_, '_> {
             return (Outcome::Ok, Vec::new());
         }
         let mut fair_instances = Vec::new();
+        let mut fair_suffix = None;
         let fair_eval = if !fairness.is_empty() {
             let mut planner = live::Planner::for_formula(String::new());
             match self
@@ -2466,16 +2547,20 @@ impl Search<'_, '_> {
                 Ok(instances) => fair_instances = instances,
                 Err(err) => return (temporal_error(err), ext.names.clone()),
             }
-            let fair_plan = planner.finish_preds();
-            let eval = Arc::new(live::Eval::new(&fair_plan, graph.clone()));
+            let plan = live::Continuations::from_instances(planner, fair_instances.clone());
+            let eval = Arc::new(live::Eval::new(&plan.predicates, graph.clone()));
             if let Some(err) = run_live(
                 self.shared,
                 self.crew.as_mut(),
                 &eval,
                 ids,
-                live::Job::formulas(&fair_plan),
+                live::Job::formulas(&plan.predicates),
             ) {
                 return (temporal_error(err), ext.names.clone());
+            }
+            if !fair_instances.is_empty() && ext.needs_fair_prefixes() {
+                let seeds = plan.evaluated_cycle_seeds(&eval.values(), initial);
+                fair_suffix = Some(branch::Check::new(&graph).fair_predecessors(&seeds));
             }
             Some(eval)
         } else {
@@ -2502,6 +2587,7 @@ impl Search<'_, '_> {
                 let fair = temporal_ext::ModelFair {
                     instances: &fair_instances,
                     values: fair_values.as_ref(),
+                    suffix: fair_suffix.as_deref(),
                 };
                 // SAFETY: `record == true` disables `StatePacker`; workers wait at the barrier.
                 let words = |n: u32| &as_words(unsafe { seen.get(ids[n as usize]) })[..vars];
@@ -2589,40 +2675,41 @@ impl Search<'_, '_> {
     }
 
     /// Plans LTL here, has the workers evaluate its predicates, then searches the product.
+    /// Returns the number of LTL properties decided, including a violation.
     fn liveness(
         &mut self,
         live: &Live,
         ids: &Arc<[StateId]>,
         graph: Arc<live::Graph>,
         initial: &[u32],
-    ) -> Outcome {
+    ) -> (Outcome, usize) {
         let shared = self.shared;
         let plan = match self.temporal_plan(ids[0], |env| live::plan(live, env)) {
             Ok(plan) => plan,
-            Err(err) => return temporal_error(err),
+            Err(err) => return (temporal_error(err), 0),
         };
         let eval = Arc::new(live::Eval::new(&plan, graph));
         if let Some(err) =
             run_live(shared, self.crew.as_mut(), &eval, ids, live::Job::formulas(&plan))
         {
-            return temporal_error(err);
+            return (temporal_error(err), 0);
         }
         let values = eval.values();
         let mut found = None;
-        for k in 0..plan.parts() {
+        for (k, owner) in plan.part_owners().enumerate() {
             let part = live::PartSearch::new(&plan, k, &values, initial);
             if let Some(job) = part.fairness()
                 && let Some(err) = run_live(shared, self.crew.as_mut(), &eval, ids, job)
             {
-                return temporal_error(err);
+                return (temporal_error(err), owner);
             }
-            found = part.finish();
-            if found.is_some() {
+            if let Some(lasso) = part.finish() {
+                found = Some((lasso, owner + 1));
                 break;
             }
         }
-        let Some(lasso) = found else {
-            return Outcome::Ok;
+        let Some((lasso, checked)) = found else {
+            return (Outcome::Ok, live.properties.len());
         };
         let states: Vec<StateId> = lasso.states.iter().map(|n| ids[*n as usize]).collect();
         let mut trace = vec![self.values(states[0])];
@@ -2634,7 +2721,7 @@ impl Search<'_, '_> {
             to if to + 1 == states.len() => Ending::Stutters,
             to => Ending::Back { to, step: self.step_into(last, states[to]) },
         };
-        Outcome::TemporalViolated { name: lasso.name, trace, ending }
+        (Outcome::TemporalViolated { name: lasso.name, trace, ending }, checked)
     }
 
     fn past_safety(
@@ -2715,7 +2802,7 @@ impl Search<'_, '_> {
         let values = eval.values();
         for (k, (name, formula)) in branch.formulas.iter().enumerate() {
             let failure =
-                match check.decide(formula, initial, |f, s| values.state(branch.indices[&f], s)) {
+                match check.decide(formula, initial, |f| values.state_mask(branch.indices[&f])) {
                     branch::Decision::Holds => continue,
                     branch::Decision::Witness { kind, states } => {
                         let trace = match self.witness_trace(ids, &states) {
@@ -3293,6 +3380,24 @@ fn find_initial<'c, 's>(
             cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
             return Ok(false);
         }
+        // A constrained-out or duplicate state still costs one emission. Test the
+        // budget after checking its invariants, just as for a new in-model state.
+        let keep_going = || {
+            if let Some(max) = shared.max_generated
+                && shared.generated_count.fetch_add(1, Ordering::Relaxed) + 1 > max
+            {
+                cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
+                return false;
+            }
+            if emitted.is_multiple_of(256)
+                && (shared.expired().is_some()
+                    || (shared.budget.max_bytes.is_some() && !shared.check_memory(0)))
+            {
+                cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
+                return false;
+            }
+            true
+        };
         let in_model =
             failing(checks, heap, &compiled.constraints, state, None, Fields::ALL)?.is_none();
         if !in_model {
@@ -3303,7 +3408,7 @@ fn find_initial<'c, 's>(
                 cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
                 return Ok(false);
             }
-            return Ok(true);
+            return Ok(keep_going());
         }
         let mut packed_init = Vec::new();
         let words = if let Some(p) = &shared.packer {
@@ -3338,20 +3443,7 @@ fn find_initial<'c, 's>(
                 }
             }
         }
-        if let Some(max) = shared.max_generated
-            && shared.generated_count.fetch_add(1, Ordering::Relaxed) + 1 > max
-        {
-            cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
-            return Ok(false);
-        }
-        if shared.budget.max_bytes.is_some()
-            && (found.new.len() & 0xff) == 0
-            && !shared.check_memory(0)
-        {
-            cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(keep_going())
     });
     let split = walk.split.take().expect("the splitter");
     if let Err(err) = result {
@@ -3359,7 +3451,7 @@ fn find_initial<'c, 's>(
         found.event = Some((pos, Problem::Error(err)));
         cut.fetch_min(pos >> 32, Ordering::Relaxed);
     }
-    found.units = split.units;
+    found.units = split.into_units();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3542,6 +3634,16 @@ impl<'s> Look<'_, '_, '_, 's> {
                 self.look(heap, at, entry, hash)
             };
             let event = match res {
+                Ok(Flow::Go)
+                    if (self.shared.budget.max_bytes.is_some() || self.shared.clock.is_some())
+                        && self.found.memory_sample_due(at)
+                        && (self.shared.expired().is_some()
+                            || (self.shared.budget.max_bytes.is_some()
+                                && !self.shared.check_memory(0))) =>
+                {
+                    self.level.cut.fetch_min(self.p, Ordering::Relaxed);
+                    None
+                }
                 Ok(Flow::Go) => continue,
                 Ok(Flow::Stop) => None,
                 Ok(Flow::Problem(problem)) => Some((at, problem)),
@@ -3606,13 +3708,6 @@ impl<'s> Look<'_, '_, '_, 's> {
             }
             if let Some(max) = shared.max_generated
                 && shared.generated_count.fetch_add(1, Ordering::Relaxed) + 1 > max
-            {
-                level.cut.fetch_min(p, Ordering::Relaxed);
-                return Ok(Flow::Stop);
-            }
-            if shared.budget.max_bytes.is_some()
-                && self.found.memory_sample_due(at)
-                && !shared.check_memory(0)
             {
                 level.cut.fetch_min(p, Ordering::Relaxed);
                 return Ok(Flow::Stop);
@@ -3701,13 +3796,6 @@ impl<'s> Look<'_, '_, '_, 's> {
         }
         if let Some(max) = shared.max_generated
             && shared.generated_count.fetch_add(1, Ordering::Relaxed) + 1 > max
-        {
-            level.cut.fetch_min(p, Ordering::Relaxed);
-            return Ok(Flow::Stop);
-        }
-        if shared.budget.max_bytes.is_some()
-            && self.found.memory_sample_due(at)
-            && !shared.check_memory(0)
         {
             level.cut.fetch_min(p, Ordering::Relaxed);
             return Ok(Flow::Stop);
@@ -3827,13 +3915,6 @@ impl<'s> Look<'_, '_, '_, 's> {
             level.cut.fetch_min(p, Ordering::Relaxed);
             return Ok(Flow::Stop);
         }
-        if shared.budget.max_bytes.is_some()
-            && self.found.memory_sample_due(at)
-            && !shared.check_memory(0)
-        {
-            level.cut.fetch_min(p, Ordering::Relaxed);
-            return Ok(Flow::Stop);
-        }
         Ok(Flow::Go)
     }
 }
@@ -3874,7 +3955,7 @@ fn expand_level<'c, 's>(
             level.cut.store(0, Ordering::Release);
             return;
         }
-        if (claims_done & 0x3f) == 0 && !shared.check_memory(0) {
+        if shared.expired().is_some() || ((claims_done & 0x3f) == 0 && !shared.check_memory(0)) {
             level.cut.store(0, Ordering::Release);
             return;
         }

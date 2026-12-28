@@ -4396,6 +4396,11 @@ fn infer_expr(
                         solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
                         return Ty::Set(Box::new(Ty::Seq(Box::new(solver.resolve(&e)))));
                     }
+                    "TLCEval" if arg_tys.len() == 1 => return arg_tys[0].clone(),
+                    "Assert" if arg_tys.len() == 2 => {
+                        solver.unify(&arg_tys[0], &Ty::Bool);
+                        return Ty::Bool;
+                    }
                     "IsFiniteSet"
                     | "PrintT"
                     | "IsDyadicRational"

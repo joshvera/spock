@@ -1,5 +1,24 @@
 import type { TraceState } from "./types.js";
 
+/** Retain an explicit float annotation across sanitization and repeated snapshots. */
+export class TraceFloat {
+  constructor(readonly value: number) {
+    if (!Number.isFinite(value)) {
+      throw new RangeError("spock-trace: f64 expects a finite number");
+    }
+    Object.freeze(this);
+  }
+
+  toJSON(): number {
+    return this.value;
+  }
+}
+
+/** Mark a finite JavaScript number as a float, including integral values beyond 2^53. */
+export function f64(value: number): TraceFloat {
+  return new TraceFloat(value);
+}
+
 /** Sentinel returned when a runtime value cannot be represented as clean Spock JSON. */
 export const SKIP: unique symbol = Symbol("spock.skip");
 
@@ -20,6 +39,7 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
  * for downstream validation rather than stripped.
  */
 export function sanitizeValue(value: unknown, seen: Set<object> = new Set()): unknown {
+  if (value instanceof TraceFloat) return value;
   if (value === null || typeof value === "boolean" || typeof value === "string") {
     return value;
   }

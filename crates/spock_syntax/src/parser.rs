@@ -611,6 +611,7 @@ impl Parser {
                 name,
                 type_params,
                 def: TypeDef::Atoms,
+                where_clause: None,
                 span: start.to(self.prev_span()),
             });
         }
@@ -632,12 +633,20 @@ impl Parser {
                 name,
                 type_params,
                 def: TypeDef::Variant(ctors),
+                where_clause: None,
                 span: start.to(self.prev_span()),
             });
         }
         let ty = self.type_expr()?;
+        let where_clause = self.where_clause()?;
         let end = self.expect(Punct::Semi)?;
-        Ok(TypeItem { name, type_params, def: TypeDef::Alias(ty), span: start.to(end) })
+        Ok(TypeItem {
+            name,
+            type_params,
+            def: TypeDef::Alias(ty),
+            where_clause,
+            span: start.to(end),
+        })
     }
 
     fn ctor_decl(&mut self) -> Result<CtorDecl> {
@@ -647,6 +656,12 @@ impl Parser {
         } else if self.eat(Punct::LBrace) {
             let fields = self.list(Punct::Comma, Punct::RBrace, |p| p.field_decl())?;
             for f in &fields {
+                if let Some(clause) = &f.where_clause {
+                    return Err(Diagnostic::new(
+                        clause.span,
+                        "`where` is not supported on a variant payload",
+                    ));
+                }
                 if f.name.text.starts_with('#') {
                     return Err(Diagnostic::new(
                         f.name.span,
@@ -682,8 +697,18 @@ impl Parser {
             )
         })?;
         let ty = self.type_expr()?;
-        let span = name.span.to(ty.span);
-        Ok(FieldDecl { name, ty, span })
+        let where_clause = self.where_clause()?;
+        let span = name.span.to(self.prev_span());
+        Ok(FieldDecl { name, ty, where_clause, span })
+    }
+
+    // Contextual: existing identifiers such as a field or method named `where` still parse.
+    fn where_clause(&mut self) -> Result<Option<Expr>> {
+        if matches!(self.peek(), Tok::Ident(word) if word == "where") {
+            self.bump();
+            return self.expr().map(Some);
+        }
+        Ok(None)
     }
 
     fn struct_item(&mut self) -> Result<StructItem> {
@@ -692,7 +717,11 @@ impl Parser {
         let type_params = self.type_params()?;
         self.expect(Punct::LBrace)?;
         let fields = self.list(Punct::Comma, Punct::RBrace, |p| p.field_decl())?;
-        Ok(StructItem { name, type_params, fields, span: start.to(self.prev_span()) })
+        let where_clause = self.where_clause()?;
+        if where_clause.is_some() {
+            self.eat(Punct::Semi);
+        }
+        Ok(StructItem { name, type_params, fields, where_clause, span: start.to(self.prev_span()) })
     }
 
     fn trait_item(&mut self) -> Result<TraitItem> {

@@ -1968,3 +1968,44 @@ fn migrate_an_unchecked_type_ok_gives_way_to_the_actions() {
         assert!(code.contains("x: Int,"), "{set}:\n{code}");
     }
 }
+
+#[test]
+fn recursive_higher_order_calls_fail_before_expansion() {
+    // FuzzTLA tlx-015. The file loader inlines higher-order calls before inference.
+    // A single-element domain keeps this regression small even without the guard.
+    let tla = r#"
+---- MODULE FoldLower ----
+EXTENDS Integers
+RECURSIVE Fold(_, _, _)
+Fold(Op(_, _), v, S) == IF S = {} THEN v ELSE Fold(Op, Op(v, 1), S \ {1})
+Plus(a, b) == a + b
+Apply(Op(_, _), v) == Op(v, 1)
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == x = 0 /\ PRED
+====
+"#;
+    let cfg = parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let migrate = |pred: &str| {
+        let mut m = spock_migrate::parse::parse_tla(&tla.replace("PRED", pred)).unwrap();
+        spock_migrate::parse::inline_higher_order_ops(&mut m);
+        let env = spock_migrate::infer::infer_module(&m, &cfg, &Default::default());
+        spock_migrate::emit::emit_spock(&m, &cfg, &env, &MigrateOptions::default())
+    };
+    let recursive = migrate("Fold(Plus, x, {1}) = 1");
+    assert!(
+        recursive
+            .typecheck_errors
+            .iter()
+            .any(|e| e.contains("recursive higher-order operator") && e.contains("Fold")),
+        "{:?}",
+        recursive.typecheck_errors
+    );
+    assert!(spock_types::load_all("partial.spock", &recursive.code, None).is_err());
+
+    // A repeated call in the input is valid. The unused Fold must not poison it.
+    let nested = migrate("Apply(Plus, Apply(Plus, x)) = 2");
+    assert!(nested.typecheck_errors.is_empty(), "{:?}", nested.typecheck_errors);
+    assert_eq!(check_migrated(&nested.code).outcome, Outcome::Ok);
+}

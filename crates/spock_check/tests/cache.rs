@@ -181,3 +181,59 @@ fn session_batches_hits_and_misses_into_one_commit() {
         session.commit();
     }
 }
+
+#[test]
+fn search_limits_and_reductions_separate_single_and_suite_reports() {
+    let f = cache();
+    let program = load(SPEC, "b");
+    let full = options(1);
+    let first = check(&program, &full, Some(&f.cache));
+    assert_eq!(first.report.outcome, Outcome::Ok);
+    let capped = Options { max_generated: Some(1), ..full };
+    let session = f.cache.session();
+    let limited = spock_check::check_in(&program, &capped, Some(&session));
+    assert!(!cached(&limited));
+    assert!(matches!(limited.report.outcome, Outcome::Error { .. }));
+    let bounded = Options { max_memory_bytes: Some(u64::MAX), ..full };
+    assert!(!cached(&spock_check::check_in(&program, &bounded, Some(&session))));
+    session.commit();
+    for opts in [&capped, &bounded, &full] {
+        let hit = check(&program, opts, Some(&f.cache));
+        assert!(cached(&hit));
+        assert_eq!(answer(&hit.report), answer(&check(&program, opts, None).report));
+    }
+
+    let program = load(
+        r#"
+        type Node;
+        struct State { active: Set<Node> }
+        impl State {
+            action init() -> State { State { active: {} } }
+            action next(self) -> State { any n: Node { State { active: self.active | {n} } } }
+            fn ok(self) -> Bool { self.active.len() <= 4 }
+        }
+        model m {
+            type Node = {n1, n2, n3, n4};
+            init = State::init; next = State::next;
+            invariants = [State::ok];
+        }
+    "#,
+        "m",
+    );
+    let plain = Options { max_distinct: Some(5), ..full };
+    let reduced = Options { auto_symmetry: true, ..plain };
+    let session = f.cache.session();
+    let orbits = spock_check::check_in(&program, &reduced, Some(&session));
+    assert_eq!(orbits.report.outcome, Outcome::Ok);
+    assert_eq!(orbits.report.distinct, 5);
+    session.commit();
+    let concrete = check(&program, &plain, Some(&f.cache));
+    assert!(!cached(&concrete));
+    assert!(matches!(concrete.report.outcome, Outcome::Error { .. }));
+    let session = f.cache.session();
+    for opts in [&plain, &reduced] {
+        let hit = spock_check::check_in(&program, opts, Some(&session));
+        assert!(cached(&hit));
+        assert_eq!(answer(&hit.report), answer(&check(&program, opts, None).report));
+    }
+}

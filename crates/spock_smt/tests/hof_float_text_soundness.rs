@@ -566,3 +566,81 @@ model m { init = State::init; next = State::next; invariants = [State::ok]; dead
         "expected clean Error for f8 in check_symbolic, got {sr:?}"
     );
 }
+
+#[test]
+fn float_to_int_truncates_towards_zero_and_keeps_both_i64_boundaries() {
+    // #93. The largest in-range f64 is 2^63 - 1024, not i64::MAX as f64.
+    let p = load(
+        r#"
+struct State { pct: Int }
+impl State {
+    action init() -> State { State { pct: ((1.5f64 / 0.1f64) * 100.0f64).round().to_int() } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool {
+        self.pct == 1500
+          && (-1.75f16).to_int() == -1 && (1.75f32).to_int() == 1
+          && (-0.0f64).to_int() == 0 && (-0.75f64).to_int() == 0
+          && (-9223372036854775808.0f64).to_int() == -9223372036854775808
+          && 9223372036854774784.0f64.to_int() == 9223372036854774784
+          && (true || f64::nan().to_int() == 0)
+    }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#,
+    );
+    assert!(matches!(check(&p, &Options::exact()).outcome, Outcome::Ok));
+    for solver in solvers() {
+        assert_eq!(prove_with(&p, solver), ProveOutcome::Proved, "{solver:?}");
+        assert_eq!(symbolic_with(&p, solver), SymbolicOutcome::Ok, "{solver:?}");
+    }
+}
+
+#[test]
+fn float_to_int_rejects_undefined_conversions() {
+    let spec = r#"
+struct State { value: Int }
+impl State {
+    action init() -> State { State { value: (VALUE).to_int() } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { true }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#;
+    for (value, reason) in [
+        ("f16::nan()", "non-finite"),
+        ("f32::inf()", "non-finite"),
+        ("-f64::inf()", "non-finite"),
+        ("9223372036854775808.0f64", "does not fit"),
+        ("-9223372036854777856.0f64", "does not fit"),
+        ("9223372036854775808.0f32", "does not fit"),
+    ] {
+        let p = load(&spec.replace("VALUE", value));
+        assert!(matches!(check(&p, &Options::exact()).outcome, Outcome::Error { .. }));
+        for solver in solvers() {
+            let outcome = symbolic_with(&p, solver);
+            assert!(
+                matches!(&outcome, SymbolicOutcome::Error { message, .. } if message.contains(reason)),
+                "{solver:?} on {value}: {outcome:?}"
+            );
+            let proof = prove_with(&p, solver);
+            assert!(!matches!(proof, ProveOutcome::Proved), "{solver:?} on {value}");
+        }
+    }
+}
+
+#[test]
+fn float_to_int_nonconstant_input_agrees_with_z3() {
+    // Constrain a symbolic variable independently so the native solver
+    // must implement the conversion circuit even when the value is fixed.
+    let script = r#"
+(declare-const x Float64)
+(assert (= x ((_ to_fp 11 53) #xbffc000000000000)))
+(assert (distinct ((_ fp.to_sbv 64) RTZ x) #xffffffffffffffff))
+(check-sat)
+"#;
+    for solver in solvers() {
+        let result =
+            spock_smt::run_smt2_check_sat(solver, script, ProveOptions::default().timeout).unwrap();
+        assert_eq!(result, ["unsat"], "{solver:?}");
+    }
+}

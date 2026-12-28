@@ -74,6 +74,30 @@ fn lasso(report: &Report) -> (Vec<i64>, usize) {
 const FAIR: &str = "fairness = [weakly_fair(State::next)];";
 
 #[test]
+fn contradictory_branches_can_prune_an_unexpanded_eventuality() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+          action init() -> State { Self { x: 0 } }
+          action next(self) -> State { self }
+          fn p(self) -> Bool { self.x == 0 }
+          fn q(self) -> Bool { self.x == 1 }
+        }
+        fn clash() -> Temporal {
+            !(always(State::p) && !eventually(State::p) && eventually(eventually(State::q)))
+        }
+        fn bad() -> Temporal {
+            !((always(State::p) && !eventually(State::p) && eventually(eventually(State::q))) || always(State::p))
+        }
+        model ok { init = State::init; next = State::next; properties = [clash]; }
+        model bad_model { ..ok; properties = [bad]; }
+    "#;
+    assert_eq!(check_both(&load(src, "ok")).outcome, Outcome::Ok);
+    // The surviving disjunct still witnesses a violation.
+    assert_eq!(lasso(&check_both(&load(src, "bad_model"))), (vec![0], 0));
+}
+
+#[test]
 fn without_fairness_a_behavior_may_stop() {
     for property in ["ticks", "sees_three"] {
         let report = clock(&format!("properties = [State::{property}];"));
@@ -94,6 +118,45 @@ fn with_weak_fairness_the_clock_goes_round() {
     assert_eq!(report.outcome, Outcome::Ok);
     assert_eq!((report.distinct, report.generated, report.depth), (3, 4, 3));
     assert!(report.unchecked.is_empty());
+}
+
+#[test]
+fn some_hour_recurs_without_a_tableau_state_for_every_subset() {
+    // #97. A fair clock moves forever and visits every hour. Without
+    // fairness, a stutter still shows an hour but does not tick.
+    let source = r#"
+        struct State { hr: 1..=12 }
+        impl State {
+            action init() -> State { any hr in 1..=12 { State { hr } } }
+            action next(self) -> State {
+                State { hr: if self.hr != 12 { self.hr + 1 } else { 1 } }
+            }
+            fn some_hour() -> Temporal {
+                exists n in 1..=12 { always(eventually(fn(s: State) { s.hr == n })) }
+            }
+            fn some_tick() -> Temporal {
+                exists n in 1..=12 { always(eventually(fn(s: State, t: State) { t.hr == n })) }
+            }
+            fn partial() -> Temporal {
+                exists n in 1..=12 { always(eventually(fn(s: State) { s.hr / (12 - n) == 1 })) }
+            }
+        }
+        model hour { init = State::init; next = State::next; properties = [State::some_hour]; }
+        model tick { ..hour; properties = [State::some_tick]; }
+        model fair { ..tick; fairness = [weakly_fair(State::next)]; }
+        model bad { ..hour; properties = [State::partial]; }
+    "#;
+    for model in ["hour", "fair"] {
+        let report = check_both(&load(source, model));
+        assert_eq!(report.outcome, Outcome::Ok);
+        assert_eq!(report.distinct, 12);
+        assert!(report.unchecked.is_empty());
+    }
+    assert_eq!(lasso(&check_both(&load(source, "tick"))), (vec![1], 0));
+    // A match at another binding must not mask the late atom's error.
+    let report = check_both(&load(source, "bad"));
+    let Outcome::Error { message, .. } = report.outcome else { panic!("{:?}", report.outcome) };
+    assert!(message.contains("division by zero"), "{message}");
 }
 
 #[test]
@@ -173,8 +236,42 @@ fn a_step_to_the_same_state_is_a_stutter() {
 }
 
 #[test]
+fn a_failed_quantified_property_leaves_only_later_properties_unchecked() {
+    let report = clock(
+        "properties = [State::sees_some, State::every_hour, State::ticks, State::two_then_one];",
+    );
+    assert!(
+        matches!(&report.outcome, Outcome::TemporalViolated { name, .. } if name == "State::every_hour")
+    );
+    assert_eq!(report.unchecked, ["State::ticks", "State::two_then_one"]);
+}
+
+#[test]
+fn a_failed_ltl_conjunct_decides_the_whole_mixed_property() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { self }
+        }
+        fn prior() -> Temporal { eventually(fn(s: State) { s.x == 0 }) }
+        fn mixed() -> Temporal {
+            eventually(fn(s: State) { s.x == 1 }) &&
+            guarantees(fn(s: State) { true }, always(fn(s: State) { s.x != 1 }))
+        }
+        fn later() -> Temporal { eventually(fn(s: State) { s.x == 2 }) }
+        model m { init = State::init; next = State::next; properties = [prior, mixed, later]; deadlock = false; }
+    "#;
+    let report = check_both(&load(src, "m"));
+    assert!(matches!(&report.outcome, Outcome::TemporalViolated { name, .. } if name == "mixed"));
+    assert_eq!(report.unchecked, ["later"]);
+}
+
+#[test]
 fn an_error_in_a_liveness_formula_is_the_report() {
-    let report = clock(&format!("{FAIR} properties = [State::divides];"));
+    let report = clock(&format!("{FAIR} properties = [State::ticks, State::divides];"));
+    // Predicates are evaluated in a single batch before searching the first product.
+    assert_eq!(report.unchecked, ["State::ticks", "State::divides"]);
     let Outcome::Error { message, .. } = &report.outcome else {
         panic!("not an error: {:?}", report.outcome);
     };
@@ -480,6 +577,61 @@ model m {
     let report = check_both(&load(spec, "m"));
     assert!(matches!(report.outcome, Outcome::TemporalViolated { .. }));
     assert_eq!(report.distinct, 3);
+}
+
+#[test]
+fn fairness_cannot_use_an_edge_between_accepting_components() {
+    // Both {0,1} and {2,3} accept. Leave only crosses between them: a
+    // fair loop has to be in the second component and keep flipping.
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action flip(self) -> State {
+                if self.x < 2 { Self { x: 1 - self.x } } else { Self { x: 5 - self.x } }
+            }
+            action leave(self) -> State { require self.x < 2; Self { x: 2 } }
+            action next(self) -> State { any { self.flip(), self.leave() } }
+            fn impossible() -> Temporal { eventually(fn(s: State) { s.x == 4 }) }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            properties = [State::impossible];
+            fairness = [strongly_fair(State::flip), weakly_fair(State::leave)];
+        }
+    "#;
+    assert_eq!(lasso(&check_both(&load(src, "m"))), (vec![0, 2, 3], 1));
+}
+
+#[test]
+fn strong_fairness_selects_the_nearest_remaining_component() {
+    // All six states form one SCC. Ack is enabled in 0..4, yet Next
+    // never takes it. Pruning leaves two stuttering SCCs. DFS reaches
+    // state 4 first, but state 5 has the shorter fair prefix.
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action goto(self, x: Int) -> State { Self { x: x } }
+            action next(self) -> State {
+                if self.x == 0 { any { self.goto(1), self.goto(2) } }
+                else if self.x == 1 { self.goto(3) }
+                else if self.x == 3 { self.goto(4) }
+                else if self.x == 2 { self.goto(5) }
+                else { self.goto(0) }
+            }
+            action ack(self) -> State { require self.x < 4; self.goto(99) }
+            fn progress() -> Temporal { eventually(fn(s: State) { s.x == 99 }) }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            fairness = [strongly_fair(State::ack)];
+            properties = [State::progress];
+        }
+    "#;
+    assert_eq!(lasso(&check_both(&load(src, "m"))), (vec![0, 2, 5], 2));
 }
 
 #[test]

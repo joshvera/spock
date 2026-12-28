@@ -277,3 +277,15 @@ fn nested_fairness_quantifier_restores_outer_binding() {
     )
     .unwrap();
 }
+
+#[test]
+fn temporal_fairness_accepts_only_the_changes_view() {
+    for kind in ["weakly_fair", "strongly_fair"] {
+        let call = format!("{kind}(State::next, changes: fn(s: State) {{ s.done }})");
+        let property = format!("properties = [{call} ==> eventually(fn(s: State) {{ s.done }})];");
+        let program = load_model("", &property).unwrap();
+        program.validate().unwrap();
+        let err = load_model("", &property.replace("changes:", "view:")).unwrap_err();
+        assert!(err.contains("changes:"), "{err}");
+    }
+}

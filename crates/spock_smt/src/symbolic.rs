@@ -5,6 +5,7 @@
 //! depth `0..=depth` so any violation found is guaranteed to be a shortest counterexample.
 
 use crate::source::Source;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashSet;
@@ -13,6 +14,7 @@ use spock_ir::{Program, Span, TypeDefKind};
 
 use crate::{
     cache::VcCache,
+    clock::Started,
     decode::{DecodedState, decode_int, decode_state_with_card},
     encode::{
         Branch, Encoded, ExistsVarProp, ForallVarProp, GuaranteesProp, NamedPred, encode_for,
@@ -61,7 +63,7 @@ pub enum SymbolicOutcome {
     InvariantViolated { name: String, trace: Vec<DecodedState> },
     /// An initial property or step property is violated at `trace.last()`.
     PropertyViolated { name: String, trace: Vec<DecodedState> },
-    /// Solver returned `unknown` or timed out at step `depth`.
+    /// The search was inconclusive, including a prefix without a certified fair suffix.
     Unknown { depth: usize, reason: String },
     /// Encoding, evaluation, or solver error.
     Error {
@@ -82,12 +84,46 @@ pub struct SymbolicReport {
     pub smt: Option<String>,
 }
 
+/// The bounded monitor checks every legal prefix. A negative result for
+/// an extended temporal property additionally requires a fair continuation.
+/// A finite prefix alone proves neither that such a suffix exists nor that
+/// none exists. Leave ordinary safety diagnostics and successful checks alone.
+fn temporal_prefix_outcome(
+    program: &Program,
+    depth: usize,
+    outcome: SymbolicOutcome,
+) -> SymbolicOutcome {
+    if !program.model.fairness.is_empty()
+        && let SymbolicOutcome::PropertyViolated { name, .. } = &outcome
+    {
+        return SymbolicOutcome::Unknown {
+            depth,
+            reason: format!(
+                "property {name} failed on a prefix at depth {depth}, but bounded checking cannot establish a fair continuation. Use explicit model checking to confirm the violation."
+            ),
+        };
+    }
+    outcome
+}
+
 /// Runs bounded symbolic model checking on `program` up to `options.depth` steps.
 pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicReport {
+    check_symbolic_with_cache(program, options, false, None)
+}
+
+/// Like [`check_symbolic`], with explicit controls for the inductive lemma cache.
+/// `cache_dir` overrides the base directory. `no_cache` disables both reads and
+/// writes even when a directory is provided. A transcript always bypasses caching.
+pub fn check_symbolic_with_cache(
+    program: &Program,
+    options: &SymbolicOptions,
+    no_cache: bool,
+    cache_dir: Option<&Path>,
+) -> SymbolicReport {
     crate::stack::on_big_stack(|| {
         let flat = spock_ir::sroa::flatten_opaque_fields(program);
         let active = flat.as_ref().map_or(program, |f| &f.program);
-        let mut report = check_symbolic_here(active, options);
+        let mut report = check_symbolic_here(active, options, no_cache, cache_dir);
         if let Some(f) = &flat {
             match &mut report.outcome {
                 SymbolicOutcome::InvariantViolated { name, trace } => {
@@ -112,8 +148,13 @@ pub fn check_symbolic(program: &Program, options: &SymbolicOptions) -> SymbolicR
 }
 
 /// [`check_symbolic`], on this thread's stack.
-fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> SymbolicReport {
-    let started = Instant::now();
+fn check_symbolic_here(
+    program: &Program,
+    options: &SymbolicOptions,
+    no_cache: bool,
+    cache_dir: Option<&Path>,
+) -> SymbolicReport {
+    let started = Started::now();
     let enc = match encode_for(program, options.solver) {
         Ok(e) => e,
         Err(err) => {
@@ -241,8 +282,8 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
     // Snapshot the validated preamble + assumptions for depth-independent 1-step lemma proofs.
     let preamble_with_assumptions: String = base_script.as_str().to_owned();
     let vc_cache = VcCache::open_with(
-        options.dump_smt,
-        None,
+        no_cache || options.dump_smt,
+        cache_dir,
         options.solver,
         !enc.abstract_sorts.is_empty(),
         &preamble_with_assumptions,
@@ -364,7 +405,9 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
         options.depth,
     ) {
         Ok(None) => {}
-        Ok(Some(outcome)) => return finish(0, outcome, &session),
+        Ok(Some(outcome)) => {
+            return finish(0, temporal_prefix_outcome(program, 0, outcome), &session);
+        }
         Err(message) => {
             return finish(
                 0,
@@ -566,7 +609,9 @@ fn check_symbolic_here(program: &Program, options: &SymbolicOptions) -> Symbolic
             &temporal_ext,
         ) {
             Ok(None) => {}
-            Ok(Some(outcome)) => return finish(d, outcome, &session),
+            Ok(Some(outcome)) => {
+                return finish(d, temporal_prefix_outcome(program, d, outcome), &session);
+            }
             Err(message) => {
                 return finish(
                     d - 1,
@@ -846,6 +891,7 @@ impl InductiveDischarges {
         vc_cache: Option<&VcCache>,
         lemma_timeout: Duration,
     ) {
+        #[cfg(not(target_family = "wasm"))]
         use rayon::prelude::*;
 
         if enc.total_map_candidates.is_empty() {
@@ -885,7 +931,11 @@ impl InductiveDischarges {
             // 2. Preserved by every `next` branch (in parallel per branch).
             let step_extra = format!("(assert ({dom_fn} s_0))\n(assert (not ({dom_fn} s_1)))\n");
             let failed = std::sync::atomic::AtomicBool::new(false);
-            let preserved = branch_scripts.par_iter().enumerate().all(|(bi, b_script)| {
+            #[cfg(target_family = "wasm")]
+            let branches = branch_scripts.iter();
+            #[cfg(not(target_family = "wasm"))]
+            let branches = branch_scripts.par_iter();
+            let preserved = branches.enumerate().all(|(bi, b_script)| {
                 if failed.load(std::sync::atomic::Ordering::Relaxed) {
                     return false;
                 }
@@ -1116,6 +1166,7 @@ impl InductiveDischarges {
         vc_cache: Option<&VcCache>,
         lemma_timeout: Duration,
     ) {
+        #[cfg(not(target_family = "wasm"))]
         use rayon::prelude::*;
 
         // Build shared pre-state script `s_0`: `typeok(s_0) /\ dom_f*(s_0) /\ state_constraints(s_0) /\ invs(s_0)`.
@@ -1156,7 +1207,11 @@ impl InductiveDischarges {
             // Run uncached branches in parallel with rayon, using an atomic abort flag so a
             // non-inductive invariant stops sibling branches promptly.
             let failed = std::sync::atomic::AtomicBool::new(false);
-            branch_scripts.par_iter().enumerate().all(|(bi, b_script)| {
+            #[cfg(target_family = "wasm")]
+            let branches = branch_scripts.iter();
+            #[cfg(not(target_family = "wasm"))]
+            let branches = branch_scripts.par_iter();
+            branches.enumerate().all(|(bi, b_script)| {
                 if failed.load(std::sync::atomic::Ordering::Relaxed) {
                     return false;
                 }

@@ -1,8 +1,8 @@
-//! spock in wasm (RFD0011): [`check`] and [`trace`] for JavaScript, in Cloudflare Workers,
+//! spock in wasm (RFD0011): [`check`], [`prove`] and [`trace`] for JavaScript, in Cloudflare Workers,
 //! Durable Objects and browsers. Each takes a spec's source and options as JSON, and gives the
 //! report `spock check --json` or `spock trace --json` gives, as JSON text, by the same code,
 //! and if asked, what `spock check` or `spock trace` prints for it, as the report's `text`.
-//! There is no file system, so a spec that uses another can't be checked yet.
+//! A spec can load other files from the supplied in-memory module table.
 //!
 //! The engine runs the compiled code with the VM's loop here, on one worker. It has no clock
 //! here, so a report's time is the host's: what JavaScript's `performance.now()` measured
@@ -73,6 +73,10 @@ pub struct CheckOptions {
     pub model: Option<String>,
     /// Additional `.spock` files keyed by path as `use` resolves them (issue #27).
     pub files: BTreeMap<String, String>,
+    /// Check bounded paths with the native SMT solver instead of enumerating states.
+    pub symbolic: bool,
+    /// Number of transitions to unroll for a symbolic check (default 10).
+    pub depth: Option<usize>,
     /// Stop with an error once this many distinct states are found, after the level that
     /// finds them, as `--max-distinct` does.
     pub max_distinct: Option<u64>,
@@ -121,6 +125,22 @@ pub fn check(
     let options = options_of(&string(&options, "the options")?).map_err(|m| spock_error(&m))?;
     Ok(check_report(&source, &options))
 }
+
+/// Prove inductive safety properties using the built-in solver. Returns the
+/// report printed by `spock prove --json`, without CLI suite grading or CTI triage.
+#[wasm_bindgen]
+pub fn prove(
+    #[wasm_bindgen(unchecked_param_type = "string")] source: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] options: JsValue,
+) -> Result<String, JsValue> {
+    let _call = Call::enter().ok_or_else(refused)?;
+    let source = string(&source, "the source")?;
+    let options = options_of(&string(&options, "the options")?).map_err(|m| spock_error(&m))?;
+    Ok(prove_report(&source, &options))
+}
+
+/// How to select a spec and request text for [`prove`].
+pub type ProveOptions = ValidateOptions;
 
 /// How to validate a spec without state-space exploration.
 #[derive(Debug, Default, Deserialize)]
@@ -309,12 +329,31 @@ pub fn options_of<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T, String>
     serde_json::from_str(json).map_err(|err| format!("the options: {err}"))
 }
 
+/// Both SMT modes accept models with unbound constants and abstract types,
+/// exactly as the CLI does. Explicit exploration still requires concrete values.
+fn load_abstract(
+    path: &str,
+    source: &str,
+    model: Option<&str>,
+    files: &dyn Files,
+) -> Result<Program, Vec<Diagnostic>> {
+    let root = spock_types::SourceRoot::infer(path);
+    let entry = spock_types::Entry { path, source, root: &root, files };
+    spock_types::load_entry(entry, model, spock_types::Constants::Abstract)
+        .map(|loaded| loaded.program)
+}
+
 /// What [`check`] returns.
 pub fn check_report(source: &str, options: &CheckOptions) -> String {
     let path = options.path.as_deref().unwrap_or(SPEC);
     let model = options.model.as_deref();
     let files = MapFiles(&options.files);
-    let program = match spock_types::load_all_with(path, source, model, &files) {
+    let loaded = if options.symbolic {
+        load_abstract(path, source, model, &files)
+    } else {
+        spock_types::load_all_with(path, source, model, &files)
+    };
+    let program = match loaded {
         Ok(program) => program,
         Err(diagnostics) => {
             let (message, location) = first_error(path, source, &files, &diagnostics);
@@ -323,6 +362,41 @@ pub fn check_report(source: &str, options: &CheckOptions) -> String {
             return with_text(json::spec_error(path, model, message, location), printed);
         }
     };
+    if options.symbolic {
+        if options.max_distinct.is_some()
+            || options.max_generated.is_some()
+            || options.max_memory_bytes.is_some()
+        {
+            return json::spec_error(
+                path,
+                model,
+                "explicit state and memory limits are unavailable in symbolic mode",
+                None,
+            );
+        }
+        let smt = spock_smt::SymbolicOptions {
+            solver: spock_smt::Solver::Native,
+            depth: options.depth.unwrap_or(10),
+            timeout: std::time::Duration::ZERO,
+            dump_smt: false,
+        };
+        let started = clock::Started::now();
+        let mut report = spock_smt::check_symbolic_with_cache(&program, &smt, true, None);
+        report.elapsed = started.elapsed_or(report.elapsed);
+        let sources =
+            Sources { spec: path, source, program: &program, files: &files, color: false };
+        let location = match &report.outcome {
+            spock_smt::SymbolicOutcome::Error { span: Some(span), .. } => {
+                span_location(&sources, *span)
+            }
+            _ => None,
+        };
+        let printed = options.text.then(|| spock_report::symbolic(&sources, &report));
+        return with_text(json::symbolic_report(path, &program, &report, location), printed);
+    }
+    if options.depth.is_some() {
+        return json::spec_error(path, model, "depth requires symbolic mode", None);
+    }
     let engine = Options {
         workers: 1,
         progress: false,
@@ -341,6 +415,41 @@ pub fn check_report(source: &str, options: &CheckOptions) -> String {
     };
     let printed = options.text.then(|| spock_report::check(&sources, &report));
     with_text(json::report(path, &program, &report, location), printed)
+}
+
+/// The inductive proof report for a single spec, with no filesystem or subprocesses.
+pub fn prove_report(source: &str, options: &ProveOptions) -> String {
+    let path = options.path.as_deref().unwrap_or(SPEC);
+    let model = options.model.as_deref();
+    let files = MapFiles(&options.files);
+    let program = match load_abstract(path, source, model, &files) {
+        Ok(program) => program,
+        Err(diagnostics) => {
+            let (message, location) = first_error(path, source, &files, &diagnostics);
+            let printed =
+                options.text.then(|| diagnostics_text(&diagnostics, path, source, &files));
+            return with_text(json::prove_error(path, model, message, location), printed);
+        }
+    };
+    let smt = spock_smt::ProveOptions {
+        solver: spock_smt::Solver::Native,
+        timeout: std::time::Duration::ZERO,
+        workers: 1,
+        check_vacuity: true,
+        dump_smt: false,
+        no_cache: true,
+        cache_dir: None,
+    };
+    let started = clock::Started::now();
+    let mut report = spock_smt::prove(&program, &smt);
+    report.elapsed = started.elapsed_or(report.elapsed);
+    let sources = Sources { spec: path, source, program: &program, files: &files, color: false };
+    let location = match &report.outcome {
+        spock_smt::ProveOutcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+        _ => None,
+    };
+    let printed = options.text.then(|| spock_report::prove(&sources, &report));
+    with_text(json::prove_report(path, &program, &report, &[], location), printed)
 }
 
 /// What [`trace`] returns.

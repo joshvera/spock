@@ -61,6 +61,20 @@ fn implicit_stutter_can_fail_at_a_dead_end() {
 }
 
 #[test]
+fn stutter_changes_a_hidden_previous_before_the_run_ends() {
+    let graph = Graph::new(2, &[(0, 1)]);
+    let nodes = vec![
+        Node::Atom(()),
+        Node::Previously(NodeId(0)),
+        Node::PrevDistinct(NodeId(1)),
+        Node::Not(NodeId(2)),
+    ];
+    let plan = MonitorPlan::new(nodes, &[NodeId(3)]).unwrap();
+    let failure = check(&model(), &graph, &[0], &plan, None, |_, _| Ok(true)).unwrap();
+    assert_eq!(failure, Some(Failure { root: 0, states: vec![0, 0, 1] }));
+}
+
+#[test]
 fn refuses_product_over_limit_without_proving_safety() {
     let graph = Graph::new(2, &[(0, 1)]);
     let plan = MonitorPlan::new(vec![Node::Atom(())], &[NodeId(0)]).unwrap();
@@ -76,6 +90,18 @@ fn different_user_states_with_identical_atoms_are_not_stutters() {
     let plan = MonitorPlan::new(nodes, &[NodeId(2)]).unwrap();
     let failure = check(&model(), &graph, &[0], &plan, None, |_, _| Ok(true)).unwrap();
     assert_eq!(failure, Some(Failure { root: 0, states: vec![0, 1] }));
+}
+
+#[test]
+fn all_monitor_words_are_cleared_between_sibling_edges() {
+    let graph = Graph::new(3, &[(0, 1), (0, 2)]);
+    // Two words of true roots on the first edge must not mask the last
+    // root becoming false on the second edge.
+    let nodes: Vec<_> = (0..65).map(Node::Atom).collect();
+    let roots: Vec<_> = (0..65).map(NodeId).collect();
+    let plan = MonitorPlan::new(nodes, &roots).unwrap();
+    let result = check(&model(), &graph, &[0], &plan, None, |s, &a| Ok(s != 2 || a != 64)).unwrap();
+    assert_eq!(result, Some(Failure { root: 64, states: vec![0, 2] }));
 }
 
 #[test]

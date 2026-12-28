@@ -28,7 +28,7 @@ pub use spock_syntax::{Disk, FileIdentity, FileIdentityError, Files, SourceRoot,
 pub use tests_check::{
     CoverageMode, DriveStrategy, FaultProfile, ResolvedTest, TestExpect, TestMode, resolve_tests,
 };
-pub use trace::{ParsedTrace, trace, trace_json_event, trace_with_meta};
+pub use trace::{ParsedTrace, TraceReader, trace, trace_json_event, trace_with_meta};
 
 #[inline(always)]
 pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
@@ -81,6 +81,9 @@ impl fmt::Display for Expect {
 pub struct Loaded {
     pub program: spock_ir::Program,
     pub expect: Expect,
+    /// Whether suites and lints should explore this model. `check = false` keeps
+    /// it available to `spock trace` without changing the transition system.
+    pub check: bool,
 }
 
 /// The names of the file's models, in order. Models with unpinned `any Trait` fields expand

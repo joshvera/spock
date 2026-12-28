@@ -1,0 +1,8 @@
+struct State { live: Bool, spare: Int }
+
+impl State {
+    action init() -> State { State { live: true, spare: 0 } }
+    action next(self) -> State { any { self, State { live: self.live, spare: -9223372036854775808 - 1 } } }
+    fn holds(self) -> Bool { self.live }
+}
+model m { init = State::init; next = State::next; invariants = [State::holds]; }

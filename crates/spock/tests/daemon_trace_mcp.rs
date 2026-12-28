@@ -19,6 +19,18 @@ use spock_cli::daemon::{
     },
 };
 
+// The daemon refuses a group-writable socket parent. Give each fixture
+// a private directory even when the caller's umask is 0002.
+fn socket_dir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().expect("private socket directory")
+}
+
 const LEDGER_SPEC: &str = r#"
 struct State {
     free: Int,
@@ -167,7 +179,7 @@ fn trace_gen_and_check_roundtrip_all_strategies() {
 fn spockd_warm_cache_live_drive_session_and_permissions() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = socket_dir();
     let spec = write_spec(tmp.path());
     let sock = tmp.path().join("spockd-test.sock");
 
@@ -325,7 +337,7 @@ fn spockd_warm_cache_live_drive_session_and_permissions() {
 #[cfg(unix)]
 #[test]
 fn spock_mcp_hardened_stdio_protocol_and_root_containment() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = socket_dir();
     let workspace = tmp.path().join("ws");
     let outside = tmp.path().join("outside");
     fs::create_dir_all(&workspace).unwrap();
@@ -539,6 +551,41 @@ model m {
         lint_val["lints"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
     assert!(codes.contains(&"dead-action"), "expected dead-action lint via MCP, got: {lint_val}");
 
+    // Model selection over MCP must not bypass the search opt-out.
+    let source = std::fs::read_to_string(&lint_spec).unwrap();
+    std::fs::write(&lint_spec, format!("{source}\nmodel logs {{ ..m; check = false; }}")).unwrap();
+    for (id, tool) in [(101, "spock_check"), (102, "spock_prove"), (103, "spock_lint")] {
+        let reply = rpc(
+            &mut stdin,
+            &mut stdout,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": { "spec": "lint_dead.spock", "model": "logs" }
+                }
+            }),
+        );
+        assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
+        let result: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        match tool {
+            "spock_check" => {
+                assert_eq!(result["status"], "skipped");
+                assert_eq!(result["passed"], false);
+            }
+            "spock_prove" => {
+                assert_eq!(result["verdict"], "skipped");
+                assert_eq!(result["proved"], false);
+            }
+            _ => assert!(
+                result["lints"].as_array().unwrap().iter().all(|l| l["code"] != "dead-action")
+            ),
+        }
+    }
+
     // 7. Security: `spock_lint` must also enforce workspace root containment.
     let lint_escape = rpc(
         &mut stdin,
@@ -568,7 +615,7 @@ model m {
 #[cfg(unix)]
 #[test]
 fn spock_mcp_repl_migrate_test_and_resources() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = socket_dir();
     let workspace = tmp.path().join("ws");
     fs::create_dir_all(&workspace).unwrap();
     let _spec = write_spec(&workspace);
@@ -882,7 +929,7 @@ test smoke {
 fn spockd_security_guards_stdio_eof_and_transitive_import_cache_invalidation() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = socket_dir();
 
     // 1. CLI-12: Default socket path is inside a per-user directory (`spockd-<uid>/spockd.sock`).
     let default_sock = spock_cli::daemon::default_socket_path();
@@ -1023,7 +1070,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
 fn spockd_cache_key_includes_max_states_and_watch_upgrades_to_recursive() {
     use spock_cli::daemon::protocol::{WatchParams, WatchResult};
 
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = socket_dir();
     let proj = tmp.path().join("proj");
     let nested_dir = proj.join("sub");
     fs::create_dir_all(&nested_dir).unwrap();
@@ -1144,7 +1191,7 @@ model m { init = State::init; next = State::next; deadlock = false; }
 
 #[test]
 fn r4_c_05_and_r4_c_07_daemon_session_finish_zero_matched_and_symlink_cycle_watch() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = socket_dir();
     let sock = dir.path().join("r4-daemon.sock");
     let proj = dir.path().join("proj");
     fs::create_dir_all(proj.join("sub")).unwrap();

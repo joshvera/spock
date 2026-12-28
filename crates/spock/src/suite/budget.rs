@@ -5,7 +5,10 @@ use std::num::NonZeroUsize;
 
 /// The total number of search/solver workers a suite may run at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WorkerBudget(NonZeroUsize);
+pub(crate) struct WorkerBudget {
+    total: NonZeroUsize,
+    automatic: bool,
+}
 
 impl WorkerBudget {
     /// `--workers N`, then `SPOCK_WORKERS`, then one per core.
@@ -16,9 +19,10 @@ impl WorkerBudget {
         }
         match std::env::var("SPOCK_WORKERS") {
             Ok(value) => Self::from_environment(&value),
-            Err(std::env::VarError::NotPresent) => {
-                Ok(WorkerBudget(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)))
-            }
+            Err(std::env::VarError::NotPresent) => Ok(WorkerBudget {
+                total: std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+                automatic: true,
+            }),
             Err(_) => {
                 Err("SPOCK_WORKERS must be a positive integer; set it or pass --workers N"
                     .to_owned())
@@ -32,21 +36,34 @@ impl WorkerBudget {
     }
 
     fn requested(workers: u64) -> Result<WorkerBudget, String> {
-        usize::try_from(workers).ok().and_then(NonZeroUsize::new).map(WorkerBudget).ok_or_else(
-            || "--workers must be a positive integer that fits this platform".to_owned(),
-        )
+        usize::try_from(workers)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .map(|total| WorkerBudget { total, automatic: false })
+            .ok_or_else(|| {
+                "--workers must be a positive integer that fits this platform".to_owned()
+            })
     }
 
     #[cfg(test)]
     pub(crate) fn new(total: NonZeroUsize) -> WorkerBudget {
-        WorkerBudget(total)
+        WorkerBudget { total, automatic: false }
+    }
+
+    pub(crate) fn proof_workers(
+        self,
+        lane: NonZeroUsize,
+        solver: spock_smt::Solver,
+        program: &spock_ir::Program,
+    ) -> usize {
+        if self.automatic { solver.default_proof_workers(program, lane.get()) } else { lane.get() }
     }
 
     /// The share of each execution lane for `cases` cases: min(budget, cases) lanes whose
     /// shares add up to the budget, the first lanes taking one more worker each while the
     /// remainder lasts. No case: no lanes.
     pub(crate) fn lanes(self, cases: usize) -> Vec<NonZeroUsize> {
-        let total = self.0.get();
+        let total = self.total.get();
         let lanes = total.min(cases);
         if lanes == 0 {
             return Vec::new();
@@ -68,6 +85,27 @@ mod tests {
     fn shares(total: usize, cases: usize) -> Vec<usize> {
         let budget = WorkerBudget::new(NonZeroUsize::new(total).unwrap_or(NonZeroUsize::MIN));
         budget.lanes(cases).into_iter().map(NonZeroUsize::get).collect()
+    }
+
+    #[test]
+    fn only_automatic_native_float_proofs_use_one_session() {
+        use spock_smt::Solver;
+        let total = NonZeroUsize::new(32).unwrap();
+        let lane = NonZeroUsize::new(16).unwrap();
+        let automatic = WorkerBudget { total, automatic: true };
+        let mut program = spock_ir::Program::default();
+        program.tys.push(spock_ir::Type::Int);
+        assert_eq!(automatic.proof_workers(lane, Solver::Native, &program), 16);
+        program.tys.push(spock_ir::Type::Float(spock_ir::float::FloatType::F64));
+        assert_eq!(automatic.proof_workers(lane, Solver::Native, &program), 1);
+        assert_eq!(automatic.proof_workers(lane, Solver::Z3, &program), 16);
+        assert_eq!(automatic.proof_workers(lane, Solver::Cvc5, &program), 16);
+        for requested in [
+            WorkerBudget::from_flag(Some(32)).unwrap(),
+            WorkerBudget::from_environment("32").unwrap(),
+        ] {
+            assert_eq!(requested.proof_workers(lane, Solver::Native, &program), 16);
+        }
     }
 
     #[test]

@@ -1504,6 +1504,12 @@ impl<'a> TlaEmitter<'a> {
                 )
             }
             Temporal::Guarantees(a, b) => {
+                if !box_safety(b) {
+                    self.warn(
+                        "guarantees-liveness",
+                        "TLA+ -+-> also requires implication on the complete behavior. With a liveness consequent it can be stronger than Spock guarantees.".into(),
+                    );
+                }
                 format!(
                     "(({}) -+-> ({}))",
                     self.emit_temporal(a, locals, bindings),
@@ -1602,6 +1608,28 @@ impl<'a> TlaEmitter<'a> {
         } else {
             base
         }
+    }
+}
+
+/// Sufficient for the implication in TLA+ while-plus to follow from
+/// Spock's prefix condition. Keep negative occurrences inside predicates.
+fn box_safety(t: &Temporal) -> bool {
+    match t {
+        Temporal::Always(p) | Temporal::All(_, _, p) => box_safety(p),
+        Temporal::And(ps) => ps.iter().all(box_safety),
+        _ => t.subformulas().all(|p| {
+            matches!(
+                p,
+                Temporal::State(..)
+                    | Temporal::Step(..)
+                    | Temporal::Not(_)
+                    | Temporal::And(_)
+                    | Temporal::Or(_)
+                    | Temporal::Implies(..)
+                    | Temporal::All(..)
+                    | Temporal::Any(..)
+            )
+        }),
     }
 }
 

@@ -1,4 +1,4 @@
-import { isPlainObject } from "./sanitize.js";
+import { isPlainObject, TraceFloat } from "./sanitize.js";
 import type { Recorder, Trace, TraceArgs, TraceInput, TraceLine, TraceState } from "./types.js";
 
 function cloneAndValidate(value: unknown, path: string, seen: Set<object>): unknown {
@@ -28,6 +28,7 @@ function cloneAndValidate(value: unknown, path: string, seen: Set<object>): unkn
   if (typeof value !== "object" || value === null) {
     return value;
   }
+  if (value instanceof TraceFloat) return value;
   if (seen.has(value)) {
     throw new TypeError(`spock-trace: ${path} contains a circular reference`);
   }
@@ -117,6 +118,11 @@ export function stringifyJson(value: unknown): string {
       throw new TypeError("Do not know how to serialize a BigInt");
     }
     if (t !== "object") return undefined;
+    if (v instanceof TraceFloat) {
+      // A decimal or exponent keeps an explicitly wrapped float out of Int fields.
+      const raw = Object.is(v.value, -0) ? "-0" : String(v.value);
+      return /[.eE]/.test(raw) ? raw : raw + ".0";
+    }
     const obj = v as Record<string, unknown>;
     if (typeof obj.toJSON === "function") {
       return encode((obj.toJSON as () => unknown)());

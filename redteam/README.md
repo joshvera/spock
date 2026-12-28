@@ -55,6 +55,9 @@ The GPU tools run every GPU job inside a shared slot (`gpu/slot.py`), so session
 | `engine/expr_fuzz.py FROM TO` | Random typed expressions over a random state, compared with `engine/gen.py`'s reference evaluator (RFD0001), including its errors. | field-less predicates never checked (P0, 84d38e3); `i64::MIN` in text traces; `MIN` ranges and `% -1` |
 | `engine/action_fuzz.py FROM TO` | Nested `any` / `require` / `let` in one action: the distinct-state count must equal the reference successor set. | (clean; covers hoisting) |
 | `engine/chain_fuzz.py FROM TO [--old BIN] [--vm] [--chain 12]` | Actions and invariants of long chains of `let`s, `require`s and `else if`s, inside `any` loops with runtime, possibly empty bounds and in quantifiers, with `/` and `%` that can fail behind guards, against a Python BFS that shares no code with spock (eager lets, lazy `if`, short-circuit `\|\|`, `&&`, `all` and `exists`, a step's successors up to its first error). spock must give the same verdict, exact distinct counts and the counterexample's length; `--old` and `--vm` must give identical JSON. Covers the compiler's chain loops and `Hoist::can_fail` (071d47d). | (clean: 3,000 seeds at 8eab268, 5bf5b93 and `SPOCK_VM=1` identical) |
+| `engine/fairness_oracle.py [--vm] [--exact]` | Enumerate all 64 three-state graphs with implicit stutters. Test nine combinations of weak and strong fairness under six properties. Replay reported loops, including action labels, projections and fair actions outside Next. | 3,456 verdicts per backend |
+| `engine/quantifier_oracle.py [--vm] [--exact]` | Exhaust the 256 nonstutter relations of a hidden bit over one visible jump. Check safety, recurrence and duality per visible behavior. Traces omit hidden values, so check for a compatible lift. | 3,328 verdicts per backend |
+| `engine/guarantees_oracle.py [--vm] [--exact]` | Compute typed continuations by transitive closure over concrete states. Check prefix length and contents across finite tables and integer classes, including singleton fields and signed endpoints. | 3,276 verdicts per backend |
 | `engine/live_oracle.py FROM TO [--baseline BIN] [--vm] [--workers N] [--kept N,..] [--big]` | Small random models (up to 64 states, or 625 and 6 actions with `--big`; nondeterministic actions, actions with a parameter, several initial states) with one of `eventually`, `always(eventually)`, `eventually(always)`, `leads_to`, under random `weakly_fair` and `strongly_fair` of an action, of each value of its parameter (`all v in .. { weakly_fair(\|s: State\| s.a(v)) }`), of one value, or of any, against a Python liveness checker (RFD0006: stutters everywhere, enabled means a state-changing successor, Emerson-Lei for strong fairness). The verdict and the distinct count must match, and each lasso must be a behavior of the model whose loop meets every fairness and violates the property. `--baseline`, `--vm`, `--workers` and each `--kept` value of `SPOCK_LIVE_KEPT_EDGES` (the product's successors kept, walked again, or let go partway, a233a16) must give identical JSON. | (clean: at a233a16, 3,000 seeds with `--kept 0,1,3,7` and 1,000 `--big` with `--kept 0,1,50,400`, against 12de3e8, `SPOCK_VM=1` and 4 workers; a build with the pair table always a map identical on 2,600 more) |
 | `engine/liveness_fuzz.py FROM TO [--baseline BIN]` | Equivalent temporal formulas must agree. The same fairness `F` is given as `fairness = [F]` (`f<j>`), as `F ==> L` (`g<j>`) and as `eventually(F) ==> L` (`h<j>`). Since 4d33b7f, `f` and `g` share the SCC fairness code, and `h` stays in the tableau, an independent implementation. `--baseline` also compares every verdict with another binary. | the tableau blowup (P2) |
 | `engine/symmetry_fuzz.py FROM TO` | With and without `symmetry = [..]`: same verdict, same shortest trace length, never more states. | (clean) |
@@ -95,6 +98,37 @@ The GPU tools run every GPU job inside a shared slot (`gpu/slot.py`), so session
 | `smt/triage_fuzz.py --seeds A:B` | Bound specs with K + 1 deterministic steps (K in 0..=3) over decode_fuzz's fields; `pinned` fixes every field at each of the first K + 1 states to check's values, as literals, so prove's CTI to `zero` starts in the state reached after K steps. A quarter add a state constraint, a quarter a step constraint, that only the last step fails (check still reaches and checks that state). The `safety` target (`--targets step,safety`, both by default) pins K + 2 states and makes `pinned` the model's `inductive` lemma, so the failure is "inductive implies State::zero", with no post-state, at the state after `go` (K + 1 steps). P2 TRIAGE-FALSE-UNREACHABLE (unreachable within >= the CTI's depth), TRIAGE-WRONG-DEPTH, TRIAGE-WITNESS-WRONG (not check's behavior), DECODE-WRONG; P3 TRIAGE-NO-VERDICT, TRIAGE-TIMEOUT (tallied) | P2-AA (step constraints on the CTI's own step: 13 of 80 seeds at 4206f65); P2-AB (constraints on a post-less CTI's own state) |
 | `smt/crosscheck.py LOG.. [--maxk 3] [--euf]` | Re-asks each logged query in a fresh z3. A query with `declare-sort` answered unsat is re-asked with each sort as a 1..maxk element enumeration; sat there is a LIE. `--euf` also re-asks every query with `sat.euf=true` and reports a DISAGREE, for lies on Int queries. | |
 | `smt/minimize.py Q`, `smt/reduce.py Q` | Delta-debug a lying query: first by top-level command, then subterm by subterm. `--oracle abstract` (the default) keeps "unsat, but sat at size k"; `--oracle euf` keeps "the two cores disagree". | `z3-bugs/m9.smt2` (10 lines), `z3-bugs/struct_stores.smt2` |
+
+### Release CLI regressions
+
+Run `python3 redteam/cli/reported.py --spock target/release/spock` to replay
+Josh Vera’s reports #81–89. It checks the raw CLI verdict, error or witness on
+both backends with and without automatic reductions. The three migration
+cases run twice, with and without the migration optimizer. The original fixes
+landed in b3092765, 07124de0 and 4250fcf6.
+
+### FuzzTLA migration checks (Linux)
+
+Use a trusted [FuzzTLA](https://github.com/tlaplus/fuzztla) checkout at
+`cbbb3606c0a374b9a14850a7585b0513f6be1612` and a fresh output directory.
+
+```sh
+python3 redteam/engine/fuzztla.py --suite /path/to/fuzztla/regression-tests \
+  --spock target/release/spock --out target/redteam/fuzztla
+```
+
+The tool imports the cases and checks them against recorded TLC exits in
+`test.yaml` (TLC `7c00e6c`). Add `--vm` to use the interpreter or `--no-opt` to
+disable migration optimizations. Each command has 3 CPU seconds, 8 wall seconds
+and 768 MiB of address space. Exact checks use one worker, disabled deadlock
+detection and a 10,000-state limit. Inspect `results.jsonl` for every case.
+Only clean translations with matching named obligations and complete reports
+are scored. Opposite verdicts fail the run, as does scoring zero cases. Both
+tools can find violations but disagree on the class (TLC 12 or 13). These
+are reported separately. A state safety property can produce an invariant
+counterexample under its original name. The row records that name in
+`lowered_property` when the declarations match and a witness is present.
+The screen does not establish trace equivalence.
 
 ### `differential.py` rules
 
