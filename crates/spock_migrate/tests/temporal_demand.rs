@@ -133,15 +133,49 @@ fn strong_fairness_checks_its_independent_step_projection() {
     // FuzzTLA tla-rs-008-v7. Weak fairness can short-circuit on
     // disabled actions. Strong fairness also checks the taken edges.
     for opt in [true, false] {
-        for (view, action) in
-            [("Head(<<>>)", "FALSE"), ("<<10, 20>>[x + 3]", "FALSE"), ("Head(<<>>)", "x > 8")]
-        {
+        for (view, action) in [
+            ("Head(<<>>)", "FALSE"),
+            ("<<10, 20>>[x + 3]", "FALSE"),
+            ("Head(<<>>)", "x > 8"),
+            ("Head(<<>>)", "x > 8 /\\ x' = x"),
+            ("<<10, 20>>[x + 3]", "x > 8 /\\ x' = x"),
+            ("<<10, 20>>[x + 3]", "x > 8 /\\ UNCHANGED x"),
+            ("Head(<<>>)", "FALSE /\\ UNCHANGED x"),
+            (r"1 \div x", "x = 2 /\\ x' = 2"),
+        ] {
             let property = format!("_({view})({action})");
             assert_eq!(outcome(&format!("WF{property}"), opt), Outcome::Ok, "{property}");
             assert!(
                 matches!(outcome(&format!("SF{property}"), opt), Outcome::Error { .. }),
                 "{property}"
             );
+        }
+        // Named `A == FALSE` must also work rather than being treated as a `State` action.
+        for (kind, expect_err) in [("WF", false), ("SF", true)] {
+            let tla = format!(
+                "---- MODULE Demand ----\nEXTENDS Integers, Sequences\nVARIABLE x\n\
+                 Init == x = 0\nNext == x < 2 /\\ x' = x + 1\nA == FALSE\n\
+                 Spec == Init /\\ [][Next]_x\nProp == {kind}_(Head(<<>>))(A)\n====\n"
+            );
+            let m = migrate_str(
+                &tla,
+                Some("SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n"),
+                &MigrateOptions { optimize: opt, ..Default::default() },
+            )
+            .unwrap();
+            assert!(
+                m.typecheck_errors.is_empty(),
+                "{kind} A==FALSE (opt={opt}): {:?}\n{}",
+                m.typecheck_errors,
+                m.code
+            );
+            let program = spock_types::load("demand.spock", &m.code, None).unwrap();
+            let out = check(&program, &Options::exact()).outcome;
+            if expect_err {
+                assert!(matches!(out, Outcome::Error { .. }), "{kind} A==FALSE: {out:?}");
+            } else {
+                assert_eq!(out, Outcome::Ok, "{kind} A==FALSE");
+            }
         }
         // `x > 8` leaves `x` unsaid while `<<10, 20>>[x + 3]` depends on `x`, so enabledness
         // cannot be written out exactly and migration refuses it instead of dropping the view.

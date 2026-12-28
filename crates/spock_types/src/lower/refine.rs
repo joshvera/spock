@@ -337,7 +337,10 @@ impl<'a> Lowerer<'a> {
         // The action's parameters after `self`, which the fairness's arguments give.
         let params = taken.params[1..].to_vec();
         let moves = self.action_moves(r.make, &taken, f.changes);
-        let to = self.action_to(r.make, &taken, Some(f.changes));
+        // Strong fairness has an independent recurring-action obligation whose projection is
+        // evaluated on every edge before the action (TLC Liveness/LNAction); weak fairness runs
+        // the action first so disabled edges short-circuit past a partial view.
+        let to = self.action_to(r.make, &taken, (!f.strong).then_some(f.changes));
         let kind = if f.strong { "strongly_fair" } else { "weakly_fair" };
         // `!enabled <a>`, of a state, the arguments, and any hidden pre-state vars.
         let disabled = {
@@ -371,7 +374,13 @@ impl<'a> Lowerer<'a> {
             let mut call = vec![frame.get(fx)];
             call.extend(args.iter().map(|a| frame.get(*a)));
             call.push(frame.get(fy));
-            let body = r.make.bool(K::Enabled(to, call));
+            let enabled = r.make.bool(K::Enabled(to, call));
+            let body = if f.strong {
+                let changed = self.changed(r.make, &frame, fx, fy, f.changes);
+                r.make.binary(BinOp::And, changed, enabled)
+            } else {
+                enabled
+            };
             let body = r.make.let_in(
                 fy,
                 r.mapped(frame.get(y), h_post.iter().map(|&id| frame.get(id))),

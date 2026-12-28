@@ -2748,16 +2748,32 @@ impl<'a> Emitter<'a> {
             ExprKind::Fairness { strong, vars, action, instance } => {
                 let distinct = self.distinct_variables(instance);
                 let assigned = self.assigned_variables(action, 32);
-                let unsaid = self.module.variables.iter().find(|v| !assigned.contains(*v));
+                let unsaid = self
+                    .module
+                    .variables
+                    .iter()
+                    .chain(tscope.temporal_vars.keys())
+                    .find(|v| !assigned.contains(*v));
+                let expanded = self.inline_step_action(action, 8);
+                let mentions_temporal = !tscope.temporal_vars.is_empty() && {
+                    let mut refs = HashSet::new();
+                    free_idents(&expanded, &mut refs);
+                    free_idents(vars, &mut refs);
+                    tscope.temporal_vars.keys().any(|v| refs.contains(v))
+                };
                 if distinct {
                     if self.says_next_of_non_variable(action, tscope, &mut Vec::new()) {
                         let what = "unsupported fairness in a property: its action gives a next \
                                     value to something that isn't a variable";
                         return self.unresolved_expr(what.to_string());
                     }
-                    // `FALSE` is never enabled; writing it out lets `SF` keep its independent
-                    // step-projection evaluation order (matching TLC's `LNAction`).
-                    if unsaid.is_none() && !matches!(action.kind, ExprKind::Bool(false)) {
+                    // `FALSE` (including a named `A == FALSE`) is never enabled; writing it out
+                    // avoids treating a boolean helper as a `State` action. Temporal `\EE` vars
+                    // are not `State` fields and must also go through the written-out path.
+                    if unsaid.is_none()
+                        && !mentions_temporal
+                        && !matches!(expanded.kind, ExprKind::Bool(false))
+                    {
                         let fairness = FairnessSpec {
                             strong: *strong,
                             binders: Vec::new(),
@@ -2775,7 +2791,6 @@ impl<'a> Emitter<'a> {
                           don't each stand for one of the model's"
                         .to_string(),
                 };
-                let expanded = self.inline_step_action(action, 8);
                 let mut scope = tscope.clone();
                 scope.in_state_method = true;
                 scope.in_step_prop = false;
@@ -12544,6 +12559,8 @@ impl<'a> Emitter<'a> {
         if f.binders.is_empty()
             && let ExprKind::Ident(n) = &f.action.kind
             && let Some(sp) = self.op_names.get(n)
+            && self.env.ops.get(n).is_some_and(|s| s.is_action && !s.is_temporal)
+            && !self.inline_subactions.contains(n)
         {
             return format!("{kw}(State::{sp}{changes})");
         }
@@ -12585,8 +12602,10 @@ impl<'a> Emitter<'a> {
             if !subscript.parts.iter().all(|p| said.values.contains(p)) {
                 return None;
             }
-            let mut changes = said.changes;
-            changes.extend(subscript.constant_checks.iter().cloned());
+            // Constant checks evaluate to `false` when they succeed and fault when they fail;
+            // put them first so an earlier `true` change cannot short-circuit past a faulting view.
+            let mut changes = subscript.constant_checks.clone();
+            changes.extend(said.changes);
             return Some(if changes.is_empty() {
                 "false".to_string()
             } else {
@@ -12621,31 +12640,64 @@ impl<'a> Emitter<'a> {
                 Some(format!("(if {cond} {{ {then} }} else {{ {other} }})"))
             }
             ExprKind::Let { defs, body }
-                if defs.iter().all(|d| d.params.is_empty() && !expr_has_prime(&d.body)) =>
+                if defs.iter().all(|d| {
+                    d.params.is_empty() && !d.is_recursive && !expr_has_prime(&d.body)
+                }) =>
             {
-                let values = defs.iter().map(|d| (d.name.clone(), d.body.clone())).collect();
+                // In order: a definition may use the ones before it.
+                let mut values = HashMap::new();
+                for d in defs {
+                    let value = subst_expr(&d.body, &values);
+                    values.insert(d.name.clone(), value);
+                }
                 rest.push(subst_expr(body, &values));
                 self.exact_enabled(rest, said, subscript, scope, budget)
             }
             ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
-                // What is written already, and what is still to be, must not fall under this
-                // binder, so a name either of them uses is bound under another.
-                let mut taken = said.names.clone();
+                // What is written already, what is still to be, and what surrounds this binder
+                // must not be captured by it; fresh names must also avoid free names in `body`
+                // and in the domains, constants, and earlier fresh choices.
+                let mut must_avoid = said.names.clone();
                 for e in &rest {
-                    free_idents(e, &mut taken);
+                    free_idents(e, &mut must_avoid);
                 }
+                must_avoid.extend(scope.locals.keys().cloned());
+                must_avoid.extend(scope.locals.values().cloned());
+                must_avoid.extend(scope.temporal_vars.keys().cloned());
+                must_avoid.extend(self.var_set.iter().map(|v| (*v).to_string()));
+                let mut taken = must_avoid.clone();
+                free_idents(body, &mut taken);
+                for bound in bounds {
+                    free_idents(&bound.domain, &mut taken);
+                    for pat in &bound.pats {
+                        taken.extend(pat.names().into_iter().map(str::to_string));
+                    }
+                }
+                taken.extend(self.module.constants.iter().map(|c| c.name.clone()));
                 let mut renames = HashMap::new();
                 let mut bounds = bounds.clone();
-                for pat in bounds.iter_mut().flat_map(|b| &mut b.pats) {
-                    let names = match pat {
-                        BoundPat::Ident(name) => std::slice::from_mut(name),
-                        BoundPat::Tuple(names) => names.as_mut_slice(),
-                    };
-                    for name in names.iter_mut().filter(|n| taken.contains(*n)) {
-                        let fresh = (2..).map(|k| format!("{name}_{k}"));
-                        let fresh = fresh.into_iter().find(|f| !taken.contains(f))?;
-                        let ident = Expr::new(ExprKind::Ident(fresh.clone()), next.span);
-                        renames.insert(std::mem::replace(name, fresh), ident);
+                for bound in &mut bounds {
+                    if !renames.is_empty() {
+                        bound.domain = subst_expr(&bound.domain, &renames);
+                    }
+                    for pat in &mut bound.pats {
+                        let names = match pat {
+                            BoundPat::Ident(name) => std::slice::from_mut(name),
+                            BoundPat::Tuple(names) => names.as_mut_slice(),
+                        };
+                        for name in names.iter_mut() {
+                            if must_avoid.contains(name.as_str()) {
+                                let fresh = (2..).map(|k| format!("{name}_{k}"));
+                                let fresh = fresh.into_iter().find(|f| !taken.contains(f))?;
+                                taken.insert(fresh.clone());
+                                must_avoid.insert(fresh.clone());
+                                let ident = Expr::new(ExprKind::Ident(fresh.clone()), next.span);
+                                renames.insert(std::mem::replace(name, fresh), ident);
+                            } else {
+                                taken.insert(name.clone());
+                                must_avoid.insert(name.clone());
+                            }
+                        }
                     }
                 }
                 let mut inner = scope.clone();
@@ -13085,9 +13137,9 @@ fn expr_has_temporal_ext(expr: &Expr, defs: &HashMap<&str, &OpDef>, depth: usize
 
 /// The left of an `in`: Spock's comparisons don't chain, so one there needs parentheses.
 fn wrap_comparison(rendered: String, expr: &Expr) -> String {
-    use InfixOp::{Eq, Ge, Gt, In, Le, Lt, Neq, NotIn};
+    use InfixOp::{Eq, Ge, Gt, Iff, In, Le, Lt, Neq, NotIn};
     let compares =
-        matches!(expr.kind, ExprKind::Infix(Eq | Neq | Lt | Le | Gt | Ge | In | NotIn, _, _));
+        matches!(expr.kind, ExprKind::Infix(Eq | Neq | Iff | Lt | Le | Gt | Ge | In | NotIn, _, _));
     if compares { format!("({rendered})") } else { rendered }
 }
 
