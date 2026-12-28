@@ -5057,6 +5057,12 @@ impl<'a> Emitter<'a> {
         let mut unchanged: HashSet<String> = HashSet::new();
 
         for c in flat {
+            let c = if let Some((guard, frame)) = self.forall_frame(&c, scope) {
+                guards.push(guard);
+                frame
+            } else {
+                c
+            };
             match &c.kind {
                 ExprKind::Bool(true) if self.opts.optimize => {}
                 ExprKind::Prefix(PrefixOp::Unchanged, inner) => {
@@ -5425,6 +5431,51 @@ impl<'a> Emitter<'a> {
         } else {
             Some((bucket.field_name.clone(), "true".to_string()))
         }
+    }
+
+    // For a nonempty S and a frame independent of n, the action
+    //   \A n \in S : P(n) /\ UNCHANGED vars
+    // binds the same successor fields as (\A n \in S : P(n)) /\ UNCHANGED vars.
+    // An empty universal binds nothing. Leave its missing-successor check intact.
+    fn forall_frame(&self, expr: &Expr, scope: &Scope) -> Option<(Expr, Expr)> {
+        let ExprKind::Quant { kind: QuantKind::Forall, bounds, body } = &expr.kind else {
+            return None;
+        };
+        let [bound] = bounds.as_slice() else { return None };
+        let parts = split_conjuncts(body);
+        let (&frame, guards) = parts.split_last()?;
+        if !matches!(frame.kind, ExprKind::Prefix(PrefixOp::Unchanged, _))
+            || guards.iter().any(|g| is_action_expr(g, self.env))
+        {
+            return None;
+        }
+        let nonempty = match &bound.domain.kind {
+            ExprKind::Ident(name) if !scope.locals.contains_key(name) => {
+                self.cfg.constants.iter().any(|c| {
+                    c.module.is_none() && c.name == *name && matches!(&c.kind,
+                        crate::cfg::AssignKind::Value(crate::cfg::CfgVal::Set(xs)) if !xs.is_empty())
+                })
+            }
+            _ => self.known_empty_set(&bound.domain) == Some(false),
+        };
+        let mut refs = HashSet::new();
+        free_idents(frame, &mut refs);
+        if !nonempty || bound.pats.iter().flat_map(BoundPat::names).any(|n| refs.contains(n)) {
+            return None;
+        }
+        let guard = match guards {
+            [] => Expr::new(ExprKind::Bool(true), body.span),
+            [guard] => (*guard).clone(),
+            _ => {
+                Expr::new(ExprKind::ConjList(guards.iter().copied().cloned().collect()), body.span)
+            }
+        };
+        let check = ExprKind::Quant {
+            kind: QuantKind::Forall,
+            bounds: bounds.clone(),
+            body: Box::new(guard),
+        };
+        Some((Expr::new(check, expr.span), frame.clone()))
     }
 
     fn flatten_action_conjuncts(&self, expr: &Expr, out: &mut Vec<Expr>) {
