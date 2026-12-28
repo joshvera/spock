@@ -11587,9 +11587,20 @@ impl<'a> Emitter<'a> {
         arms.len() > 1 && arms.iter().any(|arm| !self.is_step_pred_expr(arm))
     }
 
+    fn emit_fairness_binders(&mut self, bounds: &[QuantBound], scope: &mut Scope) -> String {
+        // Each inner domain may reference earlier binders, e.g. d in Peers(s).
+        let mut parts = Vec::new();
+        for bound in bounds {
+            let mut outer = scope.clone();
+            outer.in_state_method = false;
+            parts.push(self.emit_binders_into(std::slice::from_ref(bound), &outer, scope));
+        }
+        parts.join(", ")
+    }
+
     fn emit_guard_assumption(&mut self, f: FairnessSpec) -> String {
         let mut scope = Scope::new(false);
-        let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
+        let bs = self.emit_fairness_binders(&f.binders, &mut scope);
         let view = self.view_expr(&f.vars, &scope);
         // For a free successor a projected variable can change. A
         // computed view can mention a variable and still be constant.
@@ -11645,7 +11656,7 @@ impl<'a> Emitter<'a> {
     fn emit_fairness(&mut self, f: &FairnessSpec) -> String {
         let kw = if f.strong { "strongly_fair" } else { "weakly_fair" };
         let mut scope = Scope::new(true);
-        let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
+        let bs = self.emit_fairness_binders(&f.binders, &mut scope);
         if f.binders.is_empty()
             && let ExprKind::Ident(n) = &f.action.kind
             && let Some(sp) = self.op_names.get(n)

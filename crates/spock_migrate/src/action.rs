@@ -115,25 +115,30 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                     out.next_expr = Some((**action).clone());
                 }
             }
-            ExprKind::Fairness { strong, vars, action } => {
-                out.fairness.push(FairnessSpec {
-                    strong: *strong,
-                    action: (**action).clone(),
-                    vars: (**vars).clone(),
-                    binders: vec![],
-                });
+            ExprKind::Fairness { .. } | ExprKind::Quant { kind: QuantKind::Forall, .. } => {
+                collect_fairness(c, &mut Vec::new(), &mut out.fairness);
             }
+            _ => {}
+        }
+    }
+}
+
+/// A nested universal adds a binder to every fairness clause below it.
+/// Conjuncts share the enclosing binders, but not each other's inner binders.
+fn collect_fairness(expr: &Expr, binders: &mut Vec<QuantBound>, out: &mut Vec<FairnessSpec>) {
+    for clause in split_conjuncts(expr) {
+        match &clause.kind {
+            ExprKind::Fairness { strong, vars, action } => out.push(FairnessSpec {
+                strong: *strong,
+                vars: (**vars).clone(),
+                action: (**action).clone(),
+                binders: binders.clone(),
+            }),
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
-                for fc in split_conjuncts(body) {
-                    if let ExprKind::Fairness { strong, vars, action } = &fc.kind {
-                        out.fairness.push(FairnessSpec {
-                            strong: *strong,
-                            action: (**action).clone(),
-                            vars: (**vars).clone(),
-                            binders: bounds.clone(),
-                        });
-                    }
-                }
+                let outer = binders.len();
+                binders.extend_from_slice(bounds);
+                collect_fairness(body, binders, out);
+                binders.truncate(outer);
             }
             _ => {}
         }
