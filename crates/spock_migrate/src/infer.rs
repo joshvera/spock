@@ -7125,7 +7125,7 @@ mod solver_tests {
     fn long_alias_chains_resolve_without_creating_recursive_option_types() {
         // The Kafka KIP models link more variables than the former depth
         // limit. An optional sentinel then refers back through that chain.
-        let mut solver = Solver::new();
+        let mut solver = Solver::new(true);
         let first = solver.fresh();
         let mut last = first.clone();
         for _ in 0..100 {
