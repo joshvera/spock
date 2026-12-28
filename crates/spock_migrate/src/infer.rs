@@ -3938,7 +3938,13 @@ fn infer_expr(
                 }
                 PrefixOp::Domain => {
                     let r_res = solver.resolve(&rt);
-                    if let Ty::Tuple(ref ts) = r_res
+                    if matches!(r_res, Ty::Struct(_)) {
+                        Ty::Set(Box::new(Ty::Str))
+                    } else if matches!(r_res, Ty::Var(_)) && solver.pass < 4 {
+                        // Let Init or a call site supply the record shape before
+                        // committing an unknown operand to a map.
+                        Ty::Set(Box::new(solver.fresh()))
+                    } else if let Ty::Tuple(ref ts) = r_res
                         && ts.len() >= 3
                         && ts.iter().all(|x| x == &ts[0])
                     {

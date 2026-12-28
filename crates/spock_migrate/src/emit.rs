@@ -5757,9 +5757,30 @@ impl<'a> Emitter<'a> {
                 PrefixOp::Neg => format!("-{}", self.emit_expr(rhs, scope, Some(&Ty::Int))),
                 PrefixOp::Domain => {
                     let s = self.emit_expr(rhs, scope, None);
-                    match self.guess_expr_ty(rhs, scope) {
+                    match self.domain_operand_ty(rhs, scope) {
                         Some(Ty::Seq(_)) => format!("1..={}.len()", wrap_recv(&s, rhs)),
-                        Some(Ty::Tuple(ts)) => format!("1..={}", ts.len()),
+                        Some(Ty::Tuple(ts)) => {
+                            // Even a statically known length must demand the tuple.
+                            let binding = fresh_local_name("_tuple", scope);
+                            format!("{{ let {binding} = {s}; 1..={} }}", ts.len())
+                        }
+                        Some(Ty::Struct(name)) => {
+                            let Some(record) = self.env.structs.get(&name) else {
+                                return self
+                                    .unresolved_expr(format!("unknown record {name} in DOMAIN"));
+                            };
+                            // StructDef retains the TLA+ field names. Evaluate the
+                            // record here, even though its keys are known, since
+                            // a field may fail. Require the inferred shape to fit.
+                            let keys = record
+                                .fields
+                                .iter()
+                                .map(|(key, _)| format!("{key:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let binding = fresh_local_name("_record", scope);
+                            format!("{{ let {binding}: {name} = {s}; {{{keys}}} }}")
+                        }
                         _ => format!("{}.keys()", wrap_recv(&s, rhs)),
                     }
                 }
@@ -10525,6 +10546,22 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    // DOMAIN needs the shape of the value returned by LET. Use the
+    // same local bindings as expression emission, without evaluating them.
+    fn domain_operand_ty(&self, expr: &Expr, scope: &Scope) -> Option<Ty> {
+        let ExprKind::Let { defs, body } = &expr.kind else {
+            return self.guess_expr_ty(expr, scope);
+        };
+        let mut inner = scope.clone();
+        for def in defs.iter().filter(|d| d.params.is_empty()) {
+            let ty = self
+                .domain_operand_ty(&def.body, &inner)
+                .unwrap_or_else(|| Ty::Unknown(def.name.clone()));
+            inner.local_tys.insert(def.name.clone(), ty);
+        }
+        self.domain_operand_ty(body, &inner)
+    }
+
     fn guess_expr_ty(&self, expr: &Expr, scope: &Scope) -> Option<Ty> {
         match &expr.kind {
             ExprKind::Bool(_) => Some(Ty::Bool),
@@ -10839,8 +10876,10 @@ impl<'a> Emitter<'a> {
                 None
             }
             ExprKind::Postfix(PostfixOp::Prime, inner) => self.guess_expr_ty(inner, scope),
-            ExprKind::Prefix(PrefixOp::Domain, inner) => match self.guess_expr_ty(inner, scope) {
+            ExprKind::Prefix(PrefixOp::Domain, inner) => match self.domain_operand_ty(inner, scope)
+            {
                 Some(Ty::Map(k, _)) => Some(Ty::Set(k)),
+                Some(Ty::Struct(_)) => Some(Ty::Set(Box::new(Ty::Str))),
                 Some(Ty::Seq(_)) | Some(Ty::Tuple(_)) => Some(Ty::Set(Box::new(Ty::Int))),
                 _ => None,
             },
