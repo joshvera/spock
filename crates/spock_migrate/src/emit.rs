@@ -104,6 +104,8 @@ struct Scope {
     in_step_prop: bool,
     /// Local variable renames: TLA+ name -> Spock name.
     locals: HashMap<String, String>,
+    /// Outer locals still used by an expression moved inside a new binder.
+    reserved_locals: HashSet<String>,
     /// Local variable inferred types (for Option wrapping, enum disambiguation, Seq 1->0 indexing).
     local_tys: HashMap<String, Ty>,
     /// Substitutions for primed variables that were bound via `let x_next = ...;` (topo-sort).
@@ -146,6 +148,7 @@ impl Scope {
             in_state_method,
             in_step_prop: false,
             locals: HashMap::new(),
+            reserved_locals: HashSet::new(),
             local_tys: HashMap::new(),
             primed_locals: HashMap::new(),
             successor_aliases: HashMap::new(),
@@ -1832,6 +1835,9 @@ impl<'a> Emitter<'a> {
             && let ExprKind::SetMap { expr: body_set, bounds } = &inner.kind
         {
             let mut inner_scope = scope.clone();
+            // The already rendered left operand is outside the set builder's
+            // scope. Keep its bindings even when the source names are identical.
+            inner_scope.reserved_locals.extend(scope.locals.values().cloned());
             let bs = self.emit_binders_into(bounds, scope, &mut inner_scope);
             let chk = self.emit_typed_membership_with_recv(
                 lhs_str,
@@ -11670,7 +11676,10 @@ fn replace_standalone_self(src: &str) -> String {
 
 fn fresh_local_name(raw: &str, scope: &Scope) -> String {
     let base = to_snake(raw);
-    let collides = |cand: &str| scope.locals.iter().any(|(k, v)| k != raw && v == cand);
+    let collides = |cand: &str| {
+        scope.reserved_locals.contains(cand)
+            || scope.locals.iter().any(|(k, v)| k != raw && v == cand)
+    };
     if !collides(&base) {
         return base;
     }
