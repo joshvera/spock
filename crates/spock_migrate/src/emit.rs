@@ -8606,8 +8606,8 @@ impl<'a> Emitter<'a> {
                     .zip(args.iter())
                     .map(|(p, a)| (p.name.clone(), a.clone()))
                     .collect();
-                let res = subst_expr(&pargs[1], &bindings);
-                return self.emit_expr(&res, scope, None);
+                let print = subst_expr(&d.body, &bindings);
+                return self.emit_expr(&print, scope, expected);
             }
             // Inline structurally-polymorphic pure operators AND state-reading helpers called
             // inside `Init` (e.g. `ChooseFreeNode` -> `IsFree(n)` in btree)!
@@ -8680,11 +8680,19 @@ impl<'a> Emitter<'a> {
                 {
                     return self.unresolved_expr(format!("no exact translation for {fname}"));
                 }
-                "PrintT" if args.len() == 1 => {
-                    return "true".into();
-                }
-                "Print" if args.len() == 2 => {
-                    return self.emit_expr(&args[1], scope, None);
+                "PrintT" | "Print"
+                    if !self.defs.contains_key(fname.as_str())
+                        && args.len() == if fname == "PrintT" { 1 } else { 2 } =>
+                {
+                    // TLC evaluates the printed value before the return value.
+                    // Preserve demanded errors even though Spock omits the output.
+                    let value = self.emit_expr(&args[0], scope, None);
+                    let result = args.get(1).map_or_else(
+                        || "true".to_owned(),
+                        |arg| self.emit_expr(arg, scope, expected),
+                    );
+                    let pair = fresh_local_name("_print_args", scope);
+                    return format!("{{ let {pair} = ({value}, {result}); {pair}.1 }}");
                 }
                 "IsDyadicRational"
                     if args.len() == 1 && !self.defs.contains_key("IsDyadicRational") =>

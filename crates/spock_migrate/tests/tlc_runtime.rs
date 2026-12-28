@@ -35,3 +35,49 @@ Together == x = y
         }
     }
 }
+
+#[test]
+fn print_evaluates_its_message_only_when_demanded() {
+    use spock_engine::{Options, Outcome, check};
+    for call in [r"PrintT(1 \div x)", r"Print(1 \div x, TRUE)", r"Log(1 \div x)"] {
+        for optimize in [true, false] {
+            for guarded in [false, true] {
+                let guard = if guarded { "x = 0 \\/ " } else { "" };
+                let src = format!(
+                    r#"
+---- MODULE Observe ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Log(a) == Print(a, TRUE)
+Safe == {guard}{call}
+====
+"#
+                );
+                let opts = MigrateOptions { optimize, ..Default::default() };
+                let result =
+                    migrate_str(&src, Some("INIT Init\nNEXT Next\nINVARIANT Safe\n"), &opts)
+                        .unwrap();
+                assert!(
+                    result.typecheck_errors.is_empty(),
+                    "{:?}\n{}",
+                    result.typecheck_errors,
+                    result.code
+                );
+                let program = spock_types::load("observe.spock", &result.code, None).unwrap();
+                let report = check(&program, &Options::exact());
+                if guarded {
+                    assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+                } else {
+                    assert!(
+                        matches!(report.outcome, Outcome::Error { .. }),
+                        "{:?}\n{}",
+                        report.outcome,
+                        result.code
+                    );
+                }
+            }
+        }
+    }
+}
