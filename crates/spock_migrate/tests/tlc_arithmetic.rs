@@ -94,3 +94,19 @@ fn integer_comparisons_and_record_fields_check_their_value_types_on_demand() {
         check_expr(comparison, false);
     }
 }
+
+#[test]
+fn small_positive_literal_moduli_need_no_dynamic_domain_check() {
+    let src = "---- MODULE Literal ----\nEXTENDS Integers\nVARIABLE x\nInit == x = -1\nNext == x' = x % 6\nGood == x = -1 \\/ x = 5\n====\n";
+    let m = spock_migrate::migrate_str(
+        src,
+        Some("INIT Init\nNEXT Next\nINVARIANT Good\n"),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(!m.code.contains("_positive_modulus"), "{}", m.code);
+    let p = spock_types::load("literal.spock", &m.code, None).unwrap();
+    let r = spock_engine::check(&p, &spock_engine::Options::exact());
+    assert_eq!(r.outcome, spock_engine::Outcome::Ok);
+    assert_eq!(r.distinct, 2);
+}

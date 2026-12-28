@@ -8647,6 +8647,13 @@ impl<'a> Emitter<'a> {
                 // only when demanded, just like the lowering of TLC Assert.
                 // Adding a positive modulus to a nonnegative remainder could
                 // overflow even when the result fits.
+                // For positive literal m with 2m-1 representable, normalizing
+                // a truncated remainder this way needs no tuple or error branch.
+                if let ExprKind::Int(m) = rhs.kind
+                    && (1..=i64::MAX / 2).contains(&m)
+                {
+                    return format!("((({l}) % {m}) + {m}) % {m}");
+                }
                 let pair = fresh_local_name("_mod_args", scope);
                 return format!(
                     "{{ let {pair} = ({l}, {r}); \
