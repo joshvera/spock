@@ -137,7 +137,7 @@ impl Lowerer<'_> {
     }
 
     /// Whether the step from `from` to `to` changes `changes(..)`, or else the state.
-    fn changed(
+    pub(super) fn changed(
         &self,
         make: Make,
         frame: &Frame,

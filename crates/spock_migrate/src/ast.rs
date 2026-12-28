@@ -256,6 +256,10 @@ pub enum ExprKind {
         strong: bool,
         vars: Box<Expr>,
         action: Box<Expr>,
+        /// What the variables of the module this is written in stand for, once that module is
+        /// instanced. Empty where it isn't. TLA+ takes `ENABLED` over the variables of the module
+        /// it is written in, so two of them are independent there even if their values aren't.
+        instance: Vec<Expr>,
     },
     Stutter {
         no_stutter: bool,

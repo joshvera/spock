@@ -221,15 +221,29 @@ impl ModuleLoader {
             return Err(format!("cyclic module dependency on {id}"));
         }
         let module = self.get(id)?;
+        for name in &module.extends {
+            if !is_stdlib_module(name) {
+                self.visit(name, active, done, ordered)?;
+            }
+        }
         // Aliases and substitutions are expanded separately after merging ordinary imports.
         let instances = module
             .instances
             .iter()
             .filter(|i| i.alias.is_none() && i.substitutions.is_empty() && i.params.is_empty())
             .map(|i| &i.module);
-        for name in module.extends.iter().chain(instances) {
+        for name in instances {
             if !is_stdlib_module(name) {
+                let start = ordered.len();
                 self.visit(name, active, done, ordered)?;
+                // Record the instanced module's own variables in its fairness expressions before
+                // the outer module can shadow any of them with an operator definition.
+                let sub_vars = merge_extended_modules(self.graph(name)?).variables;
+                for sub in &mut ordered[start..] {
+                    for d in &mut sub.defs {
+                        d.body = written_in(&d.body, &sub_vars);
+                    }
+                }
             }
         }
         active.remove(id);
@@ -261,6 +275,11 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
     let mut seen_vars: HashSet<String> = merged.variables.iter().cloned().collect();
     let mut def_index: BTreeMap<String, usize> =
         merged.defs.iter().enumerate().map(|(i, d)| (d.name.clone(), i)).collect();
+    // Snapshot the unshadowed variables in scope for each definition before later modules can
+    // shadow a variable with an operator definition.
+    let initial_vars: Vec<String> =
+        merged.variables.iter().filter(|v| !def_index.contains_key(*v)).cloned().collect();
+    let mut def_vars: Vec<Vec<String>> = vec![initial_vars; merged.defs.len()];
 
     for m in iter {
         // Keep the base module name if the outer module is an MC* wrapper, otherwise update.
@@ -284,18 +303,38 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
         }
         merged.assumes.extend(m.assumes);
         merged.instances.extend(m.instances);
+        let m_def_names: HashSet<&str> = m.defs.iter().map(|d| d.name.as_str()).collect();
+        let cur_vars: Vec<String> = merged
+            .variables
+            .iter()
+            .filter(|v| !def_index.contains_key(*v) && !m_def_names.contains(v.as_str()))
+            .cloned()
+            .collect();
         for d in m.defs {
             if let Some(&idx) = def_index.get(&d.name) {
                 merged.defs[idx] = d;
+                def_vars[idx] = cur_vars.clone();
             } else {
                 def_index.insert(d.name.clone(), merged.defs.len());
                 merged.defs.push(d);
+                def_vars.push(cur_vars.clone());
             }
         }
     }
     // Remove any imported VARIABLE (e.g. `Stuttering`'s `VARIABLE vars`) that is shadowed by an
     // operator definition (`vars == <<pc, lock>>`) in the extending module (e.g. `LockHS`).
-    merged.variables.retain(|v| !def_index.contains_key(v));
+    // Any fairness written in a module where a shadowed variable was still a variable must keep
+    // that module's variable list so `emit` does not treat it as an ordinary outer fairness.
+    let shadowed: HashSet<String> =
+        merged.variables.iter().filter(|v| def_index.contains_key(*v)).cloned().collect();
+    if !shadowed.is_empty() {
+        for (d, vars) in merged.defs.iter_mut().zip(&def_vars) {
+            if vars.iter().any(|v| shadowed.contains(v)) {
+                d.body = written_in(&d.body, vars);
+            }
+        }
+    }
+    merged.variables.retain(|v| !shadowed.contains(v));
     merged
 }
 
@@ -413,6 +452,7 @@ fn expand_aliased_instances_rec(
                 let pnames: Vec<String> = inst.params.iter().map(|p| p.name.clone()).collect();
                 d.body = rewrite_param_inst_internal(&d.body, &internal_param_ops, &pnames);
             }
+            d.body = written_in(&d.body, &sub.variables);
             d.body = crate::action::subst_expr(&d.body, &local_map);
             added_defs.push(d);
         }
@@ -441,6 +481,19 @@ fn expand_aliased_instances_rec(
     inline_let_op_defs(merged);
     hoist_recursive_let_funcs(merged);
     Ok(())
+}
+
+/// Records in each fairness of `expr` the variables of the module it is written in, for a
+/// substitution to carry along. One that came from an inner `INSTANCE` has its own already.
+fn written_in(expr: &Expr, variables: &[String]) -> Expr {
+    let mut expr = map_expr_children_mut(expr, &mut |child| written_in(child, variables));
+    if let ExprKind::Fairness { instance, .. } = &mut expr.kind
+        && instance.is_empty()
+    {
+        let ident = |v: &String| Expr::new(ExprKind::Ident(v.clone()), expr.span);
+        *instance = variables.iter().map(ident).collect();
+    }
+    expr
 }
 
 /// Inline non-recursive operator calls whose arguments contain primed expressions (e.g.
@@ -1423,10 +1476,11 @@ pub(crate) fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mu
             action: Box::new(f(action)),
             vars: Box::new(f(vars)),
         },
-        ExprKind::Fairness { strong, vars, action } => ExprKind::Fairness {
+        ExprKind::Fairness { strong, vars, action, instance } => ExprKind::Fairness {
             strong: *strong,
             vars: Box::new(f(vars)),
             action: Box::new(f(action)),
+            instance: instance.iter().map(f).collect(),
         },
         ExprKind::Lambda { params, body } => {
             ExprKind::Lambda { params: params.clone(), body: Box::new(f(body)) }
@@ -2573,6 +2627,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                         strong,
                         vars: Box::new(lower_expr(kids[0], src)),
                         action: Box::new(lower_expr(kids[1], src)),
+                        instance: Vec::new(),
                     },
                     sp,
                 )

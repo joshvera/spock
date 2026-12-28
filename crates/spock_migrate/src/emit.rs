@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod typeok;
 
 use crate::action::{
-    FairnessSpec, SpecStructure, SplitTagVar, analyze_tag_set_splitting, collect_unchanged_vars,
-    detect_inline_subactions, expr_has_prime, extract_symmetry_types, extract_tag_guard,
-    free_idents, is_action_disjunction, is_action_expr, primed_refs, subst_expr, unpack_spec,
+    FairnessSpec, SpecStructure, SplitTagVar, analyze_tag_set_splitting, canonical_binders,
+    collect_unchanged_vars, detect_inline_subactions, expr_has_prime, extract_symmetry_types,
+    extract_tag_guard, free_idents, is_action_disjunction, is_action_expr, primed_refs, subst_expr,
+    unpack_spec,
 };
 use crate::ast::*;
 use crate::cfg::{CfgVal, TlcConfig};
@@ -658,6 +659,19 @@ impl<'a> Emitter<'a> {
         }
         for f in &self.spec.fairness {
             free_idents(&f.action, &mut next_reachable);
+        }
+        // A property's fairness names its action as the model's does.
+        for name in self.compute_reachable_ops(&skip_ops) {
+            let Some(&d) = self.defs.get(name.as_str()) else { continue };
+            let mut actions = Vec::new();
+            fairness_actions(&d.body, &mut actions);
+            for action in actions {
+                // One that leaves a variable unsaid is written out instead.
+                let assigned = self.assigned_variables(&action, 32);
+                if self.module.variables.iter().all(|v| assigned.contains(v)) {
+                    free_idents(&action, &mut next_reachable);
+                }
+            }
         }
         nr_work.extend(next_reachable.iter().cloned());
         while let Some(cur) = nr_work.pop() {
@@ -1676,7 +1690,7 @@ impl<'a> Emitter<'a> {
         if !self.is_structural_set_rhs(rhs, lty.as_ref(), depth) {
             return None;
         }
-        let l_str = self.emit_expr(lhs, scope, None);
+        let l_str = wrap_comparison(self.emit_expr(lhs, scope, None), lhs);
         let l_recv = wrap_recv(&l_str, lhs);
         Some(self.emit_typed_membership_with_recv(&l_str, &l_recv, lty.as_ref(), rhs, scope, depth))
     }
@@ -2752,51 +2766,143 @@ impl<'a> Emitter<'a> {
             ExprKind::Stutter { no_stutter, action, vars } => {
                 self.emit_step_temporal_arg_in(action, vars, *no_stutter, tscope)
             }
-            ExprKind::Fairness { strong, vars, action } => {
-                let kw = if *strong { "strongly_fair" } else { "weakly_fair" };
-                if let ExprKind::Ident(n) = &action.kind
-                    && let Some(sp) = self.op_names.get(n)
-                    && self.env.ops.get(n).is_some_and(|s| s.is_action)
-                    && self.spec.next_op.as_deref() == Some(n.as_str())
-                {
-                    let action = format!("State::{sp}");
-                    let changes = self.fairness_changes(vars, tscope);
-                    format!("{kw}({action}{changes})")
-                } else {
-                    // Fairness expansion for abstract refinement actions (e.g. `EWD840`'s
-                    // `TD!Spec` with `WF_vars(DetectTermination)`):
-                    // Enabledness is for <<A>>_v. The generic guard
-                    // extraction still assumes a full-state subscript.
-                    let expanded = self.inline_step_action(action, 8);
-                    let mut scope = tscope.clone();
-                    scope.in_state_method = true;
-                    scope.in_step_prop = false;
-                    let mut guard_body = self.emit_enabled_body(&expanded, &scope, true);
-                    if matches!(vars.kind, ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_))
+            // The engine decides `ENABLED <<A>>_v` by running the action, so a fairness in a
+            // property is written as the model's own fairness is. Running it keeps what it leaves
+            // unsaid, where TLA+ lets that be anything. An action that leaves a variable unsaid,
+            // as one of a refined spec does, is written out as formulas where that says the same.
+            // Running it takes the model's variables for independent. An instanced module's are
+            // independent in its own fairness whatever they stand for, so unless each stands for a
+            // variable of its own, the fairness is written out. A next value of anything else
+            // ties variables together, which neither way can tell.
+            ExprKind::Fairness { strong, vars, action, instance } => {
+                let distinct = self.distinct_variables(instance);
+                let assigned = self.assigned_variables(action, 32);
+                let unsaid = self
+                    .module
+                    .variables
+                    .iter()
+                    .chain(tscope.temporal_vars.keys())
+                    .find(|v| !assigned.contains(*v));
+                let expanded = self.inline_step_action(action, 8);
+                let mentions_temporal = !tscope.temporal_vars.is_empty() && {
+                    let mut refs = HashSet::new();
+                    free_idents(&expanded, &mut refs);
+                    free_idents(vars, &mut refs);
+                    tscope.temporal_vars.keys().any(|v| refs.contains(v))
+                };
+                if distinct {
+                    if self.says_next_of_non_variable(action, tscope, &mut Vec::new()) {
+                        let what = "unsupported fairness in a property: its action gives a next \
+                                    value to something that isn't a variable";
+                        return self.unresolved_expr(what.to_string());
+                    }
+                    // `FALSE` (including a named `A == FALSE`) is never enabled; writing it out
+                    // avoids treating a boolean helper as a `State` action. Temporal `\EE` vars
+                    // are not `State` fields and must also go through the written-out path.
+                    if unsaid.is_none()
+                        && !mentions_temporal
+                        && !matches!(expanded.kind, ExprKind::Bool(false))
                     {
-                        // No step changes a literal. Keep the original guard
-                        // on the left to preserve errors in a demanded action.
-                        guard_body = format!("({guard_body}) && false");
+                        let fairness = FairnessSpec {
+                            strong: *strong,
+                            binders: Vec::new(),
+                            action: (**action).clone(),
+                            vars: (**vars).clone(),
+                        };
+                        return self.emit_fairness(&fairness, tscope);
                     }
-                    let guard_str = format!("fn(st: State) {{ {guard_body} }}");
-                    if *strong {
-                        // Strong fairness has an independent recurring-action
-                        // obligation. TLC checks its projection on the edge
-                        // before evaluating the action (Liveness, LNAction).
-                        let (step, changed) = self.temporal_step_parts(action, vars, true, tscope);
-                        let step_str =
-                            format!("fn(_s: State, _t: State) {{ ({changed}) && {step} }}");
-                        format!(
-                            "(always(eventually({guard_str})) ==> always(eventually({step_str})))"
-                        )
-                    } else {
-                        // Weak fairness can discharge a disabled edge without
-                        // evaluating its (possibly partial) projection.
-                        let step_str = self.emit_step_temporal_arg_in(action, vars, true, tscope);
-                        format!(
-                            "(eventually(always({guard_str})) ==> always(eventually({step_str})))"
-                        )
+                }
+                let what = match unsaid {
+                    Some(unsaid) if distinct => format!(
+                        "unsupported fairness in a property: its action leaves `{unsaid}` unsaid"
+                    ),
+                    _ => "unsupported fairness in a property: it is instanced, and its variables \
+                          don't each stand for one of the model's"
+                        .to_string(),
+                };
+                let mut scope = tscope.clone();
+                scope.in_state_method = true;
+                scope.in_step_prop = false;
+                // What the action may give a next value: the variables of the module it is
+                // written in, as they are here.
+                // Constants and what a `\EE` binds go with them.
+                let ident = |v: &String| Expr::new(ExprKind::Ident(v.clone()), expr.span);
+                let images: Vec<Expr> = if instance.is_empty() {
+                    self.module.variables.iter().map(ident).collect()
+                } else {
+                    instance.clone()
+                };
+                let mut image_parts = Vec::new();
+                for value in &images {
+                    self.subscript_parts(value, &scope, 32, &mut image_parts);
+                }
+                let image_parts: Vec<Expr> = image_parts.into_iter().cloned().collect();
+                let mut own = BTreeSet::new();
+                for part in &image_parts {
+                    // Two of them with one value would pass for one variable.
+                    if !own.insert(self.emit_expr(&canonical_binders(part), &scope, None)) {
+                        return self.unresolved_expr(what);
                     }
+                }
+                let mut raw_parts = Vec::new();
+                self.subscript_parts(vars, &scope, 32, &mut raw_parts);
+                let raw_parts: Vec<Expr> = raw_parts.into_iter().cloned().collect();
+                let mut parts = BTreeSet::new();
+                let mut constant_checks = Vec::new();
+                for part in &raw_parts {
+                    let rendered = self.emit_expr(&canonical_binders(part), &scope, None);
+                    // A subscript part that depends on no state, temporal, or local variable
+                    // (and isn't an instanced variable image) never changes between states.
+                    // Literals fold to `false`; other constant expressions keep `v != v` so
+                    // evaluation faults are preserved when reached.
+                    if !own.contains(&rendered)
+                        && !expr_has_prime(part)
+                        && self.transitive_var_deps(part).is_empty()
+                    {
+                        let mut idents = HashSet::new();
+                        free_idents(part, &mut idents);
+                        let uses_bound = idents.iter().any(|n| {
+                            scope.locals.contains_key(n) || scope.temporal_vars.contains_key(n)
+                        });
+                        if !uses_bound {
+                            if !matches!(
+                                part.kind,
+                                ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_)
+                            ) {
+                                let view = self.view_expr(part, &scope);
+                                let v = self.emit_view(view, &scope).replace("self.", "st.");
+                                constant_checks.push(format!("({v} != {v})"));
+                            }
+                            continue;
+                        }
+                    }
+                    parts.insert(rendered);
+                }
+                let constants = self.module.constants.iter().map(|c| &c.name);
+                for name in constants.chain(scope.temporal_vars.keys()) {
+                    own.insert(self.emit_expr(&ident(name), &scope, None));
+                }
+                let subscript = Subscript { parts, constant_checks, own, scope: scope.clone() };
+                let way = vec![expanded];
+                let mut budget = 512;
+                let Some(guard_body) =
+                    self.exact_enabled(way, Said::default(), &subscript, &scope, &mut budget)
+                else {
+                    return self.unresolved_expr(what);
+                };
+                let guard = format!("fn(st: State) {{ {guard_body} }}");
+                if *strong {
+                    // Strong fairness has an independent recurring-action
+                    // obligation. TLC checks its projection on the edge
+                    // before evaluating the action (Liveness, LNAction).
+                    let (step, changed) = self.temporal_step_parts(action, vars, true, tscope);
+                    let step = format!("fn(_s: State, _t: State) {{ ({changed}) && {step} }}");
+                    format!("(always(eventually({guard})) ==> always(eventually({step})))")
+                } else {
+                    // Weak fairness can discharge a disabled edge without
+                    // evaluating its (possibly partial) projection.
+                    let step = self.emit_step_temporal_arg_in(action, vars, true, tscope);
+                    format!("(eventually(always({guard})) ==> always(eventually({step})))")
                 }
             }
             ExprKind::Ident(n) => {
@@ -8035,7 +8141,7 @@ impl<'a> Emitter<'a> {
             })
         {
             let lty = self.guess_expr_ty(lhs, scope);
-            let ls = self.emit_expr(lhs, scope, lty.as_ref());
+            let ls = wrap_comparison(self.emit_expr(lhs, scope, lty.as_ref()), lhs);
             let clauses: Vec<String> = items
                 .iter()
                 .map(|it| format!("{ls} == {}", self.emit_expr(it, scope, lty.as_ref())))
@@ -8950,7 +9056,7 @@ impl<'a> Emitter<'a> {
                 let lhs_incompatible = !known_items.is_empty()
                     && known_items.iter().any(|t| !self.same_value_family(t, &lt));
                 if items_mixed || lhs_incompatible {
-                    let l_str = self.emit_expr(lhs, scope, None);
+                    let l_str = wrap_comparison(self.emit_expr(lhs, scope, None), lhs);
                     let mut disj = Vec::new();
                     for (it, it_ty) in items.iter().zip(&item_tys) {
                         if let Some(t) = it_ty
@@ -9095,6 +9201,7 @@ impl<'a> Emitter<'a> {
             };
             let eff_elem_exp = elem_exp.or(set_lit_opt_elem.as_ref());
             let l = self.emit_expr(lhs, scope, eff_elem_exp);
+            let l = wrap_comparison(l, lhs);
             let lty = self.guess_expr_ty(lhs, scope);
             let r = if eff_elem_exp.is_some() {
                 self.emit_set_value(rhs, scope)
@@ -12256,8 +12363,13 @@ impl<'a> Emitter<'a> {
 
         // Fairness from SPECIFICATION.
         if !self.spec.fairness.is_empty() {
-            let f_strs: Vec<String> =
-                self.spec.fairness.clone().iter().map(|f| self.emit_fairness(f)).collect();
+            let f_strs: Vec<String> = self
+                .spec
+                .fairness
+                .clone()
+                .iter()
+                .map(|f| self.emit_fairness(f, &Scope::new(false)))
+                .collect();
             out.push_str(&format!("    fairness = [{}];\n", f_strs.join(", ")));
         }
 
@@ -12476,22 +12588,27 @@ impl<'a> Emitter<'a> {
         format!(", changes: fn(st: State) {{ {view} }}")
     }
 
-    fn emit_fairness(&mut self, f: &FairnessSpec) -> String {
+    /// `outer` holds what the property around the fairness binds.
+    fn emit_fairness(&mut self, f: &FairnessSpec, outer: &Scope) -> String {
         let kw = if f.strong { "strongly_fair" } else { "weakly_fair" };
-        let mut scope = Scope::new(true);
+        let mut scope = outer.clone();
+        scope.in_state_method = true;
+        scope.in_step_prop = false;
         let bs = if f.binders.is_empty() {
             String::new()
         } else {
-            self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope)
+            self.emit_binders_into(&f.binders, outer, &mut scope)
         };
         let changes = self.fairness_changes(&f.vars, &scope);
         if f.binders.is_empty()
             && let ExprKind::Ident(n) = &f.action.kind
             && let Some(sp) = self.op_names.get(n)
+            && self.env.ops.get(n).is_some_and(|s| s.is_action && !s.is_temporal)
+            && !self.inline_subactions.contains(n)
         {
             return format!("{kw}(State::{sp}{changes})");
         }
-        if f.binders.is_empty() {
+        if f.binders.is_empty() && outer.locals.is_empty() {
             let act = replace_standalone_self(&self.emit_action_expr(&f.action, &scope));
             format!("{kw}(fn(st: State) {{ {act} }}{changes})")
         } else {
@@ -12507,7 +12624,325 @@ impl<'a> Emitter<'a> {
                 .collect();
             let action = subst_expr(&expanded, &outer_bindings);
             let act = replace_standalone_self(&self.emit_action_expr(&action, &scope));
-            format!("all {bs} {{ {kw}(fn(st: State) {{ {act} }}{changes}) }}")
+            let fair = format!("{kw}(fn(st: State) {{ {act} }}{changes})");
+            if f.binders.is_empty() { fair } else { format!("all {bs} {{ {fair} }}") }
+        }
+    }
+
+    /// `ENABLED <<A>>_v` as a condition on `st`, where `rest` holds what is left of one way of
+    /// taking `A`, next conjunct last, and `parts` are the values that make up `v`: some choice
+    /// meets every condition and changes one of them. `None` unless `A` is conditions on the
+    /// current state and values for the next one, at most one for each and one for each part.
+    fn exact_enabled(
+        &mut self,
+        mut rest: Vec<Expr>,
+        mut said: Said,
+        subscript: &Subscript,
+        scope: &Scope,
+        budget: &mut usize,
+    ) -> Option<String> {
+        *budget = budget.checked_sub(1)?;
+        let Some(next) = rest.pop() else {
+            if !subscript.parts.iter().all(|p| said.values.contains(p)) {
+                return None;
+            }
+            // Constant checks evaluate to `false` when they succeed and fault when they fail;
+            // put them first so an earlier `true` change cannot short-circuit past a faulting view.
+            let mut changes = subscript.constant_checks.clone();
+            changes.extend(said.changes);
+            return Some(if changes.is_empty() {
+                "false".to_string()
+            } else {
+                changes.join(" || ")
+            });
+        };
+        let guard = |emitter: &mut Self, e: &Expr| {
+            emitter.emit_expr(e, scope, Some(&Ty::Bool)).replace("self.", "st.")
+        };
+        match &next.kind {
+            ExprKind::Bool(false) => Some("false".to_string()),
+            ExprKind::ConjList(es) => {
+                rest.extend(es.iter().rev().cloned());
+                self.exact_enabled(rest, said, subscript, scope, budget)
+            }
+            ExprKind::Infix(InfixOp::And, a, b) => {
+                rest.extend([(**b).clone(), (**a).clone()]);
+                self.exact_enabled(rest, said, subscript, scope, budget)
+            }
+            ExprKind::DisjList(es) => self.either(es, &rest, &said, subscript, scope, budget),
+            ExprKind::Infix(InfixOp::Or, a, b) => {
+                let es = [(**a).clone(), (**b).clone()];
+                self.either(&es, &rest, &said, subscript, scope, budget)
+            }
+            ExprKind::If { cond, then_br, else_br } if !expr_has_prime(cond) => {
+                let cond = guard(self, cond);
+                let mut other = rest.clone();
+                other.push((**else_br).clone());
+                rest.push((**then_br).clone());
+                let then = self.exact_enabled(rest, said.clone(), subscript, scope, budget)?;
+                let other = self.exact_enabled(other, said, subscript, scope, budget)?;
+                Some(format!("(if {cond} {{ {then} }} else {{ {other} }})"))
+            }
+            ExprKind::Let { defs, body }
+                if defs.iter().all(|d| {
+                    d.params.is_empty() && !d.is_recursive && !expr_has_prime(&d.body)
+                }) =>
+            {
+                // In order: a definition may use the ones before it.
+                let mut values = HashMap::new();
+                for d in defs {
+                    let value = subst_expr(&d.body, &values);
+                    values.insert(d.name.clone(), value);
+                }
+                rest.push(subst_expr(body, &values));
+                self.exact_enabled(rest, said, subscript, scope, budget)
+            }
+            ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
+                // What is written already, what is still to be, and what surrounds this binder
+                // must not be captured by it; fresh names must also avoid free names in `body`
+                // and in the domains, constants, and earlier fresh choices.
+                let mut must_avoid = said.names.clone();
+                for e in &rest {
+                    free_idents(e, &mut must_avoid);
+                }
+                must_avoid.extend(scope.locals.keys().cloned());
+                must_avoid.extend(scope.locals.values().cloned());
+                must_avoid.extend(scope.temporal_vars.keys().cloned());
+                must_avoid.extend(self.var_set.iter().map(|v| (*v).to_string()));
+                let mut taken = must_avoid.clone();
+                free_idents(body, &mut taken);
+                for bound in bounds {
+                    free_idents(&bound.domain, &mut taken);
+                    for pat in &bound.pats {
+                        taken.extend(pat.names().into_iter().map(str::to_string));
+                    }
+                }
+                taken.extend(self.module.constants.iter().map(|c| c.name.clone()));
+                let mut renames = HashMap::new();
+                let mut bounds = bounds.clone();
+                for bound in &mut bounds {
+                    if !renames.is_empty() {
+                        bound.domain = subst_expr(&bound.domain, &renames);
+                    }
+                    for pat in &mut bound.pats {
+                        let names = match pat {
+                            BoundPat::Ident(name) => std::slice::from_mut(name),
+                            BoundPat::Tuple(names) => names.as_mut_slice(),
+                        };
+                        for name in names.iter_mut() {
+                            if must_avoid.contains(name.as_str()) {
+                                let fresh = (2..).map(|k| format!("{name}_{k}"));
+                                let fresh = fresh.into_iter().find(|f| !taken.contains(f))?;
+                                taken.insert(fresh.clone());
+                                must_avoid.insert(fresh.clone());
+                                let ident = Expr::new(ExprKind::Ident(fresh.clone()), next.span);
+                                renames.insert(std::mem::replace(name, fresh), ident);
+                            } else {
+                                taken.insert(name.clone());
+                                must_avoid.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                let mut inner = scope.clone();
+                let binders = self.emit_binders_into(&bounds, scope, &mut inner);
+                let binders = binders.replace("self.", "st.");
+                rest.push(subst_expr(body, &renames));
+                let body = self.exact_enabled(rest, said, subscript, &inner, budget)?;
+                Some(format!("(exists {binders} {{ {body} }})"))
+            }
+            ExprKind::Prefix(PrefixOp::Unchanged, unchanged) => {
+                let mut each = Vec::new();
+                self.subscript_parts(unchanged, scope, 32, &mut each);
+                let each: Vec<Expr> = each.into_iter().cloned().collect();
+                for value in &each {
+                    let value = self.emit_expr(&canonical_binders(value), &subscript.scope, None);
+                    subscript.own.contains(&value).then_some(())?;
+                    said.values.insert(value).then_some(())?;
+                }
+                self.exact_enabled(rest, said, subscript, scope, budget)
+            }
+            ExprKind::Infix(InfixOp::Eq, lhs, rhs)
+                if let ExprKind::Postfix(PostfixOp::Prime, target) = &lhs.kind
+                    && !expr_has_prime(rhs)
+                    && !is_action_expr(rhs, self.env) =>
+            {
+                let value = self.emit_expr(&canonical_binders(target), &subscript.scope, None);
+                let counts = subscript.parts.contains(&value);
+                subscript.own.contains(&value).then_some(())?;
+                said.values.insert(value).then_some(())?;
+                if counts {
+                    let kind = ExprKind::Infix(InfixOp::Neq, target.clone(), rhs.clone());
+                    let change = guard(self, &Expr::new(kind, next.span));
+                    said.changes.push(format!("({change})"));
+                    free_idents(&next, &mut said.names);
+                }
+                self.exact_enabled(rest, said, subscript, scope, budget)
+            }
+            _ if !expr_has_prime(&next) && !is_action_expr(&next, self.env) => {
+                let cond = guard(self, &next);
+                let then = self.exact_enabled(rest, said, subscript, scope, budget)?;
+                Some(format!("(({cond}) && ({then}))"))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::exact_enabled`] for a choice between `es`.
+    fn either(
+        &mut self,
+        es: &[Expr],
+        rest: &[Expr],
+        said: &Said,
+        subscript: &Subscript,
+        scope: &Scope,
+        budget: &mut usize,
+    ) -> Option<String> {
+        let mut ways = Vec::new();
+        for e in es {
+            let mut rest = rest.to_vec();
+            rest.push(e.clone());
+            ways.push(self.exact_enabled(rest, said.clone(), subscript, scope, budget)?);
+        }
+        Some(format!("({})", ways.join(" || ")))
+    }
+
+    /// Whether each of `values` is a variable, and no two of them the same one.
+    fn distinct_variables(&self, values: &[Expr]) -> bool {
+        let mut seen = HashSet::new();
+        values.iter().all(|value| match &value.kind {
+            ExprKind::Ident(name) => self.var_set.contains(name.as_str()) && seen.insert(name),
+            _ => false,
+        })
+    }
+
+    /// Whether the action `expr` says the next value of something that isn't a variable, as
+    /// `UNCHANGED (x + y)` or `(f[x])' = 1` do. A `\EE` in `scope` binds variables too. `within`
+    /// holds the operators being looked into.
+    fn says_next_of_non_variable(
+        &self,
+        expr: &Expr,
+        scope: &Scope,
+        within: &mut Vec<String>,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::Postfix(PostfixOp::Prime, value)
+            | ExprKind::Prefix(PrefixOp::Unchanged, value) => {
+                let mut parts = Vec::new();
+                self.subscript_parts(value, scope, 32, &mut parts);
+                return !parts.iter().all(|part| match &part.kind {
+                    ExprKind::Ident(name) => {
+                        self.var_set.contains(name.as_str())
+                            || scope.temporal_vars.contains_key(name)
+                            || self.module.constants.iter().any(|c| c.name == *name)
+                    }
+                    _ => false,
+                });
+            }
+            ExprKind::Ident(name) => {
+                return self.says_next_in_call(name, &[], scope, within);
+            }
+            ExprKind::Apply { callee, args } => {
+                if let ExprKind::Ident(name) = &callee.kind
+                    && self.says_next_in_call(name, args, scope, within)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut found = false;
+        visit_expr_children(expr, &mut |child| {
+            found = found || self.says_next_of_non_variable(child, scope, within);
+        });
+        found
+    }
+
+    /// [`Self::says_next_of_non_variable`] for the body of `name`, applied to `args`.
+    fn says_next_in_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        scope: &Scope,
+        within: &mut Vec<String>,
+    ) -> bool {
+        if within.iter().any(|w| w == name) {
+            return false;
+        }
+        let Some(body) = self.applied(name, args) else { return false };
+        within.push(name.to_string());
+        let found = self.says_next_of_non_variable(&body, scope, within);
+        within.pop();
+        found
+    }
+
+    /// The body of the operator `name` with `args` for its parameters.
+    fn applied(&self, name: &str, args: &[Expr]) -> Option<Expr> {
+        if self.var_set.contains(name) {
+            return None;
+        }
+        let def = self.defs.get(name).filter(|d| d.params.len() == args.len())?;
+        let params = def.params.iter().map(|p| p.name.clone());
+        Some(subst_expr(&def.body, &params.zip(args.iter().cloned()).collect()))
+    }
+
+    /// The variables that every way of taking the action `expr` gives a next value to.
+    fn assigned_variables(&self, expr: &Expr, depth: usize) -> HashSet<String> {
+        let all = || self.module.variables.iter().cloned().collect::<HashSet<_>>();
+        if depth == 0 {
+            return HashSet::new();
+        }
+        let of = |e: &Expr| self.assigned_variables(e, depth - 1);
+        let every = |mut es: std::slice::Iter<'_, Expr>| {
+            es.next().map_or_else(all, |first| {
+                es.fold(of(first), |mut acc, e| {
+                    let also = of(e);
+                    acc.retain(|v| also.contains(v));
+                    acc
+                })
+            })
+        };
+        match &expr.kind {
+            ExprKind::Bool(false) => all(),
+            ExprKind::ConjList(es) => es.iter().flat_map(of).collect(),
+            ExprKind::DisjList(es) => every(es.iter()),
+            ExprKind::Infix(InfixOp::And, a, b) => of(a).into_iter().chain(of(b)).collect(),
+            ExprKind::Infix(InfixOp::Or, a, b) => every([(**a).clone(), (**b).clone()].iter()),
+            ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _) => {
+                let mut primed = HashSet::new();
+                primed_assignees(lhs, &mut primed);
+                primed
+            }
+            ExprKind::Prefix(PrefixOp::Unchanged, subscript) => {
+                let mut parts = Vec::new();
+                self.subscript_parts(subscript, &Scope::new(false), 32, &mut parts);
+                let names = parts.into_iter().filter_map(|p| match &p.kind {
+                    ExprKind::Ident(n) => Some(n.clone()),
+                    _ => None,
+                });
+                names.collect()
+            }
+            ExprKind::If { then_br, else_br, .. } => {
+                every([(**then_br).clone(), (**else_br).clone()].iter())
+            }
+            ExprKind::Case { arms, other } => {
+                let values = arms.iter().map(|(_, v)| v).chain(other.as_deref());
+                every(values.cloned().collect::<Vec<_>>().iter())
+            }
+            ExprKind::Quant { kind: QuantKind::Exists, body, .. } | ExprKind::Let { body, .. } => {
+                of(body)
+            }
+            ExprKind::Ident(name) => {
+                self.defs.get(name.as_str()).map_or_else(HashSet::new, |d| of(&d.body))
+            }
+            // The arguments go in first: a parameter may be named as a variable is.
+            ExprKind::Apply { callee, args } => match &callee.kind {
+                ExprKind::Ident(name) => {
+                    self.applied(name, args).map_or_else(HashSet::new, |body| of(&body))
+                }
+                _ => HashSet::new(),
+            },
+            _ => HashSet::new(),
         }
     }
 
@@ -12742,6 +13177,14 @@ fn expr_has_temporal_ext(expr: &Expr, defs: &HashMap<&str, &OpDef>, depth: usize
         }
         _ => false,
     }
+}
+
+/// The left of an `in`: Spock's comparisons don't chain, so one there needs parentheses.
+fn wrap_comparison(rendered: String, expr: &Expr) -> String {
+    use InfixOp::{Eq, Ge, Gt, Iff, In, Le, Lt, Neq, NotIn};
+    let compares =
+        matches!(expr.kind, ExprKind::Infix(Eq | Neq | Iff | Lt | Le | Gt | Ge | In | NotIn, _, _));
+    if compares { format!("({rendered})") } else { rendered }
 }
 
 fn wrap_recv(rendered: &str, expr: &Expr) -> String {
@@ -13011,6 +13454,48 @@ fn ty_has_unknown(t: &Ty) -> bool {
         Ty::Map(k, v) => ty_has_unknown(k) || ty_has_unknown(v),
         Ty::Tuple(ts) => ts.iter().any(ty_has_unknown),
         _ => false,
+    }
+}
+
+/// The values that make up a fairness's subscript, and the scope they are written in. What an
+/// action gives a next value is written there too, so that the two compare.
+struct Subscript {
+    parts: BTreeSet<String>,
+    /// State-free subscript expressions that can still fault if reached (e.g. `Head(<<>>)`).
+    constant_checks: Vec<String>,
+    /// What the action may give a next value.
+    own: BTreeSet<String>,
+    scope: Scope,
+}
+
+/// What one way of taking an action says about the next state.
+#[derive(Clone, Default)]
+struct Said {
+    /// The values it gives a next value.
+    values: BTreeSet<String>,
+    /// Each condition under which one of the subscript's values changes, and the names they use.
+    changes: Vec<String>,
+    names: HashSet<String>,
+}
+
+/// The actions of the fairness written in `expr`.
+fn fairness_actions(expr: &Expr, out: &mut Vec<Expr>) {
+    if let ExprKind::Fairness { action, .. } = &expr.kind {
+        out.push((**action).clone());
+    }
+    visit_expr_children(expr, &mut |child| fairness_actions(child, out));
+}
+
+/// The variables `x` of the `x'` on the left of an assignment, which may be a tuple of them.
+fn primed_assignees(lhs: &Expr, out: &mut HashSet<String>) {
+    match &lhs.kind {
+        ExprKind::Postfix(PostfixOp::Prime, var) => {
+            if let ExprKind::Ident(name) = &var.kind {
+                out.insert(name.clone());
+            }
+        }
+        ExprKind::TupleLit(items) => items.iter().for_each(|item| primed_assignees(item, out)),
+        _ => {}
     }
 }
 

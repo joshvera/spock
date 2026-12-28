@@ -116,7 +116,7 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                     out.next_expr = Some((**action).clone());
                 }
             }
-            ExprKind::Fairness { strong, vars, action } => {
+            ExprKind::Fairness { strong, vars, action, .. } => {
                 out.fairness.push(FairnessSpec {
                     strong: *strong,
                     action: (**action).clone(),
@@ -142,7 +142,7 @@ fn collect_quantified_fairness(expr: &Expr, binders: Vec<QuantBound>, out: &mut 
     }
     for conjunct in split_conjuncts(expr) {
         match &conjunct.kind {
-            ExprKind::Fairness { strong, vars, action } => out.fairness.push(FairnessSpec {
+            ExprKind::Fairness { strong, vars, action, .. } => out.fairness.push(FairnessSpec {
                 strong: *strong,
                 action: (**action).clone(),
                 vars: (**vars).clone(),
@@ -410,43 +410,40 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
     subst_expr_inner(expr, bindings, &rhs_frees)
 }
 
+/// Among a substitution's bindings, asks for every binder to be renamed by how deep it is. No TLA+
+/// name has a `'`.
+const CANONICAL: &str = "bound'";
+
+/// `expr` with its binders named by depth, so that two expressions that differ only in those names
+/// come out the same.
+pub fn canonical_binders(expr: &Expr) -> Expr {
+    let marker = Expr::new(ExprKind::Ident(CANONICAL.to_string()), expr.span);
+    subst_expr(expr, &HashMap::from([(CANONICAL.to_string(), marker)]))
+}
+
 fn alpha_rename_pat(
     pat: &BoundPat,
     inner: &mut HashMap<String, Expr>,
     rhs_frees: &HashSet<String>,
     sp: Span,
 ) -> BoundPat {
-    match pat {
-        BoundPat::Ident(n) => {
-            if rhs_frees.contains(n) {
-                let mut fresh = format!("{n}_a");
-                while rhs_frees.contains(&fresh) || inner.contains_key(&fresh) {
-                    fresh.push('_');
-                }
-                inner.insert(n.clone(), Expr::new(ExprKind::Ident(fresh.clone()), sp));
-                BoundPat::Ident(fresh)
-            } else {
-                inner.remove(n);
-                BoundPat::Ident(n.clone())
-            }
+    let mut rename = |n: &String| {
+        let canonical = inner.contains_key(CANONICAL);
+        if !canonical && !rhs_frees.contains(n) {
+            inner.remove(n);
+            return n.clone();
         }
-        BoundPat::Tuple(ps) => BoundPat::Tuple(
-            ps.iter()
-                .map(|n| {
-                    if rhs_frees.contains(n) {
-                        let mut fresh = format!("{n}_a");
-                        while rhs_frees.contains(&fresh) || inner.contains_key(&fresh) {
-                            fresh.push('_');
-                        }
-                        inner.insert(n.clone(), Expr::new(ExprKind::Ident(fresh.clone()), sp));
-                        fresh
-                    } else {
-                        inner.remove(n);
-                        n.clone()
-                    }
-                })
-                .collect(),
-        ),
+        let mut fresh =
+            if canonical { format!("{CANONICAL}{}", inner.len()) } else { format!("{n}_a") };
+        while rhs_frees.contains(&fresh) || inner.contains_key(&fresh) {
+            fresh.push('_');
+        }
+        inner.insert(n.clone(), Expr::new(ExprKind::Ident(fresh.clone()), sp));
+        fresh
+    };
+    match pat {
+        BoundPat::Ident(n) => BoundPat::Ident(rename(n)),
+        BoundPat::Tuple(ps) => BoundPat::Tuple(ps.iter().map(rename).collect()),
     }
 }
 
@@ -704,10 +701,11 @@ fn subst_expr_inner(
             action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
             vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
         },
-        ExprKind::Fairness { strong, vars, action } => ExprKind::Fairness {
+        ExprKind::Fairness { strong, vars, action, instance } => ExprKind::Fairness {
             strong: *strong,
             vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
             action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
+            instance: instance.iter().map(|e| subst_expr_inner(e, bindings, rhs_frees)).collect(),
         },
         ExprKind::Lambda { params, body } => {
             let mut inner = bindings.clone();

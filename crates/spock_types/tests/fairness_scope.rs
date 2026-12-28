@@ -279,6 +279,17 @@ fn nested_fairness_quantifier_restores_outer_binding() {
 }
 
 #[test]
+fn fairness_in_a_formula_takes_changes() {
+    let program = load_model(
+        "impl State { fn live() -> Temporal { \
+            weakly_fair(State::stay, changes: fn(s: State) { s.done }) ==> always(State::done) \
+        } fn done(self) -> Bool { self.done } }",
+        "properties = [State::live];",
+    );
+    assert!(program.is_ok(), "{:?}", program.err());
+}
+
+#[test]
 fn temporal_fairness_accepts_only_the_changes_view() {
     for kind in ["weakly_fair", "strongly_fair"] {
         let call = format!("{kind}(State::next, changes: fn(s: State) {{ s.done }})");
