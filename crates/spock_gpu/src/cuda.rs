@@ -175,6 +175,14 @@ pub fn emit_cuda(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     within_cap(s, CodegenTarget::Cuda)
 }
 
+/// Record the exact reachable graph and evaluate state and step atoms for the
+/// model-independent product and fairness checker.
+pub fn emit_cuda_liveness(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
+    let mut s = crate::msl::emit_liveness_body(prog, CodegenTarget::Cuda)?;
+    s.push_str(include_str!("cuda/record.cu"));
+    within_cap(s, CodegenTarget::Cuda)
+}
+
 /// Emits lazy L2-resident partitioned QUOT32 scatter + insert kernels.
 pub fn emit_cuda_quot32_scatter(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     let mut s = emit_body(prog, CodegenTarget::Cuda, false)?;

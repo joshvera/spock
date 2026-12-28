@@ -22,6 +22,14 @@ the actual-outcome exit codes the papers quote
 [migration guide](../docs/migration.md). The Lean mechanization adds no theorem for these
 changes ([formal/TypedTLA](../formal/TypedTLA/README.md#scope)).
 
+## Rechecking the GPU measurements
+
+The [GPU benchmark follow-up](../docs/rfds/RFD0010-gpu-model-checking.md#paxoscommit-follow-up-2026-12-27)
+records the exact PaxosCommit counts and raw timings for `two_rms` on an M1 Ultra
+and an RTX 2080 Ti. It also describes the difference between the checked
+predicates in the two supplied configurations. The paper retains the original
+M4 Pro measurements. Use the follow-up for current reproducibility details.
+
 ## Citing this work
 
 If you use Spock, Typed TLA, or the Lean 4 mechanization in research, talks, benchmarks, or derivative tools, please cite the relevant paper below (also available via GitHub's **Cite this repository** button in [`CITATION.cff`](../CITATION.cff)):

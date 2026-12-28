@@ -777,6 +777,7 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        let step_constraints = self.emit_action_constraints(&mut out);
         out.push_str("}\n\n");
 
         if self.uses_pow {
@@ -839,7 +840,7 @@ impl<'a> Emitter<'a> {
         }
 
         // 10. `model <name> { ... }`
-        self.emit_model(&assumption_fns, &mut out);
+        self.emit_model(&assumption_fns, &step_constraints, &mut out);
 
         out
     }
@@ -2330,7 +2331,20 @@ impl<'a> Emitter<'a> {
 
     fn emit_temporal_fn(&mut self, def: &OpDef, out: &mut String) {
         let fname = self.op_names[&def.name].clone();
-        let body = self.emit_temporal_expr(&def.body);
+        let mut body = self.emit_temporal_expr(&def.body);
+        if self.cfg.properties.contains(&def.name) {
+            // A state predicate G leaves all primed values free. Emitting G
+            // as a State update would copy every field, making <<G>>_v
+            // disabled forever. Check the actual temporal assumption F => P
+            // instead, alongside any ordinary model fairness constraints.
+            for f in self.spec.fairness.clone().into_iter().rev() {
+                if !self.needs_fairness_formula(&f.action) {
+                    continue;
+                }
+                let assumption = self.emit_guard_assumption(f);
+                body = format!("({assumption}) ==> ({body})");
+            }
+        }
         out.push_str(&format!("    fn {fname}() -> Temporal {{\n        {body}\n    }}\n\n"));
     }
 
@@ -2848,27 +2862,34 @@ impl<'a> Emitter<'a> {
                 self.subscript_parts(vars, &scope, 32, &mut raw_parts);
                 let raw_parts: Vec<Expr> = raw_parts.into_iter().cloned().collect();
                 let mut parts = BTreeSet::new();
+                let mut free_vars = BTreeSet::new();
                 let mut constant_checks = Vec::new();
                 for part in &raw_parts {
                     let rendered = self.emit_expr(&canonical_binders(part), &scope, None);
-                    // A subscript part that depends on no state, temporal, or local variable
-                    // (and isn't an instanced variable image) never changes between states.
-                    // Literals fold to `false`; other constant expressions keep `v != v` so
-                    // evaluation faults are preserved when reached.
+                    // A subscript part that depends on no state or temporal variable (and isn't an
+                    // instanced variable image) never changes between states — including quantifier
+                    // locals from enclosing `\A i \in D : ...`. Literals and bare locals fold to
+                    // nothing; other constant expressions keep `v != v` so evaluation faults are
+                    // preserved when reached.
                     if !own.contains(&rendered)
                         && !expr_has_prime(part)
                         && self.transitive_var_deps(part).is_empty()
                     {
                         let mut idents = HashSet::new();
                         free_idents(part, &mut idents);
-                        let uses_bound = idents.iter().any(|n| {
-                            scope.locals.contains_key(n) || scope.temporal_vars.contains_key(n)
-                        });
-                        if !uses_bound {
-                            if !matches!(
-                                part.kind,
-                                ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_)
-                            ) {
+                        let uses_temporal =
+                            idents.iter().any(|n| scope.temporal_vars.contains_key(n));
+                        if !uses_temporal {
+                            let is_bare_local = matches!(
+                                &part.kind,
+                                ExprKind::Ident(n) if scope.locals.contains_key(n)
+                            );
+                            if !is_bare_local
+                                && !matches!(
+                                    part.kind,
+                                    ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_)
+                                )
+                            {
                                 let view = self.view_expr(part, &scope);
                                 let v = self.emit_view(view, &scope).replace("self.", "st.");
                                 constant_checks.push(format!("({v} != {v})"));
@@ -2876,13 +2897,25 @@ impl<'a> Emitter<'a> {
                             continue;
                         }
                     }
+                    // When variables are distinct model variables, leaving a bare model state
+                    // variable unsaid leaves its primed value unconstrained, so a changing value
+                    // always exists.
+                    if distinct
+                        && let ExprKind::Ident(n) = &part.kind
+                        && self.var_set.contains(n.as_str())
+                        && !scope.locals.contains_key(n)
+                        && !scope.temporal_vars.contains_key(n)
+                    {
+                        free_vars.insert(rendered.clone());
+                    }
                     parts.insert(rendered);
                 }
                 let constants = self.module.constants.iter().map(|c| &c.name);
                 for name in constants.chain(scope.temporal_vars.keys()) {
                     own.insert(self.emit_expr(&ident(name), &scope, None));
                 }
-                let subscript = Subscript { parts, constant_checks, own, scope: scope.clone() };
+                let subscript =
+                    Subscript { parts, free_vars, constant_checks, own, scope: scope.clone() };
                 let way = vec![expanded];
                 let mut budget = 512;
                 let Some(guard_body) =
@@ -3331,6 +3364,24 @@ impl<'a> Emitter<'a> {
         if !expr_has_prime(expr) {
             return self.emit_expr(expr, scope, Some(&Ty::Bool)).replace("self.", "st.");
         }
+        // For a one-variable action x' in S, a non-stuttering successor
+        // exists exactly when S contains some value different from x.
+        if require_change
+            && self.var_set.len() == 1
+            && let ExprKind::Infix(InfixOp::In, lhs, dom) = &expr.kind
+            && let ExprKind::Postfix(PostfixOp::Prime, x) = &lhs.kind
+            && let ExprKind::Ident(v) = &x.kind
+            && self.var_set.contains(v.as_str())
+            && !self.is_step_pred_expr(dom)
+        {
+            if matches!(&dom.kind, ExprKind::SetLit(xs) if xs.is_empty()) {
+                return "false".into();
+            }
+            let next = fresh_local_name("_candidate", scope);
+            let set = replace_standalone_self(&self.emit_set_value(dom, scope));
+            let value = replace_standalone_self(&self.emit_expr(x, scope, None));
+            return format!("(exists {next} in {set} {{ {next} != {value} }})");
+        }
         match &expr.kind {
             ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
                 let mut inner = scope.clone();
@@ -3544,7 +3595,15 @@ impl<'a> Emitter<'a> {
                 prime_scope.locals.insert(tla_v.clone(), format!("after({sp_v})"));
             }
             let t_v = self.emit_view(vars_expr, &prime_scope).replace("self.", "_t.");
-            if non_stutter { format!("{t_v} != {s_v}") } else { format!("{t_v} == {s_v}") }
+            let cmp = if non_stutter { "!=" } else { "==" };
+            // Tuple projections are already grouped. Another pair of parentheses
+            // can acquire a trailing comma when formatted across lines, turning
+            // one operand into a singleton containing the projected tuple.
+            if matches!(&vars_expr.kind, ExprKind::TupleLit(items) if items.len() > 1) {
+                format!("{t_v} {cmp} {s_v}")
+            } else {
+                format!("({t_v}) {cmp} ({s_v})")
+            }
         };
 
         let is_main_action = if let ExprKind::Ident(n) = &action.kind {
@@ -4505,34 +4564,34 @@ impl<'a> Emitter<'a> {
         ));
     }
 
-    /// Extract named sub-actions forbidden by `ACTION_CONSTRAINT` definitions of the form
-    /// `~ \E ... : Op1(...) \/ Op2(...) \/ ...` (e.g. `SingleActiveOpen` in `MCtcp`).
-    fn forbidden_action_constraint_ops(&self) -> HashSet<String> {
-        let mut out = HashSet::new();
-        for ac in &self.cfg.action_constraints {
-            if let Some(&def) = self.defs.get(ac.as_str())
-                && let ExprKind::Prefix(PrefixOp::Not, inner) = &def.body.kind
-            {
-                let mut cur: &Expr = inner;
-                while let ExprKind::Quant { kind: QuantKind::Exists, body, .. } = &cur.kind {
-                    cur = body;
-                }
-                for d in split_disjuncts(cur) {
-                    match &d.kind {
-                        ExprKind::Ident(n) => {
-                            out.insert(n.clone());
-                        }
-                        ExprKind::Apply { callee, .. } => {
-                            if let ExprKind::Ident(n) = &callee.kind {
-                                out.insert(n.clone());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+    /// An ACTION_CONSTRAINT filters transitions after generation. Removing
+    /// branches by name changes overlapping actions and hides boundary checks.
+    fn emit_action_constraints(&mut self, out: &mut String) -> Vec<String> {
+        let mut constraints = Vec::new();
+        for (i, name) in self.cfg.action_constraints.iter().enumerate() {
+            let Some(&def) = self.defs.get(name.as_str()) else {
+                self.unsupported_errors.push(format!("unknown ACTION_CONSTRAINT {name}"));
+                continue;
+            };
+            if self.env.ops.get(name).is_some_and(|sig| sig.is_temporal || sig.is_step_prop) {
+                self.unsupported_errors
+                    .push(format!("temporal ACTION_CONSTRAINT {name} requires a step predicate"));
+                continue;
             }
+            let mut method = format!("_step_constraint_{i}");
+            while self.op_names.values().any(|op| *op == method) {
+                method.push('_');
+            }
+            let expr = self.inline_step_action(&def.body, 12);
+            let mut scope = Scope::new(true);
+            scope.in_step_prop = true;
+            let body = self.emit_expr(&expr, &scope, Some(&Ty::Bool));
+            out.push_str(&format!(
+                "    fn {method}(self, next: State) -> Bool {{\n        {body}\n    }}\n\n"
+            ));
+            constraints.push(format!("State::{method}"));
         }
-        out
+        constraints
     }
 
     /// A CHOOSE may have no witness. Substitute it and dependent definitions
@@ -4691,22 +4750,7 @@ impl<'a> Emitter<'a> {
 
         // Disjunction of actions -> `any { ... }` (wrap multi-statement arms in `{ ... }`).
         if is_action_disjunction(expr, self.env) {
-            let forbidden = self.forbidden_action_constraint_ops();
-            let filtered: Vec<&Expr> = split_disjuncts(expr)
-                .into_iter()
-                .filter(|a| {
-                    let cname = match &a.kind {
-                        ExprKind::Ident(n) => Some(n.as_str()),
-                        ExprKind::Apply { callee, .. } => match &callee.kind {
-                            ExprKind::Ident(n) => Some(n.as_str()),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    cname.is_none_or(|n| !forbidden.contains(n))
-                })
-                .collect();
-            let arms: Vec<String> = filtered
+            let arms: Vec<String> = split_disjuncts(expr)
                 .into_iter()
                 .map(|a| {
                     let s = self.emit_action_expr(a, scope);
@@ -5567,14 +5611,24 @@ impl<'a> Emitter<'a> {
             primed_assigns.iter().map(|(v, _)| v.clone()).collect();
         let mut choice_post_guards: Vec<(String, Expr)> = Vec::new();
         let mut kept_choices: Vec<(String, Expr)> = Vec::new();
+        let mut choice_vars = HashSet::new();
         for (v, dom) in primed_choices {
-            if assigned_vars.contains(&v) {
+            // A second choice for the same field restricts the first.
+            if assigned_vars.contains(&v) || !choice_vars.insert(v.clone()) {
                 needed_as_let.insert(v.clone());
                 choice_post_guards.push((v, dom));
             } else {
                 kept_choices.push((v, dom));
             }
         }
+
+        // UNCHANGED is an equality, even if another conjunct also
+        // binds the field. This includes an optimized identity assignment.
+        let unchanged_updates: BTreeSet<_> = unchanged
+            .iter()
+            .filter(|v| assigned_vars.contains(*v) || choice_vars.contains(*v))
+            .collect();
+        needed_as_let.extend(unchanged_updates.iter().copied().cloned());
 
         // Collect primed dependencies across choices & deterministic assigns (including primed 0-arg ops).
         let ordered = topo_sort_primed_assigns(&primed_assigns);
@@ -5587,8 +5641,6 @@ impl<'a> Emitter<'a> {
         // Any state var referenced primed in a post-guard (e.g. `fd'[p] = TRUE` inside a `WF_vars`
         // subaction) that is neither assigned, chosen, nor UNCHANGED is existentially quantified over
         // its full type domain in TLA+!
-        let mut choice_vars: HashSet<String> =
-            kept_choices.iter().map(|(v, _)| v.clone()).collect();
         let unconstrained_primed: Vec<String> = needed_as_let
             .iter()
             .filter(|v| {
@@ -5657,7 +5709,16 @@ impl<'a> Emitter<'a> {
                 for (v, dom) in &kept_choices {
                     let next_local = format!("{}_next", self.var_names[v]);
                     let dom_s = self.emit_set_value(dom, &local_scope);
-                    stmts.push(format!("let {next_local} = one_of({dom_s});"));
+                    // An empty choice has no element from which to infer the type.
+                    let ty = self
+                        .env
+                        .vars
+                        .get(v)
+                        .filter(|t| !matches!(t, Ty::Unknown(_)))
+                        .filter(|_| matches!(&dom.kind, ExprKind::SetLit(xs) if xs.is_empty()))
+                        .map(|t| format!(": {}", t.render()))
+                        .unwrap_or_default();
+                    stmts.push(format!("let {next_local}{ty} = one_of({dom_s});"));
                     local_scope.primed_locals.insert(v.clone(), next_local.clone());
                     field_updates.push((self.var_names[v].clone(), next_local));
                 }
@@ -5687,6 +5748,11 @@ impl<'a> Emitter<'a> {
         }
 
         // Emit post-assignment guards referencing primed variables (`!self.flag[nxt_next[p]]`).
+        for v in unchanged_updates {
+            let value = &local_scope.primed_locals[v];
+            let field = &self.var_names[v];
+            stmts.push(format!("require {value} == self.{field};"));
+        }
         for (v, dom) in choice_post_guards {
             if let Some(next_local) = local_scope.primed_locals.get(&v) {
                 let dom_s = self.emit_set_value(&dom, &local_scope);
@@ -7111,19 +7177,6 @@ impl<'a> Emitter<'a> {
                 }
             }
             ExprKind::FieldAccess(base, field) => {
-                // `TLCGet("config").mode` / `.worker` / `.depth` (e.g. MCDieHardest).
-                if let ExprKind::Apply { callee, args } = &base.kind
-                    && let ExprKind::Ident(fn_n) = &callee.kind
-                    && fn_n == "TLCGet"
-                    && args.len() == 1
-                    && matches!(&args[0].kind, ExprKind::Str(s) if s == "config")
-                {
-                    return match field.as_str() {
-                        "mode" => "\"bfs\"".into(),
-                        "worker" => "1".into(),
-                        _ => "0".into(),
-                    };
-                }
                 // Check destructured tagged-enum fields first!
                 if let ExprKind::Ident(n) = &base.kind
                     && let Some(fmap) = scope.destructured_fields.get(n)
@@ -8309,6 +8362,15 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        // Membership still demands the left operand. In particular, a
+        // division error or a nonnumeric value cannot turn into TRUE.
+        if matches!(op, InfixOp::In | InfixOp::NotIn) && matches!(rhs.kind, ExprKind::IntSet) {
+            let value = self.emit_expr(lhs, scope, Some(&Ty::Int));
+            let v = fresh_local_name("_int_value", scope);
+            let test = format!("{{ let {v} = {value}; {v} >= 0 || {v} < 0 }}");
+            return if matches!(op, InfixOp::NotIn) { format!("!({test})") } else { test };
+        }
+
         // Membership needs a predicate, not an enumeration. Demand both
         // operands even when a negative integer fails the first test.
         if matches!(op, InfixOp::In | InfixOp::NotIn)
@@ -8325,17 +8387,12 @@ impl<'a> Emitter<'a> {
                 "{{ let {value}: Int = {l}; let {excluded}: Set<Int> = {r}; {neg}({value} >= 0 && !({value} in {excluded})) }}"
             );
         }
-        if matches!(op, InfixOp::In) {
-            if matches!(rhs.kind, ExprKind::NatSet) {
-                let l = self.emit_expr(lhs, scope, Some(&Ty::Int));
-                if let Some(ty) = &self.env.nat_override {
-                    return format!("({l} in {})", self.set_expr_for_type(ty));
-                }
-                return format!("{l} >= 0");
+        if matches!(op, InfixOp::In) && matches!(rhs.kind, ExprKind::NatSet) {
+            let l = self.emit_expr(lhs, scope, Some(&Ty::Int));
+            if let Some(ty) = &self.env.nat_override {
+                return format!("({l} in {})", self.set_expr_for_type(ty));
             }
-            if matches!(rhs.kind, ExprKind::IntSet) {
-                return "true".into();
-            }
+            return format!("{l} >= 0");
         }
 
         // Cartesian product: `A \X B` -> `{ (a, b) for a in A, b in B }`!
@@ -8601,10 +8658,11 @@ impl<'a> Emitter<'a> {
             return subset.to_string();
         }
 
-        // Subset of Int / Nat (`S \subseteq Int` -> `true`, `S \subseteq Nat` -> `all _x in S { _x >= 0 }`)
+        // Subset tests demand the set even when all members are integers.
         if matches!(op, InfixOp::SubsetEq) {
             if matches!(rhs.kind, ExprKind::IntSet) {
-                return "true".into();
+                let l = self.emit_set_value(lhs, scope);
+                return format!("all _x in {l} {{ _x >= 0 || _x < 0 }}");
             }
             if matches!(rhs.kind, ExprKind::NatSet) && self.env.nat_override.is_none() {
                 let l = self.emit_set_value(lhs, scope);
@@ -10120,23 +10178,24 @@ impl<'a> Emitter<'a> {
                         "{{ let {af} = {f}; {{ {v} -> (choose {k1} in {af}.keys() {{ {af}[{k1}] == {v} }}) for {v} in {{ {af}[{k2}] for {k2} in {af}.keys() }} }} }}"
                     );
                 }
-                "IsStrictlyTotallyOrderedUnder" if args.len() == 2 => {
-                    return "true".into();
+                // A fixed placeholder can hide a violation. In particular,
+                // two RandomElement calls draw independently. A deterministic
+                // choice would force equality between the two draws.
+                "RandomElement"
+                | "TLCSet"
+                | "TLCGet"
+                | "JsonSerialize"
+                | "PrettyPrint"
+                | "IsStrictlyTotallyOrderedUnder"
+                    if !self.defs.contains_key(fname.as_str()) =>
+                {
+                    return self.unresolved_expr(format!("no exact translation for {fname}"));
                 }
-                "JsonSerialize" | "TLCSet" if args.len() == 2 => {
-                    return "true".into();
-                }
-                "TLCGet" if args.len() == 1 => {
-                    return "0".into();
-                }
-                "PrintT" if args.len() == 1 => {
+                "PrintT" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                     return self.emit_print(&args[0], None, scope, expected);
                 }
-                "Print" if args.len() == 2 => {
+                "Print" if args.len() == 2 && !self.defs.contains_key(fname.as_str()) => {
                     return self.emit_print(&args[0], Some(&args[1]), scope, expected);
-                }
-                "PrettyPrint" if args.len() == 1 => {
-                    return "\"\"".into();
                 }
                 "IsDyadicRational"
                     if args.len() == 1 && !self.defs.contains_key("IsDyadicRational") =>
@@ -10303,11 +10362,6 @@ impl<'a> Emitter<'a> {
                         return format!("({} | {{}}).len()", wrap_recv(&s, &args[0]));
                     }
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
-                }
-                "RandomElement" if args.len() == 1 => {
-                    let s = self.emit_expr(&args[0], scope, None);
-                    let bv = fresh_local_name("_rnd", scope);
-                    return format!("(choose {bv} in {s} {{ true }})");
                 }
                 "Max" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                     let s = self.emit_expr(&args[0], scope, None);
@@ -12269,7 +12323,12 @@ impl<'a> Emitter<'a> {
                     if self.empty_temporal_domain(&bound.domain, &Scope::new(false))))
     }
 
-    fn emit_model(&mut self, assumption_fns: &[String], out: &mut String) {
+    fn emit_model(
+        &mut self,
+        assumption_fns: &[String],
+        step_constraints: &[String],
+        out: &mut String,
+    ) {
         let model_name =
             self.opts.model_name.clone().unwrap_or_else(|| to_snake(&self.module.name));
         out.push_str(&format!("model {model_name} {{\n"));
@@ -12361,15 +12420,19 @@ impl<'a> Emitter<'a> {
             out.push_str(&format!("    constraints = [{}];\n", cons.join(", ")));
         }
 
-        // Fairness from SPECIFICATION.
-        if !self.spec.fairness.is_empty() {
-            let f_strs: Vec<String> = self
-                .spec
-                .fairness
-                .clone()
-                .iter()
-                .map(|f| self.emit_fairness(f, &Scope::new(false)))
-                .collect();
+        if !step_constraints.is_empty() {
+            out.push_str(&format!("    step_constraints = [{}];\n", step_constraints.join(", ")));
+        }
+
+        // State-only fairness is an antecedent of each temporal property
+        // (see emit_temporal_fn). Keep concrete actions as model fairness.
+        let mut f_strs = Vec::new();
+        for f in self.spec.fairness.clone() {
+            if !self.needs_fairness_formula(&f.action) {
+                f_strs.push(self.emit_fairness(&f, &Scope::new(false)));
+            }
+        }
+        if !f_strs.is_empty() {
             out.push_str(&format!("    fairness = [{}];\n", f_strs.join(", ")));
         }
 
@@ -12441,9 +12504,7 @@ impl<'a> Emitter<'a> {
         }
 
         // Deadlock.
-        if matches!(self.cfg.check_deadlock, Some(false))
-            || !self.forbidden_action_constraint_ops().is_empty()
-        {
+        if matches!(self.cfg.check_deadlock, Some(false)) {
             out.push_str("    deadlock = false;\n");
         }
 
@@ -12555,6 +12616,15 @@ impl<'a> Emitter<'a> {
         let Some(parts) = self.partial_subscript(vars, scope) else {
             return String::new();
         };
+        // In all i in D { ... }, the value of i is fixed across an edge.
+        // Model fairness projections cannot capture the enclosing binder.
+        if let [part] = parts.as_slice()
+            && let ExprKind::Ident(n) = &part.kind
+            && scope.locals.contains_key(n)
+            && !scope.temporal_vars.contains_key(n)
+        {
+            return ", changes: fn(st: State) { false }".into();
+        }
         // `changes` sees one state and nothing a quantifier binds.
         let mut refs = HashSet::new();
         for part in &parts {
@@ -12588,6 +12658,107 @@ impl<'a> Emitter<'a> {
         format!(", changes: fn(st: State) {{ {view} }}")
     }
 
+    // Only use a concrete update when every field is bound on every
+    // branch. In particular a reference to x' in a guard is not a binding.
+    fn complete_fair_action(&self, action: &Expr) -> bool {
+        fn binds(e: &Expr, v: &str) -> bool {
+            match &e.kind {
+                ExprKind::Prefix(PrefixOp::Unchanged, vars) => unchanged(vars, v),
+                ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _) => {
+                    matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, inner)
+                        if matches!(&inner.kind, ExprKind::Ident(n) if n == v))
+                }
+                ExprKind::ConjList(xs) => xs.iter().any(|x| binds(x, v)),
+                ExprKind::DisjList(xs) => !xs.is_empty() && xs.iter().all(|x| binds(x, v)),
+                ExprKind::Infix(InfixOp::And, a, b) => binds(a, v) || binds(b, v),
+                ExprKind::Infix(InfixOp::Or, a, b) => binds(a, v) && binds(b, v),
+                ExprKind::If { then_br, else_br, .. } => binds(then_br, v) && binds(else_br, v),
+                ExprKind::Quant { kind: QuantKind::Exists, body, .. } => binds(body, v),
+                _ => false,
+            }
+        }
+        fn unchanged(e: &Expr, v: &str) -> bool {
+            match &e.kind {
+                ExprKind::Ident(n) => n == v,
+                ExprKind::TupleLit(xs) => xs.iter().any(|x| unchanged(x, v)),
+                _ => false,
+            }
+        }
+        !self.var_set.is_empty() && self.var_set.iter().all(|v| binds(action, v))
+    }
+
+    fn constant_fair_view(&self, view: &Expr, scope: &Scope) -> bool {
+        let mut ids = HashSet::new();
+        free_idents(view, &mut ids);
+        !ids.iter().any(|n| {
+            scope.temporal_vars.contains_key(n)
+                || (!scope.locals.contains_key(n)
+                    && (self.var_set.contains(n.as_str())
+                        || self.env.ops.get(n).is_some_and(|op| op.uses_state)))
+        })
+    }
+
+    // A state-only arm of a disjunction also permits arbitrary successors.
+    // A concrete update would lose any changing edge taken through that arm.
+    fn needs_fairness_formula(&self, action: &Expr) -> bool {
+        if !self.is_step_pred_expr(action) {
+            return true;
+        }
+        let expanded = self.inline_step_action(action, 8);
+        let arms = split_disjuncts(&expanded);
+        arms.len() > 1 && arms.iter().any(|arm| !self.is_step_pred_expr(arm))
+    }
+
+    fn emit_guard_assumption(&mut self, f: FairnessSpec) -> String {
+        let mut scope = Scope::new(false);
+        let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
+        let view = self.view_expr(&f.vars, &scope);
+        // For a free successor a projected variable can change. A
+        // computed view can mention a variable and still be constant.
+        // Assuming it can change would remove fair behaviors.
+        let selector = |v: &Expr| {
+            matches!(&v.kind, ExprKind::Ident(n) if self.var_set.contains(n.as_str())
+                && !scope.locals.contains_key(n))
+        };
+        if !selector(view)
+            && !matches!(&view.kind, ExprKind::TupleLit(xs) if xs.iter().any(selector))
+            && !self.constant_fair_view(view, &scope)
+        {
+            return self.unresolved_expr(
+                "fairness assumption with an unprimed action and a computed view needs explicit successor bindings".into(),
+            );
+        }
+        if self.is_step_pred_expr(&f.action) {
+            // Mixed disjunctions share a single enabledness test. For one
+            // projected field each equality or choice determines that test.
+            let expanded = self.inline_step_action(&f.action, 8);
+            if self.var_set.len() != 1
+                || split_disjuncts(&expanded).iter().any(|a| {
+                    self.is_step_pred_expr(a)
+                        && !matches!(&a.kind,
+                        ExprKind::Infix(InfixOp::Eq | InfixOp::In, _, rhs)
+                        if self.complete_fair_action(a) && !self.is_step_pred_expr(rhs))
+                })
+            {
+                return self.unresolved_expr(
+                    "fairness mixing a state predicate with a compound action needs explicit successor bindings".into()
+                );
+            }
+        }
+        let span = f.action.span;
+        let fair = Expr::new(
+            ExprKind::Fairness {
+                strong: f.strong,
+                vars: Box::new(f.vars),
+                action: Box::new(f.action),
+                instance: Vec::new(),
+            },
+            span,
+        );
+        let clause = self.emit_temporal_expr_in(&fair, &scope);
+        if f.binders.is_empty() { clause } else { format!("all {bs} {{ {clause} }}") }
+    }
+
     /// `outer` holds what the property around the fairness binds.
     fn emit_fairness(&mut self, f: &FairnessSpec, outer: &Scope) -> String {
         let kw = if f.strong { "strongly_fair" } else { "weakly_fair" };
@@ -12606,6 +12777,7 @@ impl<'a> Emitter<'a> {
             && self.env.ops.get(n).is_some_and(|s| s.is_action && !s.is_temporal)
             && !self.inline_subactions.contains(n)
         {
+            let sp = sp.clone();
             return format!("{kw}(State::{sp}{changes})");
         }
         if f.binders.is_empty() && outer.locals.is_empty() {
@@ -12643,13 +12815,24 @@ impl<'a> Emitter<'a> {
     ) -> Option<String> {
         *budget = budget.checked_sub(1)?;
         let Some(next) = rest.pop() else {
-            if !subscript.parts.iter().all(|p| said.values.contains(p)) {
-                return None;
+            let mut has_free_change = false;
+            for p in &subscript.parts {
+                if said.values.contains(p) {
+                    continue;
+                }
+                if subscript.free_vars.contains(p) {
+                    has_free_change = true;
+                } else {
+                    return None;
+                }
             }
             // Constant checks evaluate to `false` when they succeed and fault when they fail;
             // put them first so an earlier `true` change cannot short-circuit past a faulting view.
             let mut changes = subscript.constant_checks.clone();
             changes.extend(said.changes);
+            if has_free_change {
+                changes.push("true".to_string());
+            }
             return Some(if changes.is_empty() {
                 "false".to_string()
             } else {
@@ -12778,6 +12961,37 @@ impl<'a> Emitter<'a> {
                     free_idents(&next, &mut said.names);
                 }
                 self.exact_enabled(rest, said, subscript, scope, budget)
+            }
+            ExprKind::Infix(InfixOp::In, lhs, dom)
+                if let ExprKind::Postfix(PostfixOp::Prime, target) = &lhs.kind
+                    && !expr_has_prime(dom)
+                    && !is_action_expr(dom, self.env) =>
+            {
+                let value = self.emit_expr(&canonical_binders(target), &subscript.scope, None);
+                let counts = subscript.parts.contains(&value);
+                subscript.own.contains(&value).then_some(())?;
+                said.values.insert(value).then_some(())?;
+                if matches!(&dom.kind, ExprKind::SetLit(xs) if xs.is_empty()) {
+                    return Some("false".to_string());
+                }
+                let dom_s = self.emit_set_value(dom, scope).replace("self.", "st.");
+                if counts {
+                    let mut avoid = said.names.clone();
+                    free_idents(dom, &mut avoid);
+                    free_idents(target, &mut avoid);
+                    avoid.extend(scope.locals.keys().cloned());
+                    avoid.extend(scope.locals.values().cloned());
+                    avoid.extend(scope.temporal_vars.keys().cloned());
+                    avoid.extend(self.var_set.iter().map(|v| (*v).to_string()));
+                    let c = (0..)
+                        .map(|k| if k == 0 { "_c".to_string() } else { format!("_c_{k}") })
+                        .find(|cand| !avoid.contains(cand))?;
+                    let target_s = self.emit_expr(target, scope, None).replace("self.", "st.");
+                    said.changes.push(format!("(exists {c} in {dom_s} {{ {c} != {target_s} }})"));
+                    free_idents(&next, &mut said.names);
+                }
+                let then = self.exact_enabled(rest, said, subscript, scope, budget)?;
+                Some(format!("((!({dom_s}).is_empty()) && ({then}))"))
             }
             _ if !expr_has_prime(&next) && !is_action_expr(&next, self.env) => {
                 let cond = guard(self, &next);
@@ -13461,6 +13675,8 @@ fn ty_has_unknown(t: &Ty) -> bool {
 /// action gives a next value is written there too, so that the two compare.
 struct Subscript {
     parts: BTreeSet<String>,
+    /// Bare model state variables in `parts` whose primed values are unconstrained when unsaid.
+    free_vars: BTreeSet<String>,
     /// State-free subscript expressions that can still fault if reached (e.g. `Head(<<>>)`).
     constant_checks: Vec<String>,
     /// What the action may give a next value.

@@ -68,8 +68,20 @@ describe("release boundary parsers", () => {
   for (const invalid of ["abc", "A".repeat(40), "a".repeat(39), source + "\n"]) {
     test("reject source " + JSON.stringify(invalid), () => expect(() => parseSha(invalid)).toThrow());
   }
-  test("publish13, vendor5, npm3 explicit", () => {
-    expect(CRATES).toHaveLength(15); expect(Object.keys(TARGETS)).toHaveLength(5); expect(NPM).toHaveLength(3);
+  test("seven release archives and checksums, five bundled binaries", () => {
+    expect(CRATES).toHaveLength(15);
+    expect(NPM).toHaveLength(3);
+    expect(ARCHIVES).toHaveLength(8);
+    expect(Object.values(TARGETS).filter(Boolean).sort()).toEqual([
+      "darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64",
+    ]);
+    for (const arch of ["x86_64", "aarch64"]) {
+      const name = `spock-${arch}-unknown-linux-gnu.tar.gz`;
+      expect(ARCHIVES).toContain(name);
+      const manifest = makeManifest(temporary());
+      delete manifest.archives[name];
+      expect(() => parseManifest(manifest)).toThrow("inventory");
+    }
   });
   test("check actual source without git/network or version relabel", () => {
     const root = resolve(import.meta.dir, "../..");
@@ -390,6 +402,23 @@ describe("workflow permission and ordering contract", () => {
   const rawSteps = apply.steps;
   if (!Array.isArray(rawSteps)) throw Error("missing apply steps");
   const steps = rawSteps.map(s => object(s, "step"));
+  test("native CUDA builds produce archives but never overwrite the npm musl binaries", () => {
+    const build = object(jobs.build, "build");
+    const matrix = object(object(build.strategy, "strategy").matrix, "matrix");
+    const rows = (matrix.include as unknown[]).map(row => object(row, "target"));
+    expect(rows.map(row => row.target).sort()).toEqual(Object.keys(TARGETS).sort());
+    expect(rows.filter(row => row.cuda)).toEqual([
+      { target: "x86_64-unknown-linux-gnu", os: "ubuntu-24.04", bin: "spock", arch: "X64", cuda: true },
+      { target: "aarch64-unknown-linux-gnu", os: "ubuntu-24.04-arm", bin: "spock", arch: "ARM64", cuda: true },
+    ]);
+    const buildSteps = (build.steps as unknown[]).map(step => object(step, "step"));
+    expect(buildSteps.find(step => String(step.run).includes("npm/scripts/stage.mjs"))?.if).toBe("${{ !matrix.cuda }}");
+    for (const path of ["npm", "archives"]) {
+      const upload = buildSteps.find(s => (s.with as { path?: string })?.path === `${OUTPUT}/${path}`);
+      expect(upload).toBeDefined();
+      expect(upload!.if).toEqual(path === "npm" ? "${{ !matrix.cuda }}" : undefined);
+    }
+  });
   test("only tag push; no publishing dispatch", () => {
     const events = object(workflow.on, "events");
     expect(Object.keys(events)).toEqual(["push"]);

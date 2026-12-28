@@ -951,73 +951,7 @@ impl<'a> Lowerer<'a> {
         let mut errors = Vec::new();
         while let Some(mb) = self.pending_mono_bodies.pop() {
             let res = self.in_unit(mb.unit, |this| {
-                this.with_subst(mb.subst, |this| {
-                    let callable = this.callables[&mb.key].clone();
-                    let (params, kind) = match &callable {
-                        Callable::Fn { params, .. } => (params.clone(), Ctx::Fn),
-                        Callable::Action { params, .. } => (params.clone(), Ctx::Action),
-                        Callable::Formula { .. } => return Ok(()),
-                    };
-                    let mut body = this.body(kind);
-                    body.owner = mb.owner_ty;
-                    let mut types = params.iter();
-                    if let Some(sp) = mb.item.self_param {
-                        body.has_self = true;
-                        body.bind("self", *types.next().expect("self's type"), sp.span);
-                    }
-                    for (p, ty) in mb.item.params.iter().zip(types) {
-                        if body.scopes[0].iter().any(|(n, _)| *n == p.name.text) {
-                            return err(
-                                p.name.span,
-                                format!("parameter {} is declared twice", p.name.text),
-                            );
-                        }
-                        let local = body.bind(&p.name.text, *ty, p.name.span);
-                        let op = this.type_expr_opaque(&p.ty, None);
-                        if op.is_opaque() {
-                            body.local_opaque.insert(local, op);
-                        }
-                    }
-                    body.param_count = body.locals.len();
-                    let prev_self = std::mem::replace(&mut this.self_ty, mb.owner_ty);
-                    let lowered = match callable {
-                        Callable::Fn { id, ret, .. } => {
-                            let value = if super::try_op::block_has_try(&mb.item.body) {
-                                let body_expr = spock_syntax::ast::Expr {
-                                    kind: spock_syntax::ast::ExprKind::Block(mb.item.body.clone()),
-                                    span: mb.item.body.span,
-                                };
-                                this.lower_try_fn_body(&mut body, &body_expr, ret)?
-                            } else {
-                                this.block(&mut body, &mb.item.body, Some(ret))?
-                            };
-                            let function = &mut this.program.fns[id.index()];
-                            function.body = value;
-                            function.locals = body.locals;
-                            Ok(())
-                        }
-                        Callable::Action { id, ret, .. } => {
-                            let step = this.step_block(&mut body, &mb.item.body, ret)?;
-                            if let Some(span) = body.trait_ctor_span {
-                                this.trait_ctor_actions.insert(id, span);
-                            }
-                            this.check_action_linearity(
-                                id,
-                                &mb.key,
-                                mb.item.self_param.map(|s| s.mode),
-                                &body,
-                                &step,
-                            )?;
-                            let action = &mut this.program.actions[id.index()];
-                            action.body = step;
-                            action.locals = body.locals;
-                            Ok(())
-                        }
-                        Callable::Formula { .. } => Ok(()),
-                    };
-                    this.self_ty = prev_self;
-                    lowered
-                })
+                this.with_subst(mb.subst, |this| this.define_body(&mb.key, mb.owner_ty, mb.item))
             });
             if let Err(e) = res {
                 errors.push(e);

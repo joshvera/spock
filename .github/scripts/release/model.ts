@@ -14,12 +14,15 @@ export const CRATES = [
   "spock_types", "spock_check", "spock_gpu", "spock_lint", "spock_lsp",
   "spock_migrate", "spock_report", "spock-cli", "spock_trace", "tear_spock",
 ] as const;
+// Every target has a release archive. A null vendor directory means GitHub only.
 export const TARGETS = {
   "aarch64-apple-darwin": "darwin-arm64",
   "x86_64-apple-darwin": "darwin-x64",
   "x86_64-unknown-linux-musl": "linux-x64",
   "aarch64-unknown-linux-musl": "linux-arm64",
   "x86_64-pc-windows-msvc": "win32-x64",
+  "x86_64-unknown-linux-gnu": null,
+  "aarch64-unknown-linux-gnu": null,
 } as const;
 export const OUTPUT = "target/release-ci";
 export const archiveName = (target: string) =>

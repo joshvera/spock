@@ -35,6 +35,7 @@ pub(crate) enum Engine {
     /// instead, when it has anything to prove.
     Explicit {
         gpu: bool,
+        prefer_cpu_for_tiny: bool,
         max_distinct: Option<u64>,
         max_memory_bytes: Option<u64>,
         max_duration: Option<Duration>,
@@ -272,6 +273,7 @@ fn run_case(
         }
         Engine::Explicit {
             gpu,
+            prefer_cpu_for_tiny,
             max_distinct,
             max_memory_bytes,
             max_duration,
@@ -292,7 +294,9 @@ fn run_case(
                 auto_symmetry: *auto_symmetry,
                 ..Options::default()
             };
-            explicit(loaded, &options, cache, gpu.then_some(&config.cache))
+            // A configured GPU is a preference. An explicit --gpu still exercises it.
+            let use_gpu = *gpu && !(*prefer_cpu_for_tiny && tiny_state_space(&loaded.program));
+            explicit(loaded, &options, cache, use_gpu.then_some(&config.cache))
         }
     }
 }
@@ -371,6 +375,36 @@ fn gpu_label() -> &'static str {
     } else {
         "GPU"
     }
+}
+
+/// Budget at most 256 possible states for the CPU. Unknown sizes stay on the
+/// normal path. This avoids a speculative search and preserves every limit.
+fn tiny_state_space(program: &Program) -> bool {
+    use spock_ir::{ConstId, ExprKind, Type, TypeDefKind};
+    let TypeDefKind::Struct(fields) = &program.def(program.state).kind else { return false };
+    let literal = |id: ConstId| match program.consts[id.index()].value.as_ref()?.kind {
+        ExprKind::Int(n) => Some(n),
+        _ => None,
+    };
+    let mut remaining = 256;
+    for field in fields {
+        let size = match *program.ty(field.ty) {
+            Type::Bool => 2,
+            Type::Range { lo, hi } => {
+                let (Some(lo), Some(hi)) = (literal(lo), literal(hi)) else { return false };
+                if hi < lo || hi.abs_diff(lo) >= 256 {
+                    return false;
+                }
+                hi.abs_diff(lo) + 1
+            }
+            _ => return false,
+        };
+        remaining /= size;
+        if remaining == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// The GPU's report when it checked the model; otherwise a note says why it didn't, and the
@@ -493,6 +527,22 @@ fn triage(
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn tiny_budget_counts_the_product_and_leaves_unknowns_on_the_gpu_path() {
+        for (ty, tiny) in [("0..=127", true), ("0..=128", false), ("Int", false)] {
+            let source = format!(
+                "struct State {{ f: Bool, x: {ty} }}
+                impl State {{
+                    action init() -> State {{ State {{ f: true, x: 0 }} }}
+                    action next(self) -> State {{ self }}
+                }}
+                model m {{ init = State::init; next = State::next; }}"
+            );
+            let p = spock_types::load("test.spock", &source, None).unwrap();
+            assert_eq!(tiny_state_space(&p), tiny, "{ty}");
+        }
+    }
 
     #[test]
     fn lanes_share_one_budget_continue_after_case_failures_and_keep_discovery_order() {

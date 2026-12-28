@@ -5,7 +5,7 @@
 //!   (`spock_engine::check_vm_with_coverage`), IR/type/temporal structural edges, and oracle
 //!   outcome edges — with hit-count bucketing, virgin-bits novelty detection, `top_rated` favored
 //!   corpus selection, and exponential rarity power scheduling.
-//! - **14 full-language `.spock` archetypes** (~95%+ language surface: atoms, maps, sets, seqs,
+//! - **Full-language `.spock` archetypes** (contracts, atoms, maps, sets, seqs,
 //!   bitvecs `u8..i64`, floats `f8/f16/f32/f64`, exact `Rational`, Unicode `Char`/`String`, LTL,
 //!   weak/strong fairness, `terminal`, branching/bounded/past/probabilistic properties, HOFs,
 //!   `enabled`, generics, traits, `#ghost`, COI, `view`, `constraints`, `assumptions`, `inductive`,
@@ -54,7 +54,7 @@ use self::synth::{NUM_ARCHETYPES, synthesize_spec};
 #[derive(clap::Args)]
 pub struct FuzzArgs {
     /// Optional `.spock` files or directories to seed the AFL coverage-guided corpus.
-    /// When omitted (or combined with synthesis), `spock x fuzz` seeds all 13 language archetypes
+    /// When omitted (or combined with synthesis), `spock x fuzz` seeds all language archetypes
     /// and evolves the highest-energy coverage-increasing specs.
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
@@ -383,7 +383,7 @@ pub fn run(args: FuzzArgs) -> ExitCode {
 
     // Phase 2: AFL coverage-guided greybox fuzzing loop!
     // Alternates between:
-    //   - Fresh full-language synthesis across all 13 archetypes (ensuring 100% seed coverage
+    //   - Fresh full-language synthesis across all archetypes (ensuring 100% seed coverage
     //     early and continuous exploration when AFL coverage plateaus)
     //   - AFLFast energy-weighted mutation & crossover splice of favored corpus entries
     //   - Optional raw token/byte parser havoc (`--parser-havoc`)
@@ -436,7 +436,7 @@ pub fn run(args: FuzzArgs) -> ExitCode {
             let archetype = if iter < NUM_ARCHETYPES {
                 iter
             } else if irng.chance(25) {
-                // Boost Archetype 12 (pure type-directed random program generator).
+                // Boost the type-directed random program generator.
                 NUM_ARCHETYPES - 1
             } else {
                 irng.usize(NUM_ARCHETYPES)
@@ -1403,12 +1403,14 @@ fn check_program_differentially(
 
     // 8. Optional inductive proof soundness oracle (`--prove`):
     //    If `spock prove` returns `ProveOutcome::Proved`, exact BFS MUST NEVER report an
-    //    invariant or step-property violation!
+    //    invariant, contract or step-property violation!
     if args.prove {
         if !program.model.properties.is_empty()
             || !program.model.constraints.is_empty()
             || !program.model.step_constraints.is_empty()
-            || (program.model.invariants.is_empty() && program.model.step_properties.is_empty())
+            || (program.model.invariants.is_empty()
+                && program.model.step_properties.is_empty()
+                && !program.has_contracts())
         {
             summary.prove_skipped += 1;
         } else {
@@ -1431,7 +1433,9 @@ fn check_program_differentially(
                         summary.prove_checks += 1;
                         if matches!(
                             jit_1w.outcome,
-                            Outcome::InvariantViolated { .. } | Outcome::PropertyViolated { .. }
+                            Outcome::InvariantViolated { .. }
+                                | Outcome::PropertyViolated { .. }
+                                | Outcome::ContractViolated { .. }
                         ) {
                             return Some(Disagreement {
                                 oracle: "prove_unsound",
@@ -1863,6 +1867,7 @@ fn record_report_coverage(trace: &mut TraceBits, domain: u16, r: &Report) {
         Outcome::TemporalViolated { .. } => 5,
         Outcome::Deadlock { .. } => 6,
         Outcome::Error { .. } => 7,
+        Outcome::ContractViolated { .. } => 8,
     };
     let distinct_bucket = (64 - r.distinct.leading_zeros()) as u64;
     let depth_bucket = (32 - r.depth.leading_zeros()) as u64;
@@ -1914,6 +1919,7 @@ fn outcome_tag(o: &Outcome) -> &'static str {
         Outcome::TemporalViolated { .. } => "temporal",
         Outcome::Deadlock { .. } => "deadlock",
         Outcome::Error { .. } => "error",
+        Outcome::ContractViolated { .. } => "contract",
     }
 }
 
@@ -1959,6 +1965,10 @@ fn compare_strict(lhs: &Report, rhs: &Report, same_worker_count: bool) -> Option
         (
             Outcome::InvariantViolated { trace: a, .. },
             Outcome::InvariantViolated { trace: b, .. },
+        )
+        | (
+            Outcome::ContractViolated { trace: a, .. },
+            Outcome::ContractViolated { trace: b, .. },
         )
         | (
             Outcome::PropertyViolated { trace: a, .. },
@@ -2021,7 +2031,10 @@ fn stopped_expanding(program: &Program, o: &Outcome) -> Option<usize> {
                 _ => None,
             }
         }
-        Outcome::Ok | Outcome::AssumptionViolated { .. } | Outcome::TemporalViolated { .. } => None,
+        Outcome::Ok
+        | Outcome::AssumptionViolated { .. }
+        | Outcome::ContractViolated { .. }
+        | Outcome::TemporalViolated { .. } => None,
     }
 }
 
@@ -2063,6 +2076,10 @@ fn compare_exact_vs_reduced(exact: &Report, reduced: &Report) -> Option<String> 
         (
             Outcome::InvariantViolated { trace: a, .. },
             Outcome::InvariantViolated { trace: b, .. },
+        )
+        | (
+            Outcome::ContractViolated { trace: a, .. },
+            Outcome::ContractViolated { trace: b, .. },
         )
         | (
             Outcome::PropertyViolated { trace: a, .. },
@@ -2109,6 +2126,15 @@ fn compare_cpu_vs_smt(
             trace_len: 0,
             error: None,
         },
+        SymbolicOutcome::ContractViolated { name, trace, .. } => OutcomeSummary {
+            engine: "smt".to_owned(),
+            kind: "contract".to_owned(),
+            name: Some(name.clone()),
+            distinct: 0,
+            depth: trace.len() as u32,
+            trace_len: trace.len(),
+            error: None,
+        },
         SymbolicOutcome::InvariantViolated { name, trace } => OutcomeSummary {
             engine: "smt".to_owned(),
             kind: "invariant".to_owned(),
@@ -2130,11 +2156,22 @@ fn compare_cpu_vs_smt(
         SymbolicOutcome::Unknown { .. } | SymbolicOutcome::Error { .. } => return None,
     };
 
-    let max_trace_len = smt_depth + 1;
+    let max_trace_len = smt_depth.saturating_add(1);
     let reason: Option<String> = match (&cpu.outcome, smt) {
         (Outcome::Ok, SymbolicOutcome::Ok) => None,
         (Outcome::Ok, SymbolicOutcome::AssumptionViolated { name }) => {
             Some(format!("CPU ok, but SMT reported assumption violation `{name}`"))
+        }
+        (Outcome::Ok, SymbolicOutcome::ContractViolated { name, .. }) => {
+            Some(format!("SMT found a contract failure in {name} but explicit search passed"))
+        }
+        // A contract trace ends at the calling state. SMT checks outgoing
+        // calls at the final unrolled state too, including at depth zero.
+        (Outcome::ContractViolated { name, trace, .. }, SymbolicOutcome::Ok) => {
+            (trace.len() <= max_trace_len).then(|| format!(
+                "explicit search found a contract failure in {name} at len {} but SMT passed through depth {smt_depth}",
+                trace.len()
+            ))
         }
         (Outcome::Ok, SymbolicOutcome::InvariantViolated { name, trace }) => Some(format!(
             "CPU ok, but SMT reported invariant violation `{name}` at len {}",
@@ -2171,6 +2208,10 @@ fn compare_cpu_vs_smt(
         // Bounded symbolic checking checks invariants & step properties, not deadlocks.
         (Outcome::Deadlock { .. }, SymbolicOutcome::Ok) => None,
         (
+            Outcome::ContractViolated { trace: ct, .. },
+            SymbolicOutcome::ContractViolated { trace: st, .. },
+        )
+        | (
             Outcome::InvariantViolated { trace: ct, .. },
             SymbolicOutcome::InvariantViolated { trace: st, .. },
         )
@@ -2208,9 +2249,9 @@ fn summarize(engine: &str, r: &Report) -> OutcomeSummary {
     let (name, trace_len, error) = match &r.outcome {
         Outcome::Ok => (None, 0, None),
         Outcome::AssumptionViolated { name } => (Some(name.clone()), 0, None),
-        Outcome::InvariantViolated { name, trace } | Outcome::PropertyViolated { name, trace } => {
-            (Some(name.clone()), trace.len(), None)
-        }
+        Outcome::ContractViolated { name, trace, .. }
+        | Outcome::InvariantViolated { name, trace }
+        | Outcome::PropertyViolated { name, trace } => (Some(name.clone()), trace.len(), None),
         Outcome::TemporalViolated { name, .. } => (Some(name.clone()), 0, None),
         Outcome::Deadlock { trace } => (None, trace.len(), None),
         Outcome::Error { message, .. } => (None, 0, Some(message.clone())),
@@ -2371,13 +2412,24 @@ mod tests {
     }
 
     #[test]
-    fn all_13_archetypes_parse_lower_fmt_and_agree_across_engines_with_afl_cov() {
+    fn all_archetypes_parse_lower_fmt_and_agree_across_engines_with_afl_cov() {
         let args = test_args();
         let mut rng = Rng::new(2026);
         let mut summary = FuzzSummary::default();
         let mut queue = AflQueue::default();
         let mut trace = TraceBits::default();
 
+        let mut coverage = SemanticChecklist::default();
+        let missing_contracts = |coverage: &SemanticChecklist| {
+            coverage
+                .report()
+                .builtins
+                .missing
+                .iter()
+                .filter(|item| item.starts_with("Contract::"))
+                .count()
+        };
+        assert_eq!(missing_contracts(&coverage), 4);
         for archetype in 0..NUM_ARCHETYPES {
             for trial in 0..2 {
                 let src = synthesize_spec(archetype, &mut rng);
@@ -2398,6 +2450,7 @@ mod tests {
                     });
 
                 trace.clear();
+                coverage.record_program(&prog);
                 trace.record_program(&prog);
                 if let Some(bug) = check_program_differentially(
                     &prog,
@@ -2425,6 +2478,7 @@ mod tests {
             }
         }
 
+        assert_eq!(missing_contracts(&coverage), 0);
         assert_eq!(summary.vm_checks, NUM_ARCHETYPES * 2);
         assert_eq!(summary.worker_checks, NUM_ARCHETYPES * 2);
         assert_eq!(summary.reduce_checks, NUM_ARCHETYPES * 2);
@@ -2432,7 +2486,7 @@ mod tests {
         // Real AFL VM + IR edge bitmap must discover hundreds of distinct edges!
         assert!(
             queue.total_edges >= 150,
-            "expected rich AFL edge coverage across 13 archetypes, got only {} edges",
+            "expected rich AFL edge coverage across the language archetypes, got only {} edges",
             queue.total_edges
         );
         assert!(
@@ -2451,6 +2505,42 @@ mod tests {
         assert!(!havoc.is_empty());
         let shrunk = delta_shrink(base, |s| s.contains("action next"));
         assert!(shrunk.lines().count() < base.lines().count());
+    }
+
+    #[test]
+    fn contract_oracles_compare_calling_prefixes_within_the_unrolled_depth() {
+        let source = r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 2 } }
+    action next(self) -> S ensures result.x > 0 { S { x: self.x - 1 } }
+}
+model m { init = S::init; next = S::next; }
+"#;
+        let program = spock_types::load("contract.spock", source, None).unwrap();
+        let opts =
+            Options { workers: 1, progress: false, max_distinct: Some(5), ..Options::exact() };
+        let cpu = spock_engine::check_on(&program, &opts, Backend::Vm);
+        let Outcome::ContractViolated { trace, name, .. } = &cpu.outcome else {
+            panic!("{:?}", cpu.outcome);
+        };
+        assert_eq!(trace.len(), 2);
+        assert!(compare_cpu_vs_smt(&cpu, &SymbolicOutcome::Ok, 0).is_none());
+        assert!(compare_cpu_vs_smt(&cpu, &SymbolicOutcome::Ok, 1).is_some());
+        let smt = SymbolicOutcome::ContractViolated {
+            name: name.clone(),
+            post: true,
+            span: None,
+            trace: vec![spock_smt::DecodedState { fields: vec![], action: None, args: vec![] }; 2],
+        };
+        assert!(compare_cpu_vs_smt(&cpu, &smt, 1).is_none());
+        let earlier = source.replace("x: 2", "x: 1");
+        let earlier = spock_types::load("contract.spock", &earlier, None).unwrap();
+        let shorter = spock_engine::check_on(&earlier, &opts, Backend::Vm);
+        assert!(compare_cpu_vs_smt(&shorter, &SymbolicOutcome::Ok, 0).is_some());
+        assert!(compare_cpu_vs_smt(&shorter, &smt, 1).is_some());
+        assert!(compare_strict(&cpu, &shorter, true).is_some());
+        assert!(compare_exact_vs_reduced(&cpu, &shorter).is_some());
     }
 
     #[test]

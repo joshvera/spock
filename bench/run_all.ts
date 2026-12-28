@@ -22,6 +22,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import featuredCases from './featured/cases.json';
 import { discoverTools, MACHINE_CORES } from './lib/sampler.ts';
 
 const HOME = homedir();
@@ -104,7 +105,7 @@ function updateContenders(): void {
   runSyncOrThrow('make', ['-C', join(CONTENDERS_DIR, 'manyan'), '-j4', 'manyan']);
   runSyncOrThrow('cp', [join(CONTENDERS_DIR, 'manyan/manyan'), join(MAIN_BIN_DIR, 'manyan')]);
 
-  const cargoEnv = process.env.CLOUDBUILD_HOST ? {} : { CLOUDBUILD_HOST: 'mac-studio' };
+  const cargoEnv: Record<string, string> = process.env.CLOUDBUILD_HOST ? {} : { CLOUDBUILD_HOST: 'mac-studio' };
 
   console.log('  [everystate] building fat-LTO release...');
   runSyncOrThrow('cargo', ['build', '--release'], { cwd: join(CONTENDERS_DIR, 'everystate'), env: cargoEnv });
@@ -354,47 +355,55 @@ async function runCheckersTrack(): Promise<void> {
   const quintExDir = join(CONTENDERS_DIR, 'quint/examples/classic/distributed');
   const hasQuintEx = existsSync(quintExDir);
 
-  const twoPhase9 = writeScaledSpock('specs/two_phase.spock', 'two_phase_9.spock', 'model nine_rms { type RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9}; init = State::init; next = State::next; invariants = [State::consistent]; }');
   const twoPhase10 = writeScaledSpock('specs/two_phase.spock', 'two_phase_10.spock', 'model ten_rms { type RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10}; init = State::init; next = State::next; invariants = [State::consistent]; }');
   const twoPhase11 = writeScaledSpock('specs/two_phase.spock', 'two_phase_11.spock', 'model eleven_rms { type RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11}; init = State::init; next = State::next; invariants = [State::consistent]; }');
-  const tcommit14 = writeScaledSpock('specs/tcommit.spock', 'tcommit_14.spock', 'model fourteen_rms { type RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14}; init = State::init; next = State::next; invariants = [State::consistent]; deadlock = false; }');
-  const rw4 = writeScaledSpock('specs/readers_writers.spock', 'readers_writers_4.spock', 'model four { const NUM_ACTORS = 4; init = State::init; next = State::next; invariants = [State::safety]; deadlock = false; }');
-  const tokenRing7 = writeScaledSpock('specs/token_ring.spock', 'token_ring_7.spock', 'model seven { const N = 7; const M = 7; init = State::init; next = State::next; assumptions = [n_assumption, m_assumption, nm_assumption]; fairness = [weakly_fair(State::next)]; properties = [State::stab]; deadlock = false; }');
   const ewd998_4 = writeScaledSpock('specs/ewd998.spock', 'ewd998_4.spock', 'model four_safety { const N = 4; spec = main; assumptions = [n_assumption]; invariants = [State::termination_detection, State::inv, State::type_ok]; constraints = [State::state_constraint]; deadlock = false; }');
   const kvK2v2t4 = writeScaledSpock('specs/key_value_store.spock', 'kvstore_k2v2t4.spock', 'model k2v2t4 { type Key = {k1, k2}; type Val = {v1, v2}; type TxId = {t1, t2, t3, t4}; init = State::init; next = State::next; invariants = [State::tx_lifecycle]; }');
   const lamport4 = writeScaledSpock('specs/lamport_mutex.spock', 'lamport_mutex_4.spock', readFileSync(resolve(REPO, 'redteam/gpu/models/lamport_mutex_four.model'), 'utf8'));
 
-  const twoPhase9Cfg = writeWork('TwoPhase9.cfg', 'INIT TPInit\nNEXT TPNext\nINVARIANT TPTypeOK\nCONSTANTS\n  RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9}\n');
   const twoPhase10Cfg = writeWork('TwoPhase10.cfg', 'INIT TPInit\nNEXT TPNext\nINVARIANT TPTypeOK\nCONSTANTS\n  RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10}\n');
   const twoPhase11Cfg = writeWork('TwoPhase11.cfg', 'INIT TPInit\nNEXT TPNext\nINVARIANT TPTypeOK\nCONSTANTS\n  RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11}\n');
-  const tcommit14Cfg = writeWork('TCommit14.cfg', 'INIT TCInit\nNEXT TCNext\nINVARIANT TCConsistent\nCHECK_DEADLOCK FALSE\nCONSTANTS\n  RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14}\n');
-  const rw4Cfg = writeWork('RW4.cfg', 'SPECIFICATION Spec\nINVARIANT Safety\nCHECK_DEADLOCK FALSE\nCONSTANTS\n  NumActors = 4\n');
-  const tokenRing7Cfg = writeWork('TokenRing7.cfg', 'SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTIES Stab\nCHECK_DEADLOCK FALSE\nCONSTANTS\n  N = 7\n  M = 7\n');
   const ewd998SafetyCfg = writeWork('EWD998_4_safety.cfg', 'CONSTANTS\n  N = 4\nCONSTRAINTS\n  StateConstraint\nSPECIFICATION\n  Spec\nINVARIANT\n  TerminationDetection\n  Inv\n  TypeOK\nCHECK_DEADLOCK\n  FALSE\n');
   const kvK2v2t4Cfg = writeWork('MCKVS_k2v2t4.cfg', 'CONSTANTS\n  Key = {k1, k2}\n  Val = {v1, v2}\n  TxId = {t1, t2, t3, t4}\n  NoVal = NoVal\nSPECIFICATION\n  Spec\nINVARIANTS\n  TypeInvariant\n  TxLifecycle\n');
   const lamport4Cfg = writeWork('MCLamportMutex_4.cfg', 'CONSTANTS\n  N = 4\n  MaxNat = 6\n  maxClock = 5\n  Nat <- NatOverride\nINVARIANTS TypeOK BoundedNetwork Mutex\nSPECIFICATION Spec\nCONSTRAINT ClockConstraint\n');
 
-  const qFiles: Record<string, { file: string; main: string; inv?: string; init?: string; step?: string; noInv?: boolean }> = {};
+  const qFiles: Record<string, { file: string; main: string; args: string[] }> = {};
+  // Keep the challenge, including the temporal obligation, identical to the homepage runs.
+  const featured = Object.entries(featuredCases).map(([key, c]) => {
+    const dir = `specifications/${c.directory}`;
+    let tla = `${dir}/${c.tla}.tla`;
+    if ('invariant' in c) {
+      const text = readFileSync(resolve(tools.examplesDir!, tla), 'utf8');
+      const end = text.lastIndexOf('\n====');
+      if (end < 0) throw new Error(`Missing module footer in ${tla}`);
+      tla = writeWork(`${c.tla}.tla`, text.slice(0, end) + '\n' + c.invariant + text.slice(end));
+      for (const dep of c.dependencies) {
+        writeWork(`${dep}.tla`, readFileSync(resolve(tools.examplesDir!, dir, `${dep}.tla`), 'utf8'));
+      }
+    }
+    if (!c.quint || hasQuintEx) {
+      const base = c.quint ? readFileSync(resolve(quintExDir, c.quint), 'utf8') + '\n' : '';
+      const port = readFileSync(resolve(REPO, `bench/featured/${key}.qnt`), 'utf8');
+      qFiles[key] = { file: writeWork(`${key}.qnt`, base + port), main: c.main, args: c.args };
+    }
+    return {
+      key, protocol: c.protocol, distinct: c.distinct, tla, cfg: writeWork(`${key}.cfg`, c.config),
+      spock: writeScaledSpock(`specs/${c.base}.spock`, `${key}.spock`, c.model),
+      spockModel: c.model.split(' ')[1]!,
+    };
+  });
   if (hasQuintEx) {
     const qTp = readFileSync(resolve(quintExDir, 'TwoPhaseCommit/two_phase_commit.qnt'), 'utf8');
-    qFiles.two_phase_9 = { file: writeWork('two_phase_9.qnt', `${qTp}\nmodule two_phase_9 {\n  import two_phase_commit(participants = Set("p1","p2","p3","p4","p5","p6","p7","p8","p9")).*\n}\n`), main: 'two_phase_9', inv: 'consistency' };
-    qFiles.two_phase_10 = { file: writeWork('two_phase_10.qnt', `${qTp}\nmodule two_phase_10 {\n  import two_phase_commit(participants = Set("p1","p2","p3","p4","p5","p6","p7","p8","p9","p10")).*\n}\n`), main: 'two_phase_10', inv: 'consistency' };
-    qFiles.two_phase_11 = { file: writeWork('two_phase_11.qnt', `${qTp}\nmodule two_phase_11 {\n  import two_phase_commit(participants = Set("p1","p2","p3","p4","p5","p6","p7","p8","p9","p10","p11")).*\n}\n`), main: 'two_phase_11', inv: 'consistency' };
-    const qRw = readFileSync(resolve(quintExDir, 'ReadersWriters/ReadersWriters.qnt'), 'utf8');
-    qFiles.readers_writers_4 = { file: writeWork('readers_writers_4.qnt', `${qRw}\nmodule ReadersWriters_4 {\n  import ReadersWriters(NumActors = 4).*\n}\n`), main: 'ReadersWriters_4', init: 'Init', step: 'Next', inv: 'Safety' };
-    const qEwd = readFileSync(resolve(quintExDir, 'ewd426/ewd426.qnt'), 'utf8');
-    qFiles.ewd426_7 = { file: writeWork('ewd426_7.qnt', `${qEwd}\nmodule ewd426_7 {\n  import self_stabilization(N = 7, K = 7).*\n}\n`), main: 'ewd426_7', noInv: true };
+    qFiles.two_phase_10 = { file: writeWork('two_phase_10.qnt', `${qTp}\nmodule two_phase_10 {\n  import two_phase_commit(participants = Set("p1","p2","p3","p4","p5","p6","p7","p8","p9","p10")).*\n}\n`), main: 'two_phase_10', args: ['--invariant', 'consistency'] };
+    qFiles.two_phase_11 = { file: writeWork('two_phase_11.qnt', `${qTp}\nmodule two_phase_11 {\n  import two_phase_commit(participants = Set("p1","p2","p3","p4","p5","p6","p7","p8","p9","p10","p11")).*\n}\n`), main: 'two_phase_11', args: ['--invariant', 'consistency'] };
     const qLamp = readFileSync(resolve(quintExDir, 'LamportMutex/LamportMutex.qnt'), 'utf8');
-    qFiles.lamport_mutex_3 = { file: writeWork('lamport_mutex_3.qnt', `${qLamp}\nmodule LamportMutex_3 {\n  import LamportMutex(N = 3, maxClock = 5).*\n}\n`), main: 'LamportMutex_3', init: 'Init', step: 'Next', inv: 'Mutex' };
+    qFiles.lamport_mutex_3 = { file: writeWork('lamport_mutex_3.qnt', `${qLamp}\nmodule LamportMutex_3 {\n  import LamportMutex(N = 3, maxClock = 5).*\n}\n`), main: 'LamportMutex_3', args: ['--init', 'Init', '--step', 'Next', '--invariant', 'Mutex'] };
   }
 
   const MODELS = [
-    { key: 'two_phase_9', protocol: 'TwoPhase (9 RMs)', distinct: 10340352, spock: twoPhase9, spockModel: 'nine_rms', tla: 'specifications/transaction_commit/TwoPhase.tla', cfg: twoPhase9Cfg },
+    ...featured,
     { key: 'two_phase_10', protocol: 'TwoPhase (10 RMs)', distinct: 61515776, spock: twoPhase10, spockModel: 'ten_rms', tla: 'specifications/transaction_commit/TwoPhase.tla', cfg: twoPhase10Cfg },
     { key: 'two_phase_11', protocol: 'TwoPhase (11 RMs)', distinct: 366993408, spock: twoPhase11, spockModel: 'eleven_rms', tla: 'specifications/transaction_commit/TwoPhase.tla', cfg: twoPhase11Cfg },
-    { key: 'tcommit_14', protocol: 'TCommit (14 RMs)', distinct: 4799352, spock: tcommit14, spockModel: 'fourteen_rms', tla: 'specifications/transaction_commit/TCommit.tla', cfg: tcommit14Cfg },
-    { key: 'readers_writers_4', protocol: 'ReadersWriters (4 actors)', distinct: 2192020, spock: rw4, spockModel: 'four', tla: 'specifications/ReadersWriters/MC.tla', cfg: rw4Cfg },
-    { key: 'ewd426_7', protocol: 'EWD426 TokenRing (7 nodes)', distinct: 823543, spock: tokenRing7, spockModel: 'seven', tla: 'specifications/ewd426/TokenRing.tla', cfg: tokenRing7Cfg },
     { key: 'bakery_2', protocol: 'Bakery (two_procs)', distinct: 655200, spock: resolve(REPO, 'specs/bakery.spock'), spockModel: 'two_procs', tla: 'specifications/Bakery-Boulangerie/MCBakery.tla', cfg: 'specifications/Bakery-Boulangerie/MCBakery.cfg' },
     { key: 'lamport_mutex_3', protocol: 'LamportMutex (three_procs)', distinct: 724274, spock: resolve(REPO, 'specs/lamport_mutex.spock'), spockModel: 'three_procs', tla: 'specifications/lamport_mutex/MCLamportMutex.tla', cfg: 'specifications/lamport_mutex/MCLamportMutex.cfg' },
     { key: 'paxos_commit_2', protocol: 'PaxosCommit (two_rms)', distinct: 1321761, spock: resolve(REPO, 'specs/paxos_commit.spock'), spockModel: 'two_rms', tla: 'specifications/transaction_commit/PaxosCommit.tla', cfg: 'specifications/transaction_commit/PaxosCommit.cfg' },
@@ -542,16 +551,10 @@ async function runCheckersTrack(): Promise<void> {
     const qSpec = qFiles[m.key];
     if (tools.quint && qSpec) {
       const qArgs = ['verify', '--backend', 'tlc', '--tlc-config', quintTlcCfg, '--main', qSpec.main];
-      if (qSpec.init) qArgs.push('--init', qSpec.init);
-      if (qSpec.step) qArgs.push('--step', qSpec.step);
-      if (qSpec.noInv) qArgs.push('--no-invariant');
-      else if (qSpec.inv) qArgs.push('--invariant', qSpec.inv);
-      qArgs.push(qSpec.file);
+      qArgs.push('--verbosity', '3', ...qSpec.args, qSpec.file);
       const qr = await measureWarm(tools.quint, qArgs, WORK);
-      quintVal = typeof qr.wall_s === 'number' && qr.distinct === m.distinct ? qr.wall_s : qr.wall_s;
+      quintVal = cell(qr);
       console.log(`    Quint:      ${quintVal}s  distinct=${qr.distinct} ${qr.distinct === m.distinct ? '✓' : '✗'}`);
-    } else if (doc.specs[m.key]?.wall_s?.Quint !== undefined) {
-      quintVal = doc.specs[m.key]!.wall_s.Quint;
     }
 
     doc.specs[m.key] = {

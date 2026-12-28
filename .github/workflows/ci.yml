@@ -22,7 +22,7 @@ jobs:
         with:
           bun-version: "1.4.4"
       - name: Test release guards, publishers, site and verifier without external actions
-        run: bun test ./.github/scripts/ ./scripts/release/ ./npm/spock-cli/test/
+        run: bun run test:release
 
   rust:
     runs-on: ubuntu-24.04

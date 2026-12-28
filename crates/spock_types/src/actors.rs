@@ -186,6 +186,7 @@ pub(crate) fn desugar<'a>(
         let mut impl_fns = Vec::new();
         if let Some(init_hook) = &actor.init {
             impl_fns.push(FnItem {
+                contracts: Vec::new(),
                 is_spec: false,
                 kind: FnKind::Action,
                 name: ident(&format!("__actor_init_{name}"), init_hook.name.span),
@@ -199,6 +200,7 @@ pub(crate) fn desugar<'a>(
         }
         if let Some(done_hook) = &actor.done {
             impl_fns.push(FnItem {
+                contracts: Vec::new(),
                 is_spec: false,
                 kind: FnKind::Fn,
                 name: ident(&format!("__actor_done_{name}"), done_hook.name.span),
@@ -776,6 +778,7 @@ fn desugar_actor_struct(
         },
     };
     impl_methods.push(FnItem {
+        contracts: Vec::new(),
         is_spec: false,
         kind: FnKind::Action,
         name: ident("init", sp),
@@ -818,6 +821,7 @@ fn desugar_actor_struct(
             .reduce(|acc, c| binary_expr(acc, BinaryOp::And, c, sp))
             .unwrap();
         impl_methods.push(FnItem {
+            contracts: Vec::new(),
             is_spec: false,
             kind: FnKind::Fn,
             name: ident("done", sp),
@@ -874,6 +878,7 @@ fn desugar_actor_struct(
             };
             let body_expr = ctx.rewrite_step_block(&m.body, errors);
             impl_methods.push(FnItem {
+                contracts: Vec::new(),
                 is_spec: false,
                 kind: FnKind::Action,
                 name: ident(&method_name, m.name.span),
@@ -929,6 +934,7 @@ fn desugar_actor_struct(
             }
             let body_expr = ctx.rewrite_step_block(&loop_hook.body, errors);
             impl_methods.push(FnItem {
+                contracts: Vec::new(),
                 is_spec: false,
                 kind: FnKind::Action,
                 name: ident(&step_name, loop_hook.name.span),
@@ -1001,6 +1007,7 @@ fn desugar_actor_struct(
         }
     };
     impl_methods.push(FnItem {
+        contracts: Vec::new(),
         is_spec: false,
         kind: FnKind::Action,
         name: ident("next", sp),
@@ -1120,6 +1127,7 @@ fn build_drop_fault(struct_name: &str, af: &ActorField, mb: &MailboxConfig, sp: 
     };
     let tail = struct_update(struct_name, self_expr(sp), vec![(&inbox_f, updated_field)], sp);
     FnItem {
+        contracts: Vec::new(),
         is_spec: false,
         kind: FnKind::Action,
         name: ident(&fname, sp),
@@ -1212,6 +1220,7 @@ fn build_reorder_fault(struct_name: &str, af: &ActorField, sp: Span) -> FnItem {
     };
     let tail = struct_update(struct_name, self_expr(sp), vec![(&inbox_f, updated_field)], sp);
     FnItem {
+        contracts: Vec::new(),
         is_spec: false,
         kind: FnKind::Action,
         name: ident(&fname, sp),
@@ -1307,6 +1316,7 @@ fn build_crash_fault(
 
     let tail = struct_update(struct_name, self_expr(sp), updates, sp);
     FnItem {
+        contracts: Vec::new(),
         is_spec: false,
         kind: FnKind::Action,
         name: ident(&fname, sp),

@@ -91,11 +91,11 @@ flowchart TD
 The release manifest records the tag, version, source SHA, run ID and staging
 attempt, plus the size and SHA-256 of every artifact:
 
-- five native archives and `SHA256SUMS.txt`;
+- seven native archives and `SHA256SUMS.txt`;
 - `spock-cli.tgz` and `vitest-spock.tgz`;
 - twelve `.crate` files.
 
-GitHub release assets are exactly the five archives and `SHA256SUMS.txt`. The
+GitHub release assets are exactly the seven archives and `SHA256SUMS.txt`. The
 repository has immutable releases enabled, which lock assets the moment a release
 is published. So the assets are attached to a draft, checked against the
 manifest, and only then is the draft published. v0.14.0 was published before its
@@ -104,6 +104,15 @@ assets and stays without them; it shipped through crates.io and npm only.
 Registries accept an upload before they serve it, and npm regularly takes
 minutes. After a successful upload, the publisher waits up to 15 minutes for the
 exact bytes to appear. The upload itself is never repeated.
+
+The npm CLI bundles the five portable builds, including static musl binaries
+for Linux x64 and arm64. GitHub also ships glibc builds for both Linux
+architectures. These can load the NVIDIA driver at runtime. The release
+job checks dynamic linking and driver lookup on each native Linux runner.
+Public verification checks all seven archives against the checksums,
+compares the five bundled binaries with npm, and checks the architecture
+and glibc loader of the other two. A GPU host is still needed to test CUDA
+execution.
 
 The manifest and provenance stay as Actions artifacts.
 
@@ -132,7 +141,7 @@ workspace version.
    annotated, signed off by Leo's identity, and points at the frozen SHA. If a
    local tag exists after a failed push, the command stops: push the original
    tag after inspecting it, never recreate it.
-5. **Stage.** Staging builds the five native targets, packs the npm packages,
+5. **Stage.** Staging builds the seven native targets, packs the npm packages,
    and packages the crates once, then freezes the manifest.
 6. **Apply.** Before the first publication, the job checks:
    - the protected environment;
@@ -187,7 +196,7 @@ proven by a real release:
 
 - that the first npm OIDC publication is trusted;
 - that Cargo repacks byte-for-byte on the runners;
-- that the native runners build and test all five targets.
+- that the native runners build and test all seven targets.
 
 ## Operator runbook
 

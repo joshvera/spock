@@ -60,6 +60,7 @@ const KEYWORDS: &[&str] = &[
     "CHECK_DEADLOCK",
     "POSTCONDITION",
     "ALIAS",
+    "_POSSIBLE",
 ];
 
 fn is_keyword(s: &str) -> bool {
@@ -80,31 +81,8 @@ enum Tok {
     Comma,
 }
 
-fn strip_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut depth = 0usize;
-    let mut chars = src.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (c, chars.peek()) {
-            ('(', Some('*')) => {
-                chars.next();
-                depth += 1;
-            }
-            ('*', Some(')')) if depth > 0 => {
-                chars.next();
-                depth -= 1;
-            }
-            ('\\', Some('*')) if depth == 0 => while chars.next_if(|&ch| ch != '\n').is_some() {},
-            _ if depth > 0 => {}
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
-    let clean = strip_comments(src);
-    let bytes = clean.as_bytes();
+    let bytes = src.as_bytes();
     let mut i = 0;
     let mut toks = Vec::new();
     while i < bytes.len() {
@@ -114,6 +92,29 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         match b {
+            b'\\' if bytes.get(i + 1) == Some(&b'*') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'(' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut depth = 1usize;
+                while depth != 0 {
+                    match bytes.get(i..i + 2) {
+                        Some(b"(*") => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        Some(b"*)") => {
+                            depth -= 1;
+                            i += 2;
+                        }
+                        Some(_) => i += 1,
+                        None => return Err("unterminated block comment in .cfg".into()),
+                    }
+                }
+            }
             b'{' => {
                 toks.push(Tok::LBrace);
                 i += 1;
@@ -145,18 +146,21 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             b'"' => {
                 i += 1;
                 let mut s = String::new();
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                        s.push(bytes[i] as char);
-                        i += 1;
-                    } else {
-                        s.push(bytes[i] as char);
-                        i += 1;
+                loop {
+                    match bytes.get(i) {
+                        Some(b'"') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(b'\\') => i += 1,
+                        _ => {}
                     }
-                }
-                if i < bytes.len() {
-                    i += 1;
+                    let Some(ch) = src[i..].chars().next().filter(|c| !matches!(c, '\r' | '\n'))
+                    else {
+                        return Err("unterminated string in .cfg".into());
+                    };
+                    s.push(ch);
+                    i += ch.len_utf8();
                 }
                 toks.push(Tok::Str(s));
             }
@@ -166,7 +170,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                let n = clean[start..i]
+                let n = src[start..i]
                     .parse::<i64>()
                     .map_err(|e| format!("bad integer in .cfg: {e}"))?;
                 toks.push(Tok::Int(n));
@@ -176,7 +180,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                let n = clean[start..i]
+                let n = src[start..i]
                     .parse::<i64>()
                     .map_err(|e| format!("bad integer in .cfg: {e}"))?;
                 toks.push(Tok::Int(n));
@@ -188,7 +192,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 {
                     i += 1;
                 }
-                toks.push(Tok::Ident(clean[start..i].to_string()));
+                toks.push(Tok::Ident(src[start..i].to_string()));
             }
             other => {
                 // Skip rare punctuation like `(` / `)` around overrides if any.
@@ -213,7 +217,7 @@ fn parse_val(toks: &[Tok], pos: &mut usize) -> Result<CfgVal, String> {
             *pos += 1;
             Ok(CfgVal::Str(s.clone()))
         }
-        Some(Tok::Ident(s)) => {
+        Some(Tok::Ident(s)) if !is_keyword(s) => {
             *pos += 1;
             match s.as_str() {
                 "TRUE" => Ok(CfgVal::Bool(true)),
@@ -224,18 +228,30 @@ fn parse_val(toks: &[Tok], pos: &mut usize) -> Result<CfgVal, String> {
         Some(Tok::LBrace) => {
             *pos += 1;
             let mut items = Vec::new();
-            while !matches!(toks.get(*pos), Some(Tok::RBrace) | None) {
-                items.push(parse_val(toks, pos)?);
-                if matches!(toks.get(*pos), Some(Tok::Comma)) {
-                    *pos += 1;
+            if !matches!(toks.get(*pos), Some(Tok::RBrace)) {
+                loop {
+                    items.push(parse_val(toks, pos)?);
+                    match toks.get(*pos) {
+                        Some(Tok::RBrace) => break,
+                        Some(Tok::Comma) => *pos += 1,
+                        _ => return Err("expected ',' or '}' in .cfg set".into()),
+                    }
                 }
             }
-            if matches!(toks.get(*pos), Some(Tok::RBrace)) {
-                *pos += 1;
-            }
+            *pos += 1;
             Ok(CfgVal::Set(items))
         }
         other => Err(format!("expected constant value in .cfg, got {other:?}")),
+    }
+}
+
+fn take_name(toks: &[Tok], pos: &mut usize, keyword: &str) -> Result<String, String> {
+    match toks.get(*pos) {
+        Some(Tok::Ident(name)) if !is_keyword(name) => {
+            *pos += 1;
+            Ok(name.clone())
+        }
+        _ => Err(format!("expected identifier after {keyword} in .cfg")),
     }
 }
 
@@ -254,95 +270,46 @@ pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
         };
 
         match kw {
-            "SPECIFICATION" => {
-                if let Some(Tok::Ident(name)) = toks.get(i) {
-                    cfg.specification = Some(name.clone());
-                    i += 1;
+            "SPECIFICATION" | "INIT" | "NEXT" | "SYMMETRY" | "VIEW" | "ALIAS" | "POSTCONDITION" => {
+                let field = match kw {
+                    "SPECIFICATION" => &mut cfg.specification,
+                    "INIT" => &mut cfg.init,
+                    "NEXT" => &mut cfg.next,
+                    "SYMMETRY" => &mut cfg.symmetry,
+                    "VIEW" => &mut cfg.view,
+                    "ALIAS" => &mut cfg.alias,
+                    _ => &mut cfg.postcondition,
+                };
+                if field.is_some() {
+                    return Err(format!("duplicate {kw} in .cfg"));
                 }
-            }
-            "INIT" => {
-                if let Some(Tok::Ident(name)) = toks.get(i) {
-                    cfg.init = Some(name.clone());
-                    i += 1;
-                }
-            }
-            "NEXT" => {
-                if let Some(Tok::Ident(name)) = toks.get(i) {
-                    cfg.next = Some(name.clone());
-                    i += 1;
-                }
-            }
-            "SYMMETRY" => {
-                if let Some(Tok::Ident(name)) = toks.get(i) {
-                    cfg.symmetry = Some(name.clone());
-                    i += 1;
-                }
-            }
-            "VIEW" => {
-                if let Some(Tok::Ident(name)) = toks.get(i) {
-                    cfg.view = Some(name.clone());
-                    i += 1;
-                }
-            }
-            "ALIAS" => {
-                if let Some(Tok::Ident(name)) = toks.get(i) {
-                    cfg.alias = Some(name.clone());
-                    i += 1;
-                }
-            }
-            "POSTCONDITION" => {
-                if let Some(Tok::Ident(name)) = toks.get(i) {
-                    cfg.postcondition = Some(name.clone());
-                    i += 1;
-                }
+                *field = Some(take_name(&toks, &mut i, kw)?);
             }
             "CHECK_DEADLOCK" => {
-                if let Some(Tok::Ident(v)) = toks.get(i) {
-                    cfg.check_deadlock = Some(match v.to_uppercase().as_str() {
-                        "TRUE" => true,
-                        "FALSE" => false,
-                        _ => {
-                            return Err(format!(
-                                "expected TRUE/FALSE after CHECK_DEADLOCK, got {v}"
-                            ));
-                        }
-                    });
-                    i += 1;
+                if cfg.check_deadlock.is_some() {
+                    return Err("duplicate CHECK_DEADLOCK in .cfg".into());
                 }
+                let v = take_name(&toks, &mut i, kw)?;
+                cfg.check_deadlock = Some(match v.to_uppercase().as_str() {
+                    "TRUE" => true,
+                    "FALSE" => false,
+                    _ => return Err(format!("expected TRUE/FALSE after CHECK_DEADLOCK, got {v}")),
+                });
             }
-            "INVARIANT" | "INVARIANTS" => {
+            "INVARIANT" | "INVARIANTS" | "PROPERTY" | "PROPERTIES" | "CONSTRAINT"
+            | "CONSTRAINTS" | "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => {
+                let names = match kw {
+                    "INVARIANT" | "INVARIANTS" => &mut cfg.invariants,
+                    "PROPERTY" | "PROPERTIES" => &mut cfg.properties,
+                    "CONSTRAINT" | "CONSTRAINTS" => &mut cfg.constraints,
+                    _ => &mut cfg.action_constraints,
+                };
+                names.push(take_name(&toks, &mut i, kw)?);
                 while let Some(Tok::Ident(name)) = toks.get(i) {
                     if is_keyword(name) {
                         break;
                     }
-                    cfg.invariants.push(name.clone());
-                    i += 1;
-                }
-            }
-            "PROPERTY" | "PROPERTIES" => {
-                while let Some(Tok::Ident(name)) = toks.get(i) {
-                    if is_keyword(name) {
-                        break;
-                    }
-                    cfg.properties.push(name.clone());
-                    i += 1;
-                }
-            }
-            "CONSTRAINT" | "CONSTRAINTS" => {
-                while let Some(Tok::Ident(name)) = toks.get(i) {
-                    if is_keyword(name) {
-                        break;
-                    }
-                    cfg.constraints.push(name.clone());
-                    i += 1;
-                }
-            }
-            "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => {
-                while let Some(Tok::Ident(name)) = toks.get(i) {
-                    if is_keyword(name) {
-                        break;
-                    }
-                    cfg.action_constraints.push(name.clone());
+                    names.push(name.clone());
                     i += 1;
                 }
             }
@@ -397,17 +364,7 @@ pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
                             } else {
                                 None
                             };
-                            let target = match toks.get(i) {
-                                Some(Tok::Ident(t)) => {
-                                    i += 1;
-                                    t.clone()
-                                }
-                                other => {
-                                    return Err(format!(
-                                        "expected identifier after <- for {cname}, got {other:?}"
-                                    ));
-                                }
-                            };
+                            let target = take_name(&toks, &mut i, "<-")?;
                             cfg.constants.push(ConstAssignment {
                                 name: cname,
                                 module,
@@ -425,9 +382,12 @@ pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
                     }
                 }
             }
-            _ => {}
+            _ => return Err(format!("unsupported .cfg keyword {kw}")),
         }
     }
 
+    if cfg.specification.is_some() && (cfg.init.is_some() || cfg.next.is_some()) {
+        return Err("SPECIFICATION cannot be combined with INIT or NEXT in .cfg".into());
+    }
     Ok(cfg)
 }

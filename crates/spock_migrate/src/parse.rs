@@ -17,6 +17,7 @@ pub const STDLIB_MODULES: &[&str] = &[
     "Bags",
     "TLC",
     "TLCExt",
+    "DyadicRationals",
     "TLAPS",
     "Randomization",
     "Json",
@@ -99,7 +100,6 @@ impl ModuleLoader {
         loader.discover(&root, entry.parent())?;
         Ok((loader, root))
     }
-
     fn read(&mut self, path: &Path, expected: Option<&str>) -> Result<String, String> {
         let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         self.register(&src, expected).map_err(|e| format!("{}: {e}", path.display()))

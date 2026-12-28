@@ -421,6 +421,9 @@ fn coverage_lints(
         let reason = match &report.outcome {
             Outcome::Ok => "it didn't run".to_string(),
             Outcome::AssumptionViolated { name } => format!("the check found assumption {name}"),
+            Outcome::ContractViolated { name, .. } => {
+                format!("the check found a contract violation in {name}")
+            }
             Outcome::InvariantViolated { name, .. } => format!("the check found invariant {name}"),
             Outcome::PropertyViolated { name, .. } => {
                 format!("the check found step property {name}")
@@ -748,6 +751,9 @@ pub(crate) fn answer(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Ok => "ok".into(),
         Outcome::AssumptionViolated { name } => format!("assumption {name}"),
+        Outcome::ContractViolated { name, post, .. } => {
+            format!("{} {name}", if *post { "ensures" } else { "requires" })
+        }
         Outcome::InvariantViolated { name, .. } => format!("invariant {name}"),
         Outcome::PropertyViolated { name, .. } => format!("step property {name}"),
         Outcome::TemporalViolated { name, .. } => format!("property {name}"),

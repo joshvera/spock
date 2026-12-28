@@ -471,6 +471,7 @@ fn coi_and_por_match_exact_bfs_outcomes_across_corpus_and_trait_benchmarks() {
     ];
     let tag = |o: &Outcome| match o {
         Outcome::Ok => "ok".to_owned(),
+        Outcome::ContractViolated { name, .. } => format!("contract:{name}"),
         Outcome::InvariantViolated { name, .. } => format!("inv:{name}"),
         Outcome::Deadlock { .. } => "deadlock".to_owned(),
         Outcome::AssumptionViolated { name } => format!("assume:{name}"),

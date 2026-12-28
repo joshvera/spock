@@ -1,0 +1,36 @@
+# Cross-checking imported TLA+ models
+
+Use this audit when changing TLA+ import or model checking. It translates each model with `spock migrate`, checks the generated Spock model with one worker and `--exact --no-cache`, and runs sTLA+ on the original TLA+ input. Every fixture gets a record, including failed migrations, intentionally invalid inputs and excluded runs.
+
+## Run on Linux
+
+Use Python 3.11 or later, util-linux `prlimit`, a built Spock CLI, and the [sTLA+ 1.12.0 executable](https://github.com/vjeux/stlaplus/releases/tag/v1.12.0). Set `STLA` to the absolute path to that executable. Run from a Spock checkout with a fresh output directory and a trusted upstream checkout.
+
+```sh
+git clone https://github.com/vjeux/stlaplus.git /tmp/stlaplus
+git -C /tmp/stlaplus switch --detach a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6
+cargo gc build --locked --release -p spock-cli
+python3 -m unittest discover -s redteam/stla
+for suite in files cases; do
+  python3 redteam/stla/run.py --suite "$suite" --upstream /tmp/stlaplus \
+    --stla "$STLA" --spock target/release/spock --output "/tmp/results-$suite" \
+    --jobs 3 --seconds 12
+done
+```
+
+The default importer is the checker binary. Pass `--migrator /path/to/other/spock` to isolate importer changes while keeping the checker fixed. Each manifest includes both binary digests, the sTLA+ digest and upstream revision. The runner caps Spock exploration at 200,000 distinct states, address space at 2 GiB per Spock process, the sTLA+ heap at 256 MiB and individual output files at 4 MiB. A timeout or resource limit never certifies a match.
+
+## Coverage
+
+At the pinned revision, `files` includes all 790 configurations under `tests/`, including the alternate configurations for `M` and `CrewMC`. The `cases` suite reconstructs all 1,889 inline fixtures in `tests/compare/cases` using the format of [Compare.java](https://github.com/vjeux/stlaplus/blob/a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6/tests/compare/Compare.java). Of these, 1,682 specify a single exhaustive check. Other tools, fixture edits, special execution modes, Java overrides and missing configurations have explicit exclusion reasons. Java runtime tests, arbitrary random generators, JUnit, parser message text, distributed workers and the external TLC and Examples repositories are outside these two manifests.
+
+## Inspect results
+
+`runs.jsonl` stores command exits. `results.jsonl` adds classifications. Each row's `logs` directory contains the tool outputs and any successfully generated model. The run command finishes after recording all inputs. Run `python3 redteam/stla/compare.py /tmp/results-files` to recompute the summary and exit nonzero if any case still needs review.
+
+- A `clean-match` requires successful checks, complete reports, equal distinct and generated counts and equal depth, without unchecked properties, reference warnings, migration diagnostics or translation placeholders.
+- Equal failure codes alone cannot establish agreement on the violated obligation or the validity of a witness. These cases remain under review, as do inputs rejected by both tools.
+- Investigate `unexpected-success` first. It can indicate an omitted obligation or a dropped evaluation error. Distinguish reference tool failures and counterexamples by reading the original log.
+- Count differences warrant an independent check. A view, symmetry reduction or fingerprint collision can affect the reference graph. Never make the Spock result less exact to force agreement.
+
+The totals quantify evidence from these inputs. They do not establish full language equivalence.

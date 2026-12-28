@@ -118,18 +118,19 @@ impl InstallKind {
 }
 
 pub fn run(args: UpgradeArgs) -> ExitCode {
-    let target = match current_target_triple() {
-        Some(t) => t,
-        None => {
-            eprintln!(
-                "spock upgrade: no prebuilt release binaries for {}-{}",
-                std::env::consts::ARCH,
-                std::env::consts::OS
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    let asset_name = archive_name(target);
+    let preferred =
+        match target_triple(std::env::consts::ARCH, std::env::consts::OS, cfg!(target_env = "gnu"))
+        {
+            Some(t) => t,
+            None => {
+                eprintln!(
+                    "spock upgrade: no prebuilt release binaries for {}-{}",
+                    std::env::consts::ARCH,
+                    std::env::consts::OS
+                );
+                return ExitCode::FAILURE;
+            }
+        };
     let exe_path = std::env::current_exe().ok().and_then(|p| fs::canonicalize(&p).ok().or(Some(p)));
 
     let release = match fetch_release(&args.api_base, &args.repo, args.version.as_deref()) {
@@ -141,9 +142,25 @@ pub fn run(args: UpgradeArgs) -> ExitCode {
     };
 
     let latest_ver = normalize_version(&release.tag_name).to_owned();
+    if let Some(requested) = &args.version
+        && normalize_version(requested) != latest_ver
+    {
+        eprintln!("spock upgrade: requested {requested}, got {}", release.tag_name);
+        return ExitCode::FAILURE;
+    }
     let current_ver = normalize_version(CURRENT_VERSION).to_owned();
     let cmp = compare_semver(&latest_ver, &current_ver);
     let update_available = cmp == Ordering::Greater;
+    let target = release_target(preferred, &release.assets, args.version.is_some() && cmp.is_lt());
+    let asset_name = archive_name(target);
+    let abi_hint = (target != preferred).then_some(
+        "This older release has only a portable Linux build for your CPU. It cannot use CUDA.",
+    );
+    if !args.json
+        && let Some(hint) = abi_hint
+    {
+        eprintln!("spock upgrade: {hint}");
+    }
 
     // `--check` mode: report without modifying anything.
     if args.check {
@@ -160,7 +177,9 @@ pub fn run(args: UpgradeArgs) -> ExitCode {
             release_url: (!release.html_url.is_empty()).then_some(release.html_url),
             hint: exe_path
                 .as_deref()
-                .and_then(|p| InstallKind::detect(p).upgrade_hint().map(ToOwned::to_owned)),
+                .and_then(|p| InstallKind::detect(p).upgrade_hint())
+                .or(abi_hint)
+                .map(ToOwned::to_owned),
         };
         if args.json {
             println!("{}", serde_json::to_string(&report).expect("serialize upgrade report"));
@@ -300,7 +319,7 @@ pub fn run(args: UpgradeArgs) -> ExitCode {
         }
     };
 
-    if let Err(err) = install_binary_atomically(&exe, &bin_bytes) {
+    if let Err(err) = install_binary_atomically(&exe, &bin_bytes, &latest_ver) {
         eprintln!("spock upgrade: failed to replace {}: {err}", exe.display());
         return ExitCode::FAILURE;
     }
@@ -315,7 +334,7 @@ pub fn run(args: UpgradeArgs) -> ExitCode {
         exe: Some(exe.display().to_string()),
         sha256: Some(actual_sha),
         release_url: (!release.html_url.is_empty()).then_some(release.html_url),
-        hint: None,
+        hint: abi_hint.map(ToOwned::to_owned),
     };
     if args.json {
         println!("{}", serde_json::to_string(&report).expect("serialize upgrade report"));
@@ -332,15 +351,40 @@ pub fn run(args: UpgradeArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn current_target_triple() -> Option<&'static str> {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
+fn target_triple(arch: &str, os: &str, gnu: bool) -> Option<&'static str> {
+    match (arch, os) {
         ("aarch64", "macos") => Some("aarch64-apple-darwin"),
         ("x86_64", "macos") => Some("x86_64-apple-darwin"),
+        ("aarch64", "linux") if gnu => Some("aarch64-unknown-linux-gnu"),
+        ("x86_64", "linux") if gnu => Some("x86_64-unknown-linux-gnu"),
         ("aarch64", "linux") => Some("aarch64-unknown-linux-musl"),
         ("x86_64", "linux") => Some("x86_64-unknown-linux-musl"),
         ("x86_64", "windows") => Some("x86_64-pc-windows-msvc"),
         _ => None,
     }
+}
+
+// Preserve the installed ABI. Only an explicit downgrade can target an older
+// musl-only release. Once a GNU asset is listed, a bad or missing checksum for
+// it must fail the upgrade instead of changing binaries.
+fn release_target(
+    preferred: &'static str,
+    assets: &[ReleaseAsset],
+    downgrade: bool,
+) -> &'static str {
+    if !downgrade {
+        return preferred;
+    }
+    let portable = match preferred {
+        "aarch64-unknown-linux-gnu" => "aarch64-unknown-linux-musl",
+        "x86_64-unknown-linux-gnu" => "x86_64-unknown-linux-musl",
+        _ => return preferred,
+    };
+    let contains = |target| {
+        let name = archive_name(target);
+        assets.iter().any(|asset| asset.name == name)
+    };
+    if !contains(preferred) && contains(portable) { portable } else { preferred }
 }
 
 fn archive_name(target: &str) -> String {
@@ -575,7 +619,11 @@ fn extract_from_zip(archive: &[u8], target_name: &str) -> Result<Vec<u8>, String
     Err(format!("entry `{target_name}` not found in zip archive"))
 }
 
-fn install_binary_atomically(dest: &Path, bin_bytes: &[u8]) -> Result<(), String> {
+fn install_binary_atomically(
+    dest: &Path,
+    bin_bytes: &[u8],
+    expected_version: &str,
+) -> Result<(), String> {
     let parent = dest
         .parent()
         .ok_or_else(|| format!("executable has no parent directory: {}", dest.display()))?;
@@ -605,7 +653,14 @@ fn install_binary_atomically(dest: &Path, bin_bytes: &[u8]) -> Result<(), String
     // Smoke-test the downloaded binary before replacing the live executable.
     let check_out = Command::new(&staged).arg("--version").output();
     match check_out {
-        Ok(out) if out.status.success() => {}
+        Ok(out) if out.status.success() => {
+            if String::from_utf8_lossy(&out.stdout).trim() != format!("spock {expected_version}") {
+                let _ = fs::remove_file(&staged);
+                return Err(format!(
+                    "downloaded binary failed version check for {expected_version}"
+                ));
+            }
+        }
         Ok(out) => {
             let _ = fs::remove_file(&staged);
             return Err(format!(
@@ -649,6 +704,43 @@ mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+
+    #[test]
+    fn linux_upgrades_preserve_the_abi_and_only_downgrade_to_an_older_portable_build() {
+        let asset = |target| ReleaseAsset {
+            name: archive_name(target),
+            browser_download_url: String::new(),
+        };
+        for arch in ["x86_64", "aarch64"] {
+            let gnu = target_triple(arch, "linux", true).unwrap();
+            let musl = target_triple(arch, "linux", false).unwrap();
+            assert_eq!(gnu, format!("{arch}-unknown-linux-gnu"));
+            assert_eq!(musl, format!("{arch}-unknown-linux-musl"));
+            let both = [asset(musl), asset(gnu)];
+            for downgrade in [false, true] {
+                assert_eq!(release_target(gnu, &both, downgrade), gnu);
+                assert_eq!(release_target(musl, &both, downgrade), musl);
+            }
+            assert_eq!(release_target(gnu, &[asset(musl)], false), gnu);
+            assert_eq!(release_target(gnu, &[asset(musl)], true), musl);
+            assert_eq!(release_target(musl, &[asset(gnu)], true), musl);
+            assert_eq!(release_target(gnu, &[], true), gnu);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrong_version_does_not_replace_installed_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("spock");
+        fs::write(&dest, "original").unwrap();
+        let app = b"#!/bin/sh\necho spock 0.19.0\n";
+        let err = install_binary_atomically(&dest, app, "0.20.0").unwrap_err();
+        assert!(err.contains("version check"), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        install_binary_atomically(&dest, app, "0.19.0").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), app);
+    }
 
     #[test]
     fn semver_ordering_handles_v_prefix_and_prerelease() {
