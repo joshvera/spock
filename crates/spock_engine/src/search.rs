@@ -1620,7 +1620,12 @@ fn run(
     let arming = arms.is_some();
     // POR preserves unbounded safety & deadlock reachability (TypedTLA/POR.lean),
     // not bounded exploration budgets because delaying an independent action can lengthen paths.
-    let mut compiled = match compile_with_options(
+    let compile = match tier {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Tier::Packed(_) => crate::compile::compile_compact,
+        _ => compile_with_options,
+    };
+    let mut compiled = match compile(
         program,
         initial,
         &fns,

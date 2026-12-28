@@ -143,6 +143,13 @@ snapshot as a fallback.
 
 ### Reusing exact inputs
 
+For compact CPU search, compile a top-level conjunction containing a
+quantifier into ordered checks when the extra entries fit the same
+16-table budget. Each clause retains its invariant name, and the first
+failure or error stops evaluation. A child can reuse a successful clause
+when its own inputs match even if a different clause needs reevaluation.
+Keep disjunctions, implications and quantified bodies intact.
+
 With a declared symmetry that only moves whole slots, the compact queue can
 choose a key using the fixed order of dictionary codes. Every permutation
 uses the same dictionary. The minimum may differ from the ordinary key, but

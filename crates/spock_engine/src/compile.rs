@@ -614,7 +614,7 @@ pub(crate) fn compile(
         heap,
         backend,
         CompileOptions::default(),
-        None,
+        Entries::Regular,
     )
     .map(|(compiled, _)| compiled)
 }
@@ -636,7 +636,7 @@ pub(crate) fn compile_trace_action(
         heap,
         backend,
         CompileOptions::default(),
-        Some(action),
+        Entries::Trace(action),
     )?;
     Ok((compiled, entry.expect("requested an action entry")))
 }
@@ -658,7 +658,7 @@ pub(crate) fn compile_with_extra(
         heap,
         backend,
         CompileOptions::default(),
-        None,
+        Entries::Regular,
     )
     .map(|(compiled, _)| compiled)
 }
@@ -671,8 +671,52 @@ pub(crate) fn compile_with_options(
     backend: Backend,
     opts: CompileOptions,
 ) -> R<Compiled> {
-    compile_with_options_extra(program, initial, live, &[], heap, backend, opts, None)
+    compile_with_options_extra(program, initial, live, &[], heap, backend, opts, Entries::Regular)
         .map(|(compiled, _)| compiled)
+}
+
+enum Entries {
+    Regular,
+    Trace(ActionId),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Compact,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn compile_compact(
+    program: &Program,
+    initial: &[FnId],
+    live: &[(FnId, usize, usize)],
+    heap: &mut Heap,
+    backend: Backend,
+    opts: CompileOptions,
+) -> R<Compiled> {
+    compile_with_options_extra(program, initial, live, &[], heap, backend, opts, Entries::Compact)
+        .map(|(compiled, _)| compiled)
+}
+
+/// Stay within the compact queue's limit on independent input tables.
+pub(crate) const MAX_MEMO_PREDICATES: usize = 16;
+
+/// Keep the left-to-right short circuit of an invariant. Separate entries
+/// let the queue reuse a quantified check when only a sibling's inputs
+/// changed. Never flatten inside a binder, disjunction or implication.
+fn invariant_parts(body: &Expr, spare: usize) -> Vec<&Expr> {
+    let mut parts = Vec::new();
+    let mut left = body;
+    while let ExprKind::Binary(BinOp::And, a, b) = &left.kind {
+        if parts.len() == spare {
+            return vec![body];
+        }
+        parts.push(b.as_ref());
+        left = a;
+    }
+    parts.push(left);
+    if parts.len() < 2 || !parts.iter().any(|p| matches!(p.kind, ExprKind::Quant { .. })) {
+        return vec![body];
+    }
+    parts.reverse();
+    parts
 }
 
 /// The CPU checker observes ordinary invariants first, then any
@@ -696,7 +740,7 @@ fn compile_with_options_extra(
     heap: &mut Heap,
     backend: Backend,
     opts: CompileOptions,
-    trace_action: Option<ActionId>,
+    entries: Entries,
 ) -> R<(Compiled, Option<Param>)> {
     let CompileOptions { rewrites, por, arms, tiered } = opts;
     let model = &program.model;
@@ -737,7 +781,10 @@ fn compile_with_options_extra(
     c.functions()?;
     c.arms = arms.then(HashMap::new);
     let next = c.action_entry(model.next, true)?.entry;
-    let bound = trace_action.map(|id| c.action_entry(id, true)).transpose()?;
+    let bound = match entries {
+        Entries::Trace(id) => Some(c.action_entry(id, true)?),
+        _ => None,
+    };
     // Compile subroutines called from `next` while arm recording is active, then turn it off
     // so invariants/predicates don't register arms.
     c.functions()?;
@@ -753,7 +800,21 @@ fn compile_with_options_extra(
             por_candidates.push(PorCandidate { ample, guard_disabled });
         }
     }
-    let mut checks = |fns: &[FnId], srcs: &[Src]| -> R<Vec<Predicate>> {
+    let mut checks = |fns: &[FnId], srcs: &[Src], split: bool| -> R<Vec<Predicate>> {
+        if split {
+            let mut spare = MAX_MEMO_PREDICATES.saturating_sub(fns.len());
+            let mut out = Vec::new();
+            for &f in fns {
+                let func = &program.fns[f.index()];
+                let parts = invariant_parts(&func.body, spare);
+                spare -= parts.len() - 1;
+                for part in parts {
+                    let (entry, reads) = c.predicate_body(f, srcs, part)?;
+                    out.push(Predicate { name: func.name.clone(), entry, reads });
+                }
+            }
+            return Ok(out);
+        }
         fns.iter()
             .map(|f| {
                 let (entry, reads) = c.predicate(*f, srcs)?;
@@ -761,14 +822,18 @@ fn compile_with_options_extra(
             })
             .collect()
     };
-    let assumptions = checks(&model.assumptions, &[])?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let split = matches!(entries, Entries::Compact) && rewrites;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let split = false;
+    let assumptions = checks(&model.assumptions, &[], false)?;
     let inv_ids = invariant_ids(model);
-    let invariants = checks(&inv_ids, &[Src::Cur])?;
-    let initial = checks(initial, &[Src::Cur])?;
-    let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
-    let constraints = checks(&model.constraints, &[Src::Cur])?;
-    let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next])?;
-    let extra = checks(extra_fns, &[Src::Cur])?;
+    let invariants = checks(&inv_ids, &[Src::Cur], split)?;
+    let initial = checks(initial, &[Src::Cur], false)?;
+    let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next], false)?;
+    let constraints = checks(&model.constraints, &[Src::Cur], false)?;
+    let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next], false)?;
+    let extra = checks(extra_fns, &[Src::Cur], false)?;
     let terminal = model
         .terminal
         .map(|f| {
@@ -1601,6 +1666,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// A predicate's code, and the fields of the state it reads: all of them for one on a
     /// step.
     fn predicate(&mut self, f: FnId, srcs: &[Src]) -> R<(Entry, Fields)> {
+        self.predicate_body(f, srcs, &self.p.fns[f.index()].body)
+    }
+
+    fn predicate_body(&mut self, f: FnId, srcs: &[Src], body: &Expr) -> R<(Entry, Fields)> {
         self.start_unrolling();
         let p = self.p;
         let func = &p.fns[f.index()];
@@ -1613,7 +1682,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             scope.set(LocalId(i as u32), Bind::State(*src));
         }
         self.reads = (srcs == [Src::Cur]).then_some(Fields::NONE);
-        let result = self.expr(&func.body, &mut scope)?;
+        let result = self.expr(body, &mut scope)?;
         self.emit(Inst::Ret);
         self.end_cur_memo(memo)?;
         let reads = self.reads.take().unwrap_or(Fields::ALL);

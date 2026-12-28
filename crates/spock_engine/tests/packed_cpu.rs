@@ -1176,3 +1176,58 @@ model m {
     let run = compare_auto(&load(&error));
     assert!(matches!(run.report.outcome, Outcome::Error { .. }), "{}", run.detail);
 }
+
+#[test]
+fn quantified_conjuncts_preserve_the_first_failure_and_demanded_errors() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let source = r#"
+type Worker;
+struct State { id:Int, values:Map<Worker,Int> }
+impl State {
+    action init()->State { State { id:0, values:{} } }
+    action next(self)->State {
+        if self.id==0 {
+            any i in 1..=300 { Self { ..self, id:i } }
+        } else {
+            any w:Worker {
+                require !self.values.contains_key(w);
+                let v = if self.values.len()==0 { 10 } else { 1 };
+                Self { ..self, values:self.values.update(w,v) }
+            }
+        }
+    }
+    fn valid(self)->Bool { (all w in self.values.keys() { self.values[w] > 0 })
+        && self.values.len()<3
+        && 10 / (3-self.values.len()) > 0 }
+}
+model m {
+    type Worker={a,b,c};
+    init=State::init; next=State::next;
+    invariants=[State::valid]; symmetry=[Worker];
+}
+"#;
+    let fail = compare_auto(&load(source));
+    assert!(fail.detail.contains("block,"), "{}", fail.detail);
+    assert!(matches!(fail.report.outcome, Outcome::InvariantViolated { .. }));
+    let demanded = source.replace("self.values.len()<3", "self.values.len()<=3");
+    let error = compare_auto(&load(&demanded));
+    assert!(matches!(error.report.outcome, Outcome::Error { .. }));
+
+    // Change only id after the prefix. The quantified clause still holds
+    // on the same map, but the next clause must inspect the new id.
+    let disjoint = source
+        .replace("Self { ..self, values:self.values.update(w,v) }", "Self { ..self, id:self.id+1 }")
+        .replace("self.values.len()<3", "self.id<=300");
+    let later = compare_auto(&load(&disjoint));
+    assert!(later.detail.contains("block,"), "{}", later.detail);
+    assert!(matches!(later.report.outcome, Outcome::InvariantViolated { .. }));
+
+    let initial = disjoint.replace("self.id<=300", "self.id>0");
+    let wide = initial.replace("self.id>0", &format!("{}self.id>0", "self.id>=0 && ".repeat(16)));
+    for src in [initial, wide] {
+        let run = compare_auto(&load(&src));
+        assert!(matches!(run.report.outcome, Outcome::InvariantViolated { .. }));
+    }
+}
