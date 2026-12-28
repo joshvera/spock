@@ -11307,19 +11307,30 @@ impl<'a> Emitter<'a> {
                 self.exact_enabled(rest, said, parts, scope, budget)
             }
             ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
-                // What is still to be written must not fall under this binder.
-                let mut free = said.names.clone();
+                // What is written already, and what is still to be, must not fall under this
+                // binder, so a name either of them uses is bound under another.
+                let mut taken = said.names.clone();
                 for e in &rest {
-                    free_idents(e, &mut free);
+                    free_idents(e, &mut taken);
                 }
-                let mut bound = bounds.iter().flat_map(|b| &b.pats).flat_map(BoundPat::names);
-                if bound.any(|name| free.contains(name)) {
-                    return None;
+                let mut renames = HashMap::new();
+                let mut bounds = bounds.clone();
+                for pat in bounds.iter_mut().flat_map(|b| &mut b.pats) {
+                    let names = match pat {
+                        BoundPat::Ident(name) => std::slice::from_mut(name),
+                        BoundPat::Tuple(names) => names.as_mut_slice(),
+                    };
+                    for name in names.iter_mut().filter(|n| taken.contains(*n)) {
+                        let fresh = (2..).map(|k| format!("{name}_{k}"));
+                        let fresh = fresh.into_iter().find(|f| !taken.contains(f))?;
+                        let ident = Expr::new(ExprKind::Ident(fresh.clone()), next.span);
+                        renames.insert(std::mem::replace(name, fresh), ident);
+                    }
                 }
                 let mut inner = scope.clone();
-                let binders = self.emit_binders_into(bounds, scope, &mut inner);
+                let binders = self.emit_binders_into(&bounds, scope, &mut inner);
                 let binders = binders.replace("self.", "st.");
-                rest.push((**body).clone());
+                rest.push(subst_expr(body, &renames));
                 let body = self.exact_enabled(rest, said, parts, &inner, budget)?;
                 Some(format!("(exists {binders} {{ {body} }})"))
             }
