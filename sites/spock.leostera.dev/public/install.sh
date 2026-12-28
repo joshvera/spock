@@ -116,6 +116,10 @@ on_path() {
   done
 }
 
-if ! on_path; then
+# A packaged CLI can take precedence even when the install directory is on PATH.
+selected="$(command -v spock || true)"
+if [ "${SPOCK_CUDA:-0}" = 1 ] && [ -n "$selected" ] && [ ! "$selected" -ef "$dir/spock" ]; then
+  printf 'Your PATH selects %s. To use CUDA, run "%s" with --gpu.\n' "$selected" "$dir/spock" >&2
+elif ! on_path; then
   printf 'Add %s to your PATH to run spock by name.\n' "$dir"
 fi

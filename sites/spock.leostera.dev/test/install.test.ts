@@ -69,6 +69,8 @@ const cudaCases = [
   { name: 'x64', os: 'Linux', arch: 'x86_64', target: 'x86_64-unknown-linux-gnu' },
   { name: 'arm64', os: 'Linux', arch: 'aarch64', target: 'aarch64-unknown-linux-gnu' },
   { name: 'arm64 alias', os: 'Linux', arch: 'arm64', target: 'aarch64-unknown-linux-gnu' },
+  { name: 'another spock takes precedence on PATH', path: 'other' },
+  { name: 'a symlink to the installed binary on PATH', path: 'alias' },
   { name: 'unsupported OS', os: 'Darwin', arch: 'arm64', error: 'requires Linux' },
   { name: 'invalid option', cuda: 'yes', error: 'must be 0 or 1' },
   { name: 'missing GNU archive', omit: true, error: 'x86_64-unknown-linux-gnu' },
@@ -95,6 +97,11 @@ esac
       mkdirSync(dir);
       const installed = join(dir, 'spock');
       writeFileSync(installed, 'previous');
+      const first = join(root, 'other');
+      mkdirSync(first);
+      const selected = join(first, 'spock');
+      if (scenario.path === 'other') writeFileSync(selected, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      if (scenario.path === 'alias') symlinkSync(installed, selected);
       const payload = `#!/bin/sh\n${scenario.payload ?? 'echo spock 0.22.0'}\n`;
       writeFileSync(join(root, 'spock'), payload);
       const target = scenario.omit ? 'x86_64-unknown-linux-musl' : scenario.target ?? 'x86_64-unknown-linux-gnu';
@@ -105,7 +112,7 @@ esac
 
       const result = Bun.spawnSync(['/bin/sh', installer, '0.22.0', dir], {
         env: {
-          HOME: root, TMPDIR: root, PATH: `${root}:/usr/bin:/bin`,
+          HOME: root, TMPDIR: root, PATH: `${first}:${dir}:${root}:/usr/bin:/bin`,
           SPOCK_CUDA: scenario.cuda ?? '1', SPOCK_DOWNLOAD_URL: pathToFileURL(downloads).href,
         },
       });
@@ -116,6 +123,12 @@ esac
       } else {
         expect(result.exitCode).toBe(0);
         expect(readFileSync(installed, 'utf8')).toBe(payload);
+        if (scenario.path === 'other') {
+          expect(result.stderr.toString()).toContain(`PATH selects ${selected}`);
+          expect(result.stderr.toString()).toContain(`"${installed}" with --gpu`);
+        } else {
+          expect(result.stderr.toString()).toBe('');
+        }
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
