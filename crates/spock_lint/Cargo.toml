@@ -1,0 +1,18 @@
+[package]
+name = "spock_lint"
+description = "Static and state-space lints for Spock models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+spock_check = { workspace = true }
+spock_engine = { workspace = true }
+spock_ir = { workspace = true }
+spock_report = { workspace = true }
+spock_syntax = { workspace = true }
+spock_types = { workspace = true }

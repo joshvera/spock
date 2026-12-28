@@ -584,3 +584,302 @@ fn validate_rejects_wrong_shapes() {
     abs.consts[0].locals.push(Local { name: "x".into(), ty: int, span: Span::default() });
     assert!(abs.validate().unwrap_err().message.contains("abstract constant"));
 }
+
+#[test]
+fn guarantees_exists_var_and_forall_var_validation_rules() {
+    use Temporal::*;
+    let mut base = lost_update();
+    let bool_ty = base.intern(Type::Bool);
+    let int_ty = base.intern(Type::Int);
+    let set_bool_ty = base.intern(Type::Set(bool_ty));
+    let state_ty = base.intern(Type::Def(base.state));
+
+    // Add a state predicate `fn(self: State, x: Bool) -> Bool` and a step predicate
+    // `fn(self: State, next: State, x: Bool, x': Bool) -> Bool`.
+    let state_pred = FnId(base.fns.len() as u32);
+    base.fns.push(Function {
+        name: "state_pred".into(),
+        params: 2,
+        locals: vec![
+            Local { name: "self".into(), ty: state_ty, span: Span::default() },
+            Local { name: "x".into(), ty: bool_ty, span: Span::default() },
+        ],
+        ret: bool_ty,
+        body: Expr { kind: ExprKind::Local(LocalId(1)), ty: bool_ty, span: Span::default() },
+        recursive: false,
+        span: Span::default(),
+    });
+    let step_pred = FnId(base.fns.len() as u32);
+    base.fns.push(Function {
+        name: "step_pred".into(),
+        params: 4,
+        locals: vec![
+            Local { name: "self".into(), ty: state_ty, span: Span::default() },
+            Local { name: "next".into(), ty: state_ty, span: Span::default() },
+            Local { name: "x".into(), ty: bool_ty, span: Span::default() },
+            Local { name: "x'".into(), ty: bool_ty, span: Span::default() },
+        ],
+        ret: bool_ty,
+        body: Expr {
+            kind: ExprKind::Binary(
+                spock_ir::BinOp::Eq,
+                Box::new(Expr {
+                    kind: ExprKind::Local(LocalId(2)),
+                    ty: bool_ty,
+                    span: Span::default(),
+                }),
+                Box::new(Expr {
+                    kind: ExprKind::Local(LocalId(3)),
+                    ty: bool_ty,
+                    span: Span::default(),
+                }),
+            ),
+            ty: bool_ty,
+            span: Span::default(),
+        },
+        recursive: false,
+        span: Span::default(),
+    });
+    let view_fn = FnId(base.fns.len() as u32);
+    base.fns.push(Function {
+        name: "view_fn".into(),
+        params: 1,
+        locals: vec![Local { name: "self".into(), ty: state_ty, span: Span::default() }],
+        ret: bool_ty,
+        body: Expr { kind: ExprKind::Bool(true), ty: bool_ty, span: Span::default() },
+        recursive: false,
+        span: Span::default(),
+    });
+
+    let local_expr =
+        |id: LocalId, ty: Ty| Expr { kind: ExprKind::Local(id), ty, span: Span::default() };
+    let make_prog = |locals: Vec<Local>, formula: Temporal| {
+        let mut p = base.clone();
+        p.model.properties =
+            vec![Property { name: "p".into(), locals, formula, span: Span::default() }];
+        p
+    };
+    let two_bools = || {
+        vec![
+            Local { name: "x".into(), ty: bool_ty, span: Span::default() },
+            Local { name: "x'".into(), ty: bool_ty, span: Span::default() },
+        ]
+    };
+
+    // Valid Guarantees.
+    let valid_guarantees = Guarantees(
+        Box::new(And(vec![State(FnId(0), vec![]), Always(Box::new(Step(MOVES, vec![])))])),
+        Box::new(Always(Box::new(State(FnId(0), vec![])))),
+    );
+    assert_eq!(make_prog(vec![], valid_guarantees.clone()).validate(), Ok(()));
+
+    // Guarantees resets `timed = false` even inside `Always`.
+    let untimed_in_guarantees = Always(Box::new(Guarantees(
+        Box::new(Step(MOVES, vec![])),
+        Box::new(State(FnId(0), vec![])),
+    )));
+    assert!(
+        make_prog(vec![], untimed_in_guarantees)
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("needs `always` or `eventually`")
+    );
+
+    // Valid ExistsVar and ForallVar using `pre` in State and both `pre`/`post` in Always(Step).
+    let valid_body = || {
+        And(vec![
+            State(state_pred, vec![local_expr(LocalId(0), bool_ty)]),
+            Always(Box::new(Step(
+                step_pred,
+                vec![local_expr(LocalId(0), bool_ty), local_expr(LocalId(1), bool_ty)],
+            ))),
+        ])
+    };
+    let valid_exists = ExistsVar {
+        pre: LocalId(0),
+        post: LocalId(1),
+        domain: Domain::Type(bool_ty),
+        body: Box::new(valid_body()),
+    };
+    let valid_forall = ForallVar {
+        pre: LocalId(0),
+        post: LocalId(1),
+        domain: Domain::Type(bool_ty),
+        body: Box::new(valid_body()),
+    };
+    assert_eq!(make_prog(two_bools(), valid_exists.clone()).validate(), Ok(()));
+    assert_eq!(make_prog(two_bools(), valid_forall.clone()).validate(), Ok(()));
+
+    // pre == post is rejected.
+    let same_pre_post = ExistsVar {
+        pre: LocalId(0),
+        post: LocalId(0),
+        domain: Domain::Type(bool_ty),
+        body: Box::new(State(FnId(0), vec![])),
+    };
+    assert!(
+        make_prog(two_bools(), same_pre_post).validate().unwrap_err().message.contains("distinct")
+    );
+
+    // Type mismatch between pre and post is rejected.
+    let mismatch = vec![
+        Local { name: "x".into(), ty: bool_ty, span: Span::default() },
+        Local { name: "x'".into(), ty: int_ty, span: Span::default() },
+    ];
+    assert!(
+        make_prog(mismatch, valid_exists.clone())
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("same type")
+    );
+
+    // Infinite domain is rejected.
+    let inf_domain = ExistsVar {
+        pre: LocalId(0),
+        post: LocalId(1),
+        domain: Domain::Type(int_ty),
+        body: Box::new(State(FnId(0), vec![])),
+    };
+    let two_ints = vec![
+        Local { name: "x".into(), ty: int_ty, span: Span::default() },
+        Local { name: "x'".into(), ty: int_ty, span: Span::default() },
+    ];
+    assert!(
+        make_prog(two_ints, inf_domain).validate().unwrap_err().message.contains("infinitely many")
+    );
+
+    // `post` in Temporal::State is rejected.
+    let post_in_state = ExistsVar {
+        pre: LocalId(0),
+        post: LocalId(1),
+        domain: Domain::Type(bool_ty),
+        body: Box::new(State(state_pred, vec![local_expr(LocalId(1), bool_ty)])),
+    };
+    assert!(
+        make_prog(two_bools(), post_in_state)
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("step predicate")
+    );
+
+    // `post` in a nested rigid quantifier's Domain::Set is rejected.
+    let post_in_domain = ExistsVar {
+        pre: LocalId(0),
+        post: LocalId(1),
+        domain: Domain::Type(bool_ty),
+        body: Box::new(All(
+            LocalId(2),
+            Domain::Set(Expr {
+                kind: ExprKind::Set(vec![local_expr(LocalId(1), bool_ty)]),
+                ty: set_bool_ty,
+                span: Span::default(),
+            }),
+            Box::new(State(FnId(0), vec![])),
+        )),
+    };
+    let mut three_bools = two_bools();
+    three_bools.push(Local { name: "y".into(), ty: bool_ty, span: Span::default() });
+    assert!(
+        make_prog(three_bools.clone(), post_in_domain)
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("cannot depend on a temporal variable")
+    );
+
+    // `pre` in a nested temporal quantifier's Domain::Set is rejected.
+    let pre_in_nested_domain = ExistsVar {
+        pre: LocalId(0),
+        post: LocalId(1),
+        domain: Domain::Type(bool_ty),
+        body: Box::new(ExistsVar {
+            pre: LocalId(2),
+            post: LocalId(3),
+            domain: Domain::Set(Expr {
+                kind: ExprKind::Set(vec![local_expr(LocalId(0), bool_ty)]),
+                ty: set_bool_ty,
+                span: Span::default(),
+            }),
+            body: Box::new(State(FnId(0), vec![])),
+        }),
+    };
+    let mut four_bools = three_bools;
+    four_bools.push(Local { name: "y'".into(), ty: bool_ty, span: Span::default() });
+    assert!(
+        make_prog(four_bools, pre_in_nested_domain)
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("must be constant")
+    );
+
+    // Shadowing an already-in-scope local in ExistsVar is rejected.
+    let shadow = ExistsVar {
+        pre: LocalId(0),
+        post: LocalId(1),
+        domain: Domain::Type(bool_ty),
+        body: Box::new(ExistsVar {
+            pre: LocalId(0),
+            post: LocalId(1),
+            domain: Domain::Type(bool_ty),
+            body: Box::new(State(FnId(0), vec![])),
+        }),
+    };
+    assert!(make_prog(two_bools(), shadow).validate().unwrap_err().message.contains("shadows"));
+
+    // Untimed Step inside ExistsVar is rejected.
+    let untimed_step = ExistsVar {
+        pre: LocalId(0),
+        post: LocalId(1),
+        domain: Domain::Type(bool_ty),
+        body: Box::new(Step(
+            step_pred,
+            vec![local_expr(LocalId(0), bool_ty), local_expr(LocalId(1), bool_ty)],
+        )),
+    };
+    assert!(
+        make_prog(two_bools(), untimed_step)
+            .validate()
+            .unwrap_err()
+            .message
+            .contains("needs `always` or `eventually`")
+    );
+
+    // Branch/Past/Probability rejected inside Guarantees/ExistsVar.
+    let branch_in_g = Guarantees(
+        Box::new(Branch(Box::new(BranchFormula::State(FnId(0))))),
+        Box::new(State(FnId(0), vec![])),
+    );
+    assert!(make_prog(vec![], branch_in_g).validate().is_err());
+
+    let past_in_e = ExistsVar {
+        pre: LocalId(0),
+        post: LocalId(1),
+        domain: Domain::Type(bool_ty),
+        body: Box::new(Always(Box::new(Past(Box::new(PastFormula::State(FnId(0))))))),
+    };
+    assert!(make_prog(two_bools(), past_in_e).validate().is_err());
+
+    // Symmetry and view are refused on models with Guarantees/ExistsVar/ForallVar.
+    for (locals, formula) in
+        [(vec![], valid_guarantees), (two_bools(), valid_exists), (two_bools(), valid_forall)]
+    {
+        let mut with_sym = make_prog(locals.clone(), formula.clone());
+        with_sym.model.symmetry.push(PROC);
+        assert!(with_sym.validate().unwrap_err().message.contains("symmetry"));
+
+        let mut with_view = make_prog(locals, formula);
+        with_view.model.view = Some(view_fn);
+        assert!(with_view.validate().unwrap_err().message.contains("state views"));
+    }
+
+    // Deep nesting is rejected cleanly and dropped without overflowing stack.
+    let mut deep = State(FnId(0), vec![]);
+    for _ in 0..200 {
+        deep = Guarantees(Box::new(State(FnId(0), vec![])), Box::new(deep));
+    }
+    assert!(make_prog(vec![], deep).validate().unwrap_err().message.contains("nested too deeply"));
+}

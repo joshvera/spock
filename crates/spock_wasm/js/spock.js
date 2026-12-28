@@ -11,10 +11,14 @@
 // it is.
 import init, {
   __wbg_reset_state as reset,
+  TraceSession as RawTraceSession,
   check as checkText,
   format as formatText,
   initSync,
+  lint as lintText,
+  prove as proveText,
   trace as traceText,
+  validate as validateText,
 } from "./spock_wasm.js";
 
 export { init as default, initSync };
@@ -24,9 +28,15 @@ export { init as default, initSync };
  * `spock check --json` prints. `options`: `path`, the spec's path in the report
  * (`spec.spock` unless given), `model`, which a spec with one model needn't name,
  * `maxDistinct`, and `text`, to add what `spock check` prints to the report as its `text`.
+ * Use `{ symbolic: true, depth: 10 }` for bounded SMT checking instead of state exploration.
  */
 export function check(source, options = {}) {
   return JSON.parse(guarded(() => checkText(source, JSON.stringify(options))));
+}
+
+/** Proves inductive safety properties with the built-in solver, as `spock prove --json`. */
+export function prove(source, options = {}) {
+  return JSON.parse(guarded(() => proveText(source, JSON.stringify(options))));
 }
 
 /**
@@ -41,6 +51,68 @@ export function trace(source, trace, options = {}) {
 /** Format a complete file as `spock fmt` does; invalid syntax throws a SpockError. */
 export function format(source) {
   return guarded(() => formatText(source));
+}
+
+/** Parse and type-check `source` without exploring states; returns diagnostics and model names. */
+export function validate(source, options = {}) {
+  return JSON.parse(guarded(() => validateText(source, JSON.stringify(options))));
+}
+
+/** Run `spock lint` on a model of `source` (static or bounded state-space lints). */
+export function lint(source, options = {}) {
+  return JSON.parse(guarded(() => lintText(source, JSON.stringify(options))));
+}
+
+/**
+ * Incremental trace-checking session for Durable Objects and long-lived workers (RFD0008, RFD0011).
+ * Keeps the compiled model warm across `push` calls and supports `frontier()` / `TraceSession.reopen()`
+ * so a Durable Object can survive isolate eviction in O(|frontier|) space and time.
+ */
+export class TraceSession {
+  #inner;
+
+  constructor(inner) {
+    this.#inner = inner;
+  }
+
+  static open(source, options = {}) {
+    const inner = guarded(() => RawTraceSession.open(source, JSON.stringify(options)));
+    return new TraceSession(inner);
+  }
+
+  static reopen(source, snapshot, options = {}) {
+    const snapText = typeof snapshot === "string" ? snapshot : JSON.stringify(snapshot);
+    const inner = guarded(() => RawTraceSession.reopen(source, snapText, JSON.stringify(options)));
+    return new TraceSession(inner);
+  }
+
+  push(event) {
+    const line = typeof event === "string" ? event : JSON.stringify(event);
+    return JSON.parse(guarded(() => this.#inner.push(line)));
+  }
+
+  behavior() {
+    return JSON.parse(guarded(() => this.#inner.behavior()));
+  }
+
+  frontier() {
+    return JSON.parse(guarded(() => this.#inner.frontier()));
+  }
+
+  matched() {
+    return guarded(() => this.#inner.matched());
+  }
+
+  reset() {
+    return guarded(() => this.#inner.reset());
+  }
+
+  free() {
+    if (this.#inner) {
+      this.#inner.free();
+      this.#inner = null;
+    }
+  }
 }
 
 /** Whether the instance is one a call didn't return from: making a new one failed. */

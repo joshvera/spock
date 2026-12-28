@@ -34,7 +34,7 @@ fn check(program: &Program) -> Report {
         workers,
         progress: false,
         max_distinct: Some(10_000),
-        expected_distinct: None,
+        ..Options::default()
     };
     let reports: Vec<Report> = [Backend::MachineCode, Backend::Vm]
         .into_iter()

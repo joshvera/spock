@@ -265,3 +265,260 @@ fn a_range_goes_over_large_integers_as_over_small_ones() {
         assert_eq!(counts(&report), (2, 2), "{lo}..={hi}");
     }
 }
+
+#[test]
+fn a_fused_domain_reaches_the_same_first_error_as_the_set() {
+    let run = |holds: &str| -> Report {
+        let source = format!(
+            "struct State {{ done: Bool }}
+            fn g(i: Int) -> Int {{ 3 - i }}
+            impl State {{
+                action init() -> State {{ State {{ done: false }} }}
+                action next(self) -> State {{ require !self.done; State {{ done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || {holds} }}
+            }}
+            model m {{
+                init = State::init; next = State::next; invariants = [State::holds];
+                deadlock = false;
+            }}"
+        );
+        check_both(&load(&source, "m"))
+    };
+
+    // {g(x) for x in 1..=3 if self.done} = {0, 1, 2}. At y = 0, body returns false before
+    // reaching y = 2 where 10 / (y - 2) would divide by zero.
+    let report = run(
+        "!(all y in {g(x) for x in 1..=3 if self.done} { if y == 0 { false } else { 10 / (y - 2) != 77 } })",
+    );
+    assert_eq!(counts(&report), (2, 2));
+
+    // Mirror: at y = 0, body divides by zero before reaching y = 2 where it would return false.
+    let report = run(
+        "!(all y in {g(x) for x in 1..=3 if self.done} { if y == 2 { false } else { 10 / y != 77 } })",
+    );
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+}
+
+#[test]
+fn an_error_in_a_later_element_isnt_skipped() {
+    let run = |holds: &str| -> Report {
+        let source = format!(
+            "struct State {{ done: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ done: false }} }}
+                action next(self) -> State {{ require !self.done; State {{ done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || {holds} }}
+            }}
+            model m {{
+                init = State::init; next = State::next; invariants = [State::holds];
+                deadlock = false;
+            }}"
+        );
+        check_both(&load(&source, "m"))
+    };
+
+    // Filter error at x = 2 must not be skipped when `all` exits early at x = 1.
+    let report = run(
+        "!(all y in {x for x in 1..=3 if self.done && (x == 1 || 10 / (x - 2) != 0)} { false })",
+    );
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+
+    // Value error at x = 2 must not be skipped when `all` exits early at x = 1.
+    let report = run(
+        "!(all y in {if x == 1 { 1 } else { 10 / (x - 2) } for x in 1..=3 if self.done} { false })",
+    );
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+
+    // Membership in a SetOf must not skip a filter or value error on a later element.
+    let report = run("1 in {x for x in 1..=3 if self.done && (x == 1 || 10 / (x - 2) != 0)}");
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+
+    let report = run("1 in {if x == 1 { 1 } else { 10 / (x - 2) } for x in 1..=3 if self.done}");
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+}
+
+#[test]
+fn cartesian_membership_doesnt_skip_a_later_domain_error() {
+    let source = "struct State { done: Bool, n: Int }
+        impl State {
+            action init() -> State { State { done: false, n: 1 } }
+            action next(self) -> State { require !self.done; State { done: true, n: 0 } }
+            fn holds(self) -> Bool {
+                !self.done || (9, 0) in {(a, b) for a in 1..=2, b in {10 / self.n}}
+            }
+        }
+        model m {
+            init = State::init; next = State::next; invariants = [State::holds];
+            deadlock = false;
+        }";
+    let report = check_both(&load(source, "m"));
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+}
+
+#[test]
+fn all_over_a_sequences_elements_sees_every_element() {
+    let run = |seq: &str, holds: &str| -> Report {
+        let source = format!(
+            "struct State {{ s: Seq<Int>, done: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ s: {seq}, done: false }} }}
+                action next(self) -> State {{ require !self.done; Self {{ ..self, done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || ({holds}) }}
+            }}
+            model m {{
+                init = State::init; next = State::next; invariants = [State::holds];
+                deadlock = false;
+            }}"
+        );
+        check_both(&load(&source, "m"))
+    };
+
+    // Empty sequence: `all` holds vacuously, `exists` and `in` are false.
+    assert_eq!(counts(&run("[]", "all x in self.s.elements() { x > 0 }")), (2, 2));
+    assert_eq!(counts(&run("[]", "!(exists x in self.s.elements() { true })")), (2, 2));
+    assert_eq!(counts(&run("[]", "!(1 in self.s.elements())")), (2, 2));
+
+    // Unsorted sequence with duplicates: every element, including the last, is visited.
+    assert_eq!(
+        counts(&run("[3, 1, 3, 2, 1]", "all x in self.s.elements() { x >= 1 && x <= 3 }")),
+        (2, 2)
+    );
+    assert_eq!(counts(&run("[3, 1, 3, 2, 4]", "exists x in self.s.elements() { x == 4 }")), (2, 2));
+    assert_eq!(counts(&run("[3, 1, 3, 2, 4]", "4 in self.s.elements()")), (2, 2));
+    assert_eq!(counts(&run("[3, 1, 3, 2, 4]", "!(5 in self.s.elements())")), (2, 2));
+
+    // Negative control: a bad element at the very end of the sequence must fail the invariant.
+    let report = run("[1, 2, 2, 1, 9]", "all x in self.s.elements() { x <= 5 }");
+    let Outcome::InvariantViolated { name, trace } = &report.outcome else {
+        panic!("expected invariant violation, got {:?}", report.outcome);
+    };
+    assert_eq!((name.as_str(), trace.len()), ("State::holds", 2));
+}
+
+#[test]
+fn a_body_that_can_fail_keeps_the_sets_order() {
+    let run = |holds: &str| -> Report {
+        let source = format!(
+            "struct State {{ s: Seq<Int>, done: Bool }}
+            impl State {{
+                action init() -> State {{ State {{ s: [2, 0], done: false }} }}
+                action next(self) -> State {{ require !self.done; Self {{ ..self, done: true }} }}
+                fn holds(self) -> Bool {{ !self.done || ({holds}) }}
+            }}
+            model m {{
+                init = State::init; next = State::next; invariants = [State::holds];
+                deadlock = false;
+            }}"
+        );
+        check_both(&load(&source, "m"))
+    };
+
+    // `[2, 0].elements()` is `{0, 2}`. In set order, y = 0 returns false before reaching y = 2
+    // where `10 / (y - 2)` would divide by zero.
+    let report =
+        run("!(all y in self.s.elements() { if y == 0 { false } else { 10 / (y - 2) != 77 } })");
+    assert_eq!(counts(&report), (2, 2));
+
+    // Mirror: in set order, y = 0 divides by zero before reaching y = 2 where it returns false.
+    let report = run("!(all y in self.s.elements() { if y == 2 { false } else { 10 / y != 77 } })");
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+
+    // Multi-binder with fallible later domain: `{0, 2}` hits `10 / 0` at y = 0 before y = 2
+    // could exit early.
+    let report = run("!(all y in self.s.elements(), z in {10 / y} { y != 2 })");
+    assert_eq!(error(&report), "evaluating State::holds: division by zero");
+}
+
+/// Whether `holds` does, in the state after the first step, where `z` is 0 and `m` maps 0 to 10 and 1 to 11.
+fn holds(holds: &str) -> Outcome {
+    let source = format!(
+        "fn sum(s: Set<Int>, z: Int) -> Int {{
+            if s.is_empty() {{ 0 }} else {{
+                let x = choose x in s {{ true }};
+                (x + z) + sum(s - {{x}}, z)
+            }}
+        }}
+        struct State {{ z: Int, m: Map<Int, Int>, done: Bool }}
+        impl State {{
+            action init() -> State {{ State {{ z: 0, m: {{0 -> 10, 1 -> 11}}, done: false }} }}
+            action next(self) -> State {{ Self {{ ..self, done: true }} }}
+            fn holds(self) -> Bool {{ !self.done || ({holds}) }}
+        }}
+        model m {{ init = State::init; next = State::next; invariants = [State::holds]; }}"
+    );
+    check_both(&load(&source, "m")).outcome
+}
+
+#[test]
+fn an_unrolled_domain_gives_the_loops_answer() {
+    // A loop over at most 16 constants is compiled once for each, and one over 17 is a loop.
+    // `self.z` is 0, and keeps the loops from being worked out when compiling.
+    for n in [0i64, 1, 16, 17] {
+        let sum = n * (n - 1) / 2;
+        let last = n - 1;
+        for domain in [format!("0..{n}"), format!("0..={last}"), format!("{{ k for k in 0..{n} }}")]
+        {
+            for check in [
+                format!("all x in {domain} {{ x + self.z < {n} }}"),
+                format!("(all x in {domain} {{ x + self.z < {last} }}) == ({n} == 0)"),
+                format!("(exists x in {domain} {{ x + self.z == {last} }}) == ({n} > 0)"),
+                format!("!(exists x in {domain} {{ x + self.z == {n} }})"),
+                format!("{{ x + self.z for x in {domain} }} == 0..{n}"),
+                format!(
+                    "{{ x for x in {domain} if x + self.z > 0 }}.len() == (if {n} > 0 {{ {last} }} else {{ 0 }})"
+                ),
+                format!(
+                    "{{ x -> x + self.z for x in {domain} }} == {{ x -> x for x in {domain} }}"
+                ),
+                format!("{{ x -> x + self.z for x in {domain} }}.len() == {n}"),
+                format!("{n} == 0 || {{ x + self.z for x in {domain} }}.max() == {last}"),
+                format!("sum({domain}, self.z) == {sum}"),
+                format!("all x in {domain}, y in {domain} {{ x + y + self.z <= 2 * {n} }}"),
+            ] {
+                assert_eq!(holds(&check), Outcome::Ok, "{check}");
+            }
+        }
+    }
+    // A set has each element once, however often it is given.
+    assert_eq!(holds("sum({ x % 2 for x in 0..9 }, self.z) == 1"), Outcome::Ok);
+}
+
+#[test]
+fn an_unrolled_loop_stops_at_the_same_first_error() {
+    let error = |check: &str| match holds(check) {
+        Outcome::Error { message, .. } => message,
+        outcome => panic!("{check}: not an error: {outcome:?}"),
+    };
+    let (zero, empty) = (
+        "evaluating State::holds: division by zero",
+        "evaluating State::holds: min of an empty set",
+    );
+    // 2 divides by zero and 3 has no least element: whichever comes first in the set's order.
+    let body = "if x == 2 { 1 / self.z == 0 }
+        else if x == 3 { { y for y in 0..self.z }.min() == 0 }";
+    assert_eq!(error(&format!("all x in {{3, 2, 1}} {{ {body} else {{ true }} }}")), zero);
+    assert_eq!(error(&format!("exists x in {{3, 1}} {{ {body} else {{ false }} }}")), empty);
+    assert_eq!(
+        error(&format!("{{ {body} else {{ true }} for x in {{4, 3, 2}} }}.len() > 0")),
+        zero
+    );
+    assert_eq!(
+        error(&format!("{{ x -> {body} else {{ true }} for x in {{4, 3}} }}.len() > 0")),
+        empty
+    );
+    // Elements after the one that decides it aren't looked at.
+    assert_eq!(
+        holds(&format!("!(all x in {{1, 2, 3}} {{ {body} else {{ false }} }})")),
+        Outcome::Ok
+    );
+    assert_eq!(
+        holds(&format!("exists x in {{1, 2, 3}} {{ {body} else {{ true }} }}")),
+        Outcome::Ok
+    );
+    // A map lacks a key for one element only.
+    assert_eq!(holds("exists k in {0, 1, 2} { self.m[k] == 11 }"), Outcome::Ok);
+    assert_eq!(
+        error("all k in {0, 1, 2} { self.m[k] >= 10 }"),
+        "evaluating State::holds: the key isn't in the map"
+    );
+}

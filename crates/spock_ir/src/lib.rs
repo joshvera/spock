@@ -26,8 +26,12 @@ use serde::{Deserialize, Serialize};
 
 pub mod bitvec;
 mod branching;
+pub mod coi;
+pub mod float;
 mod past;
 mod probability;
+pub mod rational;
+pub mod sroa;
 mod trace;
 mod validate;
 mod value;
@@ -35,9 +39,38 @@ mod value;
 pub use branching::{BranchFormula, BranchOp};
 pub use past::PastFormula;
 pub use probability::ProbabilityOp;
+pub use rational::Rational;
 pub use trace::{Edge, Event, Log, LogProbe, Logs, Order, Place, Seen, Trace};
 pub use validate::Invalid;
 pub use value::{Value, abstract_atom, positional};
+
+/// How a trait method takes its `self` receiver.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SelfMode {
+    /// `&self`: read-only borrow; cannot mutate the linear trait handle.
+    Borrow,
+    /// `self`: linear move; consumes the old handle and returns a new one.
+    Move,
+}
+
+/// Metadata for one concrete trait binding (`any Trait` bound to `impl_type`) in this model.
+///
+/// Populated by `spock_types` when lowering trait-using models so backends can exploit static
+/// opacity, linearity, and disjointness without altering IR expression or step semantics.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraitMeta {
+    pub name: String,
+    pub impl_type: TypeId,
+    /// Action methods of the trait bound to `impl_type`, with their receiver linearity mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<(ActionId, SelfMode)>,
+    /// Action-callable pure methods (`fn`) of the trait.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fns: Vec<FnId>,
+    /// Invariant/property-only methods (`spec fn`) of the trait.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spec_fns: Vec<FnId>,
+}
 
 /// A model and everything it uses, closed over: no free names, no unbound constants.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -58,6 +91,15 @@ pub struct Program {
     /// the state holds has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived: Option<Derived>,
+    /// Concrete trait bindings active in this model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traits: Vec<TraitMeta>,
+    /// `(state_field_index, trait_index)` for each linear opaque `any Trait` field on `State`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opaque_fields: Vec<(u32, u32)>,
+    /// Actions statically proved total (cannot yield zero successors on any path).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub total_actions: Vec<ActionId>,
 }
 
 /// Derived fields (F0012): `name: T = value` in a struct is a function of the struct, never
@@ -181,6 +223,14 @@ pub enum Type {
     Tuple(Vec<Ty>),
     /// A nominal machine integer, distinct even from an Int or a range with the same bounds.
     BitVec(bitvec::BitVecType),
+    /// A sized floating-point scalar (`f8`, `f16`, `f32`, `f64`).
+    Float(float::FloatType),
+    /// An exact `gcd`-normalized rational number (`p / q`, `q > 0`).
+    Rational,
+    /// A Unicode scalar value (`'a'`, `'🖖'`).
+    Char,
+    /// A valid UTF-8 string (`"hello 🖖"`).
+    String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -209,6 +259,13 @@ pub struct Field {
     pub name: String,
     pub ty: Ty,
     pub span: Span,
+}
+
+impl Field {
+    /// Returns `true` if this is a `#field` ghost field.
+    pub fn is_ghost(&self) -> bool {
+        self.name.starts_with('#')
+    }
 }
 
 /// A constructor of a variant. Its payload is its fields, in order. A positional payload
@@ -350,11 +407,17 @@ impl Domain {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: Ty,
     pub span: Span,
+}
+
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        clone_expr_iter(self)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -454,6 +517,14 @@ pub enum ExprKind {
     Enabled(ActionId, Vec<Expr>),
     /// A checked literal including its signedness and width, with all 64 bits intact.
     BitVec(bitvec::BitVec),
+    /// A sized floating-point literal with canonical bits.
+    Float(float::FloatVal),
+    /// An exact canonical rational literal.
+    Rational(rational::Rational),
+    /// A Unicode scalar literal (`'a'`, `'🖖'`).
+    Char(char),
+    /// A UTF-8 string literal (`"hello"`).
+    Str(String),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -547,6 +618,78 @@ pub enum Builtin {
     /// recursion too deep, is still an error. No spec writes it: `--cover` wraps each goal in
     /// it, so a goal undefined in a state is not met there and the search goes on.
     Defined,
+    /// Sized IEEE 754 / OCP FP8 floating-point operations.
+    Float(float::FloatOp),
+    /// Exact rational arithmetic and conversion operations.
+    Rational(RationalOp),
+    /// Unicode character and UTF-8 string operations.
+    Text(TextOp),
+}
+
+/// Operations on exact [`Type::Rational`] values.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RationalOp {
+    New,
+    FromInt,
+    Num,
+    Den,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+    Abs,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    IsInt,
+}
+
+/// Operations on Unicode [`Type::Char`] and UTF-8 [`Type::String`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextOp {
+    /// `Char -> Int` (Unicode scalar codepoint `0..=0x10FFFF`).
+    CharCode,
+    /// `Int -> Option<Char>` (`Some(c)` for valid Unicode scalars, `None` otherwise).
+    CharFromCode,
+    /// `Char -> Int` (UTF-8 encoded length in bytes, `1..=4`).
+    CharLenUtf8,
+    /// `Char -> Bool`.
+    CharIsAscii,
+    /// `Char -> String`.
+    CharToString,
+    /// `String -> Int` (Unicode scalar count).
+    StrLen,
+    /// `String -> Int` (UTF-8 byte length).
+    StrByteLen,
+    /// `(String, String) -> String`.
+    StrConcat,
+    /// `(String, Int) -> Char` (0-indexed Unicode scalar access).
+    StrIndex,
+    /// `(String, Int, Int) -> String` (`[lo, hi)` Unicode scalar slice).
+    StrSlice,
+    /// `String -> Seq<Char>` (Unicode scalar values).
+    StrChars,
+    /// `String -> Seq<u8>` (UTF-8 bytes).
+    StrBytes,
+    /// `Seq<Char> -> String`.
+    StrFromChars,
+    /// `(String, String) -> Bool`.
+    StrContains,
+    /// `(String, String) -> Bool`.
+    StrStartsWith,
+    /// `(String, String) -> Bool`.
+    StrEndsWith,
+    /// `(Char, Char) -> Bool` or `(String, String) -> Bool`.
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -558,10 +701,16 @@ pub enum Pattern {
     Atom(TypeId, u32),
     /// A constructor and patterns for its payload, in order.
     Ctor(TypeId, u32, Vec<Pattern>),
+    /// A struct pattern: `State { a, b: p, .. }`, fields in declaration order.
+    Struct(TypeId, Vec<Pattern>),
     Tuple(Vec<Pattern>),
     /// Alternatives, which bind the same locals.
     Or(Vec<Pattern>),
     BitVec(bitvec::BitVec),
+    Float(float::FloatVal),
+    Rational(rational::Rational),
+    Char(char),
+    Str(String),
 }
 
 /// What a model checks. The functions it names have these shapes, which
@@ -701,15 +850,17 @@ impl Model {
     }
 }
 
-/// A temporal property: `always(..)`, `eventually(..)` and `leads_to(..)` of state and step
-/// predicates, which must hold on every behavior that satisfies the model's fairness. A step
-/// predicate has `always`, `eventually` or `leads_to` around it, through any `!`, `&&`, `||`,
-/// `==>` and quantifiers: it is TLA+'s `[A]_state` under `always` and `<<A>>_state` under
-/// `eventually`, as the nearest one says once negations are pushed to the predicates.
+/// A temporal property: `always(..)`, `eventually(..)`, `leads_to(..)`, `guarantees(..)`,
+/// `exists_var`, and `forall_var` of state and step predicates, which must hold on every behavior
+/// that satisfies the model's fairness. A step predicate has `always`, `eventually` or `leads_to`
+/// around it, through any `!`, `&&`, `||`, `==>` and quantifiers: it is TLA+'s `[A]_state` under
+/// `always` and `<<A>>_state` under `eventually`, as the nearest one says once negations are
+/// pushed to the predicates.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Property {
     pub name: String,
-    /// The binders of [`Temporal::All`] and [`Temporal::Any`].
+    /// The binders of [`Temporal::All`], [`Temporal::Any`], [`Temporal::ExistsVar`], and
+    /// [`Temporal::ForallVar`].
     pub locals: Vec<Local>,
     pub formula: Temporal,
     pub span: Span,
@@ -730,9 +881,28 @@ pub enum Temporal {
     Eventually(Box<Temporal>),
     /// `leads_to(p, q)`: TLA+'s `p ~> q`.
     LeadsTo(Box<Temporal>, Box<Temporal>),
+    /// Abadi–Lamport while-plus `F -+-> G`: `rhs` holds at least one step longer than
+    /// `lhs` along every finite prefix.
+    Guarantees(Box<Temporal>, Box<Temporal>),
     /// For every element of a constant domain.
     All(LocalId, Domain, Box<Temporal>),
     Any(LocalId, Domain, Box<Temporal>),
+    /// TLA+ `\EE x : T . F` (stuttering-closed behavioral existential).
+    /// `pre` holds `x` at the current state; `post` holds `x'` at the next state
+    /// (permitted only inside `Temporal::Step` arguments).
+    ExistsVar {
+        pre: LocalId,
+        post: LocalId,
+        domain: Domain,
+        body: Box<Temporal>,
+    },
+    /// TLA+ `\AA x : T . F` (stuttering-closed behavioral universal).
+    ForallVar {
+        pre: LocalId,
+        post: LocalId,
+        domain: Domain,
+        body: Box<Temporal>,
+    },
     /// A state formula of branching time, checked at every initial state. Only at the root:
     /// its path quantifiers do not range over the enclosing path of an LTL formula.
     Branch(Box<BranchFormula>),
@@ -790,7 +960,7 @@ impl Step {
                 Step::Stop | Step::Any(_) => {}
                 Step::Let { value, .. } => value.visit(expr),
                 Step::OneOf { domain, .. } | Step::Random { domain, .. } => {
-                    if let Domain::Set(set) = domain {
+                    if let Domain::Set(set) | Domain::Seq(set) = domain {
                         set.visit(expr);
                     }
                     if let Step::Random { outcome, .. } = step {
@@ -833,6 +1003,10 @@ impl Expr {
             ExprKind::Bool(_)
             | ExprKind::Int(_)
             | ExprKind::BitVec(_)
+            | ExprKind::Float(_)
+            | ExprKind::Rational(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
             | ExprKind::Atom(..)
             | ExprKind::Const(_)
             | ExprKind::Local(_) => {}
@@ -946,6 +1120,143 @@ impl Program {
         }
     }
 
+    /// Whether `action` is statically certified total (cannot yield zero successors).
+    pub fn is_total_action(&self, action: ActionId) -> bool {
+        self.total_actions.contains(&action)
+    }
+
+    /// Returns the index into [`Program::traits`] if `state_field` is a linear opaque `any Trait`
+    /// field on `State`.
+    pub fn opaque_field_trait(&self, state_field: u32) -> Option<usize> {
+        self.opaque_fields.iter().find_map(|&(f, t)| (f == state_field).then_some(t as usize))
+    }
+
+    /// Returns `(trait_index, SelfMode)` if `action` is a concrete trait action method.
+    pub fn trait_action_info(&self, action: ActionId) -> Option<(usize, SelfMode)> {
+        for (ti, tr) in self.traits.iter().enumerate() {
+            if let Some(&(_, mode)) = tr.actions.iter().find(|&&(a, _)| a == action) {
+                return Some((ti, mode));
+            }
+        }
+        None
+    }
+
+    /// Whether `step` is guaranteed to yield at least one successor (cannot hit `Stop`, an
+    /// empty `Any`, an empty `OneOf`/`Random` domain, or a potentially-stopping action).
+    pub fn step_is_total(&self, step: &Step) -> bool {
+        match step {
+            Step::Yield(_) => true,
+            Step::Stop => false,
+            Step::Let { then, .. } => self.step_is_total(then),
+            Step::OneOf { domain, then, .. } => {
+                self.domain_always_nonempty(domain) && self.step_is_total(then)
+            }
+            Step::Random { domain, .. } => self.domain_always_nonempty(domain),
+            Step::Any(branches) => {
+                !branches.is_empty() && branches.iter().any(|b| self.step_is_total(b))
+            }
+            Step::If { then, otherwise, .. } => {
+                self.step_is_total(then) && self.step_is_total(otherwise)
+            }
+            Step::Match { arms, .. } => {
+                !arms.is_empty() && arms.iter().all(|(_, arm)| self.step_is_total(arm))
+            }
+            Step::Bind { action, then, .. } => {
+                self.is_total_action(*action) && self.step_is_total(then)
+            }
+        }
+    }
+
+    /// Whether `step` is both total and deterministic: yields exactly one expression (no `Stop`,
+    /// `OneOf`, `Random`, `Any` with != 1 arm, or `Bind`). Ideal for folding post-commit
+    /// `match`/`if` continuations into conditional writes or SMT `ite` terms.
+    pub fn step_is_det_total(&self, step: &Step) -> bool {
+        match step {
+            Step::Yield(_) => true,
+            Step::Let { then, .. } => self.step_is_det_total(then),
+            Step::If { then, otherwise, .. } => {
+                self.step_is_det_total(then) && self.step_is_det_total(otherwise)
+            }
+            Step::Match { arms, .. } => {
+                !arms.is_empty() && arms.iter().all(|(_, arm)| self.step_is_det_total(arm))
+            }
+            Step::Any(branches) if branches.len() == 1 => self.step_is_det_total(&branches[0]),
+            Step::Stop
+            | Step::OneOf { .. }
+            | Step::Random { .. }
+            | Step::Any(_)
+            | Step::Bind { .. } => false,
+        }
+    }
+
+    /// Conservative check that `domain` is guaranteed non-empty for every valuation.
+    pub fn domain_always_nonempty(&self, domain: &Domain) -> bool {
+        match domain {
+            Domain::Set(_) | Domain::Seq(_) => false,
+            Domain::Type(ty) => match self.ty(*ty) {
+                Type::Bool => true,
+                Type::Def(id) => match &self.def(*id).kind {
+                    TypeDefKind::Atoms(atoms) => !atoms.is_empty(),
+                    TypeDefKind::Variant(ctors) => ctors.iter().any(|c| c.fields.is_empty()),
+                    _ => false,
+                },
+                _ => false,
+            },
+        }
+    }
+
+    /// Computes all actions in `self` that are guaranteed to yield at least one successor
+    /// (conservative bottom-up fixpoint over `actions`).
+    pub fn compute_total_actions(&self) -> Vec<ActionId> {
+        let n = self.actions.len();
+        let mut total = vec![false; n];
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                if total[i] {
+                    continue;
+                }
+                if self.step_is_total_with(&self.actions[i].body, &total) {
+                    total[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        total
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, ok)| ok.then_some(ActionId(i as u32)))
+            .collect()
+    }
+
+    fn step_is_total_with(&self, step: &Step, total: &[bool]) -> bool {
+        match step {
+            Step::Yield(_) => true,
+            Step::Stop => false,
+            Step::Let { then, .. } => self.step_is_total_with(then, total),
+            Step::OneOf { domain, then, .. } => {
+                self.domain_always_nonempty(domain) && self.step_is_total_with(then, total)
+            }
+            Step::Random { domain, .. } => self.domain_always_nonempty(domain),
+            Step::Any(branches) => {
+                !branches.is_empty() && branches.iter().any(|b| self.step_is_total_with(b, total))
+            }
+            Step::If { then, otherwise, .. } => {
+                self.step_is_total_with(then, total) && self.step_is_total_with(otherwise, total)
+            }
+            Step::Match { arms, .. } => {
+                !arms.is_empty() && arms.iter().all(|(_, arm)| self.step_is_total_with(arm, total))
+            }
+            Step::Bind { action, then, .. } => {
+                total.get(action.index()).copied().unwrap_or(false)
+                    && self.step_is_total_with(then, total)
+            }
+        }
+    }
+
     /// Whether the values of `ty` can be listed, as a [`Domain::Type`] needs: it has no `Int`,
     /// `Nat` or `Seq`, also inside sets, maps, tuples and named types, and no named type in it
     /// contains itself. Full bit-vector type enumeration is not implemented; use an explicit set.
@@ -953,7 +1264,14 @@ impl Program {
         fn finite(p: &Program, ty: Ty, open: &mut Vec<TypeId>) -> bool {
             match p.ty(ty) {
                 Type::Bool | Type::Range { .. } => true,
-                Type::Int | Type::Nat | Type::Seq(_) | Type::BitVec(_) => false,
+                Type::Int
+                | Type::Nat
+                | Type::Seq(_)
+                | Type::BitVec(_)
+                | Type::Float(_)
+                | Type::Rational
+                | Type::Char
+                | Type::String => false,
                 Type::Set(t) => finite(p, *t, open),
                 Type::Map(k, v) => finite(p, *k, open) && finite(p, *v, open),
                 Type::Tuple(items) => items.iter().all(|t| finite(p, *t, open)),
@@ -984,7 +1302,14 @@ impl Program {
     pub fn ty_consts(&self, ty: Ty, f: &mut impl FnMut(ConstId)) {
         fn walk(p: &Program, ty: Ty, f: &mut impl FnMut(ConstId), seen: &mut Vec<TypeId>) {
             match p.ty(ty) {
-                Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) => {}
+                Type::Bool
+                | Type::Int
+                | Type::Nat
+                | Type::BitVec(_)
+                | Type::Float(_)
+                | Type::Rational
+                | Type::Char
+                | Type::String => {}
                 Type::Range { lo, hi } => {
                     f(*lo);
                     f(*hi);
@@ -1082,6 +1407,10 @@ impl Program {
                     Type::Int => write!(f, "Int"),
                     Type::Nat => write!(f, "Nat"),
                     Type::BitVec(ty) => write!(f, "{ty}"),
+                    Type::Float(ty) => write!(f, "{ty}"),
+                    Type::Rational => write!(f, "Rational"),
+                    Type::Char => write!(f, "Char"),
+                    Type::String => write!(f, "String"),
                     Type::Range { lo, hi } => write!(
                         f,
                         "{}..={}",
@@ -1132,6 +1461,10 @@ fn drain_ir_expr(work: &mut Vec<DropItem>, kind: ExprKind) {
         ExprKind::Bool(_)
         | ExprKind::Int(_)
         | ExprKind::BitVec(_)
+        | ExprKind::Float(_)
+        | ExprKind::Rational(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_)
         | ExprKind::Atom(..)
         | ExprKind::Const(_)
         | ExprKind::Local(_) => {}
@@ -1280,6 +1613,566 @@ pub fn drop_step(step: Step) {
     drain(vec![DropItem::Step(step)]);
 }
 
+/// Drops `expr` in a loop without call-stack recursion.
+pub fn drop_expr(expr: Expr) {
+    drain(vec![DropItem::Expr(expr)]);
+}
+
+/// Clones an [`Expr`] iteratively without call-stack recursion (issue #9).
+///
+/// Deeply nested expression trees (e.g. 10,000+ chained binary ops or `let`s) would overflow
+/// a thread stack or WebKit Worker stack under a derived recursive `Clone`.
+fn clone_expr_iter(root: &Expr) -> Expr {
+    enum DomainShape {
+        Type(Ty),
+        Set,
+        Seq,
+    }
+    enum PathStepShape {
+        Field(u32),
+        Component(u32),
+        Index,
+    }
+    enum Build<'a> {
+        Field(u32),
+        Component(u32),
+        Index,
+        Unary(UnOp),
+        Binary(BinOp),
+        Builtin(Builtin, usize),
+        Call(FnId, usize),
+        If,
+        Match { patterns: Vec<&'a Pattern> },
+        Let(LocalId),
+        Struct(TypeId, usize),
+        Ctor(TypeId, u32, usize),
+        Tuple(usize),
+        Set(usize),
+        Seq(usize),
+        Map(usize),
+        Update { step_shapes: Vec<Vec<PathStepShape>> },
+        Quant { exists: bool, binders: Vec<(LocalId, DomainShape)> },
+        Choose { local: LocalId, domain: DomainShape },
+        SetOf { binders: Vec<(LocalId, DomainShape)>, has_filter: bool },
+        SeqOf { binders: Vec<(LocalId, DomainShape)>, has_filter: bool },
+        SumOf { binders: Vec<(LocalId, DomainShape)> },
+        MapOf { local: LocalId, domain: DomainShape },
+        Enabled(ActionId, usize),
+    }
+    enum Task<'a> {
+        Visit(&'a Expr),
+        Assemble { build: Build<'a>, ty: Ty, span: Span },
+    }
+
+    fn push_domain<'a>(tasks: &mut Vec<Task<'a>>, domain: &'a Domain) -> DomainShape {
+        match domain {
+            Domain::Type(ty) => DomainShape::Type(*ty),
+            Domain::Set(e) => {
+                tasks.push(Task::Visit(e));
+                DomainShape::Set
+            }
+            Domain::Seq(e) => {
+                tasks.push(Task::Visit(e));
+                DomainShape::Seq
+            }
+        }
+    }
+
+    let mut tasks: Vec<Task<'_>> = vec![Task::Visit(root)];
+    let mut out: Vec<Expr> = Vec::new();
+
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Visit(e) => {
+                let ty = e.ty;
+                let span = e.span;
+                match &e.kind {
+                    ExprKind::Bool(v) => out.push(Expr { kind: ExprKind::Bool(*v), ty, span }),
+                    ExprKind::Int(v) => out.push(Expr { kind: ExprKind::Int(*v), ty, span }),
+                    ExprKind::Atom(id, idx) => {
+                        out.push(Expr { kind: ExprKind::Atom(*id, *idx), ty, span })
+                    }
+                    ExprKind::Const(id) => out.push(Expr { kind: ExprKind::Const(*id), ty, span }),
+                    ExprKind::Local(id) => out.push(Expr { kind: ExprKind::Local(*id), ty, span }),
+                    ExprKind::BitVec(v) => out.push(Expr { kind: ExprKind::BitVec(*v), ty, span }),
+                    ExprKind::Float(v) => out.push(Expr { kind: ExprKind::Float(*v), ty, span }),
+                    ExprKind::Rational(v) => {
+                        out.push(Expr { kind: ExprKind::Rational(*v), ty, span })
+                    }
+                    ExprKind::Char(v) => out.push(Expr { kind: ExprKind::Char(*v), ty, span }),
+                    ExprKind::Str(s) => out.push(Expr { kind: ExprKind::Str(s.clone()), ty, span }),
+                    ExprKind::Field(inner, idx) => {
+                        tasks.push(Task::Assemble { build: Build::Field(*idx), ty, span });
+                        tasks.push(Task::Visit(inner));
+                    }
+                    ExprKind::Component(inner, idx) => {
+                        tasks.push(Task::Assemble { build: Build::Component(*idx), ty, span });
+                        tasks.push(Task::Visit(inner));
+                    }
+                    ExprKind::Index(a, b) => {
+                        tasks.push(Task::Assemble { build: Build::Index, ty, span });
+                        tasks.push(Task::Visit(b));
+                        tasks.push(Task::Visit(a));
+                    }
+                    ExprKind::Unary(op, inner) => {
+                        tasks.push(Task::Assemble { build: Build::Unary(*op), ty, span });
+                        tasks.push(Task::Visit(inner));
+                    }
+                    ExprKind::Binary(op, a, b) => {
+                        tasks.push(Task::Assemble { build: Build::Binary(*op), ty, span });
+                        tasks.push(Task::Visit(b));
+                        tasks.push(Task::Visit(a));
+                    }
+                    ExprKind::Builtin(b, args) => {
+                        tasks.push(Task::Assemble {
+                            build: Build::Builtin(*b, args.len()),
+                            ty,
+                            span,
+                        });
+                        for a in args.iter().rev() {
+                            tasks.push(Task::Visit(a));
+                        }
+                    }
+                    ExprKind::Call(f, args) => {
+                        tasks.push(Task::Assemble { build: Build::Call(*f, args.len()), ty, span });
+                        for a in args.iter().rev() {
+                            tasks.push(Task::Visit(a));
+                        }
+                    }
+                    ExprKind::If { cond, then, otherwise } => {
+                        tasks.push(Task::Assemble { build: Build::If, ty, span });
+                        tasks.push(Task::Visit(otherwise));
+                        tasks.push(Task::Visit(then));
+                        tasks.push(Task::Visit(cond));
+                    }
+                    ExprKind::Match { scrutinee, arms } => {
+                        let patterns = arms.iter().map(|(p, _)| p).collect();
+                        tasks.push(Task::Assemble { build: Build::Match { patterns }, ty, span });
+                        for (_, body) in arms.iter().rev() {
+                            tasks.push(Task::Visit(body));
+                        }
+                        tasks.push(Task::Visit(scrutinee));
+                    }
+                    ExprKind::Let { local, value, body } => {
+                        tasks.push(Task::Assemble { build: Build::Let(*local), ty, span });
+                        tasks.push(Task::Visit(body));
+                        tasks.push(Task::Visit(value));
+                    }
+                    ExprKind::Struct(id, fields) => {
+                        tasks.push(Task::Assemble {
+                            build: Build::Struct(*id, fields.len()),
+                            ty,
+                            span,
+                        });
+                        for f in fields.iter().rev() {
+                            tasks.push(Task::Visit(f));
+                        }
+                    }
+                    ExprKind::Ctor(id, idx, fields) => {
+                        tasks.push(Task::Assemble {
+                            build: Build::Ctor(*id, *idx, fields.len()),
+                            ty,
+                            span,
+                        });
+                        for f in fields.iter().rev() {
+                            tasks.push(Task::Visit(f));
+                        }
+                    }
+                    ExprKind::Tuple(items) => {
+                        tasks.push(Task::Assemble { build: Build::Tuple(items.len()), ty, span });
+                        for item in items.iter().rev() {
+                            tasks.push(Task::Visit(item));
+                        }
+                    }
+                    ExprKind::Set(items) => {
+                        tasks.push(Task::Assemble { build: Build::Set(items.len()), ty, span });
+                        for item in items.iter().rev() {
+                            tasks.push(Task::Visit(item));
+                        }
+                    }
+                    ExprKind::Seq(items) => {
+                        tasks.push(Task::Assemble { build: Build::Seq(items.len()), ty, span });
+                        for item in items.iter().rev() {
+                            tasks.push(Task::Visit(item));
+                        }
+                    }
+                    ExprKind::Map(entries) => {
+                        tasks.push(Task::Assemble { build: Build::Map(entries.len()), ty, span });
+                        for (k, v) in entries.iter().rev() {
+                            tasks.push(Task::Visit(v));
+                            tasks.push(Task::Visit(k));
+                        }
+                    }
+                    ExprKind::Update { base, updates } => {
+                        let mut step_shapes = Vec::with_capacity(updates.len());
+                        for (path, _) in updates {
+                            let shapes = path
+                                .iter()
+                                .map(|s| match s {
+                                    PathStep::Field(i) => PathStepShape::Field(*i),
+                                    PathStep::Component(i) => PathStepShape::Component(*i),
+                                    PathStep::Index(_) => PathStepShape::Index,
+                                })
+                                .collect();
+                            step_shapes.push(shapes);
+                        }
+                        tasks.push(Task::Assemble {
+                            build: Build::Update { step_shapes },
+                            ty,
+                            span,
+                        });
+                        for (path, val) in updates.iter().rev() {
+                            tasks.push(Task::Visit(val));
+                            for step in path.iter().rev() {
+                                if let PathStep::Index(idx) = step {
+                                    tasks.push(Task::Visit(idx));
+                                }
+                            }
+                        }
+                        tasks.push(Task::Visit(base));
+                    }
+                    ExprKind::Quant { exists, binders, body } => {
+                        let mut shapes = Vec::with_capacity(binders.len());
+                        let mut child_tasks = Vec::new();
+                        for (local, domain) in binders {
+                            shapes.push((*local, push_domain(&mut child_tasks, domain)));
+                        }
+                        tasks.push(Task::Assemble {
+                            build: Build::Quant { exists: *exists, binders: shapes },
+                            ty,
+                            span,
+                        });
+                        tasks.push(Task::Visit(body));
+                        tasks.extend(child_tasks.into_iter().rev());
+                    }
+                    ExprKind::Choose { local, domain, body } => {
+                        let mut child_tasks = Vec::new();
+                        let dom_shape = push_domain(&mut child_tasks, domain);
+                        tasks.push(Task::Assemble {
+                            build: Build::Choose { local: *local, domain: dom_shape },
+                            ty,
+                            span,
+                        });
+                        tasks.push(Task::Visit(body));
+                        tasks.extend(child_tasks.into_iter().rev());
+                    }
+                    ExprKind::SetOf { binders, filter, value } => {
+                        let mut shapes = Vec::with_capacity(binders.len());
+                        let mut child_tasks = Vec::new();
+                        for (local, domain) in binders {
+                            shapes.push((*local, push_domain(&mut child_tasks, domain)));
+                        }
+                        tasks.push(Task::Assemble {
+                            build: Build::SetOf { binders: shapes, has_filter: filter.is_some() },
+                            ty,
+                            span,
+                        });
+                        tasks.push(Task::Visit(value));
+                        if let Some(f) = filter {
+                            tasks.push(Task::Visit(f));
+                        }
+                        tasks.extend(child_tasks.into_iter().rev());
+                    }
+                    ExprKind::SeqOf { binders, filter, value } => {
+                        let mut shapes = Vec::with_capacity(binders.len());
+                        let mut child_tasks = Vec::new();
+                        for (local, domain) in binders {
+                            shapes.push((*local, push_domain(&mut child_tasks, domain)));
+                        }
+                        tasks.push(Task::Assemble {
+                            build: Build::SeqOf { binders: shapes, has_filter: filter.is_some() },
+                            ty,
+                            span,
+                        });
+                        tasks.push(Task::Visit(value));
+                        if let Some(f) = filter {
+                            tasks.push(Task::Visit(f));
+                        }
+                        tasks.extend(child_tasks.into_iter().rev());
+                    }
+                    ExprKind::SumOf { binders, value } => {
+                        let mut shapes = Vec::with_capacity(binders.len());
+                        let mut child_tasks = Vec::new();
+                        for (local, domain) in binders {
+                            shapes.push((*local, push_domain(&mut child_tasks, domain)));
+                        }
+                        tasks.push(Task::Assemble {
+                            build: Build::SumOf { binders: shapes },
+                            ty,
+                            span,
+                        });
+                        tasks.push(Task::Visit(value));
+                        tasks.extend(child_tasks.into_iter().rev());
+                    }
+                    ExprKind::MapOf { local, domain, value } => {
+                        let mut child_tasks = Vec::new();
+                        let dom_shape = push_domain(&mut child_tasks, domain);
+                        tasks.push(Task::Assemble {
+                            build: Build::MapOf { local: *local, domain: dom_shape },
+                            ty,
+                            span,
+                        });
+                        tasks.push(Task::Visit(value));
+                        tasks.extend(child_tasks.into_iter().rev());
+                    }
+                    ExprKind::Enabled(a, args) => {
+                        tasks.push(Task::Assemble {
+                            build: Build::Enabled(*a, args.len()),
+                            ty,
+                            span,
+                        });
+                        for arg in args.iter().rev() {
+                            tasks.push(Task::Visit(arg));
+                        }
+                    }
+                }
+            }
+            Task::Assemble { build, ty, span } => {
+                let kind = match build {
+                    Build::Field(idx) => ExprKind::Field(Box::new(out.pop().expect("field")), idx),
+                    Build::Component(idx) => {
+                        ExprKind::Component(Box::new(out.pop().expect("component")), idx)
+                    }
+                    Build::Index => {
+                        let b = out.pop().expect("index b");
+                        let a = out.pop().expect("index a");
+                        ExprKind::Index(Box::new(a), Box::new(b))
+                    }
+                    Build::Unary(op) => ExprKind::Unary(op, Box::new(out.pop().expect("unary"))),
+                    Build::Binary(op) => {
+                        let b = out.pop().expect("bin b");
+                        let a = out.pop().expect("bin a");
+                        ExprKind::Binary(op, Box::new(a), Box::new(b))
+                    }
+                    Build::Builtin(b, n) => {
+                        let start = out.len() - n;
+                        ExprKind::Builtin(b, out.drain(start..).collect())
+                    }
+                    Build::Call(f, n) => {
+                        let start = out.len() - n;
+                        ExprKind::Call(f, out.drain(start..).collect())
+                    }
+                    Build::If => {
+                        let otherwise = out.pop().expect("if else");
+                        let then = out.pop().expect("if then");
+                        let cond = out.pop().expect("if cond");
+                        ExprKind::If {
+                            cond: Box::new(cond),
+                            then: Box::new(then),
+                            otherwise: Box::new(otherwise),
+                        }
+                    }
+                    Build::Match { patterns } => {
+                        let n = patterns.len();
+                        let start = out.len() - n;
+                        let bodies: Vec<Expr> = out.drain(start..).collect();
+                        let scrutinee = out.pop().expect("match scrutinee");
+                        let arms = patterns.into_iter().cloned().zip(bodies).collect();
+                        ExprKind::Match { scrutinee: Box::new(scrutinee), arms }
+                    }
+                    Build::Let(local) => {
+                        let body = out.pop().expect("let body");
+                        let value = out.pop().expect("let value");
+                        ExprKind::Let { local, value: Box::new(value), body: Box::new(body) }
+                    }
+                    Build::Struct(id, n) => {
+                        let start = out.len() - n;
+                        ExprKind::Struct(id, out.drain(start..).collect())
+                    }
+                    Build::Ctor(id, idx, n) => {
+                        let start = out.len() - n;
+                        ExprKind::Ctor(id, idx, out.drain(start..).collect())
+                    }
+                    Build::Tuple(n) => {
+                        let start = out.len() - n;
+                        ExprKind::Tuple(out.drain(start..).collect())
+                    }
+                    Build::Set(n) => {
+                        let start = out.len() - n;
+                        ExprKind::Set(out.drain(start..).collect())
+                    }
+                    Build::Seq(n) => {
+                        let start = out.len() - n;
+                        ExprKind::Seq(out.drain(start..).collect())
+                    }
+                    Build::Map(n) => {
+                        let start = out.len() - 2 * n;
+                        let mut flat = out.drain(start..);
+                        let mut entries = Vec::with_capacity(n);
+                        while let (Some(k), Some(v)) = (flat.next(), flat.next()) {
+                            entries.push((k, v));
+                        }
+                        ExprKind::Map(entries)
+                    }
+                    Build::Update { step_shapes } => {
+                        let expr_count: usize = step_shapes
+                            .iter()
+                            .map(|ps| {
+                                1 + ps.iter().filter(|s| matches!(s, PathStepShape::Index)).count()
+                            })
+                            .sum();
+                        let start = out.len() - expr_count;
+                        let mut iter = out.drain(start..);
+                        let mut updates = Vec::with_capacity(step_shapes.len());
+                        for shapes in step_shapes {
+                            let mut path = Vec::with_capacity(shapes.len());
+                            for s in shapes {
+                                path.push(match s {
+                                    PathStepShape::Field(i) => PathStep::Field(i),
+                                    PathStepShape::Component(i) => PathStep::Component(i),
+                                    PathStepShape::Index => {
+                                        PathStep::Index(iter.next().expect("update index"))
+                                    }
+                                });
+                            }
+                            let val = iter.next().expect("update value");
+                            updates.push((path, val));
+                        }
+                        drop(iter);
+                        let base = out.pop().expect("update base");
+                        ExprKind::Update { base: Box::new(base), updates }
+                    }
+                    Build::Quant { exists, binders: shapes } => {
+                        let body = out.pop().expect("quant body");
+                        let set_count = shapes
+                            .iter()
+                            .filter(|(_, d)| matches!(d, DomainShape::Set | DomainShape::Seq))
+                            .count();
+                        let start = out.len() - set_count;
+                        let mut iter = out.drain(start..);
+                        let binders = shapes
+                            .into_iter()
+                            .map(|(local, d)| {
+                                let dom = match d {
+                                    DomainShape::Type(ty) => Domain::Type(ty),
+                                    DomainShape::Set => {
+                                        Domain::Set(iter.next().expect("quant domain"))
+                                    }
+                                    DomainShape::Seq => {
+                                        Domain::Seq(iter.next().expect("quant domain"))
+                                    }
+                                };
+                                (local, dom)
+                            })
+                            .collect();
+                        ExprKind::Quant { exists, binders, body: Box::new(body) }
+                    }
+                    Build::Choose { local, domain } => {
+                        let body = out.pop().expect("choose body");
+                        let domain = match domain {
+                            DomainShape::Type(ty) => Domain::Type(ty),
+                            DomainShape::Set => Domain::Set(out.pop().expect("choose domain")),
+                            DomainShape::Seq => Domain::Seq(out.pop().expect("choose domain")),
+                        };
+                        ExprKind::Choose { local, domain: Box::new(domain), body: Box::new(body) }
+                    }
+                    Build::SetOf { binders: shapes, has_filter } => {
+                        let value = out.pop().expect("set_of value");
+                        let filter = if has_filter {
+                            Some(Box::new(out.pop().expect("set_of filter")))
+                        } else {
+                            None
+                        };
+                        let set_count = shapes
+                            .iter()
+                            .filter(|(_, d)| matches!(d, DomainShape::Set | DomainShape::Seq))
+                            .count();
+                        let start = out.len() - set_count;
+                        let mut iter = out.drain(start..);
+                        let binders = shapes
+                            .into_iter()
+                            .map(|(local, d)| {
+                                let dom = match d {
+                                    DomainShape::Type(ty) => Domain::Type(ty),
+                                    DomainShape::Set => {
+                                        Domain::Set(iter.next().expect("set_of domain"))
+                                    }
+                                    DomainShape::Seq => {
+                                        Domain::Seq(iter.next().expect("set_of domain"))
+                                    }
+                                };
+                                (local, dom)
+                            })
+                            .collect();
+                        ExprKind::SetOf { binders, filter, value: Box::new(value) }
+                    }
+                    Build::SeqOf { binders: shapes, has_filter } => {
+                        let value = out.pop().expect("seq_of value");
+                        let filter = if has_filter {
+                            Some(Box::new(out.pop().expect("seq_of filter")))
+                        } else {
+                            None
+                        };
+                        let set_count = shapes
+                            .iter()
+                            .filter(|(_, d)| matches!(d, DomainShape::Set | DomainShape::Seq))
+                            .count();
+                        let start = out.len() - set_count;
+                        let mut iter = out.drain(start..);
+                        let binders = shapes
+                            .into_iter()
+                            .map(|(local, d)| {
+                                let dom = match d {
+                                    DomainShape::Type(ty) => Domain::Type(ty),
+                                    DomainShape::Set => {
+                                        Domain::Set(iter.next().expect("seq_of domain"))
+                                    }
+                                    DomainShape::Seq => {
+                                        Domain::Seq(iter.next().expect("seq_of domain"))
+                                    }
+                                };
+                                (local, dom)
+                            })
+                            .collect();
+                        ExprKind::SeqOf { binders, filter, value: Box::new(value) }
+                    }
+                    Build::SumOf { binders: shapes } => {
+                        let value = out.pop().expect("sum_of value");
+                        let set_count = shapes
+                            .iter()
+                            .filter(|(_, d)| matches!(d, DomainShape::Set | DomainShape::Seq))
+                            .count();
+                        let start = out.len() - set_count;
+                        let mut iter = out.drain(start..);
+                        let binders = shapes
+                            .into_iter()
+                            .map(|(local, d)| {
+                                let dom = match d {
+                                    DomainShape::Type(ty) => Domain::Type(ty),
+                                    DomainShape::Set => {
+                                        Domain::Set(iter.next().expect("sum_of domain"))
+                                    }
+                                    DomainShape::Seq => {
+                                        Domain::Seq(iter.next().expect("sum_of domain"))
+                                    }
+                                };
+                                (local, dom)
+                            })
+                            .collect();
+                        ExprKind::SumOf { binders, value: Box::new(value) }
+                    }
+                    Build::MapOf { local, domain } => {
+                        let value = out.pop().expect("map_of value");
+                        let domain = match domain {
+                            DomainShape::Type(ty) => Domain::Type(ty),
+                            DomainShape::Set => Domain::Set(out.pop().expect("map_of domain")),
+                            DomainShape::Seq => Domain::Seq(out.pop().expect("map_of domain")),
+                        };
+                        ExprKind::MapOf { local, domain: Box::new(domain), value: Box::new(value) }
+                    }
+                    Build::Enabled(a, n) => {
+                        let start = out.len() - n;
+                        ExprKind::Enabled(a, out.drain(start..).collect())
+                    }
+                };
+                out.push(Expr { kind, ty, span });
+            }
+        }
+    }
+    debug_assert_eq!(out.len(), 1);
+    out.pop().expect("cloned root expr")
+}
+
 /// Drops the trees in `work`, and theirs, without recursion.
 fn drain(mut work: Vec<DropItem>) {
     while let Some(item) = work.pop() {
@@ -1307,14 +2200,17 @@ fn drain(mut work: Vec<DropItem>) {
                 Temporal::Not(p) | Temporal::Always(p) | Temporal::Eventually(p) => {
                     work.push(DropItem::Temporal(*p));
                 }
-                Temporal::Implies(p, q) | Temporal::LeadsTo(p, q) => {
+                Temporal::Implies(p, q) | Temporal::LeadsTo(p, q) | Temporal::Guarantees(p, q) => {
                     work.push(DropItem::Temporal(*p));
                     work.push(DropItem::Temporal(*q));
                 }
                 Temporal::And(ps) | Temporal::Or(ps) => {
                     work.extend(ps.into_iter().map(DropItem::Temporal));
                 }
-                Temporal::All(_, d, p) | Temporal::Any(_, d, p) => {
+                Temporal::All(_, d, p)
+                | Temporal::Any(_, d, p)
+                | Temporal::ExistsVar { domain: d, body: p, .. }
+                | Temporal::ForallVar { domain: d, body: p, .. } => {
                     push_domain(&mut work, d);
                     work.push(DropItem::Temporal(*p));
                 }
@@ -1326,9 +2222,16 @@ fn drain(mut work: Vec<DropItem>) {
                 | Pattern::Bool(_)
                 | Pattern::Int(_)
                 | Pattern::BitVec(_)
+                | Pattern::Float(_)
+                | Pattern::Rational(_)
+                | Pattern::Char(_)
+                | Pattern::Str(_)
                 | Pattern::Bind(_)
                 | Pattern::Atom(..) => {}
-                Pattern::Ctor(_, _, items) | Pattern::Tuple(items) | Pattern::Or(items) => {
+                Pattern::Ctor(_, _, items)
+                | Pattern::Struct(_, items)
+                | Pattern::Tuple(items)
+                | Pattern::Or(items) => {
                     work.extend(items.into_iter().map(DropItem::Pattern));
                 }
             },
@@ -1488,5 +2391,40 @@ mod tests {
             .expect("spawn 64 KiB thread")
             .join()
             .expect("visit 100k step chain without overflow");
+    }
+
+    #[test]
+    fn expr_clone_is_iterative_on_deep_trees_issue_9() {
+        let span = Span::default();
+        let ty = Ty(0);
+        let mut deep = Expr { kind: ExprKind::Int(0), ty, span };
+        for i in 1..=20_000i64 {
+            deep = Expr {
+                kind: ExprKind::Binary(
+                    BinOp::Add,
+                    Box::new(deep),
+                    Box::new(Expr { kind: ExprKind::Int(i), ty, span }),
+                ),
+                ty,
+                span,
+            };
+        }
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let cloned = deep.clone();
+                // Verify structural match at the root and tear both down iteratively.
+                match (&deep.kind, &cloned.kind) {
+                    (ExprKind::Binary(BinOp::Add, _, r1), ExprKind::Binary(BinOp::Add, _, r2)) => {
+                        assert_eq!(r1.kind, r2.kind);
+                    }
+                    other => panic!("unexpected cloned shape: {other:?}"),
+                }
+                drop_expr(deep);
+                drop_expr(cloned);
+            })
+            .expect("spawn 128 KiB thread")
+            .join()
+            .expect("clone 20k expr chain without stack overflow");
     }
 }

@@ -1,0 +1,105 @@
+// CTL branching-time + bounded reachability (`possibly`, `inevitably`, `within`).
+// Models a fault-tolerant distributed Saga / Circuit-Breaker transaction coordinator.
+// Branching-time properties (`always(in_flight ==> possibly(committed) && possibly(aborted))`)
+// are provably inexpressible in linear-time LTL, and `within(k)` enforces hard SLA step bounds.
+
+type SagaPhase =
+    | Preparing
+    | Executing
+    | Retrying
+    | Compensating
+    | Committed
+    | Aborted
+
+struct State {
+    phase: SagaPhase,
+    step: 0..=3,
+    retries: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { phase: Preparing, step: 0, retries: 0, }
+    }
+
+    action next(self) -> State {
+        match self.phase {
+            Preparing => any {
+                State { phase: Executing, step: 1, retries: 0 },
+                State { phase: Aborted, step: 0, retries: 0 },
+            },
+            Executing => any {
+                if self.step < 3 {
+                    State { phase: Executing, step: self.step + 1, retries: self.retries }
+                } else {
+                    State { phase: Committed, step: 3, retries: self.retries }
+                },
+                {
+                    require self.retries < 3;
+                    State { phase: Retrying, step: self.step, retries: self.retries + 1 }
+                },
+                State { phase: Compensating, step: self.step, retries: self.retries },
+            },
+            Retrying => any {
+                State { phase: Executing, step: self.step, retries: self.retries },
+                State { phase: Compensating, step: self.step, retries: self.retries },
+            },
+            Compensating => State { phase: Aborted, step: 0, retries: self.retries },
+            Committed => self,
+            Aborted => self,
+        }
+    }
+
+    fn active(self) -> Bool {
+        self.phase == Preparing || self.phase == Executing || self.phase == Retrying
+    }
+
+    fn committed(self) -> Bool {
+        self.phase == Committed
+    }
+
+    fn aborted(self) -> Bool {
+        self.phase == Aborted
+    }
+
+    fn settled(self) -> Bool {
+        self.phase == Committed || self.phase == Aborted
+    }
+
+    // Pure branching-time reversibility (inexpressible in LTL):
+    // From every active state, BOTH commit AND clean rollback remain reachable along distinct branches.
+    fn both_exits_reachable() -> Temporal {
+        always(State::active ==> (possibly(State::committed) && possibly(State::aborted)))
+    }
+
+    // Bounded existential reachability: happy-path commit is reachable within 4 steps.
+    fn fast_commit_sla() -> Temporal {
+        within(4) {
+            possibly(State::committed)
+        }
+    }
+
+    // Bounded universal reachability: every execution inevitably settles within 12 steps.
+    fn bounded_settlement_sla() -> Temporal {
+        within(12) {
+            inevitably(State::settled)
+        }
+    }
+
+    // Unbounded CTL universal reachability (`AF settled`).
+    fn inevitably_settled() -> Temporal {
+        inevitably(State::settled)
+    }
+}
+
+model saga_ctl_bounds {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    properties = [
+        State::both_exits_reachable,
+        State::fast_commit_sla,
+        State::bounded_settlement_sla,
+        State::inevitably_settled,
+    ];
+}

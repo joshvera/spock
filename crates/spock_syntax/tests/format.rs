@@ -77,8 +77,36 @@ fn shifts_generics_closures_and_fixed_width_negation_keep_their_meaning() {
     assert!(out.contains("- 1i8"), "{out}");
     assert!(out.contains("x << 2"), "{out}");
     assert!(out.contains("x >> 1"), "{out}");
-    assert!(out.contains("| | true"), "{out}");
+    assert!(out.contains("fn() { true }"), "{out}");
     assert!(out.contains("Set<Set<u8> > >"), "{out}");
+}
+
+#[test]
+fn pipe_closures_are_migrated_to_fn_syntax() {
+    let source = r#"
+fn f() -> Temporal {
+    // keep comment
+    always(|s: State| s.x == 0)
+        && eventually(|s: State, t: State| {
+            let d = t.x - s.x;
+            d > 0
+        })
+        && always(|| true)
+}
+
+fn nested() -> fn(Int) -> fn(Int) -> Int {
+    |x: Int| |y: Int| x + y
+}
+"#;
+    let out = stable(source);
+    assert!(out.contains("// keep comment"), "{out}");
+    assert!(out.contains("always(fn(s: State) { s.x == 0 })"), "{out}");
+    assert!(out.contains("fn(s: State, t: State) {"), "{out}");
+    assert!(out.contains("always(fn() { true })"), "{out}");
+    assert!(out.contains("fn(x: Int) { fn(y: Int) { x + y } }"), "{out}");
+    assert!(!out.contains("|s:"), "{out}");
+    assert!(!out.contains("|x:"), "{out}");
+    assert!(!out.contains("||"), "{out}");
 }
 
 #[test]
@@ -340,5 +368,42 @@ fn diverse_whitespace_and_comments_preserve_the_valid_stream() {
         }
         stable(&source);
         assert!(variants.insert(source), "duplicate whitespace variant");
+    }
+}
+
+#[test]
+fn temporal_ext_guarantees_quantifiers_and_hiding_format_roundtrip() {
+    let src = r#"fn ag()->Temporal{guarantees(env_contract(),sys_contract())}
+fn single()->Temporal{exists_var guess:Bool{always(fn(s:State,next:State){after(guess)==guess})}}
+fn multi()->Temporal{exists_var guess:Bool,x in {0,1}{fn(s:State){s.out==None}&&always(fn(s:State,next:State){after(guess)==guess&&after(x)==x})}}
+fn univ()->Temporal{forall_var fault:FaultMode{always(fn(s:State){s.safe})}}
+model m{init=State::init;next=State::next;refines=[abs::main via State::as_abs hiding guess:Val,abs2::main via State::as_abs2 hiding (h1:Bool,h2:0..=2)];}"#;
+    let out = stable(src);
+    assert!(out.contains("guarantees(env_contract(), sys_contract())"), "{out}");
+    assert!(out.contains("exists_var guess: Bool {"), "{out}");
+    assert!(out.contains("exists_var guess: Bool,"), "{out}");
+    assert!(out.contains("x in {0, 1} {"), "{out}");
+    assert!(out.contains("forall_var fault: FaultMode {"), "{out}");
+    assert!(out.contains("after(guess) == guess"), "{out}");
+    assert!(out.contains("abs::main via State::as_abs hiding guess: Val"), "{out}");
+    assert!(out.contains("abs2::main via State::as_abs2 hiding (h1: Bool, h2: 0..=2)"), "{out}");
+}
+
+#[test]
+fn trailing_line_comments_do_not_break_the_preceding_type() {
+    let comment = format!("// {}", "a long explanation λ ".repeat(8).trim_end());
+    let source = format!(
+        "type Mistake;\n\nconst BROKEN: Set<Mistake>; {comment}\n\nstruct State {{\n    broken: Set<Mistake>, {comment}\n}}\n"
+    );
+    assert_eq!(stable(&source), source);
+    // A type that really exceeds the code width must still break. The
+    // separator before the comment must not push a 100-column line over.
+    for width in 98..=102 {
+        let name = "A".repeat(width - "const X: Set<>;".len());
+        let code = format!("const X: Set<{name}>;");
+        let plain = stable(&code);
+        let annotated = stable(&format!("{code} {comment}"));
+        assert_eq!(annotated, format!("{} {comment}\n", plain.trim_end()));
+        assert_eq!(plain.lines().count() > 1, width > 100);
     }
 }

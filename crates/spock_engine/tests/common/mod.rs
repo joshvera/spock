@@ -280,7 +280,7 @@ pub fn check_unvalidated(program: &Program, max_distinct: u64) -> Report {
         workers,
         progress: false,
         max_distinct: Some(max_distinct),
-        expected_distinct: None,
+        ..Options::default()
     };
     let one = check(program, &options(1));
     let four = check(program, &options(4));

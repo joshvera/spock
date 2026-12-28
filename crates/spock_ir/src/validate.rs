@@ -102,6 +102,36 @@ impl<'p> Validator<'p> {
                 ),
             ));
         }
+        let state_field_count = p.state_fields().len();
+        for tr in &p.traits {
+            self.type_id(tr.impl_type, Span::default())?;
+            for &(aid, _) in &tr.actions {
+                self.action_id(aid, Span::default())?;
+            }
+            for &fid in &tr.fns {
+                self.fn_id(fid, Span::default())?;
+            }
+            for &fid in &tr.spec_fns {
+                self.fn_id(fid, Span::default())?;
+            }
+        }
+        for &(field_idx, trait_idx) in &p.opaque_fields {
+            if (field_idx as usize) >= state_field_count {
+                return Err(invalid(
+                    Span::default(),
+                    format!("opaque_fields index {field_idx} is out of range for State"),
+                ));
+            }
+            if (trait_idx as usize) >= p.traits.len() {
+                return Err(invalid(
+                    Span::default(),
+                    format!("opaque_fields trait index {trait_idx} is out of range"),
+                ));
+            }
+        }
+        for &aid in &p.total_actions {
+            self.action_id(aid, Span::default())?;
+        }
         Ok(())
     }
 
@@ -124,7 +154,14 @@ impl<'p> Validator<'p> {
     fn type_ids(&self, ty: &Type) -> Result {
         let span = Span::default();
         match ty {
-            Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) => Ok(()),
+            Type::Bool
+            | Type::Int
+            | Type::Nat
+            | Type::BitVec(_)
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Char
+            | Type::String => Ok(()),
             Type::Range { lo, hi } => {
                 self.const_id(*lo, span)?;
                 self.const_id(*hi, span).map(drop)
@@ -381,13 +418,37 @@ impl<'p> Validator<'p> {
                 Pattern::Int(_) if matches!(expected, Some(Type::BitVec(_))) => {
                     return Err(invalid(span, "a fixed-width pattern requires a suffixed literal"));
                 }
-                Pattern::Wild | Pattern::Bool(_) | Pattern::Int(_) | Pattern::BitVec(_) => {}
+                Pattern::Wild
+                | Pattern::Bool(_)
+                | Pattern::Int(_)
+                | Pattern::BitVec(_)
+                | Pattern::Float(_)
+                | Pattern::Rational(_)
+                | Pattern::Char(_)
+                | Pattern::Str(_) => {}
                 Pattern::Bind(id) => self.local(*id, span, scope)?,
                 Pattern::Atom(ty, atom) => self.atom(*ty, *atom, span)?,
                 Pattern::Ctor(ty, ctor, ps) => {
                     self.ctor(*ty, *ctor, ps.len(), span)?;
                     let TypeDefKind::Variant(cs) = &p.def(*ty).kind else { unreachable!() };
                     let fields = &cs[*ctor as usize].fields;
+                    todo.extend(
+                        ps.iter()
+                            .zip(fields)
+                            .rev()
+                            .map(|(pat, field)| (pat, p.tys.get(field.ty.index()))),
+                    );
+                }
+                Pattern::Struct(id, ps) => {
+                    let fields = match &p.def(*id).kind {
+                        TypeDefKind::Struct(fields) => fields,
+                        _ => {
+                            return Err(invalid(span, "struct pattern on non-struct type"));
+                        }
+                    };
+                    if ps.len() != fields.len() {
+                        return Err(invalid(span, "struct pattern field count mismatch"));
+                    }
                     todo.extend(
                         ps.iter()
                             .zip(fields)
@@ -481,7 +542,12 @@ impl<'p> Validator<'p> {
         let span = expr.span;
         self.ty(expr.ty, span)?;
         match &expr.kind {
-            ExprKind::Bool(_) | ExprKind::Int(_) => Ok(()),
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Rational(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_) => Ok(()),
             ExprKind::BitVec(n) => {
                 if self.program.ty(expr.ty) != &Type::BitVec(n.ty()) {
                     return Err(invalid(
@@ -801,6 +867,21 @@ impl<'p> Validator<'p> {
             }
         }
         p.probability_model().map_err(|message| invalid(m.span, message))?;
+        let has_temporal_ext = m.properties.iter().any(|prop| prop.formula.contains_temporal_ext());
+        if has_temporal_ext {
+            if !m.symmetry.is_empty() {
+                return Err(invalid(
+                    m.span,
+                    "symmetry is not supported with `guarantees`, `exists_var`, or `forall_var`",
+                ));
+            }
+            if m.view.is_some() {
+                return Err(invalid(
+                    m.span,
+                    "state views are not supported with `guarantees`, `exists_var`, or `forall_var`",
+                ));
+            }
+        }
         for property in &m.properties {
             self.locals(&property.locals)?;
             let scope = Scope { locals: &property.locals, what: &property.name };
@@ -821,7 +902,28 @@ impl<'p> Validator<'p> {
                     }
                 }
             } else {
-                self.temporal(&property.formula, false, property.span, &scope)?;
+                property
+                    .formula
+                    .check_depth()
+                    .map_err(|message| invalid(property.span, message))?;
+                let mut all_pre = BTreeSet::new();
+                let mut all_post = BTreeSet::new();
+                for node in property.formula.subformulas() {
+                    if let Temporal::ExistsVar { pre, post, .. }
+                    | Temporal::ForallVar { pre, post, .. } = node
+                    {
+                        all_pre.insert(*pre);
+                        all_post.insert(*post);
+                    }
+                }
+                let mut tctx = TemporalCtx {
+                    all_pre: &all_pre,
+                    all_post: &all_post,
+                    bound: BTreeSet::new(),
+                    temporal_pre: BTreeSet::new(),
+                    temporal_post: BTreeSet::new(),
+                };
+                self.temporal(&property.formula, false, property.span, &scope, &mut tctx)?;
             }
         }
         for fairness in &m.fairness {
@@ -848,8 +950,14 @@ impl<'p> Validator<'p> {
     /// predicate needs one around it: it is TLA+'s `[A]_state` under `always` and
     /// `<<A>>_state` under `eventually`, and under neither it would depend on whether the
     /// first step stutters, which TLA+'s level check rejects.
-    fn temporal(&self, formula: &Temporal, timed: bool, span: Span, scope: &Scope) -> Result {
-        let go = |f: &Temporal, timed: bool| self.temporal(f, timed, span, scope);
+    fn temporal(
+        &self,
+        formula: &Temporal,
+        timed: bool,
+        span: Span,
+        scope: &Scope,
+        tctx: &mut TemporalCtx<'_>,
+    ) -> Result {
         match formula {
             Temporal::Branch(_) => {
                 Err(invalid(span, "a branching-time formula must be a whole property"))
@@ -861,9 +969,36 @@ impl<'p> Validator<'p> {
                 span,
                 "past-time predicates need a whole property of the form always(history)",
             )),
-            Temporal::State(f, args) => self.predicate_call(*f, 1, args, span, scope),
+            Temporal::State(f, args) => {
+                self.predicate_call(*f, 1, args, span, scope)?;
+                for arg in args {
+                    if expr_uses_any_local(arg, |id| tctx.all_post.contains(&id)) {
+                        return Err(invalid(
+                            arg.span,
+                            format!(
+                                "a temporal variable's next value in {} can only be used inside a step predicate",
+                                scope.what
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }
             Temporal::Step(f, args) => {
                 self.predicate_call(*f, 2, args, span, scope)?;
+                for arg in args {
+                    if expr_uses_any_local(arg, |id| {
+                        tctx.all_post.contains(&id) && !tctx.temporal_post.contains(&id)
+                    }) {
+                        return Err(invalid(
+                            arg.span,
+                            format!(
+                                "a temporal variable's next value in {} is used outside its quantifier's scope",
+                                scope.what
+                            ),
+                        ));
+                    }
+                }
                 match timed {
                     true => Ok(()),
                     false => Err(invalid(
@@ -876,26 +1011,142 @@ impl<'p> Validator<'p> {
                     )),
                 }
             }
-            Temporal::Not(a) => go(a, timed),
-            Temporal::Always(a) | Temporal::Eventually(a) => go(a, true),
+            Temporal::Not(a) => self.temporal(a, timed, span, scope, tctx),
+            Temporal::Always(a) | Temporal::Eventually(a) => {
+                self.temporal(a, true, span, scope, tctx)
+            }
             Temporal::And(items) | Temporal::Or(items) => {
-                items.iter().try_for_each(|t| go(t, timed))
+                items.iter().try_for_each(|t| self.temporal(t, timed, span, scope, tctx))
             }
             Temporal::Implies(a, b) => {
-                go(a, timed)?;
-                go(b, timed)
+                self.temporal(a, timed, span, scope, tctx)?;
+                self.temporal(b, timed, span, scope, tctx)
             }
             Temporal::LeadsTo(a, b) => {
-                go(a, true)?;
-                go(b, true)
+                self.temporal(a, true, span, scope, tctx)?;
+                self.temporal(b, true, span, scope, tctx)
+            }
+            Temporal::Guarantees(a, b) => {
+                self.temporal(a, false, span, scope, tctx)?;
+                self.temporal(b, false, span, scope, tctx)
             }
             Temporal::All(local, domain, body) | Temporal::Any(local, domain, body) => {
                 self.local(*local, span, scope)?;
+                if tctx.temporal_pre.contains(local)
+                    || tctx.temporal_post.contains(local)
+                    || tctx.all_post.contains(local)
+                {
+                    return Err(invalid(
+                        span,
+                        format!(
+                            "quantifier local {} in {} shadows a temporal variable local",
+                            local.0, scope.what
+                        ),
+                    ));
+                }
                 self.domain(domain, span, scope)?;
-                go(body, timed)
+                if let Domain::Set(set) = domain
+                    && expr_uses_any_local(set, |id| {
+                        tctx.all_pre.contains(&id) || tctx.all_post.contains(&id)
+                    })
+                {
+                    return Err(invalid(
+                        set.span,
+                        format!(
+                            "a quantifier domain in {} cannot depend on a temporal variable",
+                            scope.what
+                        ),
+                    ));
+                }
+                let inserted = tctx.bound.insert(*local);
+                let res = self.temporal(body, timed, span, scope, tctx);
+                if inserted {
+                    tctx.bound.remove(local);
+                }
+                res
+            }
+            Temporal::ExistsVar { pre, post, domain, body }
+            | Temporal::ForallVar { pre, post, domain, body } => {
+                self.local(*pre, span, scope)?;
+                self.local(*post, span, scope)?;
+                if pre == post {
+                    return Err(invalid(
+                        span,
+                        format!(
+                            "temporal quantifier in {} must use distinct pre and post locals",
+                            scope.what
+                        ),
+                    ));
+                }
+                if scope.locals[pre.index()].ty != scope.locals[post.index()].ty {
+                    return Err(invalid(
+                        span,
+                        format!(
+                            "temporal quantifier pre and post locals in {} must have the same type",
+                            scope.what
+                        ),
+                    ));
+                }
+                if tctx.bound.contains(pre) || tctx.bound.contains(post) {
+                    return Err(invalid(
+                        span,
+                        format!(
+                            "temporal quantifier in {} shadows an already-in-scope local",
+                            scope.what
+                        ),
+                    ));
+                }
+                self.domain(domain, span, scope)?;
+                if let Domain::Set(set) = domain
+                    && expr_uses_any_local(set, |id| {
+                        id == *pre
+                            || id == *post
+                            || tctx.all_pre.contains(&id)
+                            || tctx.all_post.contains(&id)
+                    })
+                {
+                    return Err(invalid(
+                        set.span,
+                        format!(
+                            "a temporal quantifier domain in {} must be constant and cannot reference temporal variables",
+                            scope.what
+                        ),
+                    ));
+                }
+                tctx.bound.insert(*pre);
+                tctx.bound.insert(*post);
+                tctx.temporal_pre.insert(*pre);
+                tctx.temporal_post.insert(*post);
+                let res = self.temporal(body, timed, span, scope, tctx);
+                tctx.temporal_post.remove(post);
+                tctx.temporal_pre.remove(pre);
+                tctx.bound.remove(post);
+                tctx.bound.remove(pre);
+                res
             }
         }
     }
+}
+
+/// Active temporal-binder scope while validating a [`Property`]'s formula.
+struct TemporalCtx<'a> {
+    all_pre: &'a BTreeSet<LocalId>,
+    all_post: &'a BTreeSet<LocalId>,
+    bound: BTreeSet<LocalId>,
+    temporal_pre: BTreeSet<LocalId>,
+    temporal_post: BTreeSet<LocalId>,
+}
+
+fn expr_uses_any_local(expr: &Expr, mut pred: impl FnMut(LocalId) -> bool) -> bool {
+    let mut found = false;
+    expr.visit(&mut |e| {
+        if let ExprKind::Local(id) = e.kind
+            && pred(id)
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 /// The constants each function uses: those it names and the bounds of its types, and those of
@@ -911,7 +1162,14 @@ fn collect_ty_consts(p: &Program, ty: Ty, seen: &mut [bool], mut f: impl FnMut(C
         }
         seen[t.index()] = true;
         match p.ty(t) {
-            Type::Bool | Type::Int | Type::Nat | Type::BitVec(_) => {}
+            Type::Bool
+            | Type::Int
+            | Type::Nat
+            | Type::BitVec(_)
+            | Type::Float(_)
+            | Type::Rational
+            | Type::Char
+            | Type::String => {}
             Type::Range { lo, hi } => {
                 f(*lo);
                 f(*hi);

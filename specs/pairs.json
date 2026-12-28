@@ -377,5 +377,15 @@
   { "spock": "specs/car_talk_puzzle.spock", "model": "model_1",
     "tla": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.tla", "cfg": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg" },
   { "spock": "specs/car_talk_puzzle.spock", "model": "model_2",
-    "tla": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.tla", "cfg": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg" }
+    "tla": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.tla", "cfg": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg" },
+  { "spock": "specs/nano_blockchain.spock", "model": "small",
+    "tla": "specifications/NanoBlockchain/MCNano.tla", "cfg": "specifications/NanoBlockchain/MCNanoSmall.cfg" },
+  { "spock": "specs/nano_blockchain.spock", "model": "medium",
+    "tla": "specifications/NanoBlockchain/MCNano.tla", "cfg": "specifications/NanoBlockchain/MCNanoMedium.cfg" },
+  { "spock": "specs/distributed_replicated_log.spock", "model": "mc",
+    "tla": "specifications/FiniteMonotonic/MCDistributedReplicatedLog.tla", "cfg": "specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg" },
+  { "spock": "specs/ewd998_chan_id.spock", "model": "five",
+    "tla": "specifications/ewd998/EWD998ChanID.tla", "cfg": "specifications/ewd998/EWD998ChanID.cfg" },
+  { "spock": "specs/kv_snapshot.spock", "model": "three",
+    "tla": "specifications/KeyValueStore/MCKVsnap.tla", "cfg": "specifications/KeyValueStore/MCKVsnap.cfg" }
 ]

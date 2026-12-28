@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""TLC-compatible generic checker wrapper for FuzzTLA (ADR 0033 / generic/ttla.toml).
+
+Accepts TLC-style CLI arguments (`-workers N`, `-deadlock`, `-config CFG`, `MODULE.tla`),
+migrates the TLA+ spec via `spock migrate --verify --json`, and prints TLC-compatible
+statistics and exit codes:
+  0   = model checking succeeded (no errors)
+  11  = deadlock reached
+  12  = safety / invariant / assertion violation
+  13  = temporal / liveness property violation
+  150 = parse / typecheck / unsupported TLA+ construct
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def find_spock() -> str:
+    if env := os.environ.get("SPOCK"):
+        return env
+    repo_root = Path(__file__).resolve().parents[2]
+    for cand in (
+        Path.home() / ".cache/spock/spock-migrate-bench",
+        repo_root / "target/release/spock",
+        repo_root / "target/debug/spock",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return "spock"
+
+
+def main(argv: list[str]) -> int:
+    cfg_path: str | None = None
+    tla_path: str | None = None
+    disable_deadlock = False
+
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-config", "--config") and i + 1 < len(argv):
+            cfg_path = argv[i + 1]
+            i += 2
+        elif a in ("-workers", "--workers", "-depth", "-seed", "-fp") and i + 1 < len(argv):
+            i += 2
+        elif a in ("-deadlock", "--allow-deadlock"):
+            disable_deadlock = True
+            i += 1
+        elif a.startswith("-"):
+            i += 1
+        else:
+            tla_path = a
+            i += 1
+
+    if not tla_path:
+        print("Error: missing TLA+ module argument", file=sys.stderr)
+        return 150
+
+    if not tla_path.endswith(".tla") and Path(tla_path + ".tla").is_file():
+        tla_path = tla_path + ".tla"
+
+    # If `-deadlock` was passed on CLI, append `CHECK_DEADLOCK FALSE` to a temp copy of cfg
+    # unless the cfg already sets CHECK_DEADLOCK.
+    tmp_cfg: Path | None = None
+    effective_cfg = cfg_path
+    if disable_deadlock:
+        base_cfg = Path(cfg_path).read_text() if cfg_path and Path(cfg_path).is_file() else ""
+        if "CHECK_DEADLOCK" not in base_cfg:
+            fd, tmp_name = tempfile.mkstemp(prefix="spock_tlc_", suffix=".cfg")
+            os.close(fd)
+            tmp_cfg = Path(tmp_name)
+            tmp_cfg.write_text(base_cfg + "\nCHECK_DEADLOCK FALSE\n")
+            effective_cfg = str(tmp_cfg)
+
+    spock = find_spock()
+    with tempfile.TemporaryDirectory(prefix="spock_tlc_run_") as tmpd:
+        out_spock = Path(tmpd) / "migrated.spock"
+        cmd = [spock, "migrate", tla_path]
+        if effective_cfg:
+            cmd.append(effective_cfg)
+        cmd.extend(["-o", str(out_spock), "--json"])
+
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+        finally:
+            if tmp_cfg and tmp_cfg.exists():
+                tmp_cfg.unlink(missing_ok=True)
+
+        try:
+            data = json.loads(proc.stdout)
+        except Exception:
+            print(proc.stderr or proc.stdout or f"spock migrate exited {proc.returncode}", file=sys.stderr)
+            return 150
+
+        tc_errs = data.get("typecheck_errors", [])
+        if tc_errs:
+            print("Error: migrated Spock spec failed typecheck:", file=sys.stderr)
+            for e in tc_errs[:10]:
+                print(f"  {e}", file=sys.stderr)
+            return 150
+
+        chk = subprocess.run(
+            [spock, "check", "--exact", "--json", str(out_spock)],
+            capture_output=True,
+            text=True,
+        )
+
+    line = next((ln for ln in chk.stdout.splitlines() if ln.strip().startswith("{")), "")
+    if not line:
+        print(chk.stderr or chk.stdout or f"spock check exited {chk.returncode}", file=sys.stderr)
+        return 150
+
+    v = json.loads(line)
+    generated = v.get("generated", 0)
+    distinct = v.get("distinct", 0)
+    out_obj = v.get("outcome", {})
+    kind = out_obj.get("kind", "") if isinstance(out_obj, dict) else str(out_obj)
+
+    if kind == "ok":
+        print("Model checking completed. No error has been found.")
+        print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
+        return 0
+    if kind == "deadlock":
+        print("Error: Deadlock reached.")
+        print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
+        return 11
+    if kind in ("invariant", "assumption", "step_property", "invariant_violated", "assumption_failed", "action_constraint_violated"):
+        print(f"Error: Invariant violated ({kind}).")
+        print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
+        return 12
+    if kind in ("property", "temporal_violated", "liveness_violated", "property_violated"):
+        print(f"Error: Temporal properties were violated ({kind}).")
+        print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
+        return 13
+    if kind == "error":
+        msg = out_obj.get("message", "") if isinstance(out_obj, dict) else ""
+        print(f"Error: Evaluation error ({msg}).", file=sys.stderr)
+        return 75
+
+    print(f"Error: {kind}", file=sys.stderr)
+    return 150
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

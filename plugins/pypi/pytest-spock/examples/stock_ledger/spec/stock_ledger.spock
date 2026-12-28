@@ -1,0 +1,48 @@
+// Can a warehouse reserve more units than it owns?
+// Free units move to Held; cancel returns them. The sum is an inductive
+// invariant, not just a fact seen in the reachable states of the small model.
+const STOCK: Int;
+const RETURN_UNIT: Bool;
+
+struct State { free: Int, held: Int }
+
+impl State {
+    action init() -> State { State { free: STOCK, held: 0 } }
+
+    action reserve(self) -> State {
+        require self.free > 0;
+        State { free: self.free - 1, held: self.held + 1 }
+    }
+
+    action cancel(self) -> State {
+        require self.held > 0;
+        let credit = if RETURN_UNIT { 1 } else { 0 };
+        State { free: self.free + credit, held: self.held - 1 }
+    }
+
+    action next(self) -> State { any { self.reserve(), self.cancel() } }
+
+    fn conservation(self) -> Bool { self.free + self.held == STOCK }
+    fn nonnegative(self) -> Bool { self.free >= 0 && self.held >= 0 }
+    fn within_stock(self) -> Bool { self.held <= STOCK }
+}
+
+fn has_stock() -> Bool { STOCK >= 0 }
+
+model conserved {
+    const STOCK = 2;
+    const RETURN_UNIT = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [has_stock];
+    invariants = [State::conservation, State::within_stock];
+    inductive = [State::conservation, State::nonnegative];
+    deadlock = false;
+}
+
+// Forgetting the credit breaks conservation as soon as a reservation is canceled.
+model lost_unit {
+    ..conserved;
+    const RETURN_UNIT = false;
+    expect = invariant(State::conservation);
+}

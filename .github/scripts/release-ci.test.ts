@@ -6,8 +6,8 @@ import { ARCHIVES, CRATES, NPM, OUTPUT, TARGETS, parseVersion, parseTag, parseSh
   parseManifest, checkVersions, reconcileBytes, latestDecision, object, type Manifest, type FileIdentity } from "./release/model";
 import { hash, identity, integrity, localFile, readRemote, requirePublisher, sourceGuard, tarMember, verifyFiles } from "./release/io";
 import { gcAsset, GC_ASSETS } from "./release/bootstrap";
-import { crateState, githubState, npmState, publishCrates, publishGithub, publishNpm,
-  requireNpmOidc, bootstrapCrate, cargoBatches, type Providers } from "./release/publish";
+import { crateState, npmState, publishCrates, publishGithub, publishNpm,
+  requireNpmOidc, requireExistingCrates, type Providers } from "./release/publish";
 
 import { assertReleaseEnvironment, assertSourceCi } from "./release/environment";
 import { assertCredentialIsolation, credentialPaths } from "./release/credentials";
@@ -68,8 +68,8 @@ describe("release boundary parsers", () => {
   for (const invalid of ["abc", "A".repeat(40), "a".repeat(39), source + "\n"]) {
     test("reject source " + JSON.stringify(invalid), () => expect(() => parseSha(invalid)).toThrow());
   }
-  test("publish12, vendor5, npm2 explicit", () => {
-    expect(CRATES).toHaveLength(12); expect(Object.keys(TARGETS)).toHaveLength(5); expect(NPM).toHaveLength(2);
+  test("publish13, vendor5, npm3 explicit", () => {
+    expect(CRATES).toHaveLength(15); expect(Object.keys(TARGETS)).toHaveLength(5); expect(NPM).toHaveLength(3);
   });
   test("check actual source without git/network or version relabel", () => {
     const root = resolve(import.meta.dir, "../..");
@@ -199,15 +199,65 @@ describe("reconcile, never existence-only", () => {
   });
   test("GitHub unexpected assets refuse without delete or clobber", async () => {
     const manifest = makeManifest(temporary()), docs = new Map<string, unknown>();
-    docs.set(`https://api.github.com/repos/leostera/spock/releases/tags/${tag}`, { id: 1, tag_name: tag, draft: false, prerelease: false, assets: [{ name: "unexpected" }] });
+    docs.set(RELEASES, [{ id: 1, tag_name: tag, draft: false, prerelease: false, assets: [{ name: "unexpected" }] }]);
     const { io, calls } = mockIo(docs, { GH_TOKEN: "fixture-only" });
     await expect(publishGithub(manifest, io)).rejects.toThrow("unexpected"); expect(calls).toHaveLength(0);
   });
   test("GitHub absent token refuses creation", async () => {
-    const manifest = makeManifest(temporary()), docs = new Map<string, null>();
-    docs.set(`https://api.github.com/repos/leostera/spock/releases/tags/${tag}`, null);
+    const manifest = makeManifest(temporary()), docs = new Map<string, unknown>([[RELEASES, []]]);
     const { io, calls } = mockIo(docs);
     await expect(publishGithub(manifest, io)).rejects.toThrow("token absent"); expect(calls).toHaveLength(0);
+  });
+});
+const RELEASES = "https://api.github.com/repos/leostera/spock/releases?per_page=100";
+/** A fake GitHub whose releases become immutable once published, like the real repository. */
+function fakeGithub(manifest: Manifest, initial: { draft: boolean; assets: string[] } | null) {
+  const docs = new Map<string, unknown | Uint8Array | null>();
+  let release = initial ? { ...initial, assets: [...initial.assets] } : null;
+  const asset = (name: string) => ({ name, state: "uploaded", size: manifest.archives[name]!.size,
+    digest: "sha256:" + manifest.archives[name]!.sha256,
+    browser_download_url: `https://github.com/leostera/spock/releases/download/${tag}/${name}` });
+  const sync = () => {
+    docs.set(RELEASES, release ? [{ id: 7, tag_name: tag, draft: release.draft, prerelease: false, assets: release.assets.map(asset) }] : []);
+    for (const name of Object.keys(manifest.archives)) docs.set(`https://github.com/leostera/spock/releases/download/${tag}/${name}`, bytes);
+  };
+  sync();
+  const { io, calls } = mockIo(docs, { GH_TOKEN: "fixture-only" });
+  const nameOf = (path: string) => Object.keys(manifest.archives).find(n => manifest.archives[n]!.path === path)!;
+  io.run = async args => {
+    calls.push(args);
+    if (args[2] === "create") {
+      expect(args).toContain("--draft");
+      release = { draft: true, assets: args.filter(a => a.includes("/archives/")).map(nameOf) };
+    } else if (args[2] === "upload") {
+      if (!release!.draft) throw new Error("HTTP 422: Cannot upload assets to an immutable release");
+      release!.assets.push(nameOf(args[4]!));
+    } else if (args[2] === "edit") {
+      expect(args).toContain("--draft=false"); release!.draft = false;
+    }
+    sync();
+    return { exitCode: 0, stdout: "" };
+  };
+  return { io, calls, state: () => release };
+}
+describe("GitHub release is complete before it becomes immutable", () => {
+  test("fresh release attaches every asset to a draft, then publishes", async () => {
+    const manifest = makeManifest(temporary()), gh = fakeGithub(manifest, null);
+    await publishGithub(manifest, gh.io);
+    expect(gh.calls.map(c => c[2])).toEqual(["create", "edit"]);
+    expect(gh.state()).toEqual({ draft: false, assets: Object.keys(manifest.archives) });
+    gh.calls.length = 0; await publishGithub(manifest, gh.io); expect(gh.calls).toHaveLength(0);
+  });
+  test("interrupted draft uploads only missing assets, then publishes", async () => {
+    const manifest = makeManifest(temporary()), names = Object.keys(manifest.archives);
+    const gh = fakeGithub(manifest, { draft: true, assets: names.slice(0, 1) });
+    await publishGithub(manifest, gh.io);
+    expect(gh.calls.map(c => c[2])).toEqual([...names.slice(1).map(() => "upload"), "edit"]);
+    expect(gh.state()!.draft).toBe(false);
+  });
+  test("published release missing assets stops: immutable releases cannot gain assets", async () => {
+    const manifest = makeManifest(temporary()), gh = fakeGithub(manifest, { draft: false, assets: [] });
+    await expect(publishGithub(manifest, gh.io)).rejects.toThrow("cut a new version"); expect(gh.calls).toHaveLength(0);
   });
 });
 describe("transport failure is never absence", () => {
@@ -257,25 +307,48 @@ describe("successful mocked publication and retry", () => {
     expect(calls.flat()).not.toContain("--clobber");
     calls.length = 0; await publishNpm(manifest, root, io); expect(calls).toHaveLength(0);
   });
-  test("real first-LSP plan scopes bootstrap credential to exactly one package", async () => {
+  test("a changed Cargo repack stops before any upload", async () => {
     const root = temporary(), manifest = makeManifest(root), docs = new Map<string, unknown | Uint8Array | null>();
     mkdirSync(join(root, "target/package"), { recursive: true });
     for (const name of CRATES) {
-      writeFileSync(join(root, `target/package/${name}-${version}.crate`), bytes);
-      docs.set(`https://crates.io/api/v1/crates/${name}/${version}`, null);
-      docs.set(`https://crates.io/api/v1/crates/${name}`, name === "spock_lsp" ? null : { crate: { id: name } });
+      docs.set(`https://crates.io/api/v1/crates/${name}/${version}`, name === "spock_cache" ? null
+        : { version: { crate: name, num: version, yanked: false, checksum: hash(bytes) } });
+      docs.set(`https://static.crates.io/crates/${name}/${name}-${version}.crate`, bytes);
+      docs.set(`https://crates.io/api/v1/crates/${name}`, { crate: { id: name } });
     }
-    const { io } = mockIo(docs, { CARGO_REGISTRY_TOKEN: "fixture-oidc", SPOCK_LSP_BOOTSTRAP_TOKEN: "fixture-lsp-only" });
+    const { io } = mockIo(docs, { CARGO_REGISTRY_TOKEN: "fixture-oidc" });
+    const commands: string[][] = [];
+    io.run = async args => {
+      commands.push(args);
+      if (args[2] === "package") writeFileSync(join(root, `target/package/spock_cache-${version}.crate`), "changed");
+      return { exitCode: 0, stdout: "" };
+    };
+    const cwd = process.cwd();
+    try {
+      process.chdir(root);
+      await expect(publishCrates(manifest, io)).rejects.toThrow("Cargo repack differs");
+    } finally { process.chdir(cwd); }
+    expect(commands.map(args => args[2])).toEqual(["package"]);
+  });
+  test("all missing crates publish in one OIDC upload; a rerun uploads nothing", async () => {
+    const root = temporary(), manifest = makeManifest(root), docs = new Map<string, unknown | Uint8Array | null>();
+    mkdirSync(join(root, "target/package"), { recursive: true });
+    for (const name of CRATES) {
+      docs.set(`https://crates.io/api/v1/crates/${name}/${version}`, null);
+      docs.set(`https://crates.io/api/v1/crates/${name}`, { crate: { id: name } });
+    }
+    const { io } = mockIo(docs, { CARGO_REGISTRY_TOKEN: "fixture-oidc" });
     const uploads: { selected: string[]; token: string | undefined }[] = [];
     io.run = async (args, env) => {
-      if (args.includes("metadata")) return { exitCode: 0, stdout: JSON.stringify({ packages: CRATES.map(name => ({
-        name, dependencies: name === "spock-cli" ? [{ name: "spock_lsp", kind: null }] : [],
-      })) }) };
-      if (!args.includes("--dry-run")) {
-        const excluded = args.flatMap((a, i) => a === "--exclude" ? [args[i + 1]!] : []);
-        const selected = CRATES.filter(n => !excluded.includes(n));
+      expect(args).not.toContain("--dry-run");
+      const excluded = args.flatMap((a, i) => a === "--exclude" ? [args[i + 1]!] : []);
+      const selected = CRATES.filter(n => !excluded.includes(n));
+      if (args[2] === "package") {
+        expect(excluded).toContain("spock_oracle"); expect(excluded).toContain("spock_wasm");
+        expect(env?.CARGO_REGISTRY_TOKEN).toBeUndefined();
+        for (const name of selected) writeFileSync(join(root, `target/package/${name}-${version}.crate`), bytes);
+      } else if (args[2] === "publish") {
         uploads.push({ selected, token: env?.CARGO_REGISTRY_TOKEN });
-        expect(env?.SPOCK_LSP_BOOTSTRAP_TOKEN).toBeUndefined();
         for (const name of selected) {
           docs.set(`https://crates.io/api/v1/crates/${name}/${version}`, { version: { crate: name, num: version, yanked: false, checksum: hash(bytes) } });
           docs.set(`https://static.crates.io/crates/${name}/${name}-${version}.crate`, bytes);
@@ -285,10 +358,7 @@ describe("successful mocked publication and retry", () => {
     };
     const cwd = process.cwd();
     try { process.chdir(root); await publishCrates(manifest, io); } finally { process.chdir(cwd); }
-    expect(uploads).toHaveLength(3);
-    expect(uploads[0]!.token).toBe("fixture-oidc");
-    expect(uploads[1]).toEqual({ selected: ["spock_lsp"], token: "fixture-lsp-only" });
-    expect(uploads[2]).toEqual({ selected: ["spock-cli"], token: "fixture-oidc" });
+    expect(uploads).toEqual([{ selected: [...CRATES], token: "fixture-oidc" }]);
     uploads.length = 0;
     try { process.chdir(root); await publishCrates(manifest, io); } finally { process.chdir(cwd); }
     expect(uploads).toHaveLength(0);
@@ -297,17 +367,14 @@ describe("successful mocked publication and retry", () => {
 describe("release environment never auto-created", () => {
   const env = () => ({
     name: "release",
-    protection_rules: [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { id: 854222 } }] }],
+    protection_rules: [{ type: "branch_policy" }],
     deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
   });
   const policies = () => ({ total_count: 1, branch_policies: [{ name: "v*", type: "tag" }] });
-  test("exact owner reviewer and only tag v*", () => expect(() => assertReleaseEnvironment(env(), policies())).not.toThrow());
-  for (const kind of ["no-reviewer", "wrong-user", "team", "all-branches", "main-policy", "extra-policy", "missing-env"]) {
+  test("no reviewer and only tag v*", () => expect(() => assertReleaseEnvironment(env(), policies())).not.toThrow());
+  for (const kind of ["all-branches", "main-policy", "extra-policy", "missing-env"]) {
     test("refuse " + kind, () => {
       const e: any = env(), p: any = policies();
-      if (kind === "no-reviewer") e.protection_rules = [];
-      if (kind === "wrong-user") e.protection_rules[0].reviewers[0].reviewer.id = 1;
-      if (kind === "team") e.protection_rules[0].reviewers[0].type = "Team";
       if (kind === "all-branches") e.deployment_branch_policy = null;
       if (kind === "main-policy") p.branch_policies[0] = { name: "main", type: "branch" };
       if (kind === "extra-policy") { p.total_count = 2; p.branch_policies.push({ name: "*", type: "branch" }); }
@@ -347,10 +414,24 @@ describe("workflow permission and ordering contract", () => {
   test("build and staging have no publication permissions/secrets", () => {
     for (const name of ["build", "stage"]) {
       const job = object(jobs[name], name);
-      expect(job.environment).toBeUndefined(); expect(job.permissions).toBeUndefined();
+      expect(job.environment).toBeUndefined();
+      const permissions = object(job.permissions ?? workflow.permissions, "permissions");
+      expect(Object.values(permissions).every(value => value === "read")).toBe(true);
       expect(JSON.stringify(job)).not.toContain("secrets.");
     }
     expect(object(workflow.permissions, "permissions")).toEqual({ contents: "read" });
+  });
+  test("every preflight call has authenticated read access to CI and environment", () => {
+    for (const name of ["source", "stage", "apply"]) {
+      const job = object(jobs[name], name);
+      const permissions = object(job.permissions, "permissions");
+      expect(permissions.actions).toBe("read"); expect(permissions.deployments).toBe("read");
+      for (const raw of job.steps as unknown[]) {
+        const step = object(raw, "step");
+        if (typeof step.run !== "string" || !/release-ci.ts (preflight|manifest|reconcile|apply)\b/.test(step.run)) continue;
+        expect(object(step.env, "env").GH_TOKEN).toBe("${{ github.token }}");
+      }
+    }
   });
   test("Cargo packaging and exact hashes checked before OIDC mint", () => {
     const warm = steps.findIndex(s => typeof s.run === "string" && s.run.includes("cargo-packages"));
@@ -380,54 +461,15 @@ describe("required exact-source CI before tagged build/publication", () => {
     expect(() => assertSourceCi({ workflow_runs: [{ ...run(), conclusion: "failure" }, run()] }, source)).toThrow();
   });
 });
-describe("first legitimate spock_lsp bootstrap only", () => {
-  test("absent bootstrap token blocks first publication", async () => {
-    const manifest = makeManifest(temporary()), { io, calls } = mockIo(new Map([
-      ["https://crates.io/api/v1/crates/spock_lsp", null],
-    ]));
-    await expect(bootstrapCrate(manifest, { spock_lsp: "publish" }, io)).rejects.toThrow("SPOCK_LSP_BOOTSTRAP_TOKEN");
+describe("trusted publishing cannot create crates", () => {
+  test("a never-published crate stops with owner instructions", async () => {
+    const { io, calls } = mockIo(new Map([["https://crates.io/api/v1/crates/spock_lsp", null]]));
+    await expect(requireExistingCrates({ spock_lsp: "publish" }, io)).rejects.toThrow("owner must publish it once");
     expect(calls).toHaveLength(0);
   });
-  test("owner token enables only the known unpublished name", async () => {
-    const manifest = makeManifest(temporary()), { io } = mockIo(new Map([
-      ["https://crates.io/api/v1/crates/spock_lsp", null],
-    ]), { SPOCK_LSP_BOOTSTRAP_TOKEN: "fixture-only" });
-    expect(await bootstrapCrate(manifest, { spock_lsp: "publish" }, io)).toBe("spock_lsp");
-  });
-  test("another entirely unpublished crate is never bootstrapped", async () => {
-    const manifest = makeManifest(temporary()), { io } = mockIo(new Map([
-      ["https://crates.io/api/v1/crates/spock_ir", null],
-    ]), { SPOCK_LSP_BOOTSTRAP_TOKEN: "fixture-only" });
-    await expect(bootstrapCrate(manifest, { spock_ir: "publish" }, io)).rejects.toThrow("unexpected unpublished");
-  });
-  test("known crate with missing version requires normal OIDC, not bootstrap", async () => {
-    const manifest = makeManifest(temporary()), { io } = mockIo(new Map([
-      ["https://crates.io/api/v1/crates/spock_lsp", { crate: { id: "spock_lsp" } }],
-    ]));
-    expect(await bootstrapCrate(manifest, { spock_lsp: "publish" }, io)).toBeNull();
-  });
-  test("metadata splits dependencies -> only LSP -> dependent CLI", () => {
-    const packages = CRATES.map(name => ({
-      name, dependencies: name === "spock-cli" ? [{ name: "spock_lsp", kind: null }]
-        : name === "spock_lsp" ? [{ name: "spock_check", kind: null }] : [],
-    }));
-    const batches = cargoBatches([...CRATES], "spock_lsp", { packages });
-    expect(batches[0]!.names).not.toContain("spock-cli");
-    expect(batches[0]!.names).not.toContain("spock_lsp");
-    expect(batches[1]).toEqual({ names: ["spock_lsp"], bootstrap: true });
-    expect(batches[2]).toEqual({ names: ["spock-cli"], bootstrap: false });
-  });
-  test("transitive dependent cannot publish before bootstrap", () => {
-    const packages = CRATES.map(name => ({
-      name, dependencies: name === "spock-cli" ? [{ name: "spock_report", kind: null }]
-        : name === "spock_report" ? [{ name: "spock_lsp", kind: "build" }] : [],
-    }));
-    const batches = cargoBatches([...CRATES], "spock_lsp", { packages });
-    expect(batches[0]!.names).not.toContain("spock_report");
-    expect(batches[2]!.names).toEqual(expect.arrayContaining(["spock-cli", "spock_report"]));
-  });
-  test("missing metadata member refuses bootstrap plan", () => {
-    expect(() => cargoBatches([...CRATES], "spock_lsp", { packages: [] })).toThrow("inventory");
+  test("an existing crate with a new version uses normal OIDC", async () => {
+    const { io } = mockIo(new Map([["https://crates.io/api/v1/crates/spock_lsp", { crate: { id: "spock_lsp" } }]]));
+    await expect(requireExistingCrates({ spock_lsp: "publish" }, io)).resolves.toBeUndefined();
   });
 });
 describe("no persisted authentication fallback", () => {

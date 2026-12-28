@@ -5,7 +5,8 @@ strings, unknown, missing and renamed fields, paths such as `m[k]`, `q[184467440
 and `f.g`, an unknown action, arguments of the wrong number and kind, a line that isn't an
 object, invalid JSON, a BOM, NULs, CRLF, invalid UTF-8, a line repeated). spock trace must
 answer each with a report or a read error: exit 0, 12, 13, 14, 16 or 150 (a match, an invariant
-or a property failing on it, none, a coverage gate, a read error), no panic, no "the engine failed",
+or a property failing on it, none, a coverage gate, a read error), or 20 for an error whose cause
+is budget (a run past --max-states) and for nothing else, no panic, no "the engine failed",
 no signal, within the time and memory given. With --wasm PKG (wasm-bindgen's nodejs bindings)
 each also goes through the module's trace(): it may throw a SpockError, never a RangeError or a
 RuntimeError (a trap).
@@ -126,6 +127,13 @@ def mutate(r, lines):
     return out
 
 
+def wrong_exit(code, report):
+    """Whether `code` isn't an exit spock trace may give with `report`, its parsed --json."""
+    outcome = report.get("outcome") if isinstance(report, dict) else None
+    budget = isinstance(outcome, dict) and (outcome.get("kind"), outcome.get("cause")) == ("error", "budget")
+    return code not in (0, 12, 13, 14, 16, 20, 150) or (code == 20) != budget
+
+
 def encode(lines):
     parts = []
     for l in lines:
@@ -186,13 +194,17 @@ def main():
         code, text, err = run([a.spock, "trace", spec, path, "--model", model, "--json"], a.timeout,
                               max_rss_mb=a.max_rss_mb)
         try:
-            msg = json.loads(text).get("outcome", {}).get("message") or ""
-        except (ValueError, AttributeError):
+            report = json.loads(text)
+        except ValueError:
+            report = None
+        try:
+            msg = report.get("outcome", {}).get("message") or ""
+        except AttributeError:
             msg = ""
         problems = []
         if code == "timeout" or code == "rss":
             problems.append(f"{code}")
-        elif not isinstance(code, int) or code < 0 or code not in (0, 12, 13, 14, 16, 150):
+        elif not isinstance(code, int) or wrong_exit(code, report):
             problems.append(f"exit {code}")
         if panicked(err) or "the engine failed" in msg:
             problems.append("panic: " + (msg or err.strip())[:200])

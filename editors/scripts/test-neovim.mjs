@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// End-to-end acceptance of the README's one-line spec through real lazy.nvim,
+// End-to-end acceptance of the README's install spec through real lazy.nvim,
 // nvim-treesitter and `spock lsp`. No mocks, user configuration changes, or network
 // fetches: lazy clones a private Git snapshot of the candidate plugin, then builds its
 // actual C parser and talks to the given spock's language server.
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,7 +35,7 @@ const only = args.includes('--only') ? args[args.indexOf('--only') + 1].split(',
 for (const [name, path] of [['lazy.nvim', lazy], ['nvim-treesitter (main branch)', treesitter]]) {
   assert(existsSync(join(path, 'lua')), 'Pass --' + (name === 'lazy.nvim' ? 'lazy' : 'treesitter') + ' PATH to an installed ' + name);
 }
-const work = mkdtempSync(join(tmpdir(), 'spock Neovim '));
+const work = realpathSync(mkdtempSync(join(tmpdir(), 'spock Neovim ')));
 function run(command, values, options = {}) {
   const child = spawnSync(command, values, { encoding: 'utf8', timeout: 180000, ...options });
   assert.equal(child.status, 0, command + ' ' + values.join(' ') + '\n' + child.stdout + '\n' + child.stderr);
@@ -53,7 +53,7 @@ try {
   }
   const repo = join(work, 'repo');
   mkdirSync(repo);
-  for (const path of ['plugin', 'editors/spock.nvim', 'editors/tree-sitter-spock']) {
+  for (const path of ['editors/spock.nvim', 'editors/tree-sitter-spock']) {
     cpSync(join(project, path), join(repo, path), {
       recursive: true,
       filter: file => !file.includes('node_modules') && !file.endsWith('parser.so') && !file.endsWith('.o'),

@@ -1,0 +1,21 @@
+[project]
+name = "spock-example-stock-ledger"
+version = "0.1.0"
+description = "Runnable pytest-spock example verifying a stdlib-logging StockLedger against stock_ledger.spock"
+requires-python = ">=3.10"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=7.0",
+    "spock-trace",
+    "pytest-spock",
+]
+
+[tool.uv.sources]
+spock-trace = { path = "../../../spock-trace", editable = true }
+pytest-spock = { path = "../..", editable = true }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

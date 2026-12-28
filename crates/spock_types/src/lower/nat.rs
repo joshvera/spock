@@ -98,14 +98,29 @@ impl Lowerer<'_> {
                     Type::Set(t) | Type::Seq(t) => todo.push((*t, false)),
                     Type::Map(k, v) => todo.extend([(*k, false), (*v, false)]),
                     Type::Tuple(items) => todo.extend(items.iter().map(|t| (*t, false))),
-                    Type::Nat | Type::Bool | Type::Int | Type::Range { .. } | Type::BitVec(_) => {}
+                    Type::Nat
+                    | Type::Bool
+                    | Type::Int
+                    | Type::Range { .. }
+                    | Type::BitVec(_)
+                    | Type::Float(_)
+                    | Type::Rational
+                    | Type::Char
+                    | Type::String => {}
                 }
                 continue;
             }
             // Every child is cached before its parent reaches this point.
             let widened = match original {
                 Type::Nat => self.int_ty(),
-                Type::Bool | Type::Int | Type::Range { .. } | Type::BitVec(_) => current,
+                Type::Bool
+                | Type::Int
+                | Type::Range { .. }
+                | Type::BitVec(_)
+                | Type::Float(_)
+                | Type::Rational
+                | Type::Char
+                | Type::String => current,
                 Type::Def(id) => match self.option_inner.get(&id).copied() {
                     Some(inner) => {
                         let widened = self.sibling_tys[&inner];

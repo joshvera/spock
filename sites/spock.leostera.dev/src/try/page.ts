@@ -5,6 +5,7 @@
  * carries as JSON; the first one is already in the editor before any script runs.
  */
 import { esc } from '../html.ts';
+import { topbar } from '../ui.ts';
 import { EXAMPLES } from './examples.ts';
 
 /** The state limits offered, as `--max-distinct`; the default is the one marked. */
@@ -39,7 +40,7 @@ export function playground(): string {
 <meta property="og:description" content="Model check a spock spec in your browser.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://spock.leostera.dev/try">
-<link rel="icon" type="image/svg+xml" href="/spock.svg">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="preload" href="/fonts/bricolage.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/site.css">
 <link rel="stylesheet" href="/try/play.css">
@@ -47,16 +48,15 @@ export function playground(): string {
 <title>spock playground</title>
 </head>
 <body class="play">
-<header class="bar">
-  <a class="home" href="/" title="spock home"><img src="/spock.svg" width="26" height="26" alt=""><span>spock</span></a>
-  <span class="crumb">playground</span>
+${topbar('try')}
+<div class="bar" role="toolbar" aria-label="Playground controls">
   <label class="field"><span>Example</span><select id="example">${options}</select></label>
   <label class="field"><span>Model</span><select id="model"><option>${esc(first.model)}</option></select></label>
   <label class="field"><span>Stop at</span><select id="limit">${limits}</select></label>
   <span class="grow"></span>
   <button id="share" class="quiet" type="button">Share</button>
   <button id="run" class="primary" type="button" disabled>Check <kbd id="run-key">Ctrl ↵</kbd></button>
-</header>
+</div>
 <main class="panes">
   <section class="pane spec" aria-labelledby="file">
     <div class="pane-head"><h1 id="file">${esc(first.file)}</h1><p id="blurb">${esc(first.blurb)}</p><span id="format-status" role="status" aria-live="polite"></span><button id="format" class="quiet" type="button" aria-keyshortcuts="Alt+Shift+F" title="Format (Shift+Alt+F). Also formats edits when you leave the editor.">Format</button><button id="kept" class="quiet" type="button" hidden>Back to my draft</button></div>

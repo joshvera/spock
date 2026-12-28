@@ -69,8 +69,7 @@ fn run(next: &str, model: &str, backend: Backend) -> Report {
 fn run_source(source: &str, model: &str, backend: Backend) -> Report {
     let program = spock_types::load("any_arms.spock", source, Some(model))
         .unwrap_or_else(|e| panic!("{}", e.render("any_arms.spock", source)));
-    let options =
-        Options { workers: 1, progress: false, max_distinct: None, expected_distinct: None };
+    let options = Options { workers: 1, progress: false, max_distinct: None, ..Options::default() };
     check_on(&program, &options, backend)
 }
 

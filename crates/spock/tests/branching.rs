@@ -109,9 +109,6 @@ fn successful_witnesses_replay_with_actions_arguments_and_states() {
 
 #[test]
 fn smt_does_not_claim_a_branching_result() {
-    if !Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()) {
-        return;
-    }
     for (cmd, args) in [("prove", vec!["--json"]), ("check", vec!["--symbolic", "--json"])] {
         let out = spock(cmd, "no_rollback", &args);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();

@@ -78,7 +78,7 @@ Three facts constrain the design.
 
 - Threads in wasm. Workers have none.
 - Proofs and symbolic checking (RFD0009) in wasm, in this RFD's first phase. `spock_smt`'s
-  own prover is pure Rust and could follow. z3 and cvc5 run as subprocesses and can't.
+  pure Rust prover followed in phase two. Z3 and cvc5 require subprocesses.
 - The GPU (RFD0010), the cache (RFD0002), and the oracle (RFD0003) in wasm.
 - Reading TLA+. spock reads only `.spock` files, in wasm too.
 
@@ -582,6 +582,115 @@ Object couldn't validate its steps synchronously, inside its own transaction.
 - **RFD0004's VM.** The loop ran everything until 2026-11-30, and machine code was checked
   against it. Now the comparison goes both ways.
 
+## Deployed Worker measurements, 2026-12-27
+
+An isolated workers.dev deployment loaded the wasm-release build using
+`initSync`. It had no account bindings. The [raw measurements](data/0011-worker-depth.json)
+include the module digest and compatibility date. For each of the eight shapes
+in [the deep test](../../crates/spock_wasm/workerd/test/deep.test.mjs), binary
+search in Node located the largest accepted depth. The next larger input
+produced the frontend's nesting diagnostic. A fresh request to the deployed
+Worker then ran each accepted depth, starting with the nested conditionals.
+
+All eight checks completed with two distinct states, including 55 nested
+conditionals, 35 calls and a 492-term disjunction. This establishes headroom
+for those inputs. It does not measure the host's stack in bytes or justify
+reducing the wasm stack allocation.
+
+The [linear stack measurements](data/0011-linear-stack.json) use the same
+module under Node. Run `node js/stack.mjs` in `crates/spock_wasm` after
+building the package. The test fills the reserved stack with two alternating
+byte patterns between calls and records the lowest byte overwritten, including
+the refused input at the next depth. Nested conditionals touched the deepest
+location, 196,656 bytes below the initial stack pointer. This is a lower bound
+on the stack pointer's maximum displacement. A function can reserve space it
+never writes. Keep the 8 MiB allocation pending measurements of other paths,
+including symbolic solving and trace sessions. The WebAssembly linear stack
+and V8's host stack are separate limits.
+
+The Worker also ran 20 two-state checks in a single synchronous loop.
+`Date.now()` and `performance.now()` measured zero elapsed time across that
+loop. Each shape and the last loop iteration reported zero seconds. Treat zero
+as an unavailable CPU measurement in this environment. Use an external clock
+for request latency and separate that measurement from model-checking time.
+Both temporary deployments were removed.
+
+## Local solver build and seven searches, 2026-12-27
+
+The [private package](../../crates/spock_wasm/README.md) now exposes `prove` and
+`check` with `symbolic: true` in addition to explicit search. Its in-process Rust
+solver uses a single worker without a filesystem cache. A host that needs a hard
+deadline can terminate the worker running a synchronous call.
+
+Repeating `node js/stack.mjs` on this [wasm-release build](data/0011-stack-release.json)
+touched 196,880 bytes at the deepest accepted conditional. This reruns the same
+eight shapes. It gives no bound for the solver's own stack use.
+
+The [search measurements](data/0011-v8-pinned.json) compare the native JIT, the
+native VM and the Wasm VM on Node. The two VMs and the JIT agreed on all seven
+explicit search reports after removing elapsed time and expectation metadata.
+The Huang run exposed a wasm32 allocation bug. At chunk 16 a left shift wrapped
+the next allocation size to zero. The corrected build completes all 1,165,101
+generated states at depth 21.
+
+| Spec | Model | Distinct | JIT (s) | VM (s) | V8 (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| token_ring | six | 46,656 | 0.197 | 0.324 | 0.358 |
+| acp_sb | valid | 54,944 | 0.202 | 0.326 | 0.444 |
+| dijkstra_mutex | three | 90,882 | 1.651 | 2.137 | 3.166 |
+| huang | five | 81,256 | 6.083 | 14.236 | 18.405 |
+| simple_regular | eight | 277,726 | 0.418 | 1.839 | 1.667 |
+| multi_paxos | small | 343,796 | 1.358 | 2.713 | 3.533 |
+| btree | mc | 374,727 | 2.670 | 4.832 | 8.393 |
+
+Each cell is the median checker time of three runs after one warm-up per mode.
+Rotate the order of the modes by one position each round. For the CLI set
+`SPOCK_VM=0` or `1` and run
+`spock check PATH --model MODEL --workers 1 --json --no-cache --no-config --ignore-expect`.
+For V8 load the package once with `initSync` and call `check(source, {model, path})`.
+The CLI starts a new process each time, so the raw `wallMs` values include
+different startup costs. The native release used 16 codegen units with LTO off.
+The Wasm package was built later in the same development pass. The data file
+identifies both artifacts by digest.
+
+The Linux host ran other jobs. Its one-minute load average went from 27.78 to
+21.79. The harness pinned Node and the child processes to logical CPU 15.
+`cpuTicks` and `siblingTicks` count busy ticks from /proc/stat on CPUs 15 and 47,
+including other work. The sibling had substantial activity during Huang. Repeat
+on an idle machine with matched revisions before drawing speed conclusions.
+
+## Quiet-core repeat, 2026-12-28
+
+The [raw results](data/0011-v8-quiet.json) cover the same seven searches
+with both binaries built from `e36c6b81`. The native release again used
+16 codegen units with LTO off. The Wasm package used the `wasm-release` profile.
+After building, run the [Linux harness](../../redteam/wasm/timing.mjs) at the
+repository root with the CLI path, Wasm package directory and output JSON path.
+
+The host had 64 logical CPUs. One-minute load averaged 4.53 at the start
+and 6.54 at the end, with a maximum sample of 6.54 during the recorded
+runs. Node and every child process ran on CPU 12. The other hardware thread on
+the core, CPU 44, accumulated one busy tick (0.01 s) across
+the 63 timed samples. The harness checks report equality before recording a
+sample. Every search agreed across all three backends, including state counts
+and depth.
+
+| Spec | Model | JIT (s) | VM (s) | V8 (s) | V8 / JIT |
+| --- | --- | ---: | ---: | ---: | ---: |
+| token_ring | six | 0.159 | 0.269 | 0.292 | 1.84× |
+| acp_sb | valid | 0.156 | 0.275 | 0.372 | 2.38× |
+| dijkstra_mutex | three | 1.216 | 1.854 | 2.601 | 2.14× |
+| huang | five | 4.808 | 11.866 | 15.108 | 3.14× |
+| simple_regular | eight | 0.356 | 1.119 | 1.487 | 4.17× |
+| multi_paxos | small | 1.104 | 2.311 | 2.974 | 2.69× |
+| btree | mc | 2.339 | 4.062 | 6.532 | 2.79× |
+
+The median of the seven per-model ratios was 2.69× for V8 and 1.76× for
+the native VM relative to the native JIT. These are checker times after a
+warm-up and three rotated rounds. They describe these seven finite models
+on one Threadripper host. The earlier 31-model study used a different set.
+No Worker CPU time is inferred from these Node measurements.
+
 ## Unresolved questions
 
 ### Before acceptance (for Leo)
@@ -593,7 +702,7 @@ Object couldn't validate its steps synchronously, inside its own transaction.
 
 - **The loop's speed in V8.** Under node, at a load of about 11, the module took 2.97 times
   as long as native machine code at the median, and 1.41 to 4.73 times, on the 31 models
-  native takes 0.5 s or more for (54ea5af). A measurement on a quiet machine is to come.
+  native takes 0.5 s or more for (54ea5af). See the seven-model quiet-core repeat above.
 - **The `.wasm`'s size** with `opt-level = "z"`, against release's 1.88 MB.
 - **A memory budget (for Leo).** The module stops at 2 GiB (Memory), which a browser's tab
   holds, and a Worker's 128 MB doesn't. `max_distinct` doesn't bound a liveness check's
@@ -602,9 +711,6 @@ Object couldn't validate its steps synchronously, inside its own transaction.
   tuples reaches 1.9 GB before its error. A budget in bytes, counted by the module's
   allocator and checked where `max_distinct` is and as the product grows, would end a check
   with an error that names it before the check outgrows a Worker.
-- **A deployed Worker's stack.** workerd, as wrangler runs it, gives V8 984 KB, and the
-  deepest specs need less than 200 KB of it (Calls that don't return). A deployed Worker's
-  stack is to be measured, from an `exp/` worktree's deploy.
 - **A session's memory (for Leo).** A session keeps each event's line and states, so a
   Durable Object's session grows with its trace. Natively, `spock trace` on a counter's
   trace, which keeps the same and the trace too, peaks at 19.6 MiB at 10,000 events, 87.5
@@ -617,7 +723,7 @@ Object couldn't validate its steps synchronously, inside its own transaction.
 ### Out of scope
 
 - Splitting a check across Durable Objects.
-- `spock_smt` in wasm: its prover without rayon or subprocesses, in a phase of its own.
+- External prover subprocesses in wasm.
 
 ## Future possibilities
 

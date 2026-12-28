@@ -84,11 +84,11 @@ fn published_loaders_accept_read_only_files_and_use_the_rooted_pipeline() {
             }
         }
     }
-    let source = format!("use lib/a;\n{MODEL}");
+    let source = format!("use lib::a;\n{MODEL}");
     let path = "mem/spec/main.spock";
     let program = spock_types::load_all_with(path, &source, None, &ReadOnly)
         .unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(const_names(&program), ["a::b::B"]);
+    assert_eq!(const_names(&program), ["b::B"]);
     let file = spock_syntax::parse(&source).unwrap_or_else(|e| panic!("{e:?}"));
     let lowered = spock_types::lower_with_expect_files(&file, path, None, &ReadOnly)
         .unwrap_or_else(|e| panic!("{e:?}"));
@@ -99,19 +99,19 @@ fn published_loaders_accept_read_only_files_and_use_the_rooted_pipeline() {
         ReadOnly.identity("mem/spec/./lib/../b.spock").unwrap_or_else(|e| panic!("{e}")),
         FileIdentity::lexical("mem/spec/b.spock")
     );
-    let missing = format!("use lib/missing;\n{MODEL}");
+    let missing = format!("use lib::missing;\n{MODEL}");
     let error = first_error(spock_types::load_all_with(path, &missing, None, &ReadOnly));
     assert_eq!(
         error.message,
-        "`use lib/missing` names mem/spec/lib/missing.spock, which can't be read: not supplied: mem/spec/lib/missing.spock"
+        "`use lib::missing` names mem/spec/lib/missing.spock, which can't be read: not supplied: mem/spec/lib/missing.spock"
     );
 }
 
 #[test]
 fn nested_modules_resolve_from_the_root_not_from_the_file_using_them() {
     let memory = Memory::new(&[
-        ("p/spec/main.spock", &format!("use lib/net/queue;\n{MODEL}")),
-        ("p/spec/lib/net/queue.spock", "use b;\nuse lib/b as lb;\nconst Q: Int = b::B + lb::B;\n"),
+        ("p/spec/main.spock", &format!("use lib::net::queue;\n{MODEL}")),
+        ("p/spec/lib/net/queue.spock", "use b;\nuse lib::b as lb;\nconst Q: Int = b::B + lb::B;\n"),
         ("p/spec/b.spock", "const B: Int = 1;\n"),
         ("p/spec/lib/b.spock", "const B: Int = 2;\n"),
         // What a relative `use b` in lib/net/ would read: never read.
@@ -119,7 +119,7 @@ fn nested_modules_resolve_from_the_root_not_from_the_file_using_them() {
     ]);
     let root = SourceRoot::infer("p/spec/main.spock");
     let program = load("p/spec/main.spock", &root, &memory).unwrap_or_else(|d| panic!("{d:?}"));
-    assert_eq!(const_names(&program), ["queue::Q", "queue::b::B", "queue::lb::B"]);
+    assert_eq!(const_names(&program), ["b::B", "lib::b::B", "lib::net::queue::Q"]);
     assert_eq!(
         program.files,
         ["p/spec/main.spock", "p/spec/lib/net/queue.spock", "p/spec/b.spock", "p/spec/lib/b.spock"]
@@ -131,24 +131,24 @@ fn nested_modules_resolve_from_the_root_not_from_the_file_using_them() {
 fn a_cycle_names_its_modules_from_the_root() {
     let memory = Memory::new(&[
         ("p/spec/lib/a.spock", &format!("use b;\n{MODEL}")),
-        ("p/spec/b.spock", &format!("use lib/a;\n{MODEL}")),
+        ("p/spec/b.spock", &format!("use lib::a;\n{MODEL}")),
     ]);
     // Either file as the entry finds the same root, and the same cycle.
     let b = first_error(load("p/spec/b.spock", &SourceRoot::infer("p/spec/b.spock"), &memory));
-    assert_eq!(b.message, "`use b` closes a cycle: b -> lib/a -> b");
+    assert_eq!(b.message, "`use b` closes a cycle: b -> lib::a -> b");
     assert_eq!(b.file.as_deref(), Some("p/spec/lib/a.spock"));
     let a =
         first_error(load("p/spec/lib/a.spock", &SourceRoot::infer("p/spec/lib/a.spock"), &memory));
-    assert_eq!(a.message, "`use lib/a` closes a cycle: lib/a -> b -> lib/a");
+    assert_eq!(a.message, "`use lib::a` closes a cycle: lib::a -> b -> lib::a");
     assert_eq!(a.file.as_deref(), Some("p/spec/b.spock"));
 }
 
 #[test]
 fn a_diamond_reads_its_shared_module_once_and_instantiates_it_per_use() {
     let memory = Memory::new(&[
-        ("spec/main.spock", &format!("use lib/left;\nuse lib/right;\n{MODEL}")),
-        ("spec/lib/left.spock", "use lib/base { const N = 1; }\n"),
-        ("spec/lib/right.spock", "use lib/base { const N = 2; }\n"),
+        ("spec/main.spock", &format!("use lib::left;\nuse lib::right;\n{MODEL}")),
+        ("spec/lib/left.spock", "use lib::base { const N = 1; }\n"),
+        ("spec/lib/right.spock", "use lib::base { const N = 2; }\n"),
         ("spec/lib/base.spock", "const N: Int;\nconst TWICE: Int = N + N;\n"),
     ]);
     let program = load("spec/main.spock", &SourceRoot::infer("spec/main.spock"), &memory)
@@ -157,7 +157,7 @@ fn a_diamond_reads_its_shared_module_once_and_instantiates_it_per_use() {
     assert_eq!(program.files.iter().filter(|f| *f == "spec/lib/base.spock").count(), 1);
     let names = const_names(&program);
     assert!(
-        names.contains(&"left::base::TWICE") && names.contains(&"right::base::TWICE"),
+        names.contains(&"lib::left::base::TWICE") && names.contains(&"lib::right::base::TWICE"),
         "{names:?}"
     );
 }
@@ -169,12 +169,12 @@ fn modules_with_one_file_name_need_aliases_and_take_their_own_givens() {
         (
             "spec/aliased.spock",
             &format!(
-                "use lib/a as la {{ const N = 1; }}\nuse other/a as oa {{ const N = 2; }}\n{MODEL}"
+                "use lib::a as la {{ const N = 1; }}\nuse other::a as oa {{ const N = 2; }}\n{MODEL}"
             ),
         ),
         (
             "spec/clash.spock",
-            &format!("use lib/a {{ const N = 1; }}\nuse other/a {{ const N = 2; }}\n{MODEL}"),
+            &format!("use lib::a {{ const N = 1; }}\nuse other::a {{ const N = 2; }}\n{MODEL}"),
         ),
         ("spec/lib/a.spock", base),
         ("spec/other/a.spock", base),
@@ -186,7 +186,7 @@ fn modules_with_one_file_name_need_aliases_and_take_their_own_givens() {
     assert_eq!(clash.message, "this file uses a file as a twice; name one `as` another");
     // A given the used module lacks names the module by its path.
     let lacking = Memory::new(&[
-        ("spec/main.spock", &format!("use lib/a {{ const N = 1; const X = 1; }}\n{MODEL}")),
+        ("spec/main.spock", &format!("use lib::a {{ const N = 1; const X = 1; }}\n{MODEL}")),
         ("spec/lib/a.spock", base),
     ]);
     let error = first_error(load("spec/main.spock", &root, &lacking));
@@ -196,34 +196,34 @@ fn modules_with_one_file_name_need_aliases_and_take_their_own_givens() {
 #[test]
 fn an_explicit_root_serves_an_entry_outside_it() {
     let memory = Memory::new(&[
-        ("examples/demo.spock", &format!("use lib/a;\n{MODEL}")),
+        ("examples/demo.spock", &format!("use lib::a;\n{MODEL}")),
         ("spec/lib/a.spock", "const A: Int = 1;\n"),
         ("examples/lib/a.spock", "const NOT_THIS: Int = 1;\n"),
     ]);
     let program = load("examples/demo.spock", &SourceRoot::new("./spec/"), &memory)
         .unwrap_or_else(|d| panic!("{d:?}"));
-    assert_eq!(const_names(&program), ["a::A"]);
+    assert_eq!(const_names(&program), ["lib::a::A"]);
     // Without it, the entry's own directory is the root.
     let program = load("examples/demo.spock", &SourceRoot::infer("examples/demo.spock"), &memory)
         .unwrap_or_else(|d| panic!("{d:?}"));
-    assert_eq!(const_names(&program), ["a::NOT_THIS"]);
+    assert_eq!(const_names(&program), ["lib::a::NOT_THIS"]);
 }
 
 #[test]
 fn a_missing_module_is_reported_at_the_use_in_the_file_using_it() {
-    let a = "// lib/a uses a module that isn't there.\nuse lib/missing;\n";
+    let a = "// lib/a uses a module that isn't there.\nuse lib::missing;\n";
     let memory = Memory::new(&[
-        ("spec/main.spock", &format!("use lib/a;\n{MODEL}")),
+        ("spec/main.spock", &format!("use lib::a;\n{MODEL}")),
         ("spec/lib/a.spock", a),
     ]);
     let error =
         first_error(load("spec/main.spock", &SourceRoot::infer("spec/main.spock"), &memory));
     assert_eq!(
         error.message,
-        "`use lib/missing` names spec/lib/missing.spock, which can't be read: not in memory"
+        "`use lib::missing` names spec/lib/missing.spock, which can't be read: not in memory"
     );
     assert_eq!(error.file.as_deref(), Some("spec/lib/a.spock"));
-    assert_eq!(&a[error.span.lo as usize..error.span.hi as usize], "lib/missing");
+    assert_eq!(&a[error.span.lo as usize..error.span.hi as usize], "lib::missing");
     assert_eq!(line_col(a, error.span.lo), (2, 5));
 }
 
@@ -233,25 +233,27 @@ fn module_paths_are_names_under_the_root() {
         Ok(_) => panic!("{source} parses"),
         Err(d) => d.message,
     };
-    let leaves = "a module path names a file under the root, without `/` first, `.` or `..`: write `use lib/a;`";
+    let leaves = "a module path names a file under the root, without `::` or `/` first, `.` or `..`: write `use lib::a;`";
     assert_eq!(error("use ../a;"), leaves);
     assert_eq!(error("use /a;"), leaves);
-    assert_eq!(error("use lib/../a;"), leaves);
+    assert_eq!(error("use ::a;"), leaves);
+    assert_eq!(error("use lib::../a;"), leaves);
     assert_eq!(
-        error("use lib/a.spock;"),
-        "a module path separates its names with `/` and leaves out `.spock`: write `use lib/a;`"
+        error("use lib/a;"),
+        "a module path separates its names with `::`, not `/`: write `use lib::a;`"
     );
     assert_eq!(
-        error("use lib/model;"),
-        "expected a directory or file name after `/`, found the keyword `model`"
+        error("use lib::a.spock;"),
+        "a module path separates its names with `::` and leaves out `.spock`: write `use lib::a;`"
     );
-    let Ok(file) = spock_syntax::parse("use lib/net/a as x;") else { panic!("parses") };
+    assert_eq!(error("use lib::model;"), "expected a name after `::`, found the keyword `model`");
+    let Ok(file) = spock_syntax::parse("use lib::net::a as x;") else { panic!("parses") };
     let Some(spock_syntax::ast::Item::Use(u)) = file.items.first() else { panic!("a use") };
-    assert_eq!(u.module.text(), "lib/net/a");
+    assert_eq!(u.module.text(), "lib::net::a");
     assert_eq!(u.name().text, "x");
     assert_eq!(
-        spock_syntax::format("use lib / net/ a as x;\n").as_deref(),
-        Ok("use lib/net/a as x;\n")
+        spock_syntax::format("use lib :: net:: a as x;\n").as_deref(),
+        Ok("use lib::net::a as x;\n")
     );
 }
 
@@ -320,9 +322,9 @@ fn a_missing_disk_identity_keeps_the_requested_path_and_io_cause() {
 fn a_cycle_on_disk_closes_at_the_entry() {
     let scratch = Scratch::new("cycle");
     scratch.write("spec/lib/a.spock", &format!("use b;\n{MODEL}"));
-    let b = scratch.write("spec/b.spock", &format!("use lib/a;\n{MODEL}"));
+    let b = scratch.write("spec/b.spock", &format!("use lib::a;\n{MODEL}"));
     let error = first_error(load_disk(&b, &SourceRoot::infer(&b)));
-    assert_eq!(error.message, "`use b` closes a cycle: b -> lib/a -> b");
+    assert_eq!(error.message, "`use b` closes a cycle: b -> lib::a -> b");
 }
 
 #[cfg(unix)]
@@ -339,20 +341,20 @@ fn links_are_one_file_inside_the_root_and_an_error_outside_it() {
     link("outside", "spec/ext");
     let root = SourceRoot::new(scratch.path("spec"));
 
-    // Two paths to one file: read once, one file of the program.
+    // Two paths to one file: read once, one file of the program, shared unit.
     let both =
-        scratch.write("spec/both.spock", &format!("use lib/a;\nuse alias/a as again;\n{MODEL}"));
+        scratch.write("spec/both.spock", &format!("use lib::a;\nuse alias::a as again;\n{MODEL}"));
     let program = load_disk(&both, &root).unwrap_or_else(|d| panic!("{d:?}"));
-    assert_eq!(const_names(&program), ["a::A", "again::A"]);
+    assert_eq!(const_names(&program), ["lib::a::A"]);
     assert_eq!(program.files.len(), 2, "{:?}", program.files);
 
-    let escape = scratch.write("spec/escape.spock", &format!("use ext/x;\n{MODEL}"));
+    let escape = scratch.write("spec/escape.spock", &format!("use ext::x;\n{MODEL}"));
     let error = first_error(load_disk(&escape, &root));
     let ext = scratch.path("spec/ext/x.spock");
     assert_eq!(
         error.message,
         format!(
-            "`use ext/x` names {}, which links outside the root {}",
+            "`use ext::x` names {}, which links outside the root {}",
             ext.display(),
             scratch.path("spec").display()
         )
@@ -363,4 +365,151 @@ fn links_are_one_file_inside_the_root_and_an_error_outside_it() {
     link("spec/main.spock", "spec/again.spock");
     let error = first_error(load_disk(&main, &root));
     assert_eq!(error.message, "`use again` closes a cycle: main -> again");
+}
+
+#[test]
+fn selective_imports_and_diamond_use_control_active_trait_impls() {
+    let net_src = r#"
+trait Rpc<N, M> {
+    action init() -> Self;
+    action send(self, to: N, m: M) -> Self;
+}
+
+struct GoodRpc<N, M> { msgs: Set<(N, M)> }
+
+impl<N, M> Rpc<N, M> for GoodRpc<N, M> {
+    action init() -> Self { GoodRpc { msgs: {} } }
+    action send(self, to: N, m: M) -> Self { GoodRpc { msgs: self.msgs | {(to, m)} } }
+}
+
+struct ShittyRpc<N, M> { msgs: Set<(N, M)> }
+
+impl<N, M> Rpc<N, M> for ShittyRpc<N, M> {
+    action init() -> Self { ShittyRpc { msgs: {} } }
+    action send(self, to: N, m: M) -> Self {
+        any { ShittyRpc { msgs: self.msgs | {(to, m)} }, self }
+    }
+}
+"#;
+    // `base/net/flaky.spock` imports `base::net` in a diamond and adds `FlakyRpc`.
+    let flaky_src = r#"
+use base::net;
+
+struct FlakyRpc<N, M> { msgs: Set<(N, M)> }
+
+impl<N, M> net::Rpc<N, M> for FlakyRpc<N, M> {
+    action init() -> Self { FlakyRpc { msgs: {} } }
+    action send(self, to: N, m: M) -> Self {
+        any { FlakyRpc { msgs: self.msgs | {(to, m)} }, self }
+    }
+}
+"#;
+    let body = r#"
+type Node;
+type Msg = | Ping
+
+struct App {
+    rpc: any Rpc<Node, Msg>,
+}
+
+impl App {
+    action init() -> App {
+        let rpc = Rpc::<Node, Msg>::init();
+        App { rpc }
+    }
+    action next(self) -> App {
+        any n: Node {
+            let rpc = self.rpc.send(n, Ping);
+            App { rpc }
+        }
+    }
+}
+
+model m {
+    type Node = {a};
+    init = App::init;
+    next = App::next;
+}
+"#;
+    let root = SourceRoot::new("spec");
+
+    // 1. `use base::net::Rpc;` + `use base::net::flaky::FlakyRpc;` -> ONLY FlakyRpc is active!
+    let only_flaky = format!("use base::net::Rpc;\nuse base::net::flaky::FlakyRpc;\n{body}");
+    let mem = Memory::new(&[
+        ("spec/app.spock", &only_flaky),
+        ("spec/base/net.spock", net_src),
+        ("spec/base/net/flaky.spock", flaky_src),
+    ]);
+    let parsed = spock_syntax::parse(&only_flaky).expect("parses");
+    let entry = Entry { path: "spec/app.spock", source: &only_flaky, root: &root, files: &mem };
+    let ms = spock_types::models_in_entry(&parsed, entry);
+    assert_eq!(ms, vec!["m[base::net::Rpc<Node, Msg>=base::net::flaky::FlakyRpc]"]);
+    spock_types::load_entry(entry, Some(&ms[0]), Constants::Bound).expect("lowers FlakyRpc");
+    // Unqualified single active impl also lowers directly without `[..]`!
+    spock_types::load_entry(entry, None, Constants::Bound).expect("lowers sole active impl");
+
+    // 2. `use base::net::{Rpc, GoodRpc};` + `use base::net::flaky::FlakyRpc;` -> GoodRpc + FlakyRpc (NOT ShittyRpc)!
+    let good_and_flaky =
+        format!("use base::net::{{Rpc, GoodRpc}};\nuse base::net::flaky::FlakyRpc;\n{body}");
+    let mem2 = Memory::new(&[
+        ("spec/app.spock", &good_and_flaky),
+        ("spec/base/net.spock", net_src),
+        ("spec/base/net/flaky.spock", flaky_src),
+    ]);
+    let parsed2 = spock_syntax::parse(&good_and_flaky).expect("parses");
+    let entry2 =
+        Entry { path: "spec/app.spock", source: &good_and_flaky, root: &root, files: &mem2 };
+    let ms2 = spock_types::models_in_entry(&parsed2, entry2);
+    assert_eq!(
+        ms2,
+        vec![
+            "m[base::net::Rpc<Node, Msg>=base::net::GoodRpc]",
+            "m[base::net::Rpc<Node, Msg>=base::net::flaky::FlakyRpc]",
+        ]
+    );
+    for m in &ms2 {
+        spock_types::load_entry(entry2, Some(m), Constants::Bound)
+            .unwrap_or_else(|es| panic!("failed {m}: {es:?}"));
+    }
+
+    // 3. `use base::net::*;` -> brings all impls from base/net (GoodRpc + ShittyRpc), NOT flaky!
+    let glob_net = format!("use base::net::*;\n{body}");
+    let mem3 = Memory::new(&[
+        ("spec/app.spock", &glob_net),
+        ("spec/base/net.spock", net_src),
+        ("spec/base/net/flaky.spock", flaky_src),
+    ]);
+    let parsed3 = spock_syntax::parse(&glob_net).expect("parses");
+    let entry3 = Entry { path: "spec/app.spock", source: &glob_net, root: &root, files: &mem3 };
+    let ms3 = spock_types::models_in_entry(&parsed3, entry3);
+    assert_eq!(
+        ms3,
+        vec![
+            "m[base::net::Rpc<Node, Msg>=base::net::GoodRpc]",
+            "m[base::net::Rpc<Node, Msg>=base::net::ShittyRpc]",
+        ]
+    );
+    assert_eq!(mem3.reads("spec/base/net/flaky.spock"), 0);
+
+    // 4. `use base::net::Rpc;` alone -> no active impls!
+    let no_impl = format!("use base::net::Rpc;\n{body}");
+    let mem4 = Memory::new(&[("spec/app.spock", &no_impl), ("spec/base/net.spock", net_src)]);
+    let err = first_error(load("spec/app.spock", &root, &mem4));
+    assert!(err.message.contains("no implementations in scope"), "{}", err.message);
+
+    // 5. Importing a missing item reports a clean diagnostic.
+    let bad_item = format!("use base::net::Nope;\n{MODEL}");
+    let mem5 = Memory::new(&[("spec/app.spock", &bad_item), ("spec/base/net.spock", net_src)]);
+    let err = first_error(load("spec/app.spock", &root, &mem5));
+    assert_eq!(err.message, "module base::net has no item `Nope`");
+}
+
+#[test]
+fn a_present_but_unreadable_module_does_not_fall_back_to_the_library() {
+    let scratch = Scratch::new("invalid-override");
+    let entry = scratch.write("spec/demo.spock", &format!("use spock::math;\n{MODEL}"));
+    let module = scratch.write("spec/spock/math.spock", "");
+    std::fs::write(module, [0xff]).unwrap();
+    let error = first_error(load_disk(&entry, &SourceRoot::infer(&entry)));
+    assert!(error.message.contains("can't be read"), "{error:?}");
 }

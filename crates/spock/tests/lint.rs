@@ -1,4 +1,6 @@
 //! `spock lint`: findings with a fix, a way to verify it, and measured reductions.
+//!
+//! Adapted from Josh Vera's `tests/lint.rs` in `joshvera/vrai` (MIT).
 
 use std::process::Command;
 
@@ -56,6 +58,14 @@ fn a_choose_that_may_break_the_symmetry_is_a_soundness_warning() {
     // And a note that the coverage search stopped at the tie, as the check does.
     assert_eq!(lints.len(), 2, "{report}");
     assert_eq!(lints[1]["code"], "coverage-unavailable", "{report}");
+    let (code_ns, report_ns) = lint(&[
+        "crates/spock/tests/fixtures/symmetry_choose.spock",
+        "--model",
+        "sym",
+        "--no-search",
+    ]);
+    assert_eq!(code_ns, 0, "{report_ns}");
+    assert_eq!(report_ns["lints"].as_array().unwrap().len(), 1, "{report_ns}");
     let l = &lints[0];
     assert_eq!(l["code"], "symmetry-choose");
     assert_eq!(l["class"], "soundness");
@@ -228,4 +238,56 @@ fn a_symmetry_over_one_atom_is_inert() {
     assert_eq!(l["class"], "simplify");
     assert!(l["message"].as_str().unwrap().contains("names W, which has 1 atom"), "{l}");
     assert_eq!(l["fix"], "declare `symmetry = [P];` in sym");
+}
+#[test]
+fn lint_discovers_all_models_across_files_and_default_spec_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec_dir = dir.path().join("spec");
+    std::fs::create_dir_all(&spec_dir).unwrap();
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::copy(
+        manifest.join("tests/fixtures/lint_models.spock"),
+        spec_dir.join("lint_models.spock"),
+    )
+    .unwrap();
+    std::fs::copy(
+        manifest.join("tests/fixtures/symmetry_inert.spock"),
+        spec_dir.join("symmetry_inert.spock"),
+    )
+    .unwrap();
+
+    // Bare `spock lint --json` in a project discovers ./spec and lints every model as JSON lines.
+    let out = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(dir.path())
+        .args(["lint", "--json"])
+        .output()
+        .expect("run spock lint");
+    assert!(
+        out.status.success(),
+        "bare spock lint failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let reports: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad json line {e}: {l}")))
+        .collect();
+    let models: Vec<&str> = reports.iter().filter_map(|r| r["model"].as_str()).collect();
+    assert_eq!(
+        models,
+        vec!["small", "big", "sym"],
+        "expected all 3 models in discovery order: {models:?}"
+    );
+
+    // `--filter` narrows to matching FILE MODEL entries.
+    let filtered = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(dir.path())
+        .args(["lint", "--filter", "symmetry_inert", "--json"])
+        .output()
+        .expect("run spock lint --filter");
+    assert!(filtered.status.success());
+    let single: Value = serde_json::from_slice(&filtered.stdout).expect("single filtered JSON");
+    assert_eq!(single["model"], "sym");
+    assert!(single["lints"].as_array().unwrap().iter().any(|l| l["code"] == "symmetry-inert"));
 }

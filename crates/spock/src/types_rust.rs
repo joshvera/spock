@@ -645,6 +645,10 @@ impl Gen<'_> {
             Type::Bool => "bool".into(),
             // A `Nat` is an `Int` the engine holds in 64 bits and never negative (RFD0018).
             Type::Int | Type::Nat | Type::Range { .. } => "i64".into(),
+            Type::Float(_) => "f64".into(),
+            Type::Rational => "String".into(),
+            Type::Char => "char".into(),
+            Type::String => "String".into(),
             Type::BitVec(_) => {
                 self.uses_bitvec = true;
                 "BitVec".into()

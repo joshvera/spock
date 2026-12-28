@@ -75,15 +75,26 @@ function traces(steps) {
   return { trace: lines(steps), reversed: lines([...steps].reverse()) };
 }
 
+/** Every `.spock` file under `specs/` keyed by repo-relative path for `options.files` (#27). */
+function allSpecFiles(dir = "specs", out = {}) {
+  for (const entry of readdirSync(join(ROOT, dir), { withFileTypes: true })) {
+    const rel = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) allSpecFiles(rel, out);
+    else if (entry.name.endsWith(".spock")) out[rel] = readFileSync(join(ROOT, rel), "utf8");
+  }
+  return out;
+}
+
 test("every model checks in a Worker as natively, and so do traces of its counterexample", async () => {
   const dir = mkdtempSync(join(tmpdir(), "spock-workers-"));
+  const specFiles = allSpecFiles();
   const counts = { same: 0, uses: 0, traces: 0 };
   for (const [path, model] of models()) {
     const source = readFileSync(join(ROOT, path), "utf8");
     const flags = ["--model", model, "--json", "--no-cache", "--workers", "1"];
     const capped = [...flags, "--max-distinct", `${MAX_DISTINCT}`];
     const want = JSON.parse(await native(["check", path, ...capped]));
-    const options = { path, model, maxDistinct: MAX_DISTINCT };
+    const options = { path, model, files: specFiles, maxDistinct: MAX_DISTINCT };
     const got = await worker("/check", { source, options });
     assert.ok(got.report, `${path} ${model} threw ${JSON.stringify(got.thrown)}`);
     const { outcome } = got.report;
@@ -97,7 +108,7 @@ test("every model checks in a Worker as natively, and so do traces of its counte
       const file = join(dir, `${model}.${kind}.jsonl`);
       writeFileSync(file, lines);
       const wantTrace = JSON.parse(await native(["trace", path, file, "--model", model, "--json"]));
-      const traceOptions = { path, tracePath: file, model };
+      const traceOptions = { path, tracePath: file, model, files: specFiles };
       const gotTrace = await worker("/trace", { source, trace: lines, options: traceOptions });
       const threw = JSON.stringify(gotTrace.thrown);
       assert.ok(gotTrace.report, `${path} ${model} ${kind} threw ${threw}`);
@@ -105,9 +116,9 @@ test("every model checks in a Worker as natively, and so do traces of its counte
       counts.traces++;
     }
   }
-  // So that the test can't pass on nothing: most models give the native build's report, and
-  // those that use another file give the module's error for them.
-  assert.ok(counts.same > 100 && counts.uses > 0 && counts.traces > 20, JSON.stringify(counts));
+  // Every model in specs/ (including those that `use` sibling modules via `options.files`)
+  // must match the native build's report.
+  assert.ok(counts.same > 130 && counts.uses === 0 && counts.traces > 20, JSON.stringify(counts));
   console.log(`# ${JSON.stringify(counts)}`);
   rmSync(dir, { recursive: true });
 });

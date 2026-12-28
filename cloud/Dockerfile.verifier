@@ -1,0 +1,95 @@
+# syntax=docker/dockerfile:1.7
+# Hermetic Mechanical 2-Commit Verifier container (enableInternet: false, ZERO secrets).
+# Multi-stage build so optional build-time CA certificates (.docker-build-ca.crt) never enter runtime.
+# Includes git + multi-ecosystem native toolchains (Node, Python + pytest, Ruby, Go, modern Rust via rustup, Zig)
+# for offline verification of standalone reproduction tests (Commit 1 FAIL) and minimal fixes (Commit 2 PASS).
+
+FROM node:22-bookworm-slim AS builder
+
+# Optional local proxy/corporate root CA for build-time toolchain downloads (never copied to runtime).
+COPY .docker-build-ca.cr[t] /usr/local/share/ca-certificates/
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      xz-utils \
+ && if [ -f /usr/local/share/ca-certificates/.docker-build-ca.crt ]; then \
+      mv /usr/local/share/ca-certificates/.docker-build-ca.crt /usr/local/share/ca-certificates/extra-build-ca.crt && \
+      update-ca-certificates; \
+    fi \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/zig:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path \
+ && chmod -R a+rX /opt/rustup /opt/cargo \
+ && rustc --version && cargo --version
+
+RUN mkdir -p /opt/zig \
+ && curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
+    | tar -xJ --strip-components=1 -C /opt/zig \
+ && chmod -R a+rX /opt/zig \
+ && /opt/zig/zig version
+
+FROM node:22-bookworm-slim AS runtime
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      git \
+      patch \
+      python3 \
+      python3-pytest \
+      ruby \
+      gcc \
+      libc6-dev \
+      pkg-config \
+      golang-go \
+      tini \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/zig:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+COPY --from=builder /opt/rustup /opt/rustup
+COPY --from=builder /opt/cargo /opt/cargo
+COPY --from=builder /opt/zig /opt/zig
+RUN ln -sf /opt/zig/zig /usr/local/bin/zig \
+ && rustc --version && cargo --version && zig version
+
+RUN useradd --system --uid 10002 --create-home verifier \
+ && groupadd --system --gid 10003 sandbox \
+ && useradd --system --uid 10003 --gid 10003 --no-create-home --home-dir /nonexistent sandbox \
+ && mkdir -p /opt/spock-verifier /var/cache/spock-artifacts /tmp/spock-verify /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl /run/lock \
+ && chown root:root /opt/spock-verifier /var/cache/spock-artifacts /tmp/spock-verify /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl \
+ && chmod 0755 /opt/spock-verifier \
+ && chmod 0711 /tmp/spock-verify \
+ && chmod 0700 /var/cache/spock-artifacts /tmp/spock-verify/explore-cache /var/cache/spock-verifier-ctrl \
+ && chmod 0755 /run/lock
+
+COPY --chmod=0644 runner/verifier.mjs /opt/spock-verifier/verifier.mjs
+
+# Controller runs as root solely to drop privileges to unprivileged `sandbox` (10003:10003)
+# for every untrusted subprocess (repro_cmd, suite_cmd, lint_cmd, dst_verify_cmd, explore run_cmd),
+# keeping ARTIFACT_DIR, explore-cache, and SPOCK_CTRL_DIR (0700 root:root) unreadable/unwritable
+# by untrusted code. Container runs with enableInternet: false and zero secrets.
+USER root
+WORKDIR /tmp/spock-verify
+
+ENV PORT=8080 \
+    SPOCK_ARTIFACT_DIR=/var/cache/spock-artifacts \
+    SPOCK_WORK_DIR=/tmp/spock-verify \
+    SPOCK_CTRL_DIR=/var/cache/spock-verifier-ctrl \
+    SPOCK_SANDBOX_UID=10003 \
+    SPOCK_SANDBOX_GID=10003
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=10s --timeout=2s --start-period=5s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:8080/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "/opt/spock-verifier/verifier.mjs"]

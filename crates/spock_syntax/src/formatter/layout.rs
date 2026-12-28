@@ -1,8 +1,9 @@
 use crate::{
     Diagnostic, Span,
     ast::{
-        AnyBody, Arm, Binder, Block, Domain, Expr, ExprKind, File, FnItem, Given, Item, ModelEntry,
-        Param, Pattern, PatternKind, Payload, Stmt, TypeDef, TypeExpr, TypeExprKind, UnaryOp,
+        AnyBody, Arm, Binder, Block, ClosureStyle, Domain, Expr, ExprKind, File, FnItem, Given,
+        Item, ModelEntry, Pattern, PatternKind, Payload, Stmt, TypeDef, TypeExpr, TypeExprKind,
+        UnaryOp,
     },
     lexer::{Keyword, Punct, Tok, Token},
 };
@@ -49,6 +50,7 @@ pub(super) struct TokenLayout {
     pub unary: bool,
     pub closure: Option<ClosurePipe>,
     pub glue_left: bool,
+    pub space_right: bool,
     pub before: Break,
     /// Inclusive token index. The printer wraps this token through that one in one group.
     pub group_end: Option<usize>,
@@ -64,6 +66,17 @@ pub(super) struct Layout {
     pub record_parens: Vec<[usize; 2]>,
     /// Choices that only wrap the arms of a bound `any`, as `any x: X { any { a, b } }`.
     pub redundant_choices: Vec<RedundantChoice>,
+    /// Legacy `|...| body` / `|| body` closures rewritten to `fn(...) { body }` by `spock fmt`.
+    pub pipe_closures: Vec<PipeClosure>,
+}
+
+/// Token locations for a legacy `|params| body` or `|| body` closure to migrate to `fn(...) { ... }`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PipeClosure {
+    pub open: usize,
+    pub close: Option<usize>,
+    pub body_is_block: bool,
+    pub body_end: u32,
 }
 
 /// The tokens of an inner `any { .. }` that is the whole body of a bound `any`, with two arms
@@ -114,6 +127,7 @@ impl Layout {
                 tokens: vec![TokenLayout::default(); n],
                 redundant_choices: Vec::new(),
                 record_parens: Vec::new(),
+                pipe_closures: Vec::new(),
             },
             work: file.items.iter().map(Visit::Item).collect(),
             inner_if: Vec::new(),
@@ -243,6 +257,8 @@ impl<'a> Annotator<'a> {
                     | Punct::Star
                     | Punct::Slash
                     | Punct::Percent
+                    | Punct::Question
+                    | Punct::Hash
                     | Punct::Underscore => None,
                 };
                 if let Some(group) = kind {
@@ -272,6 +288,14 @@ impl<'a> Annotator<'a> {
                     self.work.push(Visit::Pattern(pattern));
                     self.work.push(Visit::Expr(value));
                 }
+                Stmt::Send { target, msg, .. } => {
+                    self.work.push(Visit::Expr(target));
+                    self.work.push(Visit::Expr(msg));
+                }
+                Stmt::SendAll { targets, msg, .. } => {
+                    self.work.push(Visit::Expr(targets));
+                    self.work.push(Visit::Expr(msg));
+                }
             }
         }
         self.work.push(Visit::Expr(&block.tail));
@@ -282,6 +306,15 @@ impl<'a> Annotator<'a> {
         for entry in entries {
             match entry {
                 ModelEntry::Atoms { span, .. } => self.brace(*span, Group::Tight)?,
+                ModelEntry::Type { ty, ty_args, target, span } => {
+                    if !ty_args.is_empty() {
+                        let range = Span { lo: ty.span.hi, hi: target.span.lo };
+                        self.angle_group(range)?;
+                        self.work.extend(ty_args.iter().map(Visit::Type));
+                    }
+                    let _ = span;
+                    self.work.push(Visit::Type(target));
+                }
                 ModelEntry::Const { value, .. } => self.work.push(Visit::Expr(value)),
                 ModelEntry::Set { value, .. } => {
                     if let ExprKind::Seq(items) = &value.kind
@@ -294,7 +327,22 @@ impl<'a> Annotator<'a> {
                     }
                     self.work.push(Visit::Expr(value));
                 }
-                ModelEntry::Spec { .. } | ModelEntry::Refines { .. } => {}
+                ModelEntry::Spec { .. } => {}
+                ModelEntry::Refines { refinements, .. } => {
+                    for r in refinements {
+                        if !r.hiding.is_empty() {
+                            self.binders(&r.hiding);
+                            let tail = Span { lo: r.map.span.hi, hi: r.span.hi };
+                            let hiding_idx = self.in_span(tail).find_map(|t| {
+                                matches!(&t.token.tok, Tok::Ident(w) if w == "hiding")
+                                    .then_some(t.index)
+                            });
+                            if let Some(hiding_idx) = hiding_idx {
+                                self.layout.tokens[hiding_idx].space_right = true;
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -303,14 +351,31 @@ impl<'a> Annotator<'a> {
     fn item(&mut self, item: &'a Item) -> Result<(), Diagnostic> {
         match item {
             Item::Use(u) => {
-                // A module path is one name: `lib/a`, never `lib / a`.
+                // Keep `lib::a`, `lib::a::*`, and `lib::a::{..}` tightly glued.
                 let glued: Vec<usize> =
                     self.in_span(u.module.span).skip(1).map(|t| t.index).collect();
                 for i in glued {
                     self.layout.tokens[i].glue_left = true;
                 }
-                if self.find_punct(u.span, Punct::LBrace).is_some() {
-                    self.brace(u.span, Group::Block)?;
+                match &u.imports {
+                    crate::ast::UseImports::Glob => {
+                        let tail = Span { lo: u.module.span.hi, hi: u.span.hi };
+                        if let Some(star) = self.find_punct(tail, Punct::Star) {
+                            self.layout.tokens[star].glue_left = true;
+                        }
+                    }
+                    crate::ast::UseImports::List(_) => {
+                        let tail = Span { lo: u.module.span.hi, hi: u.span.hi };
+                        if let Some(open) = self.find_punct(tail, Punct::LBrace) {
+                            self.layout.tokens[open].glue_left = true;
+                        }
+                        self.brace(u.span, Group::Tight)?;
+                    }
+                    crate::ast::UseImports::Path => {
+                        if self.find_punct(u.span, Punct::LBrace).is_some() {
+                            self.brace(u.span, Group::Block)?;
+                        }
+                    }
                 }
                 for given in &u.givens {
                     match given {
@@ -323,27 +388,85 @@ impl<'a> Annotator<'a> {
                 self.work.push(Visit::Type(&c.ty));
                 self.work.extend(c.value.iter().map(Visit::Expr));
             }
-            Item::Type(t) => self.type_definition(t)?,
+            Item::Type(t) => {
+                if !t.type_params.is_empty() {
+                    let end = t.type_params.last().expect("param").span.hi;
+                    self.angle_group(Span { lo: t.name.span.hi, hi: end + 2 })?;
+                }
+                self.type_definition(t)?;
+            }
             Item::Struct(s) => {
+                if !s.type_params.is_empty() {
+                    let brace = self.punct(s.span, Punct::LBrace)?;
+                    self.angle_group(Span { lo: s.name.span.hi, hi: self.tokens[brace].span.lo })?;
+                }
                 self.brace(s.span, Group::Rows)?;
                 let nonempty = !s.fields.is_empty() || !s.derived.is_empty();
                 self.collection(s.span, Punct::LBrace, nonempty)?;
                 // Stored and derived fields (F0012), in the order they are written.
-                let mut parts: Vec<(u32, Visit)> =
-                    s.fields.iter().map(|f| (f.span.lo, Visit::Type(&f.ty))).collect();
+                let mut parts: Vec<(u32, Visit)> = Vec::new();
+                for f in &s.fields {
+                    parts.push((f.span.lo, Visit::Type(&f.ty)));
+                    if let Some(w) = &f.where_clause {
+                        parts.push((w.span.lo, Visit::Expr(w)));
+                    }
+                }
                 for d in &s.derived {
                     parts.push((d.span.lo, Visit::Type(&d.ret)));
                     parts.push((d.body.span.lo, Visit::Expr(&d.body.tail)));
                 }
                 parts.sort_by_key(|(lo, _)| *lo);
                 self.work.extend(parts.into_iter().map(|(_, v)| v));
+                self.work.extend(s.where_clause.iter().map(Visit::Expr));
+            }
+            Item::Trait(t) => {
+                if !t.type_params.is_empty() {
+                    let brace = self.punct(t.span, Punct::LBrace)?;
+                    self.angle_group(Span { lo: t.name.span.hi, hi: self.tokens[brace].span.lo })?;
+                }
+                self.brace(t.span, Group::Block)?;
+                for m in &t.items {
+                    if let Some(sp) = m.self_param
+                        && sp.mode == crate::ast::SelfMode::Borrow
+                    {
+                        self.unary(sp.span, Punct::Amp)?;
+                    }
+                    self.work.push(Visit::Type(&m.ret));
+                    self.work.extend(m.params.iter().map(|p| Visit::Type(&p.ty)));
+                }
             }
             Item::Impl(i) => {
+                let brace = self.punct(i.span, Punct::LBrace)?;
+                let header_end = self.tokens[brace].span.lo;
+                if !i.type_params.is_empty() {
+                    self.angle_group(Span { lo: i.span.lo, hi: header_end })?;
+                }
+                if let Some(tr) = &i.trait_path
+                    && !i.trait_args.is_empty()
+                {
+                    self.angle_group(Span { lo: tr.span.hi, hi: i.ty.span.lo })?;
+                    self.work.extend(i.trait_args.iter().map(Visit::Type));
+                }
+                if !i.ty_args.is_empty() {
+                    self.angle_group(Span { lo: i.ty.span.hi, hi: header_end })?;
+                    self.work.extend(i.ty_args.iter().map(Visit::Type));
+                }
                 self.brace(i.span, Group::Block)?;
                 for f in i.items.iter().skip(1) {
                     self.boundary(f.span.lo, Break::Blank);
                 }
                 self.work.extend(i.items.iter().map(Visit::Function));
+            }
+            Item::Actor(a) => {
+                self.brace(a.span, Group::Block)?;
+                self.work.push(Visit::Type(&a.state));
+                for hook in [&a.init, &a.done, &a.loop_body].into_iter().flatten() {
+                    if let Some(ret) = &hook.ret {
+                        self.work.push(Visit::Type(ret));
+                    }
+                    self.work.push(Visit::Block(&hook.body));
+                }
+                self.work.extend(a.methods.iter().map(Visit::Function));
             }
             Item::Fn(f) => self.work.push(Visit::Function(f)),
             Item::Spec(s) => {
@@ -353,6 +476,14 @@ impl<'a> Annotator<'a> {
             Item::Model(m) => {
                 self.brace(m.span, Group::Block)?;
                 self.model_entries(&m.entries)?;
+            }
+            Item::Test(t) => {
+                self.brace(t.span, Group::Block)?;
+                for entry in &t.entries {
+                    if let crate::ast::TestValue::Map { span, .. } = &entry.value {
+                        self.brace(*span, Group::Spaced)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -379,7 +510,10 @@ impl<'a> Annotator<'a> {
     fn type_definition(&mut self, item: &'a crate::ast::TypeItem) -> Result<(), Diagnostic> {
         match &item.def {
             TypeDef::Atoms => {}
-            TypeDef::Alias(ty) => self.work.push(Visit::Type(ty)),
+            TypeDef::Alias(ty) => {
+                self.work.push(Visit::Type(ty));
+                self.work.extend(item.where_clause.iter().map(Visit::Expr));
+            }
             TypeDef::Variant(ctors) => {
                 self.variant_breaks(item, ctors);
                 for ctor in ctors {
@@ -399,24 +533,45 @@ impl<'a> Annotator<'a> {
         Ok(())
     }
 
+    fn angle_group(&mut self, range: Span) -> Result<(), Diagnostic> {
+        let Some(open) = self.find_punct(range, Punct::Lt) else {
+            return Ok(());
+        };
+        let mut depth = 0usize;
+        let mut close = None;
+        for t in self.in_span(Span { lo: self.tokens[open].span.lo, hi: range.hi }) {
+            match t.token.tok {
+                Tok::Punct(Punct::Lt) => depth += 1,
+                Tok::Punct(Punct::Gt) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(t.index);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close.ok_or_else(|| {
+            Diagnostic::new(range, "formatter could not locate a generic type closer")
+        })?;
+        self.layout.tokens[open].container =
+            Some(Container { close, style: Group::Tight, trailing_comma: false });
+        self.layout.tokens[open].glue_left = true;
+        Ok(())
+    }
+
     fn ty(&mut self, ty: &'a TypeExpr) -> Result<(), Diagnostic> {
         match &ty.kind {
             TypeExprKind::Path(path, args) => {
-                let range = Span { lo: path.span.hi, hi: ty.span.hi };
-                if let Some(open) = self.find_punct(range, Punct::Lt) {
-                    let close = self
-                        .in_span(Span { lo: self.tokens[open].span.hi, hi: range.hi })
-                        .rev()
-                        .find_map(|t| (t.token.tok == Tok::Punct(Punct::Gt)).then_some(t.index))
-                        .ok_or_else(|| {
-                            Diagnostic::new(
-                                range,
-                                "formatter could not locate a generic type closer",
-                            )
-                        })?;
-                    self.layout.tokens[open].container =
-                        Some(Container { close, style: Group::Tight, trailing_comma: false });
-                    self.layout.tokens[open].glue_left = true;
+                if !args.is_empty() {
+                    self.angle_group(Span { lo: path.span.hi, hi: ty.span.hi })?;
+                }
+                self.work.extend(args.iter().map(Visit::Type));
+            }
+            TypeExprKind::AnyTrait(path, args) => {
+                if !args.is_empty() {
+                    self.angle_group(Span { lo: path.span.hi, hi: ty.span.hi })?;
                 }
                 self.work.extend(args.iter().map(Visit::Type));
             }
@@ -424,6 +579,10 @@ impl<'a> Annotator<'a> {
             TypeExprKind::Range { lo, hi, .. } => {
                 self.work.push(Visit::Expr(lo));
                 self.work.push(Visit::Expr(hi));
+            }
+            TypeExprKind::Fn { params, ret } => {
+                self.work.push(Visit::Type(ret));
+                self.work.extend(params.iter().map(Visit::Type));
             }
         }
         Ok(())
@@ -438,11 +597,16 @@ impl<'a> Annotator<'a> {
     fn pattern(&mut self, p: &'a Pattern) -> Result<(), Diagnostic> {
         match &p.kind {
             PatternKind::Int(n) if *n < 0 => self.unary(p.span, Punct::Minus)?,
-            PatternKind::BitVec(raw) if raw.starts_with('-') => self.unary(p.span, Punct::Minus)?,
+            PatternKind::BitVec(raw) | PatternKind::Float(raw) if raw.starts_with('-') => {
+                self.unary(p.span, Punct::Minus)?
+            }
             PatternKind::Wild
             | PatternKind::Path(_)
             | PatternKind::Int(_)
             | PatternKind::BitVec(_)
+            | PatternKind::Float(_)
+            | PatternKind::Char(_)
+            | PatternKind::Str(_)
             | PatternKind::Bool(_) => {}
             PatternKind::Positional(_, ps) | PatternKind::Tuple(ps) | PatternKind::Or(ps) => {
                 self.work.extend(ps.iter().map(Visit::Pattern))
@@ -467,13 +631,35 @@ impl<'a> Annotator<'a> {
 
     fn expr(&mut self, e: &'a Expr) -> Result<(), Diagnostic> {
         match &e.kind {
-            ExprKind::Bool(_) | ExprKind::Path(_) | ExprKind::SelfValue | ExprKind::Hole => {}
+            ExprKind::Bool(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
+            | ExprKind::Path(_)
+            | ExprKind::SelfValue
+            | ExprKind::Hole => {}
+            ExprKind::SelfPid => {
+                self.unary(e.span, Punct::Amp)?;
+            }
+            ExprKind::Receive { arms } => {
+                self.brace(e.span, Group::Block)?;
+                for arm in arms {
+                    for p in &arm.params {
+                        if let Some(ty) = &p.ty {
+                            self.work.push(Visit::Type(ty));
+                        }
+                    }
+                    if let Some(g) = &arm.guard {
+                        self.work.push(Visit::Expr(g));
+                    }
+                    self.work.push(Visit::Expr(&arm.body));
+                }
+            }
             ExprKind::Int(n) => {
                 if *n < 0 {
                     self.unary(e.span, Punct::Minus)?;
                 }
             }
-            ExprKind::BitVec(raw) => {
+            ExprKind::BitVec(raw) | ExprKind::Float(raw) => {
                 if raw.starts_with('-') {
                     self.unary(e.span, Punct::Minus)?;
                 }
@@ -515,11 +701,22 @@ impl<'a> Annotator<'a> {
                 self.work.push(Visit::Expr(value));
                 self.binders(binders);
             }
-            ExprKind::Struct { path, fields, base } => {
+            ExprKind::GenericPath { path, type_args, .. } => {
+                if !type_args.is_empty() {
+                    self.angle_group(Span { lo: path.span.hi, hi: e.span.hi })?;
+                    self.work.extend(type_args.iter().map(Visit::Type));
+                }
+            }
+            ExprKind::Struct { path, type_args, fields, base } => {
                 // Keep the base and its field updates on separate, scannable rows.
                 let style =
                     if base.is_some() && !fields.is_empty() { Group::Rows } else { Group::Spaced };
                 let body = Span { lo: path.span.hi, hi: e.span.hi };
+                if !type_args.is_empty() {
+                    let brace = self.punct(body, Punct::LBrace)?;
+                    self.angle_group(Span { lo: path.span.hi, hi: self.tokens[brace].span.lo })?;
+                    self.work.extend(type_args.iter().map(Visit::Type));
+                }
                 self.brace(body, style)?;
                 self.collection(body, Punct::LBrace, !fields.is_empty() || base.is_some())?;
                 for (name, value) in fields {
@@ -537,7 +734,13 @@ impl<'a> Annotator<'a> {
                 self.work.push(Visit::Expr(target));
                 self.work.extend(args.iter().map(|a| Visit::Expr(&a.value)));
             }
-            ExprKind::Method { receiver, args, .. } => {
+            ExprKind::Method { receiver, method, args } => {
+                if matches!(method.text.as_str(), "any" | "all")
+                    && let Ok(paren) =
+                        self.punct(Span { lo: method.span.hi, hi: e.span.hi }, Punct::LParen)
+                {
+                    self.layout.tokens[paren].glue_left = true;
+                }
                 self.record_receiver(receiver);
                 self.work.push(Visit::Expr(receiver));
                 self.work.extend(args.iter().map(|a| Visit::Expr(&a.value)));
@@ -573,7 +776,10 @@ impl<'a> Annotator<'a> {
                 self.work.push(Visit::Expr(set));
                 self.work.push(Visit::Block(outcome));
             }
-            ExprKind::Closure { params, body } => self.closure(e.span, params, body)?,
+            ExprKind::Closure { style, params, ret, body } => {
+                self.closure(e.span, *style, params, ret.as_ref(), body)?
+            }
+            ExprKind::Try(inner) => self.work.push(Visit::Expr(inner)),
         }
         Ok(())
     }
@@ -722,6 +928,9 @@ impl<'a> Annotator<'a> {
         for arm in arms {
             self.boundary(arm.pattern.span.lo, Break::Line);
             self.work.push(Visit::Pattern(&arm.pattern));
+            if let Some(guard) = &arm.guard {
+                self.work.push(Visit::Expr(guard));
+            }
             self.work.push(Visit::Expr(&arm.body));
         }
         Ok(())
@@ -730,20 +939,51 @@ impl<'a> Annotator<'a> {
     fn closure(
         &mut self,
         span: Span,
-        params: &'a [Param],
+        style: ClosureStyle,
+        params: &'a [crate::ast::ClosureParam],
+        ret: Option<&'a TypeExpr>,
         body: &'a Expr,
     ) -> Result<(), Diagnostic> {
-        let open = self.punct(Span { lo: span.lo, hi: body.span.lo }, Punct::Pipe)?;
-        let close = self
-            .in_span(Span { lo: self.tokens[open].span.hi, hi: body.span.lo })
-            .rev()
-            .find_map(|t| (t.token.tok == Tok::Punct(Punct::Pipe)).then_some(t.index))
-            .ok_or_else(|| {
-                Diagnostic::new(span, "formatter could not locate closure parameters")
-            })?;
-        self.layout.tokens[open].closure = Some(ClosurePipe::Open);
-        self.layout.tokens[close].closure = Some(ClosurePipe::Close);
-        self.work.extend(params.iter().map(|p| Visit::Type(&p.ty)));
+        if style == ClosureStyle::Pipe {
+            let body_is_block = matches!(body.kind, ExprKind::Block(_));
+            if let Ok(open) = self.punct(Span { lo: span.lo, hi: body.span.lo }, Punct::Pipe) {
+                let close = self
+                    .in_span(Span { lo: self.tokens[open].span.hi, hi: body.span.lo })
+                    .rev()
+                    .find_map(|t| (t.token.tok == Tok::Punct(Punct::Pipe)).then_some(t.index))
+                    .ok_or_else(|| {
+                        Diagnostic::new(span, "formatter could not locate closure parameters")
+                    })?;
+                self.layout.tokens[open].closure = Some(ClosurePipe::Open);
+                self.layout.tokens[close].closure = Some(ClosurePipe::Close);
+                self.layout.pipe_closures.push(PipeClosure {
+                    open,
+                    close: Some(close),
+                    body_is_block,
+                    body_end: body.span.hi,
+                });
+            } else if let Ok(open) = self.punct(Span { lo: span.lo, hi: body.span.lo }, Punct::OrOr)
+            {
+                self.layout.pipe_closures.push(PipeClosure {
+                    open,
+                    close: None,
+                    body_is_block,
+                    body_end: body.span.hi,
+                });
+            }
+        }
+        for p in params {
+            self.work.push(Visit::Pattern(&p.pattern));
+            if let Some(ty) = &p.ty {
+                self.work.push(Visit::Type(ty));
+            }
+        }
+        if let Some(ret) = ret {
+            self.work.push(Visit::Type(ret));
+        }
+        if matches!(body.kind, ExprKind::Block(_)) {
+            self.soft_blocks.push(body.span.lo);
+        }
         self.work.push(Visit::Expr(body));
         Ok(())
     }
@@ -756,6 +996,16 @@ impl<'a> Annotator<'a> {
             Visit::Pattern(p) => self.pattern(p),
             Visit::Block(b) => self.block(b),
             Visit::Function(f) => {
+                if !f.type_params.is_empty() {
+                    let paren =
+                        self.punct(Span { lo: f.name.span.hi, hi: f.body.span.lo }, Punct::LParen)?;
+                    self.angle_group(Span { lo: f.name.span.hi, hi: self.tokens[paren].span.lo })?;
+                }
+                if let Some(sp) = f.self_param
+                    && sp.mode == crate::ast::SelfMode::Borrow
+                {
+                    self.unary(sp.span, Punct::Amp)?;
+                }
                 self.work.push(Visit::Block(&f.body));
                 self.work.push(Visit::Type(&f.ret));
                 self.work.extend(f.params.iter().map(|p| Visit::Type(&p.ty)));

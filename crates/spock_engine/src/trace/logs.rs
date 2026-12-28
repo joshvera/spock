@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use spock_ir::{Logs, Place};
 
 use super::{
-    Check, Enabled, Holds, Machines, Model, Options, Outcome, Progress, Report, Session, Stop,
-    failure,
+    Check, Draws, Enabled, Holds, Machines, Model, Options, Outcome, Progress, Report, Session,
+    Stop, failure,
 };
 use crate::{Backend, clock::Instant, search::panic_message, word::Word};
 
@@ -132,7 +132,8 @@ pub(crate) fn validate_logs(
     });
     let (report, frontier, stats, probes) = joined.unwrap_or_else(|panic| {
         let message = panic_message(&*panic);
-        let outcome = Outcome::Error { message, span: None, at: None, behavior: Vec::new() };
+        let outcome =
+            Outcome::Error { cause: None, message, span: None, at: None, behavior: Vec::new() };
         (failure(started, outcome), Vec::new(), None, Vec::new())
     });
     LogsReport { report, places, frontier, stats, probes }
@@ -326,7 +327,10 @@ fn run(
     measure: bool,
 ) -> (Report, Vec<Cut>, Option<Stats>, Vec<Judged>) {
     let error = |message: String, at: Option<usize>| {
-        failure(started, Outcome::Error { message, span: None, at, behavior: Vec::new() })
+        failure(
+            started,
+            Outcome::Error { cause: None, message, span: None, at, behavior: Vec::new() },
+        )
     };
     if logs.logs.is_empty() {
         return (error("there are no logs".into(), None), Vec::new(), None, Vec::new());
@@ -343,7 +347,8 @@ fn run(
         let message = "refused inputs are judged breadth first".to_owned();
         return (error(message, None), Vec::new(), None, Vec::new());
     }
-    let (model, progress) = &mut match Session::open_here(program, options, backend) {
+    let (model, progress) = &mut match Session::open_here(program, options, backend, Draws::Reject)
+    {
         Ok(opened) => opened,
         Err(outcome) => return (failure(started, outcome), Vec::new(), None, Vec::new()),
     };
@@ -505,6 +510,7 @@ fn initial<'m>(
             Err(Outcome::Diverges {
                 at: shape.starts[shape.logs() - 1],
                 behavior: Vec::new(),
+                states: 0,
                 misses: Vec::new(),
             })
         }
@@ -552,6 +558,7 @@ fn breadth<'m>(
         generated: check.generated,
         elapsed: started.elapsed(),
         outcome,
+        terminal: None,
     };
     let initial = match initial(&mut check, machines, shape) {
         Ok(states) => states,
@@ -674,6 +681,7 @@ fn depth<'m>(
         generated: check.generated,
         elapsed: started.elapsed(),
         outcome,
+        terminal: None,
     };
     let initial = match initial(&mut check, machines, shape) {
         Ok(states) => states,

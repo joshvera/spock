@@ -97,3 +97,72 @@ pub fn builtin_method(name: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explains_all_builtin_types_calls_and_methods() {
+        for ty in [
+            "Bool", "Int", "Nat", "Set", "Map", "Seq", "Option", "Temporal", "Fairness", "Self",
+            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+        ] {
+            assert!(builtin_type(ty).is_some(), "missing builtin_type({ty})");
+        }
+        assert!(builtin_type("NotAType").is_none());
+
+        for call in [
+            "always",
+            "eventually",
+            "leads_to",
+            "weakly_fair",
+            "strongly_fair",
+            "enabled",
+            "steps_to",
+            "maps",
+            "one_of",
+            "possibly",
+            "possibly_fair",
+            "inevitably",
+            "within",
+            "once",
+            "historically",
+            "previously",
+            "weak_previously",
+            "prev_distinct",
+            "since",
+            "almost_surely",
+        ] {
+            assert!(builtin_call(call).is_some(), "missing builtin_call({call})");
+        }
+        assert!(builtin_call("not_a_call").is_none());
+
+        for method in [
+            "len",
+            "is_empty",
+            "subsets",
+            "flatten",
+            "min",
+            "max",
+            "keys",
+            "contains_key",
+            "remove",
+            "update",
+            "push",
+            "head",
+            "tail",
+            "slice",
+            "elements",
+            "to_nat",
+            "to_int",
+            "to_u8",
+            "to_i32",
+            "wrapping_add",
+            "saturating_sub",
+        ] {
+            assert!(builtin_method(method).is_some(), "missing builtin_method({method})");
+        }
+        assert!(builtin_method("not_a_method").is_none());
+    }
+}

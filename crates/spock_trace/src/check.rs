@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use spock_engine::trace::Options as CheckOptions;
 use spock_engine::{
     Outcome as CheckOutcome,
     trace::{Options, Outcome, Unchecked},
@@ -410,11 +411,27 @@ impl<'a> Spec<'a> {
         check(self.path, self.model, trace.as_trace())
     }
 
+    /// Checks a recorded trace or collector guard against this spec with explicit options
+    /// (such as `max_states` and `max_hidden`).
+    pub fn check_with_options(
+        &self,
+        trace: &impl AsTrace,
+        options: &CheckOptions,
+    ) -> Result<Matched, Rejected> {
+        check_with_options(self.path, self.model, trace.as_trace(), options)
+    }
+
     /// Asserts that `trace` conforms to this spec, panicking at the caller with spock's
     /// divergence report on failure.
     #[track_caller]
     pub fn assert_conforms(&self, trace: &impl AsTrace) -> Matched {
         assert_conforms(self.path, self.model, trace)
+    }
+
+    /// Start a deterministic [`crate::turmoil::Simulation`] checked against this spec.
+    #[cfg(feature = "turmoil")]
+    pub fn turmoil(&self) -> crate::turmoil::Simulation<'a> {
+        crate::turmoil::Simulation::new(*self)
     }
 
     /// Asserts that `trace` is rejected by this spec (useful for negative conformance tests).
@@ -426,6 +443,15 @@ impl<'a> Spec<'a> {
     /// Checks a `.jsonl` trace file on disk against this spec.
     pub fn check_file(&self, trace_path: impl AsRef<Path>) -> Result<Matched, Rejected> {
         check_file(self.path, self.model, trace_path)
+    }
+
+    /// Checks a `.jsonl` trace file on disk against this spec with explicit options.
+    pub fn check_file_with_options(
+        &self,
+        trace_path: impl AsRef<Path>,
+        options: &CheckOptions,
+    ) -> Result<Matched, Rejected> {
+        check_file_with_options(self.path, self.model, trace_path, options)
     }
 
     /// Checks every `.jsonl` trace file in `dir` against this spec.
@@ -506,9 +532,19 @@ pub fn check(
     model: Option<&str>,
     trace: &Trace,
 ) -> Result<Matched, Rejected> {
+    check_with_options(spec, model, trace, &Options::default())
+}
+
+/// [`check`], with explicit trace-checking options (such as `max_states` and `max_hidden`).
+pub fn check_with_options(
+    spec: impl AsRef<Path>,
+    model: Option<&str>,
+    trace: &Trace,
+    options: &CheckOptions,
+) -> Result<Matched, Rejected> {
     let text = trace.text();
     let label = trace.path().map(|p| p.display().to_string());
-    check_text(spec.as_ref(), model, label.as_deref().unwrap_or(TRACE), &text)
+    check_text(spec.as_ref(), model, label.as_deref().unwrap_or(TRACE), &text, options)
 }
 
 /// Checks raw NDJSON / spock-syntax trace text against `spec` and `model`.
@@ -517,7 +553,17 @@ pub fn check_str(
     model: Option<&str>,
     trace_text: &str,
 ) -> Result<Matched, Rejected> {
-    check_text(spec.as_ref(), model, TRACE, trace_text)
+    check_str_with_options(spec, model, trace_text, &Options::default())
+}
+
+/// [`check_str`], with explicit trace-checking options.
+pub fn check_str_with_options(
+    spec: impl AsRef<Path>,
+    model: Option<&str>,
+    trace_text: &str,
+    options: &CheckOptions,
+) -> Result<Matched, Rejected> {
+    check_text(spec.as_ref(), model, TRACE, trace_text, options)
 }
 
 /// Reads a `.jsonl` trace file (e.g. written by [`Trace::to_file`] or [`Trace::for_test`])
@@ -527,10 +573,20 @@ pub fn check_file(
     model: Option<&str>,
     trace_path: impl AsRef<Path>,
 ) -> Result<Matched, Rejected> {
+    check_file_with_options(spec, model, trace_path, &Options::default())
+}
+
+/// [`check_file`], with explicit trace-checking options.
+pub fn check_file_with_options(
+    spec: impl AsRef<Path>,
+    model: Option<&str>,
+    trace_path: impl AsRef<Path>,
+    options: &CheckOptions,
+) -> Result<Matched, Rejected> {
     let trace_display = trace_path.as_ref().display().to_string();
     let text = std::fs::read_to_string(trace_path.as_ref())
         .map_err(|err| Rejected::error(format!("can't read {trace_display}: {err}")))?;
-    check_text(spec.as_ref(), model, &trace_display, &text)
+    check_text(spec.as_ref(), model, &trace_display, &text, options)
 }
 
 /// Validates every `.jsonl` file inside `dir` (sorted by filename) against `spec` and `model`.
@@ -590,7 +646,7 @@ pub fn check_dir(
         let label = file_path.display().to_string();
         let text = std::fs::read_to_string(file_path)
             .map_err(|err| Rejected::error(format!("can't read {label}: {err}")))?;
-        let matched = check_loaded(&sources, &label, &text, &unchecked)?;
+        let matched = check_loaded(&sources, &label, &text, &unchecked, &Options::default())?;
         total_lines += matched.lines;
         max_most = max_most.max(matched.most);
         total_stutters += matched.stutters;
@@ -682,6 +738,7 @@ fn check_text(
     model: Option<&str>,
     trace_label: &str,
     text: &str,
+    options: &Options,
 ) -> Result<Matched, Rejected> {
     let resolved = resolve_spec_path(spec);
     let path = resolved.display().to_string();
@@ -697,7 +754,7 @@ fn check_text(
         files: &spock_report::Disk,
         color: false,
     };
-    check_loaded(&sources, trace_label, text, &spock_engine::trace::unchecked(&program))
+    check_loaded(&sources, trace_label, text, &spock_engine::trace::unchecked(&program), options)
 }
 
 fn check_loaded(
@@ -705,6 +762,7 @@ fn check_loaded(
     trace_label: &str,
     text: &str,
     unchecked: &[Unchecked],
+    options: &Options,
 ) -> Result<Matched, Rejected> {
     let program = sources.program;
     let read = spock_types::trace(program, trace_label, text).map_err(|errors| {
@@ -715,7 +773,7 @@ fn check_loaded(
             message: spock_report::diagnostics(&errors, trace_label, text, false),
         }
     })?;
-    let report = spock_engine::validate(program, &read, &Options::default());
+    let report = spock_engine::validate(program, &read, options);
     let file = TraceFile { path: trace_label, text, trace: &read };
     let line = match &report.outcome {
         Outcome::Matches { behavior } => {

@@ -52,15 +52,22 @@ impl Gen<'_> {
         let body = self.block(4);
         let f = FnItem {
             kind: FnKind::Fn,
+            is_spec: false,
             name: ident("f"),
-            self_param: Some(sp()),
+            type_params: vec![],
+            self_param: Some(SelfParam { mode: SelfMode::Move, span: sp() }),
             params: vec![],
             ret: self.ty(1),
             body,
             span: sp(),
         };
-        let range_alias =
-            TypeItem { name: ident("R"), def: TypeDef::Alias(self.ty(2)), span: sp() };
+        let range_alias = TypeItem {
+            name: ident("R"),
+            type_params: vec![],
+            def: TypeDef::Alias(self.ty(2)),
+            where_clause: None,
+            span: sp(),
+        };
         File { items: vec![Item::Type(range_alias), Item::Fn(f)] }
     }
 
@@ -202,6 +209,7 @@ impl Gen<'_> {
             },
             7 => ExprKind::Struct {
                 path: self.path(),
+                type_args: vec![],
                 fields: self.many(0, 2, |g| {
                     let v = if g.rng.chance(0.6) { Some(g.expr(e)) } else { None };
                     (g.name(), v)
@@ -249,6 +257,7 @@ impl Gen<'_> {
                 scrutinee: bx(self.expr(e)),
                 arms: self.many(0, 2, |g| Arm {
                     pattern: g.pattern(2),
+                    guard: None,
                     body: g.branch(e),
                     span: sp(),
                 }),
@@ -301,8 +310,17 @@ impl Gen<'_> {
                 outcome: self.block(e),
             },
             28 => ExprKind::Closure {
-                params: self.many(0, 2, |g| Param { name: g.name(), ty: g.ty(1), span: sp() }),
-                body: bx(self.expr(e)),
+                style: ClosureStyle::Fn,
+                params: self.many(0, 2, |g| ClosureParam {
+                    pattern: Pattern {
+                        kind: PatternKind::Path(Path { segments: vec![g.name()], span: sp() }),
+                        span: sp(),
+                    },
+                    ty: Some(g.ty(1)),
+                    span: sp(),
+                }),
+                ret: None,
+                body: bx(ex(ExprKind::Block(self.block(e)))),
             },
             _ => return self.expr(0),
         };

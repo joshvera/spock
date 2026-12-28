@@ -195,9 +195,8 @@ returning a pure state. Use a pure conditional *inside* the outcome to compute a
 post-draw guards, action calls, nested choices and draws in `init` are not supported.
 Ordinary state and step safety still run first. We do not combine model fairness,
 views, symmetry, constraints or unrelated temporal properties with a random model.
-Packed GPU checks fall back to CPU; SMT refuses these models. Trace checking treats a draw
-as a choice and lists the probability properties as `unchecked` (RFD0008, What a trace
-checks).
+Packed GPU checks fall back to CPU and SMT refuses these models. Trace checking
+requires an explicit `--support-only` to match individual draws (RFD0008).
 
 The contract is [`Probability.lean`](../../formal/TypedTLA/TypedTLA/Probability.lean):
 `positivelyExists_iff_supportReach` and `almostSurely_iff_no_trap_before_target`.

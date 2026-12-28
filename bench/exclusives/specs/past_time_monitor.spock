@@ -1,0 +1,136 @@
+// Past-time LTL protocol monitor (`once`, `since`, `historically`, `weak_previously`).
+// Models a distributed fencing-token lease protocol with two clients acquiring,
+// renewing, writing under, committing, and releasing or expiring leases.
+// Past-time temporal operators state causality & lease-continuity guarantees directly
+// without adding manual ghost/history variables to the state.
+
+type Node;
+
+type LeasePhase =
+    | Idle
+    | Granted
+    | Writing
+    | Committed
+    | Expired
+
+struct State {
+    holder: Option<Node>,
+    phase: LeasePhase,
+    epoch: 0..=3,
+    writes: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { holder: None, phase: Idle, epoch: 0, writes: 0, }
+    }
+
+    action acquire(self) -> State {
+        require self.holder == None && (self.phase == Idle || self.phase == Expired);
+        any n: Node {
+            State {
+                holder: Some(n),
+                phase: Granted,
+                epoch: if self.epoch < 3 { self.epoch + 1 } else { 1 },
+                writes: 0,
+            }
+        }
+    }
+
+    action begin_write(self) -> State {
+        require self.holder != None && self.phase == Granted && self.writes < 2;
+        State {
+            ..self,
+            phase: Writing,
+            writes: self.writes + 1,
+        }
+    }
+
+    action renew_or_commit(self) -> State {
+        require self.holder != None && self.phase == Writing;
+        any {
+            State {
+                ..self,
+                phase: Granted,
+            },
+            State {
+                ..self,
+                phase: Committed,
+            },
+        }
+    }
+
+    action release(self) -> State {
+        require self.holder != None && (self.phase == Granted || self.phase == Committed);
+        State { holder: None, phase: Idle, epoch: self.epoch, writes: 0, }
+    }
+
+    action expire(self) -> State {
+        require self.holder != None && self.phase == Granted;
+        State { holder: None, phase: Expired, epoch: self.epoch, writes: 0, }
+    }
+
+    action next(self) -> State {
+        any {
+            self,
+            self.acquire(),
+            self.begin_write(),
+            self.renew_or_commit(),
+            self.release(),
+            self.expire(),
+        }
+    }
+
+    fn lease_acquired(self) -> Bool {
+        self.holder != None && self.phase == Granted
+    }
+
+    fn lease_active(self) -> Bool {
+        self.holder != None && self.phase != Idle && self.phase != Expired
+    }
+
+    fn is_writing(self) -> Bool {
+        self.phase == Writing
+    }
+
+    fn is_committed(self) -> Bool {
+        self.phase == Committed
+    }
+
+    fn exclusive_holder(self) -> Bool {
+        (self.phase == Writing || self.phase == Committed)
+        ==> (self.holder != None && self.epoch >= 1)
+    }
+
+    // Every write must have been preceded by a valid lease grant (`once`).
+    fn write_requires_prior_lease() -> Temporal {
+        always(State::is_writing ==> once(State::lease_acquired))
+    }
+
+    // At commit, the lease has remained continuously active `since` it was granted.
+    fn commit_held_continuously_since_grant() -> Temporal {
+        always(State::is_committed ==> since(State::lease_active, State::lease_acquired))
+    }
+
+    // Whenever committed, mutual-exclusion safety has held `historically` across the entire prefix.
+    fn commit_implies_historically_exclusive() -> Temporal {
+        always(State::is_committed ==> historically(State::exclusive_holder))
+    }
+
+    // Weak-past step check: the initial state or every predecessor preserved exclusivity.
+    fn always_weakly_safe_prev() -> Temporal {
+        always(weak_previously(State::exclusive_holder))
+    }
+}
+
+model lease_past_monitor {
+    type Node = {n1, n2, n3};
+    init = State::init;
+    next = State::next;
+    properties = [
+        State::write_requires_prior_lease,
+        State::commit_held_continuously_since_grant,
+        State::commit_implies_historically_exclusive,
+        State::always_weakly_safe_prev,
+    ];
+}

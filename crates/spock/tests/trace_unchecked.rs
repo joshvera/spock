@@ -91,14 +91,17 @@ fn a_random_model_is_traced_as_a_choice_and_its_probabilities_are_unchecked() {
     let lost = lines(&[json!({ "status": "Waiting" }), json!({ "status": "Lost" })]);
     let probabilities =
         unchecked(&[("State::arrives", "probability"), ("State::has_a_chance", "probability")]);
-    let out = spock(&[spec, "-", "--model", "retry", "--json"], &delivered);
+    // Default is fail-closed on random draws (`Draws::Reject`): requires `--support-only`.
+    let refused = spock(&[spec, "-", "--model", "retry", "--json"], &delivered);
+    assert_eq!(refused.status.code(), Some(150));
+    let out = spock(&[spec, "-", "--model", "retry", "--support-only", "--json"], &delivered);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(report(&out)["unchecked"], probabilities);
     // `retry` can't lose a message: a draw is a choice among the model's steps, not a pass.
-    let out = spock(&[spec, "-", "--model", "retry", "--json"], &lost);
+    let out = spock(&[spec, "-", "--model", "retry", "--support-only", "--json"], &lost);
     assert_eq!(out.status.code(), Some(14));
     assert_eq!(report(&out)["unchecked"], probabilities);
-    let out = spock(&[spec, "-", "--model", "may_lose", "--json"], &lost);
+    let out = spock(&[spec, "-", "--model", "may_lose", "--support-only", "--json"], &lost);
     assert_eq!(out.status.code(), Some(0));
 }
 
@@ -293,8 +296,12 @@ fn the_refusal_a_trace_names_is_the_one_spock_check_reports() {
         ("branching_live", "symmetry", "State::live", "doesn't check liveness under symmetry"),
         ("past_live_view", "view", "State::hist", "symmetry and views can merge"),
         ("live_past", "constraints", "State::hist", past_constraints),
-        ("live_view", "view", "State::live", "doesn't check views"),
-        ("branching_view", "view", "State::can", "doesn't check views"),
+        (
+            "branching_view",
+            "symmetry",
+            "State::can",
+            "doesn't check branching properties with symmetry",
+        ),
     ];
     let behavior = lines(&[json!({ "x": 0 }), json!({ "x": 1 })]);
     for (model, setting, property, check_says) in cases {
@@ -309,6 +316,14 @@ fn the_refusal_a_trace_names_is_the_one_spock_check_reports() {
         assert_ne!(code, Some(0), "{model}: {said}");
         assert!(said.contains(check_says), "{model}: {said}");
     }
+    // `spock check` now checks liveness on view quotients, so `live_view` is not refused.
+    let got = report(&spock(&[spec, "-", "--model", "live_view", "--json"], &behavior));
+    let listed = got["unchecked"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{got}");
+    assert!(listed[0]["check_refuses"].is_null(), "{got}");
+    let (code, said) = check(spec, "live_view");
+    assert_ne!(code, Some(0), "{said}");
+    assert!(said.contains("temporal property State::live is violated"), "{said}");
 }
 
 #[test]

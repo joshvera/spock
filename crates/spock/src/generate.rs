@@ -327,7 +327,7 @@ fn search_inventory(
             workers: 1,
             progress: false,
             max_distinct: Some(args.max_distinct),
-            expected_distinct: None,
+            ..Options::default()
         };
         // As upstream: probes aren't searched under step constraints. `check --cover` searches
         // guard goals there (F0005), which stays fork-only until proposed upstream.

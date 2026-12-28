@@ -60,6 +60,13 @@ impl Cache {
         Some(Cache { dir, build, write: Mutex::new(()) })
     }
 
+    /// Open a cache directory with an explicit [`BuildId`] (for tests and WASI targets where the
+    /// running executable path isn't exposed via `dladdr`).
+    pub fn open_with_build(path: &Path, build: BuildId) -> Option<Cache> {
+        let dir = CacheDir::open(&path.join(FORMAT))?;
+        Some(Cache { dir, build, write: Mutex::new(()) })
+    }
+
     /// Where the cache is unless a run says otherwise: `$SPOCK_CACHE_DIR`, or spock's folder in
     /// the user's cache directory, which every worktree shares.
     pub fn default_path() -> Option<PathBuf> {
@@ -73,6 +80,19 @@ impl Cache {
         match std::env::var_os("XDG_CACHE_HOME") {
             Some(dir) => Some(PathBuf::from(dir).join("spock")),
             None => Some(home()?.join(".cache/spock")),
+        }
+    }
+
+    /// Opens a suite-level cache session: reads the store from disk once into an immutable
+    /// snapshot, serves all hits from memory, and merges all `used`/`added` keys in a single
+    /// atomic commit when [`Session::commit`] is called (or when the session is dropped).
+    pub fn session(&self) -> Session<'_> {
+        let snapshot: Store = self.dir.read(STORE).unwrap_or_default();
+        Session {
+            cache: self,
+            snapshot,
+            pending: Mutex::new(Generation { used: Vec::new(), added: Vec::new() }),
+            committed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -124,6 +144,39 @@ impl Cache {
     }
 }
 
+/// A suite-scoped snapshot of a [`Cache`] that amortizes disk reads and writes across many models.
+pub struct Session<'a> {
+    cache: &'a Cache,
+    snapshot: Store,
+    pending: Mutex<Generation>,
+    committed: std::sync::atomic::AtomicBool,
+}
+
+impl Session<'_> {
+    /// Flushes all recorded hits and newly computed entries to disk in one atomic merge.
+    pub fn commit(mut self) {
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if self.committed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let generation = self.pending.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !generation.used.is_empty() || !generation.added.is_empty() {
+            self.cache.commit(generation);
+            generation.used.clear();
+            generation.added.clear();
+        }
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// A report, and where it came from.
 pub struct Checked {
     pub report: Report,
@@ -170,6 +223,88 @@ struct Key<'a> {
     /// Whether the search may pack its states (`SPOCK_PACK=0` says no): the report names the
     /// seen set it used, so a run without packing mustn't print a packed run's report.
     packing: bool,
+    max_generated: Option<u64>,
+    max_memory_bytes: Option<u64>,
+    coi: bool,
+    por: bool,
+    auto_symmetry: bool,
+    rewrites: bool,
+    sleep: bool,
+    sleep_after: u64,
+}
+
+fn report_key(build: BuildId, program: &Program, options: &Options) -> Option<Digest> {
+    // Name every option so a new limit or reduction cannot silently reuse
+    // an incompatible result. Both single checks and suites use this key.
+    let Options {
+        workers: _,
+        progress: _,
+        expected_distinct: _,
+        max_duration,
+        max_distinct,
+        max_generated,
+        max_memory_bytes,
+        coi,
+        por,
+        auto_symmetry,
+        rewrites,
+        sleep,
+        sleep_after,
+    } = *options;
+    // A timed search must run against this invocation's clock. Neither
+    // reuse a prior verdict nor cache a machine-dependent timeout.
+    if max_duration.is_some() {
+        return None;
+    }
+    Digest::try_of(&Key {
+        format: FORMAT,
+        build,
+        program,
+        max_distinct,
+        packing: spock_engine::seen::packing_allowed(),
+        max_generated,
+        max_memory_bytes,
+        coi,
+        por,
+        auto_symmetry,
+        rewrites,
+        sleep,
+        sleep_after,
+    })
+}
+
+/// Checks `program` as `spock_engine::check` does, answered from `session`'s in-memory snapshot
+/// when present and batching cache updates until [`Session::commit`].
+pub fn check_in(program: &Program, options: &Options, session: Option<&Session<'_>>) -> Checked {
+    let Some(session) = session else {
+        return Checked { report: spock_engine::check(program, options), source: Source::Checked };
+    };
+    let key = report_key(session.cache.build, program, options);
+    let Some(key) = key else {
+        return Checked { report: spock_engine::check(program, options), source: Source::Checked };
+    };
+    if let Some(kept) =
+        session.snapshot.get(&key).and_then(|bytes| postcard::from_bytes::<Kept>(bytes).ok())
+    {
+        session.pending.lock().unwrap_or_else(|e| e.into_inner()).used.push(key);
+        return Checked { report: kept.report, source: Source::Cache { when: kept.when } };
+    }
+    let hinted = Options {
+        expected_distinct: options
+            .expected_distinct
+            .or_else(|| session.cache.expected_distinct(program)),
+        ..*options
+    };
+    let report = spock_engine::check(program, &hinted);
+    if report.outcome.is_engine_failure() || report.outcome.is_out_of_memory() {
+        return Checked { report, source: Source::Checked };
+    }
+    session.cache.keep_hint(program, report.distinct);
+    let kept = Kept { report, when: SystemTime::now() };
+    if let Ok(bytes) = postcard::to_stdvec(&kept) {
+        session.pending.lock().unwrap_or_else(|e| e.into_inner()).added.push((key, bytes.into()));
+    }
+    Checked { report: kept.report, source: Source::Checked }
 }
 
 /// Checks `program` as `spock_engine::check` does, answered from `cache` when it has the report
@@ -178,13 +313,7 @@ pub fn check(program: &Program, options: &Options, cache: Option<&Cache>) -> Che
     let Some(cache) = cache else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
     };
-    let key = Digest::try_of(&Key {
-        format: FORMAT,
-        build: cache.build,
-        program,
-        max_distinct: options.max_distinct,
-        packing: spock_engine::seen::packing_allowed(),
-    });
+    let key = report_key(cache.build, program, options);
     // A program that doesn't serialize can't be keyed: it is checked without the cache.
     let Some(key) = key else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
@@ -200,8 +329,8 @@ pub fn check(program: &Program, options: &Options, cache: Option<&Cache>) -> Che
         ..*options
     };
     let report = spock_engine::check(program, &hinted);
-    // A failure of the engine is a bug in spock, not an answer about the model.
-    if report.outcome.is_engine_failure() {
+    // An engine failure or host memory stop is not an answer about the model.
+    if report.outcome.is_engine_failure() || report.outcome.is_out_of_memory() {
         return Checked { report, source: Source::Checked };
     }
     cache.keep_hint(program, report.distinct);

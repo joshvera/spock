@@ -68,8 +68,12 @@ pub fn run(args: TypesArgs) -> ExitCode {
         );
         return ExitCode::from(USAGE);
     }
-    let (_, program) = match load_with_root(&args.spec, args.model.as_deref(), args.root.as_deref())
-    {
+    let (_, program) = match load_with_root(
+        &args.spec,
+        args.model.as_deref(),
+        args.root.as_deref(),
+        crate::in_color(&std::io::stderr()),
+    ) {
         Ok(loaded) => loaded,
         Err(not) => {
             eprint!("{}", not.text);
@@ -270,6 +274,10 @@ impl Generator<'_> {
         Ok(match program.ty(ty) {
             Type::Bool => "boolean".into(),
             Type::Int | Type::Nat | Type::Range { .. } => "number".into(),
+            Type::Float(spock_ir::float::FloatType::F8) => "number | \"NaN\"".into(),
+            Type::Float(_) => "number | \"NaN\" | \"Infinity\" | \"-Infinity\"".into(),
+            Type::Rational => "number | string".into(),
+            Type::Char | Type::String => "string".into(),
             Type::BitVec(ty) => format!(
                 "{{ readonly \"type\": {}; readonly \"value\": `${{bigint}}` }}",
                 quote(&ty.to_string())

@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-30
-- Updated: 2026-12-02 (invariants, step properties and safety properties checked on traces)
+- Updated: 2026-12-28 (using logged arguments to bind choices in `next`)
 
 ## Summary
 
@@ -282,6 +282,21 @@ spec steps, such as CCF's term update piggybacked on AppendEntries, is the logge
 the other one hidden. A hidden action, too, must name steps of `next`: listing one that
 `next` calls only outside tail position is an error.
 
+### Observing finite random draws
+
+For a model with finite `random` draws (RFD0012), opt into support checking.
+
+```sh
+spock trace sample.spock observed.jsonl --support-only --require-fields pick --max-stutters 0
+```
+
+A draw from `{10, 20}` can explain an observation of 10 or 20. It cannot explain
+a draw of 30. The checker enumerates outcomes of enabled arms, preserving guards,
+partial observations, stutters, state limits and ordinary safety checks. A match
+says only that the observed prefix is possible. It makes no claim about likelihood,
+eventual outcomes or fairness. The same mode is available to Rust callers through
+`spock_engine::trace::validate_support`. The CLI runs it locally.
+
 ## Reference-level explanation
 
 ### The contract
@@ -337,6 +352,9 @@ pub struct Options {
     /// Stop with an error once the states the run could be in, at one event, pass this.
     /// One million by default.
     pub max_states: usize,
+    /// At most this many steps of the model's `hidden` actions between two consecutive
+    /// events (`None` is unbounded).
+    pub max_hidden: Option<usize>,
 }
 ```
 
@@ -376,10 +394,10 @@ generation (RFD0016) and shrinking (F0003) rely on them:
   have been in at any one line, is part of the report's contract: `most` is 1 exactly when
   every line pins one state.
 
-The model's constraints, symmetry and view don't apply. A trace's states are concrete, so a
+Invariants apply to every state a matching behavior can reach. Step properties apply to
+every changing step it takes. The model's constraints, symmetry and view don't apply. A trace's states are concrete, so a
 symmetry's renamings would change what they match. A constraint bounds model checking, not
-the system. Its invariants and step properties do apply, as the reference semantics below
-says. A step to a state outside its types, which the engine can't hold in a state's slots,
+the system. A step to a state outside its types, which the engine can't hold in a state's slots,
 is an error at the line where it matches.
 
 ### What a trace checks
@@ -513,12 +531,25 @@ line, breadth first over the product of the model's states and the trace's posit
    - The successors that match `ei` are kept, deduplicated, and so are the states that
      match as a stutter when `ei` names no action.
 3. **An empty set** is a divergence at `ei`. A set past `max_states` is an error at `ei`,
-   saying to log more of the state or to name the actions.
+   saying to log more of the state or to name the actions. Its cause is the budget, not the
+   spec or the trace.
 
 Each state kept remembers the state it came from and its step: the line, a hidden action,
 or a stutter, with the action's arguments. A behavior is one path back from a state in the
 last set. The answer is exact: the sets hold every state a matching behavior can be in at
 each line, so an empty one means no behavior matches.
+
+When `next` is just `any a: Lamp, b: Lamp { self.press(a, b) }`, a line that gives
+`press` and both arguments can bind `a` and `b` directly. For 100 lamps, this runs one
+call instead of 10,000. The call still runs its guards, and its successor goes through
+the same matching and safety checks. The generated count measures the work actually done.
+
+This shortcut requires a model without hidden actions and one distinct choice per
+argument, passed unchanged in order. Each choice ranges over a whole atom type or
+`Bool`. Skipping calls must preserve evaluation errors. The compiler accepts only a
+subset of expressions it can prove safe. For a read such as `self.on[a]`, the engine
+also checks that the current map contains every key. Otherwise it runs the full
+`next`, as it does for partial arguments and to explain a divergence.
 
 Matching compares machine words, and decodes nothing. Before the search, the engine interns
 every value the trace saw in the check's store, where two values are equal exactly when
@@ -563,11 +594,19 @@ pub enum Outcome {
     /// An initial state or step along a behavior matching up to `at` violates property
     /// `name`. `behavior` ends in that state.
     PropertyViolated { name: String, at: usize, behavior: Vec<Matched> },
-    /// No behavior matches the event `at`. `behavior` matches the events before it, and
-    /// `misses` says why the step fails from a few of the states the run could be in.
-    Diverges { at: usize, behavior: Vec<Matched>, misses: Vec<Miss> },
+    /// No behavior matches the event `at`. `behavior` matches the events before it.
+    /// `misses` is a sample: why the step fails from a few of the `states` states the run
+    /// could be in before it.
+    Diverges { at: usize, behavior: Vec<Matched>, misses: Vec<Miss>, states: usize },
     /// The check stopped: at the event `at`, if it got to one, after `behavior`.
-    Error { message: String, span: Option<Span>, at: Option<usize>, behavior: Vec<Matched> },
+    /// `cause` is `Budget` when the run could be in more than `max_states` states.
+    Error {
+        message: String,
+        span: Option<Span>,
+        at: Option<usize>,
+        behavior: Vec<Matched>,
+        cause: Option<Cause>,
+    },
 }
 
 /// A state of the behavior, after the event `event`, or after a hidden step when it is
@@ -626,6 +665,7 @@ is any command's error. Each has a test (`crates/spock/tests/trace_golden.rs`).
 | 16 | `gate_failed` | It matches, but a gate asked for (`--require-*`, `--max-stutters`) failed: `errors`. `--require-all-properties` fails when `unchecked` isn't empty. |
 | 17 | `mapping_error` | No behavior matches `line`, and from every state `misses` names, the log action maps it only to states no step of `next` reaches (`not_next`, `step_not_next`): the mapper or the log is wrong, not the run. |
 | 18 | `inconclusive` | `--strict`: more refusals than `--max-inconclusive` are enabled in some but not all of F (`count`, `max`). |
+| 20 | `error` (`cause: "budget"`) | The run could be in more than `--max-states` states at one line: no answer. Of several traces, a failure found in another outranks it. |
 | 150 | `error` | The spec, the trace or a flag has an error, or the check stopped. |
 
 **The JSON report** (`--json`, version 3) has one schema for one trace, `--depth-first` and

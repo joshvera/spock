@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "spock-trace"
+version = "0.15.0"
+description = "Zero-dependency Python trace recorder, logging bridge, and spock trace verifier"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+keywords = ["spock", "tla", "trace-validation", "formal-methods", "testing", "logging"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/leostera/spock"
+Repository = "https://github.com/leostera/spock"
+Issues = "https://github.com/leostera/spock/issues"
+
+[dependency-groups]
+dev = ["pytest>=7.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spock_trace"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

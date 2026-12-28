@@ -13,7 +13,7 @@ const sources = [
   'action a(self)->S{(Self{..self,x:1,y:if ready{2}else{3}}).probe()}',
   'model m{invariants=[State::one,State::two,State::three];}',
   '// 🙂\r\nconst A:Int=1;/* keep this */\r\n',
-  'use lib/missing;fn f()->Unknown{not_typechecked}',
+  'use lib::missing;fn f()->Unknown{not_typechecked}',
 ];
 
 test('format is model-independent, comment-preserving and idempotent', () => {

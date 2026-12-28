@@ -1,0 +1,145 @@
+// First-class typed actors (RFD0026):
+//   - Multi-hop Client -> Router -> Worker -> Client request/reply pipeline
+//   - Bounded FIFO mailboxes (`Cap(3)`), structural message type checking,
+//     safety invariants, deadlock freedom (via `done(self)`), and temporal liveness.
+
+type ClientId;
+
+type ClientPhase =
+    | Ready
+    | Waiting
+    | Completed
+
+struct ClientState {
+    phase: ClientPhase,
+    sent: 0..=2,
+    received: 0..=2,
+    last_seq: 0..=2,
+}
+
+struct RouterState {
+    routed: 0..=4,
+    completed: 0..=4,
+}
+
+struct WorkerState {
+    processed: 0..=4,
+}
+
+actor Client(ClientState) {
+    init() {
+        ClientState { phase: Ready, sent: 0, received: 0, last_seq: 0, }
+    } done(self) {
+        self.phase == Completed
+    } loop(self) {
+        if self.phase == Ready {
+            let next_seq = self.sent + 1;
+            send(router, Request(&self, next_seq));
+            ClientState {
+                ..self,
+                phase: Waiting,
+                sent: next_seq,
+            }
+        } else {
+            receive {
+                Reply(seq: 1..=2) => {
+                    let next_recv = self.received + 1;
+                    ClientState {
+                        phase: if next_recv == 2 { Completed } else { Ready },
+                        sent: self.sent,
+                        received: next_recv,
+                        last_seq: seq,
+                    }
+                },
+            }
+        }
+    }
+}
+
+actor Router(RouterState) {
+    init() {
+        RouterState { routed: 0, completed: 0 }
+    } done(self) {
+        self.completed == 4
+    } loop(self) {
+        receive {
+            Request(from: ClientId, seq: 1..=2) => {
+                send(worker, Dispatch(from, seq));
+                RouterState {
+                    ..self,
+                    routed: self.routed + 1,
+                }
+            },
+            WorkerDone(to: ClientId, seq: 1..=2) => {
+                send(clients[to], Reply(seq));
+                RouterState {
+                    ..self,
+                    completed: self.completed + 1,
+                }
+            },
+        }
+    }
+}
+
+actor Worker(WorkerState) {
+    init() {
+        WorkerState { processed: 0 }
+    } done(self) {
+        self.processed == 4
+    } loop(self) {
+        receive {
+            Dispatch(from: ClientId, seq: 1..=2) => {
+                send(router, WorkerDone(from, seq));
+                WorkerState { processed: self.processed + 1 }
+            },
+        }
+    }
+}
+
+struct RpcCluster {
+    clients: Map<ClientId, Client>,
+    router: Router,
+    worker: Worker,
+}
+
+impl RpcCluster {
+    fn reply_ordering_and_accounting(self) -> Bool {
+        (
+            all c: ClientId {
+                self.clients[c].received <= self.clients[c].sent
+                && self.clients[c].last_seq == self.clients[c].received
+            }
+        )
+        && self.router.completed <= self.worker.processed
+        && self.worker.processed <= self.router.routed
+    }
+
+    fn all_completed(self) -> Bool {
+        (
+            all c: ClientId {
+                self.clients[c].phase == Completed
+            }
+        )
+        && self.router.completed == 4
+        && self.worker.processed == 4
+    }
+
+    fn eventually_all_replied() -> Temporal {
+        eventually(RpcCluster::all_completed)
+    }
+}
+
+model request_reply_actors {
+    type ClientId = {c1, c2};
+    init = RpcCluster::init;
+    next = RpcCluster::next;
+    mailbox = [
+        Ordered,
+        Ephemeral,
+        RepeatsAllowed,
+        Cap(3),
+    ];
+    fairness = [weakly_fair(RpcCluster::next)];
+    invariants = [RpcCluster::reply_ordering_and_accounting];
+    properties = [RpcCluster::eventually_all_replied];
+}

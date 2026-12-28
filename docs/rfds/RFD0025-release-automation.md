@@ -53,8 +53,8 @@ bun run release --version 0.14.0 --resume --retry-failed --confirm v0.14.0
 
 Without a terminal, `--confirm v0.14.0` is required for any mutation. With a
 terminal, the command asks for the exact tag twice: once before the version
-commit and once before the tag. GitHub then asks Leo to approve the protected
-`release` environment before anything is published.
+commit and once before the tag. Pushing the tag is the release: nothing asks
+for approval afterwards. Cargo, npm and GitHub publish as soon as staging passes.
 
 ```mermaid
 flowchart TD
@@ -96,7 +96,16 @@ attempt, plus the size and SHA-256 of every artifact:
 - twelve `.crate` files.
 
 GitHub release assets are exactly the five archives and `SHA256SUMS.txt`. The
-manifest and provenance stay as Actions artifacts.
+repository has immutable releases enabled, which lock assets the moment a release
+is published. So the assets are attached to a draft, checked against the
+manifest, and only then is the draft published. v0.14.0 was published before its
+assets and stays without them; it shipped through crates.io and npm only.
+
+Registries accept an upload before they serve it, and npm regularly takes
+minutes. After a successful upload, the publisher waits up to 15 minutes for the
+exact bytes to appear. The upload itself is never repeated.
+
+The manifest and provenance stay as Actions artifacts.
 
 The twelve published crates are `spock_cache`, `spock_ir`, `spock_syntax`,
 `spock_engine`, `spock_smt`, `spock_types`, `spock_check`, `spock_gpu`,
@@ -163,13 +172,11 @@ replaced. `dist/` is not a release input.
   `release.yml` and the `release` environment. Tokens are requested only after
   staging and dry runs. `CARGO_HOME` and npm configuration are ephemeral, and
   persisted or legacy credentials are rejected.
-- The `release` environment requires approval from user 854222 and allows only
-  `v*` tags. Admin bypass is still enabled, and this RFD discloses it.
-- The first `spock_lsp` publication uses `SPOCK_LSP_BOOTSTRAP_TOKEN`: a
-  crates.io token with only the publish-new scope, for exactly `spock_lsp`,
-  that expires within a day. It is used only for that crate's first upload, in
-  dependency order between the OIDC batches. Afterwards, revoke the token,
-  delete the secret and add trusted publishing for `spock_lsp`.
+- The `release` environment has no reviewer: whoever can push a `v*` tag can
+  release. It allows only `v*` tags, which is what the OIDC trust relies on.
+- Trusted publishing cannot create a crate. A new crate is published once by its
+  owner from a local checkout, then given trusted publishing; until then the
+  release stops before any upload. `spock_lsp` went through this in v0.14.0.
 - Every step logs identities and digests, never credentials or response bodies.
 
 ### Rollout and validation
@@ -190,16 +197,14 @@ proven by a real release:
      `release.yml`, environment `release`. A newly created npm trust must be
      used within two days. If the window lapses, recreate it; never publish a
      test version.
-   - All eleven existing crates: the same repository, workflow and environment.
-3. For a release that adds a crate, add a publish-new token for exactly that
-   crate as `SPOCK_LSP_BOOTSTRAP_TOKEN` in the `release` environment. Never
-   paste it into chat or logs.
+   - All twelve crates: the same repository, workflow and environment.
+3. For a release that adds a crate, publish that crate once by hand and add its
+   trusted publisher before tagging.
 4. `bun run release --version X.Y.0 --plan`. Review any manual promotion paths.
 5. Run the oracle baseline, then `bun run release --version X.Y.0`.
-6. Approve the `release` environment deployment in GitHub.
-7. Watch `--status` until `Verify release` succeeds.
-8. Deploy the site from the released commit: `cd sites/spock.leostera.dev && bun run deploy`.
-9. Revoke the bootstrap token, delete the secret, and configure `spock_lsp` trust.
+6. Watch `--status` until `Verify release` succeeds. If a job fails, fix the
+   cause and run `--resume --retry-failed`; published bytes are skipped.
+7. Deploy the site from the released commit: `cd sites/spock.leostera.dev && bun run deploy`.
 
 ## Drawbacks
 
@@ -212,7 +217,7 @@ proven by a real release:
   skill plus repository-specific CI. Spock keeps a small coordinator of its own
   that follows the same discipline.
 - **Publish on `main` pushes:** rejected. A release must be an explicit,
-  approved and immutable tag.
+  deliberate and immutable tag.
 - **Long-lived registry tokens with a local-login fallback:** rejected. Short
   OIDC credentials and failing closed are safer.
 

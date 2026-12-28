@@ -1,0 +1,147 @@
+// Formal Spock specification of an offline-first HTTP outbox sync client (`SyncOutboxClient`)
+// running inside Firefox SpiderMonkey (StarlingMonkey WASI P2) via `spock-dst-wasm`.
+//
+// Exercises the full JS/TS DST SDK (`vitest-spock/dst` / `spock-trace/dst`):
+//   - `DstCtl` over `http://spock.ctl/rpc` (HTTP mocks, chaos faults, virtual clock + NTP skew)
+//   - `DstRng` (deterministic SplitMix64)
+//   - `DstEmitter` (clean Spock JSONL traces)
+//   - `createSpy` (programmable transient commit-hook errors + call inspection)
+//   - `createBarrier` (deterministic async microtask race between concurrent `flush()` calls)
+
+struct SyncOutbox {
+    enqueued: Int,
+    pending: Int,
+    acked: Int,
+    chaos_active: Bool,
+    flush_attempts: Int,
+    virtual_ticks: Int,
+    races_survived: Int,
+}
+
+impl SyncOutbox {
+    action init() -> SyncOutbox {
+        SyncOutbox {
+            enqueued: 0,
+            pending: 0,
+            acked: 0,
+            chaos_active: false,
+            flush_attempts: 0,
+            virtual_ticks: 0,
+            races_survived: 0,
+        }
+    }
+
+    action enqueue(self, item: Int) -> SyncOutbox {
+        require item >= 0 && item <= 3;
+        SyncOutbox {
+            ..self,
+            enqueued: self.enqueued + 1,
+            pending: self.pending + 1,
+        }
+    }
+
+    action flush(self) -> SyncOutbox {
+        any delivered in 0..=self.pending {
+            SyncOutbox {
+                ..self,
+                pending: self.pending - delivered,
+                acked: self.acked + delivered,
+                flush_attempts: self.flush_attempts + 1,
+            }
+        }
+    }
+
+    action toggle_chaos(self) -> SyncOutbox {
+        SyncOutbox {
+            ..self,
+            chaos_active: !self.chaos_active,
+        }
+    }
+
+    action warp_clock(self) -> SyncOutbox {
+        SyncOutbox {
+            ..self,
+            virtual_ticks: self.virtual_ticks + 1,
+        }
+    }
+
+    action race_flush(self) -> SyncOutbox {
+        any delivered in 0..=self.pending {
+            SyncOutbox {
+                ..self,
+                pending: self.pending - delivered,
+                acked: self.acked + delivered,
+                flush_attempts: self.flush_attempts + 1,
+                races_survived: self.races_survived + 1,
+            }
+        }
+    }
+
+    action reconcile(self) -> SyncOutbox {
+        SyncOutbox {
+            ..self,
+            chaos_active: false,
+            pending: 0,
+            acked: self.enqueued,
+            flush_attempts: self.flush_attempts + 1,
+        }
+    }
+
+    action next(self) -> SyncOutbox {
+        any {
+            any item in 0..=3 { self.enqueue(item) },
+            self.flush(),
+            self.toggle_chaos(),
+            self.warp_clock(),
+            self.race_flush(),
+            self.reconcile(),
+        }
+    }
+
+    fn conserved(self) -> Bool {
+        self.pending + self.acked == self.enqueued
+    }
+
+    fn non_negative(self) -> Bool {
+        self.enqueued >= 0 && self.pending >= 0 && self.acked >= 0
+    }
+
+    fn monotonic(self, next: SyncOutbox) -> Bool {
+        next.enqueued >= self.enqueued &&
+        next.acked >= self.acked &&
+        next.flush_attempts >= self.flush_attempts &&
+        next.virtual_ticks >= self.virtual_ticks &&
+        next.races_survived >= self.races_survived
+    }
+}
+
+model sync_outbox {
+    init = SyncOutbox::init;
+    next = SyncOutbox::next;
+    invariants = [SyncOutbox::conserved, SyncOutbox::non_negative];
+    step_properties = [SyncOutbox::monotonic];
+    deadlock = false;
+}
+
+test spidermonkey_sync_outbox_dst {
+    model = sync_outbox;
+    mode = dst;
+    runtime = wasm;
+    entry = "starling.wasm";
+    args = [
+        "--vfs-dir=dist",
+        "sim.js",
+    ];
+    seeds = 25;
+    steps = 25;
+    coverage = strict;
+}
+
+test spidermonkey_sync_outbox_bug_concurrent_flush {
+    ..spidermonkey_sync_outbox_dst;
+    args = [
+        "--vfs-dir=dist",
+        "sim_buggy.js",
+    ];
+    expect = diverges;
+}

@@ -8,7 +8,7 @@ import { EXAMPLES_CATALOGUE, EXAMPLES_VERSION, FEATURE_EXAMPLES, exampleSource }
 export const ORIGIN = 'https://spock.leostera.dev';
 
 export const INSTALL_GUIDE_PATH = '/install.md';
-/** The user-facing guide for upgrading existing specs to Spock 0.14.0. */
+/** The user-facing guide for upgrading existing 0.13.0 specs to Spock 0.14.0 and later. */
 export const MIGRATION_GUIDE = 'https://github.com/leostera/spock/blob/main/docs/migration.md';
 export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}${INSTALL_GUIDE_PATH} to set up spock in this project.`;
 
@@ -23,14 +23,16 @@ verification modes:
    (zero lossy 64-bit fingerprints; parallel BFS; temporal liveness & weak/strong fairness;
    symmetry reduction; fail-closed fallback to CPU).
 2. \`spock prove\` — automatic unbounded inductive invariant proofs over all N using a built-in
-   pure-Rust EPR/CDCL/RUP prover + Z3/cvc5 SMT-LIB2 fallback, with well-definedness (wd-INV)
-   guards, automatic CTI reachability triage (\`--triage-depth 6\`), and per-VC BLAKE3 caching.
+   pure-Rust EPR + native SMT solver (CDCL(T) + RUP/Farkas proof verification; zero external
+   solver install required, optional \`--solver z3|cvc5\` cross-checking), with well-definedness
+   (wd-INV) guards, automatic CTI reachability triage (\`--triage-depth 6\`), and per-VC BLAKE3
+   caching.
 3. \`spock check --symbolic --depth k\` — bounded symbolic model checking via SMT.
 4. \`spock trace\` — runtime trace conformance linking real Rust (\`spock_trace\`) and TypeScript /
    Vitest / Cloudflare Workers (\`vitest-spock\`) executions back to the spec with action/field/
    stutter coverage gates.
 
-## Install
+## Install globally
 
 For normal project onboarding, use the latest release. The workflow below uses released
 features, and \`spock skill\` describes the binary that prints it. Compare the installed version with the latest one:
@@ -41,9 +43,9 @@ curl -fsSL https://api.github.com/repos/leostera/spock/releases/latest | grep '"
 # or: npm view spock-cli version
 \`\`\`
 
-If both name the same version, skip to Learn the language. If spock is missing or older,
-install or upgrade it. The prebuilt binary (macOS arm64/x64, Linux musl x64/arm64) is checked
-against its release's SHA-256 and goes to \`~/.local/bin\`; running it again upgrades:
+If both name the same version, skip to Set up for your project. If spock is missing or older,
+install or upgrade it globally. The prebuilt binary (macOS arm64/x64, Linux musl x64/arm64) is
+checked against its release's SHA-256 and goes to \`~/.local/bin\`; running it again upgrades:
 
 \`\`\`sh
 curl -fsSL https://spock.leostera.dev/install.sh | sh
@@ -61,12 +63,43 @@ cargo install --locked --force spock-cli
 Then run \`spock --version\` again and check it prints the latest version; if not, \`command -v
 spock\` shows which copy runs.
 
-For \`spock prove\` and \`--symbolic\` beyond the built-in EPR fragment, install Z3 (or cvc5):
+\`spock prove\` and \`spock check --symbolic\` use Spock's built-in pure-Rust native SMT solver by
+default — no external \`z3\` or \`cvc5\` installation is required (optional \`--solver z3|cvc5\`
+remains available for differential cross-checking if installed).
+
+## Set up for your project
+
+Initialize a \`spock.toml\` and \`spec/\` directory in the repository root:
 
 \`\`\`sh
-brew install z3    # macOS
-# or: apt-get install z3
+spock init
+mkdir -p spec
 \`\`\`
+
+Then install the dev-only test-runner integration matching your project's stack (zero production
+dependencies):
+
+- **TypeScript / Vitest / Cloudflare Workers:**
+  \`\`\`sh
+  npm install -D vitest-spock spock-cli
+  \`\`\`
+- **TypeScript / Tear (model-based & property-based testing with shrinking):**
+  \`\`\`sh
+  npm install -D tear-spock spock-cli @anomaly/tear
+  \`\`\`
+- **Rust / \`cargo test\` (tracing, log, OTLP) & Tokio Turmoil simulation:**
+  \`\`\`sh
+  cargo add --dev spock_trace --features tracing
+  # add deterministic network simulation:
+  cargo add --dev spock_trace --features turmoil
+  \`\`\`
+- **Rust / Tear (\`SpockTrial\` & \`SpockProperty\`):**
+  \`\`\`sh
+  cargo add --dev tear_spock
+  \`\`\`
+- **Any other language** (Go, pytest, Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, C#, Swift):
+  pipe observed NDJSON post-states into \`spock trace spec/<model>.spock - --model <name> --json\`.
+  Under \`--json\`, both stdout and stderr emit strictly single-line JSON (safe even when merged).
 
 ## Learn the language
 
@@ -120,10 +153,10 @@ destructive operations, or unbounded work. Ask separately when those are needed.
    needs. A counterexample might reveal a spec error: establish the documented contract
    before calling it an implementation bug.
 3. **Drive the real implementation.** Select and save concrete actions and arguments from
-   the model, excluding predicted state. Use \`spock generate FILE --model NAME --json\`
-   to list action, guard and write opportunities without searching; add \`--search\` or
-   \`--test ID\` to search within a budget. Keep unreached, unsupported and truncated work
-   visible. Alternatively, a derived search model can negate a goal as an invariant:
+   the model, excluding predicted state. Use \`spock trace gen FILE --model NAME\` to emit
+   concrete valid traces, or declare a \`test name { .. }\` block and run \`spock test\`
+   (\`mode = dst\` via WASI or \`mode = drive\` with automatic \`ddmin\` shrinking).
+   Alternatively, a derived search model can negate a goal as an invariant:
    accept only that exact named violation, with no unchecked obligations or exceeded limits.
    Replay against the base conformance model, not a search invariant or synthetic probe.
 4. **Turn a discrepancy into a test.** Observe replies and post-state immediately, including
@@ -197,7 +230,7 @@ console.info({ action: "cancel", args: [], state: { free: stock.free, held: stoc
 
 5. Check the captured trace against the model:
 
-- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.14", features = ["tracing"] }\`
+- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.20", features = ["tracing"] }\`
   under \`[dev-dependencies]\` (zero production dependency). Hook existing \`tracing\` / \`log\`
   events, OTLP/JSON spans, or JSON logs and enforce coverage with
   \`Coverage::new().require_all_actions().require_all_fields()\`.
@@ -214,9 +247,9 @@ trace diverges from the spec, fix the code or update and re-prove the spec first
 an invariant to hide a bug. When a modeled action or field changes, update its instrumentation
 and trace test in the same change. Add this rule to the project's \`AGENTS.md\`.
 
-## New in Spock ${EXAMPLES_VERSION}
+## New in Spock 0.14.0
 
-These features ship in ${EXAMPLES_VERSION}. Keep the CLI and specs at the same release;
+These features shipped in 0.14.0. Keep the CLI and specs at the same release;
 the [migration guide](${MIGRATION_GUIDE}) covers moving existing 0.13.0 specs.
 
 - **\`exists\` and \`any\`.** \`exists x: T { .. }\` is the Boolean "there is" quantifier. \`any\`
@@ -269,8 +302,8 @@ the [migration guide](${MIGRATION_GUIDE}) covers moving existing 0.13.0 specs.
   \`--config FILE\` selects one file and \`--no-config\` opts out. Unknown keys are errors.
   Other commands do not load this config, and it does not relocate \`./spec\` or imports.
 - **Authoring tools.** \`spock lsp\` supplies compiler diagnostics, hover, inlay types,
-  formatting, symbols and definitions without model checking or proving. Neovim install:
-  \`return { { "leostera/spock", lazy = false } }\`. Tree-sitter and regex highlighting
+  formatting, symbols and definitions without model checking or proving. The Neovim plugin
+  lives in [\`editors/spock.nvim\`](https://github.com/leostera/spock/tree/main/editors/spock.nvim). Tree-sitter and regex highlighting
   work without the CLI. The repository's VS Code extension is not on the Marketplace.
 - **Ten test-runner demos.** The [integration examples](https://github.com/leostera/spock/tree/v${EXAMPLES_VERSION}/integrations)
   cover Go, pytest, Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift. They are

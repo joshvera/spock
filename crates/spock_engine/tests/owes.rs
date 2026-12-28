@@ -35,14 +35,14 @@ model jobs {
     init = Jobs::init;
     next = Jobs::next;
     inputs = [Jobs::enqueue];
-    fairness = [weakly_fair(|s: Jobs| s.work())];
+    fairness = [weakly_fair(fn(s: Jobs) { s.work() })];
     deadlock = false;
 }
 model no_inputs { ..jobs; inputs = []; }
-model mixed { ..jobs; fairness = [weakly_fair(|s: Jobs| s.next())]; }
-model inputs_fair { ..jobs; fairness = [all j: Job { weakly_fair(|s: Jobs| s.enqueue(j)) }]; }
-model strong { ..jobs; fairness = [strongly_fair(|s: Jobs| s.work())]; }
-model each { ..jobs; fairness = [all j: Job { weakly_fair(|s: Jobs| s.finish_of(j)) }]; }
+model mixed { ..jobs; fairness = [weakly_fair(fn(s: Jobs) { s.next() })]; }
+model inputs_fair { ..jobs; fairness = [all j: Job { weakly_fair(fn(s: Jobs) { s.enqueue(j) }) }]; }
+model strong { ..jobs; fairness = [strongly_fair(fn(s: Jobs) { s.work() })]; }
+model each { ..jobs; fairness = [all j: Job { weakly_fair(fn(s: Jobs) { s.finish_of(j) }) }]; }
 "#;
 
 /// A request crosses a network to a server: `request` is the test's, `deliver` the network's
@@ -67,7 +67,7 @@ model rpc {
     next = Rpc::next;
     hidden = [Rpc::deliver];
     inputs = [Rpc::request];
-    fairness = [weakly_fair(|s: Rpc| s.deliver()), weakly_fair(|s: Rpc| s.reply())];
+    fairness = [weakly_fair(fn(s: Rpc) { s.deliver() }), weakly_fair(fn(s: Rpc) { s.reply() })];
     deadlock = false;
 }
 // The delivery is the server's own internal step (a queue inside it), not the network's.
@@ -219,18 +219,18 @@ model flip {
     next = S::next;
     hidden = [S::flip, S::drift];
     inputs = [S::go];
-    fairness = [weakly_fair(|s: S| s.tick())];
+    fairness = [weakly_fair(fn(s: S) { s.tick() })];
     deadlock = false;
 }
-model chain { ..flip; fairness = [weakly_fair(|s: S| s.act())]; }
+model chain { ..flip; fairness = [weakly_fair(fn(s: S) { s.act() })]; }
 // The environment flips `x` forever, which is no step of `act`.
-model spin { ..flip; hidden = [S::flip]; fairness = [weakly_fair(|s: S| s.act())]; }
+model spin { ..flip; hidden = [S::flip]; fairness = [weakly_fair(fn(s: S) { s.act() })]; }
 model chain_internal { ..chain; environment = []; }
 model wrapped {
     init = S::init;
     next = S::step;
     inputs = [S::poke];
-    fairness = [weakly_fair(|s: S| s.a())];
+    fairness = [weakly_fair(fn(s: S) { s.a() })];
     deadlock = false;
 }
 "#;
@@ -328,7 +328,7 @@ model lossy {
     hidden = [Rpc::lose, Rpc::deliver];
     environment = [Rpc::lose];
     inputs = [Rpc::request];
-    fairness = [weakly_fair(|s: Rpc| s.reply())];
+    fairness = [weakly_fair(fn(s: Rpc) { s.reply() })];
     deadlock = false;
 }
 "#;
@@ -396,7 +396,7 @@ model counter {
     hidden = [C::tick];
     environment = [C::tick];
     inputs = [C::poke];
-    fairness = [weakly_fair(|s: C| s.work())];
+    fairness = [weakly_fair(fn(s: C) { s.work() })];
     deadlock = false;
 }
 "#;

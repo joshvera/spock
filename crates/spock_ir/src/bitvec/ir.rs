@@ -103,11 +103,14 @@ impl Program {
                 return true;
             }
         }
-        let domain = |d: &Domain| matches!(d, Domain::Set(e) if expr_uses_bv(e));
+        let domain = |d: &Domain| matches!(d, Domain::Set(e) | Domain::Seq(e) if expr_uses_bv(e));
         self.model.properties.iter().any(|p| {
             p.formula.subformulas().any(|t| match t {
                 Temporal::State(_, a) | Temporal::Step(_, a) => a.iter().any(expr_uses_bv),
-                Temporal::Any(_, d, _) | Temporal::All(_, d, _) => domain(d),
+                Temporal::Any(_, d, _)
+                | Temporal::All(_, d, _)
+                | Temporal::ExistsVar { domain: d, .. }
+                | Temporal::ForallVar { domain: d, .. } => domain(d),
                 _ => false,
             })
         }) || self
@@ -137,7 +140,10 @@ fn pattern_uses_bv(root: &Pattern) -> bool {
     while let Some(node) = todo.pop() {
         match node {
             Pattern::BitVec(_) => return true,
-            Pattern::Ctor(_, _, ps) | Pattern::Tuple(ps) | Pattern::Or(ps) => todo.extend(ps),
+            Pattern::Ctor(_, _, ps)
+            | Pattern::Struct(_, ps)
+            | Pattern::Tuple(ps)
+            | Pattern::Or(ps) => todo.extend(ps),
             _ => {}
         }
     }

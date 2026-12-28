@@ -1,0 +1,108 @@
+// Qualitative probability (`random(...)` + `almost_surely`, `positively_all`).
+// Models a 3-node randomized contention-resolution / consensus protocol on an MDP:
+// an adversarial nondeterministic scheduler (`any`) chooses which node advances,
+// while each node flips a fair coin (`random`) to break symmetry on contention.
+// Despite unbounded retry loops, termination holds with probability 1 (`almost_surely`)
+// under EVERY adversarial scheduler!
+
+type NodePhase =
+    | Contending
+    | Won
+
+struct State {
+    p1: NodePhase,
+    p2: NodePhase,
+    p3: NodePhase,
+    slot: 0..=3,
+    round: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { p1: Contending, p2: Contending, p3: Contending, slot: 0, round: 0, }
+    }
+
+    action next(self) -> State {
+        any {
+            {
+                require self.p1 == Contending;
+                random coin in {false, true} {
+                    if coin {
+                        State {
+                            ..self,
+                            p1: Won,
+                            slot: if self.slot < 3 { self.slot + 1 } else { 3 },
+                        }
+                    } else {
+                        State {
+                            ..self,
+                            round: (self.round + 1) % 3,
+                        }
+                    }
+                }
+            },
+            {
+                require self.p2 == Contending;
+                random coin in {false, true} {
+                    if coin {
+                        State {
+                            ..self,
+                            p2: Won,
+                            slot: if self.slot < 3 { self.slot + 1 } else { 3 },
+                        }
+                    } else {
+                        State {
+                            ..self,
+                            round: (self.round + 1) % 3,
+                        }
+                    }
+                }
+            },
+            {
+                require self.p3 == Contending;
+                random coin in {false, true} {
+                    if coin {
+                        State {
+                            ..self,
+                            p3: Won,
+                            slot: if self.slot < 3 { self.slot + 1 } else { 3 },
+                        }
+                    } else {
+                        State {
+                            ..self,
+                            round: (self.round + 1) % 3,
+                        }
+                    }
+                }
+            },
+            {
+                require self.p1 == Won && self.p2 == Won && self.p3 == Won;
+                self
+            },
+        }
+    }
+
+    fn all_won(self) -> Bool {
+        self.p1 == Won && self.p2 == Won && self.p3 == Won
+    }
+
+    // Under every adversarial scheduler, all three nodes resolve contention with probability 1.
+    fn resolves_almost_surely() -> Temporal {
+        almost_surely(eventually(State::all_won))
+    }
+
+    // From every reachable state and every scheduler, completion retains strictly positive probability.
+    fn always_positive_progress() -> Temporal {
+        positively_all(eventually(State::all_won))
+    }
+}
+
+model randomized_backoff {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    properties = [
+        State::resolves_almost_surely,
+        State::always_positive_progress,
+    ];
+}

@@ -48,7 +48,7 @@ function append(token: string, scope: string, group: string) {
   probes.push({ line: lines.length, column: 0, scope, group });
 }
 for (const keyword of keywords) {
-  const declaration = ['action', 'const', 'fn', 'impl', 'model', 'spec', 'struct', 'type', 'use'].includes(keyword);
+  const declaration = ['action', 'const', 'fn', 'impl', 'model', 'spec', 'struct', 'trait', 'type', 'use'].includes(keyword);
   if (['true', 'false'].includes(keyword)) append(keyword, 'constant.language.boolean.spock', 'spockBoolean');
   else if (keyword === 'self') append(keyword, 'variable.language.spock', 'spockSelf');
   else append(keyword, declaration ? 'keyword.declaration.spock' : 'keyword.control.spock', declaration ? 'spockDeclaration' : 'spockControl');
@@ -65,8 +65,14 @@ for (const literal of ['1_000', '0u8', '12i16', '4_294_967_295u32', '18446744073
 for (const type of ['Bool', 'Int', 'Nat', 'Set', 'Map', 'Seq', 'Option', 'Temporal', 'Fairness', 'Self',
   'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64']) append(type, 'support.type.spock', 'spockType');
 for (const constructor of ['Some', 'None']) append(constructor, 'constant.other.constructor.spock', 'spockConstructor');
-for (const call of ['eventually(x)', 'almost_surely(x)', 'possibly(x)', 'weak_previously(x)']) append(call, 'support.function.spock', 'spockBuiltin');
-for (const plain of ['trueish', 'model_name', '_require', '123garbage', '0xff', '9u128', 'init == value', 'init => value']) append(plain, '', '');
+for (const call of ['eventually(x)', 'almost_surely(x)', 'possibly(x)', 'weak_previously(x)', 'guarantees(a, b)', 'after(x)']) append(call, 'support.function.spock', 'spockBuiltin');
+append('actor Worker(State) {}', 'keyword.declaration.spock', 'spockDeclaration');
+append('receive { Ping => self }', 'keyword.control.spock', 'spockControl');
+append('send(self, Ping);', 'keyword.control.spock', 'spockControl');
+append('send_all(RM, Commit);', 'keyword.control.spock', 'spockControl');
+append('exists_var x: Bool { true }', 'keyword.control.spock', 'spockControl');
+append('forall_var x in S { true }', 'keyword.control.spock', 'spockControl');
+for (const plain of ['trueish', 'model_name', '_require', '123garbage', '0xff', '9u128', 'init == value', 'init => value', 'actor', 'receive', 'send', 'exists_var', 'forall_var', 'hiding', 'guarantees', 'after', 'exists_var in S']) append(plain, '', '');
 
 const wasm = readFileSync(resolve(root, 'node_modules/vscode-oniguruma/release/onig.wasm'));
 await loadWASM(wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength));

@@ -7,31 +7,43 @@
 
 ## Summary
 
-Ship an incremental Tree-sitter grammar for Spock and hide Neovim's monorepo bootstrap
-inside the plugin. A user installs `{ "leostera/spock", lazy = false }`, not a runtime-path
-adapter. Tree-sitter supplies structural highlighting, folds and indentation; the existing
-regex syntax remains a fallback. This describes the repository editor integration for Spock v0.14.0.
-It does not change Spock's language or the authoritative Rust parser.
+Ship an incremental Tree-sitter grammar for Spock and package the Neovim plugin cleanly
+under `editors/spock.nvim` without polluting the repository root with a top-level
+`plugin/` directory. Tree-sitter supplies structural highlighting, folds and indentation;
+the existing regex syntax remains a fallback. This describes the repository editor
+integration for Spock v0.14.0. It does not change Spock's language or the authoritative
+Rust parser.
 
 ## Motivation
 
-The former lazy.nvim recipe exposed the plugin's repository subdirectory to every user.
-Regex syntax alone also left Spock outside the common editor parser ecosystem. Both are
-packaging problems, not reasons to change the compiler's parser or require a language server.
+Regex syntax alone left Spock outside the common editor parser ecosystem, and a top-level
+`plugin/spock.lua` bootstrap polluted the monorepo root. Both are packaging problems, not
+reasons to change the compiler's parser or require a language server.
 
 ## Guide-level explanation
 
 In LazyVim's `lua/plugins/spock.lua`:
 
 ```lua
-return { { "leostera/spock", lazy = false } }
+return {
+  {
+    "leostera/spock",
+    lazy = false,
+    config = function(plugin)
+      local dir = plugin.dir .. "/editors/spock.nvim"
+      vim.opt.rtp:append(dir)
+      dofile(dir .. "/plugin/spock.lua")
+    end,
+  },
+}
 ```
 
-The repository's `plugin/spock.lua` loads `editors/spock.nvim`, which detects `.spock`
-files, sets buffer-local comments and registers the parser. With nvim-treesitter's
-`main` branch available, the first Spock buffer builds the parser in the background
-through that manager. No Spock CLI, custom setup function or manual repository clone is
-needed. Building needs the manager's usual Tree-sitter CLI and C compiler prerequisites.
+lazy.nvim has no native subdirectory option, so the `config` hook adds `editors/spock.nvim`
+to `runtimepath` and runs its `plugin/spock.lua`, which detects `.spock` files, sets
+buffer-local comments and registers the parser. With nvim-treesitter's `main` branch
+available, the first Spock buffer builds the parser in the background through that manager.
+No Spock CLI, custom setup function or manual repository clone is needed. Building needs
+the manager's usual Tree-sitter CLI and C compiler prerequisites.
 
 Until a parser is available, buffers retain regex highlighting. `:checkhealth spock`
 explains missing prerequisites and failures; `vim.g.spock_treesitter = false` opts out.
@@ -76,8 +88,10 @@ and indentation captures. Comment injections are useful only if a comment parser
 
 ### Installation and lifecycle
 
-The root loader adds the child plugin to runtimepath once. Native Neovim packages and
-local lazy.nvim installs can still load the child directory directly.
+Because lazy.nvim has no native subdirectory option (and we avoid a top-level `plugin/`
+loader at the monorepo root), the lazy.nvim spec appends `editors/spock.nvim` to
+`runtimepath` and loads its `plugin/spock.lua`. Native Neovim packages and local lazy.nvim
+installs load `editors/spock.nvim` directly without any `config` hook.
 
 The current nvim-treesitter manager compiles the local generated parser and scanner,
 rather than downloading a second, potentially mismatched grammar revision. Its revision
@@ -103,8 +117,9 @@ are not hot-replaced during plugin updates: restart Neovim after updating, as us
   mutation and acceptance tests limit that risk; the Rust parser remains authoritative.
 - Regex-only support avoids a compiled parser dependency, but cannot provide structural
   editor features. Keep it as a fallback, not the only integration.
-- A standalone plugin repository would also hide the subdirectory. A root loader solves
-  installation without creating another repository or synchronizing releases.
+- A standalone plugin repository would avoid the subdirectory `config` hook in lazy.nvim,
+  at the cost of maintaining another repository and synchronizing releases. A root
+  `plugin/spock.lua` loader was removed to keep the monorepo root clean.
 - Vendoring the grammar into every editor plugin duplicates it. Use one canonical grammar
   and generated query copies instead.
 - Reimplementing a parser installer would duplicate compiler/platform handling.

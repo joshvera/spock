@@ -17,7 +17,10 @@ use spock_ir::Program;
 use spock_syntax::{Diagnostic, Span};
 
 pub use bounds::Bounds;
-pub use smt::{prove, prove_with_triage, smt_unchecked, symbolic};
+pub use smt::{
+    prove, prove_unchecked, prove_with_triage, smt_unchecked, symbolic, symbolic_unchecked,
+    temporal_proof_candidate,
+};
 pub use spock_syntax::{Disk, Files};
 pub use trace::{LogFile, TraceFile, logs, trace, unchecked_names};
 
@@ -218,6 +221,9 @@ pub fn check(sources: &Sources, report: &Report) -> String {
                     spock_ir::Temporal::Branch(_)
                         | spock_ir::Temporal::Past(_)
                         | spock_ir::Temporal::Probability(..)
+                        | spock_ir::Temporal::Guarantees(..)
+                        | spock_ir::Temporal::ExistsVar { .. }
+                        | spock_ir::Temporal::ForallVar { .. }
                 )
             })
         }) {

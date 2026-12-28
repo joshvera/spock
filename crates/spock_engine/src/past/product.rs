@@ -5,7 +5,7 @@ use std::{collections::VecDeque, rc::Rc};
 use rustc_hash::FxHashSet;
 use spock_ir::Model;
 
-use super::{MonitorBits, MonitorPlan, UserStep};
+use super::{MonitorBits, MonitorPlan, Node, UserStep};
 use crate::{
     live::Graph,
     properties::{Needs, Setting},
@@ -58,22 +58,35 @@ pub(crate) fn check<A>(
         return Err(Error::new("a pure-past initial state is outside the reachable graph"));
     }
     let mut product = Product::new(plan, max_distinct.unwrap_or(DEFAULT_PRODUCT_LIMIT));
+    // Reuse both buffers on every edge. Copy the key only when it names
+    // a new history, since many incoming edges lead to the same pair.
+    let mut now = Vec::with_capacity(plan.nodes.len());
+    let mut probe = (0, plan.empty_bits());
     for &state in initial {
-        let bits = plan.initialize(|a| atom(state, a))?;
-        if let Some(failure) = product.discover(state, bits, None)? {
+        probe.0 = state;
+        plan.observe(None, |a| atom(state, a), &mut now, &mut probe.1)?;
+        if let Some(failure) = product.discover(&probe, None)? {
             return Ok(Some(failure));
         }
     }
+    // With no raw previous anywhere, a stutter is a self-loop in
+    // the product. Even prev_distinct keeps its previous-run sample.
+    // Check all nodes, because a nested raw previous can change a
+    // hidden latch while the root labels stay the same.
+    let count_ticks =
+        plan.nodes.iter().any(|node| matches!(node, Node::Previously(_) | Node::WeakPreviously(_)));
     while let Some((parent, key)) = product.pending.pop_front() {
         let (from, bits) = &*key;
-        // Graph drops explicit self-edges. Every user state may stutter, even
-        // deadlock/terminal states, and that may change the monitor.
+        // Graph drops explicit self-edges. Supply observable stutters
+        // in sorted order, including at dead ends.
         let others = graph.successors(*from);
-        let at = others.partition_point(|to| to < from);
-        for to in others[..at].iter().copied().chain([*from]).chain(others[at..].iter().copied()) {
+        let at = if count_ticks { others.partition_point(|to| to < from) } else { 0 };
+        let stutter = count_ticks.then_some(*from);
+        for to in others[..at].iter().copied().chain(stutter).chain(others[at..].iter().copied()) {
             let step = if *from == to { UserStep::Stutter } else { UserStep::Change };
-            let next = plan.advance(bits, step, |a| atom(to, a))?;
-            if let Some(failure) = product.discover(to, next, Some(parent))? {
+            probe.0 = to;
+            plan.observe(Some((bits, step)), |a| atom(to, a), &mut now, &mut probe.1)?;
+            if let Some(failure) = product.discover(&probe, Some(parent))? {
                 return Ok(Some(failure));
             }
         }
@@ -104,17 +117,16 @@ impl<'a, A> Product<'a, A> {
 
     fn discover(
         &mut self,
-        state: u32,
-        bits: MonitorBits,
+        key: &(u32, MonitorBits),
         parent: Option<usize>,
     ) -> Result<Option<Failure>, Error> {
-        let key = (state, bits);
-        if self.seen.contains(&key) {
+        if self.seen.contains(key) {
             return Ok(None);
         }
         // All initial states are discovered before edges; FIFO then discovers
         // every prefix length before the next. Report a known violation even
         // if we have no room to enqueue another state.
+        let state = key.0;
         let root = (0..self.plan.roots.len()).find(|&i| self.plan.label(&key.1, i) == Some(false));
         if let Some(root) = root {
             return Ok(Some(Failure { root, states: self.trace(state, parent) }));
@@ -125,7 +137,7 @@ impl<'a, A> Product<'a, A> {
                 self.limit
             )));
         }
-        let key = Rc::new(key);
+        let key = Rc::new(key.clone());
         self.seen.insert(Rc::clone(&key));
         self.pending.push_back((self.parents.len(), key));
         self.parents.push((state, parent));

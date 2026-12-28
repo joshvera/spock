@@ -404,6 +404,7 @@ model name {
     deadlock = false;              // true by default
     terminal = State::is_done;     // states where stopping isn't a deadlock
     hidden = [State::lose];        // steps a system's traces don't log
+    check = true;                  // false for a trace-only model
     expect = ok;                   // what `spock check` expects (default: ok)
 }
 ```
@@ -430,6 +431,12 @@ while stopping anywhere else still is. It can't be set alongside `deadlock = fal
 A model may start from another in the same file with `..base;` first:
 `model bug { ..fixed; const CHECK = false; }` keeps `fixed`'s types, constants and
 settings, and replaces any it sets itself.
+
+Use `model logs { ..small; check = false; }` when logs need a larger model than
+a search can explore. Bare `spock`, `spock check` and `spock prove` load it, report
+it as **not checked**, and skip the search or proof even with `--model` or `--filter`.
+`spock lint` still runs static checks. `spock trace` validates logs with the original
+actions and predicates. Set `check = true;` in a child to include it in checks again.
 
 On unreleased main, `spock check [PATHS...]` and `spock prove [PATHS...]` select every model
 under `./spec` by default, or under explicit files/directories.

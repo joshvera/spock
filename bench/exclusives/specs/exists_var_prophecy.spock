@@ -1,0 +1,112 @@
+// Lamport `\EE` prophecy-variable refinement (`exists_var` + `refines ... hiding`).
+// A multi-round consensus ballot protocol chooses a winning value only after a
+// quorum of votes is gathered; no standard refinement mapping exists without a
+// prophecy variable predicting the eventual decision at step 0.
+// Verified by both explicit-state belief-set tracking (`spock check`) and
+// bounded symbolic SMT belief-set checking (`spock check --symbolic`).
+
+type Candidate;
+
+struct AbsConsensus {
+    decided: Option<Candidate>,
+    prophecy: Candidate,
+}
+
+impl AbsConsensus {
+    action init() -> AbsConsensus {
+        any w: Candidate {
+            AbsConsensus { decided: None, prophecy: w }
+        }
+    }
+
+    action decide(self) -> AbsConsensus {
+        require self.decided == None;
+        AbsConsensus { decided: Some(self.prophecy), prophecy: self.prophecy, }
+    }
+
+    action next(self) -> AbsConsensus {
+        any { self, self.decide() }
+    }
+}
+
+spec abs_consensus {
+    init = AbsConsensus::init;
+    next = AbsConsensus::next;
+}
+
+struct State {
+    round: 0..=2,
+    proposal: Option<Candidate>,
+    votes: 0..=2,
+    decided: Option<Candidate>,
+}
+
+impl State {
+    action init() -> State {
+        State { round: 0, proposal: None, votes: 0, decided: None, }
+    }
+
+    action propose(self) -> State {
+        require self.decided == None && self.proposal == None;
+        any c: Candidate {
+            State {
+                ..self,
+                proposal: Some(c),
+                votes: 0,
+            }
+        }
+    }
+
+    action cast_vote(self) -> State {
+        require self.decided == None && self.proposal != None && self.votes < 2;
+        State {
+            ..self,
+            votes: self.votes + 1,
+        }
+    }
+
+    action abort_round(self) -> State {
+        require self.decided == None && self.proposal != None && self.votes < 2 && self.round < 2;
+        State { round: self.round + 1, proposal: None, votes: 0, decided: None, }
+    }
+
+    action commit(self) -> State {
+        require self.decided == None && self.votes == 2;
+        match self.proposal {
+            Some(c) => State {
+                ..self,
+                decided: Some(c),
+            },
+            None => self,
+        }
+    }
+
+    action next(self) -> State {
+        any { self, self.propose(), self.cast_vote(), self.abort_round(), self.commit(), }
+    }
+
+    fn as_abs(self, winner: Candidate) -> AbsConsensus {
+        AbsConsensus { decided: self.decided, prophecy: winner }
+    }
+}
+
+fn prophecy_agreement() -> Temporal {
+    exists_var winner: Candidate {
+        (fn(s: State) { s.decided == None })
+        && always(
+            fn(s: State, next: State) {
+                (s.decided == None && next.decided == Some(winner) && after(winner) == winner)
+                || (next.decided == s.decided && after(winner) == winner)
+            }
+        )
+    }
+}
+
+model ballot_prophecy {
+    type Candidate = {c1, c2, c3, c4};
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    refines = [abs_consensus via State::as_abs hiding winner: Candidate];
+    properties = [prophecy_agreement];
+}

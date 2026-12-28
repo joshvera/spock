@@ -44,6 +44,7 @@ fn reports_keep_fixed_width_state_values_and_map_keys_exact() {
         witnesses: vec![],
         unchecked: vec![],
         search: None,
+        distinct_by_depth: vec![],
     };
     let json: serde_json::Value =
         serde_json::from_str(&report("bits.spock", &program, &result, None)).unwrap();

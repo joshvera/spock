@@ -28,8 +28,8 @@ The repository is `https://github.com/leostera/spock`; the grammar is in its
 With [spock.nvim](../spock.nvim) you don't register anything: it detects `.spock` files,
 builds this grammar through nvim-treesitter's `main` branch the first time you open one,
 and highlights with the queries it ships. It also starts `spock lsp` for diagnostics and
-hover when `spock` is installed; this grammar is not that server. See its README for the
-one-line install.
+hover when `spock` is installed; this grammar is not that server. See its README to install
+it.
 
 To use the grammar on its own, with nvim-treesitter's `main` branch:
 

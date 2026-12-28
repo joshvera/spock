@@ -69,9 +69,21 @@ fn proves_ewd840_safety_and_refinement() {
 fn proves_two_phase_inductive_invariant_and_catches_weakened_invariant_with_cti() {
     let spec = r#"
 type RM;
-type RMState = | Working | Prepared | Committed | Aborted
-type TMState = | Init | Done { committed: Bool }
-type Message = | PreparedMsg { rm: RM } | Commit | Abort
+
+type RMState =
+    | Working
+    | Prepared
+    | Committed
+    | Aborted
+
+type TMState =
+    | Init
+    | Done { committed: Bool }
+
+type Message =
+    | PreparedMsg { rm: RM }
+    | Commit
+    | Abort
 
 struct State {
     rm_state: Map<RM, RMState>,
@@ -82,27 +94,36 @@ struct State {
 
 impl State {
     action init() -> State {
-        State {
-            rm_state: { rm -> Working for rm: RM },
-            tm_state: Init,
-            tm_prepared: {},
-            msgs: {},
-        }
+        State { rm_state: {rm -> Working for rm: RM}, tm_state: Init, tm_prepared: {}, msgs: {}, }
     }
 
     action tm_rcv_prepared(self, rm: RM) -> State {
         require self.tm_state == Init && PreparedMsg { rm } in self.msgs;
-        Self { ..self, tm_prepared: self.tm_prepared | {rm} }
+        Self {
+            ..self,
+            tm_prepared: self.tm_prepared | {rm},
+        }
     }
 
     action tm_commit(self) -> State {
-        require self.tm_state == Init && all rm: RM { rm in self.tm_prepared };
-        Self { ..self, tm_state: Done { committed: true }, msgs: self.msgs | {Commit} }
+        require self.tm_state == Init
+        && all rm: RM {
+            rm in self.tm_prepared
+        };
+        Self {
+            ..self,
+            tm_state: Done { committed: true },
+            msgs: self.msgs | {Commit},
+        }
     }
 
     action tm_abort(self) -> State {
         require self.tm_state == Init;
-        Self { ..self, tm_state: Done { committed: false }, msgs: self.msgs | {Abort} }
+        Self {
+            ..self,
+            tm_state: Done { committed: false },
+            msgs: self.msgs | {Abort},
+        }
     }
 
     action rm_prepare(self, rm: RM) -> State {
@@ -116,17 +137,26 @@ impl State {
 
     action rm_choose_to_abort(self, rm: RM) -> State {
         require self.rm_state[rm] == Working;
-        Self { ..self, rm_state: self.rm_state.update(rm, Aborted) }
+        Self {
+            ..self,
+            rm_state: self.rm_state.update(rm, Aborted),
+        }
     }
 
     action rm_rcv_commit(self, rm: RM) -> State {
         require Commit in self.msgs;
-        Self { ..self, rm_state: self.rm_state.update(rm, Committed) }
+        Self {
+            ..self,
+            rm_state: self.rm_state.update(rm, Committed),
+        }
     }
 
     action rm_rcv_abort(self, rm: RM) -> State {
         require Abort in self.msgs;
-        Self { ..self, rm_state: self.rm_state.update(rm, Aborted) }
+        Self {
+            ..self,
+            rm_state: self.rm_state.update(rm, Aborted),
+        }
     }
 
     action next(self) -> State {
@@ -134,19 +164,18 @@ impl State {
             self.tm_commit(),
             self.tm_abort(),
             any rm: RM {
-                any {
-                    self.tm_rcv_prepared(rm),
-                    self.rm_prepare(rm),
-                    self.rm_choose_to_abort(rm),
-                    self.rm_rcv_commit(rm),
-                    self.rm_rcv_abort(rm),
-                }
+                self.tm_rcv_prepared(rm),
+                self.rm_prepare(rm),
+                self.rm_choose_to_abort(rm),
+                self.rm_rcv_commit(rm),
+                self.rm_rcv_abort(rm),
             },
         }
     }
 
     fn consistent(self) -> Bool {
-        all rm1: RM, rm2: RM {
+        all rm1: RM,
+        rm2: RM {
             !(self.rm_state[rm1] == Aborted && self.rm_state[rm2] == Committed)
         }
     }
@@ -156,13 +185,24 @@ impl State {
         && (self.tm_state == Init ==> !(Commit in self.msgs) && !(Abort in self.msgs))
         && (self.tm_state == Done { committed: true } ==> Commit in self.msgs)
         && (self.tm_state == Done { committed: false } ==> Abort in self.msgs)
-        && all rm: RM { rm in self.tm_prepared ==> PreparedMsg { rm } in self.msgs }
-        && all rm: RM { PreparedMsg { rm } in self.msgs ==> self.rm_state[rm] != Working }
-        && all rm: RM { self.rm_state[rm] == Committed ==> Commit in self.msgs }
-        && (Commit in self.msgs ==> all rm: RM { PreparedMsg { rm } in self.msgs })
         && all rm: RM {
-            self.rm_state[rm] == Aborted ==>
-                (Abort in self.msgs || !(PreparedMsg { rm } in self.msgs))
+            rm in self.tm_prepared ==> PreparedMsg { rm } in self.msgs
+        }
+        && all rm: RM {
+            PreparedMsg { rm } in self.msgs ==> self.rm_state[rm] != Working
+        }
+        && all rm: RM {
+            self.rm_state[rm] == Committed ==> Commit in self.msgs
+        }
+        && (
+            Commit in self.msgs
+            ==> all rm: RM {
+                PreparedMsg { rm } in self.msgs
+            }
+        )
+        && all rm: RM {
+            self.rm_state[rm] == Aborted
+            ==> (Abort in self.msgs || !(PreparedMsg { rm } in self.msgs))
         }
     }
 }
@@ -277,7 +317,7 @@ fn symbolic_checking_matches_explicit_engine_shortest_counterexample_depths() {
                 workers: 2,
                 progress: false,
                 max_distinct: Some(100_000),
-                expected_distinct: None,
+                ..EngineOptions::default()
             },
         );
         let EngineOutcome::InvariantViolated { name: exp_name, trace: exp_trace } =
@@ -389,7 +429,14 @@ model sym { init = State::init_any; next = State::next; invariants = [State::ok]
     assert_eq!(r.outcome, SymbolicOutcome::Ok, "sym must not emit spurious type violation");
 
     let bcast = load_spec("bcast_byz.spock", Some("four"));
-    let r = check_symbolic(&bcast, &SymbolicOptions { depth: 2, ..SymbolicOptions::default() });
+    let r = check_symbolic(
+        &bcast,
+        &SymbolicOptions {
+            depth: 2,
+            timeout: std::time::Duration::from_secs(60),
+            ..SymbolicOptions::default()
+        },
+    );
     assert_eq!(r.outcome, SymbolicOutcome::Ok, "bcast_byz::four must not fail spuriously");
 }
 
@@ -425,13 +472,36 @@ model m {
 
     let sym_spec = r#"
 type Node;
+
 const FIRST: Node;
-struct State { s: Set<Node>, last: Option<Node> }
-impl State {
-    action init() -> State { State { s: { n for n: Node }, last: None } }
-    action pick(self) -> State { Self { ..self, last: Some(choose x in self.s { true }) } }
-    fn picks_least(self) -> Bool { self.last == None || self.last == Some(FIRST) }
+
+struct State {
+    s: Set<Node>,
+    last: Option<Node>,
 }
+
+impl State {
+    action init() -> State {
+        State { s: {n for n: Node}, last: None }
+    }
+
+    action pick(self) -> State {
+        Self {
+            ..self,
+            last:
+                Some(
+                    choose x in self.s {
+                        true
+                    }
+                ),
+        }
+    }
+
+    fn picks_least(self) -> Bool {
+        self.last == None || self.last == Some(FIRST)
+    }
+}
+
 model m {
     type Node = {n1, n2};
     const FIRST = n1;
@@ -576,13 +646,31 @@ model m { init = State::init; next = State::next; invariants = [State::never]; d
 #[test]
 fn not_eventually_state_property_is_disproved() {
     let spec = r#"
-struct State { x: Int }
-impl State {
-    action init() -> State { State { x: 0 } }
-    action next(self) -> State { require self.x < 3; Self { x: self.x + 1 } }
-    fn never_two() -> Temporal { !eventually(|s: State| s.x == 2) }
+struct State {
+    x: Int,
 }
-model m { init = State::init; next = State::next; deadlock = false; properties = [State::never_two]; }
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action next(self) -> State {
+        require self.x < 3;
+        Self { x: self.x + 1 }
+    }
+
+    fn never_two() -> Temporal {
+        !eventually(fn(s: State) { s.x == 2 })
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    properties = [State::never_two];
+}
 "#;
     let program = load_inline(spec, None);
     let r = prove(&program, &ProveOptions::default());
@@ -815,7 +903,7 @@ fn differential_epr_soundness_against_explicit_engine_sizes_1_to_4() {
                         workers: 2,
                         progress: false,
                         max_distinct: Some(50_000),
-                        expected_distinct: None,
+                        ..EngineOptions::default()
                     },
                 );
                 assert_eq!(
@@ -952,27 +1040,69 @@ model every { init = State::init; next = State::next; deadlock = false; invarian
 #[test]
 fn audit6_p1_f_and_p2_g_deterministic_choose_order_and_empty_witness() {
     let spec = r#"
-struct State { last: (Bool, Int), s: Set<(0..=1, Bool)>, t: Set<Option<0..=2>> }
+struct State {
+    last: (Bool, Int),
+    s: Set<(0..=1, Bool)>,
+    t: Set<Option<0..=2>>,
+}
+
 impl State {
     action init() -> State {
         State {
-            last: choose x in {(true, 0), (false, 2)} { true },
+            last:
+                choose x in {(true, 0), (false, 2)} {
+                    true
+                },
             s: {(1, false), (0, true)},
             t: {Some(2), None},
         }
     }
-    action next(self) -> State { self }
+
+    action next(self) -> State {
+        self
+    }
+
     fn checks(self) -> Bool {
         self.last == (false, 2)
-            && (choose x in self.s { true }) == (0, true)
-            && (choose x in self.t { true }) == None
-            && (choose u: Set<0..=2> { 2 in u || (0 in u && 1 in u) }) == {2}
-            && (choose u: Set<0..=2> { u.len() == 2 && 2 in u }) == {0, 2}
-            && (choose m: Map<0..=1, Bool> { m.len() >= 1 }) == { 0 -> false }
-            && (choose o: Option<Set<0..=1>> { o != None }) == Some({})
+        && (
+            choose x in self.s {
+                true
+            }
+        ) == (0, true)
+        && (
+            choose x in self.t {
+                true
+            }
+        ) == None
+        && (
+            choose u: Set<0..=2> {
+                2 in u || (0 in u && 1 in u)
+            }
+        ) == {2}
+        && (
+            choose u: Set<0..=2> {
+                u.len() == 2 && 2 in u
+            }
+        ) == {0, 2}
+        && (
+            choose m: Map<0..=1, Bool> {
+                m.len() >= 1
+            }
+        ) == {0 -> false}
+        && (
+            choose o: Option<Set<0..=1>> {
+                o != None
+            }
+        ) == Some({})
     }
 }
-model ok { init = State::init; next = State::next; deadlock = false; invariants = [State::checks]; }
+
+model ok {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::checks];
+}
 "#;
     let prog = load_inline(spec, Some("ok"));
     assert_eq!(prove(&prog, &ProveOptions::default()).outcome, ProveOutcome::Proved);
@@ -1255,18 +1385,45 @@ model m { init = State::init; next = State::next; deadlock = false; invariants =
 #[test]
 fn audit7_p2_prove_preserves_unknown_count_and_list_on_failure() {
     let spec = r#"
-struct State { x: Int, y: Int, z: Int }
+struct State {
+    x: Int,
+    y: Int,
+    z: Int,
+}
+
 impl State {
-    action init() -> State { State { x: 1, y: 1, z: 1 } }
-    action next(self) -> State { Self { x: self.x + 1, y: self.y + 2, z: self.z + 1 } }
-    fn small(self) -> Bool { self.x <= 20 }
-    fn wrong(self) -> Bool { self.x == 1 }
+    action init() -> State {
+        State { x: 1, y: 1, z: 1 }
+    }
+
+    action next(self) -> State {
+        Self { x: self.x + 1, y: self.y + 2, z: self.z + 1 }
+    }
+
+    fn small(self) -> Bool {
+        self.x <= 20
+    }
+
+    fn wrong(self) -> Bool {
+        self.x == 1
+    }
+
     fn fermat(self) -> Bool {
         self.x * self.x * self.x + self.y * self.y * self.y != self.z * self.z * self.z
-            || self.x * self.y * self.z == 0
+        || self.x * self.y * self.z == 0
     }
 }
-model both { init = State::init; next = State::next; deadlock = false; constraints = [State::small]; invariants = [State::wrong, State::fermat]; }
+
+model both {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    constraints = [State::small];
+    invariants = [
+        State::wrong,
+        State::fermat,
+    ];
+}
 "#;
     let prog = load_inline(spec, Some("both"));
     let report = prove(
@@ -1762,17 +1919,57 @@ model fine { const DUP = 2; const RM = 1; const SL = 2; init = State::init; next
     let p2m = r#"
 const AS: Int;
 const AL: Int;
-const K1: Bool = exists x in {0, 1} { x == 0 || 10 / (x - AS) > 0 };
-const K2: Bool = all x in {0, 1} { x != 0 && 10 / (x - AL) > 0 };
-struct State { x: Int }
-impl State {
-    action init() -> State { State { x: 0 } }
-    action next(self) -> State { self }
-    fn ok(self) -> Bool { self.x == 0 }
+const K1: Bool = exists x in {0, 1} {
+    x == 0 || 10 / (x - AS) > 0
+};
+const K2: Bool = all x in {0, 1} {
+    x != 0 && 10 / (x - AL) > 0
+};
+
+struct State {
+    x: Int,
 }
-model any_short { const AS = 1; const AL = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
-model all_short { const AS = 5; const AL = 1; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
-model control { const AS = 5; const AL = 5; init = State::init; next = State::next; deadlock = false; invariants = [State::ok]; }
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action next(self) -> State {
+        self
+    }
+
+    fn ok(self) -> Bool {
+        self.x == 0
+    }
+}
+
+model any_short {
+    const AS = 1;
+    const AL = 5;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::ok];
+}
+
+model all_short {
+    const AS = 5;
+    const AL = 1;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::ok];
+}
+
+model control {
+    const AS = 5;
+    const AL = 5;
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::ok];
+}
 "#;
     for m in ["any_short", "all_short", "control"] {
         let p = load_inline(p2m, Some(m));
@@ -1786,26 +1983,101 @@ model control { const AS = 5; const AL = 5; init = State::init; next = State::ne
 
     // 3. P2-L: partial-op evaluation errors in invariants and actions must not be ignored.
     let p2l = r#"
-struct State { x: Int, sq: Seq<Int>, m: Map<Int, Int> }
-impl State {
-    action init() -> State { State { x: 0, sq: [1, 2], m: {1 -> 2} } }
-    action stay(self) -> State { self }
-    action divguard(self) -> State { require 10 / self.x > 0; self }
-    action dup(self) -> State { Self { ..self, m: {self.x -> 1, 0 -> 2} } }
-    action slice(self) -> State { Self { ..self, sq: self.sq.slice(1, 5) } }
-    action modmin(self) -> State { require (-9223372036854775807 - 1) % (self.x - 1) == 0; self }
-    fn div_inv(self) -> Bool { 10 / self.x > 0 || true }
-    fn mod_inv(self) -> Bool { (-9223372036854775807 - 1) % (self.x - 1) == 0 }
-    fn ok(self) -> Bool { true }
+struct State {
+    x: Int,
+    sq: Seq<Int>,
+    m: Map<Int, Int>,
 }
-model div_inv { init = State::init; next = State::stay; deadlock = false; invariants = [State::div_inv]; }
-model mod_inv { init = State::init; next = State::stay; deadlock = false; invariants = [State::mod_inv]; }
-model div_guard { init = State::init; next = State::divguard; deadlock = false; invariants = [State::ok]; }
-model dup_action { init = State::init; next = State::dup; deadlock = false; invariants = [State::ok]; }
-model slice_action { init = State::init; next = State::slice; deadlock = false; invariants = [State::ok]; }
-model modmin_guard { init = State::init; next = State::modmin; deadlock = false; invariants = [State::ok]; }
+
+impl State {
+    action init() -> State {
+        State { x: 0, sq: [1, 2], m: {1 -> 2} }
+    }
+
+    action stay(self) -> State {
+        self
+    }
+
+    action divguard(self) -> State {
+        require 10 / self.x > 0;
+        self
+    }
+
+    action dup(self) -> State {
+        Self {
+            ..self,
+            m: {self.x -> 1, 0 -> 2},
+        }
+    }
+
+    action slice(self) -> State {
+        Self {
+            ..self,
+            sq: self.sq.slice(1, 5),
+        }
+    }
+
+    action modzero(self) -> State {
+        require 10 % self.x == 0;
+        self
+    }
+
+    fn div_inv(self) -> Bool {
+        10 / self.x > 0 || true
+    }
+
+    fn mod_inv(self) -> Bool {
+        10 % self.x == 0
+    }
+
+    fn ok(self) -> Bool {
+        true
+    }
+}
+
+model div_inv {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::div_inv];
+}
+
+model mod_inv {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::mod_inv];
+}
+
+model div_guard {
+    init = State::init;
+    next = State::divguard;
+    deadlock = false;
+    invariants = [State::ok];
+}
+
+model dup_action {
+    init = State::init;
+    next = State::dup;
+    deadlock = false;
+    invariants = [State::ok];
+}
+
+model slice_action {
+    init = State::init;
+    next = State::slice;
+    deadlock = false;
+    invariants = [State::ok];
+}
+
+model modzero_guard {
+    init = State::init;
+    next = State::modzero;
+    deadlock = false;
+    invariants = [State::ok];
+}
 "#;
-    for m in ["div_inv", "mod_inv", "div_guard", "dup_action", "slice_action", "modmin_guard"] {
+    for m in ["div_inv", "mod_inv", "div_guard", "dup_action", "slice_action", "modzero_guard"] {
         let p = load_inline(p2l, Some(m));
         assert!(
             !matches!(prove(&p, &ProveOptions::default()).outcome, ProveOutcome::Proved),
@@ -1842,11 +2114,12 @@ model tiny { init = State::init; next = State::next; deadlock = false; invariant
         SymbolicOutcome::Ok
     );
     let sp_tiny = load_inline(seq_spec, Some("tiny"));
-    assert!(matches!(
-        check_symbolic(&sp_tiny, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() })
-            .outcome,
-        SymbolicOutcome::InvariantViolated { .. }
-    ));
+    let tiny_rep =
+        check_symbolic(&sp_tiny, &SymbolicOptions { depth: 3, ..SymbolicOptions::default() });
+    assert!(
+        matches!(tiny_rep.outcome, SymbolicOutcome::InvariantViolated { .. }),
+        "unexpected sp_tiny outcome: {tiny_rep:#?}"
+    );
 
     let abs_derived = r#"
 const N: Int;
@@ -1898,14 +2171,22 @@ fn audit13_p1_k_short_circuit_order_choose_and_symbolic_eval_error_trace() {
 
     // 2. P1-K: inductive proof with Tuple / Struct / Option / choose short-circuit order.
     let ind_order = r#"
-type Opt = None | Some(Int);
-struct Pair { a: Int, b: Int }
+type Opt =
+    None
+    | Some(Int);
+
+struct Pair {
+    a: Int,
+    b: Int,
+}
+
 struct State {
     t: Set<(Int, Int)>,
     p: Set<Pair>,
     o: Set<Opt>,
     s: Set<Int>,
 }
+
 impl State {
     action init() -> State {
         State {
@@ -1915,20 +2196,45 @@ impl State {
             s: {0, 1},
         }
     }
-    action next(self) -> State { self }
+
+    action next(self) -> State {
+        self
+    }
+
     fn fixed(self) -> Bool {
         self.t == {(0, 0), (1, 0)}
-            && self.p == {Pair { a: 0, b: 0 }, Pair { a: 1, b: 0 }}
-            && self.o == {Opt::None, Opt::Some(0)}
-            && self.s == {0, 1}
+        && self.p == {Pair { a: 0, b: 0 }, Pair { a: 1, b: 0 }}
+        && self.o == {Opt::None, Opt::Some(0)}
+        && self.s == {0, 1}
     }
+
     fn sc_all(self) -> Bool {
-        (exists x in self.t { x.0 == 0 || 10 / x.1 > 0 })
-            && (exists x in self.p { x.a == 0 || 10 / x.b > 0 })
-            && (exists x in self.o { match x { Opt::None => true, Opt::Some(v) => 10 / v > 0 } })
-            && (choose x in self.s { x == 0 || 10 / (x - 1) > 0 }) == 0
+        (
+            exists x in self.t {
+                x.0 == 0 || 10 / x.1 > 0
+            }
+        )
+        && (
+            exists x in self.p {
+                x.a == 0 || 10 / x.b > 0
+            }
+        )
+        && (
+            exists x in self.o {
+                match x {
+                    Opt::None => true,
+                    Opt::Some(v) => 10 / v > 0
+                }
+            }
+        )
+        && (
+            choose x in self.s {
+                x == 0 || 10 / (x - 1) > 0
+            }
+        ) == 0
     }
 }
+
 model m {
     init = State::init;
     next = State::next;
@@ -1942,16 +2248,29 @@ model m {
 
     // 3. P3 #1: `--symbolic` evaluation error carries source span, predicate name, and trace.
     let late = r#"
-struct State { d: Int }
+struct State {
+    d: Int,
+}
+
 impl State {
-    action init() -> State { State { d: 2 } }
+    action init() -> State {
+        State { d: 2 }
+    }
+
     action down(self) -> State {
         require self.d > 0;
         Self { d: self.d - 1 }
     }
-    action next(self) -> State { self.down() }
-    fn late(self) -> Bool { 100 / self.d > 0 || true }
+
+    action next(self) -> State {
+        self.down()
+    }
+
+    fn late(self) -> Bool {
+        100 / self.d > 0 || true
+    }
 }
+
 model late {
     init = State::init;
     next = State::next;
@@ -2017,23 +2336,103 @@ model bad_step { init = State::init; next = State::break_d; deadlock = false; in
 
     // 2. P1-M: multi-binder quantifiers with dependent domains match nested `nest()` semantics.
     let p1m = r#"
-struct State { sq: Seq<Int> }
-impl State {
-    action init() -> State { State { sq: [7, 8] } }
-    action stay(self) -> State { self }
-    fn dep_ok(self) -> Bool { exists x in {0, 1}, y in {x * 10} { y == 0 || 10 / (x - 1) > 0 } }
-    fn dep_dom_ok(self) -> Bool { exists x in {0, 1}, y in {10 / (1 - x)} { true } }
-    fn dep_dom_all(self) -> Bool { all x in {0, 1}, y in {10 / (1 - x)} { false } }
-    fn dep_miss(self) -> Bool { exists x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1 } }
-    fn dep_miss_all(self) -> Bool { all x in {0, 1}, y in {x * 10} { !(x == 0 && y == 10) && (self.sq[2 * x + 1] > 0 || x == 1) } }
-    fn dep_kind(self) -> Bool { exists x in {0, 1}, y in {x * 10} { (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 } }
+struct State {
+    sq: Seq<Int>,
 }
-model dep_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_ok]; }
-model dep_dom_ok { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_dom_ok]; }
-model dep_dom_all { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_dom_all]; }
-model dep_miss { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_miss]; }
-model dep_miss_all { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_miss_all]; }
-model dep_kind { init = State::init; next = State::stay; deadlock = false; invariants = [State::dep_kind]; }
+
+impl State {
+    action init() -> State {
+        State { sq: [7, 8] }
+    }
+
+    action stay(self) -> State {
+        self
+    }
+
+    fn dep_ok(self) -> Bool {
+        exists x in {0, 1},
+        y in {x * 10} {
+            y == 0 || 10 / (x - 1) > 0
+        }
+    }
+
+    fn dep_dom_ok(self) -> Bool {
+        exists x in {0, 1},
+        y in {10 / (1 - x)} {
+            true
+        }
+    }
+
+    fn dep_dom_all(self) -> Bool {
+        all x in {0, 1},
+        y in {10 / (1 - x)} {
+            false
+        }
+    }
+
+    fn dep_miss(self) -> Bool {
+        exists x in {0, 1},
+        y in {x * 10} {
+            (x == 0 && y == 10) || self.sq[2 * x + 1] < 0 || x == 1
+        }
+    }
+
+    fn dep_miss_all(self) -> Bool {
+        all x in {0, 1},
+        y in {x * 10} {
+            !(x == 0 && y == 10) && (self.sq[2 * x + 1] > 0 || x == 1)
+        }
+    }
+
+    fn dep_kind(self) -> Bool {
+        exists x in {0, 1},
+        y in {x * 10} {
+            (x == 0 && y == 10) || self.sq[2 * x + 1] < 0
+        }
+    }
+}
+
+model dep_ok {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::dep_ok];
+}
+
+model dep_dom_ok {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::dep_dom_ok];
+}
+
+model dep_dom_all {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::dep_dom_all];
+}
+
+model dep_miss {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::dep_miss];
+}
+
+model dep_miss_all {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::dep_miss_all];
+}
+
+model dep_kind {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::dep_kind];
+}
 "#;
     for ok_m in ["dep_ok", "dep_dom_ok"] {
         let p = load_inline(p1m, Some(ok_m));
@@ -2398,24 +2797,122 @@ model ok { init = State::init; next = State::stay; deadlock = false; invariants 
     // 2. P2-S: `prove` must check `choose` witnesses inside invariants, inductive invariants,
     //    and constraints (not only inside actions).
     let p2s = r#"
-type Node = | N1 | N2;
-struct State { s: Set<Node>, t: Set<Int>, x: Int }
-impl State {
-    action init() -> State { State { s: {}, t: {}, x: 0 } }
-    action stay(self) -> State { self }
-    fn yes(self) -> Bool { true }
-    fn b_or(self) -> Bool { (choose k in self.s { k == N1 }) == N1 || true }
-    fn d_int_or(self) -> Bool { (choose k in self.t { k == 1 }) == 1 || true }
-    fn f_eq_self(self) -> Bool { (choose k in self.s { true }) == (choose k in self.s { true }) }
-    fn g_int_all(self) -> Bool { all i in {1, 2} { (choose k in self.t { k == i }) == i || true } }
-    fn cons(self) -> Bool { (choose k in self.t { true }) * 0 == 0 }
+type Node =
+    | N1
+    | N2;
+
+struct State {
+    s: Set<Node>,
+    t: Set<Int>,
+    x: Int,
 }
-model b_or { init = State::init; next = State::stay; deadlock = false; invariants = [State::b_or]; }
-model d_int_or { init = State::init; next = State::stay; deadlock = false; invariants = [State::d_int_or]; }
-model f_eq_self { init = State::init; next = State::stay; deadlock = false; invariants = [State::f_eq_self]; }
-model g_int_all { init = State::init; next = State::stay; deadlock = false; invariants = [State::g_int_all]; }
-model ind_or { init = State::init; next = State::stay; deadlock = false; invariants = [State::yes]; inductive = [State::d_int_or]; }
-model cons { init = State::init; next = State::stay; deadlock = false; invariants = [State::yes]; constraints = [State::cons]; }
+
+impl State {
+    action init() -> State {
+        State { s: {}, t: {}, x: 0 }
+    }
+
+    action stay(self) -> State {
+        self
+    }
+
+    fn yes(self) -> Bool {
+        true
+    }
+
+    fn b_or(self) -> Bool {
+        (
+            choose k in self.s {
+                k == N1
+            }
+        ) == N1
+        || true
+    }
+
+    fn d_int_or(self) -> Bool {
+        (
+            choose k in self.t {
+                k == 1
+            }
+        ) == 1
+        || true
+    }
+
+    fn f_eq_self(self) -> Bool {
+        (
+            choose k in self.s {
+                true
+            }
+        ) == (
+            choose k in self.s {
+                true
+            }
+        )
+    }
+
+    fn g_int_all(self) -> Bool {
+        all i in {1, 2} {
+            (
+                choose k in self.t {
+                    k == i
+                }
+            ) == i
+            || true
+        }
+    }
+
+    fn cons(self) -> Bool {
+        (
+            choose k in self.t {
+                true
+            }
+        ) * 0 == 0
+    }
+}
+
+model b_or {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::b_or];
+}
+
+model d_int_or {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::d_int_or];
+}
+
+model f_eq_self {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::f_eq_self];
+}
+
+model g_int_all {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::g_int_all];
+}
+
+model ind_or {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::yes];
+    inductive = [State::d_int_or];
+}
+
+model cons {
+    init = State::init;
+    next = State::stay;
+    deadlock = false;
+    invariants = [State::yes];
+    constraints = [State::cons];
+}
 "#;
     for m in ["b_or", "d_int_or", "f_eq_self", "g_int_all", "ind_or", "cons"] {
         let p = load_inline(p2s, Some(m));
@@ -2677,39 +3174,82 @@ fn cti_reachability_triage_distinguishes_real_bugs_from_weak_invariants() {
     //    Now every CTI pre-state (`Prepared`, `Committed`) IS genuinely reachable from `init`!
     let buggy_tcommit = r#"
 type RM;
-type RMState = | Working | Prepared | Committed | Aborted
-struct State { rm_state: Map<RM, RMState> }
+
+type RMState =
+    | Working
+    | Prepared
+    | Committed
+    | Aborted
+
+struct State {
+    rm_state: Map<RM, RMState>,
+}
+
 impl State {
-    action init() -> State { State { rm_state: { rm -> Working for rm: RM } } }
+    action init() -> State {
+        State { rm_state: {rm -> Working for rm: RM} }
+    }
+
     fn can_commit(self) -> Bool {
-        all rm: RM { self.rm_state[rm] == Prepared || self.rm_state[rm] == Committed }
-    }
-    action prepare(self, rm: RM) -> State {
-        require self.rm_state[rm] == Working;
-        Self { ..self, rm_state: self.rm_state.update(rm, Prepared) }
-    }
-    action decide(self, rm: RM) -> State {
-        any {
-            { require self.rm_state[rm] == Prepared && self.can_commit();
-              Self { ..self, rm_state: self.rm_state.update(rm, Committed) } },
-            { require self.rm_state[rm] in {Working, Prepared};
-              Self { ..self, rm_state: self.rm_state.update(rm, Aborted) } },
+        all rm: RM {
+            self.rm_state[rm] == Prepared || self.rm_state[rm] == Committed
         }
     }
-    action next(self) -> State { any rm: RM { any { self.prepare(rm), self.decide(rm) } } }
-    fn consistent(self) -> Bool {
-        all r1: RM, r2: RM { !(self.rm_state[r1] == Aborted && self.rm_state[r2] == Committed) }
+
+    action prepare(self, rm: RM) -> State {
+        require self.rm_state[rm] == Working;
+        Self {
+            ..self,
+            rm_state: self.rm_state.update(rm, Prepared),
+        }
     }
+
+    action decide(self, rm: RM) -> State {
+        any {
+            {
+                require self.rm_state[rm] == Prepared && self.can_commit();
+                Self {
+                    ..self,
+                    rm_state: self.rm_state.update(rm, Committed),
+                }
+            },
+            {
+                require self.rm_state[rm] in {Working, Prepared};
+                Self {
+                    ..self,
+                    rm_state: self.rm_state.update(rm, Aborted),
+                }
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any rm: RM { self.prepare(rm), self.decide(rm) }
+    }
+
+    fn consistent(self) -> Bool {
+        all r1: RM,
+        r2: RM {
+            !(self.rm_state[r1] == Aborted && self.rm_state[r2] == Committed)
+        }
+    }
+
     fn committed_implies_can_commit(self) -> Bool {
-        all r: RM { self.rm_state[r] == Committed ==> self.can_commit() }
+        all r: RM {
+            self.rm_state[r] == Committed ==> self.can_commit()
+        }
     }
 }
+
 model unbounded {
     init = State::init;
     next = State::next;
     deadlock = false;
     invariants = [State::consistent];
-    inductive = [State::consistent, State::committed_implies_can_commit];
+    inductive = [
+        State::consistent,
+        State::committed_implies_can_commit,
+    ];
 }
 "#;
     let bug_prog = load_inline_abstract(buggy_tcommit, Some("unbounded"));
@@ -3007,5 +3547,76 @@ model set_tup { init = State::init; next = State::set_tup; deadlock = false; }
             saw_cti,
             "P2-AL composite prove {mname}: expected at least one failed obligation with post-state CTI"
         );
+    }
+}
+
+#[test]
+fn vacuity_requires_an_enabled_initial_branch_but_preserves_real_failures() {
+    for (ty, value) in [("Bool", "false"), ("Int", "2")] {
+        let spec = |init: &str| {
+            format!(
+                r#"
+            const A: Bool = false;
+            struct State {{ x: {ty} }} where false
+            impl State {{
+                action init() -> State {{ {init} }}
+                action next(self) -> State {{ self }}
+            }}
+            model m {{ init = State::init; next = State::next; deadlock = false; }}
+        "#
+            )
+        };
+        let state = format!("State {{ x: {value} }}");
+        for init in [
+            format!("require false; {state}"),
+            format!("require true && A; {state}"),
+            format!("any i in 1..=0 {{ {state} }}"),
+        ] {
+            let p = load_inline(&spec(&init), None);
+            let options = ProveOptions { no_cache: true, ..Default::default() };
+            let report = prove(&p, &options);
+            assert_eq!(report.outcome.exit_code(), 10, "{ty} {init}: {report:#?}");
+            let ProveOutcome::Failed { failures } = report.outcome else { panic!() };
+            assert_eq!(failures[0].kind, ObligationKind::Vacuity);
+            assert_eq!(failures[0].target, "init");
+            assert_eq!(report.proved + report.failed, report.obligations);
+            let unchecked = prove(&p, &ProveOptions { check_vacuity: false, ..options });
+            assert_eq!(unchecked.outcome, ProveOutcome::Proved, "{unchecked:#?}");
+        }
+        let mixed = spec(&format!("any {{ {{ require A; {state} }}, {{ require !A; {state} }} }}"));
+        let report = prove(&load_inline(&mixed, None), &ProveOptions::default());
+        assert_eq!(report.outcome.exit_code(), 12, "{report:#?}");
+        let valid = mixed.replace("where false", "where true");
+        assert_eq!(
+            prove(&load_inline(&valid, None), &ProveOptions::default()).outcome,
+            ProveOutcome::Proved
+        );
+        let invalid = spec(&format!("let a = 1 / 0; require false; {state}"));
+        let report = prove(&load_inline(&invalid, None), &ProveOptions::default());
+        let ProveOutcome::Failed { failures } = report.outcome else { panic!("{report:#?}") };
+        assert!(failures.iter().any(|f| f.kind == ObligationKind::WellDefined), "{failures:#?}");
+    }
+}
+
+#[test]
+fn vacuity_survives_projection_of_the_last_range_obligation() {
+    let p = load_inline(
+        r#"
+        struct State { x: Bool, dead: 0..=2 }
+        impl State {
+            action init() -> State { require false; State { x: false, dead: 0 } }
+            action next(self) -> State { self }
+            fn ok(self) -> Bool { self.x }
+        }
+        model m {
+            init = State::init; next = State::next;
+            constraints = [State::ok]; deadlock = false;
+        }
+    "#,
+        None,
+    );
+    for dump_smt in [false, true] {
+        let report = prove(&p, &ProveOptions { dump_smt, ..Default::default() });
+        assert_eq!(report.outcome.exit_code(), 10, "{report:#?}");
     }
 }

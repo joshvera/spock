@@ -6,13 +6,20 @@ export const providers: Providers = { read: readRemote, run, env: Bun.env, sleep
 const API = `https://api.github.com/repos/${REPO}`;
 
 export async function npmState(manifest: Manifest, root: string, name: string, io: Providers): Promise<Decision> {
-  const data = await jsonRemote(io.read, `https://registry.npmjs.org/${name}/${manifest.version}`, true);
-  if (data === null) return "publish";
-  const doc = object(data, "npm version"), dist = object(doc.dist, "npm dist");
+  return readNpmState(manifest, root, name, io, "reconcile");
+}
+async function readNpmState(manifest: Manifest, root: string, name: string, io: Providers,
+  phase: "reconcile" | "confirm-upload"): Promise<Decision> {
+  const data = await io.read(`https://registry.npmjs.org/${name}/${manifest.version}`, true);
+  if (data === null) return "publish"; // Transport HTTP404, not a JSON null document.
+  const doc = object(JSON.parse(new TextDecoder().decode(data)), "npm version"), dist = object(doc.dist, "npm dist");
   const url = `https://registry.npmjs.org/${name}/-/${name}-${manifest.version}.tgz`;
   requireThat(doc.name === name && doc.version === manifest.version && dist.tarball === url
     && dist.integrity === integrity(localFile(root, manifest.npm[name]!.path)), `npm metadata conflicts: ${name}`);
-  const bytes = await io.read(url);
+  // Only a successful upload may enter the tarball-visibility retry path.
+  // Pre-mutation checks still fail if metadata exists but its tarball is missing.
+  const bytes = await io.read(url, phase === "confirm-upload");
+  if (bytes === null && phase === "confirm-upload") return "publish";
   requireThat(bytes, "missing published npm tarball");
   return reconcileBytes(manifest.npm[name]!, { kind: "present", bytes }, hash);
 }
@@ -31,12 +38,16 @@ export async function crateState(manifest: Manifest, name: string, io: Providers
   requireThat(bytes, "missing published crate bytes");
   return reconcileBytes(manifest.crates[name]!, { kind: "present", bytes }, hash);
 }
-interface Release { id: number; assets: Record<string, unknown>[] }
+interface Release { id: number; draft: boolean; assets: Record<string, unknown>[] }
+/** Finds the tag's release, including a draft (drafts are invisible to /releases/tags). */
 export async function githubState(manifest: Manifest, io: Providers): Promise<Release | null> {
-  const raw = await jsonRemote(io.read, `${API}/releases/tags/${manifest.tag}`, true);
-  if (raw === null) return null;
-  const doc = object(raw, "GitHub release");
-  requireThat(doc.tag_name === manifest.tag && doc.draft === false && doc.prerelease === false
+  const raw = await jsonRemote(io.read, `${API}/releases?per_page=100`);
+  requireThat(Array.isArray(raw), "GitHub releases list missing");
+  const matches = raw.map(r => object(r, "GitHub release")).filter(r => r.tag_name === manifest.tag);
+  if (matches.length === 0) return null;
+  requireThat(matches.length === 1, `several GitHub releases claim ${manifest.tag}; never delete automatically`);
+  const doc = matches[0]!;
+  requireThat(typeof doc.draft === "boolean" && doc.prerelease === false
     && typeof doc.id === "number" && Array.isArray(doc.assets), "GitHub release identity differs");
   const assets = doc.assets.map(a => object(a, "release asset"));
   const seen = new Set<string>();
@@ -45,33 +56,30 @@ export async function githubState(manifest: Manifest, io: Providers): Promise<Re
     seen.add(asset.name);
     const expected = manifest.archives[asset.name];
     requireThat(expected, "unexpected GitHub release asset; never delete automatically");
-    const url = `https://github.com/${REPO}/releases/download/${manifest.tag}/${asset.name}`;
     requireThat(asset.state === "uploaded" && asset.size === expected.size
-      && asset.digest === "sha256:" + expected.sha256 && asset.browser_download_url === url,
-    `GitHub asset conflicts: ${asset.name}`);
+      && asset.digest === "sha256:" + expected.sha256, `GitHub asset conflicts: ${asset.name}`);
+    if (doc.draft) continue; // Draft downloads are private; GitHub's server-side digest is checked above.
+    const url = `https://github.com/${REPO}/releases/download/${manifest.tag}/${asset.name}`;
+    requireThat(asset.browser_download_url === url, `GitHub asset URL differs: ${asset.name}`);
     const bytes = await io.read(url);
     requireThat(bytes, "missing GitHub asset bytes");
     reconcileBytes(expected, { kind: "present", bytes }, hash);
   }
-  return { id: doc.id, assets };
+  return { id: doc.id, draft: doc.draft, assets };
 }
-export async function bootstrapCrate(manifest: Manifest, states: Record<string, Decision>, io: Providers): Promise<"spock_lsp" | null> {
-  let bootstrap: "spock_lsp" | null = null;
+/** Trusted publishing cannot create crates. A new crate is published once by its owner first. */
+export async function requireExistingCrates(states: Record<string, Decision>, io: Providers): Promise<void> {
   for (const name of CRATES) {
     if (states[name] !== "publish") continue;
     const crate = await jsonRemote(io.read, `https://crates.io/api/v1/crates/${name}`, true);
-    if (crate !== null) continue;
-    requireThat(name === "spock_lsp", `unexpected unpublished crate ${name}; owner bootstrap required`);
-    requireThat(io.env.SPOCK_LSP_BOOTSTRAP_TOKEN?.trim(), "spock_lsp needs owner-configured SPOCK_LSP_BOOTSTRAP_TOKEN for its legitimate first publication");
-    bootstrap = "spock_lsp";
+    requireThat(crate !== null, `${name} has never been published; its owner must publish it once and configure trusted publishing`);
   }
-  return bootstrap;
 }
 export async function reconcile(manifest: Manifest, root: string, io: Providers = providers) {
   const crates: Record<string, Decision> = {}, npm: Record<string, Decision> = {};
   // Inspect ALL required channels before mutating the first one.
   for (const name of CRATES) crates[name] = await crateState(manifest, name, io);
-  const bootstrap = await bootstrapCrate(manifest, crates, io);
+  await requireExistingCrates(crates, io);
   for (const name of NPM) {
     npm[name] = await npmState(manifest, root, name, io);
     await npmLatest(manifest, name, io); // Never repair a superseded release backwards.
@@ -83,69 +91,52 @@ export async function reconcile(manifest: Manifest, root: string, io: Providers 
     latestDecision(manifest.version, latest.slice(1));
   }
   const github = await githubState(manifest, io);
-  return { crates, bootstrap, npm, githubAssets: github?.assets.map(a => a.name) ?? [] };
+  return { crates, npm, githubAssets: github?.assets.map(a => a.name) ?? [] };
 }
+// crates.io accepts an upload before serving it. Retain its existing polling policy.
 async function pollVerified(check: () => Promise<Decision>, io: Providers): Promise<void> {
-  for (let attempt = 0; attempt < 30; attempt++) {
+  for (let attempt = 0; attempt < 180; attempt++) {
     if (await check() === "verified") return;
-    await io.sleep(2_000);
+    await io.sleep(5_000);
   }
-  throw new Error("registry propagation timed out; retain artifacts and resume this release");
+  throw new Error("registry still not serving the upload after 15 minutes; rerun the failed job to resume");
+}
+/** Only explicit metadata/tarball HTTP404 is pending; all other errors escape immediately. */
+async function confirmNpmUpload(manifest: Manifest, root: string, name: string, io: Providers): Promise<void> {
+  const attempts = 32;
+  let delay = 1_000;
+  // 31 waits: 1, 2, 4, 8, 16, then 26 x 30 seconds (811 seconds total).
+  // Reads retain the transport's own timeout; this is a retry budget, not a wall-clock deadline.
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (await readNpmState(manifest, root, name, io, "confirm-upload") === "verified") return;
+    if (attempt === attempts) break;
+    await io.sleep(delay);
+    delay = Math.min(delay * 2, 30_000);
+  }
+  throw new Error(`npm upload not visible: ${name}@${manifest.version} after ${attempts} verification attempts; rerun the failed job to resume`);
 }
 const noOtherCredentials = {
   GH_TOKEN: undefined, NODE_AUTH_TOKEN: undefined, NPM_TOKEN: undefined, CARGO_REGISTRY_TOKEN: undefined,
-  SPOCK_LSP_BOOTSTRAP_TOKEN: undefined, CLOUDFLARE_API_TOKEN: undefined,
+  CLOUDFLARE_API_TOKEN: undefined,
 };
-export function cargoBatches(missing: string[], bootstrap: "spock_lsp" | null, metadata: unknown) {
-  if (!bootstrap) return [{ names: missing, bootstrap: false }];
-  const doc = object(metadata, "Cargo metadata");
-  requireThat(Array.isArray(doc.packages), "Cargo metadata packages missing");
-  const dependencies = new Map<string, string[]>();
-  for (const raw of doc.packages) {
-    const pkg = object(raw, "Cargo package");
-    if (!CRATES.includes(pkg.name as typeof CRATES[number])) continue;
-    requireThat(Array.isArray(pkg.dependencies), "Cargo dependencies missing");
-    dependencies.set(String(pkg.name), pkg.dependencies.map(d => object(d, "Cargo dependency"))
-      .filter(d => d.kind !== "dev" && CRATES.includes(d.name as typeof CRATES[number])).map(d => String(d.name)));
-  }
-  requireThat(dependencies.size === CRATES.length, "Cargo metadata inventory differs");
-  const blocked = new Set<string>([bootstrap]);
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const [name, deps] of dependencies) if (!blocked.has(name) && deps.some(d => blocked.has(d))) {
-      blocked.add(name); changed = true;
-    }
-  }
-  return [
-    { names: missing.filter(n => !blocked.has(n)), bootstrap: false },
-    { names: [bootstrap], bootstrap: true },
-    { names: missing.filter(n => n !== bootstrap && blocked.has(n)), bootstrap: false },
-  ].filter(batch => batch.names.length > 0);
-}
 export async function publishCrates(manifest: Manifest, io: Providers = providers): Promise<void> {
   const states: Record<string, Decision> = {};
   for (const name of CRATES) states[name] = await crateState(manifest, name, io);
   const missing = CRATES.filter(name => states[name] === "publish");
   if (missing.length === 0) return;
   requireThat(io.env.CARGO_REGISTRY_TOKEN?.trim(), "crates.io OIDC token absent; publication is not complete");
-  const bootstrap = await bootstrapCrate(manifest, states, io);
-  const metadata = bootstrap ? JSON.parse((await io.run(["cargo", "gc", "metadata", "--no-deps", "--format-version", "1", "--locked"],
-    { ...noOtherCredentials, CARGO_REGISTRY_TOKEN: undefined })).stdout) : null;
-  for (const batch of cargoBatches(missing, bootstrap, metadata)) {
-    const args = ["cargo", "gc", "publish", "--workspace", "--locked", "--registry", "crates-io"];
-    for (const name of CRATES) if (!batch.names.includes(name)) args.push("--exclude", name);
-    if (batch.bootstrap) {
-      // Never hand the bootstrap credential to another selected package.
-      requireThat(batch.names.length === 1 && batch.names[0] === "spock_lsp", "invalid bootstrap batch");
-    }
-    await io.run([...args, "--dry-run"], { ...noOtherCredentials, CARGO_REGISTRY_TOKEN: undefined });
-    // Cargo repackages during publish. Compare this exact selection BEFORE upload,
-    // then verify remote bytes afterwards; never allow dirty/no-verify packing.
-    verifyCargoPackages(process.cwd(), manifest, batch.names);
-    const token = batch.bootstrap ? io.env.SPOCK_LSP_BOOTSTRAP_TOKEN : io.env.CARGO_REGISTRY_TOKEN;
-    await io.run(args, { ...noOtherCredentials, CARGO_REGISTRY_TOKEN: token });
-    for (const name of batch.names) await pollVerified(() => crateState(manifest, name, io), io);
-  }
+  await requireExistingCrates(states, io);
+  const args = ["cargo", "gc", "publish", "--workspace", "--locked", "--registry", "crates-io"];
+  for (const name of CRATES) if (!missing.includes(name)) args.push("--exclude", name);
+  // publish --dry-run removes its .crate files. package verifies and retains the
+  // exact selection for comparison; unlike publish it also selects unpublished members.
+  await io.run(["cargo", "gc", "package", ...args.slice(3), "--exclude", "spock_oracle", "--exclude", "spock_wasm"],
+    noOtherCredentials);
+  // Cargo repackages during publish. Compare this exact selection BEFORE upload,
+  // then verify remote bytes afterwards; never allow dirty/no-verify packing.
+  verifyCargoPackages(process.cwd(), manifest, missing);
+  await io.run(args, { ...noOtherCredentials, CARGO_REGISTRY_TOKEN: io.env.CARGO_REGISTRY_TOKEN });
+  for (const name of missing) await pollVerified(() => crateState(manifest, name, io), io);
 }
 export function requireNpmOidc(env: Record<string, string | undefined>): void {
   requireThat(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN && env.ACTIONS_ID_TOKEN_REQUEST_URL,
@@ -163,7 +154,7 @@ export async function publishNpm(manifest: Manifest, root: string, io: Providers
   for (const { name, state } of states) {
     if (state === "publish") {
       await io.run(["npm", "publish", manifest.npm[name]!.path, "--ignore-scripts", "--access", "public", "--provenance", "--registry=https://registry.npmjs.org/"], noOtherCredentials);
-      await pollVerified(() => npmState(manifest, root, name, io), io);
+      await confirmNpmUpload(manifest, root, name, io);
     }
     if (await npmLatest(manifest, name, io) === "advance") {
       await io.run(["npm", "dist-tag", "add", `${name}@${manifest.version}`, "latest", "--registry=https://registry.npmjs.org/"], noOtherCredentials);
@@ -171,24 +162,33 @@ export async function publishNpm(manifest: Manifest, root: string, io: Providers
     requireThat(await npmLatest(manifest, name, io) === "keep", `npm latest not verified: ${name}`);
   }
 }
+/**
+ * Immutable releases lock assets at publication, so assets go onto a draft first
+ * and the draft is published only once every asset matches the manifest.
+ */
 export async function publishGithub(manifest: Manifest, io: Providers = providers): Promise<void> {
-  let release = await githubState(manifest, io);
   const names = Object.keys(manifest.archives);
-  if (release && release.assets.length === names.length) return;
+  const complete = (r: Release | null) => r !== null && r.assets.length === names.length;
+  let release = await githubState(manifest, io);
+  if (release && !release.draft) {
+    requireThat(complete(release), `${manifest.tag} is published without all assets; immutable releases cannot gain assets, so cut a new version`);
+    return;
+  }
   requireThat(io.env.GH_TOKEN?.trim(), "GitHub release token absent");
   if (!release) {
-    await io.run(["gh", "release", "create", manifest.tag, "--repo", REPO, "--verify-tag",
-      "--title", manifest.tag, "--notes", `Spock ${manifest.version}\nSource: ${manifest.source}\nBuild: https://github.com/${REPO}/actions/runs/${manifest.runId}`]);
-    release = await githubState(manifest, io);
-    requireThat(release, "GitHub release creation was not observable");
-  }
-  const existing = new Set(release.assets.map(a => a.name));
-  for (const name of names) {
-    if (!existing.has(name)) {
-      // No --clobber: an immutable-name race must fail, not overwrite.
+    await io.run(["gh", "release", "create", manifest.tag, ...names.map(n => manifest.archives[n]!.path),
+      "--repo", REPO, "--verify-tag", "--draft", "--title", manifest.tag,
+      "--notes", `Spock ${manifest.version}\nSource: ${manifest.source}\nBuild: https://github.com/${REPO}/actions/runs/${manifest.runId}`]);
+  } else {
+    const existing = new Set(release.assets.map(a => a.name));
+    // No --clobber: a name race must fail, not overwrite.
+    for (const name of names) if (!existing.has(name)) {
       await io.run(["gh", "release", "upload", manifest.tag, manifest.archives[name]!.path, "--repo", REPO]);
     }
   }
-  const complete = await githubState(manifest, io);
-  requireThat(complete?.assets.length === names.length, "GitHub assets not complete");
+  release = await githubState(manifest, io);
+  requireThat(release?.draft && complete(release), "draft GitHub release assets not complete");
+  await io.run(["gh", "release", "edit", manifest.tag, "--repo", REPO, "--draft=false"]);
+  release = await githubState(manifest, io);
+  requireThat(release && !release.draft && complete(release), "published GitHub release not verified");
 }

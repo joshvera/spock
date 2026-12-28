@@ -84,12 +84,8 @@ fn fixture(model: &str, queries: &[(&str, ProbabilityOp, usize)]) -> Program {
 }
 
 fn compare(program: &Program, limit: Option<u64>) -> Report {
-    let options = |workers| Options {
-        workers,
-        progress: false,
-        max_distinct: limit,
-        expected_distinct: None,
-    };
+    let options =
+        |workers| Options { workers, progress: false, max_distinct: limit, ..Options::default() };
     let vm = check_on(program, &options(1), Backend::Vm);
     let native = check_on(program, &options(4), Backend::MachineCode);
     assert_eq!(
@@ -173,14 +169,41 @@ fn support_only_models_cannot_silently_use_other_entry_points() {
         seed(&program, &Options::default()),
         Seed::Done(Report { outcome: Outcome::Error { .. }, .. })
     ));
-    // A trace check treats a draw as a choice and lists the probability questions as
-    // unchecked (RFD0008, what a trace checks): it claims nothing about them.
-    let trace =
+    // A trace check is fail-closed on random draws by default (`Session::open` / `validate`),
+    // while `validate_support` treats a draw as a choice and `unchecked` lists probability
+    // questions as unchecked (RFD0008, what a trace checks): it claims nothing about them.
+    let default_trace =
         spock_engine::trace::Session::open(&program, &spock_engine::trace::Options::default());
-    assert!(trace.is_ok());
+    assert!(default_trace.is_err());
+    let trace = spock_ir::Trace { events: Vec::new(), ..Default::default() };
+    let support = spock_engine::trace::validate_support(
+        &program,
+        &trace,
+        &spock_engine::trace::Options::default(),
+    );
+    assert!(
+        !matches!(&support.outcome, spock_engine::trace::Outcome::Error { message, .. } if message.contains("support-only")),
+        "{support:?}"
+    );
     let program = fixture("base", &[("sure", AlmostSurely, 0)]);
     let unchecked = spock_engine::trace::unchecked(&program);
     assert_eq!(unchecked.len(), 1);
     assert_eq!(unchecked[0].name, "sure");
     assert_eq!(unchecked[0].needs, spock_engine::trace::Needs::Probability);
+}
+
+#[test]
+fn shared_probability_target_preserves_property_order_and_failure_kind() {
+    // Goal has a positive chance under every choice, but a draw can leak
+    // directly into state 2. The later partial predicate must stay unchecked.
+    let queries = [
+        ("chance", PositivelyAll, 0),
+        ("safe_now", AlmostSurely, 1),
+        ("possible", PositivelyExists, 0),
+        ("certain", AlmostSurely, 0),
+        ("broken", PositivelyExists, 2),
+    ];
+    let report = compare(&fixture("leaking", &queries), None);
+    assert_eq!(report.unchecked, ["broken"]);
+    failed_initial(report, "certain", 0);
 }

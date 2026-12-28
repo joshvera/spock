@@ -1,0 +1,1 @@
+# Spock project root for `spock test` discovery (discovers `./spec/**/*.spock`).

@@ -1,0 +1,2386 @@
+{
+  "timestamp": "2026-12-10T06:49:11.818773+00:00",
+  "baseline_commit": "75de712",
+  "spock_commit": "23e3ff2",
+  "repeats": 5,
+  "symbolic_repeats": 3,
+  "machine": {
+    "os": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
+    "arch": "arm64",
+    "cpu": "Apple M4 Pro",
+    "cores": 12,
+    "loadavg": [
+      39.95068359375,
+      30.0556640625,
+      35.78173828125
+    ]
+  },
+  "explicit_cpu_1w": [
+    {
+      "spec": "bench/traits/token_ring_traits.spock",
+      "model": "ring_shitty",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 4.253,
+          "median_wall_ms": 12.038,
+          "samples": [
+            {
+              "engine_ms": 4.555,
+              "wall_ms": 12.364
+            },
+            {
+              "engine_ms": 4.253,
+              "wall_ms": 12.038
+            },
+            {
+              "engine_ms": 4.244,
+              "wall_ms": 12.097
+            },
+            {
+              "engine_ms": 4.276,
+              "wall_ms": 11.415
+            },
+            {
+              "engine_ms": 4.217,
+              "wall_ms": 11.092
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 128,
+          "generated": 193,
+          "depth": 23
+        },
+        "sroa_exact": {
+          "median_engine_ms": 3.453,
+          "median_wall_ms": 11.214,
+          "samples": [
+            {
+              "engine_ms": 3.482,
+              "wall_ms": 11.384
+            },
+            {
+              "engine_ms": 3.52,
+              "wall_ms": 12.075
+            },
+            {
+              "engine_ms": 3.453,
+              "wall_ms": 11.214
+            },
+            {
+              "engine_ms": 3.418,
+              "wall_ms": 10.823
+            },
+            {
+              "engine_ms": 3.421,
+              "wall_ms": 10.651
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 128,
+          "generated": 193,
+          "depth": 23
+        },
+        "coi": {
+          "median_engine_ms": 3.159,
+          "median_wall_ms": 10.841,
+          "samples": [
+            {
+              "engine_ms": 3.159,
+              "wall_ms": 10.783
+            },
+            {
+              "engine_ms": 3.196,
+              "wall_ms": 11.815
+            },
+            {
+              "engine_ms": 3.159,
+              "wall_ms": 10.841
+            },
+            {
+              "engine_ms": 3.128,
+              "wall_ms": 11.474
+            },
+            {
+              "engine_ms": 3.123,
+              "wall_ms": 10.639
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 16,
+          "generated": 25,
+          "depth": 16
+        },
+        "por": {
+          "median_engine_ms": 3.467,
+          "median_wall_ms": 11.148,
+          "samples": [
+            {
+              "engine_ms": 3.519,
+              "wall_ms": 11.65
+            },
+            {
+              "engine_ms": 3.505,
+              "wall_ms": 11.405
+            },
+            {
+              "engine_ms": 3.467,
+              "wall_ms": 11.148
+            },
+            {
+              "engine_ms": 3.431,
+              "wall_ms": 10.769
+            },
+            {
+              "engine_ms": 3.454,
+              "wall_ms": 10.657
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 128,
+          "generated": 193,
+          "depth": 23
+        },
+        "reduce": {
+          "median_engine_ms": 3.193,
+          "median_wall_ms": 10.833,
+          "samples": [
+            {
+              "engine_ms": 3.193,
+              "wall_ms": 11.589
+            },
+            {
+              "engine_ms": 3.238,
+              "wall_ms": 11.152
+            },
+            {
+              "engine_ms": 3.127,
+              "wall_ms": 10.833
+            },
+            {
+              "engine_ms": 3.27,
+              "wall_ms": 10.364
+            },
+            {
+              "engine_ms": 3.108,
+              "wall_ms": 10.235
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 16,
+          "generated": 25,
+          "depth": 16
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/token_ring_traits.spock",
+      "model": "ring_audited",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 4.986,
+          "median_wall_ms": 12.101,
+          "samples": [
+            {
+              "engine_ms": 4.986,
+              "wall_ms": 12.126
+            },
+            {
+              "engine_ms": 5.004,
+              "wall_ms": 12.101
+            },
+            {
+              "engine_ms": 4.996,
+              "wall_ms": 11.756
+            },
+            {
+              "engine_ms": 4.98,
+              "wall_ms": 12.157
+            },
+            {
+              "engine_ms": 4.984,
+              "wall_ms": 11.935
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 177,
+          "generated": 270,
+          "depth": 29
+        },
+        "sroa_exact": {
+          "median_engine_ms": 3.836,
+          "median_wall_ms": 11.497,
+          "samples": [
+            {
+              "engine_ms": 3.836,
+              "wall_ms": 11.786
+            },
+            {
+              "engine_ms": 3.943,
+              "wall_ms": 11.664
+            },
+            {
+              "engine_ms": 3.797,
+              "wall_ms": 11.272
+            },
+            {
+              "engine_ms": 3.875,
+              "wall_ms": 11.497
+            },
+            {
+              "engine_ms": 3.772,
+              "wall_ms": 10.906
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 177,
+          "generated": 270,
+          "depth": 29
+        },
+        "coi": {
+          "median_engine_ms": 3.104,
+          "median_wall_ms": 10.502,
+          "samples": [
+            {
+              "engine_ms": 3.136,
+              "wall_ms": 11.068
+            },
+            {
+              "engine_ms": 3.138,
+              "wall_ms": 11.016
+            },
+            {
+              "engine_ms": 3.104,
+              "wall_ms": 10.473
+            },
+            {
+              "engine_ms": 3.057,
+              "wall_ms": 10.383
+            },
+            {
+              "engine_ms": 3.093,
+              "wall_ms": 10.502
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 16,
+          "generated": 25,
+          "depth": 16
+        },
+        "por": {
+          "median_engine_ms": 3.776,
+          "median_wall_ms": 11.038,
+          "samples": [
+            {
+              "engine_ms": 3.779,
+              "wall_ms": 11.117
+            },
+            {
+              "engine_ms": 3.81,
+              "wall_ms": 11.391
+            },
+            {
+              "engine_ms": 3.748,
+              "wall_ms": 11.038
+            },
+            {
+              "engine_ms": 3.776,
+              "wall_ms": 10.945
+            },
+            {
+              "engine_ms": 3.753,
+              "wall_ms": 11.006
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 177,
+          "generated": 270,
+          "depth": 29
+        },
+        "reduce": {
+          "median_engine_ms": 3.124,
+          "median_wall_ms": 10.47,
+          "samples": [
+            {
+              "engine_ms": 3.124,
+              "wall_ms": 10.47
+            },
+            {
+              "engine_ms": 3.167,
+              "wall_ms": 10.535
+            },
+            {
+              "engine_ms": 3.193,
+              "wall_ms": 10.413
+            },
+            {
+              "engine_ms": 3.069,
+              "wall_ms": 10.337
+            },
+            {
+              "engine_ms": 3.119,
+              "wall_ms": 10.516
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 16,
+          "generated": 25,
+          "depth": 16
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/task_app_db_net.spock",
+      "model": "app_flaky_4",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 39.002,
+          "median_wall_ms": 46.827,
+          "samples": [
+            {
+              "engine_ms": 39.002,
+              "wall_ms": 48.531
+            },
+            {
+              "engine_ms": 38.587,
+              "wall_ms": 46.537
+            },
+            {
+              "engine_ms": 39.105,
+              "wall_ms": 47.489
+            },
+            {
+              "engine_ms": 39.161,
+              "wall_ms": 46.827
+            },
+            {
+              "engine_ms": 38.6,
+              "wall_ms": 46.758
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 32836,
+          "generated": 152736,
+          "depth": 26
+        },
+        "sroa_exact": {
+          "median_engine_ms": 23.694,
+          "median_wall_ms": 32.629,
+          "samples": [
+            {
+              "engine_ms": 23.408,
+              "wall_ms": 32.359
+            },
+            {
+              "engine_ms": 23.89,
+              "wall_ms": 32.505
+            },
+            {
+              "engine_ms": 23.294,
+              "wall_ms": 33.052
+            },
+            {
+              "engine_ms": 23.694,
+              "wall_ms": 32.629
+            },
+            {
+              "engine_ms": 24.201,
+              "wall_ms": 33.029
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 32836,
+          "generated": 152736,
+          "depth": 26
+        },
+        "coi": {
+          "median_engine_ms": 9.553,
+          "median_wall_ms": 18.583,
+          "samples": [
+            {
+              "engine_ms": 9.426,
+              "wall_ms": 18.331
+            },
+            {
+              "engine_ms": 9.845,
+              "wall_ms": 18.518
+            },
+            {
+              "engine_ms": 9.469,
+              "wall_ms": 18.583
+            },
+            {
+              "engine_ms": 9.553,
+              "wall_ms": 18.723
+            },
+            {
+              "engine_ms": 9.628,
+              "wall_ms": 18.624
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 7732,
+          "generated": 38848,
+          "depth": 22
+        },
+        "por": {
+          "median_engine_ms": 14.657,
+          "median_wall_ms": 22.967,
+          "samples": [
+            {
+              "engine_ms": 14.541,
+              "wall_ms": 22.781
+            },
+            {
+              "engine_ms": 14.857,
+              "wall_ms": 23.958
+            },
+            {
+              "engine_ms": 14.525,
+              "wall_ms": 22.967
+            },
+            {
+              "engine_ms": 14.657,
+              "wall_ms": 22.762
+            },
+            {
+              "engine_ms": 14.853,
+              "wall_ms": 23.221
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 8212,
+          "generated": 32031,
+          "depth": 26
+        },
+        "reduce": {
+          "median_engine_ms": 9.006,
+          "median_wall_ms": 17.792,
+          "samples": [
+            {
+              "engine_ms": 8.976,
+              "wall_ms": 17.561
+            },
+            {
+              "engine_ms": 9.156,
+              "wall_ms": 18.204
+            },
+            {
+              "engine_ms": 9.001,
+              "wall_ms": 17.792
+            },
+            {
+              "engine_ms": 9.006,
+              "wall_ms": 17.976
+            },
+            {
+              "engine_ms": 9.049,
+              "wall_ms": 17.655
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1936,
+          "generated": 8266,
+          "depth": 22
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/task_app_db_net.spock",
+      "model": "app_flaky_5",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 195.249,
+          "median_wall_ms": 203.438,
+          "samples": [
+            {
+              "engine_ms": 196.461,
+              "wall_ms": 205.185
+            },
+            {
+              "engine_ms": 194.142,
+              "wall_ms": 202.153
+            },
+            {
+              "engine_ms": 192.596,
+              "wall_ms": 201.096
+            },
+            {
+              "engine_ms": 195.249,
+              "wall_ms": 203.438
+            },
+            {
+              "engine_ms": 196.478,
+              "wall_ms": 204.559
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 166996,
+          "generated": 923612,
+          "depth": 31
+        },
+        "sroa_exact": {
+          "median_engine_ms": 119.183,
+          "median_wall_ms": 128.022,
+          "samples": [
+            {
+              "engine_ms": 116.993,
+              "wall_ms": 126.844
+            },
+            {
+              "engine_ms": 119.183,
+              "wall_ms": 128.022
+            },
+            {
+              "engine_ms": 120.588,
+              "wall_ms": 130.327
+            },
+            {
+              "engine_ms": 115.513,
+              "wall_ms": 125.023
+            },
+            {
+              "engine_ms": 123.119,
+              "wall_ms": 132.966
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 166996,
+          "generated": 923612,
+          "depth": 31
+        },
+        "coi": {
+          "median_engine_ms": 27.667,
+          "median_wall_ms": 36.884,
+          "samples": [
+            {
+              "engine_ms": 28.126,
+              "wall_ms": 37.973
+            },
+            {
+              "engine_ms": 27.784,
+              "wall_ms": 36.884
+            },
+            {
+              "engine_ms": 27.396,
+              "wall_ms": 36.787
+            },
+            {
+              "engine_ms": 27.487,
+              "wall_ms": 37.245
+            },
+            {
+              "engine_ms": 27.667,
+              "wall_ms": 36.869
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 31988,
+          "generated": 188580,
+          "depth": 26
+        },
+        "por": {
+          "median_engine_ms": 42.362,
+          "median_wall_ms": 51.605,
+          "samples": [
+            {
+              "engine_ms": 42.362,
+              "wall_ms": 51.605
+            },
+            {
+              "engine_ms": 42.039,
+              "wall_ms": 51.109
+            },
+            {
+              "engine_ms": 41.751,
+              "wall_ms": 51.06
+            },
+            {
+              "engine_ms": 43.062,
+              "wall_ms": 53.001
+            },
+            {
+              "engine_ms": 42.512,
+              "wall_ms": 51.867
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 41752,
+          "generated": 199595,
+          "depth": 31
+        },
+        "reduce": {
+          "median_engine_ms": 14.38,
+          "median_wall_ms": 23.586,
+          "samples": [
+            {
+              "engine_ms": 14.38,
+              "wall_ms": 22.551
+            },
+            {
+              "engine_ms": 14.272,
+              "wall_ms": 23.586
+            },
+            {
+              "engine_ms": 14.452,
+              "wall_ms": 23.852
+            },
+            {
+              "engine_ms": 14.806,
+              "wall_ms": 24.298
+            },
+            {
+              "engine_ms": 14.276,
+              "wall_ms": 23.508
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 8000,
+          "generated": 41151,
+          "depth": 26
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/two_phase_traits.spock",
+      "model": "four_rms_audited",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 6.912,
+          "median_wall_ms": 14.198,
+          "samples": [
+            {
+              "engine_ms": 6.919,
+              "wall_ms": 14.198
+            },
+            {
+              "engine_ms": 6.855,
+              "wall_ms": 14.085
+            },
+            {
+              "engine_ms": 6.888,
+              "wall_ms": 14.05
+            },
+            {
+              "engine_ms": 6.912,
+              "wall_ms": 56.092
+            },
+            {
+              "engine_ms": 7.04,
+              "wall_ms": 14.504
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1568,
+          "generated": 8258,
+          "depth": 14
+        },
+        "sroa_exact": {
+          "median_engine_ms": 6.08,
+          "median_wall_ms": 14.192,
+          "samples": [
+            {
+              "engine_ms": 6.184,
+              "wall_ms": 14.373
+            },
+            {
+              "engine_ms": 6.08,
+              "wall_ms": 14.192
+            },
+            {
+              "engine_ms": 6.019,
+              "wall_ms": 13.68
+            },
+            {
+              "engine_ms": 6.065,
+              "wall_ms": 14.193
+            },
+            {
+              "engine_ms": 6.177,
+              "wall_ms": 14.179
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1568,
+          "generated": 8258,
+          "depth": 14
+        },
+        "coi": {
+          "median_engine_ms": 5.454,
+          "median_wall_ms": 13.576,
+          "samples": [
+            {
+              "engine_ms": 5.454,
+              "wall_ms": 13.889
+            },
+            {
+              "engine_ms": 5.43,
+              "wall_ms": 13.576
+            },
+            {
+              "engine_ms": 5.402,
+              "wall_ms": 13.036
+            },
+            {
+              "engine_ms": 5.454,
+              "wall_ms": 13.353
+            },
+            {
+              "engine_ms": 5.618,
+              "wall_ms": 13.952
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1568,
+          "generated": 8258,
+          "depth": 14
+        },
+        "por": {
+          "median_engine_ms": 6.065,
+          "median_wall_ms": 13.783,
+          "samples": [
+            {
+              "engine_ms": 6.16,
+              "wall_ms": 13.948
+            },
+            {
+              "engine_ms": 6.061,
+              "wall_ms": 13.575
+            },
+            {
+              "engine_ms": 6.012,
+              "wall_ms": 13.686
+            },
+            {
+              "engine_ms": 6.065,
+              "wall_ms": 13.783
+            },
+            {
+              "engine_ms": 6.11,
+              "wall_ms": 14.186
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1568,
+          "generated": 8258,
+          "depth": 14
+        },
+        "reduce": {
+          "median_engine_ms": 5.481,
+          "median_wall_ms": 13.422,
+          "samples": [
+            {
+              "engine_ms": 5.424,
+              "wall_ms": 13.502
+            },
+            {
+              "engine_ms": 5.517,
+              "wall_ms": 13.148
+            },
+            {
+              "engine_ms": 5.45,
+              "wall_ms": 13.075
+            },
+            {
+              "engine_ms": 5.531,
+              "wall_ms": 13.612
+            },
+            {
+              "engine_ms": 5.481,
+              "wall_ms": 13.422
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1568,
+          "generated": 8258,
+          "depth": 14
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/kv_rpc_traits.spock",
+      "model": "kv_3",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 5.816,
+          "median_wall_ms": 12.794,
+          "samples": [
+            {
+              "engine_ms": 5.958,
+              "wall_ms": 13.643
+            },
+            {
+              "engine_ms": 5.816,
+              "wall_ms": 13.144
+            },
+            {
+              "engine_ms": 5.711,
+              "wall_ms": 12.667
+            },
+            {
+              "engine_ms": 5.7,
+              "wall_ms": 12.331
+            },
+            {
+              "engine_ms": 5.911,
+              "wall_ms": 12.794
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 432,
+          "generated": 2593,
+          "depth": 13
+        },
+        "sroa_exact": {
+          "median_engine_ms": 4.619,
+          "median_wall_ms": 12.476,
+          "samples": [
+            {
+              "engine_ms": 4.619,
+              "wall_ms": 12.508
+            },
+            {
+              "engine_ms": 4.739,
+              "wall_ms": 12.848
+            },
+            {
+              "engine_ms": 4.668,
+              "wall_ms": 12.164
+            },
+            {
+              "engine_ms": 4.597,
+              "wall_ms": 11.777
+            },
+            {
+              "engine_ms": 4.553,
+              "wall_ms": 12.476
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 432,
+          "generated": 2593,
+          "depth": 13
+        },
+        "coi": {
+          "median_engine_ms": 3.422,
+          "median_wall_ms": 10.976,
+          "samples": [
+            {
+              "engine_ms": 3.422,
+              "wall_ms": 10.502
+            },
+            {
+              "engine_ms": 3.461,
+              "wall_ms": 11.794
+            },
+            {
+              "engine_ms": 3.41,
+              "wall_ms": 10.981
+            },
+            {
+              "engine_ms": 3.45,
+              "wall_ms": 10.976
+            },
+            {
+              "engine_ms": 3.419,
+              "wall_ms": 10.518
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 27,
+          "generated": 163,
+          "depth": 7
+        },
+        "por": {
+          "median_engine_ms": 4.55,
+          "median_wall_ms": 11.885,
+          "samples": [
+            {
+              "engine_ms": 4.55,
+              "wall_ms": 11.691
+            },
+            {
+              "engine_ms": 4.617,
+              "wall_ms": 12.234
+            },
+            {
+              "engine_ms": 4.598,
+              "wall_ms": 12.324
+            },
+            {
+              "engine_ms": 4.549,
+              "wall_ms": 11.885
+            },
+            {
+              "engine_ms": 4.494,
+              "wall_ms": 11.639
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 432,
+          "generated": 2593,
+          "depth": 13
+        },
+        "reduce": {
+          "median_engine_ms": 3.412,
+          "median_wall_ms": 11.129,
+          "samples": [
+            {
+              "engine_ms": 3.473,
+              "wall_ms": 11.166
+            },
+            {
+              "engine_ms": 3.416,
+              "wall_ms": 11.289
+            },
+            {
+              "engine_ms": 3.35,
+              "wall_ms": 11.129
+            },
+            {
+              "engine_ms": 3.358,
+              "wall_ms": 10.715
+            },
+            {
+              "engine_ms": 3.412,
+              "wall_ms": 10.844
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 27,
+          "generated": 163,
+          "depth": 7
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/kv_rpc_traits.spock",
+      "model": "kv_4",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 7.235,
+          "median_wall_ms": 14.178,
+          "samples": [
+            {
+              "engine_ms": 7.358,
+              "wall_ms": 14.295
+            },
+            {
+              "engine_ms": 7.168,
+              "wall_ms": 14.052
+            },
+            {
+              "engine_ms": 7.235,
+              "wall_ms": 13.875
+            },
+            {
+              "engine_ms": 7.255,
+              "wall_ms": 14.178
+            },
+            {
+              "engine_ms": 7.147,
+              "wall_ms": 14.313
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1296,
+          "generated": 10369,
+          "depth": 15
+        },
+        "sroa_exact": {
+          "median_engine_ms": 6.043,
+          "median_wall_ms": 13.707,
+          "samples": [
+            {
+              "engine_ms": 5.954,
+              "wall_ms": 13.524
+            },
+            {
+              "engine_ms": 6.209,
+              "wall_ms": 13.707
+            },
+            {
+              "engine_ms": 5.895,
+              "wall_ms": 13.074
+            },
+            {
+              "engine_ms": 6.047,
+              "wall_ms": 14.213
+            },
+            {
+              "engine_ms": 6.043,
+              "wall_ms": 14.335
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1296,
+          "generated": 10369,
+          "depth": 15
+        },
+        "coi": {
+          "median_engine_ms": 3.665,
+          "median_wall_ms": 11.332,
+          "samples": [
+            {
+              "engine_ms": 3.689,
+              "wall_ms": 11.711
+            },
+            {
+              "engine_ms": 3.729,
+              "wall_ms": 11.76
+            },
+            {
+              "engine_ms": 3.66,
+              "wall_ms": 11.126
+            },
+            {
+              "engine_ms": 3.628,
+              "wall_ms": 11.196
+            },
+            {
+              "engine_ms": 3.665,
+              "wall_ms": 11.332
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 81,
+          "generated": 649,
+          "depth": 9
+        },
+        "por": {
+          "median_engine_ms": 5.893,
+          "median_wall_ms": 13.185,
+          "samples": [
+            {
+              "engine_ms": 5.893,
+              "wall_ms": 14.225
+            },
+            {
+              "engine_ms": 5.98,
+              "wall_ms": 14.338
+            },
+            {
+              "engine_ms": 5.921,
+              "wall_ms": 13.107
+            },
+            {
+              "engine_ms": 5.877,
+              "wall_ms": 13.185
+            },
+            {
+              "engine_ms": 5.873,
+              "wall_ms": 12.901
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1296,
+          "generated": 10369,
+          "depth": 15
+        },
+        "reduce": {
+          "median_engine_ms": 3.659,
+          "median_wall_ms": 11.012,
+          "samples": [
+            {
+              "engine_ms": 3.677,
+              "wall_ms": 10.732
+            },
+            {
+              "engine_ms": 3.659,
+              "wall_ms": 11.062
+            },
+            {
+              "engine_ms": 3.634,
+              "wall_ms": 10.862
+            },
+            {
+              "engine_ms": 3.649,
+              "wall_ms": 11.189
+            },
+            {
+              "engine_ms": 3.71,
+              "wall_ms": 11.012
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 81,
+          "generated": 649,
+          "depth": 9
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/dual_pipeline_traits.spock",
+      "model": "dual_20",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 4.697,
+          "median_wall_ms": 11.454,
+          "samples": [
+            {
+              "engine_ms": 4.938,
+              "wall_ms": 11.568
+            },
+            {
+              "engine_ms": 4.398,
+              "wall_ms": 11.342
+            },
+            {
+              "engine_ms": 4.697,
+              "wall_ms": 11.454
+            },
+            {
+              "engine_ms": 4.471,
+              "wall_ms": 11.171
+            },
+            {
+              "engine_ms": 5.075,
+              "wall_ms": 11.641
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 5292,
+          "generated": 11467,
+          "depth": 169
+        },
+        "sroa_exact": {
+          "median_engine_ms": 3.473,
+          "median_wall_ms": 10.909,
+          "samples": [
+            {
+              "engine_ms": 3.383,
+              "wall_ms": 10.381
+            },
+            {
+              "engine_ms": 3.461,
+              "wall_ms": 11.146
+            },
+            {
+              "engine_ms": 3.528,
+              "wall_ms": 10.909
+            },
+            {
+              "engine_ms": 3.496,
+              "wall_ms": 10.365
+            },
+            {
+              "engine_ms": 3.473,
+              "wall_ms": 11.212
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 5292,
+          "generated": 11467,
+          "depth": 169
+        },
+        "coi": {
+          "median_engine_ms": 3.414,
+          "median_wall_ms": 10.277,
+          "samples": [
+            {
+              "engine_ms": 3.414,
+              "wall_ms": 10.432
+            },
+            {
+              "engine_ms": 3.376,
+              "wall_ms": 10.277
+            },
+            {
+              "engine_ms": 3.433,
+              "wall_ms": 10.247
+            },
+            {
+              "engine_ms": 3.424,
+              "wall_ms": 10.236
+            },
+            {
+              "engine_ms": 3.316,
+              "wall_ms": 10.589
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 5292,
+          "generated": 11467,
+          "depth": 169
+        },
+        "por": {
+          "median_engine_ms": 2.993,
+          "median_wall_ms": 10.114,
+          "samples": [
+            {
+              "engine_ms": 2.99,
+              "wall_ms": 10.349
+            },
+            {
+              "engine_ms": 2.987,
+              "wall_ms": 9.829
+            },
+            {
+              "engine_ms": 3.051,
+              "wall_ms": 10.362
+            },
+            {
+              "engine_ms": 3.017,
+              "wall_ms": 10.114
+            },
+            {
+              "engine_ms": 2.993,
+              "wall_ms": 9.959
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 442,
+          "generated": 475,
+          "depth": 188
+        },
+        "reduce": {
+          "median_engine_ms": 3.016,
+          "median_wall_ms": 9.892,
+          "samples": [
+            {
+              "engine_ms": 3.066,
+              "wall_ms": 9.875
+            },
+            {
+              "engine_ms": 3.05,
+              "wall_ms": 10.12
+            },
+            {
+              "engine_ms": 2.953,
+              "wall_ms": 10.033
+            },
+            {
+              "engine_ms": 3.01,
+              "wall_ms": 9.818
+            },
+            {
+              "engine_ms": 3.016,
+              "wall_ms": 9.892
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 442,
+          "generated": 475,
+          "depth": 188
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/dual_pipeline_traits.spock",
+      "model": "dual_50",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 11.022,
+          "median_wall_ms": 17.477,
+          "samples": [
+            {
+              "engine_ms": 10.178,
+              "wall_ms": 17.159
+            },
+            {
+              "engine_ms": 11.47,
+              "wall_ms": 18.124
+            },
+            {
+              "engine_ms": 11.022,
+              "wall_ms": 17.477
+            },
+            {
+              "engine_ms": 9.879,
+              "wall_ms": 16.608
+            },
+            {
+              "engine_ms": 11.272,
+              "wall_ms": 17.985
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 31212,
+          "generated": 67627,
+          "depth": 409
+        },
+        "sroa_exact": {
+          "median_engine_ms": 7.418,
+          "median_wall_ms": 14.841,
+          "samples": [
+            {
+              "engine_ms": 7.418,
+              "wall_ms": 15.029
+            },
+            {
+              "engine_ms": 7.279,
+              "wall_ms": 14.739
+            },
+            {
+              "engine_ms": 7.511,
+              "wall_ms": 14.841
+            },
+            {
+              "engine_ms": 7.548,
+              "wall_ms": 14.741
+            },
+            {
+              "engine_ms": 7.346,
+              "wall_ms": 15.694
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 31212,
+          "generated": 67627,
+          "depth": 409
+        },
+        "coi": {
+          "median_engine_ms": 7.581,
+          "median_wall_ms": 15.376,
+          "samples": [
+            {
+              "engine_ms": 7.724,
+              "wall_ms": 15.376
+            },
+            {
+              "engine_ms": 7.202,
+              "wall_ms": 14.248
+            },
+            {
+              "engine_ms": 7.581,
+              "wall_ms": 15.717
+            },
+            {
+              "engine_ms": 7.461,
+              "wall_ms": 14.818
+            },
+            {
+              "engine_ms": 7.684,
+              "wall_ms": 15.775
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 31212,
+          "generated": 67627,
+          "depth": 409
+        },
+        "por": {
+          "median_engine_ms": 3.395,
+          "median_wall_ms": 11.023,
+          "samples": [
+            {
+              "engine_ms": 3.374,
+              "wall_ms": 11.494
+            },
+            {
+              "engine_ms": 3.442,
+              "wall_ms": 10.719
+            },
+            {
+              "engine_ms": 3.387,
+              "wall_ms": 10.595
+            },
+            {
+              "engine_ms": 3.395,
+              "wall_ms": 11.023
+            },
+            {
+              "engine_ms": 3.429,
+              "wall_ms": 11.424
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1072,
+          "generated": 1105,
+          "depth": 458
+        },
+        "reduce": {
+          "median_engine_ms": 3.353,
+          "median_wall_ms": 10.313,
+          "samples": [
+            {
+              "engine_ms": 3.28,
+              "wall_ms": 10.244
+            },
+            {
+              "engine_ms": 3.402,
+              "wall_ms": 10.538
+            },
+            {
+              "engine_ms": 3.439,
+              "wall_ms": 11.822
+            },
+            {
+              "engine_ms": 3.312,
+              "wall_ms": 9.991
+            },
+            {
+              "engine_ms": 3.353,
+              "wall_ms": 10.313
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1072,
+          "generated": 1105,
+          "depth": 458
+        }
+      }
+    }
+  ],
+  "metal_gpu": [
+    {
+      "spec": "bench/traits/token_ring_traits.spock",
+      "model": "ring_shitty",
+      "results": {
+        "baseline_gpu": {
+          "median_engine_ms": 46.936,
+          "median_wall_ms": 56.898,
+          "samples": [
+            {
+              "engine_ms": 46.014,
+              "wall_ms": 56.197
+            },
+            {
+              "engine_ms": 46.805,
+              "wall_ms": 56.898
+            },
+            {
+              "engine_ms": 46.936,
+              "wall_ms": 56.232
+            },
+            {
+              "engine_ms": 48.953,
+              "wall_ms": 59.246
+            },
+            {
+              "engine_ms": 47.538,
+              "wall_ms": 57.637
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 128,
+          "generated": 193,
+          "depth": 23,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 8.8 ms, bfs 6.0 ms)"
+        },
+        "sroa_gpu": {
+          "median_engine_ms": 46.527,
+          "median_wall_ms": 56.374,
+          "samples": [
+            {
+              "engine_ms": 45.257,
+              "wall_ms": 54.974
+            },
+            {
+              "engine_ms": 46.636,
+              "wall_ms": 56.908
+            },
+            {
+              "engine_ms": 46.527,
+              "wall_ms": 56.374
+            },
+            {
+              "engine_ms": 47.526,
+              "wall_ms": 58.267
+            },
+            {
+              "engine_ms": 46.3,
+              "wall_ms": 56.363
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 128,
+          "generated": 193,
+          "depth": 23,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 8.7 ms, bfs 6.4 ms)"
+        },
+        "coi_gpu": {
+          "median_engine_ms": 44.809,
+          "median_wall_ms": 55.253,
+          "samples": [
+            {
+              "engine_ms": 43.802,
+              "wall_ms": 53.117
+            },
+            {
+              "engine_ms": 42.595,
+              "wall_ms": 53.071
+            },
+            {
+              "engine_ms": 45.681,
+              "wall_ms": 55.676
+            },
+            {
+              "engine_ms": 49.433,
+              "wall_ms": 60.506
+            },
+            {
+              "engine_ms": 44.809,
+              "wall_ms": 55.253
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 16,
+          "generated": 25,
+          "depth": 16,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 8.8 ms, bfs 5.3 ms)"
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/token_ring_traits.spock",
+      "model": "ring_audited",
+      "results": {
+        "baseline_gpu": {
+          "median_engine_ms": 48.056,
+          "median_wall_ms": 58.204,
+          "samples": [
+            {
+              "engine_ms": 46.819,
+              "wall_ms": 57.162
+            },
+            {
+              "engine_ms": 48.052,
+              "wall_ms": 58.204
+            },
+            {
+              "engine_ms": 48.056,
+              "wall_ms": 57.327
+            },
+            {
+              "engine_ms": 49.193,
+              "wall_ms": 60.291
+            },
+            {
+              "engine_ms": 48.942,
+              "wall_ms": 58.784
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 177,
+          "generated": 270,
+          "depth": 29,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 9.0 ms, bfs 6.8 ms)"
+        },
+        "sroa_gpu": {
+          "median_engine_ms": 48.136,
+          "median_wall_ms": 58.053,
+          "samples": [
+            {
+              "engine_ms": 48.29,
+              "wall_ms": 57.659
+            },
+            {
+              "engine_ms": 48.887,
+              "wall_ms": 60.033
+            },
+            {
+              "engine_ms": 47.412,
+              "wall_ms": 58.053
+            },
+            {
+              "engine_ms": 48.136,
+              "wall_ms": 58.731
+            },
+            {
+              "engine_ms": 47.252,
+              "wall_ms": 57.529
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 177,
+          "generated": 270,
+          "depth": 29,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 8.9 ms, bfs 6.8 ms)"
+        },
+        "coi_gpu": {
+          "median_engine_ms": 45.462,
+          "median_wall_ms": 55.614,
+          "samples": [
+            {
+              "engine_ms": 45.462,
+              "wall_ms": 55.614
+            },
+            {
+              "engine_ms": 44.265,
+              "wall_ms": 54.149
+            },
+            {
+              "engine_ms": 45.606,
+              "wall_ms": 56.406
+            },
+            {
+              "engine_ms": 46.304,
+              "wall_ms": 56.537
+            },
+            {
+              "engine_ms": 44.641,
+              "wall_ms": 55.304
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 16,
+          "generated": 25,
+          "depth": 16,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 8.6 ms, bfs 5.1 ms)"
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/task_app_db_net.spock",
+      "model": "app_flaky_4",
+      "results": {
+        "baseline_gpu": {
+          "median_engine_ms": 61.578,
+          "median_wall_ms": 71.383,
+          "samples": [
+            {
+              "engine_ms": 61.965,
+              "wall_ms": 72.424
+            },
+            {
+              "engine_ms": 59.81,
+              "wall_ms": 70.812
+            },
+            {
+              "engine_ms": 61.012,
+              "wall_ms": 71.294
+            },
+            {
+              "engine_ms": 61.578,
+              "wall_ms": 71.383
+            },
+            {
+              "engine_ms": 66.214,
+              "wall_ms": 77.598
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 32836,
+          "generated": 152736,
+          "depth": 26,
+          "note": "spock: checked on Metal GPU (2 words, 6b ints, jit 10.0 ms, bfs 16.3 ms)"
+        },
+        "sroa_gpu": {
+          "median_engine_ms": 57.432,
+          "median_wall_ms": 68.345,
+          "samples": [
+            {
+              "engine_ms": 57.233,
+              "wall_ms": 67.768
+            },
+            {
+              "engine_ms": 55.371,
+              "wall_ms": 65.481
+            },
+            {
+              "engine_ms": 59.121,
+              "wall_ms": 70.242
+            },
+            {
+              "engine_ms": 57.432,
+              "wall_ms": 68.345
+            },
+            {
+              "engine_ms": 58.869,
+              "wall_ms": 70.391
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 32836,
+          "generated": 152736,
+          "depth": 26,
+          "note": "spock: checked on Metal GPU (2 words, 6b ints, jit 8.9 ms, bfs 14.2 ms)"
+        },
+        "coi_gpu": {
+          "median_engine_ms": 49.693,
+          "median_wall_ms": 60.875,
+          "samples": [
+            {
+              "engine_ms": 49.693,
+              "wall_ms": 61.049
+            },
+            {
+              "engine_ms": 48.705,
+              "wall_ms": 58.929
+            },
+            {
+              "engine_ms": 49.33,
+              "wall_ms": 59.448
+            },
+            {
+              "engine_ms": 52.274,
+              "wall_ms": 63.869
+            },
+            {
+              "engine_ms": 50.801,
+              "wall_ms": 60.875
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 7732,
+          "generated": 38848,
+          "depth": 22,
+          "note": "spock: checked on Metal GPU (1 word, 6b ints, jit 10.2 ms, bfs 7.1 ms)"
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/task_app_db_net.spock",
+      "model": "app_flaky_5",
+      "results": {
+        "baseline_gpu": {
+          "median_engine_ms": 63.617,
+          "median_wall_ms": 73.564,
+          "samples": [
+            {
+              "engine_ms": 62.357,
+              "wall_ms": 72.507
+            },
+            {
+              "engine_ms": 63.316,
+              "wall_ms": 73.564
+            },
+            {
+              "engine_ms": 63.617,
+              "wall_ms": 73.483
+            },
+            {
+              "engine_ms": 78.061,
+              "wall_ms": 88.404
+            },
+            {
+              "engine_ms": 96.974,
+              "wall_ms": 111.372
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 166996,
+          "generated": 923612,
+          "depth": 31,
+          "note": "spock: checked on Metal GPU (2 words, 6b ints, jit 12.6 ms, bfs 27.4 ms)"
+        },
+        "sroa_gpu": {
+          "median_engine_ms": 73.132,
+          "median_wall_ms": 83.849,
+          "samples": [
+            {
+              "engine_ms": 61.942,
+              "wall_ms": 72.465
+            },
+            {
+              "engine_ms": 61.851,
+              "wall_ms": 72.016
+            },
+            {
+              "engine_ms": 76.291,
+              "wall_ms": 86.873
+            },
+            {
+              "engine_ms": 73.132,
+              "wall_ms": 83.849
+            },
+            {
+              "engine_ms": 78.316,
+              "wall_ms": 93.001
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 166996,
+          "generated": 923612,
+          "depth": 31,
+          "note": "spock: checked on Metal GPU (2 words, 6b ints, jit 11.6 ms, bfs 20.9 ms)"
+        },
+        "coi_gpu": {
+          "median_engine_ms": 57.074,
+          "median_wall_ms": 67.599,
+          "samples": [
+            {
+              "engine_ms": 56.102,
+              "wall_ms": 66.528
+            },
+            {
+              "engine_ms": 57.031,
+              "wall_ms": 67.55
+            },
+            {
+              "engine_ms": 57.074,
+              "wall_ms": 67.599
+            },
+            {
+              "engine_ms": 116.556,
+              "wall_ms": 130.291
+            },
+            {
+              "engine_ms": 62.884,
+              "wall_ms": 74.419
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 31988,
+          "generated": 188580,
+          "depth": 26,
+          "note": "spock: checked on Metal GPU (2 words, 6b ints, jit 10.4 ms, bfs 15.0 ms)"
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/two_phase_traits.spock",
+      "model": "four_rms_audited",
+      "results": {
+        "baseline_gpu": {
+          "median_engine_ms": 47.649,
+          "median_wall_ms": 57.689,
+          "samples": [
+            {
+              "engine_ms": 49.323,
+              "wall_ms": 59.383
+            },
+            {
+              "engine_ms": 46.867,
+              "wall_ms": 56.566
+            },
+            {
+              "engine_ms": 46.754,
+              "wall_ms": 55.89
+            },
+            {
+              "engine_ms": 47.649,
+              "wall_ms": 57.689
+            },
+            {
+              "engine_ms": 52.228,
+              "wall_ms": 62.058
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1568,
+          "generated": 8258,
+          "depth": 14,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 8.9 ms, bfs 5.5 ms)"
+        },
+        "sroa_gpu": {
+          "median_engine_ms": 48.158,
+          "median_wall_ms": 58.453,
+          "samples": [
+            {
+              "engine_ms": 48.995,
+              "wall_ms": 59.105
+            },
+            {
+              "engine_ms": 49.228,
+              "wall_ms": 59.504
+            },
+            {
+              "engine_ms": 48.158,
+              "wall_ms": 58.453
+            },
+            {
+              "engine_ms": 47.02,
+              "wall_ms": 57.426
+            },
+            {
+              "engine_ms": 44.523,
+              "wall_ms": 54.781
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1568,
+          "generated": 8258,
+          "depth": 14,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 8.7 ms, bfs 5.4 ms)"
+        },
+        "coi_gpu": {
+          "median_engine_ms": 46.738,
+          "median_wall_ms": 56.937,
+          "samples": [
+            {
+              "engine_ms": 45.754,
+              "wall_ms": 56.386
+            },
+            {
+              "engine_ms": 48.658,
+              "wall_ms": 59.189
+            },
+            {
+              "engine_ms": 46.738,
+              "wall_ms": 56.937
+            },
+            {
+              "engine_ms": 47.439,
+              "wall_ms": 58.055
+            },
+            {
+              "engine_ms": 45.852,
+              "wall_ms": 56.844
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1568,
+          "generated": 8258,
+          "depth": 14,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 9.0 ms, bfs 5.4 ms)"
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/kv_rpc_traits.spock",
+      "model": "kv_4",
+      "results": {
+        "baseline_gpu": {
+          "median_engine_ms": 47.098,
+          "median_wall_ms": 57.112,
+          "samples": [
+            {
+              "engine_ms": 47.098,
+              "wall_ms": 57.112
+            },
+            {
+              "engine_ms": 46.974,
+              "wall_ms": 57.091
+            },
+            {
+              "engine_ms": 46.724,
+              "wall_ms": 56.059
+            },
+            {
+              "engine_ms": 59.327,
+              "wall_ms": 70.189
+            },
+            {
+              "engine_ms": 56.532,
+              "wall_ms": 67.44
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1296,
+          "generated": 10369,
+          "depth": 15,
+          "note": "spock: checked on Metal GPU (2 words, 3b ints, jit 9.6 ms, bfs 5.6 ms)"
+        },
+        "sroa_gpu": {
+          "median_engine_ms": 48.767,
+          "median_wall_ms": 58.141,
+          "samples": [
+            {
+              "engine_ms": 43.803,
+              "wall_ms": 53.88
+            },
+            {
+              "engine_ms": 48.767,
+              "wall_ms": 58.141
+            },
+            {
+              "engine_ms": 46.095,
+              "wall_ms": 56.562
+            },
+            {
+              "engine_ms": 60.738,
+              "wall_ms": 74.471
+            },
+            {
+              "engine_ms": 54.449,
+              "wall_ms": 64.802
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 1296,
+          "generated": 10369,
+          "depth": 15,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 8.8 ms, bfs 5.9 ms)"
+        },
+        "coi_gpu": {
+          "median_engine_ms": 45.098,
+          "median_wall_ms": 55.466,
+          "samples": [
+            {
+              "engine_ms": 45.098,
+              "wall_ms": 55.466
+            },
+            {
+              "engine_ms": 40.888,
+              "wall_ms": 50.775
+            },
+            {
+              "engine_ms": 44.604,
+              "wall_ms": 54.898
+            },
+            {
+              "engine_ms": 54.074,
+              "wall_ms": 64.74
+            },
+            {
+              "engine_ms": 60.416,
+              "wall_ms": 72.215
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 81,
+          "generated": 649,
+          "depth": 9,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 9.7 ms, bfs 4.8 ms)"
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/dual_pipeline_traits.spock",
+      "model": "dual_50",
+      "results": {
+        "baseline_gpu": {
+          "median_engine_ms": 60.65,
+          "median_wall_ms": 71.688,
+          "samples": [
+            {
+              "engine_ms": 59.486,
+              "wall_ms": 69.372
+            },
+            {
+              "engine_ms": 61.116,
+              "wall_ms": 70.561
+            },
+            {
+              "engine_ms": 60.65,
+              "wall_ms": 72.11
+            },
+            {
+              "engine_ms": 60.584,
+              "wall_ms": 71.688
+            },
+            {
+              "engine_ms": 69.126,
+              "wall_ms": 80.947
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 31212,
+          "generated": 67627,
+          "depth": 409,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 8.6 ms, bfs 18.2 ms)"
+        },
+        "sroa_gpu": {
+          "median_engine_ms": 64.04,
+          "median_wall_ms": 73.728,
+          "samples": [
+            {
+              "engine_ms": 71.289,
+              "wall_ms": 84.004
+            },
+            {
+              "engine_ms": 64.04,
+              "wall_ms": 73.728
+            },
+            {
+              "engine_ms": 57.268,
+              "wall_ms": 67.354
+            },
+            {
+              "engine_ms": 107.578,
+              "wall_ms": 119.472
+            },
+            {
+              "engine_ms": 55.961,
+              "wall_ms": 66.208
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 31212,
+          "generated": 67627,
+          "depth": 409,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 9.0 ms, bfs 17.7 ms)"
+        },
+        "coi_gpu": {
+          "median_engine_ms": 60.923,
+          "median_wall_ms": 70.512,
+          "samples": [
+            {
+              "engine_ms": 60.923,
+              "wall_ms": 70.512
+            },
+            {
+              "engine_ms": 55.774,
+              "wall_ms": 66.276
+            },
+            {
+              "engine_ms": 65.951,
+              "wall_ms": 75.421
+            },
+            {
+              "engine_ms": 67.291,
+              "wall_ms": 78.328
+            },
+            {
+              "engine_ms": 55.685,
+              "wall_ms": 66.139
+            }
+          ],
+          "outcome": "ok",
+          "distinct": 31212,
+          "generated": 67627,
+          "depth": 409,
+          "note": "spock: checked on Metal GPU (1 word, 3b ints, jit 8.4 ms, bfs 17.6 ms)"
+        }
+      }
+    }
+  ],
+  "smt_prove": [
+    {
+      "spec": "bench/traits/two_phase_traits.spock",
+      "model": "prove_setnet",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 128.611,
+          "median_wall_ms": 136.75,
+          "samples": [
+            {
+              "engine_ms": 118.415,
+              "wall_ms": 126.039
+            },
+            {
+              "engine_ms": 118.069,
+              "wall_ms": 125.739
+            },
+            {
+              "engine_ms": 128.611,
+              "wall_ms": 136.75
+            },
+            {
+              "engine_ms": 138.828,
+              "wall_ms": 146.985
+            },
+            {
+              "engine_ms": 140.521,
+              "wall_ms": 148.174
+            }
+          ],
+          "outcome": "proved",
+          "obligations": 109,
+          "proved": 109
+        },
+        "optimized": {
+          "median_engine_ms": 4.989,
+          "median_wall_ms": 13.346,
+          "samples": [
+            {
+              "engine_ms": 4.857,
+              "wall_ms": 12.558
+            },
+            {
+              "engine_ms": 5.156,
+              "wall_ms": 13.717
+            },
+            {
+              "engine_ms": 4.989,
+              "wall_ms": 13.346
+            },
+            {
+              "engine_ms": 4.968,
+              "wall_ms": 13.643
+            },
+            {
+              "engine_ms": 5.022,
+              "wall_ms": 13.339
+            }
+          ],
+          "outcome": "proved",
+          "obligations": 41,
+          "proved": 41
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/two_phase_traits.spock",
+      "model": "prove_audited",
+      "results": {
+        "baseline": {
+          "median_engine_ms": 123.155,
+          "median_wall_ms": 130.732,
+          "samples": [
+            {
+              "engine_ms": 125.285,
+              "wall_ms": 132.516
+            },
+            {
+              "engine_ms": 116.995,
+              "wall_ms": 124.259
+            },
+            {
+              "engine_ms": 123.155,
+              "wall_ms": 130.732
+            },
+            {
+              "engine_ms": 134.927,
+              "wall_ms": 142.324
+            },
+            {
+              "engine_ms": 120.748,
+              "wall_ms": 128.703
+            }
+          ],
+          "outcome": "proved",
+          "obligations": 117,
+          "proved": 117
+        },
+        "optimized": {
+          "median_engine_ms": 5.102,
+          "median_wall_ms": 13.129,
+          "samples": [
+            {
+              "engine_ms": 5.227,
+              "wall_ms": 13.479
+            },
+            {
+              "engine_ms": 4.822,
+              "wall_ms": 13.129
+            },
+            {
+              "engine_ms": 4.971,
+              "wall_ms": 13.077
+            },
+            {
+              "engine_ms": 5.393,
+              "wall_ms": 13.524
+            },
+            {
+              "engine_ms": 5.102,
+              "wall_ms": 13.128
+            }
+          ],
+          "outcome": "proved",
+          "obligations": 41,
+          "proved": 41
+        }
+      }
+    }
+  ],
+  "smt_symbolic": [
+    {
+      "spec": "bench/traits/token_ring_traits.spock",
+      "model": "ring_shitty",
+      "depth": 6,
+      "results": {
+        "baseline": {
+          "median_engine_ms": 3367.385,
+          "median_wall_ms": 3376.988,
+          "samples": [
+            {
+              "engine_ms": 3363.932,
+              "wall_ms": 3373.374
+            },
+            {
+              "engine_ms": 3367.385,
+              "wall_ms": 3376.988
+            },
+            {
+              "engine_ms": 3371.075,
+              "wall_ms": 3380.052
+            }
+          ],
+          "outcome": "ok"
+        },
+        "optimized": {
+          "median_engine_ms": 1451.573,
+          "median_wall_ms": 1463.239,
+          "samples": [
+            {
+              "engine_ms": 1453.302,
+              "wall_ms": 1463.239
+            },
+            {
+              "engine_ms": 1446.422,
+              "wall_ms": 1455.734
+            },
+            {
+              "engine_ms": 1451.573,
+              "wall_ms": 1497.641
+            }
+          ],
+          "outcome": "ok"
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/task_app_db_net.spock",
+      "model": "app_flaky_4",
+      "depth": 6,
+      "results": {
+        "baseline": {
+          "median_engine_ms": 18177.737,
+          "median_wall_ms": 18188.056,
+          "samples": [
+            {
+              "engine_ms": 18177.737,
+              "wall_ms": 18188.056
+            },
+            {
+              "engine_ms": 18406.971,
+              "wall_ms": 18417.591
+            },
+            {
+              "engine_ms": 18149.728,
+              "wall_ms": 18160.164
+            }
+          ],
+          "outcome": "ok"
+        },
+        "optimized": {
+          "median_engine_ms": 11368.363,
+          "median_wall_ms": 11380.318,
+          "samples": [
+            {
+              "engine_ms": 11368.363,
+              "wall_ms": 11380.318
+            },
+            {
+              "engine_ms": 12225.52,
+              "wall_ms": 12236.019
+            },
+            {
+              "engine_ms": 11327.063,
+              "wall_ms": 11338.379
+            }
+          ],
+          "outcome": "ok"
+        }
+      }
+    },
+    {
+      "spec": "bench/traits/kv_rpc_traits.spock",
+      "model": "kv_3",
+      "depth": 6,
+      "results": {
+        "baseline": {
+          "median_engine_ms": 13842.685,
+          "median_wall_ms": 13853.862,
+          "samples": [
+            {
+              "engine_ms": 13842.685,
+              "wall_ms": 13853.862
+            },
+            {
+              "engine_ms": 23666.541,
+              "wall_ms": 23718.994
+            },
+            {
+              "engine_ms": 12098.934,
+              "wall_ms": 12113.851
+            }
+          ],
+          "outcome": "ok"
+        },
+        "optimized": {
+          "median_engine_ms": 12672.909,
+          "median_wall_ms": 12689.872,
+          "samples": [
+            {
+              "engine_ms": 14311.141,
+              "wall_ms": 14396.577
+            },
+            {
+              "engine_ms": 12672.909,
+              "wall_ms": 12689.872
+            },
+            {
+              "engine_ms": 5161.637,
+              "wall_ms": 5171.647
+            }
+          ],
+          "outcome": "ok"
+        }
+      }
+    }
+  ]
+}

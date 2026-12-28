@@ -235,3 +235,26 @@ fn directory_symlink_cycles_are_not_followed_but_file_symlinks_work() {
         assert_eq!(reports(&output).len(), 2);
     }
 }
+
+#[test]
+fn missing_default_spec_dir_explains_next_steps_instead_of_os_error() {
+    // Empty directory: no ./spec, no spock.toml
+    let empty = tempfile::tempdir().unwrap();
+    let out = run(empty.path(), &[]);
+    assert_eq!(out.status.code(), Some(150));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("We looked for specs in ./spec but could not find any."), "{err}");
+    assert!(err.contains("spock init"), "{err}");
+    assert!(err.contains("spock check <path>"), "{err}");
+    assert!(!err.contains("os error"), "{err}");
+
+    // Directory with ./specs instead of ./spec
+    let with_specs = tempfile::tempdir().unwrap();
+    write(with_specs.path(), "specs/demo.spock", MODELS);
+    let out = run(with_specs.path(), &[]);
+    assert_eq!(out.status.code(), Some(150));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("We looked for specs in ./spec but could not find any."), "{err}");
+    assert!(err.contains("spock check specs/"), "{err}");
+}

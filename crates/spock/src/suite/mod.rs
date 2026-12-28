@@ -2,7 +2,7 @@
 
 pub(crate) mod assess;
 pub(crate) mod budget;
-mod load;
+pub(crate) mod load;
 pub(crate) mod report;
 pub(crate) mod run;
 pub(crate) mod select;
@@ -40,7 +40,7 @@ pub(crate) struct SuiteArgs {
     #[arg(long)]
     pub(crate) quiet: bool,
     /// Grade actual outcomes, ignoring `expect` for pass/fail and exit codes (for debuggers/oracles).
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub(crate) ignore_expect: bool,
     /// Check without the cache.
     #[arg(long)]
@@ -64,11 +64,17 @@ pub(crate) enum CommandKind {
 pub(crate) fn execute(args: SuiteArgs, engine: Engine, command: CommandKind) -> ExitCode {
     let start = Instant::now();
     let paths = selection_paths(args.paths, args.root.as_deref());
-    let selection = select::Selection { paths, model: args.model, filter: args.filter };
-    let cases = match select::select(&selection, crate::in_color(&io::stdout())) {
+    let selection = select::Selection {
+        paths,
+        root: args.root.clone(),
+        model: args.model,
+        filter: args.filter,
+    };
+    let color = !args.json && crate::in_color(&io::stdout());
+    let cases = match select::select(&selection, color) {
         Ok(cases) => cases,
         Err(error) => {
-            let _ = writeln!(io::stderr().lock(), "error: {error}");
+            write_stderr_error(args.json, &error.to_string());
             return ExitCode::from(crate::SPEC_ERROR);
         }
     };
@@ -83,7 +89,7 @@ pub(crate) fn execute(args: SuiteArgs, engine: Engine, command: CommandKind) -> 
     let budget = match WorkerBudget::from_flag(args.workers) {
         Ok(budget) => budget,
         Err(error) => {
-            let _ = writeln!(io::stderr().lock(), "error: {error}");
+            write_stderr_error(args.json, &error.to_string());
             return ExitCode::from(crate::SPEC_ERROR);
         }
     };
@@ -91,7 +97,7 @@ pub(crate) fn execute(args: SuiteArgs, engine: Engine, command: CommandKind) -> 
         engine,
         cache: CacheSettings { enabled: !args.no_cache, dir: args.cache_dir },
         budget,
-        color: crate::in_color(&io::stdout()),
+        color,
         // The suite's model-scoped observer owns progress; engine stdout/stderr mustn't
         // interleave with a completion block or quiet line.
         engine_progress: false,
@@ -100,10 +106,10 @@ pub(crate) fn execute(args: SuiteArgs, engine: Engine, command: CommandKind) -> 
     let result = reporter.watch(|| run::run(&cases, &config, &reporter));
     let runs = &result.runs;
     for error in &result.infrastructure_errors {
-        let _ = writeln!(io::stderr().lock(), "error: {error}");
+        write_stderr_error(args.json, error);
     }
     if let Err(error) = reporter.finish(&cases, runs, start.elapsed().as_secs_f64()) {
-        let _ = writeln!(io::stderr().lock(), "error: couldn't write suite report: {error}");
+        write_stderr_error(args.json, &format!("couldn't write suite report: {error}"));
         return ExitCode::from(crate::SPEC_ERROR);
     }
     if result.infrastructure_errors.is_empty() {
@@ -117,6 +123,11 @@ pub(crate) fn execute(args: SuiteArgs, engine: Engine, command: CommandKind) -> 
 /// unknown/incomplete work. Raw mode uses actual exits: 150 first, otherwise first failure in discovery order.
 fn exit_code(runs: &[CaseRun], grading: Grading) -> u8 {
     let grades: Vec<_> = runs.iter().map(|run| run.actual.assess()).collect();
+    // A suite of only trace models did no verification, including on cloud
+    // workers where the process exit is the caller's success signal.
+    if grades.iter().all(|grade| grade.verdict == Verdict::Skipped) {
+        return 15;
+    }
     if grading == Grading::ActualOutcomes {
         if grades.iter().any(|grade| grade.raw_exit == crate::SPEC_ERROR) {
             return crate::SPEC_ERROR;
@@ -135,6 +146,15 @@ fn exit_code(runs: &[CaseRun], grading: Grading) -> u8 {
     0
 }
 
+fn write_stderr_error(json: bool, message: &str) {
+    let mut err = io::stderr().lock();
+    if json {
+        let _ = writeln!(err, "{}", crate::json_stderr_error(message));
+    } else {
+        let _ = writeln!(err, "error: {message}");
+    }
+}
+
 /// An explicit root without paths is itself the suite directory; there is no search fallback.
 fn selection_paths(paths: Vec<PathBuf>, root: Option<&std::path::Path>) -> Vec<PathBuf> {
     if paths.is_empty() {
@@ -147,7 +167,12 @@ fn selection_paths(paths: Vec<PathBuf>, root: Option<&std::path::Path>) -> Vec<P
 /// `--ir` is inspection, not a check: select the same suite and lower it without executing.
 pub(crate) fn inspect(args: SuiteArgs, allow_abstract: bool) -> ExitCode {
     let paths = selection_paths(args.paths, args.root.as_deref());
-    let selection = select::Selection { paths, model: args.model, filter: args.filter };
+    let selection = select::Selection {
+        paths,
+        root: args.root.clone(),
+        model: args.model,
+        filter: args.filter,
+    };
     let cases = match select::select(&selection, crate::in_color(&io::stderr())) {
         Ok(cases) => cases,
         Err(error) => {
@@ -170,7 +195,7 @@ pub(crate) fn inspect(args: SuiteArgs, allow_abstract: bool) -> ExitCode {
             ),
         };
         let write = match result {
-            Ok(loaded) => writeln!(io::stdout().lock(), "{:#?}", loaded.program),
+            Ok(loaded) => write_capped_ir(&mut io::stdout().lock(), &loaded.program),
             Err(problem) => {
                 failed = true;
                 write!(io::stderr().lock(), "{}", problem.detail)
@@ -181,4 +206,63 @@ pub(crate) fn inspect(args: SuiteArgs, allow_abstract: bool) -> ExitCode {
         }
     }
     if failed { ExitCode::from(crate::SPEC_ERROR) } else { ExitCode::SUCCESS }
+}
+
+/// Writes `{program:#?}` while capping per-line leading indentation so deeply nested IR trees do
+/// not blow up into O(n^2) whitespace output (issue #9).
+fn write_capped_ir(out: &mut dyn io::Write, program: &spock_ir::Program) -> io::Result<()> {
+    use std::fmt::Write as _;
+
+    struct Capped<'a> {
+        out: &'a mut dyn io::Write,
+        at_line_start: bool,
+        indent_emitted: usize,
+        err: Option<io::Error>,
+    }
+
+    const MAX_INDENT: usize = 32;
+
+    impl std::fmt::Write for Capped<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            if self.err.is_some() {
+                return Err(std::fmt::Error);
+            }
+            for chunk in s.split_inclusive('\n') {
+                let mut rest = chunk;
+                if self.at_line_start {
+                    let spaces = rest.bytes().take_while(|&b| b == b' ').count();
+                    let keep = spaces.min(MAX_INDENT.saturating_sub(self.indent_emitted));
+                    if keep > 0
+                        && let Err(e) = self.out.write_all(&rest.as_bytes()[..keep])
+                    {
+                        self.err = Some(e);
+                        return Err(std::fmt::Error);
+                    }
+                    self.indent_emitted += keep;
+                    rest = &rest[spaces..];
+                    if !rest.is_empty() {
+                        self.at_line_start = false;
+                    }
+                }
+                if !rest.is_empty() {
+                    if let Err(e) = self.out.write_all(rest.as_bytes()) {
+                        self.err = Some(e);
+                        return Err(std::fmt::Error);
+                    }
+                    if rest.ends_with('\n') {
+                        self.at_line_start = true;
+                        self.indent_emitted = 0;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut w = Capped { out, at_line_start: true, indent_emitted: 0, err: None };
+    let _ = writeln!(w, "{program:#?}");
+    match w.err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }

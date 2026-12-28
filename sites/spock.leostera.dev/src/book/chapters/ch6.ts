@@ -444,7 +444,7 @@ export const ch6: Chapter = {
       kind: 'qa',
       id: 'f46',
       q: ['What does `spock prove evens.spock --model forever_even` report for this file?'],
-      a: ['`forever_even: proved 7/7 obligations`. That count is proof obligations, not visited rungs.'],
+      a: ['`forever_even: proved 5/5 obligations`. That count is proof obligations, not visited rungs.'],
     },
     {
       kind: 'qa',
@@ -530,7 +530,7 @@ export const ch6: Chapter = {
       specFile: 'evens.spock',
       model: 'forever_even',
       expectExit: 0,
-      expectContains: ['forever_even: proved 7/7 obligations'],
+      expectContains: ['forever_even: proved 5/5 obligations'],
     },
   ],
 };

@@ -1,12 +1,12 @@
 //! Rebuild the choice boundaries after the safety search has finished.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use spock_ir::{FnId, ProbabilityOp};
 
-use super::{Ending, Error, Outcome, Search, StateId, as_u32, as_words, temporal_error};
+use super::{Ending, Error, Outcome, Search, StateId, Word, as_u32, hash, temporal_error};
 use crate::probability::{Choice, Mdp};
-use crate::seen::Seen;
 
 // Replay stores the support and builds a reverse index. Bound their size before
 // collecting them; reaching the limit is an error, never a partial verdict.
@@ -27,18 +27,33 @@ impl Search<'_, '_> {
             Ok(mdp) => mdp,
             Err(err) => return (temporal_error(err), unchecked(0)),
         };
+        // All three questions use the same support and closed target. Remember
+        // only their first losing initials, not a state-sized mask per predicate.
+        // Evaluate on first use so errors still follow the property order.
+        let mut losses = HashMap::new();
         for (i, &(name, op, predicate)) in queries.iter().enumerate() {
-            let target = match self.probability_target(&ids, predicate) {
-                Ok(target) => target,
-                Err(err) => return (temporal_error(err.context(name)), unchecked(i)),
+            let (exists, all, sure) = match losses.entry(predicate) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let target = match self.probability_target(&ids, predicate) {
+                        Ok(target) => target,
+                        Err(err) => return (temporal_error(err.context(name)), unchecked(i)),
+                    };
+                    let regions = mdp.reachability(|state| target[state]);
+                    let loss = |wins: &[bool]| wins[..initial].iter().position(|&wins| !wins);
+                    *entry.insert((
+                        loss(&regions.positively_exists),
+                        loss(&regions.positively_all),
+                        loss(&regions.almost_surely),
+                    ))
+                }
             };
-            let regions = mdp.reachability(|state| target[state]);
-            let winning = match op {
-                ProbabilityOp::AlmostSurely => regions.almost_surely,
-                ProbabilityOp::PositivelyAll => regions.positively_all,
-                ProbabilityOp::PositivelyExists => regions.positively_exists,
+            let lost = match op {
+                ProbabilityOp::PositivelyExists => exists,
+                ProbabilityOp::PositivelyAll => all,
+                ProbabilityOp::AlmostSurely => sure,
             };
-            if let Some(failed) = winning[..initial].iter().position(|&wins| !wins) {
+            if let Some(failed) = lost {
                 let outcome = Outcome::TemporalViolated {
                     name: name.into(),
                     trace: vec![self.values(ids[failed])],
@@ -53,11 +68,11 @@ impl Search<'_, '_> {
     fn probability_target(&mut self, ids: &[StateId], predicate: FnId) -> Result<Vec<bool>, Error> {
         let shared = self.shared;
         let entry = shared.compiled.params[&predicate].entry;
+        let mut cur_buf = Vec::new();
         ids.iter()
             .map(|&source| {
                 // SAFETY: the completed search's frontiers name published entries.
-                let got = unsafe { shared.seen.state(source) };
-                let cur = &as_words(&got)[..shared.compiled.vars];
+                let cur = unsafe { shared.read_state(source, &mut cur_buf) };
                 self.walk.holds(&mut self.heap, &entry, cur, None)
             })
             .collect()
@@ -67,15 +82,16 @@ impl Search<'_, '_> {
         let shared = self.shared;
         let compiled = shared.compiled;
         let numbers: HashMap<_, _> = ids.iter().enumerate().map(|(n, &id)| (id, n)).collect();
-        let mut rows = Vec::with_capacity(ids.len());
+        let mut mdp = Mdp::empty(ids.len());
         let mut budget = MAX_OUTCOMES;
-        for &source in ids {
+        let mut cur_buf = Vec::new();
+        let mut pack_buf = vec![Word::FALSE; shared.packer.as_ref().map_or(0, |p| p.packed_words)];
+        for (state, &source) in ids.iter().enumerate() {
             // SAFETY: the completed search's frontiers name published entries.
-            let got = unsafe { shared.seen.state(source) };
-            let cur = &as_words(&got)[..compiled.vars];
+            let cur = unsafe { shared.read_state(source, &mut cur_buf) };
             let mut row = Row::default();
             self.walk
-                .run(&mut self.heap, &compiled.next, cur, &mut |_, successor, emitted| {
+                .run(&mut self.heap, &compiled.next, cur, &mut |heap, successor, emitted| {
                     budget = budget.checked_sub(1).ok_or_else(|| {
                         Error::limit(format!("probability graph exceeds {MAX_OUTCOMES} outcomes"))
                     })?;
@@ -85,9 +101,13 @@ impl Search<'_, '_> {
                     // With no stored slots there is exactly one possible packed state.
                     let found = if compiled.vars == 0 {
                         Some(source)
+                    } else if let Some(p) = &shared.packer {
+                        p.pack(heap, successor, &mut pack_buf);
+                        let words = as_u32(&pack_buf);
+                        shared.seen.find(words, hash::words(words))
                     } else {
                         let words = as_u32(successor);
-                        shared.seen.find(words)
+                        shared.seen.find(words, hash::words(words))
                     };
                     let target =
                         found.and_then(|id| numbers.get(&id).copied()).ok_or_else(|| {
@@ -97,9 +117,9 @@ impl Search<'_, '_> {
                     Ok(true)
                 })
                 .map_err(|err| err.context("probability choices"))?;
-            rows.push(row.choices);
+            mdp.add_row(state, &row.choices).map_err(|err| Error::new(err.to_string()))?;
         }
-        Mdp::new(&rows).map_err(|err| Error::new(err.to_string()))
+        Ok(mdp)
     }
 }
 

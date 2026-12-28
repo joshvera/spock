@@ -1,0 +1,3 @@
+import { runSyncOutboxDst } from "./harness.js";
+
+runSyncOutboxDst({ buggyAllowConcurrentFlush: true });

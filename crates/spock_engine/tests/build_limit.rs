@@ -36,7 +36,7 @@ fn check(n: i64, holds: &str, backend: Backend) -> Report {
         }}"
     );
     let options =
-        Options { workers: 1, progress: false, max_distinct: Some(10), expected_distinct: None };
+        Options { workers: 1, progress: false, max_distinct: Some(10), ..Options::default() };
     check_on(&load(&source, "m"), &options, backend)
 }
 

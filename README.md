@@ -89,8 +89,17 @@ Each example pairs a model that holds with one that is supposed to fail.
 ## Fast enough for every commit
 
 Specs compile to machine code, share a configurable worker budget, or run exactly on Apple
-and NVIDIA GPUs when eligible. See the [benchmarks](bench/README.md) for named historical
-builds, workloads and measurement limits; those numbers are not a new-release speed claim. An unchanged check answers from the cache.
+and NVIDIA GPUs when eligible. Linear opaque `any Trait` fields are automatically flattened
+(SROA) and total post-commit branches folded across CPU, GPU and SMT; for safety + deadlock
+models, Cone-of-Influence dead-field projection (COI, with concrete trace replay) and BFS
+ample-set partial-order reduction (POR, C0/C1/C2/C3-BFS)—both proved sound in
+[`formal/TypedTLA`](formal/TypedTLA/)—are enabled by default (pass `--exact` for unreduced 1:1
+TLC state counts). Automatic host memory protection (configurable via `--max-memory`) stops
+runaway checks cleanly with `Out of available memory` before exhausting host RAM (how, and its
+limits, in [`memory.rs`](crates/spock_engine/src/memory.rs)). See the
+[benchmarks](bench/README.md) for named
+commits, workloads and measurement limits; those numbers are not a new-release speed claim.
+An unchanged check answers from the cache.
 `spock check` checks every model in CI against what it expects, including models that must
 fail. It runs from Cargo or npm, in Vitest, in the browser and in Cloudflare Workers.
 
@@ -99,7 +108,9 @@ files/directories, `--model`, `--filter`, and one total `--workers` budget, and 
 is `spock check` with the same arguments. Both grade each model's `expect`; full output
 shows expected counterexamples too. Use `--quiet` for dots/E and unexpected details, or
 `--ignore-expect` for raw actual-outcome exits. JSON is actual-report JSONL with additive
-assessment fields. `spock test` is removed; run `spock check` with the same arguments.
+assessment fields. `spock test` discovers and runs `test name { .. }` blocks against real
+implementations (universal WASI deterministic simulation via `spock-dst-wasm` or closed-loop
+`mode = drive` with `ddmin` shrinking); use `spock check` to model-check specs.
 Proof progress shows real phases and obligation counts on stderr, without inventing states
 or treating unknown/unchecked work as proved. Version 0.13.0 had the older separate command behavior.
 
@@ -139,19 +150,19 @@ See [RFD0024](docs/rfds/RFD0024-project-configuration.md).
 
 ## Install
 
-Install **0.14.0** and keep its examples at the same tag:
+Install **0.20.0** and keep its examples at the same tag:
 
 ```sh
-cargo install --locked spock-cli --version 0.14.0
-# npm alternative: npm install -D spock-cli@0.14.0
-git clone --branch v0.14.0 https://github.com/leostera/spock && cd spock
+cargo install --locked spock-cli --version 0.20.0
+# npm alternative: npm install -D spock-cli@0.20.0
+git clone --branch v0.20.0 https://github.com/leostera/spock && cd spock
 spock examples/
 ```
 
 To build from source, use that same release checkout:
 
 ```sh
-git clone --branch v0.14.0 https://github.com/leostera/spock spock-source && cd spock-source
+git clone --branch v0.20.0 https://github.com/leostera/spock spock-source && cd spock-source
 cargo gc build --release -p spock-cli
 ./target/release/spock check examples/natural_stock.spock
 ./target/release/spock prove examples/natural_stock.spock --model two_units
@@ -164,13 +175,20 @@ See [moving from 0.13.0 to 0.14.0](docs/migration.md) before upgrading syntax or
 
 - [Migration guide](docs/migration.md) covers `exists`/`any`, `Nat`, rooted imports,
   suite exits, JSON and formatter behavior in 0.14.0.
-- [Test generation](docs/rfds/RFD0016-test-generation.md): `spock generate FILE --model NAME --json`
-  lists action, guard and write opportunities without searching; `--search` or `--test ID`
-  searches within a budget. Replay only inputs and observe the implementation independently.
-- [Ten test-runner demos](integrations/README.md) show trace conformance in Go, pytest,
-  Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift. These are unpublished examples,
-  not new integration packages.
-- [Editor support](editors/README.md) includes one-line Neovim installation, a
+- **Real-code testing (`spock test` & `spock trace`):** declare `test name { .. }` blocks
+  for universal WASI DST (`spock-dst-wasm`: Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, C)
+  or model-driven `mode = drive` with automatic `ddmin` shrinking, or validate NDJSON traces
+  emitted by your existing test suite with `spock trace <spec> <trace>` (`spock trace gen`
+  generates concrete valid traces).
+- **Linter & migration:** `spock lint` catches modeling bugs and state-space bloat (also wired
+  into `spock lsp` and `spock mcp`); `spock migrate` translates TLA+ (`.tla` + `.cfg`) and
+  Quint (`.qnt`) specs into typed `.spock`.
+- **Local daemon & MCP:** `spock daemon` keeps a warm Cranelift JIT cache, file-watching
+  pre-warmer, and host OOM watchdog; `spock mcp` exposes 16 verification tools over stdio.
+- [Ecosystem plugins](plugins/README.md) provide publishable trace-conformance packages
+  under `./plugins/<pkg-registry>/<pkg-name>/` for Jest, Go, pytest, Ruby, Elixir,
+  Erlang, Gleam, Kotlin, C# and Swift.
+- [Editor support](editors/README.md) includes a [Neovim plugin](editors/spock.nvim/README.md), a
   [Tree-sitter grammar](editors/tree-sitter-spock/README.md) with highlighting/fold/indent
   queries for the editor ecosystem, and VS Code. Both start `spock lsp`
   ([RFD0023](docs/rfds/RFD0023-language-server.md)) for the compiler's diagnostics, hover,

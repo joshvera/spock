@@ -108,8 +108,13 @@ impl Reporter {
             }
             Output::Quiet => {
                 state.marks += 1;
-                let mark =
-                    if run.actual.assess().passed(self.presentation.grading) { '.' } else { 'E' };
+                let mark = if matches!(run.actual, Actual::Skipped { .. }) {
+                    'S'
+                } else if run.actual.assess().passed(self.presentation.grading) {
+                    '.'
+                } else {
+                    'E'
+                };
                 let mut out = io::stdout().lock();
                 write!(out, "{mark}").and_then(|_| out.flush())
             }
@@ -120,17 +125,42 @@ impl Reporter {
         }
         // Notes are model-scoped and are emitted under the same lock as the result.
         // Quiet stays quiet; its unexpected reports below carry the authoritative detail.
-        if self.presentation.output != Output::Quiet {
-            let mut err = io::stderr().lock();
-            if let Actual::NotRun(not) = &run.actual
-                && let Err(error) = write!(err, "{}", not.problem.detail)
-            {
-                state.error = Some(error);
-            }
-            for note in &run.notes {
-                if let Err(error) = writeln!(err, "{note}") {
+        // JsonLines emits structured JSON lines on stderr so merged stdout/stderr stays valid JSONL.
+        match self.presentation.output {
+            Output::Quiet => {}
+            Output::Full => {
+                let mut err = io::stderr().lock();
+                if let Actual::NotRun(not) = &run.actual
+                    && let Err(error) = write!(err, "{}", not.problem.detail)
+                {
                     state.error = Some(error);
-                    break;
+                }
+                for note in &run.notes {
+                    if let Err(error) = writeln!(err, "{note}") {
+                        state.error = Some(error);
+                        break;
+                    }
+                }
+            }
+            Output::JsonLines => {
+                let mut err = io::stderr().lock();
+                if let Actual::NotRun(not) = &run.actual {
+                    let line = crate::json_stderr_diagnostic(
+                        &case.spec,
+                        case.model(),
+                        &not.problem.message,
+                        &not.problem.detail,
+                    );
+                    if let Err(error) = writeln!(err, "{line}") {
+                        state.error = Some(error);
+                    }
+                }
+                for note in &run.notes {
+                    let line = crate::json_stderr_note(&case.spec, case.model(), note);
+                    if let Err(error) = writeln!(err, "{line}") {
+                        state.error = Some(error);
+                        break;
+                    }
                 }
             }
         }
@@ -169,6 +199,9 @@ fn write_case(
     let assessment = run.actual.assess();
     let passed = assessment.passed(grading);
     let actual = run.actual.describe();
+    if matches!(run.actual, Actual::Skipped { .. }) {
+        return writeln!(out, "SKIP  {}: {actual}", case.label());
+    }
     // Keep the actual report's behavior intact, and put the grading beside it, not inside it.
     if source_detail && let Actual::NotRun(not) = &run.actual {
         write!(out, "{}", not.problem.detail)?;
@@ -201,10 +234,16 @@ fn write_summary(
     elapsed: f64,
 ) -> io::Result<()> {
     let passed = runs.iter().filter(|run| run.actual.assess().passed(grading)).count();
-    let failed = runs.len() - passed;
+    let skipped = runs.iter().filter(|run| matches!(run.actual, Actual::Skipped { .. })).count();
+    let failed = runs.len() - passed - skipped;
+    let skip_note = if skipped > 0 { format!(", {skipped} skipped") } else { String::new() };
     let noun = if runs.len() == 1 { "model" } else { "models" };
-    let mark = if failed == 0 { "🖖 " } else { "" };
-    writeln!(out, "{mark}{} {noun}: {passed} passed, {failed} failed ({elapsed:.2} s)", runs.len())
+    let mark = if failed == 0 && passed > 0 { "🖖 " } else { "" };
+    writeln!(
+        out,
+        "{mark}{} {noun}: {passed} passed, {failed} failed{skip_note} ({elapsed:.2} s)",
+        runs.len()
+    )
 }
 
 fn sources<'a>(case: &'a Case, program: &'a spock_ir::Program) -> Sources<'a> {
@@ -219,7 +258,7 @@ fn sources<'a>(case: &'a Case, program: &'a spock_ir::Program) -> Sources<'a> {
 
 fn actual_text(case: &Case, run: &CaseRun) -> String {
     match &run.actual {
-        Actual::NotRun(_) => String::new(),
+        Actual::NotRun(_) | Actual::Skipped { .. } => String::new(),
         Actual::Answered { program, answer, .. } => {
             let sources = sources(case, program);
             match answer {
@@ -237,6 +276,7 @@ fn actual_json(case: &Case, run: &CaseRun, presentation: Presentation) -> String
     let assessment = run.actual.assess().json(presentation.grading);
     let assessment = Some(&assessment);
     match &run.actual {
+        Actual::Skipped { .. } => json::skipped(&case.spec, case.model(), assessment),
         Actual::NotRun(not) => {
             let problem = &not.problem;
             let error = if presentation.proof {

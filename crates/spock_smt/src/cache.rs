@@ -34,6 +34,7 @@ fn solver_version(solver: Solver) -> &'static str {
     let cell = match solver {
         Solver::Z3 => &Z3_VER,
         Solver::Cvc5 => &CVC5_VER,
+        Solver::Native => return concat!("spock-smt-native-", env!("CARGO_PKG_VERSION")),
     };
     cell.get_or_init(|| {
         Command::new(solver.binary())

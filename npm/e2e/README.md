@@ -34,7 +34,7 @@ npm run test:vitest                     # passes again with the credit returned
 
 **Runtime and declarations are separate checks.** `node npm/e2e/run.mjs --typecheck` also compiles the installed consumer with the [config loaded before the test](consumer/tsconfig.json). The pinned registry `vitest-spock@0.12.0` passes the runtime loop but fails that TypeScript check with TS2339 (`toConformTo` missing). The fix is in the matcher declaration on main. Running a test that strips TypeScript without type-checking would miss this.
 
-The release workflow always runs the runtime and config-first checks before publication. It also runs the candidate's installed `spock types` on the warehouse model and compiles a [trace fixture](consumer/generated-trace.probe.ts) against the generated declarations. Valid observations must compile; an unknown action, wrong arity, transition used as an initializer, unknown field, or wrong field type must not. The pinned v0.12.0 control predates `spock types` and is unchanged.
+The release workflow always runs the runtime and config-first checks before publication. It also runs the candidate's installed `spock x types` on the warehouse model and compiles a [trace fixture](consumer/generated-trace.probe.ts) against the generated declarations. Valid observations must compile; an unknown action, wrong arity, transition used as an initializer, unknown field, or wrong field type must not. The pinned v0.12.0 control predates `spock x types` and is unchanged.
 
 To run the same checks on two exact tarballs:
 

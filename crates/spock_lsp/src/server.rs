@@ -28,7 +28,9 @@ use lsp_types::{
 use spock_syntax::{Disk, Files, Span};
 
 use crate::{
-    analysis::{Checked, Definition, FileDiagnostic, Symbol, SymbolKind as Kind},
+    analysis::{
+        Checked, Definition, DiagnosticSeverity, FileDiagnostic, Symbol, SymbolKind as Kind,
+    },
     edits::EditError,
     error::Error,
     facts::TypeFact,
@@ -475,10 +477,17 @@ fn full_range(source: &str) -> Range {
 }
 
 fn lsp_diagnostic(source: &str, diagnostic: &FileDiagnostic) -> lsp_types::Diagnostic {
+    let severity = match diagnostic.severity {
+        DiagnosticSeverity::Error => lsp_types::DiagnosticSeverity::ERROR,
+        DiagnosticSeverity::Warning => lsp_types::DiagnosticSeverity::WARNING,
+        DiagnosticSeverity::Note => lsp_types::DiagnosticSeverity::INFORMATION,
+    };
+    let tool_source = if diagnostic.code.is_some() { "spock-lint" } else { "spock" };
     lsp_types::Diagnostic {
         range: range_of(source, diagnostic.span),
-        severity: Some(lsp_types::DiagnosticSeverity::ERROR),
-        source: Some("spock".to_owned()),
+        severity: Some(severity),
+        code: diagnostic.code.clone().map(lsp_types::NumberOrString::String),
+        source: Some(tool_source.to_owned()),
         message: diagnostic.message.clone(),
         related_information: related(source, diagnostic),
         ..lsp_types::Diagnostic::default()

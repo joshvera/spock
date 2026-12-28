@@ -139,6 +139,14 @@ For a property `P`:
    state and step predicates, each with the values of the binders: the same predicate
    written twice in a property is one atom. A state predicate reads the state a transition
    leaves, a step predicate reads the step.
+
+   The tableau is exponential in the `eventually`s that have to hold together, and no limit on
+   states stops it, so one part may take at most 2^27 units of work (the formulas in the sets of
+   each node it expands, counting a node waiting to be expanded as soon as it is made), past which
+   the check is an error. So is an automaton with more than 2^27 acceptance flags, one for each
+   state and `eventually`, which can be far more than the work that found them. `exists n in
+   1..=k { always(eventually(..)) }` takes 99 million at `k = 9` (1 s, 90 MB) and passes the limit at
+   10. The most in `specs/` is 4.1 million (`replicated_log`). (2026-12-24)
 2. **The predicates' values.** The workers evaluate every atom of every part on every state
    and step of the graph, as TLC does during its search, into a bit per state or step. An
    error is the one in the first state, in the graph's order. Workers claim neighbouring

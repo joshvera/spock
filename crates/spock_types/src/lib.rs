@@ -8,12 +8,14 @@
 //! [`trace()`] reads a trace of a system's run, typed against a program's model, for the engine
 //! to check (RFD0008).
 
+mod actors;
 mod author;
 mod files;
 mod logs;
 mod lower;
 mod order;
 pub mod symmetry;
+mod tests_check;
 mod trace;
 
 use std::fmt;
@@ -26,7 +28,13 @@ pub use lower::{
     lower, lower_abstract, lower_with_expect, lower_with_expect_abstract, lower_with_expect_files,
 };
 pub use spock_syntax::{Disk, FileIdentity, FileIdentityError, Files, SourceRoot, SourceRootError};
-pub use trace::{Probe, strict_trace, trace, trace_line};
+pub use tests_check::{
+    CoverageMode, DriveStrategy, FaultProfile, ResolvedTest, TestExpect, TestMode, resolve_tests,
+};
+pub use trace::{
+    ParsedTrace, Probe, TraceReader, strict_trace, trace, trace_json_event, trace_line,
+    trace_with_meta,
+};
 
 #[inline(always)]
 pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
@@ -82,6 +90,9 @@ pub struct Loaded {
     /// What the model may get wrong without failing to load: a `symmetry` the code may
     /// break ([`symmetry`]).
     pub warnings: Vec<Warning>,
+    /// Whether suites and lints should explore this model. `check = false` keeps
+    /// it available to `spock trace` without changing the transition system.
+    pub check: bool,
 }
 
 /// What a model may get wrong without failing to load, with what to do about it.
@@ -97,15 +108,16 @@ pub struct Warning {
     pub verify: String,
 }
 
-/// The names of the file's models, in order.
+/// The names of the file's models, in order. Models with unpinned `any Trait` fields expand
+/// across all implementations of those traits in the file (e.g. `ring[Net=GoodNet]`).
 pub fn models(file: &ast::File) -> Vec<String> {
-    file.items
-        .iter()
-        .filter_map(|item| match item {
-            ast::Item::Model(m) => Some(m.name.text.clone()),
-            _ => None,
-        })
-        .collect()
+    lower::traits::expand_models(file)
+}
+
+/// As [`models`], also resolving `use`d modules under `entry.root` so traits and
+/// implementations declared in imported modules expand automatically.
+pub fn models_in_entry(file: &ast::File, entry: Entry<'_>) -> Vec<String> {
+    lower::traits::expand_models_graph(file, entry.path, entry.root, entry.files)
 }
 
 /// Parses `source` and lowers `model` (or its only model) to a program, or gives the first
@@ -177,8 +189,19 @@ pub fn load_entry(
     constants: Constants,
 ) -> Result<Loaded, Vec<Diagnostic>> {
     let file = spock_syntax::parse(entry.source).map_err(|d| vec![d])?;
+    load_parsed(&file, entry, model, constants)
+}
+
+/// Lowers `model` from an already-parsed `file` and its `entry` metadata, avoiding repeated
+/// parsing when lowering multiple models from the same source file.
+pub fn load_parsed(
+    file: &spock_syntax::ast::File,
+    entry: Entry<'_>,
+    model: Option<&str>,
+    constants: Constants,
+) -> Result<Loaded, Vec<Diagnostic>> {
     let origin = lower::Origin { path: entry.path, root: entry.root, files: entry.files };
-    lower::lower_graph(&file, &origin, model, constants == Constants::Abstract)
+    lower::lower_graph(file, &origin, model, constants == Constants::Abstract)
 }
 
 /// As [`load_all`], and also returns what the model's `expect` setting expects of it.

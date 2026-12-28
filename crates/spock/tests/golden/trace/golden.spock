@@ -31,7 +31,7 @@ impl State {
     // The `props` model's property: a trace checks its safety part and lists its liveness
     // part as unchecked. A past or branching property is refused (`past_props`): a run can
     // refute one, and the trace check doesn't monitor them.
-    fn finishes() -> Temporal { always(|s: State| s.x <= 4) && eventually(State::done) }
+    fn finishes() -> Temporal { always(fn(s: State) { s.x <= 4 }) && eventually(State::done) }
     fn moved_from_start() -> Temporal { always(State::moved ==> once(State::started)) }
     fn can_finish() -> Temporal { possibly(State::done) }
     fn steady(self, next: State) -> Bool { next.y <= self.y + 1 }

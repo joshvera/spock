@@ -56,7 +56,7 @@
       "waiting": []
     }
   ],
-  "generated": 3,
+  "generated": 5,
   "logs": [
     {
       "name": "a",
@@ -104,7 +104,8 @@
           }
         }
       }
-    ]
+    ],
+    "states": 1
   },
   "search": "breadth_first",
   "seconds": 0.0,

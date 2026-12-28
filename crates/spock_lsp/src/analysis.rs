@@ -19,11 +19,21 @@ use crate::{
     overlay::Overlay,
 };
 
+/// Severity of a diagnostic published to the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Note,
+}
+
 /// A diagnostic attributed to a path. A diagnostic the compiler left without a path is in
 /// the file that was checked.
 #[derive(Clone, Debug)]
 pub struct FileDiagnostic {
     pub path: String,
+    pub severity: DiagnosticSeverity,
+    pub code: Option<String>,
     pub message: String,
     pub span: Span,
     pub notes: Vec<(Span, String)>,
@@ -93,16 +103,61 @@ impl Checked {
     }
 
     pub fn diagnostics(&self) -> Vec<FileDiagnostic> {
-        self.authored
+        let mut out: Vec<FileDiagnostic> = self
+            .authored
             .diagnostics
             .iter()
             .map(|diagnostic| FileDiagnostic {
                 path: diagnostic.file.clone().unwrap_or_else(|| self.path.clone()),
+                severity: DiagnosticSeverity::Error,
+                code: None,
                 message: diagnostic.message.clone(),
                 span: diagnostic.span,
                 notes: diagnostic.notes.clone(),
             })
-            .collect()
+            .collect();
+        if !out.is_empty() {
+            return out;
+        }
+        // Run fast, static-only lints (`no_search: true`) on every lowered model so editors
+        // surface `symmetry-choose`, `symmetry-undeclared`, and `symmetry-inert` live without
+        // running state-space exploration on keystrokes.
+        let opts =
+            spock_lint::LintOptions { no_search: true, ..spock_lint::LintOptions::default() };
+        let mut seen = std::collections::HashSet::new();
+        for view in &self.authored.views {
+            if view.model.is_none() {
+                continue;
+            }
+            let report = spock_lint::lint(&self.path, &self.source, &view.program, &opts);
+            for lint in report.lints {
+                let path = lint
+                    .location
+                    .as_ref()
+                    .map(|l| l.file.clone())
+                    .unwrap_or_else(|| self.path.clone());
+                let ir_span = lint.span.unwrap_or(view.program.model.span);
+                let span = Span { lo: ir_span.lo, hi: ir_span.hi };
+                let message = format!("{}\nfix: {}", lint.message, lint.fix);
+                let key = (path.clone(), span.lo, span.hi, lint.code, message.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                let severity = match lint.severity {
+                    "warning" => DiagnosticSeverity::Warning,
+                    _ => DiagnosticSeverity::Note,
+                };
+                out.push(FileDiagnostic {
+                    path,
+                    severity,
+                    code: Some(lint.code.to_owned()),
+                    message,
+                    span,
+                    notes: Vec::new(),
+                });
+            }
+        }
+        out
     }
 
     pub fn format(&self) -> Result<Option<String>, String> {
@@ -355,6 +410,9 @@ fn builtin_name(builtin: &ir::Builtin) -> &str {
         B::BitVec(_) => "fixed-width",
         // Internal: `--cover` wraps goals in it; no source writes it.
         B::Defined => "defined",
+        B::Float(_) => "float",
+        B::Rational(_) => "rational",
+        B::Text(_) => "text",
     }
 }
 
@@ -459,6 +517,9 @@ fn consider_item(item: &Item, offset: u32, found: &mut Option<Hit>) {
             if let ast::TypeDef::Alias(target) = &ty.def {
                 consider_type(target, offset, found);
             }
+            if let Some(clause) = &ty.where_clause {
+                consider_expr(clause, offset, found);
+            }
             if let ast::TypeDef::Variant(ctors) = &ty.def {
                 for ctor in ctors {
                     consider_payload(&ctor.payload, offset, found);
@@ -474,6 +535,26 @@ fn consider_item(item: &Item, offset: u32, found: &mut Option<Hit>) {
             }
             for field in &struct_.fields {
                 consider_type(&field.ty, offset, found);
+                if let Some(clause) = &field.where_clause {
+                    consider_expr(clause, offset, found);
+                }
+            }
+            if let Some(clause) = &struct_.where_clause {
+                consider_expr(clause, offset, found);
+            }
+        }
+        Item::Trait(trait_) => {
+            if contains(trait_.name.span, offset) {
+                remember(
+                    found,
+                    Hit::Name { path: name_path(&trait_.name), span: trait_.name.span },
+                );
+            }
+            for method in &trait_.items {
+                consider_type(&method.ret, offset, found);
+                for param in &method.params {
+                    consider_type(&param.ty, offset, found);
+                }
             }
         }
         Item::Model(model) => {
@@ -484,6 +565,39 @@ fn consider_item(item: &Item, offset: u32, found: &mut Option<Hit>) {
         Item::Spec(spec) => {
             for entry in &spec.entries {
                 consider_model(entry, offset, found);
+            }
+        }
+        Item::Test(test) => {
+            if let Some(base) = &test.base
+                && contains(base.span, offset)
+            {
+                remember(found, Hit::Name { path: name_path(base), span: base.span });
+            }
+            for entry in &test.entries {
+                match &entry.value {
+                    ast::TestValue::Path(path) if contains(path.span, offset) => {
+                        remember(found, Hit::Name { path: path.clone(), span: path.span });
+                    }
+                    ast::TestValue::Call { arg, .. } if contains(arg.span, offset) => {
+                        remember(found, Hit::Name { path: arg.clone(), span: arg.span });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Item::Actor(actor) => {
+            if contains(actor.name.span, offset) {
+                remember(found, Hit::Name { path: name_path(&actor.name), span: actor.name.span });
+            }
+            consider_type(&actor.state, offset, found);
+            for hook in [&actor.init, &actor.done, &actor.loop_body].into_iter().flatten() {
+                if let Some(ret) = &hook.ret {
+                    consider_type(ret, offset, found);
+                }
+                consider_block(&hook.body, offset, found);
+            }
+            for function in &actor.methods {
+                consider_fn(function, offset, found);
             }
         }
     }
@@ -543,6 +657,14 @@ fn consider_block(block: &ast::Block, offset: u32, found: &mut Option<Hit>) {
             }
             ast::Stmt::Require { cond, .. } => consider_expr(cond, offset, found),
             ast::Stmt::RequireLet { value, .. } => consider_expr(value, offset, found),
+            ast::Stmt::Send { target, msg, .. } => {
+                consider_expr(target, offset, found);
+                consider_expr(msg, offset, found);
+            }
+            ast::Stmt::SendAll { targets, msg, .. } => {
+                consider_expr(targets, offset, found);
+                consider_expr(msg, offset, found);
+            }
         }
     }
     consider_expr(&block.tail, offset, found);
@@ -559,12 +681,24 @@ fn consider_type(ty: &ast::TypeExpr, offset: u32, found: &mut Option<Hit>) {
             }
             args.iter().for_each(|arg| consider_type(arg, offset, found));
         }
+        ast::TypeExprKind::AnyTrait(path, args) => {
+            if contains(path.span, offset) {
+                remember(found, Hit::Type { path: path.clone(), span: path.span });
+            }
+            args.iter().for_each(|arg| consider_type(arg, offset, found));
+        }
         ast::TypeExprKind::Tuple(items) => {
             items.iter().for_each(|item| consider_type(item, offset, found))
         }
         ast::TypeExprKind::Range { lo, hi, .. } => {
             consider_expr(lo, offset, found);
             consider_expr(hi, offset, found);
+        }
+        ast::TypeExprKind::Fn { params, ret } => {
+            for p in params {
+                consider_type(p, offset, found);
+            }
+            consider_type(ret, offset, found);
         }
     }
 }
@@ -606,10 +740,11 @@ fn consider_expr(expr: &Expr, offset: u32, found: &mut Option<Hit>) {
         ast::ExprKind::Tuple(items) | ast::ExprKind::Set(items) | ast::ExprKind::Seq(items) => {
             items.iter().for_each(|item| consider_expr(item, offset, found));
         }
-        ast::ExprKind::Struct { path, fields, base } => {
+        ast::ExprKind::Struct { path, type_args, fields, base } => {
             if contains(path.span, offset) {
                 remember(found, Hit::Name { path: path.clone(), span: path.span });
             }
+            type_args.iter().for_each(|arg| consider_type(arg, offset, found));
             for (_, value) in fields {
                 if let Some(value) = value {
                     consider_expr(value, offset, found);
@@ -618,6 +753,12 @@ fn consider_expr(expr: &Expr, offset: u32, found: &mut Option<Hit>) {
             if let Some(base) = base {
                 consider_expr(base, offset, found);
             }
+        }
+        ast::ExprKind::GenericPath { path, type_args, .. } => {
+            if contains(path.span, offset) {
+                remember(found, Hit::Name { path: path.clone(), span: path.span });
+            }
+            type_args.iter().for_each(|arg| consider_type(arg, offset, found));
         }
         ast::ExprKind::If { cond, then, otherwise } => {
             consider_expr(cond, offset, found);
@@ -629,6 +770,9 @@ fn consider_expr(expr: &Expr, offset: u32, found: &mut Option<Hit>) {
         ast::ExprKind::Match { scrutinee, arms } => {
             consider_expr(scrutinee, offset, found);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    consider_expr(guard, offset, found);
+                }
                 consider_expr(&arm.body, offset, found);
             }
         }
@@ -670,12 +814,18 @@ fn consider_expr(expr: &Expr, offset: u32, found: &mut Option<Hit>) {
             consider_expr(set, offset, found);
             consider_block(outcome, offset, found);
         }
-        ast::ExprKind::Closure { params, body } => {
+        ast::ExprKind::Closure { params, ret, body, .. } => {
             for param in params {
-                consider_type(&param.ty, offset, found);
+                if let Some(ty) = &param.ty {
+                    consider_type(ty, offset, found);
+                }
+            }
+            if let Some(r) = ret {
+                consider_type(r, offset, found);
             }
             consider_expr(body, offset, found);
         }
+        ast::ExprKind::Try(inner) => consider_expr(inner, offset, found),
         _ => {}
     }
 }
@@ -750,6 +900,10 @@ fn block_calls(block: &ast::Block, span: Span) -> bool {
         ast::Stmt::Let { value, .. }
         | ast::Stmt::Require { cond: value, .. }
         | ast::Stmt::RequireLet { value, .. } => expr_calls(value, span),
+        ast::Stmt::Send { target, msg, .. } => expr_calls(target, span) || expr_calls(msg, span),
+        ast::Stmt::SendAll { targets, msg, .. } => {
+            expr_calls(targets, span) || expr_calls(msg, span)
+        }
     }) || expr_calls(&block.tail, span)
 }
 
@@ -781,6 +935,12 @@ fn declaration_text(file: &ast::File, name: &str) -> Option<String> {
             Item::Struct(struct_) if struct_.name.text == name => {
                 return Some("Struct.".to_owned());
             }
+            Item::Actor(actor) if actor.name.text == name => {
+                return Some("Actor.".to_owned());
+            }
+            Item::Trait(trait_) if trait_.name.text == name => {
+                return Some("Trait.".to_owned());
+            }
             Item::Type(ty) if ty.name.text == name => {
                 let kind = match &ty.def {
                     ast::TypeDef::Atoms => "Abstract type. A model gives its atoms.",
@@ -806,6 +966,9 @@ fn declaration_text(file: &ast::File, name: &str) -> Option<String> {
             }
             Item::Model(model) if model.name.text == name => return Some("Model.".to_owned()),
             Item::Spec(spec) if spec.name.text == name => return Some("Spec.".to_owned()),
+            Item::Test(test) if test.name.text == name => {
+                return Some("Simulation / model-driven test.".to_owned());
+            }
             _ => {}
         }
     }
@@ -825,11 +988,14 @@ fn declaration_span(file: &ast::File, name: &str) -> Option<Span> {
     for item in &file.items {
         match item {
             Item::Struct(s) if s.name.text == name => return Some(s.name.span),
+            Item::Actor(a) if a.name.text == name => return Some(a.name.span),
+            Item::Trait(t) if t.name.text == name => return Some(t.name.span),
             Item::Type(t) if t.name.text == name => return Some(t.name.span),
             Item::Const(c) if c.name.text == name => return Some(c.name.span),
             Item::Fn(f) if f.name.text == name => return Some(f.name.span),
             Item::Model(m) if m.name.text == name => return Some(m.name.span),
             Item::Spec(s) if s.name.text == name => return Some(s.name.span),
+            Item::Test(t) if t.name.text == name => return Some(t.name.span),
             Item::Impl(impl_) => {
                 for function in &impl_.items {
                     if function.name.text == name {
@@ -909,8 +1075,33 @@ fn symbol_of(item: &Item) -> Option<Symbol> {
                 })
                 .collect(),
         },
+        Item::Trait(trait_) => Symbol {
+            name: trait_.name.text.clone(),
+            detail: Some("trait".to_owned()),
+            kind: SymbolKind::Type,
+            span: trait_.span,
+            selection: trait_.name.span,
+            children: trait_
+                .items
+                .iter()
+                .map(|m| Symbol {
+                    name: m.name.text.clone(),
+                    detail: Some(match m.kind {
+                        ast::FnKind::Fn => "fn".to_owned(),
+                        ast::FnKind::Action => "action".to_owned(),
+                    }),
+                    kind: SymbolKind::Function,
+                    span: m.span,
+                    selection: m.name.span,
+                    children: Vec::new(),
+                })
+                .collect(),
+        },
         Item::Impl(impl_) => Symbol {
-            name: impl_.ty.text.clone(),
+            name: match &impl_.trait_path {
+                Some(tr) => format!("{} for {}", tr.text(), impl_.ty.text),
+                None => impl_.ty.text.clone(),
+            },
             detail: Some("impl".to_owned()),
             kind: SymbolKind::Namespace,
             span: impl_.span,
@@ -933,6 +1124,22 @@ fn symbol_of(item: &Item) -> Option<Symbol> {
             span: spec.span,
             selection: spec.name.span,
             children: Vec::new(),
+        },
+        Item::Test(test) => Symbol {
+            name: test.name.text.clone(),
+            detail: Some("test".to_owned()),
+            kind: SymbolKind::Function,
+            span: test.span,
+            selection: test.name.span,
+            children: Vec::new(),
+        },
+        Item::Actor(actor) => Symbol {
+            name: actor.name.text.clone(),
+            detail: Some("actor".to_owned()),
+            kind: SymbolKind::Struct,
+            span: actor.span,
+            selection: actor.name.span,
+            children: actor.methods.iter().filter_map(fn_symbol).collect(),
         },
     })
 }
@@ -1142,3 +1349,241 @@ fn body_locals<'a>(program: &'a Program, body: &BodyRef) -> Option<&'a [ir::Loca
 
 // Redirect the earlier searches through the real walker. The placeholders stay so the
 // match in `resolve` reads in order; they delegate.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RICH_SPEC: &str = r#"
+type Node;
+const CAP: Nat;
+type Msg = | Ping(Int) | Done
+
+fn helper(xs: Set<Int>, seq: Seq<Int>, tbl: Map<Node, Int>, k: Node) -> Int {
+    let f = { x for x in xs if x > 0 };
+    let b = all x in f { x >= 1 } && exists y in seq.elements() { y == 0 };
+    let v = match Ping(1) {
+        Ping(n) => n,
+        Done => 0,
+    };
+    let base = if tbl.contains_key(k) { tbl[k] } else { 0 };
+    let _ = seq.len() + seq.head() + seq.tail().len() + seq.slice(0, 1).len();
+    let _ = f.subsets().flatten().min() + f.max() + f.is_empty().then_or_zero();
+    let _ = maps({0}, {1});
+    if b { v + base } else { 0 }
+}
+
+struct State {
+    active: Set<Node>,
+    log: Seq<Int>,
+    vals: Map<Node, Int>,
+    flag: Bool,
+    w: u8,
+    #ghost: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            active: {},
+            log: [0],
+            vals: { n -> 0 for n: Node },
+            flag: false,
+            w: 0u8,
+            #ghost: 0,
+        }
+    }
+
+    action step(self, n: Node) -> State {
+        require !(n in self.active);
+        let next_log = self.log.push(1);
+        let next_vals = self.vals.update(n, self.w.to_int());
+        let next_w = self.w.wrapping_add(1u8);
+        let chosen = choose k in self.vals.keys() { k == n };
+        Self {
+            ..self,
+            active: self.active | {chosen},
+            log: next_log,
+            vals: next_vals,
+            w: next_w,
+            #ghost: self.#ghost + 1,
+        }
+    }
+
+    action drop_one(self) -> State {
+        require !self.active.is_empty();
+        let n = one_of(self.active);
+        Self { ..self, active: self.active - {n}, vals: self.vals.remove(n) }
+    }
+
+    action next(self) -> State {
+        any {
+            any n: Node { self.step(n) },
+            self.drop_one(),
+        }
+    }
+
+    fn inv(self) -> Bool {
+        let _ = enabled(self.drop_one());
+        self.log.len() >= 1 && self.#ghost >= 0
+    }
+
+    fn live() -> Temporal {
+        always(State::inv) && eventually(State::inv)
+    }
+}
+
+model m {
+    type Node = {a, b};
+    const CAP = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [State::inv];
+    properties = [State::live];
+    fairness = [weakly_fair(State::drop_one)];
+    deadlock = false;
+}
+"#;
+
+    #[test]
+    fn refinements_resolve_names_without_repeating_field_annotations() {
+        let source = "
+const LIMIT: Int = 10;
+type Small = Int where self < LIMIT;
+struct State { x: Small where x < LIMIT } where self.x < LIMIT
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { self }
+}
+model m { init = State::init; next = State::next; }
+";
+        let checked = Checked::new("state.spock", source, &HashMap::new());
+        assert!(checked.inlays().is_empty(), "{:?}", checked.inlays());
+        let mut uses = source.match_indices("LIMIT");
+        let (declaration, _) = uses.next().unwrap();
+        for (offset, _) in uses {
+            let defs = checked.definitions_at(offset as u32);
+            assert_eq!(defs.len(), 1, "offset {offset}");
+            assert!(contains(defs[0].span, declaration as u32), "{defs:?}");
+            assert!(checked.hover_at(offset as u32).is_some());
+        }
+    }
+
+    #[test]
+    fn analysis_covers_symbols_inlays_hover_definitions_lints_and_errors() {
+        // Fix valid helper without nonexistent `.then_or_zero()` so the spec lowers cleanly.
+        let src = RICH_SPEC.replace(" + f.is_empty().then_or_zero()", "");
+        let buffers = HashMap::new();
+        let checked = Checked::new("rich.spock", &src, &buffers);
+
+        // Lowered cleanly, with static lint diagnostics (symmetry-undeclared on Node)
+        let diags = checked.diagnostics();
+        assert!(
+            diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+            "unexpected errors: {diags:#?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.code.as_deref() == Some("symmetry-undeclared")),
+            "expected static lint diagnostic, got: {diags:#?}"
+        );
+
+        // Outline symbols & inlays
+        let syms = checked.symbols();
+        assert!(syms.iter().any(|s| s.name == "State" && s.kind == SymbolKind::Struct));
+        assert!(syms.iter().any(|s| s.name == "Msg" && s.kind == SymbolKind::Enum));
+        assert!(syms.iter().any(|s| s.name == "CAP" && s.kind == SymbolKind::Constant));
+        assert!(syms.iter().any(|s| s.name == "helper" && s.kind == SymbolKind::Function));
+        let inlays = checked.inlays();
+        assert!(!inlays.is_empty());
+
+        // Format returns either unchanged or formatted without error
+        assert!(checked.format().is_ok());
+
+        // Sweep hover_at and definitions_at across key tokens & byte offsets to exercise all AST/IR walkers
+        let mut hover_hits = 0usize;
+        let mut def_hits = 0usize;
+        for needle in [
+            "Node",
+            "CAP",
+            "Ping",
+            "Set<Int>",
+            "Seq<Int>",
+            "Map<Node, Int>",
+            "Bool",
+            "u8",
+            "Temporal",
+            "helper",
+            "contains_key",
+            "subsets",
+            "flatten",
+            "wrapping_add",
+            "to_int",
+            "push",
+            "update",
+            "remove",
+            "keys",
+            "elements",
+            "maps(",
+            "one_of",
+            "enabled",
+            "always",
+            "eventually",
+            "weakly_fair",
+            "State::init",
+            "self.step",
+            "self.drop_one",
+            "next_log",
+            "chosen",
+        ] {
+            if let Some(pos) = src.find(needle) {
+                let offset = pos as u32 + 1;
+                if checked.hover_at(offset).is_some() {
+                    hover_hits += 1;
+                }
+                if !checked.definitions_at(offset).is_empty() {
+                    def_hits += 1;
+                }
+            }
+        }
+        // Dense scan every 16 bytes across the entire file to exercise deep AST/IR traversal
+        for offset in (0..src.len() as u32).step_by(16) {
+            let _ = checked.hover_at(offset);
+            let _ = checked.definitions_at(offset);
+        }
+        assert!(hover_hits >= 15, "expected many hover hits, got {hover_hits}");
+        assert!(def_hits >= 5, "expected multiple goto-def hits, got {def_hits}");
+
+        // Syntax error & type error buffers
+        let syntax_bad = Checked::new("bad.spock", "struct Broken { x: ", &buffers);
+        assert!(syntax_bad.diagnostics().iter().any(|d| d.severity == DiagnosticSeverity::Error));
+        assert!(syntax_bad.format().is_err());
+        assert!(syntax_bad.symbols().is_empty());
+
+        // Actor + use statement hover/def/symbols
+        let actor_src = r#"
+use foo::bar;
+struct W { n: 0..=2 }
+actor Worker(W) {
+    init() { W { n: 0 } }
+    done(self) { self.n == 2 }
+    action tick(self) {
+        send(self, Tick);
+        W { n: self.n }
+    }
+    loop(self) {
+        receive {
+            Tick => W { n: self.n },
+        }
+    }
+}
+"#;
+        let actor_checked = Checked::new("actor.spock", actor_src, &buffers);
+        let syms = actor_checked.symbols();
+        assert!(!syms.is_empty(), "expected parsed symbols for actor_src");
+        if let Some(pos) = actor_src.find("foo::bar") {
+            let off = pos as u32 + 1;
+            assert!(actor_checked.hover_at(off).is_some());
+            assert!(!actor_checked.definitions_at(off).is_empty());
+        }
+    }
+}

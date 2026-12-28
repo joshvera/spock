@@ -16,12 +16,12 @@ impl State {
     // The same under a binder: x != 2 for One.
     fn binder() -> Temporal {
         all k: K {
-            always(|s: State| s.x != (if k == One { 2 } else { 5 }))
-                && eventually(|s: State| s.x == 1)
+            always(fn(s: State) { s.x != (if k == One { 2 } else { 5 }) })
+                && eventually(fn(s: State) { s.x == 1 })
         }
     }
     fn past_only() -> Temporal { always(State::moved ==> once(State::started)) }
-    fn starts_at_one() -> Temporal { |s: State| s.x == 1 }
+    fn starts_at_one() -> Temporal { fn(s: State) { s.x == 1 } }
     fn low(self) -> Bool { self.x < 2 }
     fn slowly(self, next: State) -> Bool { next.x < 2 }
     fn live() -> Temporal { eventually(State::done) }

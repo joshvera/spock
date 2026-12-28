@@ -15,6 +15,13 @@ use crate::ast::ModulePath;
 pub trait Files {
     fn read(&self, path: &str) -> Result<String, String>;
 
+    /// Probe a module with an embedded fallback after resolving its identity.
+    /// In-memory readers can identify every path, even when the source is absent.
+    /// Readers whose identity already establishes existence propagate read errors.
+    fn read_optional(&self, path: &str) -> Result<Option<String>, String> {
+        Ok(self.read(path).ok())
+    }
+
     /// What makes the file at `path` one file among others: two paths with one identity are
     /// read once, and a `use` that reaches the identity of a file it is already in closes a
     /// cycle. The default is lexical, for logical in-memory readers without aliases, and
@@ -35,6 +42,10 @@ pub struct Disk;
 const NO_DISK: &str = "the wasm build checks only the file it is given";
 
 impl Files for Disk {
+    fn read_optional(&self, path: &str) -> Result<Option<String>, String> {
+        self.read(path).map(Some)
+    }
+
     fn read(&self, path: &str) -> Result<String, String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -182,7 +193,7 @@ impl FileIdentity {
 /// The directory a root is inferred to be when an entry lies in it, or under it.
 const SPEC_DIR: &str = "spec";
 
-/// The directory every `use` of one source graph names its module from (RFD0020): `use lib/a;`
+/// The directory every `use` of one source graph names its module from (RFD0020): `use lib::a;`
 /// reads `lib/a.spock` under it, whichever file the `use` is in. A check fixes it once, from its
 /// entry file or an explicit `--root`, and never recomputes it for a used file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,14 +265,14 @@ impl SourceRoot {
         path.to_string_lossy().into_owned()
     }
 
-    /// The module path `file` has under this root, as `use` would write it (`lib/a`), if it
+    /// The module path `file` has under this root, as `use` would write it (`lib::a`), if it
     /// lies under the root lexically. Diagnostics name the entry so in a cycle.
     pub fn module_of(&self, file: &str) -> Option<String> {
         let file = lexically_normal(Path::new(file));
         let under = file.strip_prefix(&self.dir).ok()?;
         let stem = under.with_extension("");
         let names: Option<Vec<&str>> = stem.components().map(normal_name).collect();
-        names.filter(|names| !names.is_empty()).map(|names| names.join("/"))
+        names.filter(|names| !names.is_empty()).map(|names| names.join("::"))
     }
 }
 
@@ -346,14 +357,17 @@ mod tests {
     #[test]
     fn a_module_file_is_under_the_root_whichever_file_uses_it() {
         let module =
-            crate::parse("use lib/a;").ok().and_then(|file| match file.items.into_iter().next() {
+            crate::parse("use lib::a;").ok().and_then(|file| match file.items.into_iter().next() {
                 Some(crate::ast::Item::Use(u)) => Some(u.module),
                 _ => None,
             });
-        let Some(module) = module else { panic!("`use lib/a;` parses") };
+        let Some(module) = module else { panic!("`use lib::a;` parses") };
         assert_eq!(SourceRoot::new("spec/").module_file(&module), "spec/lib/a.spock");
         assert_eq!(SourceRoot::new("./").module_file(&module), "lib/a.spock");
-        assert_eq!(SourceRoot::new("spec").module_of("spec/lib/a.spock").as_deref(), Some("lib/a"));
+        assert_eq!(
+            SourceRoot::new("spec").module_of("spec/lib/a.spock").as_deref(),
+            Some("lib::a")
+        );
         assert_eq!(SourceRoot::new("spec").module_of("other/a.spock"), None);
     }
 

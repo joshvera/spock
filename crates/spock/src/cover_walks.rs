@@ -268,8 +268,8 @@ pub fn run(
     if emitted == 0 {
         // Nothing was walked (the initial states failed, or the goals' program did): each
         // walk alone reports that, with no coverage.
-        for i in 0..walks.walks.len() {
-            print(&report, None, walk_json(program, &walks.walks[i], &Walked::default()));
+        for walk in &walks.walks {
+            print(&report, None, walk_json(program, walk, &Walked::default()));
         }
     } else if emitted < walks.walks.len() {
         // A walk stopped the run (a panic): the walks after it weren't taken.

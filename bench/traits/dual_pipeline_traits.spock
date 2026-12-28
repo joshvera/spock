@@ -1,0 +1,127 @@
+// Dual independent trait-backed staging pipelines with a coordinator barrier.
+// Each `any Pipeline` advances privately through `STAGES` steps before publishing to the
+// coordinator (`left_done` / `right_done`). Every field is live (COI cannot eliminate any field),
+// while BFS Ample-Set POR (`--por`) exploits SROA-flattened disjoint `left` / `right` subfields
+// via disabled-dependent Peled C1 + C3-BFS to collapse the O(STAGES^2) interleaving product to
+// O(STAGES).
+
+const STAGES: Int;
+
+trait Pipeline {
+    action init() -> Self;
+    action advance(self) -> Self;
+    action reset(self) -> Self;
+    fn is_ready(&self) -> Bool;
+    spec fn stage(&self) -> Int;
+}
+
+struct StagedPipeline {
+    step: 0..=STAGES,
+}
+
+impl Pipeline for StagedPipeline {
+    action init() -> Self {
+        StagedPipeline { step: 0 }
+    }
+
+    action advance(self) -> Self {
+        require self.step < STAGES;
+        Self { step: self.step + 1 }
+    }
+
+    action reset(self) -> Self {
+        Self { step: 0 }
+    }
+
+    fn is_ready(&self) -> Bool {
+        self.step == STAGES
+    }
+
+    spec fn stage(&self) -> Int {
+        self.step
+    }
+}
+
+struct State {
+    left: any Pipeline,
+    right: any Pipeline,
+    left_done: Bool,
+    right_done: Bool,
+    rounds: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        let left = Pipeline::init();
+        let right = Pipeline::init();
+        State { left, right, left_done: false, right_done: false, rounds: 0 }
+    }
+
+    action left_step(self) -> State {
+        let left = self.left.advance();
+        Self { ..self, left }
+    }
+
+    action left_publish(self) -> State {
+        require self.left.is_ready();
+        let left = self.left.reset();
+        Self { ..self, left, left_done: true }
+    }
+
+    action right_step(self) -> State {
+        let right = self.right.advance();
+        Self { ..self, right }
+    }
+
+    action right_publish(self) -> State {
+        require self.right.is_ready();
+        let right = self.right.reset();
+        Self { ..self, right, right_done: true }
+    }
+
+    action sync_round(self) -> State {
+        require self.left_done && self.right_done && self.rounds < 2;
+        Self { ..self, left_done: false, right_done: false, rounds: self.rounds + 1 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.left_step(),
+            self.left_publish(),
+            self.right_step(),
+            self.right_publish(),
+            self.sync_round(),
+        }
+    }
+
+    fn rounds_bounded(self) -> Bool {
+        self.rounds <= 2
+    }
+}
+
+model dual_8 {
+    const STAGES = 8;
+    type Pipeline = StagedPipeline;
+    init = State::init;
+    next = State::next;
+    invariants = [State::rounds_bounded];
+    deadlock = false;
+}
+
+model dual_20 {
+    const STAGES = 20;
+    type Pipeline = StagedPipeline;
+    init = State::init;
+    next = State::next;
+    invariants = [State::rounds_bounded];
+    deadlock = false;
+}
+
+model dual_50 {
+    const STAGES = 50;
+    type Pipeline = StagedPipeline;
+    init = State::init;
+    next = State::next;
+    invariants = [State::rounds_bounded];
+    deadlock = false;
+}

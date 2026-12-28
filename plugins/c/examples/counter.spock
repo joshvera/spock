@@ -1,0 +1,51 @@
+struct State {
+    count: 0..=4,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0 }
+    }
+
+    action inc(self) -> State {
+        require self.count < 4;
+        Self { count: self.count + 1 }
+    }
+
+    action dec(self) -> State {
+        require self.count > 0;
+        Self { count: self.count - 1 }
+    }
+
+    action next(self) -> State {
+        any { self.inc(), self.dec() }
+    }
+
+    fn in_bounds(self) -> Bool {
+        self.count >= 0 && self.count <= 4
+    }
+}
+
+model bounded {
+    init = State::init;
+    next = State::next;
+    invariants = [State::in_bounds];
+    deadlock = false;
+}
+
+test c_wasi_counter {
+    model = bounded;
+    mode = dst;
+    runtime = wasm;
+    entry = "build/dst_counter.wasm";
+    seeds = 10;
+    steps = 20;
+    coverage = strict;
+    expect = ok;
+}
+
+test c_wasi_counter_bug {
+    ..c_wasi_counter;
+    args = ["--buggy"];
+    expect = diverges;
+}

@@ -95,18 +95,18 @@ impl<'a> Parser<'a> {
 
     fn parse_string(&mut self) -> Result<Sexp, String> {
         self.pos += 1;
-        let mut out = String::new();
+        let mut bytes = Vec::new();
         while self.pos < self.src.len() {
             if self.src[self.pos] == b'"' {
                 if self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'"' {
-                    out.push('"');
+                    bytes.push(b'"');
                     self.pos += 2;
                 } else {
                     self.pos += 1;
-                    return Ok(Sexp::Atom(out));
+                    return Ok(Sexp::Atom(String::from_utf8_lossy(&bytes).into_owned()));
                 }
             } else {
-                out.push(self.src[self.pos] as char);
+                bytes.push(self.src[self.pos]);
                 self.pos += 1;
             }
         }

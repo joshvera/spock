@@ -1,0 +1,134 @@
+// tlaplus/Examples, ewd998/EWD998ChanID.cfg. Number nodes by nat2node,
+// starting at the initiator. Init makes all nodes inactive and puts just
+// the black token at N - 2. No payload can ever be sent or received, so
+// active, counter and the token sum stay at their initial values. Keep
+// the vector clocks but hide them from the state key as in View.
+
+const N: Int = 5;
+
+type Node = 0..N;
+
+type Clock = Map<Node, Int>;
+
+use ewd998_chan as channel {
+    const N = N;
+}
+
+type Color = channel::Color;
+
+type Msg = channel::Msg;
+
+struct State {
+    pos: Node,
+    token: Color,
+    color: Map<Node, Color>,
+    clock: Map<Node, Clock>,
+    sent: Clock,
+    passes: Int,
+}
+
+impl State {
+    action init() -> State {
+        let clock = {n -> {m -> if m == 0 && n == 0 { 1 } else { 0 } for m: Node} for n: Node};
+        State {
+            pos: N - 2,
+            token: Color::Black,
+            color: {n -> Color::Black for n: Node},
+            clock,
+            sent: clock[N - 2],
+            passes: 0,
+        }
+    }
+
+    action system(self, n: Node) -> State {
+        require self.pos == n;
+        require n != 0 || self.token == Color::Black || self.color[n] == Color::Black;
+        let local = self.clock[n];
+        let merged = {
+            m -> if m == n {
+                local[m] + 1
+            } else if self.sent[m] > local[m] {
+                self.sent[m]
+            } else {
+                local[m]
+            } for m: Node
+        };
+        Self {
+            pos: if n == 0 { N - 1 } else { n - 1 },
+            token:
+                if n == 0 {
+                    Color::White
+                } else if self.color[n] == Color::Black {
+                    Color::Black
+                } else {
+                    self.token
+                },
+            color: self.color.update(n, Color::White),
+            clock: self.clock.update(n, merged),
+            sent: merged,
+            passes: self.passes + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any n: Node {
+            self.system(n)
+        }
+    }
+
+    fn as_channel(self) -> channel::State {
+        let msg = Msg::Tok { q: 0, color: self.token };
+        channel::State {
+            active: {n -> false for n: Node},
+            color: self.color,
+            counter: {n -> 0 for n: Node},
+            inbox: {n -> if n == self.pos { [msg] } else { [] } for n: Node},
+        }
+    }
+
+    fn view(self) -> (channel::State, Int) {
+        (self.as_channel(), self.passes)
+    }
+
+    fn constraint(self) -> Bool {
+        self.as_channel().state_constraint()
+    }
+
+    fn safe(self) -> Bool {
+        self.as_channel().as_ewd998().termination_detection()
+    }
+
+    fn max_three_rounds(self) -> Bool {
+        self.passes <= 3 * N
+    }
+
+    fn live() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                s.as_channel().as_ewd998().termination()
+            },
+            fn(s: State) {
+                s.as_channel().as_ewd998().termination_detected()
+            }
+        )
+    }
+}
+
+model five {
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::safe,
+        State::max_three_rounds,
+    ];
+    constraints = [State::constraint];
+    fairness = [
+        all n: Node {
+            weakly_fair(fn(s: State) { s.system(n) })
+        },
+    ];
+    properties = [State::live];
+    refines = [channel::main via State::as_channel];
+    view = State::view;
+    deadlock = false;
+}
