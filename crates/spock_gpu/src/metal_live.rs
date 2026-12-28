@@ -1113,6 +1113,7 @@ pub(crate) fn run_metal_liveness(
         // retired and cross-partition edges are never scanned again.
         let t_s = Instant::now();
         let mut n_act_edges: usize = if edge_count > 0 {
+            restore_full_edge_list(&mut act_edges_a, &mut act_edges_b, e_bytes)?;
             unsafe {
                 *(scc_ctrl_buf.contents() as *mut u32).add(3) = 0;
             }
@@ -1475,4 +1476,33 @@ pub(crate) fn run_metal_liveness(
         PackedOutcome::Ok { distinct: seen_count as u64, generated, depth },
         make_stats(depth, rehashes, table_cap, states_cap),
     ))
+}
+
+// Each part starts from the entire recorded graph. An odd number of compaction
+// swaps in the previous part may have left the smaller scratch list in front.
+fn restore_full_edge_list(
+    current: &mut Buffer,
+    scratch: &mut Option<Buffer>,
+    bytes: usize,
+) -> Result<(), String> {
+    if current.length() < bytes as u64 {
+        let full = scratch
+            .as_mut()
+            .filter(|buf| buf.length() >= bytes as u64)
+            .ok_or("no full-size Metal liveness edge list")?;
+        mem::swap(current, full);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_property_starts_with_the_full_edge_list_after_compaction() {
+    let device = Device::system_default().expect("Metal device");
+    let mut current = try_alloc_uninit(&device, 256).unwrap();
+    let mut scratch = Some(try_alloc_uninit(&device, 65_536).unwrap());
+    restore_full_edge_list(&mut current, &mut scratch, 65_536).unwrap();
+    assert!(current.length() >= 65_536);
+    assert!(scratch.as_ref().unwrap().length() < 65_536);
+    restore_full_edge_list(&mut current, &mut scratch, 65_536).unwrap();
+    assert!(current.length() >= 65_536);
 }
