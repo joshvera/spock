@@ -3366,7 +3366,14 @@ impl<'a> Emitter<'a> {
             }
             let t_v = self.emit_view(vars_expr, &prime_scope).replace("self.", "_t.");
             let cmp = if non_stutter { "!=" } else { "==" };
-            format!("({t_v}) {cmp} ({s_v})")
+            // Tuple projections are already grouped. Another pair of parentheses
+            // can acquire a trailing comma when formatted across lines, turning
+            // one operand into a singleton containing the projected tuple.
+            if matches!(&vars_expr.kind, ExprKind::TupleLit(items) if items.len() > 1) {
+                format!("{t_v} {cmp} {s_v}")
+            } else {
+                format!("({t_v}) {cmp} ({s_v})")
+            }
         };
 
         let is_main_action = if let ExprKind::Ident(n) = &action.kind {
