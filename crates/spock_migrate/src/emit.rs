@@ -5470,7 +5470,7 @@ impl<'a> Emitter<'a> {
                 if let Some(ref ov) = self.env.nat_override {
                     self.set_expr_for_type(ov)
                 } else {
-                    "/* TODO(migrate): Nat */ 0..=10".into()
+                    self.unresolved_expr("enumerating Nat requires a finite override".into())
                 }
             }
             ExprKind::PrevFuncVal => {
@@ -6373,19 +6373,6 @@ impl<'a> Emitter<'a> {
                 }
             }
             ExprKind::FieldAccess(base, field) => {
-                // `TLCGet("config").mode` / `.worker` / `.depth` (e.g. MCDieHardest).
-                if let ExprKind::Apply { callee, args } = &base.kind
-                    && let ExprKind::Ident(fn_n) = &callee.kind
-                    && fn_n == "TLCGet"
-                    && args.len() == 1
-                    && matches!(&args[0].kind, ExprKind::Str(s) if s == "config")
-                {
-                    return match field.as_str() {
-                        "mode" => "\"bfs\"".into(),
-                        "worker" => "1".into(),
-                        _ => "0".into(),
-                    };
-                }
                 // Check destructured tagged-enum fields first!
                 if let ExprKind::Ident(n) = &base.kind
                     && let Some(fmap) = scope.destructured_fields.get(n)
@@ -8694,23 +8681,24 @@ impl<'a> Emitter<'a> {
                         "{{ let {af} = {f}; {{ {v} -> (choose {k1} in {af}.keys() {{ {af}[{k1}] == {v} }}) for {v} in {{ {af}[{k2}] for {k2} in {af}.keys() }} }} }}"
                     );
                 }
-                "IsStrictlyTotallyOrderedUnder" if args.len() == 2 => {
-                    return "true".into();
-                }
-                "JsonSerialize" | "TLCSet" if args.len() == 2 => {
-                    return "true".into();
-                }
-                "TLCGet" if args.len() == 1 => {
-                    return "0".into();
+                // A fixed placeholder can hide a violation. In particular,
+                // two RandomElement calls draw independently. A deterministic
+                // choice would force equality between the two draws.
+                "RandomElement"
+                | "TLCSet"
+                | "TLCGet"
+                | "JsonSerialize"
+                | "PrettyPrint"
+                | "IsStrictlyTotallyOrderedUnder"
+                    if !self.defs.contains_key(fname.as_str()) =>
+                {
+                    return self.unresolved_expr(format!("no exact translation for {fname}"));
                 }
                 "PrintT" if args.len() == 1 => {
                     return "true".into();
                 }
                 "Print" if args.len() == 2 => {
                     return self.emit_expr(&args[1], scope, None);
-                }
-                "PrettyPrint" if args.len() == 1 => {
-                    return "\"\"".into();
                 }
                 "IsDyadicRational"
                     if args.len() == 1 && !self.defs.contains_key("IsDyadicRational") =>
@@ -8873,11 +8861,6 @@ impl<'a> Emitter<'a> {
                     }
                     let s = self.emit_expr(&args[0], scope, None);
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
-                }
-                "RandomElement" if args.len() == 1 => {
-                    let s = self.emit_expr(&args[0], scope, None);
-                    let bv = fresh_local_name("_rnd", scope);
-                    return format!("(choose {bv} in {s} {{ true }})");
                 }
                 "Max" if args.len() == 1 => {
                     let s = self.emit_expr(&args[0], scope, None);
