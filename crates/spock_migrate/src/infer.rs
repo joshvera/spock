@@ -198,6 +198,9 @@ pub struct TypeEnv {
     /// Named TLA+ set definitions that correspond to a Spock type (e.g. `Node` -> `Ty::Alias("Node")`,
     /// `Color` -> `Ty::Enum("Color")`, `Message` -> `Ty::TaggedEnum("Message")`).
     pub set_def_types: HashMap<String, Ty>,
+    /// The strings each string-set definition holds, as written. Its enum is a type, which other
+    /// uses widen, so the set's value can't be read back from the enum.
+    pub set_members: HashMap<String, Vec<String>>,
     pub enums: BTreeMap<String, EnumDef>,
     /// Enums created from `.cfg` CONSTANT domains (e.g. `Node <- N1 == {"a", "b", "c"}`) that
     /// must NOT be expanded in-place when an unrelated inline string set coincidentally shares
@@ -1306,6 +1309,7 @@ pub(crate) fn infer_with_strings(
     // (e.g. `EXCEPT !.op = "Free"` in MCInnerSequential, `[type |-> "genesis", ...]` in NanoBlockchain)
     // is registered as a variant of that enum!
     expand_enum_variants_from_struct_uses(module, &mut env);
+    restore_widened_sets(&mut env);
 
     // 10c. Detect structurally-polymorphic non-recursive pure operators called with distinct
     // `Ty::Struct` argument types across call sites (e.g. `hasMatchLink`, `pureChannel` in SDP).
@@ -1530,6 +1534,7 @@ fn classify_constants(
                     })
                     .collect();
                 let ename = to_pascal(&a.name);
+                env.set_members.insert(a.name.clone(), strs.clone());
                 let variants: Vec<(String, String)> = strs
                     .into_iter()
                     .map(|s| {
@@ -1628,6 +1633,8 @@ fn classify_constants(
                     }
                     if let Some(strs) = extract_string_set(&def.body, defs_by_name) {
                         let ename = to_pascal(&a.name);
+                        env.set_members.insert(a.name.clone(), strs.clone());
+                        env.set_members.insert(target.clone(), strs.clone());
                         let variants: Vec<(String, String)> = strs
                             .into_iter()
                             .map(|s| {
@@ -2433,7 +2440,9 @@ fn discover_named_types(
         for &i in &group {
             let dset: BTreeSet<&str> = string_set_defs[i].1.iter().map(String::as_str).collect();
             if dset == full_set {
-                env.set_def_types.insert(string_set_defs[i].0.clone(), Ty::Enum(ename.clone()));
+                let (name, members) = string_set_defs[i].clone();
+                env.set_members.insert(name.clone(), members);
+                env.set_def_types.insert(name, Ty::Enum(ename.clone()));
             }
         }
     }
@@ -7063,12 +7072,10 @@ fn expand_enum_variants_from_struct_uses(module: &TlaModule, env: &mut TypeEnv) 
     for a in &module.assumes {
         walk(&a.expr, &combined_enum, &mut additions);
     }
-    let mut original_sizes = HashMap::new();
     for (en, raw) in additions {
         if let Some(ed) = env.enums.get_mut(&en)
             && !ed.variants.iter().any(|(r, _)| r == &raw)
         {
-            original_sizes.entry(en).or_insert(ed.variants.len());
             let base = to_variant_name(&raw);
             let mut vname = base.clone();
             let mut suffix = 2;
@@ -7079,29 +7086,49 @@ fn expand_enum_variants_from_struct_uses(module: &TlaModule, env: &mut TypeEnv) 
             ed.variants.push((raw, vname));
         }
     }
+}
 
-    // An owner may also be "none", but that does not make "none" a worker.
-    // A widened enum still represents each element. Its original domain must
-    // now be a set value, just as when two domains share a merged enum.
-    env.set_def_types.retain(|name, ty| {
-        let Ty::Enum(en) = ty else { return true };
-        let Some(&size) = original_sizes.get(en) else { return true };
-        let members = env.enums[en].variants[..size]
+/// An owner may also be "none", but that does not make "none" a worker. A widened enum still
+/// represents each element, so a set whose enum now holds more than the set does becomes a set
+/// value, as when two domains share a merged enum. Run after everything that widens an enum.
+fn restore_widened_sets(env: &mut TypeEnv) {
+    // Sorted, so that names taken by two of them come out the same on every run.
+    let mut names: Vec<&String> = env.set_members.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(Ty::Enum(en)) = env.set_def_types.get(name) else { continue };
+        let Some(ed) = env.enums.get(en) else { continue };
+        let members = &env.set_members[name];
+        if ed.variants.iter().all(|(raw, _)| members.contains(raw)) {
+            continue;
+        }
+        let ctors = ed
+            .variants
             .iter()
+            .filter(|(raw, _)| members.contains(raw))
             .map(|(_, ctor)| format!("{en}::{ctor}"))
             .collect::<Vec<_>>();
+        let ty = Ty::Set(Box::new(Ty::Enum(en.clone())));
+        // `Workers` may stand beside a constant `WORKERS`.
+        let base = to_const_name(name);
+        let mut spock_name = base.clone();
+        let mut suffix = 2;
+        while env.consts.values().any(|c| c.spock_name == spock_name) {
+            spock_name = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        env.set_def_types.remove(name);
         env.consts.insert(
             name.clone(),
             ConstInfo {
                 tla_name: name.clone(),
-                spock_name: to_const_name(name),
-                ty: Ty::Set(Box::new(ty.clone())),
+                spock_name,
+                ty,
                 derived_expr: None,
-                model_value: Some(format!("{{{}}}", members.join(", "))),
+                model_value: Some(format!("{{{}}}", ctors.join(", "))),
             },
         );
-        false
-    });
+    }
 }
 
 type OpRawSigs = HashMap<String, (Vec<(String, Ty)>, Ty)>;

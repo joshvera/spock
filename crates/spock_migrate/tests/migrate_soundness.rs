@@ -398,7 +398,7 @@ fn a_sentinel_in_the_owner_type_cannot_be_scheduled_as_a_worker() {
     let tla = r#"
 ---- MODULE Owners ----
 EXTENDS FiniteSets
-CONSTANT Workers
+{workers}
 VARIABLES owner, used
 Init == owner = "none" /\ used = [w \in Workers |-> FALSE]
 Next == \E w \in Workers : owner' = w /\ used' = [used EXCEPT ![w] = TRUE]
@@ -408,19 +408,14 @@ Safe == /\ Cardinality(DOMAIN used) = 2
         /\ \A w \in Workers : w /= "none"
 ====
 "#;
-    let cfg = "CONSTANT Workers = {\"w1\", \"w2\"}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK Safe\n";
-    for optimize in [true, false] {
-        let opts = MigrateOptions { optimize, ..Default::default() };
-        let result = migrate_str(tla, Some(cfg), &opts).unwrap();
-        assert!(
-            result.typecheck_errors.is_empty(),
-            "{:?}\n{}",
-            result.typecheck_errors,
-            result.code
-        );
-        let report = check_migrated("owners.spock", &result.code);
-        assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
-        assert_eq!(report.distinct, 5, "{}", result.code);
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Safe\n";
+    // The set comes from the `.cfg`, or from the module.
+    for (workers, constants) in [
+        ("CONSTANT Workers", "CONSTANT Workers = {\"w1\", \"w2\"}\n"),
+        (r#"Workers == {"w1", "w2"}"#, ""),
+    ] {
+        let tla = tla.replace("{workers}", workers);
+        assert_ends_as_tlc(workers, &tla, &format!("{constants}{cfg}"), Tlc::Ok(5));
     }
 }
 
@@ -588,4 +583,380 @@ Safe == color /= "none" /\ (seen = "none" \/ seen = color)
     let report = check_migrated("observe.spock", &result.code);
     assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
     assert_eq!(report.distinct, 4);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Tlc {
+    Ok(u64),
+    Invariant,
+    Deadlock,
+    Liveness,
+}
+
+/// Migrates with and without optimizations, and checks that each model ends as Java TLC ends on
+/// the source.
+fn assert_ends_as_tlc(name: &str, tla: &str, cfg: &str, tlc: Tlc) -> String {
+    let mut code = String::new();
+    for optimize in [false, true] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let result = migrate_str(tla, Some(cfg), &opts).unwrap();
+        assert!(
+            result.typecheck_errors.is_empty(),
+            "{name}, optimize={optimize}: {:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        let report = check_migrated("migrated.spock", &result.code);
+        assert!(report.unchecked.is_empty(), "{name}: {:?}", report.unchecked);
+        let agrees = match tlc {
+            Tlc::Ok(distinct) => report.outcome == Outcome::Ok && report.distinct == distinct,
+            Tlc::Invariant => matches!(report.outcome, Outcome::InvariantViolated { .. }),
+            Tlc::Deadlock => matches!(report.outcome, Outcome::Deadlock { .. }),
+            Tlc::Liveness => matches!(report.outcome, Outcome::TemporalViolated { .. }),
+        };
+        assert!(
+            agrees,
+            "{name}, optimize={optimize}: TLC gives {tlc:?}, got {:?} ({} states)\n{}",
+            report.outcome, report.distinct, result.code
+        );
+        code = result.code;
+    }
+    code
+}
+
+#[test]
+fn a_sentinel_does_not_join_a_set_the_module_defines() {
+    // `Workers` is written in the module, so nothing but its definition says what it holds.
+    let owners = r#"
+---- MODULE T ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+Workers == {"w1","w2"}
+VARIABLES owner, last, flag
+vars == <<owner, last, flag>>
+TypeOK == owner \in {"none"} \cup Workers /\ flag \in BOOLEAN
+Init == owner = "none" /\ last = "never" /\ flag = FALSE
+Set(w) == owner = w /\ flag' = TRUE /\ last' = owner /\ UNCHANGED owner
+Idle == last' = owner /\ UNCHANGED <<owner, flag>>
+Next == {next}
+Owned == owner \in Workers
+{spec}====
+"#;
+    for (name, next, spec, cfg, tlc) in [
+        ("member", "Idle", "", "INIT Init\nNEXT Next\nINVARIANT TypeOK Owned\n", Tlc::Invariant),
+        (
+            "deadlock",
+            r"\E w \in Workers : Set(w)",
+            "",
+            "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+            Tlc::Deadlock,
+        ),
+        (
+            "liveness",
+            r"(\E w \in Workers : Set(w)) \/ Idle",
+            "Spec == Init /\\ [][Next]_vars /\\ WF_vars(\\E w \\in Workers : Set(w))\nLive == <>flag\n",
+            "SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY Live\n",
+            Tlc::Liveness,
+        ),
+    ] {
+        let tla = owners.replace("{next}", next).replace("{spec}", spec);
+        assert_ends_as_tlc(name, &tla, cfg, tlc);
+    }
+
+    // Without the copy into `last`.
+    let tla = r#"
+---- MODULE T ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+Workers == {"w1","w2"}
+VARIABLES owner, flag
+vars == <<owner, flag>>
+TypeOK == owner \in {"none"} \cup Workers /\ flag \in BOOLEAN
+Init == owner = "none" /\ flag = FALSE
+Next == UNCHANGED vars
+Owned == owner \in Workers
+====
+"#;
+    assert_ends_as_tlc(
+        "member without a copy",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK Owned\n",
+        Tlc::Invariant,
+    );
+
+    // A set literal that overlaps the set widens its enum too.
+    let tla = r#"
+---- MODULE T ----
+EXTENDS FiniteSets
+Workers == {"w1","w2"}
+VARIABLE owner
+TypeOK == owner \in {"w1", "none"}
+Init == owner = "none"
+Next == UNCHANGED owner
+Owned == owner \in Workers
+====
+"#;
+    assert_ends_as_tlc(
+        "overlapping literal",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK Owned\n",
+        Tlc::Invariant,
+    );
+}
+
+#[test]
+fn a_widened_set_does_not_take_the_name_of_a_constant() {
+    let tla = r#"
+---- MODULE T ----
+EXTENDS FiniteSets
+CONSTANTS Workers, WORKERS
+VARIABLE owner
+Init == owner = "none"
+Next == \E w \in Workers : owner' = w
+TypeOK == owner \in {"none"} \cup Workers
+Sz == Cardinality(WORKERS) = 1 /\ Cardinality(Workers) = 2
+====
+"#;
+    assert_ends_as_tlc(
+        "two names",
+        tla,
+        "CONSTANTS Workers = {\"w1\",\"w2\"} WORKERS = {7}\nINIT Init\nNEXT Next\nINVARIANT TypeOK Sz\n",
+        Tlc::Ok(3),
+    );
+}
+
+#[test]
+fn a_fairness_subscript_keeps_fairness_to_the_steps_that_change_it() {
+    let model = r#"
+---- MODULE T ----
+EXTENDS Integers
+VARIABLES x, y
+sub == <<y>>
+vars == <<x, y>>
+nest == <<x, sub>>
+Positive == y > 0
+Init == x = 0 /\ y = 0
+A == {action}
+Next == A \/ UNCHANGED vars
+Spec == Init /\ [][Next]_vars /\ {fair}
+Live == {live}
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nPROPERTY Live\n";
+    // `A` only ever changes `y` from the states it can reach, as an `IF` or as plain conjuncts.
+    let actions = [
+        "IF x = 0 THEN y' = (y + 1) % 3 /\\ UNCHANGED x ELSE x' = 0 /\\ UNCHANGED y",
+        "y' = (y + 1) % 3 /\\ UNCHANGED x",
+    ];
+    for action in actions {
+        let tla = model.replace("{action}", action).replace("{live}", "<>(y = 1)");
+        // No step of `A` changes `x`, so fairness on `x` asks nothing.
+        for fair in ["WF_x(A)", "SF_x(A)", "WF_<<x>>(A)"] {
+            assert_ends_as_tlc(fair, &tla.replace("{fair}", fair), cfg, Tlc::Liveness);
+        }
+        for fair in ["WF_y(A)", "SF_y(A)", "WF_sub(A)", "WF_Positive(A)"] {
+            assert_ends_as_tlc(fair, &tla.replace("{fair}", fair), cfg, Tlc::Ok(3));
+        }
+        // These hold every variable, so any change counts.
+        for fair in ["WF_vars(A)", "SF_vars(A)", "WF_<<x, y>>(A)", "WF_nest(A)"] {
+            let code = assert_ends_as_tlc(fair, &tla.replace("{fair}", fair), cfg, Tlc::Ok(3));
+            assert!(!code.contains("changes:"), "{fair}:\n{code}");
+        }
+    }
+    // `y > 0` changes on the first step of `y` and not on the second.
+    let tla = model
+        .replace("{action}", actions[1])
+        .replace("{fair}", "WF_Positive(A)")
+        .replace("{live}", "<>(y = 2)");
+    assert_ends_as_tlc("WF_Positive twice", &tla, cfg, Tlc::Liveness);
+}
+
+#[test]
+fn a_quantified_fairness_keeps_its_subscript_or_is_refused() {
+    let model = r#"
+---- MODULE T ----
+CONSTANT Ids
+VARIABLES x, done
+vars == <<x, done>>
+Init == x = 0 /\ done = [i \in Ids |-> FALSE]
+Mark(i) == done' = [done EXCEPT ![i] = TRUE] /\ UNCHANGED x
+Next == (\E i \in Ids : Mark(i)) \/ UNCHANGED vars
+Spec == Init /\ [][Next]_vars /\ {fair}
+Live == \A i \in Ids : <>done[i]
+====
+"#;
+    let cfg = "CONSTANT Ids = {1, 2}\nSPECIFICATION Spec\nPROPERTY Live\n";
+    let tla = model.replace("{fair}", r"\A i \in Ids : WF_x(Mark(i))");
+    assert_ends_as_tlc("WF_x", &tla, cfg, Tlc::Liveness);
+    let tla = model.replace("{fair}", r"\A i \in Ids : WF_done(Mark(i))");
+    assert_ends_as_tlc("WF_done", &tla, cfg, Tlc::Ok(4));
+
+    // `changes:` sees only the state, not `i`.
+    let tla = model.replace("{fair}", r"\A i \in Ids : WF_<<done[i]>>(Mark(i))");
+    for optimize in [false, true] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let result = migrate_str(&tla, Some(cfg), &opts).unwrap();
+        assert!(
+            result.typecheck_errors.iter().any(|e| e.contains("fairness subscript")),
+            "optimize={optimize}: {:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+    }
+}
+
+#[test]
+fn a_fairness_subscript_follows_a_variable_split_into_fields() {
+    let model = r#"
+---- MODULE T ----
+EXTENDS Integers
+VARIABLES msgs, n
+vars == <<msgs, n>>
+Init == msgs = {} /\ n = 0
+SendA == msgs' = msgs \cup {[type |-> "a", val |-> 1]} /\ UNCHANGED n
+SendB == msgs' = msgs \cup {[type |-> "b", bal |-> 2]} /\ UNCHANGED n
+Tick == n' = 1 - n /\ UNCHANGED msgs
+Next == SendA \/ SendB \/ Tick
+Spec == Init /\ [][Next]_vars /\ {fair}
+Live == <>(\E m \in msgs : m.type = "a")
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nPROPERTY Live\n";
+    assert_ends_as_tlc("WF_msgs", &model.replace("{fair}", "WF_msgs(SendA)"), cfg, Tlc::Ok(8));
+    assert_ends_as_tlc("WF_n", &model.replace("{fair}", "WF_n(SendA)"), cfg, Tlc::Liveness);
+}
+
+const PEERS: &str = r#"
+---- MODULE T ----
+EXTENDS Integers
+CONSTANTS N, n1, n2
+VARIABLES d, t
+vars == <<d, t>>
+Init == d = [p \in N \X N |-> FALSE] /\ t = 0
+Do(s, k) == s # k /\ ~d[<<s,k>>] /\ d' = [d EXCEPT ![<<s,k>>] = TRUE] /\ UNCHANGED t
+Peers(s) == N \ {s}
+Tick == t' = 1 - t /\ UNCHANGED d
+Next == (\E s, k \in N : Do(s, k)) \/ Tick
+Spec == Init /\ [][Next]_vars /\ {fair}
+Every == <>(\A s \in N : \A k \in Peers(s) : d[<<s,k>>])
+One == <>(d[<<n1,n2>>])
+====
+"#;
+
+fn assert_peers_end_as_tlc(fair: &str, property: &str, tlc: Tlc) {
+    let tla = PEERS.replace("{fair}", fair);
+    let cfg = format!(
+        "CONSTANTS N = {{n1, n2}} n1 = n1 n2 = n2\nSPECIFICATION Spec\nPROPERTY {property}\n"
+    );
+    assert_ends_as_tlc(&format!("{fair} / {property}"), &tla, &cfg, tlc);
+}
+
+#[test]
+fn a_nested_quantified_fairness_keeps_its_subscript() {
+    let nested = |fair: &str| format!(r"\A s \in N : \A k \in Peers(s) : {fair}(Do(s, k))");
+    // `Do` leaves `t` alone, so fairness over `t` asks for nothing and `Tick` can run forever.
+    assert_peers_end_as_tlc(&nested("WF_t"), "One", Tlc::Liveness);
+    assert_peers_end_as_tlc(&nested("SF_t"), "One", Tlc::Liveness);
+    assert_peers_end_as_tlc(&nested("WF_vars"), "One", Tlc::Ok(8));
+}
+
+#[test]
+fn a_fairness_can_name_what_nothing_else_does() {
+    let domain = r"\A s \in {n1} : \A k \in Peers(s) : WF_vars(Do(s, k))";
+    for (fair, one) in [(domain, Tlc::Ok(8)), ("WF_vars(Do(n1, n2))", Tlc::Ok(8))] {
+        assert_peers_end_as_tlc(fair, "One", one);
+        assert_peers_end_as_tlc(fair, "Every", Tlc::Liveness);
+    }
+    let empty = r"\A s \in {} : WF_vars(Do(s, s))";
+    assert_peers_end_as_tlc(empty, "One", Tlc::Liveness);
+}
+
+#[test]
+fn a_sentinel_does_not_join_the_sets_in_a_union_of_record_sets() {
+    let model = r#"
+---- MODULE T ----
+EXTENDS FiniteSets
+VARIABLES owner, msgs
+Workers == {"w1", "w2"}
+Msg == [type : {"a"}, o : Workers] \cup [type : {"b"}, n : {0, 1}]
+Init == owner = "none" /\ msgs = {}
+Next == {next}
+TypeOK == owner \in {"none"} \cup Workers
+Inv == {inv}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    let check = |name: &str, next: &str, inv: &str, tlc: Tlc| {
+        let tla = model.replace("{next}", next).replace("{inv}", inv);
+        assert_ends_as_tlc(name, &tla, cfg, tlc);
+    };
+    let stay = "UNCHANGED <<owner, msgs>>";
+    for dom in ["Msg", r#"{r \in Msg : r.type = "a"}"#] {
+        let next = format!(r#"\E m \in {dom} : m.type = "a" /\ m.o = owner /\ {stay}"#);
+        check(dom, &next, "TRUE", Tlc::Deadlock);
+    }
+    check("forall", stay, r#"\A m \in Msg : m.type = "a" => m.o # "none""#, Tlc::Ok(1));
+    let send = r#"msgs' = msgs \cup {[type |-> "a", o |-> owner]} /\ UNCHANGED owner"#;
+    check("membership", send, r"msgs \subseteq Msg", Tlc::Invariant);
+    // The union is emitted in place, so it must stay one operand.
+    check("size", stay, "Cardinality(Msg) = 4", Tlc::Ok(1));
+    check("cap", stay, r#"Cardinality(Msg \cap {[type |-> "b", n |-> 0]}) = 1"#, Tlc::Ok(1));
+    let pick =
+        format!(r#"\E s \in SUBSET Msg : (\E m \in s : m.type = "a" /\ m.o = owner) /\ {stay}"#);
+    check("subsets", &pick, "TRUE", Tlc::Deadlock);
+}
+
+#[test]
+fn a_record_set_with_several_tags_keeps_its_members_in_a_union() {
+    // Each of these makes the message type hold more than `Msg`, so `Msg` is written as a set,
+    // and only a set with a single tag can be written as one variant's set.
+    let model = r#"
+---- MODULE T ----
+EXTENDS Integers, FiniteSets
+Workers == {"w1", "w2"}
+Kinds == {"lock", "steal"}
+Msg == {msg}
+VARIABLES owner, held
+vars == <<owner, held>>
+TypeOK == owner \in {owners} /\ held \in 0..2
+Init == owner = {init} /\ held = 0
+Handle(m) == \/ m.type = "lock" /\ held < 2 /\ owner' = m.o /\ held' = held + 1
+             \/ m.type = "tick" /\ UNCHANGED vars
+Next == \E m \in Msg : Handle(m)
+Inv == {inv}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let sets = [
+        r#"[type : {"lock", "steal"}, o : Workers] \cup [type : {"tick"}, n : {ns}]"#,
+        r#"[type : Kinds, o : Workers] \cup [type : {"tick"}, n : {ns}]"#,
+        r#"[type : {"tick"}, n : {ns}] \cup [type : {"lock", "steal"}, o : Workers]"#,
+    ];
+    let sentinel = (r#"{"none"} \cup Workers"#, r#""none""#, "{0, 1}");
+    let gap = (r#"Workers \cup {"w1"}"#, r#""w1""#, "{0, 2}");
+    for (at, msg) in sets.iter().enumerate() {
+        for (wider, (owners, init, ns)) in [("sentinel", sentinel), ("gap", gap)] {
+            let tla = model
+                .replace("{msg}", &msg.replace("{ns}", ns))
+                .replace("{owners}", owners)
+                .replace("{init}", init);
+            let check = |part: &str, inv: &str, tlc: Tlc| {
+                let name = format!("set {at}, {wider}, {part}");
+                assert_ends_as_tlc(&name, &tla.replace("{inv}", inv), cfg, tlc);
+            };
+            check("mutex", "held < 2", Tlc::Invariant);
+            check("graph", "TRUE", Tlc::Ok(5));
+            check("size", "Cardinality(Msg) = 6", Tlc::Ok(5));
+        }
+    }
+    // Written inline, the set's elements are a struct, which holds every tag at once.
+    let inline = r#"
+---- MODULE T ----
+Msg == [type : {"a", "c"}, o : {"w1"}] \cup [type : {"b"}, n : {0, 1}]
+VARIABLES msgs
+Init == msgs = {}
+Next == \E m \in [type : {"a", "c"}, o : {"w1"}] : msgs' = msgs \cup {m}
+Inv == TRUE
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    assert_ends_as_tlc("inline", inline, cfg, Tlc::Ok(4));
 }

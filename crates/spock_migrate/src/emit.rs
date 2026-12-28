@@ -894,6 +894,9 @@ impl<'a> Emitter<'a> {
             for b in &f.binders {
                 free_idents(&b.domain, &mut ids);
             }
+            for part in self.partial_subscript(&f.subscript).iter().flatten() {
+                free_idents(part, &mut ids);
+            }
             for id in ids {
                 if self.defs.contains_key(id.as_str()) {
                     enqueue(&id, &mut queue, &mut reachable);
@@ -1279,6 +1282,49 @@ impl<'a> Emitter<'a> {
             }
             _ => false,
         }
+    }
+
+    /// `[type : {"a", "b"}, ..]` as one record set for each tag, when each tag names a variant of a
+    /// tagged enum: only a set with a single tag can be written as that variant's set.
+    fn split_record_set_by_tag(&self, set: &Expr, fields: &[(String, Expr)]) -> Option<Vec<Expr>> {
+        let defs: HashMap<String, &OpDef> =
+            self.defs.iter().map(|(name, def)| (name.to_string(), *def)).collect();
+        let (at, tags) = fields.iter().enumerate().find_map(|(at, (field, dom))| {
+            let tags: Vec<String> = match &dom.kind {
+                ExprKind::SetLit(items) if items.len() == 1 => return None,
+                ExprKind::SetLit(items) => items
+                    .iter()
+                    .map(|item| match &item.kind {
+                        ExprKind::Str(tag) => Some(tag.clone()),
+                        ExprKind::Ident(n) => self.env.str_const_ops.get(n).cloned(),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?,
+                _ => extract_string_set(dom, &defs)?,
+            };
+            let names_variants = self.env.tagged_enums.values().any(|te| {
+                te.tag_field == *field
+                    && tags.iter().all(|tag| {
+                        te.variants.iter().any(|v| {
+                            v.tla_tag == *tag
+                                && v.fields.len() + 1 == fields.len()
+                                && v.fields.iter().all(|(k, _)| fields.iter().any(|(f, _)| f == k))
+                        })
+                    })
+            });
+            (!tags.is_empty() && names_variants).then_some((at, tags))
+        })?;
+        let span = fields[at].1.span;
+        Some(
+            tags.into_iter()
+                .map(|tag| {
+                    let tag = Expr::new(ExprKind::Str(tag), span);
+                    let mut fields = fields.to_vec();
+                    fields[at].1 = Expr::new(ExprKind::SetLit(vec![tag]), span);
+                    Expr::new(ExprKind::RecordSet(fields), set.span)
+                })
+                .collect(),
+        )
     }
 
     fn resolve_record_set_arms(&self, expr: &Expr) -> Option<Vec<Vec<(String, Expr)>>> {
@@ -6309,9 +6355,25 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::RecordLit(fields) => self.emit_record_lit(fields, scope, expected),
             ExprKind::RecordSet(fields) => {
+                let fkeys: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+                // Several tags: one variant's set for each, unless a struct with these fields can
+                // hold them all, which the struct case below writes as it is.
+                let as_enum = matches!(
+                    expected,
+                    Some(Ty::Set(inner)) if matches!(inner.as_ref(), Ty::TaggedEnum(_))
+                );
+                let has_struct = self.env.structs.values().any(|sd| {
+                    sd.fields.iter().map(|(k, _)| k.as_str()).collect::<BTreeSet<_>>() == fkeys
+                });
+                if (as_enum || !has_struct)
+                    && let Some(arms) = self.split_record_set_by_tag(expr, fields)
+                {
+                    let sets: Vec<String> =
+                        arms.iter().map(|arm| self.emit_expr_inner(arm, scope, expected)).collect();
+                    return format!("({})", sets.join(" | "));
+                }
                 // Check if this RecordSet matches a single variant of a `TaggedEnum`
                 // (e.g. `TerminationMessage == [type : {TerminationMessageType}, pid : SlushLoopProcess]`).
-                let fkeys: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
                 for te in self.env.tagged_enums.values() {
                     if let Some((_, fdom)) = fields.iter().find(|(k, _)| k == &te.tag_field)
                         && let ExprKind::SetLit(items) = &fdom.kind
@@ -6432,7 +6494,12 @@ impl<'a> Emitter<'a> {
                         format!("{{ {elem_expr} for {} }}", binders.join(", "))
                     }
                 } else {
-                    "/* TODO(migrate): record set */ {}".into()
+                    // Never `{}`: that typechecks, and its members would silently be gone.
+                    let names: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+                    self.unresolved_expr(format!(
+                        "cannot translate the record set with fields {}",
+                        names.join(", ")
+                    ))
                 }
             }
             ExprKind::FieldAccess(base, field) => {
@@ -6968,12 +7035,14 @@ impl<'a> Emitter<'a> {
         to_snake(name)
     }
 
-    // A struct can represent more values than a named record set. In particular,
-    // two fields can share an enum but allow different subsets of its constructors.
+    // A struct or tagged enum can represent more values than a named record set, or union of
+    // them. In particular, two fields can share an enum but allow different subsets of its
+    // constructors, and two unions can share a type but take different variants of it.
     fn record_needs_explicit_domain(&self, name: &str) -> bool {
         matches!(
             (self.defs.get(name), self.env.set_def_types.get(name)),
-            (Some(def), Some(ty @ Ty::Struct(_))) if def.params.is_empty() && !def.is_recursive && matches!(def.body.kind, ExprKind::RecordSet(_))
+            (Some(def), Some(ty @ (Ty::Struct(_) | Ty::TaggedEnum(_)))) if def.params.is_empty() && !def.is_recursive
+                && self.resolve_record_set_arms(&def.body).is_some()
                 && !self.set_expr_exact_match_ty(&def.body, ty, None, 0)
         )
     }
@@ -6986,7 +7055,12 @@ impl<'a> Emitter<'a> {
             && let Some(&def) = self.defs.get(name.as_str())
             && let Some(ty) = self.env.set_def_types.get(name)
         {
-            return self.emit_expr(&def.body, scope, Some(&Ty::Set(Box::new(ty.clone()))));
+            let set = self.emit_expr(&def.body, scope, Some(&Ty::Set(Box::new(ty.clone()))));
+            // `|` binds more loosely than a method call or `&`, which the caller may add.
+            return match def.body.kind {
+                ExprKind::Infix(..) => format!("({set})"),
+                _ => set,
+            };
         }
         if let Some(Ty::Option(inner)) = self.guess_expr_ty(expr, scope)
             && let Ty::Sum(sn) = inner.as_ref()
@@ -10670,6 +10744,16 @@ impl<'a> Emitter<'a> {
         for a in &self.module.assumes {
             free_idents(&a.expr, &mut refs);
         }
+        // A constant may appear nowhere but in the fairness of the specification.
+        for f in &self.spec.fairness {
+            free_idents(&f.action, &mut refs);
+            for b in &f.binders {
+                free_idents(&b.domain, &mut refs);
+            }
+            for part in self.partial_subscript(&f.subscript).iter().flatten() {
+                free_idents(part, &mut refs);
+            }
+        }
         refs
     }
 
@@ -10913,16 +10997,17 @@ impl<'a> Emitter<'a> {
 
     fn emit_fairness(&mut self, f: &FairnessSpec) -> String {
         let kw = if f.strong { "strongly_fair" } else { "weakly_fair" };
+        let changes = self.emit_fairness_changes(f);
         if f.binders.is_empty()
             && let ExprKind::Ident(n) = &f.action.kind
             && let Some(sp) = self.op_names.get(n)
         {
-            return format!("{kw}(State::{sp})");
+            return format!("{kw}(State::{sp}{changes})");
         }
         let mut scope = Scope::new(true);
         if f.binders.is_empty() {
             let act = replace_standalone_self(&self.emit_action_expr(&f.action, &scope));
-            format!("{kw}(fn(st: State) {{ {act} }})")
+            format!("{kw}(fn(st: State) {{ {act} }}{changes})")
         } else {
             let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
             // Action helpers can introduce an existential binder with the same TLA+ name as a
@@ -10937,8 +11022,79 @@ impl<'a> Emitter<'a> {
                 .collect();
             let action = subst_expr(&expanded, &outer_bindings);
             let act = replace_standalone_self(&self.emit_action_expr(&action, &scope));
-            format!("all {bs} {{ {kw}(fn(st: State) {{ {act} }}) }}")
+            format!("all {bs} {{ {kw}(fn(st: State) {{ {act} }}{changes}) }}")
         }
+    }
+
+    /// The values that make up a fairness subscript `v`, with tuples and the definitions that
+    /// name them opened up: `<<v, w>>` changes exactly when one of its parts does.
+    fn subscript_parts<'e>(&'e self, expr: &'e Expr, depth: usize, out: &mut Vec<&'e Expr>) {
+        match &expr.kind {
+            ExprKind::TupleLit(items) => {
+                for item in items {
+                    self.subscript_parts(item, depth, out);
+                }
+            }
+            ExprKind::Ident(n)
+                if depth > 0
+                    && !self.var_set.contains(n.as_str())
+                    && let Some(&d) = self.defs.get(n.as_str())
+                    && d.params.is_empty()
+                    && matches!(d.body.kind, ExprKind::TupleLit(_) | ExprKind::Ident(_)) =>
+            {
+                self.subscript_parts(&d.body, depth - 1, out);
+            }
+            _ => out.push(expr),
+        }
+    }
+
+    /// The parts of `v` when some variable isn't one of them, so that a step can change the state
+    /// and leave `v` as it was. `None` when every step that changes the state changes `v`.
+    fn partial_subscript(&self, subscript: &Expr) -> Option<Vec<Expr>> {
+        let mut parts = Vec::new();
+        self.subscript_parts(subscript, 32, &mut parts);
+        let covers_all = self
+            .module
+            .variables
+            .iter()
+            .all(|v| parts.iter().any(|p| matches!(&p.kind, ExprKind::Ident(n) if n == v)));
+        (!covers_all).then(|| parts.into_iter().cloned().collect())
+    }
+
+    /// The `changes:` argument that keeps a fairness to the steps that change its subscript.
+    fn emit_fairness_changes(&mut self, f: &FairnessSpec) -> String {
+        let Some(parts) = self.partial_subscript(&f.subscript) else {
+            return String::new();
+        };
+        // `changes` sees one state and nothing a quantifier binds.
+        let mut refs = HashSet::new();
+        for part in &parts {
+            free_idents(part, &mut refs);
+        }
+        let bound = f.binders.iter().flat_map(|b| &b.pats).flat_map(BoundPat::names);
+        if let Some(name) = bound.into_iter().find(|n| refs.contains(*n)) {
+            let message = format!("unsupported fairness subscript that depends on `{name}`");
+            return format!(", changes: fn(st: State) {{ {} }}", self.unresolved_expr(message));
+        }
+        let mut scope = Scope::new(false);
+        scope.in_state_method = true;
+        let mut values = Vec::new();
+        for part in &parts {
+            if let ExprKind::Ident(n) = &part.kind
+                && let Some(sv) = self.split_vars.get(n)
+            {
+                values.extend(sv.tags.values().map(|b| format!("st.{}", b.field_name)));
+            } else {
+                let value = self.emit_expr(part, &scope, None);
+                values.push(replace_standalone_self(&value));
+            }
+        }
+        let view = match values.as_slice() {
+            [] => "false".to_string(),
+            [value] => value.clone(),
+            _ => format!("({})", values.join(", ")),
+        };
+        format!(", changes: fn(st: State) {{ {view} }}")
     }
 }
 
