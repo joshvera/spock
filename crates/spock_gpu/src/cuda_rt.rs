@@ -10,6 +10,8 @@
 //!   exact table with lazy L2-resident radix-partitioned scatter/insert.
 //! - **SLAB (`total_bits > 63`, arbitrary `W` words):** 3-kernel wait-free exact multi-word table.
 
+mod live;
+
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     io::Write,
@@ -1195,6 +1197,12 @@ pub fn run_cuda(
     let t_compile = Instant::now();
     // Cumulative compile-only budget across tiers (never counts BFS wall time: P2-AQ).
     let mut compile_budget = std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
+    if prog.liveness.is_some() {
+        if max_distinct.is_some() {
+            return Err("max_distinct with liveness falls back to CPU".to_owned());
+        }
+        return live::run(&ctx, prog, init_packed, init_generated, &mut compile_budget);
+    }
     let src = emit_cuda(prog)?;
     let (module, clang_ms, ptxas_ms, ptx_len) = compile_and_load(&ctx, &src, &mut compile_budget)?;
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;

@@ -11,7 +11,7 @@ pub mod lower;
 pub mod msl;
 mod source;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
 mod live_scc;
 #[cfg(target_os = "macos")]
 mod metal_live;
@@ -371,6 +371,11 @@ pub fn check_with_options(
     let active = flat.as_ref().map_or(program, |f| &f.program);
     let coi = if options.coi { spock_ir::coi::project_dead_fields(active) } else { None };
     let gpu_program = coi.as_ref().map_or(active, |c| &c.program);
+    let use_live_plan = !gpu_options.skip_liveness
+        && options.max_distinct.is_none()
+        && ((cfg!(target_os = "macos") && matches!(backend, Backend::Auto | Backend::Metal))
+            || (cfg!(all(target_os = "linux", not(target_env = "musl")))
+                && matches!(backend, Backend::Auto | Backend::Cuda)));
     let seed_opts = Options { por: false, ..*options };
     const INT_WIDTHS_SIGNED: &[u32] = &[6, 8, 16, 32];
     const INT_WIDTHS_U3: &[u32] = &[3, 6, 8, 16, 32];
@@ -411,15 +416,7 @@ pub fn check_with_options(
         };
         let total_maps = lower::infer_total_map_fields_raw(gpu_program, &consts, &raw);
         let seq_caps = layout::initial_seq_caps(gpu_program, &consts, &total_maps, int_widths[0]);
-        let gpu_live_plan = if cfg!(target_os = "macos")
-            && matches!(backend, Backend::Auto | Backend::Metal)
-            && !gpu_options.skip_liveness
-            && options.max_distinct.is_none()
-        {
-            raw.live_plan()
-        } else {
-            None
-        };
+        let gpu_live_plan = if use_live_plan { raw.live_plan() } else { None };
         // The seed splits temporal conjunctions into initial, state, step and
         // live parts. Even a safety-only run needs the synthesized predicates.
         let lower_program = raw.lowered_program();
@@ -581,15 +578,7 @@ pub fn check_with_options(
                     }
                     spock_engine::RawSeedResult::Ready(raw) => raw,
                 };
-                let gpu_live_plan = if cfg!(target_os = "macos")
-                    && matches!(backend, Backend::Auto | Backend::Metal)
-                    && !gpu_options.skip_liveness
-                    && options.max_distinct.is_none()
-                {
-                    raw.live_plan()
-                } else {
-                    None
-                };
+                let gpu_live_plan = if use_live_plan { raw.live_plan() } else { None };
                 let lower_program = raw.lowered_program();
                 let prog = lower_on_stack(
                     lower_program,
