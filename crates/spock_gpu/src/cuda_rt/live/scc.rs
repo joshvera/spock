@@ -18,12 +18,17 @@ mod kernels;
 mod tests;
 use kernels::Buffers;
 
+pub(super) fn append_fair(source: &mut String) -> Result<(), String> {
+    kernels::append_fair(source)
+}
+
 struct Search<'a> {
     ctx: &'a CudaCtx,
     module: &'a CudaMod<'a>,
     ctrl: &'a CudaBuf<'a>,
     buffers: Buffers,
     params: LiveSccParams,
+    deferred: Option<super::Deferred<'a>>,
     cross_stutter: bool,
 }
 
@@ -36,8 +41,12 @@ impl Search<'_> {
         // block. The graph and scratch allocations live through the readback.
         let mut args =
             [ptr::from_mut(&mut self.buffers).cast(), ptr::from_mut(&mut self.params).cast()];
+        let module = match (self.deferred, kernel) {
+            (Some(d), "live_scc_check_edges") => d.module,
+            _ => self.module,
+        };
         self.ctx.launch(
-            self.module.func(kernel)?,
+            module.func(kernel)?,
             count.div_ceil(BLOCK_THREADS),
             BLOCK_THREADS,
             &mut args,
@@ -117,7 +126,7 @@ impl Search<'_> {
         }
     }
 
-    fn accepting_cycle(&mut self) -> Result<bool, String> {
+    fn accepting_cycle(&mut self, graph: &Graph<'_>) -> Result<Option<PackedOutcome>, String> {
         self.ctrl.zero_all()?;
         self.launch("live_scc_compact_edges_init", self.params.n_edges)?;
         let mut edges = self.control()?[3];
@@ -146,12 +155,23 @@ impl Search<'_> {
             self.launch("live_scc_decide", verts)?;
             self.launch("live_scc_advance", verts)?;
             self.launch("live_scc_compact_edges", edges)?;
-            let [_, active, violation, next] = self.control()?;
+            // Propagation has finished. This batch reserves ctrl[0] for
+            // deferred predicate faults, which take priority over a lasso.
+            let [fault_kind, active, violation, next] = self.control()?;
+            if fault_kind != 0 {
+                let d = self.deferred.ok_or("unexpected CUDA SCC fault")?;
+                let status = super::StatusWords { fault_kind, ..Default::default() };
+                return Ok(super::decode_fault(d.program, status, graph.depth));
+            }
             if next > edges {
                 return Err("CUDA liveness edge list grew during compaction".to_owned());
             }
             if violation != 0 || active == 0 {
-                return Ok(violation != 0);
+                return Ok((violation != 0).then_some(PackedOutcome::LivenessViolation {
+                    distinct: graph.seen_count as u64,
+                    generated: graph.generated,
+                    depth: graph.depth,
+                }));
             }
             edges = next;
         }
@@ -193,7 +213,15 @@ fn check_graph(
             ctrl: ctrl.ptr,
             ..Buffers::default()
         };
-        let mut paths = Search { ctx, module, ctrl: &ctrl, buffers, params, cross_stutter: false };
+        let mut paths = Search {
+            ctx,
+            module,
+            ctrl: &ctrl,
+            buffers,
+            params,
+            deferred: None,
+            cross_stutter: false,
+        };
         for round in 1..=RECURRENCE_ROUNDS {
             paths.params.n_active_edges = round;
             paths.launch("live_path_step", edges)?;
@@ -241,6 +269,7 @@ fn check_graph(
         let scc_cycle = ctx.alloc(bytes)?;
         let scc_prune_sf = ctx.alloc(sf_bytes)?;
         let buffers = Buffers {
+            states: graph.deferred.map_or(0, |d| d.states),
             edge_src: graph.edge_src.ptr,
             edge_dst: graph.edge_dst.ptr,
             edge_bits: graph.edge_bits.ptr,
@@ -263,14 +292,20 @@ fn check_graph(
             n_init,
             initial_mask,
         };
-        let mut search = Search { ctx, module, ctrl: &ctrl, buffers, params, cross_stutter };
+        let mut search = Search {
+            ctx,
+            module,
+            ctrl: &ctrl,
+            buffers,
+            params,
+            deferred: graph.deferred,
+            cross_stutter,
+        };
         search.reach(graph.level_edge_ranges)?;
-        if search.trim()? && search.accepting_cycle()? {
-            return Ok(Some(PackedOutcome::LivenessViolation {
-                distinct: graph.seen_count as u64,
-                generated: graph.generated,
-                depth: graph.depth,
-            }));
+        if search.trim()?
+            && let Some(outcome) = search.accepting_cycle(&graph)?
+        {
+            return Ok(Some(outcome));
         }
     }
     Ok(None)

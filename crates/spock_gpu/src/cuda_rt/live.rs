@@ -8,7 +8,16 @@ use crate::lower::PackedLiveness;
 
 mod scc;
 
+#[derive(Clone, Copy)]
+struct Deferred<'a> {
+    program: &'a PackedProgram,
+    module: &'a CudaMod<'a>,
+    states: CuDevicePtr,
+}
+
 struct Graph<'a> {
+    // Only model-specific fairness kernels need the original packed states.
+    deferred: Option<Deferred<'a>>,
     n_init: usize,
     seen_count: usize,
     edge_count: usize,
@@ -117,7 +126,12 @@ pub(super) fn run(
         return Err("invalid CUDA liveness initial state layout or count".to_owned());
     }
     let compile_start = Instant::now();
-    let source = crate::cuda::emit_cuda_liveness(prog)?;
+    let mut source = crate::cuda::emit_cuda_liveness(prog)?;
+    let defer = live.deferred_steps != 0;
+    if defer {
+        scc::append_fair(&mut source)?;
+        source = crate::msl::within_cap(source, crate::msl::CodegenTarget::Cuda)?;
+    }
     let (module, _, _, _) = compile_and_load(ctx, &source, budget)?;
     let f_expand = module.func("live_expand")?;
     let f_claim = module.func("live_claim")?;
@@ -271,8 +285,12 @@ pub(super) fn run(
         stats.bfs_ms = start.elapsed().as_secs_f64() * 1e3;
         return Ok((out, stats));
     }
-    drop(states);
+    let deferred = defer.then_some(Deferred { program: prog, module: &module, states: states.ptr });
+    if !defer {
+        drop(states);
+    }
     let graph = Graph {
+        deferred,
         n_init,
         seen_count: table.count as usize,
         edge_count: edges,

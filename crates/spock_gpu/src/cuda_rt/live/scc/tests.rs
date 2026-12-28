@@ -45,6 +45,7 @@ fn accepting(
     let dst = upload(&edges.iter().map(|e| e.1).collect::<Vec<_>>());
     let labels = upload(&edges.iter().map(|e| e.2).collect::<Vec<_>>());
     let graph = Graph {
+        deferred: None,
         n_init,
         seen_count: states.len(),
         edge_count: edges.len(),

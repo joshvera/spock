@@ -137,6 +137,10 @@ pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> Result<String, SourceT
 pub fn emit_msl_liveness(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     let mut s = emit_liveness_body(prog, CodegenTarget::Msl)?;
     s.push_str(LIVE_REC_KERNELS);
+    if prog.liveness.as_ref().is_some_and(|live| live.deferred_steps != 0) {
+        s.push_str(scc_helpers());
+        s.push_str(include_str!("metal_fair_edges.metal"));
+    }
     within_cap(s, CodegenTarget::Msl)
 }
 
@@ -154,37 +158,38 @@ pub(crate) fn emit_liveness_body(
     let mut s = emit_body(prog, target, true)?;
     let mut live_src = Source::default();
 
-    // Evaluate all state liveness predicates into a 32-bit bitmask.
-    writeln!(
-        live_src,
-        "{device}__attribute__((noinline)) uint live_eval_state({thread}const uint* cur, {thread}uint& flags) {{"
-    );
-    writeln!(live_src, "    uint bits = 0u;");
-    for (i, pred) in live.state_preds.iter().enumerate() {
-        let mut eg = ExprGen::new(use_i32);
-        writeln!(live_src, "    {{ // state_pred {i}");
-        let v = eg.emit(&mut live_src, pred, false, "        ");
-        writeln!(live_src, "        if (flags != 0u) return 0u;");
-        writeln!(live_src, "        if ({v} != Val(0)) bits |= (1u << {i}u);");
-        writeln!(live_src, "    }}");
+    for (kind, preds, deferred, step) in [
+        ("state", &live.state_preds, 0, false),
+        ("step", &live.step_preds, live.deferred_steps, true),
+    ] {
+        let next = if step { format!(", {thread}const uint* next") } else { String::new() };
+        for (name, mask) in [("", !deferred), ("fair_", deferred)] {
+            if mask == 0 && !name.is_empty() {
+                continue;
+            }
+            writeln!(
+                live_src,
+                "{device}__attribute__((noinline)) uint live_eval_{name}{kind}({thread}const uint* cur{next}, {thread}uint& flags) {{"
+            );
+            writeln!(live_src, "    uint bits = 0u;");
+            for (i, pred) in preds.iter().enumerate() {
+                if mask & (1u32 << i) == 0 {
+                    continue;
+                }
+                let mut eg = ExprGen::new(use_i32);
+                writeln!(live_src, "    {{ // {kind}_pred {i}");
+                let v = eg.emit(&mut live_src, pred, step, "        ");
+                writeln!(live_src, "        if (flags != 0u) return 0u;");
+                writeln!(live_src, "        if ({v} != Val(0)) bits |= (1u << {i}u);");
+                writeln!(live_src, "    }}");
+            }
+            writeln!(live_src, "    return bits;\n}}\n");
+        }
     }
-    writeln!(live_src, "    return bits;\n}}\n");
-
-    // Evaluate all step liveness predicates into a 32-bit bitmask.
-    writeln!(
-        live_src,
-        "{device}__attribute__((noinline)) uint live_eval_step({thread}const uint* cur, {thread}const uint* next, {thread}uint& flags) {{"
-    );
-    writeln!(live_src, "    uint bits = 0u;");
-    for (i, pred) in live.step_preds.iter().enumerate() {
-        let mut eg = ExprGen::new(use_i32);
-        writeln!(live_src, "    {{ // step_pred {i}");
-        let v = eg.emit(&mut live_src, pred, true, "        ");
-        writeln!(live_src, "        if (flags != 0u) return 0u;");
-        writeln!(live_src, "        if ({v} != Val(0)) bits |= (1u << {i}u);");
-        writeln!(live_src, "    }}");
+    if live.deferred_steps != 0 {
+        let ready = if live.step_preds.len() < 32 { 1u32 << 31 } else { 0 };
+        writeln!(live_src, "#define LIVE_FAIR_STEPS 1\n#define LIVE_STEP_READY {ready}u");
     }
-    writeln!(live_src, "    return bits;\n}}\n");
 
     s.push_str(&live_src.into_string());
     within_cap(s, target)
@@ -195,6 +200,17 @@ pub(crate) fn emit_liveness_body(
 /// liveness models).
 pub fn emit_msl_liveness_scc() -> &'static str {
     LIVE_SCC_MSL
+}
+
+/// Helpers shared by the cached SCC library and model-specific fairness kernels.
+pub(crate) fn scc_helpers() -> &'static str {
+    LIVE_SCC_MSL
+        .split_once("\nkernel void ")
+        .unwrap()
+        .0
+        .split_once("using namespace metal;")
+        .unwrap()
+        .1
 }
 
 /// The shared body (helpers, predicates, actions, `run_actions`) of every MSL and CUDA source.
@@ -4791,7 +4807,8 @@ kernel void live_eval_all_states(
 
 "#;
 
-const LIVE_SCC_MSL: &str = r#"
+const LIVE_SCC_MSL: &str = concat!(
+    r#"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -5410,56 +5427,9 @@ kernel void live_scc_check_verts(
     }
 }
 
-kernel void live_scc_check_edges(
-    device const uint*     act_edges  [[buffer(0)]],
-    device const uint*     edge_src   [[buffer(1)]],
-    device const uint*     edge_dst   [[buffer(2)]],
-    device const uint*     edge_bits  [[buffer(3)]],
-    device const uint*     state_bits [[buffer(4)]],
-    device const uint*     active     [[buffer(5)]],
-    device const uint*     color      [[buffer(6)]],
-    device const uint*     rev_mark   [[buffer(7)]],
-    device atomic_uint*    scc_wf_tk  [[buffer(8)]],
-    device atomic_uint*    scc_sf_tk  [[buffer(9)]],
-    device atomic_uint*    scc_cycle  [[buffer(10)]],
-    constant LiveSccParams& sp        [[buffer(11)]],
-    uint                   gid        [[thread_position_in_grid]])
-{
-    if (gid >= sp.n_active_edges) return;
-    uint e = act_edges[gid];
-    uint s = edge_src[e];
-    uint t = edge_dst[e];
-    uint sb = state_bits[s];
-    uint eb = edge_bits[e];
-    uint K = sp.n_auto;
-    uint su = s * K;
-    uint tv = t * K;
-    uint wf_tk = (sp.n_wf > 0u) ? live_wf_taken_mask(sp, eb) : 0u;
-    uint sf_tk = (sp.n_sf > 0u) ? live_sf_taken_mask(sp, eb) : 0u;
-    for (uint q = 0u; q < K; ++q) {
-        uint u = su + q;
-        if (active[u] == 0u || rev_mark[u] == 0u) continue;
-        if (!live_q_open(sp, sb, q) || !live_q_step_ok(sp, eb, q)) continue;
-        uint cu = color[u];
-        uint nm = sp.q_next_mask[q];
-        while (nm != 0u) {
-            uint q2 = ctz(nm);
-            nm &= nm - 1u;
-            uint v = tv + q2;
-            if (active[v] == 0u || rev_mark[v] == 0u || color[v] != cu) continue;
-            uint r = cu - 1u;
-            if (atomic_load_explicit(&scc_cycle[r], memory_order_relaxed) == 0u) {
-                atomic_store_explicit(&scc_cycle[r], 1u, memory_order_relaxed);
-            }
-            if (wf_tk != 0u && (atomic_load_explicit(&scc_wf_tk[r], memory_order_relaxed) & wf_tk) != wf_tk) {
-                atomic_fetch_or_explicit(&scc_wf_tk[r], wf_tk, memory_order_relaxed);
-            }
-            if (sf_tk != 0u && (atomic_load_explicit(&scc_sf_tk[r], memory_order_relaxed) & sf_tk) != sf_tk) {
-                atomic_fetch_or_explicit(&scc_sf_tk[r], sf_tk, memory_order_relaxed);
-            }
-        }
-    }
-}
+"#,
+    include_str!("metal_fair_edges.metal"),
+    r#"
 
 kernel void live_scc_decide(
     device const uint*     active       [[buffer(0)]],
@@ -5529,4 +5499,5 @@ kernel void live_scc_advance(
         atomic_store_explicit(&ctrl[1], 1u, memory_order_relaxed);
     }
 }
-"#;
+"#
+);

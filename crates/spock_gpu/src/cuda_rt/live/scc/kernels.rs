@@ -24,6 +24,7 @@ macro_rules! buffers {
 }
 
 buffers!(
+    states,
     edge_src,
     edge_dst,
     edge_bits,
@@ -84,16 +85,25 @@ extern "C" __global__ void live_scc_seed(Buffers b, LiveSccParams sp) {
 "#;
 
 pub(super) fn source() -> Result<String, String> {
-    use std::fmt::Write;
     let mut src = CUDA_PREAMBLE.to_owned();
+    preamble(&mut src);
+    src.push_str(SEED);
+    let recurrence = include_str!("../../../metal_recurrence.metal");
+    let blocks = emit_msl_liveness_scc().split("\nkernel void ").skip(1);
+    append(&mut src, blocks.chain(recurrence.split("\nkernel void ").skip(1)))?;
+    Ok(src)
+}
+
+pub(super) fn append_fair(src: &mut String) -> Result<(), String> {
+    preamble(src);
+    append(src, include_str!("../../../metal_fair_edges.metal").split("\nkernel void ").skip(1))
+}
+
+fn preamble(src: &mut String) {
+    use std::fmt::Write;
     src.push_str(CUDA_INTRINSICS);
     src.push_str(DECL);
-    let mut blocks = emit_msl_liveness_scc().split("\nkernel void ");
-    let (_, helpers) = blocks
-        .next()
-        .unwrap()
-        .split_once("using namespace metal;")
-        .ok_or("missing shared SCC preamble")?;
+    let helpers = crate::msl::scc_helpers();
     src.push_str(
         &helpers
             .replace("constant LiveSccParams&", "const LiveSccParams&")
@@ -107,12 +117,12 @@ pub(super) fn source() -> Result<String, String> {
         size_of::<LiveSccParams>()
     )
     .unwrap();
-    src.push_str(SEED);
+}
 
-    // Replace the Metal binding list, leaving each kernel body intact. A
-    // new or renamed buffer must also be present in Buffers to compile.
-    let recurrence = include_str!("../../../metal_recurrence.metal");
-    for block in blocks.chain(recurrence.split("\nkernel void ").skip(1)) {
+fn append<'a>(src: &mut String, blocks: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    use std::fmt::Write;
+    // Replace the Metal bindings and keep each kernel body intact.
+    for block in blocks {
         let (signature, body) = block.split_once("\n{").ok_or("invalid SCC kernel")?;
         let (name, params) = signature.split_once('(').ok_or("missing SCC parameter list")?;
         writeln!(src, "extern \"C\" __global__ void {name}(Buffers b, LiveSccParams sp) {{")
@@ -144,5 +154,5 @@ pub(super) fn source() -> Result<String, String> {
         src.push_str(body);
         src.push('\n');
     }
-    Ok(src)
+    Ok(())
 }

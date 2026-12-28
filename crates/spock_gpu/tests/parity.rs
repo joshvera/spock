@@ -3760,3 +3760,132 @@ fn fairness_extracted_from_a_property_is_not_deferred() {
         });
     }
 }
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg_attr(target_os = "linux", ignore = "requires an NVIDIA GPU and CUDA-capable clang++")]
+#[test]
+fn native_liveness_fairness_demand() {
+    // Match the CPU's candidate SCC coverage, including across parts and properties.
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { any x in 0..=2 { Self { x } } }
+            action advance(self) -> State { Self { x: (self.x + 1) % 3 } }
+            action reverse(self) -> State { Self { x: (self.x + 2) % 3 } }
+            action partial(self) -> State {
+                require 1 / self.x == 1;
+                Self { x: 0 }
+            }
+            action reverse_or_partial(self) -> State { any { self.reverse(), self.partial() } }
+            action to_two(self) -> State {
+                require 1 / (2 - self.x) >= 0;
+                Self { x: 2 }
+            }
+        }
+        fn forward() -> Temporal {
+            always(eventually(fn(s: State, t: State) { t.x == (s.x + 1) % 3 }))
+        }
+        fn backward() -> Temporal {
+            always(eventually(fn(s: State, t: State) { t.x == (s.x + 2) % 3 }))
+        }
+        fn twice() -> Temporal { forward() && forward() }
+        fn both() -> Temporal { forward() && backward() }
+        fn seen_two() -> Temporal { always(eventually(fn(s: State) { s.x == 2 })) }
+        fn seen_zero() -> Temporal { always(eventually(fn(s: State) { s.x == 0 })) }
+        fn initial() -> Temporal { eventually(fn(s: State) { s.x == 0 }) }
+        fn extracted() -> Temporal { weakly_fair(State::to_two) ==> seen_two() }
+        model early {
+            init = State::init;
+            next = State::next;
+            fairness = [strongly_fair(State::advance), weakly_fair(State::reverse_or_partial)];
+            properties = [twice];
+        }
+        model late_edge { ..early; properties = [forward, backward]; }
+        model late_part { ..early; properties = [both]; }
+        model forward_only { ..late_edge; fairness = [strongly_fair(State::advance)]; }
+        model states { ..early; fairness = [weakly_fair(State::to_two)]; properties = [seen_two]; }
+        model strong { ..states; fairness = [strongly_fair(State::to_two)]; }
+        model late_state { ..states; properties = [seen_two, seen_zero]; }
+        model none { ..states; properties = [initial]; }
+        model formula { ..states; fairness = []; properties = [extracted]; }
+    "#;
+    let opts = Options { workers: 1, por: false, ..Options::default() };
+    let run = |model: &str| {
+        let prog = load_src(src, model);
+        let cpu = cpu_check(&prog, &opts);
+        let GpuCheckResult::Checked { report, replayed_on_cpu, .. } =
+            gpu_check(&prog, &opts, Backend::Auto).expect("native liveness")
+        else {
+            panic!("{model}: expected a native GPU check");
+        };
+        assert_eq!(report.outcome, cpu.outcome, "{model}");
+        assert_eq!(report.unchecked, cpu.unchecked, "{model}");
+        assert_eq!(
+            (report.distinct, report.generated, report.depth),
+            (cpu.distinct, cpu.generated, cpu.depth),
+            "{model}"
+        );
+        assert_eq!(replayed_on_cpu, !matches!(cpu.outcome, Outcome::Ok), "{model}");
+
+        // A false-positive GPU lasso also causes replay, which can mask a missed fault.
+        // Check the raw classification in addition to the public report.
+        use spock_gpu::{
+            eval::PackedOutcome, lower::lower_with_total_maps_and_live, run_native_gpu,
+        };
+        if !matches!(cpu.outcome, Outcome::Ok) {
+            let (packed, init, generated) = spock_engine::seed_with(&prog, &opts, |seed| {
+                let spock_engine::RawSeedResult::Ready(raw) = seed else {
+                    panic!("{model}: missing live seed");
+                };
+                let packed = lower_with_total_maps_and_live(
+                    raw.lowered_program(),
+                    raw.consts(),
+                    vec![false],
+                    6,
+                    3,
+                    false,
+                    raw.live_plan(),
+                )
+                .expect("lower live model");
+                let init: Vec<_> = (0..raw.len())
+                    .map(|i| packed.layout.pack_state_raw(&raw, i, &[false]).unwrap())
+                    .collect();
+                (packed, init, raw.init_generated())
+            });
+            let (outcome, _) = run_native_gpu(&packed, &init, generated, None).unwrap();
+            match cpu.outcome {
+                Outcome::Error { .. } => assert_eq!(outcome, PackedOutcome::EvalError, "{model}"),
+                Outcome::TemporalViolated { .. } => assert!(
+                    matches!(outcome, PackedOutcome::LivenessViolation { .. }),
+                    "{model}: {outcome:?}"
+                ),
+                _ => panic!("{model}: unexpected outcome {:?}", cpu.outcome),
+            }
+        }
+
+        report
+    };
+
+    // !seen_two omits 2. !forward visits all states but only reverse edges and
+    // stutters, so reverse_or_partial never needs its second arm from state 0.
+    assert_eq!(run("early").outcome, Outcome::Ok);
+    // New states and new edges between already-seen states must both be checked.
+    // Fairness in the formula itself is evaluated with the formula.
+    for (model, unchecked, context) in [
+        ("late_edge", "backward", "the fairness"),
+        ("late_part", "both", "the fairness"),
+        ("formula", "extracted", "extracted"),
+    ] {
+        let report = run(model);
+        assert_eq!(report.unchecked, [unchecked], "{model}");
+        let Outcome::Error { message, .. } = report.outcome else {
+            panic!("{model}: expected the demanded fairness fault");
+        };
+        assert_eq!(message, format!("evaluating {context}: division by zero"), "{model}");
+    }
+    assert!(matches!(
+        run("forward_only").outcome,
+        Outcome::TemporalViolated { name, .. } if name == "backward"
+    ));
+}

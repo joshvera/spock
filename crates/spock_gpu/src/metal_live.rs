@@ -49,7 +49,9 @@ const LIVE_REC_KERNEL_NAMES: &[&str] = &[
     "live_record_resolve",
     "live_rehash_table",
     "live_eval_all_states",
+    "live_scc_check_edges",
 ];
+const RECORD_ONLY: &[&str] = LIVE_REC_KERNEL_NAMES.split_at(6).0;
 
 const LIVE_SCC_KERNEL_NAMES: &[&str] = &[
     "live_scc_reach_edges",
@@ -201,9 +203,12 @@ pub(crate) fn run_metal_liveness(
 
     let t_compile = Instant::now();
     let msl = emit_msl_liveness(prog).map_err(|e| e.to_string())?;
-    let (_lib, rec_pipes) = compile_library_with_deadline(msl, LIVE_REC_KERNEL_NAMES)?;
+    let defer = live.deferred_steps != 0;
+    let kernels = if defer { LIVE_REC_KERNEL_NAMES } else { RECORD_ONLY };
+    let (_lib, rec_pipes) = compile_library_with_deadline(msl, kernels)?;
     let scc_pipes = scc_pipelines()?;
-    let [p_expand, p_claim, p_commit, p_resolve, p_rehash, p_eval_states] = rec_pipes.as_slice()
+    let [p_expand, p_claim, p_commit, p_resolve, p_rehash, p_eval_states, deferred @ ..] =
+        rec_pipes.as_slice()
     else {
         unreachable!()
     };
@@ -850,8 +855,7 @@ pub(crate) fn run_metal_liveness(
     if let Some(outcome) = decode_fault(prog, eval_st, depth) {
         return Ok((outcome, make_stats(depth, rehashes, table_cap, states_cap)));
     }
-    // `states_buf` is no longer needed once `state_bits_buf` is computed.
-    drop(states_buf);
+    let fair_states = defer.then_some(states_buf);
     let t_eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
     let t_scc_total = Instant::now();
     let mut t_reach_ms = 0.0f64;
@@ -1328,6 +1332,8 @@ pub(crate) fn run_metal_liveness(
             // one commit.
             unsafe {
                 let c = scc_ctrl_buf.contents() as *mut u32;
+                // Propagation has finished. ctrl[0] now reports predicate faults.
+                *c = 0;
                 *c.add(1) = 0;
                 *c.add(2) = 0;
                 *c.add(3) = 0;
@@ -1373,7 +1379,15 @@ pub(crate) fn run_metal_liveness(
                     enc.set_buffer(9, Some(&scc_sf_tk_buf), 0);
                     enc.set_buffer(10, Some(&scc_cycle_buf), 0);
                     enc.set_bytes(11, sp_size, &sp as *const _ as *const _);
-                    dispatch_1d(enc, p_check_edges, n_act_edges);
+                    let pipe = if let Some(states) = &fair_states {
+                        enc.set_buffer(12, Some(states), 0);
+                        enc.set_buffer(13, Some(&scc_acc_buf), 0);
+                        enc.set_buffer(14, Some(&scc_ctrl_buf), 0);
+                        &deferred[0]
+                    } else {
+                        p_check_edges
+                    };
+                    dispatch_1d(enc, pipe, n_act_edges);
                     enc.end_encoding();
                 }
                 {
@@ -1425,10 +1439,16 @@ pub(crate) fn run_metal_liveness(
                 wait_cmd(cb)?;
             }
 
-            let (any_active, found_violation, next_edges) = unsafe {
+            let (fault_kind, any_active, found_violation, next_edges) = unsafe {
                 let c = scc_ctrl_buf.contents() as *const u32;
-                (*c.add(1), *c.add(2), *c.add(3) as usize)
+                (*c, *c.add(1), *c.add(2), *c.add(3) as usize)
             };
+            if fault_kind != 0 {
+                let status = StatusWords { fault_kind, ..StatusWords::default() };
+                if let Some(outcome) = decode_fault(prog, status, depth) {
+                    return Ok((outcome, make_stats(depth, rehashes, table_cap, states_cap)));
+                }
+            }
             if found_violation != 0 {
                 return Ok((
                     PackedOutcome::LivenessViolation {
