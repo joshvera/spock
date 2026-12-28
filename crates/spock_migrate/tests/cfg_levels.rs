@@ -147,3 +147,15 @@ fn state_and_temporal_operands_do_not_expose_nested_actions() {
             .unwrap_or_else(|err| panic!("{body}: {err}"));
     }
 }
+
+#[test]
+fn temporal_modalities_respect_scoped_operands() {
+    let cfg = "INIT Init NEXT Next PROPERTY Live";
+    for body in
+        ["[]<>(lab:: x' = 1)", "[]<>(LET a == 1 IN x' = a)", "[]<>(LET A(v) == x' = v IN A(1))"]
+    {
+        let src = MODEL.replace("====", &format!("Live == {body}\n===="));
+        migrate_str(&src, Some(cfg), &MigrateOptions::default())
+            .unwrap_or_else(|err| panic!("{body}: {err}"));
+    }
+}

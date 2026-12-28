@@ -61,7 +61,10 @@ impl<'a> PropertyLevels<'a> {
             | Infix(InfixOp::Guarantees, _, _) => false,
             Prefix(op @ (Always | Eventually), body) => {
                 let diamond = *op == Eventually;
+                // SANY checks the bracket shape of direct operator applications,
+                // not a scoped expression such as a LET or a label.
                 if child(body)?
+                    && !matches!(body.kind, Let { .. })
                     && !matches!(body.kind, Stutter { no_stutter, .. } if no_stutter == diamond)
                 {
                     return Err(if diamond { "<> requires <<A>>_v" } else { "[] requires [A]_v" });

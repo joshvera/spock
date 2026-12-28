@@ -598,6 +598,12 @@ fn expand_primed_arg_calls(
     if depth > 8 {
         return expr.clone();
     }
+    // Scope-only wrappers no longer affect any remaining lowering passes.
+    if let ExprKind::Let { defs, body } = &expr.kind
+        && defs.is_empty()
+    {
+        return expand_primed_arg_calls(body, op_defs, overrides, depth);
+    }
     if let ExprKind::Apply { callee, args } = &expr.kind
         && let ExprKind::Ident(fname) = &callee.kind
         && args.iter().any(crate::action::expr_has_prime)
@@ -660,9 +666,7 @@ fn inline_let_ops_in_expr(expr: &Expr, depth: usize) -> Expr {
         if !local_ops.is_empty() {
             new_body = expand_local_op_calls(&new_body, &local_ops, depth + 1);
         }
-        if remaining.is_empty() {
-            return new_body;
-        }
+        // Retain the LET boundary until configured property levels are checked.
         return Expr::new(ExprKind::Let { defs: remaining, body: Box::new(new_body) }, sp);
     }
     map_expr_children(expr, &|c| inline_let_ops_in_expr(c, depth))
@@ -1196,9 +1200,7 @@ fn hoist_rec_let_in_expr(
         for (old_o, new_o, cap) in &op_rewrites {
             new_body = rewrite_op_apply_to_call(&new_body, old_o, new_o, cap);
         }
-        if remaining_defs.is_empty() {
-            return new_body;
-        }
+        // Retain the LET boundary until configured property levels are checked.
         return Expr::new(ExprKind::Let { defs: remaining_defs, body: Box::new(new_body) }, sp);
     }
     if let ExprKind::Quant { kind, bounds, body } = &expr.kind {
@@ -2157,7 +2159,10 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
         }
         "label" => {
             if let Some(inner) = node.child_by_field_name("expression") {
-                lower_expr(inner, src)
+                // Like LET, a label introduces a scope rather than a direct
+                // operator application for the temporal operand check.
+                let body = Box::new(lower_expr(inner, src));
+                Expr::new(ExprKind::Let { defs: Vec::new(), body }, sp)
             } else {
                 Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp)
             }
