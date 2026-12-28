@@ -1393,12 +1393,14 @@ fn check_program_differentially(
 
     // 8. Optional inductive proof soundness oracle (`--prove`):
     //    If `spock prove` returns `ProveOutcome::Proved`, exact BFS MUST NEVER report an
-    //    invariant or step-property violation!
+    //    invariant, contract or step-property violation!
     if args.prove {
         if !program.model.properties.is_empty()
             || !program.model.constraints.is_empty()
             || !program.model.step_constraints.is_empty()
-            || (program.model.invariants.is_empty() && program.model.step_properties.is_empty())
+            || (program.model.invariants.is_empty()
+                && program.model.step_properties.is_empty()
+                && !program.has_contracts())
         {
             summary.prove_skipped += 1;
         } else {
@@ -1422,7 +1424,9 @@ fn check_program_differentially(
                         trace.record_feature(24, 1);
                         if matches!(
                             jit_1w.outcome,
-                            Outcome::InvariantViolated { .. } | Outcome::PropertyViolated { .. }
+                            Outcome::InvariantViolated { .. }
+                                | Outcome::PropertyViolated { .. }
+                                | Outcome::ContractViolated { .. }
                         ) {
                             return Some(Disagreement {
                                 oracle: "prove_unsound",
@@ -1955,6 +1959,10 @@ fn compare_strict(lhs: &Report, rhs: &Report, same_worker_count: bool) -> Option
             Outcome::InvariantViolated { trace: b, .. },
         )
         | (
+            Outcome::ContractViolated { trace: a, .. },
+            Outcome::ContractViolated { trace: b, .. },
+        )
+        | (
             Outcome::PropertyViolated { trace: a, .. },
             Outcome::PropertyViolated { trace: b, .. },
         )
@@ -2002,6 +2010,10 @@ fn compare_exact_vs_reduced(exact: &Report, reduced: &Report) -> Option<String> 
         (
             Outcome::InvariantViolated { trace: a, .. },
             Outcome::InvariantViolated { trace: b, .. },
+        )
+        | (
+            Outcome::ContractViolated { trace: a, .. },
+            Outcome::ContractViolated { trace: b, .. },
         )
         | (
             Outcome::PropertyViolated { trace: a, .. },
@@ -2078,7 +2090,7 @@ fn compare_cpu_vs_smt(
         SymbolicOutcome::Unknown { .. } | SymbolicOutcome::Error { .. } => return None,
     };
 
-    let max_trace_len = smt_depth + 1;
+    let max_trace_len = smt_depth.saturating_add(1);
     let reason: Option<String> = match (&cpu.outcome, smt) {
         (Outcome::Ok, SymbolicOutcome::Ok) => None,
         (Outcome::Ok, SymbolicOutcome::AssumptionViolated { name }) => {
@@ -2087,10 +2099,13 @@ fn compare_cpu_vs_smt(
         (Outcome::Ok, SymbolicOutcome::ContractViolated { name, .. }) => {
             Some(format!("SMT found a contract failure in {name} but explicit search passed"))
         }
-        (Outcome::ContractViolated { name, trace, .. }, SymbolicOutcome::Ok)
-            if trace.len() <= smt_depth =>
-        {
-            Some(format!("explicit search found a contract failure in {name} but SMT passed"))
+        // A contract trace ends at the calling state. SMT checks outgoing
+        // calls at the final unrolled state too, including at depth zero.
+        (Outcome::ContractViolated { name, trace, .. }, SymbolicOutcome::Ok) => {
+            (trace.len() <= max_trace_len).then(|| format!(
+                "explicit search found a contract failure in {name} at len {} but SMT passed through depth {smt_depth}",
+                trace.len()
+            ))
         }
         (Outcome::Ok, SymbolicOutcome::InvariantViolated { name, trace }) => Some(format!(
             "CPU ok, but SMT reported invariant violation `{name}` at len {}",
@@ -2127,6 +2142,10 @@ fn compare_cpu_vs_smt(
         // Bounded symbolic checking checks invariants & step properties, not deadlocks.
         (Outcome::Deadlock { .. }, SymbolicOutcome::Ok) => None,
         (
+            Outcome::ContractViolated { trace: ct, .. },
+            SymbolicOutcome::ContractViolated { trace: st, .. },
+        )
+        | (
             Outcome::InvariantViolated { trace: ct, .. },
             SymbolicOutcome::InvariantViolated { trace: st, .. },
         )
@@ -2408,6 +2427,42 @@ mod tests {
         assert!(!havoc.is_empty());
         let shrunk = delta_shrink(base, |s| s.contains("action next"));
         assert!(shrunk.lines().count() < base.lines().count());
+    }
+
+    #[test]
+    fn contract_oracles_compare_calling_prefixes_within_the_unrolled_depth() {
+        let source = r#"
+struct S { x: Int }
+impl S {
+    action init() -> S { S { x: 2 } }
+    action next(self) -> S ensures result.x > 0 { S { x: self.x - 1 } }
+}
+model m { init = S::init; next = S::next; }
+"#;
+        let program = spock_types::load("contract.spock", source, None).unwrap();
+        let opts =
+            Options { workers: 1, progress: false, max_distinct: Some(5), ..Options::exact() };
+        let cpu = spock_engine::check_on(&program, &opts, Backend::Vm);
+        let Outcome::ContractViolated { trace, name, .. } = &cpu.outcome else {
+            panic!("{:?}", cpu.outcome);
+        };
+        assert_eq!(trace.len(), 2);
+        assert!(compare_cpu_vs_smt(&cpu, &SymbolicOutcome::Ok, 0).is_none());
+        assert!(compare_cpu_vs_smt(&cpu, &SymbolicOutcome::Ok, 1).is_some());
+        let smt = SymbolicOutcome::ContractViolated {
+            name: name.clone(),
+            post: true,
+            span: None,
+            trace: vec![spock_smt::DecodedState { fields: vec![], action: None, args: vec![] }; 2],
+        };
+        assert!(compare_cpu_vs_smt(&cpu, &smt, 1).is_none());
+        let earlier = source.replace("x: 2", "x: 1");
+        let earlier = spock_types::load("contract.spock", &earlier, None).unwrap();
+        let shorter = spock_engine::check_on(&earlier, &opts, Backend::Vm);
+        assert!(compare_cpu_vs_smt(&shorter, &SymbolicOutcome::Ok, 0).is_some());
+        assert!(compare_cpu_vs_smt(&shorter, &smt, 1).is_some());
+        assert!(compare_strict(&cpu, &shorter, true).is_some());
+        assert!(compare_exact_vs_reduced(&cpu, &shorter).is_some());
     }
 
     #[test]
