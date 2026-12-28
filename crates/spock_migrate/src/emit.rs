@@ -606,8 +606,15 @@ impl<'a> Emitter<'a> {
         }
         // A property's fairness names its action as the model's does.
         for name in self.compute_reachable_ops(&skip_ops) {
-            if let Some(&d) = self.defs.get(name.as_str()) {
-                fairness_action_names(&d.body, &mut next_reachable);
+            let Some(&d) = self.defs.get(name.as_str()) else { continue };
+            let mut actions = Vec::new();
+            fairness_actions(&d.body, &mut actions);
+            for action in actions {
+                // One that leaves a variable unsaid is written out instead.
+                let assigned = self.assigned_variables(&action, 32);
+                if self.module.variables.iter().all(|v| assigned.contains(v)) {
+                    free_idents(&action, &mut next_reachable);
+                }
             }
         }
         nr_work.extend(next_reachable.iter().cloned());
@@ -2479,10 +2486,13 @@ impl<'a> Emitter<'a> {
                     .iter()
                     .map(|part| self.emit_expr(part, &scope, None))
                     .collect::<BTreeSet<_>>();
-                if !self.assigns_exactly(&expanded, &parts, &scope, 32) {
+                let way = vec![expanded];
+                let mut budget = 512;
+                let Some(guard_body) =
+                    self.exact_enabled(way, Said::default(), &parts, &scope, &mut budget)
+                else {
                     return self.unresolved_expr(what);
-                }
-                let guard_body = self.emit_enabled_body(&expanded, &scope, true);
+                };
                 let guard = format!("fn(st: State) {{ {guard_body} }}");
                 let step = self.emit_step_temporal_arg_in(action, vars, true, tscope);
                 if *strong {
@@ -11243,63 +11253,128 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Whether each way of taking the action `expr` is conditions on the current state and one
-    /// value for each of `parts`. Then, and not otherwise, `emit_enabled_body` says exactly when
-    /// a step that changes `parts` is enabled.
-    fn assigns_exactly(
+    /// `ENABLED <<A>>_v` as a condition on `st`, where `rest` holds what is left of one way of
+    /// taking `A`, next conjunct last, and `parts` are the values that make up `v`: some choice
+    /// meets every condition and changes one of them. `None` unless `A` is conditions on the
+    /// current state and values for the next one, at most one for each and one for each part.
+    fn exact_enabled(
         &mut self,
-        expr: &Expr,
+        mut rest: Vec<Expr>,
+        mut said: Said,
         parts: &BTreeSet<String>,
         scope: &Scope,
-        depth: usize,
-    ) -> bool {
-        if depth == 0 {
-            return false;
-        }
-        match &expr.kind {
-            ExprKind::DisjList(es) => {
-                es.iter().all(|e| self.assigns_exactly(e, parts, scope, depth - 1))
+        budget: &mut usize,
+    ) -> Option<String> {
+        *budget = budget.checked_sub(1)?;
+        let Some(next) = rest.pop() else {
+            let changes = said.changes.join(" || ");
+            return parts
+                .iter()
+                .all(|p| said.values.contains(p))
+                .then(|| if changes.is_empty() { "false".to_string() } else { changes });
+        };
+        let guard = |emitter: &mut Self, e: &Expr| {
+            emitter.emit_expr(e, scope, Some(&Ty::Bool)).replace("self.", "st.")
+        };
+        match &next.kind {
+            ExprKind::ConjList(es) => {
+                rest.extend(es.iter().rev().cloned());
+                self.exact_enabled(rest, said, parts, scope, budget)
             }
-            ExprKind::ConjList(es) if es.len() == 1 => {
-                self.assigns_exactly(&es[0], parts, scope, depth - 1)
+            ExprKind::Infix(InfixOp::And, a, b) => {
+                rest.extend([(**b).clone(), (**a).clone()]);
+                self.exact_enabled(rest, said, parts, scope, budget)
             }
+            ExprKind::DisjList(es) => self.either(es, &rest, &said, parts, scope, budget),
             ExprKind::Infix(InfixOp::Or, a, b) => {
-                self.assigns_exactly(a, parts, scope, depth - 1)
-                    && self.assigns_exactly(b, parts, scope, depth - 1)
+                let es = [(**a).clone(), (**b).clone()];
+                self.either(&es, &rest, &said, parts, scope, budget)
             }
             ExprKind::If { cond, then_br, else_br } if !expr_has_prime(cond) => {
-                self.assigns_exactly(then_br, parts, scope, depth - 1)
-                    && self.assigns_exactly(else_br, parts, scope, depth - 1)
+                let cond = guard(self, cond);
+                let mut other = rest.clone();
+                other.push((**else_br).clone());
+                rest.push((**then_br).clone());
+                let then = self.exact_enabled(rest, said.clone(), parts, scope, budget)?;
+                let other = self.exact_enabled(other, said, parts, scope, budget)?;
+                Some(format!("(if {cond} {{ {then} }} else {{ {other} }})"))
+            }
+            ExprKind::Let { defs, body }
+                if defs.iter().all(|d| d.params.is_empty() && !expr_has_prime(&d.body)) =>
+            {
+                let values = defs.iter().map(|d| (d.name.clone(), d.body.clone())).collect();
+                rest.push(subst_expr(body, &values));
+                self.exact_enabled(rest, said, parts, scope, budget)
             }
             ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
-                let mut inner = scope.clone();
-                self.emit_binders_into(bounds, scope, &mut inner);
-                self.assigns_exactly(body, parts, &inner, depth - 1)
-            }
-            _ => {
-                let mut said = Vec::new();
-                for c in split_conjuncts(expr) {
-                    match &c.kind {
-                        ExprKind::Prefix(PrefixOp::Unchanged, unchanged) => {
-                            let mut each = Vec::new();
-                            self.subscript_parts(unchanged, 32, &mut each);
-                            let each: Vec<Expr> = each.into_iter().cloned().collect();
-                            said.extend(each.iter().map(|e| self.emit_expr(e, scope, None)));
-                        }
-                        ExprKind::Infix(InfixOp::Eq, lhs, rhs)
-                            if let ExprKind::Postfix(PostfixOp::Prime, target) = &lhs.kind
-                                && !expr_has_prime(rhs)
-                                && !is_action_expr(rhs, self.env) =>
-                        {
-                            said.push(self.emit_expr(target, scope, None));
-                        }
-                        _ if !expr_has_prime(c) && !is_action_expr(c, self.env) => {}
-                        _ => return false,
-                    }
+                // What is still to be written must not fall under this binder.
+                let mut free = said.names.clone();
+                for e in &rest {
+                    free_idents(e, &mut free);
                 }
-                said.len() == parts.len() && said.into_iter().collect::<BTreeSet<_>>() == *parts
+                let mut bound = bounds.iter().flat_map(|b| &b.pats).flat_map(BoundPat::names);
+                if bound.any(|name| free.contains(name)) {
+                    return None;
+                }
+                let mut inner = scope.clone();
+                let binders = self.emit_binders_into(bounds, scope, &mut inner);
+                let binders = binders.replace("self.", "st.");
+                rest.push((**body).clone());
+                let body = self.exact_enabled(rest, said, parts, &inner, budget)?;
+                Some(format!("(exists {binders} {{ {body} }})"))
             }
+            ExprKind::Prefix(PrefixOp::Unchanged, unchanged) => {
+                let mut each = Vec::new();
+                self.subscript_parts(unchanged, 32, &mut each);
+                let each: Vec<Expr> = each.into_iter().cloned().collect();
+                for value in &each {
+                    let value = self.emit_expr(value, scope, None);
+                    said.values.insert(value).then_some(())?;
+                }
+                self.exact_enabled(rest, said, parts, scope, budget)
+            }
+            ExprKind::Infix(InfixOp::Eq, lhs, rhs)
+                if let ExprKind::Postfix(PostfixOp::Prime, target) = &lhs.kind
+                    && !expr_has_prime(rhs)
+                    && !is_action_expr(rhs, self.env) =>
+            {
+                let value = self.emit_expr(target, scope, None);
+                let counts = parts.contains(&value);
+                said.values.insert(value).then_some(())?;
+                if counts {
+                    let kind = ExprKind::Infix(InfixOp::Neq, target.clone(), rhs.clone());
+                    let change = guard(self, &Expr::new(kind, next.span));
+                    said.changes.push(format!("({change})"));
+                    free_idents(&next, &mut said.names);
+                }
+                self.exact_enabled(rest, said, parts, scope, budget)
+            }
+            _ if !expr_has_prime(&next) && !is_action_expr(&next, self.env) => {
+                let cond = guard(self, &next);
+                let then = self.exact_enabled(rest, said, parts, scope, budget)?;
+                Some(format!("(({cond}) && ({then}))"))
+            }
+            _ => None,
         }
+    }
+
+    /// [`Self::exact_enabled`] for a choice between `es`.
+    fn either(
+        &mut self,
+        es: &[Expr],
+        rest: &[Expr],
+        said: &Said,
+        parts: &BTreeSet<String>,
+        scope: &Scope,
+        budget: &mut usize,
+    ) -> Option<String> {
+        let mut ways = Vec::new();
+        for e in es {
+            let mut rest = rest.to_vec();
+            rest.push(e.clone());
+            ways.push(self.exact_enabled(rest, said.clone(), parts, scope, budget)?);
+        }
+        Some(format!("({})", ways.join(" || ")))
     }
 
     /// The variables that every way of taking the action `expr` gives a next value to.
@@ -11915,12 +11990,22 @@ fn ty_has_unknown(t: &Ty) -> bool {
     }
 }
 
-/// The names in the actions of the fairness written in `expr`.
-fn fairness_action_names(expr: &Expr, out: &mut HashSet<String>) {
+/// What one way of taking an action says about the next state.
+#[derive(Clone, Default)]
+struct Said {
+    /// The values it gives a next value.
+    values: BTreeSet<String>,
+    /// Each condition under which one of the subscript's values changes, and the names they use.
+    changes: Vec<String>,
+    names: HashSet<String>,
+}
+
+/// The actions of the fairness written in `expr`.
+fn fairness_actions(expr: &Expr, out: &mut Vec<Expr>) {
     if let ExprKind::Fairness { action, .. } = &expr.kind {
-        free_idents(action, out);
+        out.push((**action).clone());
     }
-    visit_expr_children(expr, &mut |child| fairness_action_names(child, out));
+    visit_expr_children(expr, &mut |child| fairness_actions(child, out));
 }
 
 /// The variables `x` of the `x'` on the left of an assignment, which may be a tuple of them.

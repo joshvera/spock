@@ -1090,6 +1090,32 @@ fn fairness_over_what_an_action_says_is_written_out() {
 }
 
 #[test]
+fn fairness_over_a_nested_choice_asks_for_one_change_not_one_at_each_level() {
+    // `A` leaves `z` unsaid. It keeps `x` and flips `y`, so it is enabled by the change to `y`.
+    let choices = [
+        "x' = x /\\ (y' = 1 - y \\/ y' = y)",
+        "x' = x /\\ \\E v \\in {1 - y} : y' = v",
+        "(\\E v \\in {x} : x' = v) /\\ \\E v \\in {1 - y} : y' = v",
+    ];
+    for a in choices {
+        let check = |live: &str, tlc: Tlc| {
+            let tla = format!(
+                "---- MODULE T ----\nEXTENDS Integers\nVARIABLES x, y, z\nxy == <<x, y>>\n\
+                 Init == x = 0 /\\ y = 0 /\\ z = 0\nA == {a}\n\
+                 W == \\/ z' = 1 - z /\\ UNCHANGED <<x, y>>\n     \
+                 \\/ x' = 1 - x /\\ UNCHANGED <<y, z>>\n     \
+                 \\/ y' = 1 - y /\\ UNCHANGED <<x, z>>\n\
+                 Spec == Init /\\ [][W]_<<x, y, z>>\nLive == {live}\n====\n"
+            );
+            assert_ends_as_tlc(&format!("{a}: {live}"), &tla, LIVE_CFG, tlc);
+        };
+        check("WF_xy(A) => <>(y = 1)", Tlc::Ok(8));
+        check("WF_xy(A)", Tlc::Liveness);
+        check("WF_x(A)", Tlc::Ok(8));
+    }
+}
+
+#[test]
 fn record_built_in_place_is_tested_field_by_field() {
     let model = r#"
 ---- MODULE T ----
