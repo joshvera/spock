@@ -10305,7 +10305,7 @@ impl<'a> Emitter<'a> {
                         .collect();
                     format!("{{ {sn} {{ {} }} for {} }}", fnames.join(", "), binders.join(", "))
                 } else {
-                    format!("/* TODO: set of {sn} */ {{}}")
+                    unwritten_set(sn)
                 }
             }
             Ty::TaggedEnum(tn) => {
@@ -10340,25 +10340,26 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     if arms.is_empty() {
-                        format!("/* TODO: set of {tn} */ {{}}")
+                        unwritten_set(tn)
                     } else if arms.len() == 1 {
                         arms.remove(0)
                     } else {
                         format!("({})", arms.join(" | "))
                     }
                 } else {
-                    format!("/* TODO: set of {tn} */ {{}}")
+                    unwritten_set(tn)
                 }
             }
             Ty::Set(inner) => {
                 let inner_s = self.set_expr_for_type(inner);
                 if inner_s.contains("TODO") {
-                    format!("/* TODO: set of Set<{}> */ {{}}", inner.render())
+                    unwritten_set(&format!("Set<{}>", inner.render()))
                 } else {
                     format!("({inner_s}).subsets()")
                 }
             }
-            other => format!("/* TODO: set of {} */ {{}}", other.render()),
+            Ty::Nat => self.finite_nat_set().unwrap_or_else(|| unwritten_set("Nat")),
+            other => unwritten_set(&other.render()),
         }
     }
 
@@ -16801,6 +16802,12 @@ impl<'a> Emitter<'a> {
         let clause = self.inline_fairness(kw, &f.action, &f.vars, &scope);
         if f.binders.is_empty() { clause } else { format!("all {bs} {{ {clause} }}") }
     }
+}
+
+/// Stands for a set the importer cannot write. It does not typecheck, so no model is checked with
+/// the set left empty, and code that tries a set before using it can see the TODO.
+fn unwritten_set(what: &str) -> String {
+    format!("/* TODO: set of {what} */ _unresolved_tla_expression()")
 }
 
 fn replace_standalone_self(src: &str) -> String {

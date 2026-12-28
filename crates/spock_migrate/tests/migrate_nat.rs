@@ -300,3 +300,25 @@ fn lifted_functions_demand_a_natural_key_only_at_application() {
         }
     }
 }
+
+#[test]
+fn named_nat_domain_cannot_be_replaced_by_an_empty_set() {
+    let body = r#"Ballot == Nat
+Small == 0..20
+Msg == [type : {"a"}, b : {20}]
+Init == x = {}
+Next == x = {} /\ x' = {[type |-> "a", b |-> 20]}
+Inv == \A m \in x : {m.b} \cap Ballot = {}"#;
+    refuses(body, CFG);
+    for optimize in [true, false] {
+        for bound in ["Ballot <- Small", "Nat <- Small", "Nat = {0, 20}"] {
+            let cfg = format!("{CFG}CONSTANT {bound}\n");
+            assert!(
+                matches!(outcome(body, &cfg, optimize), Outcome::InvariantViolated { .. }),
+                "{bound}, optimize={optimize}"
+            );
+        }
+        let cfg = format!("{CFG}CONSTANT Nat = {{0, 18}}\n");
+        assert!(matches!(outcome(body, &cfg, optimize), Outcome::Ok));
+    }
+}
