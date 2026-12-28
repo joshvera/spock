@@ -37,6 +37,74 @@ pub fn is_stdlib_module(name: &str) -> bool {
     STDLIB_MODULES.contains(&name)
 }
 
+// Check the concrete tree before lowering erases parentheses and parser recovery.
+// A repaired tree is useful to an editor but must not become a different model.
+fn check_syntax(root: Node<'_>, src: &str) -> Result<(), String> {
+    fn symbol(node: Node<'_>) -> Option<&'static str> {
+        node.child_by_field_name("symbol").map(|sym| sym.kind())
+    }
+    fn at(node: Node<'_>, message: &str) -> String {
+        let pos = span_of(node);
+        format!("TLA+ line {}, column {}: {message}", pos.line, pos.col)
+    }
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.is_missing() {
+            return Err(at(node, &format!("missing {}", node.kind())));
+        }
+        if node.is_error() {
+            return Err(at(node, "syntax error"));
+        }
+        match node.kind() {
+            "bound_infix_op" => {
+                let op = symbol(node);
+                if matches!(op, Some("mul" | "div" | "pow"))
+                    && let Some(rhs) = node.child_by_field_name("rhs")
+                    && rhs.kind() == "bound_prefix_op"
+                    && symbol(rhs) == Some("negative")
+                {
+                    return Err(at(rhs, "parenthesize the negative operand"));
+                }
+                if matches!(op, Some("land" | "lor")) {
+                    for field in ["lhs", "rhs"] {
+                        if let Some(inner) = node.child_by_field_name(field)
+                            && inner.kind() == "bound_infix_op"
+                            && matches!(symbol(inner), Some("land" | "lor"))
+                            && symbol(inner) != op
+                        {
+                            return Err(at(
+                                node,
+                                "mixed conjunction and disjunction need explicit grouping",
+                            ));
+                        }
+                    }
+                }
+            }
+            "tuple_of_identifiers" => {
+                let mut names = HashSet::new();
+                for var in
+                    node.named_children(&mut node.walk()).filter(|c| c.kind() == "identifier")
+                {
+                    let name = text_of(var, src);
+                    if !names.insert(name) {
+                        return Err(at(var, &format!("duplicate tuple binding '{name}'")));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !is_comment_or_line(node.kind()) && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Ok(());
+            }
+        }
+    }
+}
+
 /// Parse all TLA+ modules contained in a single `.tla` file (supporting multi-module files
 /// such as `BufferedRandomAccessFile.tla` which embeds `RandomAccessFile` and `Common`).
 pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
@@ -46,6 +114,7 @@ pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
         .map_err(|e| format!("failed to load tree-sitter-tlaplus: {e}"))?;
     let tree = parser.parse(source, None).ok_or_else(|| "tree-sitter parse failed".to_string())?;
     let root = tree.root_node();
+    check_syntax(root, source)?;
 
     fn collect_modules(node: Node, src: &str, out: &mut Vec<TlaModule>) {
         let mut cursor = node.walk();
