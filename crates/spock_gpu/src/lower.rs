@@ -5121,6 +5121,50 @@ impl<'a> LowerCtx<'a> {
                 let m = self.lower_expr(&args[0], env, depth)?;
                 let k = self.lower_expr(&args[1], env, depth)?;
                 match m {
+                    Sym::Const(Value::Map(entries)) => {
+                        if let Sym::Const(probe) = &k {
+                            let present = entries.iter().any(|(key, _)| key == probe);
+                            return Ok(Sym::Const(Value::Bool(present)));
+                        }
+                        if entries.is_empty() {
+                            // Even a miss evaluates its probe, which may fail.
+                            return self.keep_errors(&[&k], Sym::Const(Value::Bool(false)), ret_ty);
+                        }
+                        // Sparse keys need actual equality, not a dense domain index. Bind the
+                        // probe once and compare only scalars with an exact word representation.
+                        let scalar = match self.program.ty(args[1].ty) {
+                            Type::Int
+                            | Type::Nat
+                            | Type::Range { .. }
+                            | Type::Bool
+                            | Type::Char => true,
+                            Type::Def(id) => {
+                                matches!(self.program.def(*id).kind, TypeDefKind::Atoms(_))
+                            }
+                            _ => false,
+                        };
+                        if !scalar || entries.len() > crate::layout::MAX_MAP_KEYS {
+                            return Err(Ineligible::new(
+                                "runtime contains_key on a large or composite-key constant map",
+                            ));
+                        }
+                        let var = self.alloc_var();
+                        let val = Box::new(self.sym_to_expr(&k)?);
+                        let mut found = PExpr::Bool(false);
+                        for (key, _) in entries {
+                            let eq = PExpr::Bin {
+                                op: PBinOp::Eq,
+                                lhs: Box::new(PExpr::Var(var)),
+                                rhs: Box::new(self.sym_to_expr(&Sym::Const(key))?),
+                            };
+                            found = PExpr::Bin {
+                                op: PBinOp::Or,
+                                lhs: Box::new(found),
+                                rhs: Box::new(eq),
+                            };
+                        }
+                        Ok(Sym::Expr(PExpr::Let { var, val, body: Box::new(found) }, ret_ty))
+                    }
                     Sym::Slice { ty: PackedTy::TotalMap { key_ty, keys, .. }, .. } => {
                         let idx = self.key_index_expr(&keys, key_ty, &k)?;
                         let in_lo = PExpr::Bin {
@@ -6232,6 +6276,18 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                     return Ok(Sym::Seq { elem_ty, len: new_len, elems: new_elems });
+                }
+                // A chain of constant writes stays canonical after each insertion. Dynamic
+                // writes can raise errors even when overwritten and must not be folded away.
+                if let Sym::Const(Value::Map(mut entries)) = base {
+                    let (Sym::Const(key), Sym::Const(value), []) = (k, val, rest) else {
+                        return Err(Ineligible::new("dynamic or nested update on constant map"));
+                    };
+                    match entries.binary_search_by(|(k, _)| crate::layout::cmp_value(k, &key)) {
+                        Ok(i) => entries[i].1 = value,
+                        Err(i) => entries.insert(i, (key, value)),
+                    }
+                    return Ok(Sym::Const(Value::Map(entries)));
                 }
                 // Map comprehension / literal update: `MapOf.update(k, v)`.
                 if let Sym::MapOf { key_ty, keys, mut entries } = base {
