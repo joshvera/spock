@@ -2,7 +2,7 @@
 //!
 //! Lowers typed `spock_ir::Program` into a fixed-width bit-packed state machine (`PackedProgram`)
 //! with 100% exact states (zero lossy fingerprints), verifies semantics via a packed CPU oracle,
-//! and JIT-compiles directly to Apple Silicon Metal Shading Language (MSL 3.2) compute kernels.
+//! and JIT-compiles compute kernels for Metal on macOS and NVIDIA CUDA on Linux.
 
 pub mod cuda;
 pub mod eval;
@@ -56,6 +56,9 @@ pub struct GpuStats {
     pub max_tg_expand: usize,
 }
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+const CUDA_GLIBC_HINT: &str = "CUDA requires a Linux glibc build. On glibc, use SPOCK_CUDA=1 with install.sh for releases with CUDA support, or run `cargo install spock-cli`.";
+
 /// Which execution backend to use for `PackedProgram`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -105,8 +108,7 @@ fn run_native_gpu_with_memory(
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     {
         let _ = (prog, init_packed, init_generated, max_distinct, max_memory_bytes);
-        Err("CUDA requires a dynamically linked Linux (glibc) build; install via `cargo install spock-cli`"
-            .to_owned())
+        Err(CUDA_GLIBC_HINT.to_owned())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -681,9 +683,7 @@ pub fn check_with_options(
                 }
                 #[cfg(all(target_os = "linux", target_env = "musl"))]
                 {
-                    return Ok(GpuCheckResult::Ineligible(Ineligible::new(
-                        "CUDA requires a dynamically linked Linux (glibc) build; install via `cargo install spock-cli`",
-                    )));
+                    return Ok(GpuCheckResult::Ineligible(Ineligible::new(CUDA_GLIBC_HINT)));
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
