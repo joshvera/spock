@@ -198,7 +198,12 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result
             .or_else(|| module.constants.iter().find(|c| c.name == name).map(|c| c.arity))
             .or(match name {
                 "Nat" | "Int" => Some(0),
-                "Seq" | "SubBag" => Some(1),
+                // Built-ins have no OpDef because standard modules are not loaded.
+                "Seq" | "SubBag" | "Len" | "Head" | "Tail" | "Cardinality" | "IsFiniteSet" => {
+                    Some(1)
+                }
+                "Append" | "SelectSeq" => Some(2),
+                "SubSeq" => Some(3),
                 _ => None,
             })
     };
