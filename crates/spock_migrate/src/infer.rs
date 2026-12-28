@@ -1840,7 +1840,7 @@ fn render_simple_tla_const(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &Ty
                 render_simple_tla_const(b, defs, env)
             )
         }
-        _ => "/* TODO: const expr */ 0".into(),
+        _ => "/* TODO: const expr */ _unresolved_tla_expression()".into(),
     }
 }
 
