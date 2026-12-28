@@ -1008,7 +1008,7 @@ Inv == {inv}
     assert_ends_as_tlc("Ballot <- Small", &tla, &bounded, Tlc::Invariant);
 }
 
-/// A model of two variables where \`A\` steps \`y\` and \`T\` flips \`x\`, with \`live\` as its property.
+/// A model of two variables where `A` steps `y` and `T` flips `x`, with `live` as its property.
 fn fairness_model(a: &str, next: &str, live: &str) -> String {
     format!(
         "---- MODULE T ----\nEXTENDS Integers\nVARIABLES x, y\nvars == <<x, y>>\n\
@@ -1026,7 +1026,7 @@ fn fairness_in_a_property_counts_only_steps_that_change_its_subscript() {
     let check = |name: &str, next: &str, live: &str, tlc: Tlc| {
         assert_ends_as_tlc(name, &fairness_model(CYCLE, next, live), LIVE_CFG, tlc);
     };
-    // No step of \`A\` changes \`x\`, so \`WF_x(A)\` says nothing.
+    // No step of `A` changes `x`, so `WF_x(A)` says nothing.
     let stutter = "A \\/ UNCHANGED vars";
     check("WF_x(A)", stutter, "WF_x(A) => <>(y = 1)", Tlc::Liveness);
     check("WF_x(Next)", "A", "WF_x(Next) => <>(y = 1)", Tlc::Liveness);
@@ -1040,7 +1040,7 @@ fn fairness_in_a_property_is_enabled_only_where_its_action_can_be_taken() {
     let check = |name: &str, a: &str, live: &str, tlc: Tlc| {
         assert_ends_as_tlc(name, &fairness_model(a, "A \\/ T", live), LIVE_CFG, tlc);
     };
-    // Past \`y = 2\` no step satisfies the condition on \`y'\`, so fairness asks for nothing.
+    // Past `y = 2` no step satisfies the condition on `y'`, so fairness asks for nothing.
     let bounded = "y' = y + 1 /\\ y' < 3 /\\ UNCHANGED x";
     check("primed condition", bounded, "SF_vars(A) => []<>(y = 1)", Tlc::Liveness);
     let filtered = "y' \\in {w \\in {0, 1, 2} : w > y} /\\ x' = x";
@@ -1071,9 +1071,22 @@ fn fairness_in_a_property_that_cannot_be_written_is_refused() {
     };
     // The subscript names what the property binds.
     refused(CYCLE, "A \\/ T", "\\A i \\in {1, 2} : (WF_(<<x, i>>)(A) => <>(y = i))");
-    // \`A\` lets \`y\` be anything, and \`Next\` steps it both ways.
+    // `A` lets `y` be anything, and `Next` steps it both ways, so running `A` would count only
+    // one of them. Nor can these be written out: the subscript has `y`, or the choice may be empty.
     let next = "(A /\\ y' = y) \\/ (A /\\ y' = 1 - y)";
-    refused("x' = 1 - x", next, "WF_x(A) => <>(x = 1)");
+    refused("x' = 1 - x", next, "WF_vars(A) => <>(x = 1)");
+    refused("x' \\in {v \\in {0, 1} : v > x}", next, "WF_x(A) => <>(x = 1)");
+}
+
+#[test]
+fn fairness_over_what_an_action_says_is_written_out() {
+    let next = "(A /\\ y' = y) \\/ (A /\\ y' = 1 - y)";
+    let check = |name: &str, live: &str, tlc: Tlc| {
+        let tla = fairness_model("x' = 1 - x", next, live);
+        assert_ends_as_tlc(name, &tla, LIVE_CFG, tlc);
+    };
+    check("WF_x(A) gives progress", "WF_x(A) => <>(x = 1)", Tlc::Ok(4));
+    check("bare WF_x(A)", "WF_x(A)", Tlc::Liveness);
 }
 
 #[test]
