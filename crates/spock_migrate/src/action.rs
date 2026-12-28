@@ -294,6 +294,8 @@ fn has_disj_or_exists_action(expr: &Expr) -> bool {
 
 pub fn expr_has_prime(expr: &Expr) -> bool {
     match &expr.kind {
+        // ENABLED binds its own successor and exposes a state predicate.
+        ExprKind::Prefix(PrefixOp::Enabled, _) => false,
         ExprKind::Postfix(PostfixOp::Prime, _) | ExprKind::Prefix(PrefixOp::Unchanged, _) => true,
         ExprKind::Prefix(_, e) | ExprKind::FieldAccess(e, _) => expr_has_prime(e),
         ExprKind::Infix(_, a, b) => expr_has_prime(a) || expr_has_prime(b),
@@ -1009,6 +1011,8 @@ pub fn free_idents(expr: &Expr, out: &mut HashSet<String>) {
 /// Collect primed state variable names referenced in an expression (`x'`).
 pub fn primed_refs(expr: &Expr, out: &mut HashSet<String>) {
     match &expr.kind {
+        // ENABLED binds its own successor and exposes a state predicate.
+        ExprKind::Prefix(PrefixOp::Enabled, _) => {}
         ExprKind::Postfix(PostfixOp::Prime, inner) => match &inner.kind {
             ExprKind::Ident(n) => {
                 out.insert(n.clone());

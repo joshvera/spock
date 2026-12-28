@@ -4582,6 +4582,13 @@ fn scan_expr_class(
             c.uses_state = true;
             scan_expr_class(inner, vars, bound, c);
         }
+        // The successor inside ENABLED is existentially bound. As for
+        // calls in propagate_calls, only the state dependency escapes.
+        ExprKind::Prefix(PrefixOp::Enabled, inner) => {
+            let mut inner_class = OpClass::default();
+            scan_expr_class(inner, vars, bound, &mut inner_class);
+            c.uses_state |= inner_class.uses_state;
+        }
         ExprKind::Prefix(PrefixOp::Unchanged, inner) => {
             c.is_action = true;
             c.uses_state = true;
