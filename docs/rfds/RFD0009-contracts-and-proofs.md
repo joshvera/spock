@@ -110,8 +110,10 @@ struct State {
 
 The front end adds named invariants `where State.balance` and `where State` before
 explicit invariants. The checker tests them on initial and successor states, including
-a state excluded by a constraint. A violation reports the offending state and exits
-with code 12. Both `spock check --symbolic` and `spock prove` check the same predicates.
+a state excluded by a constraint. A violation reports the offending state. With
+the default expectation of success, `spock check` exits 1 for this mismatch.
+With `--ignore-expect`, it returns the raw invariant violation code 12.
+Both `spock check --symbolic` and `spock prove` check the same predicates.
 An explicit `inductive` list must imply these invariants too.
 
 A user-defined `view` still determines which states the explicit checker explores,

@@ -629,3 +629,35 @@ model m {{ init = State::init; next = State::b; deadlock = false; }}"
     assert_eq!(run.code, 150, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(run.stderr.contains("expression is nested deeper than"), "stderr:\n{}", run.stderr);
 }
+
+#[test]
+fn a_record_refinement_reports_its_field_in_both_exit_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("account.spock"),
+        r#"
+struct Account { balance: Int } where self.balance >= 0
+struct State { debit: Account, credit: Account }
+impl State {
+    action init() -> State {
+        State { debit: Account { balance: 0 }, credit: Account { balance: 0 } }
+    }
+    action next(self) -> State { Self { ..self, credit: Account { balance: -1 } } }
+}
+model m { init = State::init; next = State::next; }
+"#,
+    )
+    .unwrap();
+
+    for (exit, mode) in [(1, None), (12, Some("--ignore-expect"))] {
+        let mut args = vec!["check", "account.spock", "--json", "--no-gpu"];
+        args.extend(mode);
+        let run = spock(dir.path(), &args);
+        assert_eq!(run.code, exit, "{} {}", run.stdout, run.stderr);
+        let report = &rows(&run.stdout)[0];
+        assert_eq!(report["outcome"]["kind"], "invariant");
+        assert_eq!(report["outcome"]["name"], "where State.credit (Account)");
+        assert_eq!(report["trace"].as_array().unwrap().len(), 2);
+        assert_eq!(report["passed"], false);
+    }
+}
