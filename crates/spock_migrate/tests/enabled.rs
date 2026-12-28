@@ -138,3 +138,11 @@ Next == x < 1 /\ x' = x + 1 /\ D(x') /\ y' = x
         }
     }
 }
+
+#[test]
+fn enabled_searches_unlisted_function_spaces_left_to_right() {
+    run(r"x' \in ([{1} -> {5}] \cup [{1} -> {3}]) /\ (x'[1] = 5 \/ x'[2] = 0)", Some(2));
+    run(r"x' \in ([{1} -> {5}] \cup [{1} -> {3}]) /\ (x'[1] = 3 \/ x'[2] = 0)", None);
+    run(r"x' \in ([{1} -> {3}] \cup [{1} -> {5}]) /\ (x'[1] = 3 \/ x'[2] = 0)", Some(2));
+    run(r"x' \in ([{1} -> {5}] \cup [{1} -> {3}]) /\ x'[1] = 3", Some(2));
+}

@@ -289,6 +289,31 @@ impl Search<'_, '_> {
                     return Ok(format!("(exists {local} in ({set}).subsets() {{ {rest} }})"));
                 }
                 if *op == InfixOp::In {
+                    // A union of function spaces enumerates its left operand
+                    // first. Materializing the union as a Spock Set would sort
+                    // both halves together, changing which partial predicates
+                    // ENABLED reaches before the first successful witness.
+                    let domain = match &rhs.kind {
+                        ExprKind::Ident(n) if !scope.locals.contains_key(n) => self
+                            .emitter
+                            .defs
+                            .get(n.as_str())
+                            .filter(|d| d.params.is_empty())
+                            .map_or(rhs.as_ref(), |d| &d.body),
+                        _ => rhs.as_ref(),
+                    };
+                    if let ExprKind::Infix(InfixOp::Cup, a, b) = &domain.kind
+                        && matches!(a.kind, ExprKind::FuncSet { .. })
+                        && matches!(b.kind, ExprKind::FuncSet { .. })
+                    {
+                        let left = self.emitter.emit_set_value(a, scope);
+                        let right = self.emitter.emit_set_value(b, scope);
+                        let sets = fresh_local_name(&format!("{local}_sets"), scope);
+                        let pos = fresh_local_name(&format!("{local}_index"), scope);
+                        return Ok(format!(
+                            "{{ let {sets} = [{left}, {right}]; exists {pos} in 0..=1 {{ exists {local} in {sets}[{pos}] {{ {rest} }} }} }}"
+                        ));
+                    }
                     let set = self.emitter.emit_set_value(rhs, scope);
                     return Ok(format!("(exists {local} in {set} {{ {rest} }})"));
                 }
