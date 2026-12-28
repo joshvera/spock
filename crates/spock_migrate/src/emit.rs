@@ -271,6 +271,18 @@ pub fn emit_spock(
         Ok(_) => vec![],
         Err(errs) => errs.into_iter().map(|d| d.message).collect(),
     };
+    // String enums are a storage optimization. A shared operator or record field
+    // can mix several such domains and arbitrary strings. Re-infer the whole module
+    // with TLA+ strings so types, constants and membership checks agree.
+    if !typecheck_errors.is_empty() && em.unsupported_errors.is_empty() && !env.enums.is_empty() {
+        let plain = crate::infer::infer_with_string_enums(module, cfg, false);
+        if plain.enums.is_empty() {
+            let retry = emit_spock(module, cfg, &plain, opts);
+            if retry.typecheck_errors.is_empty() {
+                return retry;
+            }
+        }
+    }
     typecheck_errors.extend(em.unsupported_errors);
 
     EmitOutput {

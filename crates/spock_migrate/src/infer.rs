@@ -361,6 +361,7 @@ impl TypeEnv {
 
 /// Union-find type solver.
 struct Solver {
+    string_enums: bool,
     next_var: usize,
     subst: HashMap<usize, Ty>,
     pass: usize,
@@ -377,8 +378,9 @@ struct Solver {
 }
 
 impl Solver {
-    fn new() -> Self {
+    fn new(string_enums: bool) -> Self {
         Self {
+            string_enums,
             next_var: 0,
             subst: HashMap::new(),
             pass: 0,
@@ -722,8 +724,16 @@ impl Solver {
 }
 
 pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
+    infer_with_string_enums(module, cfg, true)
+}
+
+pub(super) fn infer_with_string_enums(
+    module: &TlaModule,
+    cfg: &TlcConfig,
+    string_enums: bool,
+) -> TypeEnv {
     let mut env = TypeEnv::default();
-    let mut solver = Solver::new();
+    let mut solver = Solver::new(string_enums);
 
     let defs_by_name: HashMap<String, &OpDef> =
         module.defs.iter().map(|d| (d.name.clone(), d)).collect();
@@ -1432,6 +1442,45 @@ pub fn is_type_invariant_name(name: &str) -> bool {
         || low.ends_with("typeinvariant")
 }
 
+// Keep the actual strings even for overrides whose right-hand side is a
+// union of other sets. A generic constant expression cannot represent these.
+fn add_string_domain(
+    name: &str,
+    target: Option<&str>,
+    values: Vec<String>,
+    env: &mut TypeEnv,
+    string_enums: bool,
+) {
+    if string_enums {
+        let ename = to_pascal(name);
+        let variants = values
+            .into_iter()
+            .map(|s| {
+                let v = to_variant_name(&s);
+                (s, v)
+            })
+            .collect();
+        env.enums.insert(ename.clone(), EnumDef { name: ename.clone(), variants });
+        env.cfg_domain_enums.insert(ename.clone());
+        env.set_def_types.insert(name.into(), Ty::Enum(ename.clone()));
+        if let Some(target) = target {
+            env.set_def_types.insert(target.into(), Ty::Enum(ename));
+        }
+    } else {
+        let set = CfgVal::Set(values.into_iter().map(CfgVal::Str).collect());
+        env.consts.insert(
+            name.into(),
+            ConstInfo {
+                tla_name: name.into(),
+                spock_name: to_const_name(name),
+                ty: Ty::Set(Box::new(Ty::Str)),
+                derived_expr: None,
+                model_value: Some(render_cfg_val(&set)),
+            },
+        );
+    }
+}
+
 fn classify_constants(
     module: &TlaModule,
     cfg: &TlcConfig,
@@ -1470,17 +1519,7 @@ fn classify_constants(
                         _ => None,
                     })
                     .collect();
-                let ename = to_pascal(&a.name);
-                let variants: Vec<(String, String)> = strs
-                    .into_iter()
-                    .map(|s| {
-                        let v = to_variant_name(&s);
-                        (s, v)
-                    })
-                    .collect();
-                env.enums.insert(ename.clone(), EnumDef { name: ename.clone(), variants });
-                env.cfg_domain_enums.insert(ename.clone());
-                env.set_def_types.insert(a.name.clone(), Ty::Enum(ename));
+                add_string_domain(&a.name, None, strs, env, solver.string_enums);
                 handled.insert(a.name.clone());
             }
             AssignKind::Value(CfgVal::Set(items))
@@ -1568,18 +1607,7 @@ fn classify_constants(
                         continue;
                     }
                     if let Some(strs) = extract_string_set(&def.body, defs_by_name) {
-                        let ename = to_pascal(&a.name);
-                        let variants: Vec<(String, String)> = strs
-                            .into_iter()
-                            .map(|s| {
-                                let v = to_variant_name(&s);
-                                (s, v)
-                            })
-                            .collect();
-                        env.enums.insert(ename.clone(), EnumDef { name: ename.clone(), variants });
-                        env.cfg_domain_enums.insert(ename.clone());
-                        env.set_def_types.insert(a.name.clone(), Ty::Enum(ename.clone()));
-                        env.set_def_types.insert(target.clone(), Ty::Enum(ename));
+                        add_string_domain(&a.name, Some(target), strs, env, solver.string_enums);
                         handled.insert(a.name.clone());
                         continue;
                     }
@@ -1948,7 +1976,9 @@ fn discover_named_types(
         {
             continue;
         }
-        if let Some(strs) = extract_string_set(&def.body, defs_by_name) {
+        if solver.string_enums
+            && let Some(strs) = extract_string_set(&def.body, defs_by_name)
+        {
             string_set_defs.push((def.name.clone(), strs));
             continue;
         }
@@ -2291,6 +2321,9 @@ fn type_from_set_expr(
             if let Some(strs) = extract_string_set(expr, defs)
                 && strs.len() >= 2
             {
+                if !solver.string_enums {
+                    return Ty::Str;
+                }
                 let key_set: BTreeSet<&str> = strs.iter().map(String::as_str).collect();
                 for (ename, edef) in &env.enums {
                     let existing: BTreeSet<&str> =
@@ -2453,6 +2486,9 @@ fn type_from_set_expr(
         }
         ExprKind::SetLit(items) => {
             if let Some(strs) = extract_string_set(expr, defs) {
+                if !solver.string_enums && strs.len() > 1 {
+                    return Ty::Str;
+                }
                 // Reuse existing enum with identical or smallest-superset string set if one exists!
                 let key_set: BTreeSet<&str> = strs.iter().map(String::as_str).collect();
                 let mut best_sup: Option<(String, usize)> = None;
@@ -2770,6 +2806,9 @@ fn try_option_cup(
                             (ex == key_set || key_set.is_subset(&ex)).then(|| Ty::Enum(en.clone()))
                         })
                         .unwrap_or_else(|| {
+                            if !solver.string_enums {
+                                return Ty::Str;
+                            }
                             let ename = to_pascal(&format!("{hint_name}_status"));
                             let variants = extra_strs
                                 .iter()
