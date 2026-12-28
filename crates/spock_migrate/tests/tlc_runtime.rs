@@ -81,3 +81,81 @@ Safe == {guard}{call}
         }
     }
 }
+
+#[test]
+fn integer_membership_demands_its_operand() {
+    use spock_engine::{Options, Outcome, check};
+    for (test, error) in
+        [(r"(1 \div x) \in Int", true), (r"{1 \div x} \subseteq Int", true), (r"x \in Int", false)]
+    {
+        let src = format!(
+            r#"
+---- MODULE Numbers ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Valid == Print({test}, TRUE)
+====
+"#
+        );
+        let res =
+            migrate_str(&src, Some("INIT Init\nNEXT Next\nINVARIANT Valid\n"), &Default::default())
+                .unwrap();
+        assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
+        let program = spock_types::load("nums.spock", &res.code, None).unwrap();
+        let report = check(&program, &Options::exact());
+        if error {
+            assert!(
+                matches!(report.outcome, Outcome::Error { .. }),
+                "{:?}\n{}",
+                report.outcome,
+                res.code
+            );
+        } else {
+            assert_eq!(report.outcome, Outcome::Ok);
+        }
+    }
+    let bad = r#"
+---- MODULE Strings ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = "a" /\ Print(x \in Int, TRUE)
+Next == x' = x
+====
+"#;
+    let result = migrate_str(bad, Some("INIT Init\nNEXT Next\n"), &Default::default()).unwrap();
+    assert!(!result.typecheck_errors.is_empty(), "{}", result.code);
+}
+
+#[test]
+fn local_min_and_max_can_return_sets() {
+    for op in ["Min", "Max"] {
+        let src = format!(
+            r#"
+---- MODULE Local ----
+EXTENDS Integers
+VARIABLE x
+{op}(s) == {{i \in s : i > 0}}
+Init == x = 2
+Next == x' = x
+Valid == {op}({{0,x}}) = {{x}}
+====
+"#
+        );
+        let result =
+            migrate_str(&src, Some("INIT Init\nNEXT Next\nINVARIANT Valid\n"), &Default::default())
+                .unwrap();
+        assert!(
+            result.typecheck_errors.is_empty(),
+            "{:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        let program = spock_types::load("local.spock", &result.code, None).unwrap();
+        assert_eq!(
+            spock_engine::check(&program, &spock_engine::Options::exact()).outcome,
+            spock_engine::Outcome::Ok
+        );
+    }
+}

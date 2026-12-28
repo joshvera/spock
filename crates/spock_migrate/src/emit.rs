@@ -7414,15 +7414,18 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        // Idiomatic Nat / Int membership rewrites:
-        // `x \in Nat` -> `x >= 0`, `x \in Nat \ {0}` -> `x >= 1`, `x \in Int` -> `true`!
+        // Membership still demands the left operand. In particular, a
+        // division error or a nonnumeric value cannot turn into TRUE.
+        if matches!(op, InfixOp::In | InfixOp::NotIn) && matches!(rhs.kind, ExprKind::IntSet) {
+            let value = self.emit_expr(lhs, scope, Some(&Ty::Int));
+            let v = fresh_local_name("_int_value", scope);
+            let test = format!("{{ let {v} = {value}; {v} >= 0 || {v} < 0 }}");
+            return if matches!(op, InfixOp::NotIn) { format!("!({test})") } else { test };
+        }
         if matches!(op, InfixOp::In) {
             if matches!(rhs.kind, ExprKind::NatSet) {
                 let l = self.emit_expr(lhs, scope, Some(&Ty::Int));
                 return format!("{l} >= 0");
-            }
-            if matches!(rhs.kind, ExprKind::IntSet) {
-                return "true".into();
             }
             if let ExprKind::Infix(InfixOp::SetMinus, base, sub) = &rhs.kind
                 && matches!(base.kind, ExprKind::NatSet)
@@ -7677,10 +7680,11 @@ impl<'a> Emitter<'a> {
             return format!("{ls} {sym} {rs}");
         }
 
-        // Subset of Int / Nat (`S \subseteq Int` -> `true`, `S \subseteq Nat` -> `all _x in S { _x >= 0 }`)
+        // Subset tests demand the set even when all members are integers.
         if matches!(op, InfixOp::SubsetEq) {
             if matches!(rhs.kind, ExprKind::IntSet) {
-                return "true".into();
+                let l = self.emit_set_value(lhs, scope);
+                return format!("all _x in {l} {{ _x >= 0 || _x < 0 }}");
             }
             if matches!(rhs.kind, ExprKind::NatSet) {
                 let l = self.emit_set_value(lhs, scope);
@@ -8856,13 +8860,13 @@ impl<'a> Emitter<'a> {
                     let s = self.emit_expr(&args[0], scope, None);
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
-                "Max" if args.len() == 1 => {
+                "Max" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                     let s = self.emit_expr(&args[0], scope, None);
                     let m = fresh_local_name("_m", scope);
                     let x = fresh_local_name("_x", scope);
                     return format!("(choose {m} in {s} {{ all {x} in {s} {{ {x} <= {m} }} }})");
                 }
-                "Min" if args.len() == 1 => {
+                "Min" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                     let s = self.emit_expr(&args[0], scope, None);
                     let m = fresh_local_name("_m", scope);
                     let x = fresh_local_name("_x", scope);

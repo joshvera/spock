@@ -3310,7 +3310,9 @@ fn infer_expr(
                         }
                         return Ty::Int;
                     }
-                    "RandomElement" | "Max" | "Min" if arg_tys.len() == 1 => {
+                    "RandomElement" | "Max" | "Min"
+                        if arg_tys.len() == 1 && !defs.contains_key(fname.as_str()) =>
+                    {
                         let e = solver.fresh();
                         let s = solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
                         return match solver.resolve(&s) {
