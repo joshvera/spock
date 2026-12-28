@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 use spock_ir::{
-    BinOp, BranchFormula, BranchOp, Builtin, Expr, ExprKind, Model, PastFormula, Pattern,
-    ProbabilityOp, Program, RationalOp, Step, Temporal, TextOp, Type, UnOp, bitvec::BvOp,
+    BinOp, BranchFormula, BranchOp, Builtin, ContractOwner, Expr, ExprKind, Model, PastFormula,
+    Pattern, ProbabilityOp, Program, RationalOp, Step, Temporal, TextOp, Type, UnOp, bitvec::BvOp,
     float::FloatOp,
 };
 
@@ -87,6 +87,10 @@ const ALL_PATTERNS: &[&str] = &[
 ];
 
 const ALL_BUILTINS: &[&str] = &[
+    "Contract::FunctionRequires",
+    "Contract::FunctionEnsures",
+    "Contract::ActionRequires",
+    "Contract::ActionEnsures",
     // Core (17)
     "Len",
     "Keys",
@@ -890,7 +894,12 @@ fn binop_name(op: BinOp) -> &'static str {
 
 fn builtin_name(b: Builtin) -> &'static str {
     match b {
-        Builtin::Contract { .. } => "Contract",
+        Builtin::Contract { owner, post } => match (owner, post) {
+            (ContractOwner::Function(_), false) => "Contract::FunctionRequires",
+            (ContractOwner::Function(_), true) => "Contract::FunctionEnsures",
+            (ContractOwner::Action(_), false) => "Contract::ActionRequires",
+            (ContractOwner::Action(_), true) => "Contract::ActionEnsures",
+        },
         Builtin::Len => "Len",
         Builtin::Keys => "Keys",
         Builtin::HasKey => "HasKey",

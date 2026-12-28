@@ -5,7 +5,7 @@
 //!   (`spock_engine::check_vm_with_coverage`), IR/type/temporal structural edges, and oracle
 //!   outcome edges — with hit-count bucketing, virgin-bits novelty detection, `top_rated` favored
 //!   corpus selection, and exponential rarity power scheduling.
-//! - **14 full-language `.spock` archetypes** (~95%+ language surface: atoms, maps, sets, seqs,
+//! - **Full-language `.spock` archetypes** (contracts, atoms, maps, sets, seqs,
 //!   bitvecs `u8..i64`, floats `f8/f16/f32/f64`, exact `Rational`, Unicode `Char`/`String`, LTL,
 //!   weak/strong fairness, `terminal`, branching/bounded/past/probabilistic properties, HOFs,
 //!   `enabled`, generics, traits, `#ghost`, COI, `view`, `constraints`, `assumptions`, `inductive`,
@@ -54,7 +54,7 @@ use self::synth::{NUM_ARCHETYPES, synthesize_spec};
 #[derive(clap::Args)]
 pub struct FuzzArgs {
     /// Optional `.spock` files or directories to seed the AFL coverage-guided corpus.
-    /// When omitted (or combined with synthesis), `spock x fuzz` seeds all 13 language archetypes
+    /// When omitted (or combined with synthesis), `spock x fuzz` seeds all language archetypes
     /// and evolves the highest-energy coverage-increasing specs.
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
@@ -385,7 +385,7 @@ pub fn run(args: FuzzArgs) -> ExitCode {
 
     // Phase 2: AFL coverage-guided greybox fuzzing loop!
     // Alternates between:
-    //   - Fresh full-language synthesis across all 13 archetypes (ensuring 100% seed coverage
+    //   - Fresh full-language synthesis across all archetypes (ensuring 100% seed coverage
     //     early and continuous exploration when AFL coverage plateaus)
     //   - AFLFast energy-weighted mutation & crossover splice of favored corpus entries
     //   - Optional raw token/byte parser havoc (`--parser-havoc`)
@@ -436,7 +436,7 @@ pub fn run(args: FuzzArgs) -> ExitCode {
             let archetype = if iter < NUM_ARCHETYPES {
                 iter
             } else if irng.chance(25) {
-                // Boost Archetype 12 (pure type-directed random program generator).
+                // Boost the type-directed random program generator.
                 NUM_ARCHETYPES - 1
             } else {
                 irng.usize(NUM_ARCHETYPES)
@@ -2346,13 +2346,24 @@ mod tests {
     }
 
     #[test]
-    fn all_13_archetypes_parse_lower_fmt_and_agree_across_engines_with_afl_cov() {
+    fn all_archetypes_parse_lower_fmt_and_agree_across_engines_with_afl_cov() {
         let args = test_args();
         let mut rng = Rng::new(2026);
         let mut summary = FuzzSummary::default();
         let mut queue = AflQueue::default();
         let mut trace = TraceBits::default();
 
+        let mut coverage = SemanticChecklist::default();
+        let missing_contracts = |coverage: &SemanticChecklist| {
+            coverage
+                .report()
+                .builtins
+                .missing
+                .iter()
+                .filter(|item| item.starts_with("Contract::"))
+                .count()
+        };
+        assert_eq!(missing_contracts(&coverage), 4);
         for archetype in 0..NUM_ARCHETYPES {
             for trial in 0..2 {
                 let src = synthesize_spec(archetype, &mut rng);
@@ -2373,6 +2384,7 @@ mod tests {
                     });
 
                 trace.clear();
+                coverage.record_program(&prog);
                 trace.record_program(&prog);
                 if let Some(bug) = check_program_differentially(
                     &prog,
@@ -2401,6 +2413,7 @@ mod tests {
             }
         }
 
+        assert_eq!(missing_contracts(&coverage), 0);
         assert_eq!(summary.vm_checks, NUM_ARCHETYPES * 2);
         assert_eq!(summary.worker_checks, NUM_ARCHETYPES * 2);
         assert_eq!(summary.reduce_checks, NUM_ARCHETYPES * 2);
@@ -2408,7 +2421,7 @@ mod tests {
         // Real AFL VM + IR edge bitmap must discover hundreds of distinct edges!
         assert!(
             queue.total_edges >= 150,
-            "expected rich AFL edge coverage across 13 archetypes, got only {} edges",
+            "expected rich AFL edge coverage across the language archetypes, got only {} edges",
             queue.total_edges
         );
         assert!(
