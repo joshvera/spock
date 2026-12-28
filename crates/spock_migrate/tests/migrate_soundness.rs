@@ -1139,6 +1139,30 @@ fn fairness_compares_what_an_action_keeps_wherever_its_binders_are_written() {
 }
 
 #[test]
+fn fairness_compares_what_an_action_keeps_under_any_binder_names() {
+    // Passing `s` to `Set` renames the comprehension's own `s` in the action and not in the
+    // subscript.
+    let check = |live: &str, tlc: Tlc| {
+        let tla = format!(
+            "---- MODULE T ----\nEXTENDS Integers\n\
+             ---- MODULE Low ----\nEXTENDS Integers\nVARIABLES c, d, y\n\
+             Set(v) == y' = v /\\ c' = c /\\ UNCHANGED {{c + s : s \\in {{0}}}}\n\
+             A == \\E s \\in {{1 - y}} : Set(s)\n\
+             Fair == WF_<<{{c + s : s \\in {{0}}}}, y>>(A)\n====\n\
+             VARIABLES x, s, z\n\
+             L == INSTANCE Low WITH c <- x, d <- s, y <- z\n\
+             Init == x = 0 /\\ s = 0 /\\ z = 0\n\
+             W == \\/ s' = 1 - s /\\ UNCHANGED <<x, z>>\n     \
+             \\/ z' = 1 - z /\\ UNCHANGED <<x, s>>\n\
+             Spec == Init /\\ [][W]_<<x, s, z>>\nLive == {live}\n====\n"
+        );
+        assert_ends_as_tlc(live, &tla, LIVE_CFG, tlc);
+    };
+    check("L!Fair => <>(z = 1)", Tlc::Ok(4));
+    check("L!Fair", Tlc::Liveness);
+}
+
+#[test]
 fn record_built_in_place_is_tested_field_by_field() {
     let model = r#"
 ---- MODULE T ----

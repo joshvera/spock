@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod typeok;
 
 use crate::action::{
-    FairnessSpec, SpecStructure, SplitTagVar, analyze_tag_set_splitting, collect_unchanged_vars,
-    detect_inline_subactions, expr_has_prime, extract_symmetry_types, extract_tag_guard,
-    free_idents, is_action_disjunction, is_action_expr, primed_refs, subst_expr, unpack_spec,
+    FairnessSpec, SpecStructure, SplitTagVar, analyze_tag_set_splitting, canonical_binders,
+    collect_unchanged_vars, detect_inline_subactions, expr_has_prime, extract_symmetry_types,
+    extract_tag_guard, free_idents, is_action_disjunction, is_action_expr, primed_refs, subst_expr,
+    unpack_spec,
 };
 use crate::ast::*;
 use crate::cfg::{CfgVal, TlcConfig};
@@ -2484,7 +2485,7 @@ impl<'a> Emitter<'a> {
                 let parts: Vec<Expr> = parts.into_iter().cloned().collect();
                 let parts = parts
                     .iter()
-                    .map(|part| self.emit_expr(part, &scope, None))
+                    .map(|part| self.emit_expr(&canonical_binders(part), &scope, None))
                     .collect::<BTreeSet<_>>();
                 let subscript = Subscript { parts, scope: scope.clone() };
                 let way = vec![expanded];
@@ -11341,7 +11342,7 @@ impl<'a> Emitter<'a> {
                 self.subscript_parts(unchanged, 32, &mut each);
                 let each: Vec<Expr> = each.into_iter().cloned().collect();
                 for value in &each {
-                    let value = self.emit_expr(value, &subscript.scope, None);
+                    let value = self.emit_expr(&canonical_binders(value), &subscript.scope, None);
                     said.values.insert(value).then_some(())?;
                 }
                 self.exact_enabled(rest, said, subscript, scope, budget)
@@ -11351,7 +11352,7 @@ impl<'a> Emitter<'a> {
                     && !expr_has_prime(rhs)
                     && !is_action_expr(rhs, self.env) =>
             {
-                let value = self.emit_expr(target, &subscript.scope, None);
+                let value = self.emit_expr(&canonical_binders(target), &subscript.scope, None);
                 let counts = subscript.parts.contains(&value);
                 said.values.insert(value).then_some(())?;
                 if counts {
