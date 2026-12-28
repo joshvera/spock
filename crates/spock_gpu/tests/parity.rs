@@ -2494,8 +2494,8 @@ model spans { init = State::init; next = State::grow; invariants = [State::spans
     assert_parity("spans_small", &load_src(&src.replace("z: 70000", "z: 60000"), "spans"));
 }
 
-/// P1-V residual: `choose`, set and map comprehensions, and constant-argument recursion all
-/// re-lower their body per element or call; the unroll and visit budgets stop each quickly.
+/// P1-V residual: nested set loops hit the trip budget, and the unroll or
+/// visit budget stops constant-argument recursion.
 #[test]
 fn p1v_residual_relowering_is_bounded() {
     let src = r#"
@@ -2516,7 +2516,11 @@ model q13 { init = State::init; next = State::b; invariants = [State::q13]; dead
         let (elapsed, reason) = lower_only(src, m);
         let reason = reason.unwrap_or_else(|| panic!("p1v residual::{m}: lowered for the GPU"));
         assert!(
-            reason.contains("unrolling") || reason.contains("expression visits"),
+            if m == "q13" {
+                reason.contains("unrolling") || reason.contains("expression visits")
+            } else {
+                reason.contains("set loop trip product")
+            },
             "p1v residual::{m}: wrong reason: {reason}"
         );
         assert_gave_up_within(&format!("p1v residual::{m}"), elapsed, 30.0);

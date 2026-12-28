@@ -17,8 +17,8 @@ use crate::source::Source;
 use crate::{
     cuda::CUDA_PREAMBLE,
     lower::{
-        FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, StateRef, VarRanges,
-        count_action_nodes, value_range,
+        FieldWrite, PBinOp, PExpr, PackedProgram, PreStep, ScalarKind, SetFold, StateRef,
+        VarRanges, count_action_nodes, value_range,
     },
 };
 
@@ -2606,8 +2606,8 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                 res?;
                 1
             }
-            PExpr::QuantBits { var, words, domain_lo, domain_len, body, .. } => {
-                if *domain_len > 30 {
+            PExpr::QuantBits { fold, var, words, domain_lo, domain_len, body } => {
+                if *domain_len > 30 || matches!(fold, SetFold::Filter | SetFold::Union) {
                     return None;
                 }
                 for w in words {
@@ -2621,7 +2621,7 @@ fn program_fits_i32(prog: &PackedProgram) -> bool {
                 let res = expr_bound(body, vars);
                 vars.pop();
                 res?;
-                1
+                if matches!(fold, SetFold::Choose) { vb } else { 1 }
             }
             PExpr::CheckSeqCap { len, cap } => {
                 expr_bound(len, vars)?;
@@ -2984,6 +2984,7 @@ fn expr_is_pure(e: &PExpr, use_i32: bool) -> bool {
                 && expr_is_pure(hi, use_i32)
                 && expr_is_pure(body, use_i32)
         }
+        PExpr::QuantBits { fold: SetFold::Choose, .. } => false,
         PExpr::QuantBits { words, body, .. } => {
             words.iter().all(|w| expr_is_pure(w, use_i32)) && expr_is_pure(body, use_i32)
         }
@@ -3473,64 +3474,64 @@ impl ExprGen {
                 writeln!(out, "{ind}}}");
                 dst
             }
-            PExpr::QuantBits { exists, var, words, domain_lo, domain_len, body }
-                if words.len() > 1 =>
-            {
-                // Multi-word set (P1-V): one loop over the words around the one-word loop, so
-                // the body is emitted once. Words are evaluated up front, in order.
+            PExpr::QuantBits { fold, var, words, domain_lo, domain_len, body } => {
+                // Set construction is eager. Evaluate every input word once,
+                // then visit occupied bits in the engine's ascending order.
                 let wv: Vec<String> =
                     words.iter().map(|w| self.emit(out, w, has_next, ind)).collect();
                 let dst = self.fresh("qb");
                 let n = wv.len();
-                let init_val = if *exists { "Val(0)" } else { "Val(1)" };
-                let hit_cond = if *exists { "!= Val(0)" } else { "== Val(0)" };
-                let hit_val = if *exists { "Val(1)" } else { "Val(0)" };
+                let init = u8::from(*fold == SetFold::All);
                 let ws = wv.iter().map(|v| format!("uint64_t({v})")).collect::<Vec<_>>().join(", ");
-                writeln!(out, "{ind}Val {dst} = {init_val};");
+                writeln!(out, "{ind}Val {dst} = Val({init});");
                 writeln!(out, "{ind}uint64_t {dst}_w[{n}] = {{{ws}}};");
+                let done = if matches!(fold, SetFold::Filter | SetFold::Union) {
+                    String::new()
+                } else {
+                    writeln!(out, "{ind}bool {dst}_done = false;");
+                    format!(" && !{dst}_done")
+                };
                 writeln!(
                     out,
-                    "{ind}for (uint {dst}_k = 0u; {dst}_k < {n}u && flags == 0u && {dst} == {init_val}; ++{dst}_k) {{"
+                    "{ind}for (uint {dst}_k = 0u; {dst}_k < {n}u && flags == 0u{done}; ++{dst}_k) {{"
                 );
                 writeln!(out, "{ind}    uint64_t {dst}_s = {dst}_w[{dst}_k];");
-                // The CUDA preamble is header-free (no `min`), so the last word's length is
-                // folded here.
-                let last = *domain_len as usize - 64 * (n - 1);
-                writeln!(out, "{ind}    uint {dst}_n = ({dst}_k + 1u < {n}u) ? 64u : {last}u;");
+                writeln!(out, "{ind}    while ({dst}_s != 0ULL && flags == 0u) {{");
+                writeln!(out, "{ind}        uint _lo = uint({dst}_s);");
                 writeln!(
                     out,
-                    "{ind}    for (uint {dst}_i = 0u; {dst}_i < {dst}_n && flags == 0u; ++{dst}_i) {{"
+                    "{ind}        uint _idx = 64u * {dst}_k + ((_lo != 0u) ? ctz(_lo) : (32u + ctz(uint({dst}_s >> 32u))));"
                 );
-                writeln!(out, "{ind}        if ((({dst}_s >> {dst}_i) & 1ULL) == 0ULL) continue;");
-                writeln!(
-                    out,
-                    "{ind}        Val _v{var} = Val({domain_lo}) + Val(64u * {dst}_k + {dst}_i);"
-                );
+                writeln!(out, "{ind}        {dst}_s &= {dst}_s - 1ULL;");
+                writeln!(out, "{ind}        if (_idx >= {domain_len}u) break;");
+                let lo = self.emit(out, &PExpr::Int(*domain_lo), has_next, ind);
+                writeln!(out, "{ind}        Val _v{var} = {lo} + Val(_idx);");
                 let bv = self.emit(out, body, has_next, &format!("{ind}        "));
                 writeln!(out, "{ind}        if (flags != 0u) break;");
-                writeln!(out, "{ind}        if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}");
+                match fold {
+                    SetFold::Any => writeln!(
+                        out,
+                        "{ind}        if ({bv} != Val(0)) {{ {dst} = Val(1); {dst}_done = true; break; }}"
+                    ),
+                    SetFold::All => writeln!(
+                        out,
+                        "{ind}        if ({bv} == Val(0)) {{ {dst} = Val(0); {dst}_done = true; break; }}"
+                    ),
+                    SetFold::Choose => writeln!(
+                        out,
+                        "{ind}        if ({bv} != Val(0)) {{ {dst} = _v{var}; {dst}_done = true; break; }}"
+                    ),
+                    SetFold::Filter => writeln!(
+                        out,
+                        "{ind}        if ({bv} != Val(0)) {dst} |= Val(1ULL << _idx);"
+                    ),
+                    SetFold::Union => writeln!(out, "{ind}        {dst} |= {bv};"),
+                }
                 writeln!(out, "{ind}    }}");
                 writeln!(out, "{ind}}}");
-                dst
-            }
-            PExpr::QuantBits { exists, var, words, domain_lo, domain_len, body } => {
-                let sv = self.emit(out, &words[0], has_next, ind);
-                let dst = self.fresh("qb");
-                let init_val = if *exists { "Val(0)" } else { "Val(1)" };
-                let hit_cond = if *exists { "!= Val(0)" } else { "== Val(0)" };
-                let hit_val = if *exists { "Val(1)" } else { "Val(0)" };
-                writeln!(out, "{ind}Val {dst} = {init_val};");
-                writeln!(out, "{ind}uint64_t {dst}_s = uint64_t({sv});");
-                writeln!(
-                    out,
-                    "{ind}for (uint {dst}_i = 0u; {dst}_i < {domain_len}u && flags == 0u; ++{dst}_i) {{"
-                );
-                writeln!(out, "{ind}    if ((({dst}_s >> {dst}_i) & 1ULL) == 0ULL) continue;");
-                writeln!(out, "{ind}    Val _v{var} = Val({domain_lo}) + Val({dst}_i);");
-                let bv = self.emit(out, body, has_next, &format!("{ind}    "));
-                writeln!(out, "{ind}    if (flags != 0u) break;");
-                writeln!(out, "{ind}    if ({bv} {hit_cond}) {{ {dst} = {hit_val}; break; }}");
-                writeln!(out, "{ind}}}");
+                if *fold == SetFold::Choose {
+                    writeln!(out, "{ind}if (flags == 0u && !{dst}_done) flags |= FLAG_EVAL_ERR;");
+                }
                 dst
             }
             PExpr::CheckSeqCap { len, cap } => {
