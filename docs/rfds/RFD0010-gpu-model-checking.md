@@ -214,6 +214,53 @@ Compiler & codegen highlights:
   outlining for large models (`tcp.spock`), and a fail-closed 8 MiB / 20 s compile cap that falls
   back cleanly to `spock_engine`.
 
+### Dispatch and flat storage, 2026-12-28
+
+A model with an explicit `--gpu` request still goes through eligibility checks.
+When GPU use comes from project configuration, the CLI keeps models of at
+most 256 Boolean and literal-range state valuations on the CPU. Unknown
+bounds take the normal path. This decision happens before seeding and never
+starts a second search. Device discovery overlaps seeding on Metal. CUDA
+driver initialization overlaps seeding too, with a private context created
+on the calling thread for each check.
+
+Range binders use scalar loops. Set choices and comprehensions iterate the
+occupied bits of each word, preserving order across word boundaries.
+Small literal sets of plain `Int` use exact ordering and deduplication.
+Unsupported sizes and exhausted lowering budgets take the CPU path.
+Metal shares an outlined action body only if successive emitted bodies
+differ by the consecutive choice index. Each choice still generates its
+own successor and can report its own error.
+
+The flat Metal slab batches duplicate-heavy levels into smaller chunks.
+Only a completed BFS level is a safe checkpoint. When storage changes,
+the partitioned table imports that entire prefix of exact states, queues
+only its final frontier, and carries the depth and generated count forward.
+Work on a partially committed level is discarded. A state limit takes
+effect after the full level so later chunks can still expose a violation.
+
+[Eight alternating warm pairs plus one warmup](data/0010-flat-metal.json)
+on an Apple M1 Ultra under desktop load gave these medians for
+`redteam/gpu/regress/slab_flat/dup_wide.spock`. All 18 executions reached
+278,528 distinct states, generated 13,635,584 states and finished at depth 8.
+The executable was `gpucheck` with `--model m --backends metal --workers 1`.
+The baseline predates action sharing and slab promotion. Both binaries
+include device warmup. The compile timer in the baseline includes the
+discarded flat search, so only the end-to-end process times are comparable.
+
+| Measurement | Baseline | After both changes |
+| --- | ---: | ---: |
+| Process wall time | 161.5 ms | 113.5 ms |
+| Final table slots | 16,777,216 | 2,097,152 |
+| Outlined actions | 192 | 3 |
+| Metal source bytes | 239,100 | 23,387 |
+
+The promotion regression crosses the flat limit during the second expansion,
+then generates only duplicates of depth-one states. It verifies 4,259,840
+distinct and 6,356,992 generated states at depth 3 and repeats the run with
+a 2,200,000-state limit. The same build reproduced the six-word PaxosCommit
+counts below on Metal. The M4 Pro times in the paper remain historical.
+
 ### Verified Exact-State Benchmarks (Apple M4 Pro Metal & NVIDIA RTX 2080 Ti CUDA)
 
 On the same 12-core Apple M4 Pro (16 GPU cores, 48 GiB Unified Memory) against
