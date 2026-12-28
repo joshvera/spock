@@ -66,7 +66,20 @@ fn enabled_searches_for_a_single_consistent_witness() {
 
 #[test]
 fn enabled_does_not_read_an_outer_successor() {
-    for action in [r"x' = y' /\ y' = 1", r"1 = x'", r"x' # 1", r"\E j : x' = j"] {
+    for action in [r"x' = y' /\ y' = 1", r"1 = x'", r"x' # 1"] {
+        run(action, None);
+        run(&format!(r"FALSE /\ ({action})"), Some(1));
+        run(&format!(r"TRUE \/ ({action})"), Some(2));
+    }
+    run(r"x' = IF x = 2 THEN y' ELSE 1", Some(2));
+    run(r"x' = IF x = 1 THEN y' ELSE 1", None);
+}
+
+#[test]
+fn enabled_requires_a_finitely_searchable_action() {
+    for action in
+        [r"\E j : x' = j", r"[](x = 0)", r"<>(x = 1)", r"(x = 0) ~> (x = 1)", r"\EE j : j' = 0"]
+    {
         let m = translate(action, true);
         assert!(
             m.typecheck_errors.iter().any(|e| e.contains("ENABLED")),
@@ -121,19 +134,14 @@ Next == x < 1 /\ x' = x + 1 /\ D(x') /\ y' = x
                 &MigrateOptions { optimize, ..Default::default() },
             )
             .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}{}", m.typecheck_errors, m.code);
+            let p = spock_types::load("enabled.spock", &m.code, None).unwrap();
+            let r = check(&p, &Options::exact());
             if expected {
-                assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
-                let p = spock_types::load("enabled.spock", &m.code, None).unwrap();
-                let r = check(&p, &Options::exact());
                 assert_eq!(r.outcome, Outcome::Ok, "{}", m.code);
                 assert_eq!(r.distinct, 2, "{}", m.code);
             } else {
-                assert!(
-                    m.typecheck_errors.iter().any(|e| e.contains("read of x' before assignment")),
-                    "{:?}\n{}",
-                    m.typecheck_errors,
-                    m.code
-                );
+                assert!(matches!(r.outcome, Outcome::Error { .. }), "{:?}\\n{}", r.outcome, m.code);
             }
         }
     }

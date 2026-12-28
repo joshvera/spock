@@ -45,24 +45,36 @@ struct Search<'e, 'a> {
 }
 
 impl Search<'_, '_> {
-    fn check_reads(&self, expr: &Expr, scope: &Scope) -> Result<(), String> {
+    // A use of an unbound prime is undefined only on paths that reach it.
+    // A choice with no witness has the field's type and fails at the use
+    // site, including inside a short-circuited predicate or conditional RHS.
+    fn read_scope<'s>(
+        &mut self,
+        expr: &Expr,
+        scope: &'s Scope,
+    ) -> Result<std::borrow::Cow<'s, Scope>, String> {
         let mut reads = HashSet::new();
         primed_refs(expr, &mut reads);
+        let mut inner = std::borrow::Cow::Borrowed(scope);
         for name in reads {
-            if (self.emitter.var_set.contains(name.as_str())
-                || name.starts_with(crate::parse::INSTANCE_WITNESS))
-                && !scope.primed_locals.contains_key(&name)
-            {
-                return Err(format!("read of {name}' before assignment"));
+            if scope.primed_locals.contains_key(&name) {
+                continue;
+            }
+            if name.starts_with(crate::parse::INSTANCE_WITNESS) {
+                return Err(format!("unbound INSTANCE witness {name}"));
+            }
+            if self.emitter.var_set.contains(name.as_str()) {
+                let field = Expr::new(ExprKind::Ident(name.clone()), expr.span);
+                let current = self.emitter.emit_expr(&field, scope, None);
+                let trap = format!("(choose _unbound in {{{current}}} {{ false }})");
+                inner.to_mut().primed_locals.insert(name, trap);
             }
         }
-        Ok(())
+        Ok(inner)
     }
 
     fn predicate(&mut self, expr: &Expr, scope: &Scope) -> Result<String, String> {
-        if !matches!(expr.kind, ExprKind::Prefix(PrefixOp::Enabled, _)) {
-            self.check_reads(expr, scope)?;
-        }
+        let scope = &self.read_scope(expr, scope)?;
         // An assigned string can be checked without enumerating STRING.
         if let ExprKind::Infix(InfixOp::In, lhs, rhs) = &expr.kind
             && matches!(rhs.kind, ExprKind::StrSet)
@@ -101,11 +113,12 @@ impl Search<'_, '_> {
                 return Ok(format!("({})", branches.join(" || ")));
             }
             ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
+                let mut domains = scope.clone();
                 for b in bounds {
-                    self.check_reads(&b.domain, scope)?;
+                    domains = self.read_scope(&b.domain, &domains)?.into_owned();
                 }
                 let mut inner = scope.clone();
-                let bindings = self.emitter.emit_binders_into(bounds, scope, &mut inner);
+                let bindings = self.emitter.emit_binders_into(bounds, &domains, &mut inner);
                 todo.push(body);
                 let test = self.visit(todo, &inner, depth)?;
                 return Ok(format!("(exists {bindings} {{ {test} }})"));
@@ -187,8 +200,14 @@ impl Search<'_, '_> {
                     "(if {domain} {{ {test} }} else {{ choose _index: Bool {{ false }} }})"
                 ));
             }
-            ExprKind::UnboundedQuant { .. } | ExprKind::TemporalQuant { .. } => {
-                return Err("cannot enumerate an unbounded or temporal quantifier".into());
+            ExprKind::TemporalQuant { .. }
+            | ExprKind::Fairness { .. }
+            | ExprKind::Prefix(PrefixOp::Always | PrefixOp::Eventually, _)
+            | ExprKind::Infix(InfixOp::LeadsTo | InfixOp::Guarantees, _, _) => {
+                return Err("temporal formula where an action is required".into());
+            }
+            ExprKind::UnboundedQuant { .. } => {
+                return Err("cannot enumerate an unbounded quantifier".into());
             }
             ExprKind::Let { defs, body } => {
                 let mut bindings = HashMap::new();
@@ -270,8 +289,8 @@ impl Search<'_, '_> {
                         || name.starts_with(crate::parse::INSTANCE_WITNESS))
                     && !scope.primed_locals.contains_key(name) =>
             {
-                self.check_reads(rhs, scope)?;
                 let mut inner = scope.clone();
+                let scope = &*self.read_scope(rhs, scope)?;
                 let local = fresh_local_name(&format!("_witness_{}", self.remaining), scope);
                 // An empty set has no element type until one of its uses
                 // provides it. Keep the literal in the use context.
