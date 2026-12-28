@@ -141,6 +141,23 @@ work. Memory exhaustion stops the search. The Linux memory checks reread the
 current process and host usage from open procfs descriptors, with the ordinary
 snapshot as a fallback.
 
+### Reusing exact inputs
+
+With a declared symmetry that only moves whole slots, the compact queue can
+choose a key using the fixed order of dictionary codes. Every permutation
+uses the same dictionary. The minimum may differ from the ordinary key, but
+equality of keys still means membership in the same orbit. Transfer the
+whole prefix into that order and expand the first concrete arrival. A view
+or a renaming inside a value cannot use this shortcut.
+
+A successful invariant can serve a later child with exactly the same values
+for all fields the predicate reads. Record every slot of every such field
+from the concrete state. A shared bit in the compiler's read mask includes
+all fields using that bit. Compare the entire input after a hash hit. Each
+predicate has its own bounded table. Type checks still come first, followed
+by the invariants in their original order. A failure or error never enters
+the table. The ordinary checker confirms any counterexample.
+
 ### Counting complete orbits
 
 Some models use a sequence of interchangeable values without declaring a

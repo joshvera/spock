@@ -1,6 +1,7 @@
 //! Exact one-worker FIFO. Run complete parents into a block, then
 //! retire the emissions in parent and action order. The ordinary BFS
 //! stays parked until the block search has a complete result.
+mod checks;
 mod orbit;
 use crate::{
     code::Compiled,
@@ -9,12 +10,38 @@ use crate::{
     packed_cpu::Request,
     report::{Outcome, Report},
     rt::{Error, Heap},
-    search::{Keys, Search, changes, violated},
+    search::{Keys, Search, block::checks::Checks},
+    symmetry::SlotOrder,
     vm::Vm,
     word::Word,
 };
 use std::time::{Duration, Instant};
 
+#[inline]
+fn key_hash(key: &[u16]) -> u32 {
+    let (groups, tail) = key.as_chunks::<4>();
+    let seed = tail.iter().fold(0x8ebc_6af0_9c88_c6e3u64, |v, &x| v.rotate_left(16) ^ u64::from(x));
+    hash::words64(seed, groups.len(), |i| {
+        let [a, b, c, d] = groups[i];
+        u64::from(a) | (u64::from(b) << 16) | (u64::from(c) << 32) | (u64::from(d) << 48)
+    }) as u32
+}
+fn slots(c: &Compiled) -> Option<SlotOrder<'_>> {
+    c.symmetry.as_ref()?.slot_order()
+}
+// Encode prefix and successor rows identically. Compute the key from
+// codes only for a slot permutation. Other symmetries supply the key
+// in the second half of the row, already computed by the ordinary engine.
+fn encode(q: &mut Queue, order: Option<SlotOrder>, entry: &[Word], out: &mut [u16]) -> Result<u32> {
+    for (slot, &w) in out.iter_mut().zip(entry) {
+        *slot = q.alphabet.add(w)?;
+    }
+    if let Some(order) = order {
+        let (actual, key) = out.split_at_mut(q.key_at);
+        order.canonical(actual, key);
+    }
+    Ok(key_hash(&out[q.key_at..]))
+}
 const CHUNK: usize = 1 << 13;
 const BLOCK: usize = 256;
 const MAX_EMIT: usize = 4096;
@@ -251,13 +278,18 @@ impl Emitted {
         self.row.clear();
         self.id.clear();
     }
-    fn push(&mut self, q: &mut Queue, parent: u32, entry: &[Word]) -> Result<()> {
-        let hash = hash::state_words(&entry[q.key_at..]) as u32;
+    fn push(
+        &mut self,
+        q: &mut Queue,
+        parent: u32,
+        entry: &[Word],
+        order: Option<SlotOrder>,
+    ) -> Result<()> {
+        let offset = self.row.len();
+        self.row.resize(offset + q.width, 0);
+        let hash = encode(q, order, entry, &mut self.row[offset..])?;
         q.prefetch(hash);
         self.id.push((parent, hash, self.count));
-        for &w in entry {
-            self.row.push(q.alphabet.add(w)?);
-        }
         Ok(())
     }
 }
@@ -277,9 +309,11 @@ fn execute<'s>(
     started: Instant,
 ) -> Result<Done> {
     let mut keys = Keys::default();
-    let mut checks = Vm::new(&c.code, c.vars);
+    let order = slots(c);
+    let mut checks = Checks::new(c, q.budget)?;
     let mut native = Duration::ZERO;
     let mut batch = Emitted::new(q)?;
+
     let mut src_buf = [Word::FALSE; MAX_WIDTH];
     let mut dst_buf = [Word::FALSE; MAX_WIDTH];
     let poll = q.budget.sampler();
@@ -316,12 +350,12 @@ fn execute<'s>(
                         if succ == cur {
                             return Ok(true);
                         }
-                        let entry = if q.key_at == 0 {
+                        let entry = if q.key_at == 0 || order.is_some() {
                             succ
                         } else {
-                            keys.entry(c, &mut checks, heap, succ)?
+                            keys.entry(c, &mut checks.vm, heap, succ)?
                         };
-                        Ok(batch.push(q, p as u32, entry).is_ok())
+                        Ok(batch.push(q, p as u32, entry, order).is_ok())
                     })
                     .map_err(fault)?;
                 if !complete {
@@ -342,10 +376,8 @@ fn execute<'s>(
 
                 if q.insert(entry, hash, parent)? {
                     let succ = q.alphabet.decode(&entry[..c.vars], &mut dst_buf);
-                    let src = Some(q.state(parent as usize, &mut src_buf));
-                    let changed = changes(c, succ, src);
-                    if violated(&mut checks, heap, c, succ, src, changed).map_err(fault)?.is_some()
-                    {
+                    let src = q.state(parent as usize, &mut src_buf);
+                    if checks.fails(heap, succ, src, &entry[..c.vars]).map_err(fault)? {
                         report.generated =
                             report.generated.checked_add(at as u64).ok_or(Stop::Resume)?;
                         report.distinct = q.len as u64;
@@ -406,6 +438,7 @@ impl Search<'_, '_> {
             }
         }
         let mut keys = Keys::default();
+        let order = slots(c);
         let mut checks = Vm::new(&c.code, c.vars);
         let mut q = Queue::new(budget, c)?;
         let mut buf = vec![];
@@ -415,16 +448,15 @@ impl Search<'_, '_> {
             if q.len.is_multiple_of(BLOCK) {
                 budget.check(0).map_err(|_| Stop::Memory)?;
             }
-            let entry = keys.entry(c, &mut checks, &mut self.heap, state).map_err(fault)?;
+            let entry = if order.is_some() {
+                state
+            } else {
+                keys.entry(c, &mut checks, &mut self.heap, state).map_err(fault)?
+            };
             let mut encoded = [0u16; MAX_WIDTH];
-            for (slot, &w) in encoded.iter_mut().zip(entry) {
-                *slot = q.alphabet.add(w)?;
-            }
-            if !q.insert(
-                &encoded[..q.width],
-                hash::state_words(&entry[q.key_at..]) as u32,
-                u32::MAX,
-            )? {
+            let row = &mut encoded[..q.width];
+            let hash = encode(&mut q, order, entry, row)?;
+            if !q.insert(row, hash, u32::MAX)? {
                 return Err(Stop::Resume);
             }
         }

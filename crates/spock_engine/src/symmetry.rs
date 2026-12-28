@@ -7,7 +7,9 @@
 //! renaming. The least renaming is found as TLC finds it: try each permutation, slot by slot,
 //! and give up on one as soon as a slot is greater than the least found so far. The order is
 //! spock's order on values ([`crate::order`]), never the store's ids, so the key doesn't
-//! depend on which worker interned what.
+//! depend on which worker interned what. The single-worker compact
+//! queue can also compare dictionary codes for permutations of slots
+//! alone. That key is private to the queue and its fixed dictionary.
 
 use std::cmp::Ordering;
 
@@ -248,6 +250,47 @@ pub(crate) struct Symmetry {
     varying_sources: Vec<Vec<u32>>,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// A permutation action on slots alone. With no renamed values the
+/// dictionary codes have the same equality classes as the original words.
+#[derive(Clone, Copy)]
+pub(crate) struct SlotOrder<'a> {
+    identity: &'a [u32],
+    sources: &'a [Vec<u32>],
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Symmetry {
+    pub(crate) fn slot_order(&self) -> Option<SlotOrder<'_>> {
+        (!self.renamed.iter().any(|v| *v))
+            .then_some(SlotOrder { identity: &self.varying_slots, sources: &self.varying_sources })
+    }
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl SlotOrder<'_> {
+    /// Any fixed total order selects one key per orbit. Compare only
+    /// changing slots, then copy the winning permutation. The concrete
+    /// state stays in discovery order regardless of which key wins.
+    #[inline]
+    pub(crate) fn canonical(self, state: &[u16], dst: &mut [u16]) {
+        let mut best = self.identity;
+        for p in self.sources {
+            for (&a, &b) in p.iter().zip(best) {
+                let x = state[a as usize];
+                let y = state[b as usize];
+                if x != y {
+                    if x < y {
+                        best = p;
+                    }
+                    break;
+                }
+            }
+        }
+        dst.copy_from_slice(state);
+        for (&at, &from) in self.identity.iter().zip(best) {
+            dst[at as usize] = state[from as usize];
+        }
+    }
+}
 impl Symmetry {
     /// The symmetry of `program`'s model, whose state is laid out by `layout`, if it has
     /// one. `consts` are the constants' values: each must be the same under every renaming.

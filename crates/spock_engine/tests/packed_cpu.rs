@@ -1070,3 +1070,109 @@ fn competing_failures_report_the_earlier_parent() {
     assert!(!run.detail.contains("orbit,"), "{}", run.detail);
     assert_eq!(run.report.outcome, Outcome::Ok);
 }
+
+#[test]
+fn successful_invariants_depend_on_every_slot_of_each_read_field() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    // A shared prefix of 300 parents repeatedly presents the same map
+    // with different ids. Only the second changed slot breaks the check.
+    let source = r#"
+type Worker;
+struct State { phase:String, id:Int, values:Map<Worker,Int>, }
+impl State {
+    action init()->State {
+        State { phase:"init", id:0, values:{w -> 0 for w:Worker} }
+    }
+    action next(self)->State {
+        any {
+            { require self.phase=="init";
+              any i in 1..=300 { Self { ..self, phase:"run", id:i } } },
+            { require self.phase=="run";
+              any w:Worker {
+                  require self.values[w]<2;
+                  Self {..self, values:self.values.update(w,self.values[w]+1)}
+              } },
+        }
+    }
+    fn valid(self)->Bool {
+        all x:Worker { all y:Worker {
+            x==y || self.values[x]+self.values[y]<4
+        } }
+    }
+    fn safe(self)->Bool { self.valid() }
+}
+model m {
+    type Worker={a,b,c};
+    init=State::init; next=State::next;
+    invariants=[State::safe]; symmetry=[Worker];
+}
+"#;
+    let run = compare_auto(&load(source));
+    assert!(run.detail.contains("block,") && run.detail.contains("confirmed"), "{}", run.detail);
+    assert!(matches!(run.report.outcome, Outcome::InvariantViolated { .. }));
+    let clean = compare_auto(&load(&source.replace("<4", "<5")));
+    assert!(matches!(clean.report.outcome, Outcome::Deadlock { .. }));
+    assert_eq!(clean.report.distinct, 3001);
+}
+
+#[test]
+fn a_read_bit_shared_by_several_fields_keeps_the_last_field() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    // Keep padding at full width so the compact queue is selected.
+    // Both pad62 and n use bit 63. More inputs than cache slots force
+    // collisions before a late failing n.
+    let fields: String = (0..63).map(|i| format!("pad{i}:Int,")).collect();
+    let values: String = (0..63).map(|i| format!("pad{i}:0,")).collect();
+    let source = BLOCKS
+        .replace("phase:String,", &format!("phase:String,{fields}"))
+        .replace("State { phase:\"", &format!("State {{ {values} phase:\""))
+        .replace("100000", "4017")
+        .replace("0..=79", "0..=19")
+        .replace("self.n * 80", "self.n * 20");
+    let run = compare_auto(&load(&source));
+    assert!(run.detail.contains("confirmed"), "{}", run.detail);
+    assert!(matches!(run.report.outcome, Outcome::InvariantViolated { .. }));
+}
+
+#[test]
+fn partial_maps_keep_concrete_failures_when_dictionary_order_differs() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    // Every worker can receive 10 before 1 is interned. Empty slots and
+    // the selected concrete worker must survive canonicalization.
+    let source = r#"
+type Worker;
+struct State { id:Int, values:Map<Worker,Int> }
+impl State {
+    action init()->State { State { id:0, values:{} } }
+    action next(self)->State {
+        if self.id==0 {
+            any i in 1..=300 { Self { ..self, id:i } }
+        } else {
+            any w:Worker {
+                require !self.values.contains_key(w);
+                let v = if self.values.len()==0 { 10 } else { 1 };
+                Self { ..self, values:self.values.update(w,v) }
+            }
+        }
+    }
+    fn valid(self)->Bool { self.values.len()<3 }
+}
+model m {
+    type Worker={a,b,c};
+    init=State::init; next=State::next;
+    invariants=[State::valid]; symmetry=[Worker];
+}
+"#;
+    let run = compare_auto(&load(source));
+    assert!(run.detail.contains("block,") && run.detail.contains("confirmed"), "{}", run.detail);
+    assert!(matches!(run.report.outcome, Outcome::InvariantViolated { .. }));
+    let error = source.replace("self.values.len()<3", "10 / (3-self.values.len()) > 0");
+    let run = compare_auto(&load(&error));
+    assert!(matches!(run.report.outcome, Outcome::Error { .. }), "{}", run.detail);
+}
