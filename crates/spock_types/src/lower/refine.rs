@@ -337,7 +337,13 @@ impl<'a> Lowerer<'a> {
         // The action's parameters after `self`, which the fairness's arguments give.
         let params = taken.params[1..].to_vec();
         let moves = self.action_moves(r.make, &taken, f.changes);
-        let to = self.action_to(r.make, &taken, Some(f.changes));
+        // TLC's LNAction checks the strong fairness projection before the action.
+        // Weak fairness lets a disabled action short-circuit a partial view.
+        // Shared steps_to actions skip non-interference checks. Keep the checked
+        // target comparison if equality can inspect ghost fields.
+        let change_first =
+            f.strong && !super::ghost::ty_has_ghost(&self.program, r.high, &mut HashSet::new());
+        let to = self.action_to(r.make, &taken, (!change_first).then_some(f.changes));
         let kind = if f.strong { "strongly_fair" } else { "weakly_fair" };
         // `!enabled <a>`, of a state, the arguments, and any hidden pre-state vars.
         let disabled = {
@@ -371,7 +377,13 @@ impl<'a> Lowerer<'a> {
             let mut call = vec![frame.get(fx)];
             call.extend(args.iter().map(|a| frame.get(*a)));
             call.push(frame.get(fy));
-            let body = r.make.bool(K::Enabled(to, call));
+            let enabled = r.make.bool(K::Enabled(to, call));
+            let body = if change_first {
+                let changed = self.changed(r.make, &frame, fx, fy, f.changes);
+                r.make.binary(BinOp::And, changed, enabled)
+            } else {
+                enabled
+            };
             let body = r.make.let_in(
                 fy,
                 r.mapped(frame.get(y), h_post.iter().map(|&id| frame.get(id))),

@@ -12,6 +12,7 @@ Next == x < 2 /\ x' = x + 1
 Spec == Init /\ [][Next]_x
 P == Head(<<>>) = x
 Q == x >= 0
+Disabled == FALSE
 Prop == PRED
 ====
 "#;
@@ -134,7 +135,14 @@ fn strong_fairness_checks_its_independent_step_projection() {
     // disabled actions. Strong fairness also checks the taken edges.
     for opt in [true, false] {
         for view in ["Head(<<>>)", "<<10, 20>>[x + 3]"] {
-            for action in ["FALSE", "x > 8"] {
+            for action in [
+                "FALSE",
+                "Disabled",
+                "x > 8",
+                r"x > 8 /\ x' = x",
+                r"x > 8 /\ UNCHANGED x",
+                r"FALSE /\ UNCHANGED x",
+            ] {
                 let property = format!("_({view})({action})");
                 assert_eq!(outcome(&format!("WF{property}"), opt), Outcome::Ok, "{property}");
                 assert!(
@@ -143,6 +151,9 @@ fn strong_fairness_checks_its_independent_step_projection() {
                 );
             }
         }
+        let projected = r"_(1 \div x)(x = 2 /\ x' = 2)";
+        assert_eq!(outcome(&format!("WF{projected}"), opt), Outcome::Ok);
+        assert!(matches!(outcome(&format!("SF{projected}"), opt), Outcome::Error { .. }));
         assert_eq!(outcome("SF_(x)(FALSE)", opt), Outcome::Ok);
     }
 }
