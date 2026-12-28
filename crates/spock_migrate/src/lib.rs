@@ -4,6 +4,7 @@
 pub mod action;
 pub mod ast;
 pub mod cfg;
+mod cfg_checks;
 pub mod emit;
 pub mod export;
 pub mod infer;
@@ -31,6 +32,7 @@ pub fn migrate_str(
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),
     };
+    cfg_checks::apply_overrides(&mut module, &cfg)?;
     validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
     let env = infer::infer_module(&module, &cfg);
@@ -64,6 +66,7 @@ pub fn migrate_file(
         TlcConfig::default()
     };
 
+    cfg_checks::apply_overrides(&mut merged, &cfg)?;
     validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
 
@@ -109,5 +112,5 @@ fn validate_cfg(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> 
             require(kind, name)?;
         }
     }
-    Ok(())
+    cfg_checks::validate_roots(module, cfg)
 }
