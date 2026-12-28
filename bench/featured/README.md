@@ -1,4 +1,4 @@
-# Four CPU workloads across seven model checkers
+# Four workloads across seven model checkers
 
 The homepage and the first group on [/benchmarks](https://spock.leostera.dev/benchmarks#checkers)
 use the same four workloads. Run one of them from the repository root with Python 3 and
@@ -29,7 +29,7 @@ same counter pattern as `UniqueToken` in TLA+ and includes weak fairness. The st
 
 ## Reproduce the comparison
 
-We used the Linux x86-64 releases of [Spock 0.21.0](https://github.com/leostera/spock/releases/tag/v0.21.0),
+On Linux x86-64 we used the releases of [Spock 0.21.0](https://github.com/leostera/spock/releases/tag/v0.21.0),
 [sTLA+ 1.12.0](https://github.com/vjeux/stlaplus/releases/tag/v1.12.0),
 [warpspec 0.4.0](https://github.com/praveenperera/warpspec/releases/tag/v0.4.0),
 [manyan 0.37.6](https://github.com/soasme/manyan/releases/tag/v0.37.6),
@@ -54,15 +54,32 @@ and [quint-co/quint at c61f2fe](https://github.com/quint-co/quint/tree/c61f2fe6b
 Let Quint finish installing its backend before timing. Omit `taskset` on hosts without
 that CPU layout.
 
+On the Apple M1 Ultra we ran the macOS arm64 releases of Spock 0.21.0 and sTLA+
+1.12.0 with the same inputs and 12 workers. To repeat that comparison, use the same
+`TLA_EXAMPLES` checkout and install both releases on PATH.
+
+```sh
+python3 bench/featured/run.py all --tool spock --gpu --warmup
+python3 bench/featured/run.py all --tool sTLA+ --warmup
+```
+
 ## Reading the times
 
-On December 28, 2026 we pinned each checker to the same 12 physical cores on a shared
-AMD Threadripper 2990WX, with 12 workers, CPU only. The clock runs from process launch
-to exit, including startup, compilation and checking. It excludes preparing input files
-and downloading tools. Each run starts a new process. Spock uses `--no-cache`.
-We measured the median of three runs when the first finished in under 15 seconds and
-kept one run for longer checks. The timeout is 120 seconds per launch.
-These are observations on one host. Small differences can change between runs, and
-matching counts alone cannot establish that two implementations are equivalent.
+The chart shows **the fastest verified wall time per tool and model** across the
+configurations in [the raw timings](../results/v0.21-checkers.json). The clock starts
+at process launch and stops at exit. It includes startup, compilation and checking.
+It excludes preparing inputs and downloading tools. Each launch gets a fresh working
+directory and a 120-second limit. We take three measurements if the first finishes in
+under 15 seconds, otherwise one. A timeout or incomplete series cannot win.
 
+All seven tools ran on the same 12 physical cores of a Linux Threadripper 2990WX.
+The additional Mac runs cover only Spock and sTLA+. They use the same versions,
+worker budget, properties and timeout as the Linux runs. Each Mac series starts with
+one extra, untimed verification to warm the system caches. Spock runs with
+`--no-cache` on both hosts. Its Mac command requests Metal, and the runner rejects
+CPU fallback. sTLA+ uses its native compiler on both hosts. TokenRing includes
+the full liveness check on both.
+
+These are best observed times across the tested machines. Hardware and startup
+costs affect the results, and small differences can vary from run to run.
 The older Metal and arena results use their own machines, releases and test configurations.

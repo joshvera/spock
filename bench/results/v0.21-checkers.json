@@ -1,4 +1,5 @@
 {
+  "schemaVersion": 2,
   "date": "2026-12-28",
   "machine": "Threadripper 2990WX",
   "os": "Linux x86-64",
@@ -254,5 +255,97 @@
         ]
       }
     }
-  }
+  },
+  "additionalRuns": [
+    {
+      "machine": "Apple M1 Ultra",
+      "os": "macOS 26.5 arm64",
+      "args": {
+        "spock": "--gpu --warmup",
+        "sTLA+": "--warmup"
+      },
+      "results": {
+        "two_phase_9": {
+          "spock": {
+            "generated": 123558402,
+            "distinct": 10340352,
+            "seconds": [
+              0.228213,
+              0.238818,
+              0.227357
+            ]
+          },
+          "sTLA+": {
+            "generated": 123558402,
+            "distinct": 10340352,
+            "seconds": [
+              0.304018,
+              0.278859,
+              0.27943
+            ]
+          }
+        },
+        "tcommit_14": {
+          "spock": {
+            "generated": 67076255,
+            "distinct": 4799352,
+            "seconds": [
+              0.136079,
+              0.144825,
+              0.137652
+            ]
+          },
+          "sTLA+": {
+            "generated": 67076255,
+            "distinct": 4799352,
+            "seconds": [
+              0.230627,
+              0.204229,
+              0.218673
+            ]
+          }
+        },
+        "readers_writers_4": {
+          "spock": {
+            "generated": 7069237,
+            "distinct": 2192020,
+            "seconds": [
+              0.124454,
+              0.120938,
+              0.115778
+            ]
+          },
+          "sTLA+": {
+            "generated": 7069237,
+            "distinct": 2192020,
+            "seconds": [
+              0.239768,
+              0.237992,
+              0.239894
+            ]
+          }
+        },
+        "ewd426_7": {
+          "spock": {
+            "generated": 5176556,
+            "distinct": 823543,
+            "seconds": [
+              0.28088,
+              0.270261,
+              0.274617
+            ]
+          },
+          "sTLA+": {
+            "generated": 5176556,
+            "distinct": 823543,
+            "seconds": [
+              0.170821,
+              0.171932,
+              0.171481
+            ]
+          }
+        }
+      }
+    }
+  ]
 }
