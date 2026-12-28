@@ -96,7 +96,14 @@ pub(super) fn source() -> Result<String, String> {
 
 pub(super) fn append_fair(src: &mut String) -> Result<(), String> {
     preamble(src);
-    append(src, include_str!("../../../metal_fair_edges.metal").split("\nkernel void ").skip(1))
+    for shader in [
+        include_str!("../../../metal_fair_edges.metal"),
+        include_str!("../../../metal_fair_states.metal"),
+        include_str!("../../../metal_recurrence.metal"),
+    ] {
+        append(src, shader.split("\nkernel void ").skip(1))?;
+    }
+    Ok(())
 }
 
 fn preamble(src: &mut String) {

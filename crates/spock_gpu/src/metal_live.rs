@@ -3,8 +3,8 @@
 //! Executes temporal liveness models end-to-end on Apple Silicon Metal:
 //! 1. Exact-state recording BFS (`live_record_expand` + wait-free `live_record_claim`/`commit`)
 //!    that stores exact packed states, deduplicated state IDs, and non-stuttering edges with
-//!    precomputed step-predicate bitmasks.
-//! 2. Parallel GPU evaluation of all state liveness predicates (`live_eval_all_states`).
+//!    formula step-predicate bitmasks.
+//! 2. Parallel evaluation of state formula predicates (`live_eval_all_states`).
 //! 3. Per-property-part product graph reachability, in/out-degree trimming, Orzan coloring SCC
 //!    decomposition, weak/strong fairness verification, and Emerson-Lei strong-fairness pruning.
 //!
@@ -50,6 +50,8 @@ const LIVE_REC_KERNEL_NAMES: &[&str] = &[
     "live_rehash_table",
     "live_eval_all_states",
     "live_scc_check_edges",
+    "live_fair_states",
+    "live_possible_acceptance",
 ];
 const RECORD_ONLY: &[&str] = LIVE_REC_KERNEL_NAMES.split_at(6).0;
 
@@ -203,7 +205,7 @@ pub(crate) fn run_metal_liveness(
 
     let t_compile = Instant::now();
     let msl = emit_msl_liveness(prog).map_err(|e| e.to_string())?;
-    let defer = live.deferred_steps != 0;
+    let defer = live.defers_fairness();
     let kernels = if defer { LIVE_REC_KERNEL_NAMES } else { RECORD_ONLY };
     let (_lib, rec_pipes) = compile_library_with_deadline(msl, kernels)?;
     let scc_pipes = scc_pipelines()?;
@@ -829,7 +831,7 @@ pub(crate) fn run_metal_liveness(
     drop(cand_slot_buf);
     drop(rec_ctrl_buf);
 
-    // Phase 2: Evaluate all state liveness predicates across `0..seen_count`.
+    // Phase 2: Evaluate state formula predicates across `0..seen_count`.
     let t_phase_bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
     let t_eval = Instant::now();
     let state_bits_buf = try_alloc_uninit(device, seen_count * 4)?;
@@ -883,7 +885,13 @@ pub(crate) fn run_metal_liveness(
         enc.set_buffer(2, Some(&possible), 0);
         enc.set_bytes(3, mem::size_of_val(&sp) as u64, &sp as *const _ as *const _);
         enc.set_bytes(4, 4, &RECURRENCE_ROUNDS as *const _ as *const _);
-        dispatch_1d(enc, p_possible, seen_count);
+        let possible_pipe = if let Some(states) = &fair_states {
+            enc.set_buffer(5, Some(states), 0);
+            &deferred[2]
+        } else {
+            p_possible
+        };
+        dispatch_1d(enc, possible_pipe, seen_count);
         enc.end_encoding();
         wait_cmd(cb)?;
         // SAFETY: the command completed, and the shared buffer contains one u32.
@@ -1350,8 +1358,8 @@ pub(crate) fn run_metal_liveness(
             };
             {
                 let cb = queue.new_command_buffer();
-                {
-                    let enc = cb.new_compute_command_encoder();
+                let bind_component = |enc: &metal::ComputeCommandEncoderRef,
+                                      params: &LiveSccParams| {
                     enc.set_buffer(0, Some(&state_bits_buf), 0);
                     enc.set_buffer(1, Some(&active_buf), 0);
                     enc.set_buffer(2, Some(&color_buf), 0);
@@ -1361,8 +1369,19 @@ pub(crate) fn run_metal_liveness(
                     enc.set_buffer(6, Some(&scc_wf_dis_buf), 0);
                     enc.set_buffer(7, Some(&scc_sf_en_buf), 0);
                     enc.set_buffer(8, Some(&scc_cycle_buf), 0);
-                    enc.set_bytes(9, sp_size, &sp as *const _ as *const _);
-                    dispatch_1d(enc, p_check_verts, n_verts);
+                    enc.set_bytes(9, sp_size, params as *const _ as *const _);
+                };
+                let enc = cb.new_compute_command_encoder();
+                let summary = if defer { sp.summary() } else { sp };
+                bind_component(enc, &summary);
+                dispatch_1d(enc, p_check_verts, n_verts);
+                enc.end_encoding();
+                if let Some(states) = &fair_states {
+                    let enc = cb.new_compute_command_encoder();
+                    bind_component(enc, &sp);
+                    enc.set_buffer(10, Some(states), 0);
+                    enc.set_buffer(11, Some(&scc_ctrl_buf), 0);
+                    dispatch_1d(enc, &deferred[1], seen_count);
                     enc.end_encoding();
                 }
                 if n_act_edges > 0 {

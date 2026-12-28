@@ -24,6 +24,14 @@ pub(crate) struct LiveSccParams {
     pub(crate) sf_tk_spec: [u32; 32],
 }
 
+impl LiveSccParams {
+    /// The summary pass computes acceptance, component sizes and stutter
+    /// cycles before the model-specific kernel evaluates fairness labels.
+    pub(crate) fn summary(self) -> Self {
+        Self { n_wf: 0, n_sf: 0, ..self }
+    }
+}
+
 pub(crate) fn build_scc_params(
     part: &spock_engine::LivePart,
     n_states: u32,

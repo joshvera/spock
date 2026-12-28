@@ -127,7 +127,7 @@ pub(super) fn run(
     }
     let compile_start = Instant::now();
     let mut source = crate::cuda::emit_cuda_liveness(prog)?;
-    let defer = live.deferred_steps != 0;
+    let defer = live.defers_fairness();
     if defer {
         scc::append_fair(&mut source)?;
         source = crate::msl::within_cap(source, crate::msl::CodegenTarget::Cuda)?;

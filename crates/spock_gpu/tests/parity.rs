@@ -3869,10 +3869,13 @@ fn native_liveness_fairness_demand() {
 
     // !seen_two omits 2. !forward visits all states but only reverse edges and
     // stutters, so reverse_or_partial never needs its second arm from state 0.
-    assert_eq!(run("early").outcome, Outcome::Ok);
+    for model in ["none", "states", "strong", "early"] {
+        assert_eq!(run(model).outcome, Outcome::Ok, "{model}");
+    }
     // New states and new edges between already-seen states must both be checked.
     // Fairness in the formula itself is evaluated with the formula.
     for (model, unchecked, context) in [
+        ("late_state", "seen_zero", "the fairness"),
         ("late_edge", "backward", "the fairness"),
         ("late_part", "both", "the fairness"),
         ("formula", "extracted", "extracted"),

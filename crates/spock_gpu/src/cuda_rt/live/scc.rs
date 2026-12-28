@@ -42,7 +42,9 @@ impl Search<'_> {
         let mut args =
             [ptr::from_mut(&mut self.buffers).cast(), ptr::from_mut(&mut self.params).cast()];
         let module = match (self.deferred, kernel) {
-            (Some(d), "live_scc_check_edges") => d.module,
+            (Some(d), "live_scc_check_edges" | "live_fair_states" | "live_possible_acceptance") => {
+                d.module
+            }
             _ => self.module,
         };
         self.ctx.launch(
@@ -150,7 +152,15 @@ impl Search<'_> {
             // enabled vertices but no internal witness, prune those vertices
             // and search the remaining subcomponents again.
             self.ctrl.zero_all()?;
-            self.launch("live_scc_check_verts", verts)?;
+            if self.deferred.is_some() {
+                let params = self.params;
+                self.params = params.summary();
+                self.launch("live_scc_check_verts", verts)?;
+                self.params = params;
+                self.launch("live_fair_states", params.n_states)?;
+            } else {
+                self.launch("live_scc_check_verts", verts)?;
+            }
             self.launch("live_scc_check_edges", edges)?;
             self.launch("live_scc_decide", verts)?;
             self.launch("live_scc_advance", verts)?;
@@ -206,6 +216,7 @@ fn check_graph(
         // could meet, even when the only fair suffix is pure stuttering.
         let ranks = ctx.alloc_zeroed(super::bytes(graph.seen_count, 1)?)?;
         let buffers = Buffers {
+            states: graph.deferred.map_or(0, |d| d.states),
             edge_src: graph.edge_src.ptr,
             edge_dst: graph.edge_dst.ptr,
             state_bits: graph.state_bits.ptr,
@@ -219,7 +230,7 @@ fn check_graph(
             ctrl: &ctrl,
             buffers,
             params,
-            deferred: None,
+            deferred: graph.deferred,
             cross_stutter: false,
         };
         for round in 1..=RECURRENCE_ROUNDS {

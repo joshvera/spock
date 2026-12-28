@@ -480,6 +480,12 @@ pub struct PackedLiveness {
     pub parts: Vec<spock_engine::LivePart>,
 }
 
+impl PackedLiveness {
+    pub(crate) fn defers_fairness(&self) -> bool {
+        self.deferred_states | self.deferred_steps != 0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PackedProgram {
     pub layout: StateLayout,

@@ -137,9 +137,11 @@ pub fn emit_msl_inline62_scatter(prog: &PackedProgram) -> Result<String, SourceT
 pub fn emit_msl_liveness(prog: &PackedProgram) -> Result<String, SourceTooLarge> {
     let mut s = emit_liveness_body(prog, CodegenTarget::Msl)?;
     s.push_str(LIVE_REC_KERNELS);
-    if prog.liveness.as_ref().is_some_and(|live| live.deferred_steps != 0) {
+    if prog.liveness.as_ref().is_some_and(|live| live.defers_fairness()) {
         s.push_str(scc_helpers());
         s.push_str(include_str!("metal_fair_edges.metal"));
+        s.push_str(include_str!("metal_fair_states.metal"));
+        s.push_str(include_str!("metal_recurrence.metal"));
     }
     within_cap(s, CodegenTarget::Msl)
 }
@@ -159,12 +161,12 @@ pub(crate) fn emit_liveness_body(
     let mut live_src = Source::default();
 
     for (kind, preds, deferred, step) in [
-        ("state", &live.state_preds, 0, false),
+        ("state", &live.state_preds, live.deferred_states, false),
         ("step", &live.step_preds, live.deferred_steps, true),
     ] {
         let next = if step { format!(", {thread}const uint* next") } else { String::new() };
         for (name, mask) in [("", !deferred), ("fair_", deferred)] {
-            if mask == 0 && !name.is_empty() {
+            if !name.is_empty() && !live.defers_fairness() {
                 continue;
             }
             writeln!(
@@ -186,7 +188,9 @@ pub(crate) fn emit_liveness_body(
             writeln!(live_src, "    return bits;\n}}\n");
         }
     }
-    if live.deferred_steps != 0 {
+    if live.defers_fairness() {
+        let ready = if live.state_preds.len() < 32 { 1u32 << 31 } else { 0 };
+        writeln!(live_src, "#define LIVE_FAIR_STATES 1\n#define LIVE_STATE_READY {ready}u");
         let ready = if live.step_preds.len() < 32 { 1u32 << 31 } else { 0 };
         writeln!(live_src, "#define LIVE_FAIR_STEPS 1\n#define LIVE_STEP_READY {ready}u");
     }
