@@ -83,13 +83,12 @@ fn an_alias_checks_each_use_and_keeps_its_own_field_predicate() {
 fn ordinary_type_expansion_cannot_erase_an_alias_predicate() {
     let alias = "type Pos = Int where self > 0;";
     for unsupported in [
-        "type Alias = Pos;",
-        "type Payload = | Value { x: Pos };",
         "fn identity(x: Pos) -> Int { x }",
-        "type More = Map<Pos, Int>;",
-        "type More = Seq<Pos>;",
-        "type More = Option<Pos>;",
-        "type More = (Bool, Pos);",
+        "type Alias = Pos; fn input(x: Alias) -> Bool { true }",
+        "type More = Map<Pos, Int>; fn input(x: More) -> Bool { true }",
+        "type More = Seq<Pos>; fn input(x: More) -> Bool { true }",
+        "type More = Option<Pos>; fn input(x: More) -> Bool { true }",
+        "type More = (Bool, Pos); fn input(x: More) -> Bool { true }",
     ] {
         rejects(&format!("{alias}\n{unsupported}\n{MODEL}"), "state field or a constant");
     }
@@ -256,4 +255,73 @@ fn a_recursive_variant_checks_all_reachable_records() {
     p.validate().unwrap();
     assert_eq!(p.model.invariants.len(), 1);
     assert!(p.fns.iter().any(|f| f.recursive && f.name.starts_with("where List")));
+}
+
+#[test]
+fn a_refined_alias_inherits_all_predicates_even_through_forward_references() {
+    let decl = r#"
+        type List = Seq<Count> where self.len() > 0;
+        type Count = Small;
+        type Small = Pos where self < 10;
+        type Pos = Int where self > 0;
+        type Also = List;
+        struct State { xs: Also }
+        impl State {
+            action init() -> State { State { xs: [1] } }
+            action next(self) -> State { self }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let p = load("m.spock", decl, None).unwrap();
+    p.validate().unwrap();
+    let spans = p
+        .model
+        .invariants
+        .iter()
+        .map(|id| {
+            let s = p.fns[id.index()].span;
+            &decl[s.lo as usize..s.hi as usize]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(spans, ["self > 0", "self < 10", "self.len() > 0"]);
+    rejects(&decl.replace("type Pos = Int", "type Pos = Count"), "defined in terms of itself");
+}
+
+#[test]
+fn named_and_positional_variant_arguments_retain_their_own_alias_checks() {
+    let source = r#"
+        type Pos = Int where self > 0;
+        type Payload = | Blank | Count(Pos, Pos) | Bundle { xs: Seq<Pos> };
+        struct State { a: Option<Payload> }
+        impl State {
+            action init() -> State { State { a: Some(Count(1,2)) } }
+            action next(self) -> State { self }
+        }
+        model m { init = State::init; next = State::next; }
+    "#;
+    let p = load("m.spock", source, None).unwrap();
+    p.validate().unwrap();
+    let labels =
+        p.model.invariants.iter().map(|id| p.fns[id.index()].name.as_str()).collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        [
+            "where State.a (Payload.Count.0 (Pos))",
+            "where State.a (Payload.Count.1 (Pos))",
+            "where State.a (Payload.Bundle.xs (Pos[]))"
+        ]
+    );
+}
+
+#[test]
+fn guarded_chains_keep_builtins_and_disallow_shadowing() {
+    let model = MODEL.replace("where: Int", "where: Value");
+    for name in ["Self", "u32", "f32"] {
+        let src = format!("type Value = Int where self > 0; type {name} = Value;\n{model}");
+        rejects(&src, "shadow");
+    }
+    for name in ["Rational", "String", "Char", "f32", "u32"] {
+        let src = format!("type X = {name} where true;\n{MODEL}");
+        load("m.spock", &src, None).unwrap();
+    }
 }

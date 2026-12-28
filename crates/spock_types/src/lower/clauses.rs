@@ -4,10 +4,12 @@
 use super::{
     Ctx, Lowerer, R, err,
     make::{Frame, Make},
-    projections::{Containment, Site},
+    projections::{Containment, Pick, Site},
 };
 use spock_ir::{self as ir, ExprKind as K, FnId, Ty, Type, TypeDefKind, TypeId};
 use spock_syntax::{Diagnostic, Span, ast};
+use std::collections::BTreeMap;
+
 pub(super) struct Clauses {
     fields: Vec<(TypeId, FnId)>,
     constants: Vec<Vec<FnId>>,
@@ -50,42 +52,69 @@ impl Lowerer<'_> {
         Ok(clauses)
     }
 
-    pub(super) fn refined_base(&mut self, key: &str, base: &ast::TypeExpr, unit: usize) -> R<Ty> {
-        if let Some(&ty) = self.alias_tys.get(key) {
-            return Ok(ty);
-        }
-        let ty = self.in_unit(unit, |this| this.ty(base))?;
-        self.alias_tys.insert(key.to_owned(), ty);
-        Ok(ty)
-    }
-
-    /// Typecheck each predicate once at its definition. A projection per use identifies
-    /// which field failed, even when several fields share the same refined alias.
+    /// Check each clause in the declaring unit and forward it to every use,
+    /// children before parents. Joining repeated paths to the same predicate
+    /// at each alias keeps a diamond of aliases from expanding exponentially.
     fn alias_clauses(&mut self) -> R<Clauses> {
         let mut clauses =
             Clauses { fields: Vec::new(), constants: vec![Vec::new(); self.program.consts.len()] };
-        for alias in std::mem::take(&mut self.refined_aliases) {
-            let key = alias.key;
-            let ty = self.alias_tys[&key];
-            let check = self.in_unit(alias.unit, |this| {
-                this.where_clause(ty, format!("where {key}"), None, alias.clause)
-            })?;
-            for slot in alias.sites {
-                let mut label = key.clone();
-                match slot.site {
-                    Site::Field(owner, index) => {
-                        let TypeDefKind::Struct(fields) = &self.program.def(owner).kind else {
-                            unreachable!()
-                        };
-                        let field_check =
-                            self.alias_projection(fields[index].ty, slot.path, check, &mut label);
-                        let projection = self.field_clause(owner, index, field_check, &label);
-                        clauses.fields.push((owner, projection));
-                    }
-                    Site::Const(id) => {
-                        let ty = self.program.consts[id.index()].ty;
-                        let predicate = self.alias_projection(ty, slot.path, check, &mut label);
-                        clauses.constants[id.index()].push(predicate);
+        let mut checks = vec![BTreeMap::<FnId, Vec<FnId>>::new(); self.aliases.len()];
+        for index in std::mem::take(&mut self.guarded_aliases) {
+            let alias = &mut self.aliases[index];
+            let sites = std::mem::take(&mut alias.sites);
+            let ty = alias.ty.expect("resolved guarded alias");
+            let key = alias.key.clone();
+            if let Some(clause) = alias.clause {
+                let unit = alias.unit;
+                let check = self.in_unit(unit, |this| {
+                    this.where_clause(ty, format!("where {key}"), None, clause)
+                })?;
+                checks[index].insert(check, vec![check]);
+            }
+            for (origin, parts) in std::mem::take(&mut checks[index]) {
+                let check = match parts.as_slice() {
+                    [single] => *single,
+                    _ => self.project(ty, origin, parts, []),
+                };
+                let source = self.program.fns[origin.index()].name.trim_start_matches("where ");
+                let base_label =
+                    if source == key { key.clone() } else { format!("{key} ({source})") };
+                for slot in &sites {
+                    let mut label = base_label.clone();
+                    let path = slot.path.clone();
+                    match slot.site {
+                        Site::Field(owner, index) => {
+                            let TypeDefKind::Struct(fields) = &self.program.def(owner).kind else {
+                                unreachable!()
+                            };
+                            let field_check =
+                                self.alias_projection(fields[index].ty, path, check, &mut label);
+                            let projection = self.field_clause(owner, index, field_check, &label);
+                            clauses.fields.push((owner, projection));
+                        }
+                        Site::Payload(owner, c, i) => {
+                            let ty = self.intern(Type::Def(owner));
+                            let def = self.program.def(owner);
+                            let TypeDefKind::Variant(ctors) = &def.kind else { unreachable!() };
+                            let field = &ctors[c].fields[i];
+                            let name = format!("{}.{}.{}", def.name, ctors[c].name, field.name);
+                            let inner = self.alias_projection(field.ty, path, check, &mut label);
+                            let projection =
+                                self.project(ty, origin, None, [(Pick::Variant(c, i), inner)]);
+                            self.program.fns[projection.index()].name =
+                                format!("where {name} ({label})");
+                            clauses.fields.push((owner, projection));
+                        }
+                        Site::Alias(parent) => {
+                            let ty = self.aliases[parent].ty.expect("resolved containing alias");
+                            let inherited = self.alias_projection(ty, path, check, &mut label);
+                            checks[parent].entry(origin).or_default().push(inherited);
+                        }
+                        Site::Const(id) => {
+                            let ty = self.program.consts[id.index()].ty;
+                            let predicate = self.alias_projection(ty, path, check, &mut label);
+                            clauses.constants[id.index()].push(predicate);
+                        }
                     }
                 }
             }

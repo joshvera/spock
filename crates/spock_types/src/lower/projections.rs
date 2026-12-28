@@ -14,7 +14,15 @@ use spock_ir::{
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy)]
+pub(super) enum FieldOwner {
+    Struct(TypeId),
+    Variant(TypeId, usize),
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Site {
+    Alias(usize),
+    Payload(TypeId, usize, usize),
     Field(TypeId, usize),
     Const(ConstId),
 }
@@ -167,11 +175,11 @@ impl Lowerer<'_> {
         check
     }
 
-    fn project(
+    pub(super) fn project(
         &mut self,
         ty: Ty,
         origin: FnId,
-        own: Option<FnId>,
+        own: impl IntoIterator<Item = FnId>,
         nested: impl IntoIterator<Item = (Pick, FnId)>,
     ) -> FnId {
         let make = Make { bool_ty: self.bool_ty(), at: self.program.fns[origin.index()].span };
@@ -179,7 +187,7 @@ impl Lowerer<'_> {
         let state = frame.add("self", ty);
         let value = frame.get(state);
         let mut terms = Vec::new();
-        if let Some(check) = own {
+        for check in own {
             terms.push(make.bool(K::Call(check, vec![value.clone()])));
         }
         for (pick, check) in nested {

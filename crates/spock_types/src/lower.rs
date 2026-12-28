@@ -58,7 +58,7 @@ pub(crate) mod traits;
 mod try_op;
 
 use generics::MonoBody;
-use projections::{Pick, Site, Slot};
+use projections::{FieldOwner, Pick, Site, Slot};
 use traits::{Opaque, TraitDef, parse_model_spec, trait_impl_key};
 
 /// Lowers `model` (or the file's only model) and everything it uses to a program, or gives
@@ -212,8 +212,9 @@ fn lower_prepared(
         specs: HashMap::new(),
         types: HashMap::new(),
         alias_stack: HashSet::new(),
-        alias_tys: HashMap::new(),
-        refined_aliases: Vec::new(),
+        aliases: Vec::new(),
+        guarded_aliases: Vec::new(),
+        has_refinements: false,
         ctors: HashMap::new(),
         consts: HashMap::new(),
         const_items: HashMap::new(),
@@ -689,22 +690,20 @@ fn choose_model<'a>(models: &[&'a ast::ModelItem], model: Option<&str>) -> R<&'a
 }
 
 #[derive(Clone, Copy)]
-enum TypeName<'a> {
+enum TypeName {
     Def(TypeId),
-    /// A type alias, or a type a `use` gives, with the unit whose names its target means.
-    Alias(&'a TypeExpr, usize),
-    /// Only storage positions can lower this to its base. Ordinary alias expansion
-    /// must never erase the predicate.
-    Refined(usize),
+    Alias(usize),
 }
 
-/// A refined alias has one predicate in the declaring unit, and a check at each
-/// storage position using its base type. Keeping the uses with the declaration preserves order.
-struct RefinedAlias<'a> {
+/// An alias keeps the type of its target and all uses of its own and inherited
+/// predicates. An alias chain shares its range bounds and its predicate bodies.
+struct Alias<'a> {
     key: String,
     unit: usize,
     base: &'a TypeExpr,
-    clause: &'a Expr,
+    clause: Option<&'a Expr>,
+    ty: Option<Ty>,
+    guarded: bool,
     sites: Vec<Slot>,
 }
 
@@ -747,12 +746,12 @@ struct Lowerer<'a> {
     specs: HashMap<String, (&'a ast::SpecItem, usize)>,
     /// Types, constants, constructors and callables are by qualified name: `State`,
     /// `consensus::State`.
-    types: HashMap<String, TypeName<'a>>,
+    types: HashMap<String, TypeName>,
     alias_stack: HashSet<String>,
-    /// What each alias names, lowered once: a range's bounds are new constants each time
-    /// they're lowered, and `Option<Node>` must be one type wherever it's written.
-    alias_tys: HashMap<String, Ty>,
-    refined_aliases: Vec<RefinedAlias<'a>>,
+    aliases: Vec<Alias<'a>>,
+    /// Only aliases carrying a predicate, in dependency order.
+    guarded_aliases: Vec<usize>,
+    has_refinements: bool,
     /// Constructor names and the variants that have them.
     ctors: HashMap<String, Vec<(TypeId, u32)>>,
     consts: HashMap<String, (ConstId, Ty)>,
@@ -1285,35 +1284,13 @@ impl<'a> Lowerer<'a> {
                 }
                 Item::Type(t) => match &t.def {
                     ast::TypeDef::Alias(target) => {
-                        let def = if let Some(clause) = &t.where_clause {
-                            if t.name.text.parse::<ir::bitvec::BitVecType>().is_ok()
-                                || t.name.text.parse::<ir::float::FloatType>().is_ok()
-                                || t.name.text == "Self"
-                            {
-                                return err(
-                                    t.name.span,
-                                    "a refined alias cannot shadow a built-in type",
-                                );
-                            }
-                            let index = self.refined_aliases.len();
-                            self.refined_aliases.push(RefinedAlias {
-                                key: self.q(&t.name.text),
-                                unit: self.cur,
-                                base: target,
-                                clause,
-                                sites: Vec::new(),
-                            });
-                            TypeName::Refined(index)
-                        } else {
-                            TypeName::Alias(target, self.cur)
-                        };
-                        self.declare_type_name(&t.name, def)?;
+                        self.declare_alias(&t.name, target, self.cur, t.where_clause.as_ref())?;
                         continue;
                     }
                     ast::TypeDef::Variant(_) => (&t.name, TypeDefKind::Variant(Vec::new()), t.span),
                     ast::TypeDef::Atoms if self.cur != 0 => {
                         let (ty, parent) = self.given_type(&t.name)?;
-                        self.declare_type_name(&t.name, TypeName::Alias(ty, parent))?;
+                        self.declare_alias(&t.name, ty, parent, None)?;
                         continue;
                     }
                     ast::TypeDef::Atoms => {
@@ -1481,7 +1458,28 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    fn declare_type_name(&mut self, name: &ast::Ident, def: TypeName<'a>) -> R<()> {
+    fn declare_alias(
+        &mut self,
+        name: &ast::Ident,
+        base: &'a TypeExpr,
+        unit: usize,
+        clause: Option<&'a Expr>,
+    ) -> R<()> {
+        self.declare_type_name(name, TypeName::Alias(self.aliases.len()))?;
+        self.has_refinements |= clause.is_some();
+        self.aliases.push(Alias {
+            key: self.q(&name.text),
+            base,
+            unit,
+            clause,
+            ty: None,
+            guarded: clause.is_some(),
+            sites: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn declare_type_name(&mut self, name: &ast::Ident, def: TypeName) -> R<()> {
         const BUILTIN: &[&str] =
             &["Bool", "Int", "Nat", "Set", "Map", "Seq", "Option", "Temporal", "Fairness"];
         if BUILTIN.contains(&name.text.as_str()) {
@@ -1510,7 +1508,7 @@ impl<'a> Lowerer<'a> {
                     else {
                         continue;
                     };
-                    let fields = self.fields(&s.fields, Some(id))?;
+                    let fields = self.fields(&s.fields, Some(FieldOwner::Struct(id)))?;
                     for (idx, decl) in s.fields.iter().enumerate() {
                         if let TypeExprKind::AnyTrait(path, targs) = &decl.ty.kind {
                             let trait_key = if targs.is_empty() {
@@ -1552,13 +1550,13 @@ impl<'a> Lowerer<'a> {
                                 for f in fields {
                                     self.forbid_any_trait_nested(&f.ty, "a variant payload")?;
                                 }
-                                self.fields(fields, None)?
+                                self.fields(fields, Some(FieldOwner::Variant(id, index)))?
                             }
                             ast::Payload::Positional(types) => {
                                 let mut fields = Vec::new();
                                 for (i, t) in types.iter().enumerate() {
                                     self.forbid_any_trait_nested(t, "a variant payload")?;
-                                    let ty = self.ty(t)?;
+                                    let ty = self.stored_ty(t, Site::Payload(id, index, i))?;
                                     fields.push(ir::Field {
                                         name: i.to_string(),
                                         ty,
@@ -1580,17 +1578,8 @@ impl<'a> Lowerer<'a> {
                     }
                     self.program.types[id.index()].kind = TypeDefKind::Variant(ctors);
                 }
-                Item::Type(ast::TypeItem {
-                    name,
-                    def: ast::TypeDef::Alias(base),
-                    where_clause,
-                    ..
-                }) => {
-                    if where_clause.is_some() {
-                        self.refined_base(&self.q(&name.text), base, self.cur)?;
-                    } else {
-                        self.named_type(name)?;
-                    }
+                Item::Type(ast::TypeItem { name, def: ast::TypeDef::Alias(_), .. }) => {
+                    self.resolve_type(&self.q(&name.text), name)?;
                 }
                 _ => {}
             }
@@ -1598,7 +1587,7 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    fn fields(&mut self, decls: &[ast::FieldDecl], owner: Option<TypeId>) -> R<Vec<ir::Field>> {
+    fn fields(&mut self, decls: &[ast::FieldDecl], owner: Option<FieldOwner>) -> R<Vec<ir::Field>> {
         let mut fields: Vec<ir::Field> = Vec::new();
         for decl in decls {
             if fields.iter().any(|f| f.name == decl.name.text) {
@@ -1612,7 +1601,12 @@ impl<'a> Lowerer<'a> {
                 );
             }
             let ty = match owner {
-                Some(owner) => self.stored_ty(&decl.ty, Site::Field(owner, fields.len()))?,
+                Some(FieldOwner::Struct(id)) => {
+                    self.stored_ty(&decl.ty, Site::Field(id, fields.len()))?
+                }
+                Some(FieldOwner::Variant(id, ctor)) => {
+                    self.stored_ty(&decl.ty, Site::Payload(id, ctor, fields.len()))?
+                }
                 None => self.ty(&decl.ty)?,
             };
             fields.push(ir::Field { name: decl.name.text.clone(), ty, span: self.sp(decl.span) });
@@ -1628,37 +1622,53 @@ impl<'a> Lowerer<'a> {
 
     /// The type of the qualified name `key`, written `name`.
     fn type_named(&mut self, key: &str, name: &ast::Ident) -> R<Ty> {
+        let ty = self.resolve_type(key, name)?;
+        if let Some(TypeName::Alias(index)) = self.types.get(key)
+            && self.aliases[*index].guarded
+        {
+            return err(
+                name.span,
+                format!("refined alias {key} is only supported in a state field or a constant"),
+            );
+        }
+        Ok(ty)
+    }
+
+    fn record_alias(&mut self, index: usize, slot: Slot) {
+        if let Site::Alias(parent) = slot.site {
+            self.aliases[parent].guarded = true;
+        }
+        self.aliases[index].sites.push(slot);
+    }
+
+    /// Resolve the target even for a declaration, which has no storage site.
+    /// Walk bare aliases iteratively. While unwinding, link a guarded alias
+    /// to its immediate parent, so a shared alias graph stays shared.
+    fn resolve_type(&mut self, key: &str, name: &ast::Ident) -> R<Ty> {
         let mut cur_key = key.to_owned();
         let mut cur_name = name.clone();
-        let mut visited: Vec<String> = Vec::new();
+        let mut visited = Vec::new();
         let saved_depth = self.depth;
         let res = (|| loop {
             match self.types.get(&cur_key).copied() {
-                Some(TypeName::Def(id)) => return Ok(self.intern(Type::Def(id))),
-                Some(TypeName::Refined(..)) => {
-                    return err(
-                        cur_name.span,
-                        format!(
-                            "refined alias {cur_key} is only supported in a state field or a constant"
-                        ),
-                    );
-                }
-                Some(TypeName::Alias(target, unit)) => {
-                    if let Some(ty) = self.alias_tys.get(&cur_key) {
-                        return Ok(*ty);
+                Some(TypeName::Def(id)) => return Ok((self.intern(Type::Def(id)), None)),
+                Some(TypeName::Alias(index)) => {
+                    let alias = &self.aliases[index];
+                    if let Some(ty) = alias.ty {
+                        return Ok((ty, alias.guarded.then_some(index)));
                     }
-                    if self.alias_stack.contains(&cur_key) {
+                    let (target, unit) = (alias.base, alias.unit);
+                    if !self.alias_stack.insert(cur_key.clone()) {
                         return err(
                             cur_name.span,
                             format!("type {} is defined in terms of itself", cur_name.text),
                         );
                     }
+                    visited.push((index, cur_name.clone()));
                     if self.depth + COST_CHAIN > MAX_EXPR_DEPTH {
                         return err(target.span, too_deep_kind("type"));
                     }
                     self.depth += COST_CHAIN;
-                    self.alias_stack.insert(cur_key.clone());
-                    visited.push(cur_key.clone());
                     if let Some((next_key, next_name)) =
                         self.in_unit(unit, |this| Ok(this.bare_alias_step(target)))?
                     {
@@ -1666,18 +1676,35 @@ impl<'a> Lowerer<'a> {
                         cur_name = next_name;
                         continue;
                     }
-                    return self.in_unit(unit, |this| this.ty(target));
+                    let ty =
+                        self.in_unit(unit, |this| this.stored_ty(target, Site::Alias(index)))?;
+                    return Ok((ty, None));
                 }
                 None => return err(cur_name.span, format!("there's no type {}", cur_name.text)),
             }
         })();
         self.depth = saved_depth;
-        for k in &visited {
-            self.alias_stack.remove(k);
+        for &(index, _) in &visited {
+            self.alias_stack.remove(&self.aliases[index].key);
         }
-        let ty = res?;
-        for k in visited {
-            self.alias_tys.insert(k, ty);
+        let (ty, mut inner) = res?;
+        for (index, name) in visited.into_iter().rev() {
+            if let Some(child) = inner {
+                self.record_alias(child, Slot { site: Site::Alias(index), path: Vec::new() });
+            }
+            let alias = &mut self.aliases[index];
+            if alias.guarded {
+                let bare = alias.key.rsplit("::").next().unwrap();
+                if bare.parse::<ir::bitvec::BitVecType>().is_ok()
+                    || bare.parse::<ir::float::FloatType>().is_ok()
+                    || bare == "Self"
+                {
+                    return err(name.span, "a refined alias cannot shadow a built-in type");
+                }
+                self.guarded_aliases.push(index);
+            }
+            alias.ty = Some(ty);
+            inner = alias.guarded.then_some(index);
         }
         Ok(ty)
     }
@@ -1703,6 +1730,9 @@ impl<'a> Lowerer<'a> {
             name.text.as_str(),
             "Bool" | "Int" | "Nat" | "Set" | "Seq" | "Option" | "Map" | "Temporal" | "Fairness"
         ) || name.text.parse::<ir::bitvec::BitVecType>().is_ok()
+            || name.text.parse::<ir::float::FloatType>().is_ok()
+            || (matches!(name.text.as_str(), "Char" | "String" | "Rational")
+                && !self.types.contains_key(&self.q(&name.text)))
         {
             return None;
         }
@@ -1714,7 +1744,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn stored_ty(&mut self, t: &TypeExpr, site: Site) -> R<Ty> {
-        if self.refined_aliases.is_empty() {
+        if !self.has_refinements {
             return self.ty(t);
         }
         self.ty_at(t, Some(&mut Slot { site, path: Vec::new() }))
@@ -1788,12 +1818,13 @@ impl<'a> Lowerer<'a> {
                 }
                 if args.is_empty()
                     && let Some(slot) = slot.as_deref()
-                    && let Some(TypeName::Refined(index)) = self.types.get(&qkey).copied()
+                    && let Some(TypeName::Alias(index)) = self.types.get(&qkey).copied()
                 {
-                    let alias = &mut self.refined_aliases[index];
-                    alias.sites.push(slot.clone());
-                    let (key, base, unit) = (alias.key.clone(), alias.base, alias.unit);
-                    return self.refined_base(&key, base, unit);
+                    let ty = self.resolve_type(&qkey, path.last())?;
+                    if self.aliases[index].guarded {
+                        self.record_alias(index, slot.clone());
+                    }
+                    return Ok(ty);
                 }
                 if unit != self.cur {
                     if !args.is_empty() {
@@ -3592,7 +3623,7 @@ impl<'a> Lowerer<'a> {
                 let id = match self.types.get(&key).copied() {
                     Some(TypeName::Def(id)) => id,
                     // `Color::Black`, where `type Color = lib::Color;`.
-                    Some(TypeName::Alias(..) | TypeName::Refined(..)) => {
+                    Some(TypeName::Alias(..)) => {
                         let aliased = self.type_named(&key, &ty_ident)?;
                         match *self.program.ty(aliased) {
                             Type::Def(id) => id,
