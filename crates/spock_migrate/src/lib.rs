@@ -22,18 +22,60 @@ pub use infer::{Diagnostic, TypeEnv};
 pub use quint::{migrate_quint_file, migrate_quint_str};
 
 /// Migrate a single in-memory TLA+ source string and optional `.cfg` string into idiomatic Spock.
+/// Only embedded and standard modules are available. Unresolved imports return an error.
 pub fn migrate_str(
     tla_src: &str,
     cfg_src: Option<&str>,
     opts: &MigrateOptions,
 ) -> Result<MigrateResult, String> {
-    let mut module = parse::parse_tla(tla_src)?;
+    let mut module = parse::resolve_source(tla_src)?;
     let cfg = match cfg_src {
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),
     };
+    validate_behavior(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
     Ok(infer_and_emit(&module, &cfg, opts))
+}
+
+/// A missing configured operator can otherwise disappear when unreachable
+/// definitions are pruned. Never return runnable output for a different spec.
+fn validate_behavior(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> {
+    let mut configured = false;
+    let defined = |name: &str| module.defs.iter().any(|d| d.name == name && d.params.is_empty());
+    for name in cfg
+        .specification
+        .iter()
+        .chain(&cfg.init)
+        .chain(&cfg.next)
+        .chain(&cfg.invariants)
+        .chain(&cfg.properties)
+        .chain(&cfg.constraints)
+        .chain(&cfg.action_constraints)
+        .chain(&cfg.view)
+        .chain(&cfg.symmetry)
+        .chain(&cfg.postcondition)
+    {
+        configured = true;
+        if !defined(name) {
+            return Err(format!("missing zero-argument configured operator `{name}`"));
+        }
+        if let Some(target) = cfg.constants.iter().find_map(|c| match &c.kind {
+            cfg::AssignKind::Override(target) if &c.name == name && c.module.is_none() => {
+                Some(target)
+            }
+            _ => None,
+        }) && !defined(target)
+        {
+            return Err(format!("missing operator `{target}` overriding `{name}`"));
+        }
+    }
+    if module.variables.is_empty()
+        && (configured || defined("Spec") || defined("Init") || defined("Next"))
+    {
+        return Err("cannot migrate state checks on a variable-free module".into());
+    }
+    Ok(())
 }
 
 /// Emits `module` with the shapes its unchecked type invariants give variables, but for those that
@@ -115,10 +157,7 @@ pub fn migrate_file(
     if tla_path.extension().and_then(|e| e.to_str()) == Some("qnt") {
         return quint::migrate_quint_file(tla_path, opts);
     }
-    let modules = parse::load_module_graph(tla_path)?;
-    let mut merged = parse::merge_extended_modules(modules);
-    let dir = tla_path.parent().unwrap_or_else(|| Path::new("."));
-    parse::expand_aliased_instances(&mut merged, dir);
+    let mut merged = parse::load_resolved_module(tla_path)?;
 
     let inferred_cfg = tla_path.with_extension("cfg");
     let cfg = if let Some(cp) = cfg_path {
@@ -132,6 +171,7 @@ pub fn migrate_file(
         TlcConfig::default()
     };
 
+    validate_behavior(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
 
     let mut effective_opts = opts.clone();
