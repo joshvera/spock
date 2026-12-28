@@ -134,3 +134,20 @@ Next == f' = f
         false,
     );
 }
+
+#[test]
+fn an_unconfigured_type_predicate_does_not_fix_the_map_domain() {
+    // TLC coverage/M constructs active with keys outside the Nodes range.
+    let tla = r#"
+---- MODULE PartialKeys ----
+EXTENDS Naturals
+VARIABLE active
+Nodes == 0..2
+TypeOK == active \in [Nodes -> BOOLEAN]
+Init == active \in [{23, 42, 56} -> BOOLEAN]
+Next == active' \in [{23, 42, 56} -> BOOLEAN]
+====
+"#;
+    run(tla, "", 8, false);
+    run(tla, "INVARIANT TypeOK\n", 0, true);
+}

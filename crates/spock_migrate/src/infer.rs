@@ -1243,6 +1243,16 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
 
     // 11. Detect total maps (initialized over full key type & only updated via domain-preserving ops).
     detect_total_maps(module, cfg, &defs_by_name, &mut env);
+    // A partial map may use keys outside an unconfigured TypeOK range.
+    // Keep finite domains for proven total maps and explicit invariants.
+    for (name, ty) in &mut env.vars {
+        if !env.typeok_covered_vars.contains(name)
+            && !env.total_maps.contains(name)
+            && let Ty::Map(key, _) = ty
+        {
+            widen_inferred_numbers(key, &env.aliases);
+        }
+    }
 
     // 12. Classify every operator (action / temporal / step_prop / uses_state) & finalize sigs.
     let classifications = classify_operators(module, &var_set);
