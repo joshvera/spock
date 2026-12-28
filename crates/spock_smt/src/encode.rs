@@ -8565,6 +8565,7 @@ fn expr_uses_unbound_const(p: &Program, e: &Expr) -> bool {
 }
 
 fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
+    use spock_ir::bitvec::{ArithMode, BitOp, BvOp};
     let check_map_idx = mode != EvalCheckMode::None;
     let check_int_ov = mode == EvalCheckMode::ConstConcrete;
     fn go(
@@ -8587,6 +8588,14 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
             | ExprKind::Binary(BinOp::Div | BinOp::Rem, ..)
             | ExprKind::Builtin(
                 Builtin::Contract { .. }
+                | Builtin::BitVec(
+                    BvOp::Arith(_, ArithMode::Checked)
+                    | BvOp::DivRem(_)
+                    | BvOp::Bits(BitOp::Shl | BitOp::Shr)
+                    | BvOp::Cast(_)
+                    | BvOp::ToInt
+                    | BvOp::Neg,
+                )
                 | Builtin::Head
                 | Builtin::Tail
                 | Builtin::Slice
@@ -8604,6 +8613,7 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
             ) => true,
             ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, ..)
             | ExprKind::Unary(UnOp::Neg, _)
+            | ExprKind::Builtin(Builtin::Rational(_), _)
                 if check_int_ov =>
             {
                 true
