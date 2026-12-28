@@ -276,6 +276,22 @@ impl Budget {
         self.judge(&snap, pending_bytes)
     }
 
+    /// Re-read both proc files at offset zero on each poll. Keep the
+    /// open handles only for the duration of one synchronous search.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn sampler(&self) -> impl Fn() -> Result<(), &'static str> + '_ {
+        let files = platform::Files::open();
+        move || {
+            if is_oom_tripped() {
+                return Err(OUT_OF_MEMORY);
+            }
+            match files.as_ref().and_then(platform::Files::sample) {
+                Some(snap) => self.judge(&snap, 0),
+                None => self.check(0),
+            }
+        }
+    }
+
     /// What [`Budget::check`] decides when the host looks like `snap`.
     fn judge(&self, snap: &Snapshot, pending_bytes: u64) -> Result<(), &'static str> {
         if let Some(max) = self.max_bytes
@@ -467,8 +483,64 @@ mod platform {
         fn sysconf(name: i32) -> isize;
     }
 
+    fn page_size() -> u64 {
+        // SAFETY: sysconf takes a numeric query, with no pointer arguments.
+        unsafe {
+            sysconf(30 /* _SC_PAGESIZE */)
+        }
+        .max(4096) as u64
+    }
+
+    fn resident(statm: &str) -> Option<u64> {
+        statm.split_whitespace().nth(1)?.parse::<u64>().ok()
+    }
+
     pub fn snapshot() -> Option<Snapshot> {
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let process_bytes = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| resident(&s))
+            .map(|n| n.saturating_mul(page_size()))
+            .unwrap_or(0);
+        parse(&meminfo, process_bytes)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) struct Files {
+        host: std::fs::File,
+        process: std::fs::File,
+        size: u64,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    impl Files {
+        pub(super) fn open() -> Option<Self> {
+            Some(Self {
+                host: std::fs::File::open("/proc/meminfo").ok()?,
+                process: std::fs::File::open("/proc/self/statm").ok()?,
+                size: page_size(),
+            })
+        }
+        pub(super) fn sample(&self) -> Option<Snapshot> {
+            use std::os::unix::fs::FileExt;
+            let mut host = [0; 256];
+            let mut statm = [0; 128];
+            let n = self.host.read_at(&mut host, 0).ok()?;
+            let end = host[..n].iter().rposition(|&b| b == b'\n')?;
+            let info = std::str::from_utf8(&host[..end]).ok()?;
+            if !info.lines().any(|line| line.starts_with("MemAvailable:")) {
+                return None;
+            }
+            let n = self.process.read_at(&mut statm, 0).ok()?;
+            let row = std::str::from_utf8(&statm[..n]).ok()?;
+            if !row.ends_with('\n') {
+                return None;
+            }
+            let bytes = resident(row)?.saturating_mul(self.size);
+            parse(info, bytes)
+        }
+    }
+    fn parse(meminfo: &str, process_bytes: u64) -> Option<Snapshot> {
         let mut total_kib = None;
         let mut avail_kib = None;
         let mut free_kib = None;
@@ -484,18 +556,45 @@ mod platform {
         let total_bytes = total_kib?.saturating_mul(1024);
         let available_bytes = avail_kib.or(free_kib)?.saturating_mul(1024).min(total_bytes);
 
-        let page_size = unsafe {
-            sysconf(30 /* _SC_PAGESIZE */)
-        }
-        .max(4096) as u64;
-        let process_bytes = std::fs::read_to_string("/proc/self/statm")
-            .ok()
-            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-            .map(|pages| pages.saturating_mul(page_size))
-            .unwrap_or(0);
-
         let pressure = super::Pressure::Normal;
         Some(Snapshot { total_bytes, available_bytes, process_bytes, pressure })
+    }
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[test]
+    fn sampling_rereads_usage_and_declines_incomplete_proc_records() {
+        use std::os::unix::fs::FileExt;
+        fn record(label: &str, bytes: &[u8]) -> std::fs::File {
+            let p =
+                std::env::temp_dir().join(format!("spock-usage-{}-{label}", std::process::id()));
+            let f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&p)
+                .unwrap();
+            std::fs::remove_file(p).unwrap();
+            f.write_all_at(bytes, 0).unwrap();
+            f
+        }
+        let files = Files {
+            host: record("host", b"MemTotal: 100 kB\nMemAvailable: 90 kB\n"),
+            process: record("process", b"1 2 3\n"),
+            size: 4096,
+        };
+        let a = files.sample().unwrap();
+        assert_eq!(
+            (a.total_bytes, a.available_bytes, a.process_bytes),
+            (100 * 1024, 90 * 1024, 8192)
+        );
+        files.process.write_all_at(b"1 5 3\n", 0).unwrap();
+        files.host.write_all_at(b"MemTotal: 100 kB\nMemAvailable: 42 kB\n", 0).unwrap();
+        let b = files.sample().unwrap();
+        assert_eq!((b.available_bytes, b.process_bytes), (42 * 1024, 20480));
+        files.process.set_len(3).unwrap();
+        assert!(files.sample().is_none());
+        files.process.write_all_at(b"1 1 1\n", 0).unwrap();
+        files.host.set_len(20).unwrap();
+        assert!(files.sample().is_none());
     }
 }
 

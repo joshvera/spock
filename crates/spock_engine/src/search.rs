@@ -32,7 +32,11 @@ use std::{
 
 use spock_ir::{ActionId, Program};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod block;
 mod probability_check;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod product;
 mod sleep;
 #[cfg(test)]
 mod sleep_tests;
@@ -1750,6 +1754,12 @@ fn run(
         let mut witnesses = Vec::new();
         let mut coverage = None;
         let levels = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Tier::Packed(req) = tier
+                && let Some((result, depth)) = search.product(req)
+            {
+                return (result, depth, false, Vec::new());
+            }
             let (mut outcome, depth) = match search.initial() {
                 Some(stopped) => stopped,
                 None => search.levels(tier),
@@ -1829,6 +1839,15 @@ fn assumptions<'s>(compiled: &Compiled, heap: &mut Heap<'s>) -> Option<Outcome> 
         }
     }
     None
+}
+
+fn native_due(code: &crate::code::Code, frontier: usize, started: Instant) -> bool {
+    let (minimum, millis) = match code.insts.len() {
+        0..=1500 => (256, 12),
+        1501..=3500 => (1024, 30),
+        _ => (2500, 120),
+    };
+    frontier >= minimum || started.elapsed().as_millis() >= millis
 }
 
 struct Search<'a, 'm> {
@@ -2009,15 +2028,18 @@ impl Search<'_, '_> {
         }
         // Only a complete, unreduced BFS prefix is transferable. Even after
         // sleeping stops, skipped expansions cannot be reconstructed here.
-        if shared.record
-            || shared.compiled.keyed()
-            || shared.sleep.get().is_some()
-            || self.distinct > 8192
-        {
+        if shared.record || shared.sleep.get().is_some() || self.distinct > 8192 {
             return req.decline("cannot transfer this search prefix".into());
         }
         if let Err(message) = shared.budget.check(0) {
             return Some(crate::packed_cpu::failure(message.into()));
+        }
+        if shared.compiled.keyed() || !shared.program.model.symmetry.is_empty() {
+            if req.can_block() {
+                req.decline("using declared symmetry".into());
+                return self.block(req);
+            }
+            return req.decline("cannot pack a keyed model".into());
         }
         let consts: Vec<_> = shared
             .compiled
@@ -2033,14 +2055,16 @@ impl Search<'_, '_> {
             let words = unsafe { shared.read_state(id, &mut buf) };
             shared.fields(shared.store, words)
         });
-        let mut report = req.attempt(
+        let Some(mut report) = req.attempt(
             shared.program,
             &consts,
             states,
             &self.distinct_by_depth,
             self.generated,
             &shared.budget,
-        )?;
+        ) else {
+            return if req.can_block() { self.block(req) } else { None };
+        };
         if let Some(path) = req.path.take() {
             let outcome = self.confirm_path(*path);
             if let Err(message) = shared.budget.check(0) {
@@ -2061,16 +2085,30 @@ impl Search<'_, '_> {
     // VM. Any discrepancy sends the entire suffix through ordinary BFS.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn confirm_path(&mut self, path: crate::packed_cpu::Path) -> Option<Outcome> {
+        let steps = path.suffix.iter().map(|&key| {
+            let words = [key as u32, (key >> 32) as u32];
+            Some(path.layout.unpack_state(words.get(..path.layout.words)?))
+        });
+        self.confirm_steps(path.anchor, path.deadlock, steps)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn confirm_steps(
+        &mut self,
+        anchor: usize,
+        deadlock: bool,
+        steps: impl ExactSizeIterator<Item = Option<Vec<Value>>>,
+    ) -> Option<Outcome> {
+        let len = steps.len();
         let shared = self.shared;
-        let id = *self.frontiers.last()?.get(path.anchor)?;
+        let id = *self.frontiers.last()?.get(anchor)?;
         let mut trace = self.trace(self.frontiers.len() - 1, id);
         // SAFETY: id was taken from this search's frozen frontier.
         let mut cur = unsafe { shared.read_state_vec(id) };
         let mut checks = Vm::new(&shared.compiled.code, shared.compiled.vars);
-        for (i, &key) in path.suffix.iter().enumerate() {
+        for (i, target) in steps.enumerate() {
             shared.budget.check(0).ok()?;
-            let words = [key as u32, (key >> 32) as u32];
-            let target = path.layout.unpack_state(words.get(..path.layout.words)?);
+            let target = target?;
             let mut next = None;
             let step = self.step_from(
                 &cur,
@@ -2096,11 +2134,21 @@ impl Search<'_, '_> {
             )
             .ok()?
             {
-                return (i + 1 == path.suffix.len()).then(|| violation.outcome(trace));
+                return (!deadlock && i + 1 == len).then(|| violation.outcome(trace));
             }
             cur = succ;
         }
-        None
+        if !deadlock || !shared.compiled.deadlock || shared.compiled.terminal.is_some() {
+            return None;
+        }
+        let mut enabled = false;
+        self.walk
+            .run(&mut self.heap, &shared.compiled.next, &cur, &mut |_, _, _| {
+                enabled = true;
+                Ok(false)
+            })
+            .ok()?;
+        (!enabled).then_some(Outcome::Deadlock { trace })
     }
 
     fn levels(&mut self, _tier: &mut Tier) -> (Outcome, u32) {
@@ -2128,7 +2176,10 @@ impl Search<'_, '_> {
             if let Tier::Packed(req) = _tier
                 && let Some(report) = self.promote(req)
             {
-                if matches!(report.outcome, Outcome::Ok | Outcome::InvariantViolated { .. }) {
+                if matches!(
+                    report.outcome,
+                    Outcome::Ok | Outcome::InvariantViolated { .. } | Outcome::Deadlock { .. }
+                ) {
                     self.distinct = report.distinct as usize;
                     self.generated = report.generated;
                     self.distinct_by_depth = report.distinct_by_depth;
@@ -2140,23 +2191,15 @@ impl Search<'_, '_> {
             // Tier 0 (VM) -> Tier 1 (Cranelift JIT) promotion before a big frontier OR once
             // real wall time has been spent in Tier 0 VM, scaled by bytecode size so small
             // models never pay Cranelift compile cost while big levels never run in Tier 0.
-            if shared.compiled.code.wants_native && shared.compiled.code.native.get().is_none() {
-                let insts = shared.compiled.code.insts.len();
-                let (min_frontier, min_ms) = if insts <= 1_500 {
-                    (256usize, 12u128)
-                } else if insts <= 3_500 {
-                    (1_024, 30)
-                } else {
-                    (2_500, 120)
-                };
-                if (frontier.len() >= min_frontier || self.started.elapsed().as_millis() >= min_ms)
-                    && let Err(err) = shared.compiled.code.promote_native(shared.store)
-                {
-                    return (
-                        Outcome::Error { message: err.message, span: err.span, trace: Vec::new() },
-                        depth,
-                    );
-                }
+            if shared.compiled.code.wants_native
+                && shared.compiled.code.native.get().is_none()
+                && native_due(&shared.compiled.code, frontier.len(), self.started)
+                && let Err(err) = shared.compiled.code.promote_native(shared.store)
+            {
+                return (
+                    Outcome::Error { message: err.message, span: err.span, trace: Vec::new() },
+                    depth,
+                );
             }
             let arenas = shared.workers + 1;
             let level = Arc::new(Level {

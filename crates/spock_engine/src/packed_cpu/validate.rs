@@ -133,7 +133,7 @@ fn supported(ty: &PackedTy) -> bool {
 }
 
 // Only complete scalar replacements or a fixed, in-domain total map slot.
-fn target(layout: &StateLayout, offset: u32) -> Option<&PackedTy> {
+pub(super) fn target(layout: &StateLayout, offset: u32) -> Option<&PackedTy> {
     for f in &layout.fields {
         let Some(delta) = offset.checked_sub(f.bit_offset) else { continue };
         if delta >= f.ty.bits() {
@@ -214,10 +214,12 @@ fn mask(e: &PExpr, width: u32, nodes: &mut usize, depth: usize) -> Option<u64> {
 /// packed lowering even when the VM sorts them, so exclude those and all
 /// other choice domains. Inspect callees too, including non-tail binds.
 pub(super) fn ordered_sets(program: &spock_ir::Program, layout: &StateLayout) -> bool {
+    layout.fields.iter().all(|f| matches!(f.ty, PackedTy::BitSet { .. }))
+        && ordered_choices(program)
+}
+
+pub(super) fn ordered_choices(program: &spock_ir::Program) -> bool {
     use spock_ir::{BinOp, Domain, ExprKind, Step, Type, TypeDefKind};
-    if !layout.fields.iter().all(|f| matches!(f.ty, PackedTy::BitSet { .. })) {
-        return false;
-    }
     let mut todo: Vec<_> = program.actions.iter().map(|a| &a.body).collect();
     while let Some(step) = todo.pop() {
         match step {
@@ -227,6 +229,17 @@ pub(super) fn ordered_sets(program: &spock_ir::Program, layout: &StateLayout) ->
             Step::If { then, otherwise, .. } => {
                 todo.push(then);
                 todo.push(otherwise);
+            }
+            Step::OneOf { domain: Domain::Type(ty), then, .. } => {
+                // Both values_of and finite_domain enumerate nullary
+                // constructors and atoms by declaration index.
+                let Type::Def(id) = program.ty(*ty) else { return false };
+                match &program.def(*id).kind {
+                    TypeDefKind::Variant(cs) if cs.iter().all(|c| c.fields.is_empty()) => {}
+                    TypeDefKind::Atoms(_) => {}
+                    _ => return false,
+                }
+                todo.push(then);
             }
             Step::OneOf { domain: Domain::Set(e), then, .. } => {
                 if !matches!(e.kind, ExprKind::Field(..) | ExprKind::Binary(BinOp::Diff, ..)) {

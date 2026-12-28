@@ -648,6 +648,18 @@ pub(crate) fn compile_with_options(
     compile_with_options_extra(program, initial, live, &[], heap, backend, opts)
 }
 
+/// The CPU checker observes ordinary invariants first, then any
+/// additional inductive conjuncts, in declaration order.
+pub(crate) fn invariant_ids(model: &spock_ir::Model) -> Vec<FnId> {
+    let mut inv_ids = model.invariants.clone();
+    for &fid in &model.inductive {
+        if !inv_ids.contains(&fid) {
+            inv_ids.push(fid);
+        }
+    }
+    inv_ids
+}
+
 fn compile_with_options_extra(
     program: &Program,
     initial: &[FnId],
@@ -720,12 +732,7 @@ fn compile_with_options_extra(
             .collect()
     };
     let assumptions = checks(&model.assumptions, &[])?;
-    let mut inv_ids = model.invariants.clone();
-    for &fid in &model.inductive {
-        if !inv_ids.contains(&fid) {
-            inv_ids.push(fid);
-        }
-    }
+    let inv_ids = invariant_ids(model);
     let invariants = checks(&inv_ids, &[Src::Cur])?;
     let initial = checks(initial, &[Src::Cur])?;
     let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
