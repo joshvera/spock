@@ -2496,7 +2496,15 @@ fn discover_named_types(
             let sname = to_pascal(&def.name);
             let mut sfields = Vec::new();
             for (fname, fset) in fields {
-                let fty = type_from_set_expr(fset, fname, defs_by_name, env, solver);
+                // A named record is reused by shape, even for values outside this
+                // set. Keep the Nat override on membership and enumeration only.
+                let fty = if env.nat_override.is_some()
+                    && matches!(unfold_expr(fset, defs_by_name, env).kind, ExprKind::NatSet)
+                {
+                    Ty::Int
+                } else {
+                    type_from_set_expr(fset, fname, defs_by_name, env, solver)
+                };
                 sfields.push((fname.clone(), fty));
             }
             env.structs.insert(sname.clone(), StructDef { name: sname.clone(), fields: sfields });
