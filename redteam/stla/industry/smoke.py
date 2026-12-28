@@ -1,0 +1,57 @@
+"""Offline exact-search regressions against captured sTLA+ output."""
+import argparse
+from collections import Counter
+from hashlib import sha256
+import json
+from pathlib import Path
+import tempfile
+from zipfile import ZipFile
+
+from compare import classify
+from corpus import BASE, cases, read_manifest, stage
+from runner import execute, key
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--spock", type=Path, required=True)
+    opts = p.parse_args()
+    exe = opts.spock.resolve(strict=True)
+    manifest = read_manifest()
+    index = {key(c): c for c in cases(manifest)}
+    metadata = json.loads((BASE / "regressions.json").read_text())
+    if sha256((BASE / "models.json").read_bytes()).hexdigest() != metadata["corpus_sha256"]:
+        raise ValueError("regression oracle belongs to another corpus")
+    expected = metadata["cases"]
+    if not expected:
+        raise ValueError("empty regression list")
+    counts = Counter()
+    with tempfile.TemporaryDirectory() as tmp, ZipFile(BASE / "oracles.zip") as oracles:
+        root = Path(tmp)
+        stage(manifest, [index[k] for k in expected], root)
+        for k, oracle in expected.items():
+            case = index[k]
+            if case["config"] != oracle["config"] or case["module"] != oracle["module"]:
+                raise ValueError(f"wrong regression input {k}")
+            m, _, output, code = execute(case, root, exe, "migrate", 20, sandbox=False)
+            status = "import-failed"
+            if m == 0 and code:
+                rc, _, log, _ = execute(case, root, exe, "check", 20, code, sandbox=False)
+                config = (root / case["project"] / case["config"]).read_text(errors="replace")
+                result = classify(
+                    oracle["reference"], oracles.read(k + ".log").decode(),
+                    rc, log, migration=output, code=code, config=config,
+                )
+                status = result["status"]
+                output = log
+            if status != oracle["status"] or status not in ("clean-match", "witness-match"):
+                print(case["project"], case["config"], status, output[:450])
+                counts["failed"] += 1
+            else:
+                counts[status] += 1
+    print(dict(counts))
+    return int(bool(counts["failed"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

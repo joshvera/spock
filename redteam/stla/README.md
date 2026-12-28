@@ -2,6 +2,8 @@
 
 Use this audit when changing TLA+ import or model checking. It translates each model with `spock migrate`, checks the generated Spock model with one worker and `--exact --no-cache`, and runs sTLA+ on the original TLA+ input. Every fixture gets a record, including failed migrations, intentionally invalid inputs and excluded runs.
 
+The [industry suite](industry/README.md) separately covers models from the 60 public projects in the sTLA+ benchmark. It includes an offline regression test and a live comparison runner.
+
 ## Run on Linux
 
 Use Python 3.11 or later, util-linux `prlimit`, a built Spock CLI, and the [sTLA+ 1.12.0 executable](https://github.com/vjeux/stlaplus/releases/tag/v1.12.0). Set `STLA` to the absolute path to that executable. Run from a Spock checkout with a fresh output directory. The runner verifies and unpacks the [bundled sTLA+ inputs](upstream/NOTICE.md) into a private temporary directory for each suite. No sTLA+ source checkout is required.

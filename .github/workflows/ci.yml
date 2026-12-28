@@ -63,6 +63,11 @@ jobs:
           SPOCK_VM: "1"
       - name: Build release spock binary for differential and integration checks
         run: cargo gc build --release -p spock-cli --locked
+      - name: Check vendored TLA+ fixtures and offline industrial regressions
+        run: |
+          python3 -m unittest discover -s redteam/stla
+          python3 -m unittest discover -s redteam/stla/industry
+          python3 redteam/stla/industry/smoke.py --spock target/release/spock
       - name: Check temporal verdicts and traces against independent finite models
         run: |
           python3 redteam/engine/fairness_oracle.py --vm

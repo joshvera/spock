@@ -19,7 +19,7 @@ REV=a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6
 git -C "$UPSTREAM" -c tar.umask=0022 archive --format=tar "$REV" -- \
   'tests/*.tla' 'tests/*.cfg' 'tests/compare/cases/*.txt' | \
   xz -6 --threads=1 > fixtures.tar.xz
-git -C "$UPSTREAM" show "$REV:LICENSE" > LICENSE
+git -C "$UPSTREAM" show "$REV:LICENSE" | sed '${/^$/d;}' > LICENSE
 sha256sum fixtures.tar.xz
 ```
 
