@@ -670,53 +670,55 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
     let total_action_nodes: usize = prog.actions.iter().map(count_action_nodes).sum();
     let outline_actions =
         target == CodegenTarget::Msl || total_action_nodes > 8000 || prog.actions.len() > 64;
-    for (ai, act) in prog.actions.iter().enumerate() {
-        let mut eg = ExprGen::new(use_i32);
-        let is_dead_end = action_is_dead_end(act);
-        let fn_attr = if outline_actions || is_dead_end { q_noinline } else { q_fn };
+    // A flattened `any k in 0..N` often has N copies of the same
+    // action. On Metal keep it outlined, but share one function with a
+    // parameter for k. Compare the *emitted* bodies to include all the
+    // specialized range checks, error paths and field offsets.
+    let mut bodies = prog
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(ai, act)| (ai, act, emit_action_body(prog, act, use_i32)))
+        .peekable();
+    let mut runs = Vec::new();
+    while let Some((ai, act, body)) = bodies.next() {
+        check_cap(&body, target)?;
+        let mut len = 1;
+        let mut param = None;
+        if target == CodegenTarget::Msl
+            && num_actions >= 8
+            && let Some((_, next, second)) = bodies.peek()
+            && act.name == next.name
+            && let Some((prefix, suffix)) = action_parameter(&body, second)
+        {
+            bodies.next();
+            len = 2;
+            while bodies
+                .next_if(|(_, next, candidate)| {
+                    act.name == next.name
+                        && candidate
+                            .strip_prefix(prefix)
+                            .and_then(|s| s.strip_suffix(suffix))
+                            .is_some_and(|k| k == len.to_string())
+                })
+                .is_some()
+            {
+                len += 1;
+            }
+            param = Some((prefix, suffix));
+        }
+        runs.push((ai, len));
+        let fn_attr = if outline_actions || action_is_dead_end(act) { q_noinline } else { q_fn };
+        let arg = if param.is_some() { ", Val _choice" } else { "" };
         writeln!(
             s,
-            "// action {ai}: {}\n{fn_attr} bool try_action_{ai}({q_thread}const uint* cur, {q_thread}uint* next, {q_thread}uint& flags, {q_thread}uint& range_id) {{",
+            "// action {ai}: {}\n{fn_attr} bool try_action_{ai}({q_thread}const uint* cur, {q_thread}uint* next, {q_thread}uint& flags, {q_thread}uint& range_id{arg}) {{",
             act.name
         );
-        let pre_slice = if matches!(act.pre.last(), Some(PreStep::Guard(PExpr::Bool(false)))) {
-            &act.pre[..act.pre.len() - 1]
+        if let Some((prefix, suffix)) = param {
+            write!(s, "{prefix}_choice{suffix}");
         } else {
-            &act.pre[..]
-        };
-        let mut let_ranges = VarRanges::new();
-        for step in pre_slice {
-            match step {
-                PreStep::Guard(g) => {
-                    let v = eg.emit(&mut s, g, false, "    ");
-                    if !expr_is_pure(g, use_i32) {
-                        writeln!(
-                            s,
-                            "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}"
-                        );
-                    }
-                    writeln!(s, "    if ({v} == Val(0)) return false;");
-                }
-                PreStep::Let { var, val } => {
-                    let v = eg.emit(&mut s, val, false, "    ");
-                    if !expr_is_pure(val, use_i32) {
-                        writeln!(
-                            s,
-                            "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}"
-                        );
-                    }
-                    writeln!(s, "    Val _v{var} = {v};");
-                    let r = value_range(val, &mut let_ranges);
-                    let_ranges.push((*var, r));
-                }
-            }
-        }
-        if is_dead_end {
-            writeln!(s, "    (void)next; (void)range_id;\n    return false;\n}}\n");
-        } else {
-            writeln!(s, "    for (uint _i = 0u; _i < STATE_WORDS; ++_i) next[_i] = cur[_i];");
-            emit_writes_msl(&mut s, &mut eg, prog, &act.writes, use_i32, "    ", &mut let_ranges);
-            writeln!(s, "    return true;\n}}\n");
+            s.push_str(&body);
         }
         check_cap(&s, target)?;
     }
@@ -790,12 +792,25 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
         );
         writeln!(s, "        uint range_id = 0u;");
         writeln!(s, "        bool _fired = false;");
-        writeln!(s, "        switch (_act) {{");
-        for ai in 0..prog.actions.len() {
-            writeln!(
-                s,
-                "            case {ai}u: _fired = try_action_{ai}(cur, next, flags, range_id); break;"
-            );
+        let stride = runs.first().map_or(1, |&(_, len)| len);
+        let uniform = stride > 1 && runs.iter().all(|&(_, len)| len == stride);
+        if uniform {
+            writeln!(s, "        switch (_act / {stride}u) {{");
+        } else {
+            writeln!(s, "        switch (_act) {{");
+        }
+        for (first, len) in runs {
+            // Consecutive labels select one outlined call. The loop still
+            // visits every ground action in order, including duplicates.
+            if uniform {
+                write!(s, "            case {}u:", first / stride);
+            } else {
+                for ai in first..first + len {
+                    write!(s, "            case {ai}u:");
+                }
+            }
+            let arg = if len == 1 { String::new() } else { format!(", Val(_act - {first}u)") };
+            writeln!(s, " _fired = try_action_{first}(cur, next, flags, range_id{arg}); break;");
         }
         writeln!(s, "        }}");
         writeln!(s, "        if (flags != 0u) {{");
@@ -871,6 +886,66 @@ __device__ inline void record_fault(Status* status, uint kind, uint id) {
     writeln!(s, "}}\n");
 
     within_cap(s.into_string(), target)
+}
+
+/// Recognize exactly one `Val(0)` becoming `Val(1)`, with the rest of
+/// both bodies byte-identical. If emission changes shape, keep separate
+/// functions. A changed bit offset, identifier or narrower check cannot
+/// become a runtime argument.
+fn action_parameter<'a>(first: &'a str, second: &str) -> Option<(&'a str, &'a str)> {
+    let at = first.bytes().zip(second.bytes()).position(|(a, b)| a != b)?;
+    let prefix = first.get(..at)?;
+    let suffix = first.get(at..)?.strip_prefix('0')?;
+    (prefix.strip_suffix("Val(")?.ends_with(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        && suffix.starts_with(')')
+        && second.strip_prefix(prefix)?.strip_prefix('1')? == suffix)
+        .then_some((prefix, suffix))
+}
+
+fn emit_action_body(prog: &PackedProgram, act: &crate::lower::FlatAction, use_i32: bool) -> Source {
+    let mut s = Source::default();
+    let mut eg = ExprGen::new(use_i32);
+    let is_dead_end = action_is_dead_end(act);
+    let pre_slice = if matches!(act.pre.last(), Some(PreStep::Guard(PExpr::Bool(false)))) {
+        &act.pre[..act.pre.len() - 1]
+    } else {
+        &act.pre[..]
+    };
+    let mut let_ranges = VarRanges::new();
+    for step in pre_slice {
+        match step {
+            PreStep::Guard(g) => {
+                let v = eg.emit(&mut s, g, false, "    ");
+                if !expr_is_pure(g, use_i32) {
+                    writeln!(
+                        s,
+                        "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}"
+                    );
+                }
+                writeln!(s, "    if ({v} == Val(0)) return false;");
+            }
+            PreStep::Let { var, val } => {
+                let v = eg.emit(&mut s, val, false, "    ");
+                if !expr_is_pure(val, use_i32) {
+                    writeln!(
+                        s,
+                        "    if (flags != 0u) {{ if (flags & FLAG_RANGE_VIOL) flags = (flags & ~FLAG_RANGE_VIOL) | FLAG_EVAL_ERR; return false; }}"
+                    );
+                }
+                writeln!(s, "    Val _v{var} = {v};");
+                let r = value_range(val, &mut let_ranges);
+                let_ranges.push((*var, r));
+            }
+        }
+    }
+    if is_dead_end {
+        writeln!(s, "    (void)next; (void)range_id;\n    return false;\n}}\n");
+    } else {
+        writeln!(s, "    for (uint _i = 0u; _i < STATE_WORDS; ++_i) next[_i] = cur[_i];");
+        emit_writes_msl(&mut s, &mut eg, prog, &act.writes, use_i32, "    ", &mut let_ranges);
+        writeln!(s, "    return true;\n}}\n");
+    }
+    s
 }
 
 /// Emits the inline62 MSL explicitly (used as the rare fallback if QUOT32 overflows probe/frontier).
