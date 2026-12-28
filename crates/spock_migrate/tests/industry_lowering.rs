@@ -1,0 +1,44 @@
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, migrate_str};
+
+fn verify(src: &str, states: u64) {
+    for optimize in [true, false] {
+        let output = migrate_str(
+            src,
+            Some("INIT Init\nNEXT Next\nINVARIANT Good\nCHECK_DEADLOCK FALSE\n"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(
+            output.typecheck_errors.is_empty(),
+            "{:?}\n{}",
+            output.typecheck_errors,
+            output.code
+        );
+        assert!(!output.code.contains("TODO"), "{}", output.code);
+        let p = spock_types::load("case.spock", &output.code, None).unwrap();
+        let r = check(&p, &Options::exact());
+        assert_eq!(r.outcome, Outcome::Ok, "{}", output.code);
+        assert!(r.unchecked.is_empty());
+        assert_eq!(r.distinct, states, "{}", output.code);
+    }
+}
+
+#[test]
+fn init_let_scopes_can_bind_fields_in_a_larger_conjunction() {
+    verify(
+        r"---- MODULE InitBlocks ----
+EXTENDS Integers
+VARIABLES x,y,z
+Init == /\ LET a == 1
+               b == a + 1
+               unused == 1 \div 0
+           IN /\ x = b
+              /\ y = b + a
+        /\ z = 9
+Next == UNCHANGED <<x,y,z>>
+Good == x = 2 /\ y = 3 /\ z = 9
+====",
+        1,
+    );
+}

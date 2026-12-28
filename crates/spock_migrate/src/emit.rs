@@ -3952,7 +3952,19 @@ impl<'a> Emitter<'a> {
             return;
         }
         for c in split_conjuncts(expr) {
-            if let ExprKind::Ident(n) = &c.kind
+            if let ExprKind::Let { defs, body } = &c.kind
+                && defs.iter().all(|d| d.params.is_empty() && !d.is_recursive)
+                && self.init_expr_binds_var(body)
+            {
+                // A LET can scope just a subset of the initial field bindings.
+                // Substitute inside that body only. Keeping definitions lazy
+                // avoids demanding partial expressions in unused bindings.
+                let mut expanded = body.as_ref().clone();
+                for d in defs.iter().rev() {
+                    expanded = subst_expr(&expanded, &HashMap::from([(d.name.clone(), d.body.clone())]));
+                }
+                self.expand_init_conjuncts_depth(&expanded, out, depth + 1);
+            } else if let ExprKind::Ident(n) = &c.kind
                 && let Some(&tdef) = self.defs.get(n.as_str())
                 && tdef.params.is_empty()
                 && (is_type_invariant_name(n)
@@ -3994,6 +4006,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _) => {
                 matches!(&lhs.kind, ExprKind::Ident(v) if self.var_set.contains(v.as_str()))
             }
+            ExprKind::Let { body, .. } => self.init_expr_binds_var(body),
             ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => {
                 xs.iter().any(|x| self.init_expr_binds_var(x))
             }
