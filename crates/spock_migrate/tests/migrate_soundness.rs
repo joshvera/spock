@@ -1054,8 +1054,12 @@ fn fairness_in_a_property_may_be_quantified() {
     };
     let each = "\\A i \\in {1, 2} : (WF_x(B(i)) => <>(y = i))";
     check("bound action", "A \\/ T \\/ B(1)", each, Tlc::Liveness);
-    let all = "(\\A i \\in {1, 2} : SF_vars(B(i))) => <>(y = 1)";
-    check("quantified fairness", "T \\/ B(1) \\/ B(2)", all, Tlc::Ok(6));
+    // Fairness to both moves `y`, but `B(2)` may be the one that does.
+    let next = "T \\/ B(1) \\/ B(2)";
+    let moves = "(\\A i \\in {1, 2} : SF_vars(B(i))) => <>(y > 0)";
+    check("quantified fairness", next, moves, Tlc::Ok(6));
+    let first = "(\\A i \\in {1, 2} : SF_vars(B(i))) => <>(y = 1)";
+    check("quantified fairness, too weak", next, first, Tlc::Liveness);
 }
 
 #[test]

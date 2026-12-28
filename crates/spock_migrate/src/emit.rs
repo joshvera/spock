@@ -2451,22 +2451,45 @@ impl<'a> Emitter<'a> {
             }
             // The engine decides `ENABLED <<A>>_v` by running the action, so a fairness in a
             // property is written as the model's own fairness is. Running it keeps what it leaves
-            // unsaid, where TLA+ lets that be anything, so it has to say what every variable is.
+            // unsaid, where TLA+ lets that be anything. An action that leaves a variable unsaid,
+            // as one of a refined spec does, is written out as formulas where that says the same.
             ExprKind::Fairness { strong, vars, action } => {
                 let assigned = self.assigned_variables(action, 32);
-                if let Some(name) = self.module.variables.iter().find(|v| !assigned.contains(*v)) {
-                    let what = format!(
-                        "unsupported fairness in a property: its action leaves `{name}` unsaid"
-                    );
+                let Some(unsaid) = self.module.variables.iter().find(|v| !assigned.contains(*v))
+                else {
+                    let fairness = FairnessSpec {
+                        strong: *strong,
+                        binders: Vec::new(),
+                        action: (**action).clone(),
+                        subscript: (**vars).clone(),
+                    };
+                    return self.emit_fairness(&fairness, tscope);
+                };
+                let what = format!(
+                    "unsupported fairness in a property: its action leaves `{unsaid}` unsaid"
+                );
+                let expanded = self.inline_step_action(action, 8);
+                let mut scope = tscope.clone();
+                scope.in_state_method = true;
+                scope.in_step_prop = false;
+                let mut parts = Vec::new();
+                self.subscript_parts(vars, 32, &mut parts);
+                let parts: Vec<Expr> = parts.into_iter().cloned().collect();
+                let parts = parts
+                    .iter()
+                    .map(|part| self.emit_expr(part, &scope, None))
+                    .collect::<BTreeSet<_>>();
+                if !self.assigns_exactly(&expanded, &parts, &scope, 32) {
                     return self.unresolved_expr(what);
                 }
-                let fairness = FairnessSpec {
-                    strong: *strong,
-                    binders: Vec::new(),
-                    action: (**action).clone(),
-                    subscript: (**vars).clone(),
-                };
-                self.emit_fairness(&fairness, tscope)
+                let guard_body = self.emit_enabled_body(&expanded, &scope, true);
+                let guard = format!("fn(st: State) {{ {guard_body} }}");
+                let step = self.emit_step_temporal_arg_in(action, vars, true, tscope);
+                if *strong {
+                    format!("(always(eventually({guard})) ==> always(eventually({step})))")
+                } else {
+                    format!("(eventually(always({guard})) ==> always(eventually({step})))")
+                }
             }
             ExprKind::Ident(n) => {
                 // Inline referenced temporal formulas (e.g. `Refinement == Abstract_Spec`).
@@ -11217,6 +11240,65 @@ impl<'a> Emitter<'a> {
             let act = replace_standalone_self(&self.emit_action_expr(&action, &scope));
             let fair = format!("{kw}(fn(st: State) {{ {act} }}{changes})");
             if f.binders.is_empty() { fair } else { format!("all {bs} {{ {fair} }}") }
+        }
+    }
+
+    /// Whether each way of taking the action `expr` is conditions on the current state and one
+    /// value for each of `parts`. Then, and not otherwise, `emit_enabled_body` says exactly when
+    /// a step that changes `parts` is enabled.
+    fn assigns_exactly(
+        &mut self,
+        expr: &Expr,
+        parts: &BTreeSet<String>,
+        scope: &Scope,
+        depth: usize,
+    ) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::DisjList(es) => {
+                es.iter().all(|e| self.assigns_exactly(e, parts, scope, depth - 1))
+            }
+            ExprKind::ConjList(es) if es.len() == 1 => {
+                self.assigns_exactly(&es[0], parts, scope, depth - 1)
+            }
+            ExprKind::Infix(InfixOp::Or, a, b) => {
+                self.assigns_exactly(a, parts, scope, depth - 1)
+                    && self.assigns_exactly(b, parts, scope, depth - 1)
+            }
+            ExprKind::If { cond, then_br, else_br } if !expr_has_prime(cond) => {
+                self.assigns_exactly(then_br, parts, scope, depth - 1)
+                    && self.assigns_exactly(else_br, parts, scope, depth - 1)
+            }
+            ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
+                let mut inner = scope.clone();
+                self.emit_binders_into(bounds, scope, &mut inner);
+                self.assigns_exactly(body, parts, &inner, depth - 1)
+            }
+            _ => {
+                let mut said = Vec::new();
+                for c in split_conjuncts(expr) {
+                    match &c.kind {
+                        ExprKind::Prefix(PrefixOp::Unchanged, unchanged) => {
+                            let mut each = Vec::new();
+                            self.subscript_parts(unchanged, 32, &mut each);
+                            let each: Vec<Expr> = each.into_iter().cloned().collect();
+                            said.extend(each.iter().map(|e| self.emit_expr(e, scope, None)));
+                        }
+                        ExprKind::Infix(InfixOp::Eq, lhs, rhs)
+                            if let ExprKind::Postfix(PostfixOp::Prime, target) = &lhs.kind
+                                && !expr_has_prime(rhs)
+                                && !is_action_expr(rhs, self.env) =>
+                        {
+                            said.push(self.emit_expr(target, scope, None));
+                        }
+                        _ if !expr_has_prime(c) && !is_action_expr(c, self.env) => {}
+                        _ => return false,
+                    }
+                }
+                said.len() == parts.len() && said.into_iter().collect::<BTreeSet<_>>() == *parts
+            }
         }
     }
 
