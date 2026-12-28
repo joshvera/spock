@@ -243,7 +243,8 @@ mod tests {
             next: vec![vec![0]],
             accepting: vec![vec![true], vec![true]],
         };
-        let part = Part { name: "live".into(), owner: 0, automaton, fair: vec![] };
+        let part =
+            Part { name: "live".into(), owner: 0, automaton, model_clauses: 0, fair: vec![] };
         let mut plan = Planner::default().finish(vec![part]);
         let witness = plan.initial_stutter(0, &values, &[1, 0]).unwrap();
         let full = PartSearch::new(&plan, 0, &values, &[1, 0]).finish().unwrap();
@@ -430,6 +431,8 @@ struct Part {
     owner: usize,
     name: String,
     automaton: Automaton,
+    /// The first clauses are common to every part. The rest already have formula labels.
+    model_clauses: usize,
     /// Model fairness plus any fairness conjuncts extracted from the negated property.
     fair: Vec<FairInstance>,
 }
@@ -527,7 +530,13 @@ pub(crate) fn plan(live: &Live, env: &mut Env) -> Result<Plan, Error> {
             let mut part_fair = fair.clone();
             part_fair.extend(extracted);
             let automaton = Automaton::new(&body).map_err(context)?;
-            parts.push(Part { owner, name: property.name.clone(), automaton, fair: part_fair });
+            parts.push(Part {
+                owner,
+                name: property.name.clone(),
+                automaton,
+                model_clauses: fair.len(),
+                fair: part_fair,
+            });
         }
     }
     Ok(planner.finish(parts))
@@ -1337,10 +1346,39 @@ impl Values<'_> {
     }
 }
 
+/// Within one plan every part uses the same model fairness predicates. Each
+/// job runs to completion before the next part, or the check stops at its error.
+/// Track scheduled inputs separately from their values: false is a result too.
+#[derive(Default)]
+pub(crate) struct FairCoverage {
+    states: Vec<u64>,
+    steps: Vec<u64>,
+}
+
+impl FairCoverage {
+    fn new_state(&mut self, s: u32) -> bool {
+        let word = &mut self.states[s as usize / 64];
+        let mask = 1 << (s % 64);
+        let new = *word & mask == 0;
+        *word |= mask;
+        new
+    }
+
+    /// Different products on the same states can admit different internal edges.
+    fn new_edges(&mut self, edges: &mut [u64]) {
+        self.steps.resize(edges.len(), 0);
+        for (word, seen) in edges.iter_mut().zip(&mut self.steps) {
+            *word &= !*seen;
+            *seen |= *word;
+        }
+    }
+}
+
 /// The search for a behavior that violates a part of a plan.
 pub(crate) struct PartSearch<'v> {
     name: &'v str,
     product: Product<'v>,
+    model_clauses: usize,
     roots: Vec<u32>,
     /// The components that have a cycle that meets every acceptance set.
     candidates: Vec<Vec<u32>>,
@@ -1353,12 +1391,19 @@ impl<'v> PartSearch<'v> {
         let mut product = Product::new(values, &part.automaton, &part.fair);
         let roots = product.roots(initial);
         let candidates = product.candidates(&roots);
-        PartSearch { name: &part.name, product, roots, candidates }
+        PartSearch {
+            name: &part.name,
+            product,
+            model_clauses: part.model_clauses,
+            roots,
+            candidates,
+        }
     }
 
     /// The fairness's predicates to evaluate in the candidates, if any.
-    pub fn fairness(&self) -> Option<Job> {
-        let fair = self.product.fair;
+    pub fn fairness(&self, mut seen: Option<&mut FairCoverage>) -> Option<Job> {
+        // Extracted fairness was evaluated with the formula, including any errors.
+        let fair = &self.product.fair[..self.model_clauses];
         if fair.is_empty() || self.candidates.is_empty() {
             return None;
         }
@@ -1367,7 +1412,14 @@ impl<'v> PartSearch<'v> {
             self.candidates.iter().flatten().map(|n| product.state(*n)).collect();
         states.sort_unstable();
         states.dedup();
-        let steps = self.internal_steps(&states);
+        let steps = self.internal_steps(&states, seen.as_deref_mut());
+        if let Some(seen) = seen {
+            seen.states.resize(product.graph.states().div_ceil(64), 0);
+            states.retain(|&s| seen.new_state(s));
+            if states.is_empty() && steps.is_empty() {
+                return None;
+            }
+        }
         let enabled = fair.iter().map(|f| f.enabled).collect();
         let taken = fair.iter().map(|f| f.taken).collect();
         Some(Job::new(Work::Fairness { states, steps, enabled, taken }))
@@ -1376,7 +1428,7 @@ impl<'v> PartSearch<'v> {
     /// Distinct non-stuttering graph edges internal to at least one accepting
     /// product component. Mark base edges directly: many product edges can
     /// represent a single step, especially when the tableau branches.
-    fn internal_steps(&self, states: &[u32]) -> Vec<(u32, u32)> {
+    fn internal_steps(&self, states: &[u32], seen: Option<&mut FairCoverage>) -> Vec<(u32, u32)> {
         // A singleton has only stutters as internal edges.
         if self.candidates.iter().all(|component| component.len() == 1) {
             return Vec::new();
@@ -1400,8 +1452,14 @@ impl<'v> PartSearch<'v> {
             }
         }
 
+        if let Some(seen) = seen {
+            seen.new_edges(&mut edges);
+        }
         // Keep worker units in (state, edge) order for deterministic errors.
         let count = edges.iter().map(|word| word.count_ones() as usize).sum();
+        if count == 0 {
+            return Vec::new();
+        }
         let mut steps = Vec::with_capacity(count);
         for &s in states {
             for e in product.graph.edges(s) {
@@ -1448,6 +1506,10 @@ impl Plan {
         } else {
             None
         }
+    }
+
+    pub fn fair_coverage(&self) -> Option<FairCoverage> {
+        (self.parts.len() > 1).then(FairCoverage::default)
     }
 
     pub fn part_owners(&self) -> impl Iterator<Item = usize> + '_ {

@@ -759,3 +759,70 @@ model m {
         .collect();
     assert!(xs.contains(&3), "strong fairness on `b` must be taken in cycle: {xs:?}, {ending:?}");
 }
+
+#[test]
+fn later_parts_can_need_new_fairness_labels_on_the_same_states() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { any x in 0..=2 { Self { x } } }
+            action advance(self) -> State { Self { x: (self.x + 1) % 3 } }
+            action reverse(self) -> State { Self { x: (self.x + 2) % 3 } }
+            action partial(self) -> State {
+                require 1 / self.x == 1;
+                Self { x: 0 }
+            }
+            action reverse_or_partial(self) -> State { any { self.reverse(), self.partial() } }
+            action to_two(self) -> State {
+                require 1 / (2 - self.x) >= 0;
+                Self { x: 2 }
+            }
+        }
+        fn forward() -> Temporal {
+            always(eventually(fn(s: State, t: State) { t.x == (s.x + 1) % 3 }))
+        }
+        fn backward() -> Temporal {
+            always(eventually(fn(s: State, t: State) { t.x == (s.x + 2) % 3 }))
+        }
+        fn twice() -> Temporal { forward() && forward() }
+        fn both() -> Temporal { forward() && backward() }
+        fn seen_two() -> Temporal { always(eventually(fn(s: State) { s.x == 2 })) }
+        fn seen_zero() -> Temporal { always(eventually(fn(s: State) { s.x == 0 })) }
+        model early {
+            init = State::init;
+            next = State::next;
+            fairness = [strongly_fair(State::advance), weakly_fair(State::reverse_or_partial)];
+            properties = [twice];
+        }
+        model late_edge { ..early; properties = [forward, backward]; }
+        model late_part { ..early; properties = [both]; }
+        model forward_only { ..late_edge; fairness = [strongly_fair(State::advance)]; }
+        model states {
+            ..early;
+            fairness = [weakly_fair(State::to_two)];
+            properties = [seen_two];
+        }
+        model late_state { ..states; properties = [seen_two, seen_zero]; }
+    "#;
+    let run = |model| check_both(&load(src, model));
+
+    // The candidates for !forward and !backward both visit all three states, but
+    // use opposite edges. A reverse step witnesses reverse_or_partial before
+    // partial is tried. A forward step from 0 needs the second arm and fails.
+    assert_eq!(run("early").outcome, Outcome::Ok);
+    assert_eq!(lasso(&run("forward_only")), (vec![0, 1, 2], 0));
+
+    // !seen_two only needs enabledness on {0, 1}. !seen_zero adds state 2.
+    assert_eq!(run("states").outcome, Outcome::Ok);
+    for (model, unchecked) in
+        [("late_edge", "backward"), ("late_part", "both"), ("late_state", "seen_zero")]
+    {
+        let report = run(model);
+        assert_eq!(report.unchecked, [unchecked], "{model}");
+        let Outcome::Error { message, .. } = &report.outcome else {
+            panic!("{model}: {:?}", report.outcome);
+        };
+        assert_eq!(message, "evaluating the fairness: division by zero", "{model}");
+    }
+}
