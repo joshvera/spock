@@ -3709,6 +3709,10 @@ fn infer_expr(
                     let r_res = solver.resolve(&rt);
                     if matches!(r_res, Ty::Struct(_)) {
                         Ty::Set(Box::new(Ty::Str))
+                    } else if matches!(r_res, Ty::Var(_)) && solver.pass < 4 {
+                        // Give Init and call sites a chance to supply the record
+                        // shape before committing an unknown operand to a map.
+                        Ty::Set(Box::new(solver.fresh()))
                     } else if let Ty::Tuple(ref ts) = r_res
                         && ts.len() >= 3
                         && ts.iter().all(|x| x == &ts[0])

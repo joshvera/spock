@@ -6912,9 +6912,13 @@ impl<'a> Emitter<'a> {
                 }
                 PrefixOp::Domain => {
                     let s = self.emit_expr(rhs, scope, None);
-                    match self.guess_expr_ty(rhs, scope) {
+                    match self.domain_operand_ty(rhs, scope) {
                         Some(Ty::Seq(_)) => format!("1..={}.len()", wrap_recv(&s, rhs)),
-                        Some(Ty::Tuple(ts)) => format!("1..={}", ts.len()),
+                        Some(Ty::Tuple(ts)) => {
+                            // Computing DOMAIN also demands every tuple element.
+                            let local = fresh_local_name("_domain_tuple", scope);
+                            format!("({{ let {local} = {s}; 1..={} }})", ts.len())
+                        }
                         Some(Ty::Struct(sn)) if let Some(rec) = self.env.structs.get(&sn) => {
                             // DOMAIN returns TLA+ keys with their original case.
                             // Bind the record first to preserve evaluation errors.
@@ -13019,6 +13023,27 @@ impl<'a> Emitter<'a> {
             .or_else(|| scalar_syntax(body).filter(|t| matches!(t, Ty::Int)))
     }
 
+    // DOMAIN needs the shape of the value returned by LET. Use the
+    // same local bindings as expression emission, without evaluating them.
+    fn domain_operand_ty(&self, expr: &Expr, scope: &Scope) -> Option<Ty> {
+        if let ExprKind::TupleLit(items) = &expr.kind {
+            // DOMAIN needs only the arity. Context-dependent elements need
+            // no guessed type, but evaluating the tuple must still demand them.
+            return Some(Ty::Tuple(vec![Ty::Unknown("element".into()); items.len()]));
+        }
+        let ExprKind::Let { defs, body } = &expr.kind else {
+            return self.guess_expr_ty(expr, scope);
+        };
+        let mut inner = scope.clone();
+        for def in defs.iter().filter(|d| d.params.is_empty()) {
+            let ty = self
+                .domain_operand_ty(&def.body, &inner)
+                .unwrap_or_else(|| Ty::Unknown(def.name.clone()));
+            inner.local_tys.insert(def.name.clone(), ty);
+        }
+        self.domain_operand_ty(body, &inner)
+    }
+
     fn guess_expr_ty(&self, expr: &Expr, scope: &Scope) -> Option<Ty> {
         match &expr.kind {
             ExprKind::Bool(_) => Some(Ty::Bool),
@@ -13424,7 +13449,8 @@ impl<'a> Emitter<'a> {
                 None
             }
             ExprKind::Postfix(PostfixOp::Prime, inner) => self.guess_expr_ty(inner, scope),
-            ExprKind::Prefix(PrefixOp::Domain, inner) => match self.guess_expr_ty(inner, scope) {
+            ExprKind::Prefix(PrefixOp::Domain, inner) => match self.domain_operand_ty(inner, scope)
+            {
                 Some(Ty::Map(k, _)) => Some(Ty::Set(k)),
                 Some(Ty::Seq(_)) | Some(Ty::Tuple(_)) => Some(Ty::Set(Box::new(Ty::Int))),
                 Some(Ty::Struct(_)) => Some(Ty::Set(Box::new(Ty::Str))),
