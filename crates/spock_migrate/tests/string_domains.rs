@@ -79,3 +79,29 @@ Bad == color \in Colors
         }
     }
 }
+
+#[test]
+fn a_record_set_enumerates_its_declared_fields_even_with_string_storage() {
+    // WorkloadIdentity uses an input record with both named and inline
+    // domains. Only initial inputs are constrained by those domains.
+    let tla = r#"
+---- MODULE InputDomain ----
+VARIABLE input
+Providers == {"one","two"}
+Inputs == [provider : Providers, mode : {"read","write"}]
+Init == input \in Inputs
+Next == input' = [input EXCEPT !.provider = "none"]
+Safe == input \in Inputs \/ input.provider = "none"
+Bad == input \in Inputs
+====
+"#;
+    for optimize in [false, true] {
+        let safe = run(tla, "", "Safe", optimize);
+        assert_eq!(safe.outcome, Outcome::Ok);
+        assert_eq!(safe.distinct, 6);
+        assert!(matches!(
+            run(tla, "", "Bad", optimize).outcome,
+            Outcome::InvariantViolated { trace, .. } if trace.len() == 2
+        ));
+    }
+}

@@ -852,6 +852,7 @@ impl<'a> Emitter<'a> {
         let mut queue: Vec<String> = Vec::new();
         let enqueue = |name: &str, q: &mut Vec<String>, r: &mut HashSet<String>| {
             let allow_walk = !pre_skipped.contains(name)
+                || self.record_domain(name).is_some()
                 || self.spec.init_op.as_deref() == Some(name)
                 || name.contains('_')
                 || self.cfg.properties.iter().any(|p| p == name);
@@ -5787,7 +5788,7 @@ impl<'a> Emitter<'a> {
                     && let Some((ctor, _)) = self.env.find_sum_variant(sum_n, inner_ty)
                 {
                     let fq = self.env.format_ctor(sum_n, &ctor);
-                    let base = self.named_set(name, inner_ty, scope);
+                    let base = self.emit_named_domain(name, inner_ty, scope);
                     return format!("{{ {fq} {{ val: _v }} for _v in {base} }}");
                 }
                 self.emit_ident(name, scope)
@@ -7094,7 +7095,23 @@ impl<'a> Emitter<'a> {
         "/* TODO(migrate) */ _unresolved_tla_expression()".into()
     }
 
-    fn emit_ident(&self, name: &str, scope: &Scope) -> String {
+    // The field type may not capture a finite set such as SUBSET {1} or
+    // {"read", "write"}. Enumerate the domain in the original definition.
+    fn record_domain(&self, name: &str) -> Option<&'a Expr> {
+        let Ty::Struct(_) = self.env.set_def_types.get(name)? else { return None };
+        let def = *self.defs.get(name)?;
+        matches!(def.body.kind, ExprKind::RecordSet(_)).then_some(&def.body)
+    }
+
+    fn emit_named_domain(&mut self, name: &str, ty: &Ty, scope: &Scope) -> String {
+        if let Some(expr) = self.record_domain(name) {
+            self.emit_expr(expr, scope, Some(&Ty::Set(Box::new(ty.clone()))))
+        } else {
+            self.set_expr_for_type(ty)
+        }
+    }
+
+    fn emit_ident(&mut self, name: &str, scope: &Scope) -> String {
         if name == "EmptyBag" {
             return "{}".into();
         }
@@ -7115,7 +7132,7 @@ impl<'a> Emitter<'a> {
             return if scope.in_state_method { format!("self.{f}") } else { f.clone() };
         }
         if let Some(ty) = self.env.set_def_types.get(name) {
-            return self.set_expr_for_type(ty);
+            return self.emit_named_domain(name, ty, scope);
         }
         if let Some(cname) = self.const_hoisted_ops.get(name) {
             return cname.clone();
@@ -7167,25 +7184,11 @@ impl<'a> Emitter<'a> {
         match &expr.kind {
             ExprKind::Ident(n) => {
                 if let Some(ty) = self.env.set_def_types.get(n) {
-                    return self.named_set(n, ty, scope);
+                    return self.emit_named_domain(n, ty, scope);
                 }
                 self.emit_expr(expr, scope, None)
             }
             _ => self.emit_expr(expr, scope, None),
-        }
-    }
-
-    fn named_set(&mut self, name: &str, ty: &Ty, scope: &Scope) -> String {
-        // A record type alone cannot recover the finite domains of its
-        // fields, e.g. SUBSET {1}. Enumerate the declared set.
-        if let Some(&d) = self.defs.get(name)
-            && d.params.is_empty()
-            && matches!(d.body.kind, ExprKind::RecordSet(_))
-            && matches!(ty, Ty::Struct(_))
-        {
-            self.emit_expr(&d.body, scope, Some(&Ty::Set(Box::new(ty.clone()))))
-        } else {
-            self.set_expr_for_type(ty)
         }
     }
 
@@ -11118,7 +11121,7 @@ impl<'a> Emitter<'a> {
         let override_targets: HashSet<&str> =
             self.env.cfg_overrides.values().map(String::as_str).collect();
         for d in &self.module.defs {
-            if skip.contains(&d.name)
+            if (skip.contains(&d.name) && self.record_domain(&d.name).is_none())
                 || !reachable.contains(&d.name)
                 || override_targets.contains(d.name.as_str())
             {
