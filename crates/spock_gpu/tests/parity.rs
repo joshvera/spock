@@ -3106,7 +3106,7 @@ model m { init = State::init; next = State::next; }
 #[cfg_attr(target_os = "linux", ignore = "requires an NVIDIA GPU and CUDA-capable clang++")]
 #[test]
 fn native_liveness_parity() {
-    fn assert_native_live(label: &str, prog: &spock_ir::Program, expect_ok: bool) {
+    fn assert_native_live(label: &str, prog: &Program, expect_ok: bool) -> Report {
         let opts = Options { por: false, ..Options::default() };
         let cpu = cpu_check(prog, &opts);
         let res = gpu_check(prog, &opts, Backend::Auto).expect("native liveness check");
@@ -3153,6 +3153,7 @@ fn native_liveness_parity() {
                 "{label}: failing liveness model must replay on CPU for exact shortest lasso"
             );
         }
+        gpu
     }
 
     // 1. Passing weakly-fair liveness (real spec: token_ring).
@@ -3319,6 +3320,51 @@ model m { init = State::init; next = State::next; properties = [State::p]; deadl
         "#
         );
         assert_native_live(label, &load_src(&src, "m"), expected_ok);
+    }
+
+    // Four parents reach each new state. Replay duplicate claims across table
+    // growth with 74-bit states and check that all three words survive.
+    let wide = r#"
+struct State { phase: 0..4, v: 0..4096, p1: 0..1048576, p2: 0..1048576, p3: 0..1048576 }
+impl State {
+    action init() -> State {
+        any x in 0..4096 { State { phase: 0, v: x, p1: x, p2: x, p3: x } }
+    }
+    action next(self) -> State {
+        require self.phase < 3;
+        any k in 0..4 {
+            State {
+                phase: self.phase + 1,
+                v: (self.v + k) % 4096,
+                p1: (self.v + k) % 4096,
+                p2: (self.v + k) % 4096,
+                p3: (self.v + k) % 4096,
+            }
+        }
+    }
+    fn good(self) -> Bool {
+        self.phase == 3 && self.v == self.p1 && self.p1 == self.p2 && self.p2 == self.p3
+    }
+    fn finishes() -> Temporal { eventually(State::good) }
+}
+model fair {
+    init = State::init; next = State::next; properties = [State::finishes];
+    fairness = [weakly_fair(State::next)]; deadlock = false;
+}
+model unfair {
+    init = State::init; next = State::next; properties = [State::finishes]; deadlock = false;
+}
+"#;
+    for (model, expect_ok) in [("fair", true), ("unfair", false)] {
+        let report = assert_native_live(model, &load_src(wide, model), expect_ok);
+        assert_eq!((report.distinct, report.generated, report.depth), (16_384, 53_248, 4));
+        assert!(report.unchecked.is_empty());
+        if !expect_ok {
+            assert!(matches!(
+                report.outcome,
+                Outcome::TemporalViolated { ending: spock_engine::Ending::Stutters, .. }
+            ));
+        }
     }
 }
 
