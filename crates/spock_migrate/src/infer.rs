@@ -401,17 +401,11 @@ impl Solver {
     }
 
     fn resolve_depth(&self, ty: &Ty, depth: usize) -> Ty {
+        let ty = self.head(ty);
         if depth > 48 {
             return ty.clone();
         }
         match ty {
-            Ty::Var(id) => {
-                if let Some(t) = self.subst.get(id) {
-                    self.resolve_depth(t, depth + 1)
-                } else {
-                    Ty::Var(*id)
-                }
-            }
             Ty::Set(t) => Ty::Set(Box::new(self.resolve_depth(t, depth + 1))),
             Ty::Seq(t) => Ty::Seq(Box::new(self.resolve_depth(t, depth + 1))),
             Ty::Map(k, v) => Ty::Map(
@@ -426,44 +420,52 @@ impl Solver {
         }
     }
 
-    fn occurs_in(&self, target: usize, ty: &Ty, depth: usize) -> bool {
-        if depth > 48 {
-            return false;
-        }
-        match ty {
-            Ty::Var(id) => {
-                if *id == target {
-                    true
-                } else if let Some(t) = self.subst.get(id) {
-                    self.occurs_in(target, t, depth + 1)
-                } else {
-                    false
+    // Follow every substitution, even through long chains of aliases. A depth
+    // cutoff here can admit a cycle such as T = Option<...<T>>, causing
+    // structural unification to recurse indefinitely.
+    fn occurs_in(&self, target: usize, ty: &Ty) -> bool {
+        let mut pending = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = Some(ty);
+        while let Some(t) = current.take().or_else(|| pending.pop()) {
+            match t {
+                Ty::Var(id) if *id == target => return true,
+                Ty::Var(id) => {
+                    if let Some(bound) = self.subst.get(id)
+                        && seen.insert(*id)
+                    {
+                        current = Some(bound);
+                    }
                 }
+                Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) => current = Some(t),
+                Ty::Map(k, v) => {
+                    pending.push(v.as_ref());
+                    current = Some(k);
+                }
+                Ty::Tuple(ts) => pending.extend(ts),
+                _ => {}
             }
-            Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) => self.occurs_in(target, t, depth + 1),
-            Ty::Map(k, v) => {
-                self.occurs_in(target, k, depth + 1) || self.occurs_in(target, v, depth + 1)
-            }
-            Ty::Tuple(ts) => ts.iter().any(|t| self.occurs_in(target, t, depth + 1)),
-            _ => false,
+        }
+        false
+    }
+
+    fn bind(&mut self, id: usize, ty: Ty) {
+        if !self.occurs_in(id, &ty) {
+            self.subst.insert(id, ty);
         }
     }
 
-    fn resolve_head(&self, ty: &Ty) -> Ty {
-        let mut cur = ty;
-        let mut steps = 0;
-        while let Ty::Var(id) = cur {
-            if steps > 48 {
-                break;
-            }
-            steps += 1;
-            if let Some(t) = self.subst.get(id) {
-                cur = t;
-            } else {
-                break;
-            }
+    fn head<'a>(&'a self, mut ty: &'a Ty) -> &'a Ty {
+        while let Ty::Var(id) = ty
+            && let Some(next) = self.subst.get(id)
+        {
+            ty = next;
         }
-        cur.clone()
+        ty
+    }
+
+    fn resolve_head(&self, ty: &Ty) -> Ty {
+        self.head(ty).clone()
     }
 
     fn unify(&mut self, a_in: &Ty, b_in: &Ty) -> Ty {
@@ -482,15 +484,11 @@ impl Solver {
         }
         let res = match (&a, &b) {
             (Ty::Var(id), _) => {
-                if !self.occurs_in(*id, &b, 0) {
-                    self.subst.insert(*id, b.clone());
-                }
+                self.bind(*id, b.clone());
                 return b;
             }
             (_, Ty::Var(id)) => {
-                if !self.occurs_in(*id, &a, 0) {
-                    self.subst.insert(*id, a.clone());
-                }
+                self.bind(*id, a.clone());
                 return a;
             }
             // More specific types beat generic Int/Str, while two distinct integer ranges widen
@@ -593,7 +591,7 @@ impl Solver {
                     {
                         let u = self.unify(in1, k2);
                         if let Ty::Var(id) = k1.as_ref() {
-                            self.subst.insert(*id, u.clone());
+                            self.bind(*id, u.clone());
                         }
                         u
                     }
@@ -602,7 +600,7 @@ impl Solver {
                     {
                         let u = self.unify(k1, in2);
                         if let Ty::Var(id) = k2.as_ref() {
-                            self.subst.insert(*id, u.clone());
+                            self.bind(*id, u.clone());
                         }
                         u
                     }
@@ -706,17 +704,15 @@ impl Solver {
             );
         if let Some(id) = a_var
             && (is_type_upgrade(&a, &res) || a_seq_up)
-            && !self.occurs_in(id, &res, 0)
         {
             let target = if a_seq_up { self.resolve(&res) } else { res.clone() };
-            self.subst.insert(id, target);
+            self.bind(id, target);
         }
         if let Some(id) = b_var
             && (is_type_upgrade(&b, &res) || b_seq_up)
-            && !self.occurs_in(id, &res, 0)
         {
             let target = if b_seq_up { self.resolve(&res) } else { res.clone() };
-            self.subst.insert(id, target);
+            self.bind(id, target);
         }
         res
     }
@@ -7118,5 +7114,29 @@ fn collect_temporal_var_domains(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod solver_tests {
+    use super::{Solver, Ty};
+
+    #[test]
+    fn long_alias_chains_resolve_without_creating_recursive_option_types() {
+        // The Kafka KIP models link more variables than the former depth
+        // limit. An optional sentinel then refers back through that chain.
+        let mut solver = Solver::new();
+        let first = solver.fresh();
+        let mut last = first.clone();
+        for _ in 0..100 {
+            let next = solver.fresh();
+            solver.unify(&last, &next);
+            last = next;
+        }
+        solver.unify(&last, &Ty::Option(Box::new(first.clone())));
+        assert_eq!(solver.resolve_head(&last), last);
+        solver.unify(&last, &Ty::Int);
+        assert_eq!(solver.resolve_head(&first), Ty::Int);
+        assert_eq!(solver.resolve(&first), Ty::Int);
     }
 }
