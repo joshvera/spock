@@ -2653,14 +2653,18 @@ impl<'a> Emitter<'a> {
                     let changes = self.fairness_changes(vars, tscope);
                     format!("{kw}({action}{changes})")
                 } else {
-                    // Fairness expansion for abstract refinement actions (e.g. `EWD840`'s
-                    // `TD!Spec` with `WF_vars(DetectTermination)`):
-                    // Enabledness is for <<A>>_v. The generic guard
-                    // extraction still assumes a full-state subscript.
                     let expanded = self.inline_step_action(action, 8);
                     let mut scope = tscope.clone();
                     scope.in_state_method = true;
                     scope.in_step_prop = false;
+                    // ENABLED <<A>>_v needs a successor of A that changes v.
+                    // Use the same action and projection for both enabledness
+                    // and taken edges, including for actions other than Next.
+                    if tscope.temporal_vars.is_empty() && self.complete_fair_action(&expanded) {
+                        return self.inline_fairness(kw, &expanded, vars, &scope);
+                    }
+                    // Abstract actions can leave state fields unconstrained.
+                    // A State update would silently copy them from the source.
                     let mut guard_body = self.emit_enabled_body(&expanded, &scope, true);
                     if matches!(vars.kind, ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_))
                     {
@@ -4985,7 +4989,16 @@ impl<'a> Emitter<'a> {
                 for (v, dom) in &kept_choices {
                     let next_local = format!("{}_next", self.var_names[v]);
                     let dom_s = self.emit_set_value(dom, &local_scope);
-                    stmts.push(format!("let {next_local} = one_of({dom_s});"));
+                    // An empty choice has no element from which to infer the type.
+                    let ty = self
+                        .env
+                        .vars
+                        .get(v)
+                        .filter(|t| !matches!(t, Ty::Unknown(_)))
+                        .filter(|_| matches!(&dom.kind, ExprKind::SetLit(xs) if xs.is_empty()))
+                        .map(|t| format!(": {}", t.render()))
+                        .unwrap_or_default();
+                    stmts.push(format!("let {next_local}{ty} = one_of({dom_s});"));
                     local_scope.primed_locals.insert(v.clone(), next_local.clone());
                     field_updates.push((self.var_names[v].clone(), next_local));
                 }
@@ -11141,19 +11154,54 @@ impl<'a> Emitter<'a> {
         format!(", changes: fn(st: State) {{ {value} }}")
     }
 
+    // Only use a concrete update when every field is bound on every
+    // branch. In particular a reference to x' in a guard is not a binding.
+    fn complete_fair_action(&self, action: &Expr) -> bool {
+        fn binds(e: &Expr, v: &str) -> bool {
+            match &e.kind {
+                ExprKind::Prefix(PrefixOp::Unchanged, vars) => unchanged(vars, v),
+                ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _) => {
+                    matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, inner)
+                        if matches!(&inner.kind, ExprKind::Ident(n) if n == v))
+                }
+                ExprKind::ConjList(xs) => xs.iter().any(|x| binds(x, v)),
+                ExprKind::DisjList(xs) => !xs.is_empty() && xs.iter().all(|x| binds(x, v)),
+                ExprKind::Infix(InfixOp::And, a, b) => binds(a, v) || binds(b, v),
+                ExprKind::Infix(InfixOp::Or, a, b) => binds(a, v) && binds(b, v),
+                ExprKind::If { then_br, else_br, .. } => binds(then_br, v) && binds(else_br, v),
+                ExprKind::Quant { kind: QuantKind::Exists, body, .. } => binds(body, v),
+                _ => false,
+            }
+        }
+        fn unchanged(e: &Expr, v: &str) -> bool {
+            match &e.kind {
+                ExprKind::Ident(n) => n == v,
+                ExprKind::TupleLit(xs) => xs.iter().any(|x| unchanged(x, v)),
+                _ => false,
+            }
+        }
+        !self.var_set.is_empty() && self.var_set.iter().all(|v| binds(action, v))
+    }
+
+    fn inline_fairness(&mut self, kw: &str, action: &Expr, vars: &Expr, scope: &Scope) -> String {
+        let changes = self.fairness_changes(vars, scope);
+        let act = replace_standalone_self(&self.emit_action_expr(action, scope));
+        format!("{kw}(fn(st: State) {{ {act} }}{changes})")
+    }
+
     fn emit_fairness(&mut self, f: &FairnessSpec) -> String {
         let kw = if f.strong { "strongly_fair" } else { "weakly_fair" };
         let mut scope = Scope::new(true);
         let bs = self.emit_binders_into(&f.binders, &Scope::new(false), &mut scope);
-        let changes = self.fairness_changes(&f.vars, &scope);
         if f.binders.is_empty()
             && let ExprKind::Ident(n) = &f.action.kind
             && let Some(sp) = self.op_names.get(n)
         {
+            let sp = sp.clone();
+            let changes = self.fairness_changes(&f.vars, &scope);
             return format!("{kw}(State::{sp}{changes})");
         }
-        let act = replace_standalone_self(&self.emit_action_expr(&f.action, &scope));
-        let clause = format!("{kw}(fn(st: State) {{ {act} }}{changes})");
+        let clause = self.inline_fairness(kw, &f.action, &f.vars, &scope);
         if f.binders.is_empty() { clause } else { format!("all {bs} {{ {clause} }}") }
     }
 }

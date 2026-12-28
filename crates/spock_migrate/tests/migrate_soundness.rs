@@ -183,6 +183,63 @@ Safe == x = 0
 }
 
 #[test]
+fn fairness_needs_a_successor_that_changes_the_view() {
+    let tla = r#"
+---- MODULE FairMove ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ UNCHANGED y
+Spec == Init /\ [][Next]_<<x, y>>
+Flip(n) == x' = n - x /\ UNCHANGED y
+Other == Flip(1)
+View == x % 1
+Prop == FAIR
+====
+"#;
+    for optimize in [true, false] {
+        for fairness in ["WF_", "SF_"] {
+            for (expr, enabled) in [
+                ("(y)(Other)", false),
+                ("(View)(Other)", false),
+                ("(y)(Flip(1))", false),
+                (r"(y)(x' = 1 - x /\ UNCHANGED y)", false),
+                (r"(y)(x' \in {x, 1 - x} /\ UNCHANGED y)", false),
+                (r"(x)(x' \in {x} /\ UNCHANGED y)", false),
+                (r"(x)(x' \in {} /\ UNCHANGED y)", false),
+                (r"(x)(x' \in {x, 1 - x} /\ UNCHANGED y)", true),
+                ("(x)(Other)", true),
+                (r"(x)(y' = y /\ (x' = 1 - x \/ x' = x))", true),
+                (r"(x)(y' = y /\ (IF x = 0 THEN x' = 1 ELSE x' = 0))", true),
+                (r"(x)(y' = y /\ (\E n \in {1 - x} : x' = n))", true),
+                (r"(x)(y' = y /\ x' = 1 - y')", true),
+                (r"(x)(x' = 1 - x /\ x' > 4 /\ UNCHANGED y)", false),
+                (r"(x)(x' = 1 - x /\ UNCHANGED <<x, y>>)", false),
+                (r"(x)(x' = 1 - x /\ x' = x /\ UNCHANGED y)", false),
+                // An unspecified y' can differ from y even when Next never changes it.
+                ("(y)(x' = 1 - x)", true),
+            ] {
+                let prop = format!("{fairness}{expr}");
+                let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+                let options = MigrateOptions { optimize, ..Default::default() };
+                let m = migrate_str(&tla.replace("FAIR", &prop), Some(cfg), &options).unwrap();
+                assert!(m.typecheck_errors.is_empty(), "{prop}: {:?}", m.typecheck_errors);
+                let result = check_migrated("fair_move.spock", &m.code).outcome;
+                // An enabled move makes the initial infinite stutter unfair.
+                if enabled {
+                    assert!(
+                        matches!(result, Outcome::TemporalViolated { .. }),
+                        "{prop}: {result:?}"
+                    );
+                } else {
+                    assert_eq!(result, Outcome::Ok, "{prop}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn fairness_projects_both_enabled_and_taken_steps() {
     // Next flips x but cannot change y. Fairness on y alone cannot
     // exclude the infinite initial stutter. Compare FuzzTLA irontla-038-v10.
