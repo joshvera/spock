@@ -11443,23 +11443,28 @@ impl<'a> Emitter<'a> {
                     if self.known_empty_set(&args[0]) == Some(true) {
                         return "0".into();
                     }
-                    if matches!(
-                        self.guess_expr_ty(&args[0], scope),
-                        Some(Ty::Map(_, _) | Ty::Seq(_) | Ty::Tuple(_) | Ty::Str)
-                    ) || matches!(
-                        args[0].kind,
-                        ExprKind::FuncLit { .. }
-                            | ExprKind::Str(_)
-                            | ExprKind::TupleLit(_)
-                            | ExprKind::Infix(
-                                InfixOp::MapTo | InfixOp::FuncOverride | InfixOp::Concat,
-                                _,
-                                _
-                            )
-                    ) {
+                    let ty = self.guess_expr_ty(&args[0], scope);
+                    if matches!(ty, Some(Ty::Map(_, _) | Ty::Seq(_) | Ty::Tuple(_) | Ty::Str))
+                        || matches!(
+                            args[0].kind,
+                            ExprKind::FuncLit { .. }
+                                | ExprKind::Str(_)
+                                | ExprKind::TupleLit(_)
+                                | ExprKind::Infix(
+                                    InfixOp::MapTo | InfixOp::FuncOverride | InfixOp::Concat,
+                                    _,
+                                    _
+                                )
+                        )
+                    {
                         return self.unresolved_expr("Cardinality requires a set".into());
                     }
                     let s = self.emit_expr(&args[0], scope, None);
+                    // Map values also have .len(). Check that an unresolved
+                    // operand actually has a set type before counting.
+                    if !matches!(ty, Some(Ty::Set(_))) {
+                        return format!("({} | {{}}).len()", wrap_recv(&s, &args[0]));
+                    }
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
                 "Max" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
@@ -11819,6 +11824,13 @@ impl<'a> Emitter<'a> {
                         );
                     }
                     let s = self.emit_sequence_operand(&args[0], scope);
+                    // Force type checking to distinguish a sequence from a
+                    // map or set hidden behind an unresolved expression.
+                    if !matches!(ty, Some(Ty::Seq(_) | Ty::Tuple(_) | Ty::Str))
+                        && !matches!(args[0].kind, ExprKind::TupleLit(_) | ExprKind::Str(_))
+                    {
+                        return format!("({} ++ []).len()", wrap_recv(&s, &args[0]));
+                    }
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
                 "Head" if builtin && args.len() == 1 => {
