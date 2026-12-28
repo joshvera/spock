@@ -364,6 +364,8 @@ struct Solver {
     next_var: usize,
     subst: HashMap<usize, Ty>,
     pass: usize,
+    /// Parameter positions that have received a signed integer argument.
+    signed_args: HashMap<String, HashSet<usize>>,
     /// Records inferred from literal expressions have no declared field domains.
     literal_structs: HashSet<String>,
     /// Distinct `Ty::Struct(a)` vs `Ty::Struct(b)` pairs unified during inference (candidates
@@ -380,6 +382,7 @@ impl Solver {
             next_var: 0,
             subst: HashMap::new(),
             pass: 0,
+            signed_args: HashMap::new(),
             literal_structs: HashSet::new(),
             struct_clashes: Vec::new(),
             value_set_clashes: Vec::new(),
@@ -1287,12 +1290,20 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         let diag_sink = if is_meta_op { &mut quiet } else { &mut env.diagnostics };
         let params = params
             .into_iter()
-            .map(|(n, t)| {
-                let ft = finalize_ty(
+            .enumerate()
+            .map(|(i, (n, t))| {
+                let mut ft = finalize_ty(
                     unwrap_opt_map_key(solver.resolve(&t), &env.vars),
                     &format!("param {n} of {}", def.name),
                     diag_sink,
                 );
+                // Unification prefers Nat for state-domain inference. A helper
+                // must also accept every signed value supplied by its callers.
+                if ft == Ty::Nat
+                    && solver.signed_args.get(&def.name).is_some_and(|seen| seen.contains(&i))
+                {
+                    ft = Ty::Int;
+                }
                 (n, ft)
             })
             .collect();
@@ -3589,7 +3600,14 @@ fn infer_expr(
                             );
                         }
                         if let Some((params, ret)) = op_sigs.get(&eff_name) {
-                            for ((_, pt), at) in params.iter().zip(&arg_tys) {
+                            for (i, ((_, pt), at)) in params.iter().zip(&arg_tys).enumerate() {
+                                if matches!(solver.resolve_head(at), Ty::Int) {
+                                    solver
+                                        .signed_args
+                                        .entry(eff_name.clone())
+                                        .or_default()
+                                        .insert(i);
+                                }
                                 solver.unify(pt, at);
                             }
                             return ret.clone();
