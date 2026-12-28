@@ -310,7 +310,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: spock-linux-x86_64
+          name: spock-linux-x64
           path: target/release
       - run: chmod +x target/release/spock
       - name: Run C11 SDK unit tests
