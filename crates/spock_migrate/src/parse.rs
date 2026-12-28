@@ -105,6 +105,73 @@ fn check_syntax(root: Node<'_>, src: &str) -> Result<(), String> {
     }
 }
 
+// TLA+ gets arithmetic from library modules. Check only top-level modules whose
+// imports are known not to export arithmetic. Instances and unfamiliar EXTENDS
+// can bring in operators, and inner modules can capture the outer scope.
+fn check_arithmetic_imports(module: Node<'_>, src: &str) -> Result<(), String> {
+    const WITHOUT_ARITHMETIC: &[&str] =
+        &["TLC", "Sequences", "FiniteSets", "Bags", "TLCExt", "Randomization"];
+    const ARITHMETIC: &[&str] = &[
+        "plus", "minus", "mul", "div", "mod", "pow", "dots_2", "lt", "leq", "gt", "geq", "negative",
+    ];
+    let mut declared = HashSet::new();
+    let mut used = HashMap::new();
+    let mut cursor = module.walk();
+    'walk: loop {
+        let node = cursor.node();
+        match node.kind() {
+            "extends" => {
+                for name in node.named_children(&mut node.walk()) {
+                    if name.kind() == "identifier_ref"
+                        && !WITHOUT_ARITHMETIC.contains(&text_of(name, src))
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            "instance" => return Ok(()),
+            // Include CONSTANT declarations, operator arguments and LET bindings.
+            // Match by kind so that spellings like <= and \leq agree.
+            "infix_op_symbol" | "prefix_op_symbol" => {
+                if let Some(op) = node.named_child(0) {
+                    declared.insert(op.kind());
+                }
+            }
+            "bound_infix_op" | "bound_prefix_op" => {
+                if let Some(op) = node.child_by_field_name("symbol")
+                    && ARITHMETIC.contains(&op.kind())
+                {
+                    used.entry(op.kind()).or_insert(op);
+                }
+            }
+            _ => {}
+        }
+        if !is_comment_or_line(node.kind())
+            && (node == module || node.kind() != "module")
+            && cursor.goto_first_child()
+        {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    if let Some(op) =
+        used.into_values().filter(|op| !declared.contains(op.kind())).min_by_key(Node::start_byte)
+    {
+        let pos = span_of(op);
+        return Err(format!(
+            "TLA+ line {}, column {}: undeclared operator '{}'. Import or define it before use",
+            pos.line,
+            pos.col,
+            text_of(op, src)
+        ));
+    }
+    Ok(())
+}
+
 /// Parse all TLA+ modules contained in a single `.tla` file (supporting multi-module files
 /// such as `BufferedRandomAccessFile.tla` which embeds `RandomAccessFile` and `Common`).
 pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
@@ -115,6 +182,9 @@ pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
     let tree = parser.parse(source, None).ok_or_else(|| "tree-sitter parse failed".to_string())?;
     let root = tree.root_node();
     check_syntax(root, source)?;
+    for module in root.named_children(&mut root.walk()).filter(|n| n.kind() == "module") {
+        check_arithmetic_imports(module, source)?;
+    }
 
     fn collect_modules(node: Node, src: &str, out: &mut Vec<TlaModule>) {
         let mut cursor = node.walk();
