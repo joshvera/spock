@@ -51,6 +51,7 @@ struct Emitter<'a> {
     env: &'a TypeEnv,
     opts: &'a EmitOptions,
     defs: HashMap<&'a str, &'a OpDef>,
+    print_wrappers: HashSet<String>,
     var_set: HashSet<&'a str>,
     spec: SpecStructure,
     inline_subactions: HashSet<String>,
@@ -107,6 +108,8 @@ struct Emitter<'a> {
 struct Scope {
     in_state_method: bool,
     in_step_prop: bool,
+    in_print: bool,
+    print_depth: usize,
     /// Local variable renames: TLA+ name -> Spock name.
     locals: HashMap<String, String>,
     /// Local variable inferred types (for Option wrapping, enum disambiguation, Seq 1->0 indexing).
@@ -127,11 +130,41 @@ struct Scope {
     destructured_fields: HashMap<String, HashMap<String, String>>,
 }
 
+// A wrapper can pass an unevaluated argument through other operators
+// before Print demands it. Track those calls back to their actual arguments.
+fn print_wrappers(module: &TlaModule, env: &TypeEnv) -> HashSet<String> {
+    let mut callers = HashMap::<String, Vec<&str>>::new();
+    for def in module.defs.iter().filter(|d| !d.params.is_empty()) {
+        let mut names = HashSet::new();
+        free_idents(&def.body, &mut names);
+        for name in names {
+            callers.entry(name).or_default().push(&def.name);
+        }
+    }
+    for (name, target) in &env.cfg_overrides {
+        callers.entry(target.clone()).or_default().push(name);
+    }
+    let mut work = vec!["Print", "PrintT"];
+    let mut wrappers = HashSet::new();
+    while let Some(name) = work.pop() {
+        if let Some(parents) = callers.remove(name) {
+            for parent in parents {
+                if wrappers.insert(parent.to_owned()) {
+                    work.push(parent);
+                }
+            }
+        }
+    }
+    wrappers
+}
+
 impl Scope {
     fn new(in_state_method: bool) -> Self {
         Self {
             in_state_method,
             in_step_prop: false,
+            in_print: false,
+            print_depth: 0,
             locals: HashMap::new(),
             local_tys: HashMap::new(),
             state_var_locals: HashMap::new(),
@@ -222,6 +255,7 @@ pub fn emit_spock(
         env,
         opts,
         defs,
+        print_wrappers: print_wrappers(module, env),
         var_set,
         spec,
         inline_subactions,
@@ -5549,6 +5583,13 @@ impl<'a> Emitter<'a> {
                     format!("{s:?}")
                 }
             }
+            ExprKind::NatSet | ExprKind::IntSet | ExprKind::StrSet
+                if scope.in_print
+                    && !(matches!(expr.kind, ExprKind::NatSet)
+                        && self.env.nat_override.is_some()) =>
+            {
+                self.unresolved_expr("cannot evaluate an infinite set as a Print argument".into())
+            }
             ExprKind::BoolSet => "{true, false}".into(),
             ExprKind::NatSet => {
                 if let Some(ref ov) = self.env.nat_override {
@@ -5561,6 +5602,17 @@ impl<'a> Emitter<'a> {
                 scope.at_expr.clone().unwrap_or_else(|| "/* TODO: @ */".into())
             }
             ExprKind::Ident(name) => {
+                if scope.in_print && !scope.locals.contains_key(name) {
+                    let target = self.env.cfg_overrides.get(name).unwrap_or(name);
+                    if let Some(&def) = self.defs.get(target.as_str())
+                        && def.params.is_empty()
+                    {
+                        return self.inline_print_helper(def, &[], scope, expected);
+                    }
+                    if target != name {
+                        return self.unresolved_expr(format!("cannot resolve {name} inside Print"));
+                    }
+                }
                 // Inside `Init` (where state variables are local bindings, not `self.x`),
                 // call a synthesized field-passing helper when available, otherwise inline
                 // zero-arg state predicates like `terminated()`!
@@ -5912,6 +5964,9 @@ impl<'a> Emitter<'a> {
                     && let ExprKind::Prefix(PrefixOp::Domain, env_e) = &dom.kind
                     && matches!(&env_e.kind, ExprKind::Ident(n) if n == "IOEnv")
                 {
+                    if scope.in_print {
+                        return self.unresolved_expr("cannot evaluate IOEnv inside Print".into());
+                    }
                     return self.emit_expr(else_br, scope, expected);
                 }
                 let c_raw = self.emit_expr(cond, scope, Some(&Ty::Bool));
@@ -7481,6 +7536,35 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        // A type-only membership rewrite would also erase evaluation of
+        // the operand. Require the primitive type even for constant results.
+        if scope.in_print && matches!(op, InfixOp::In | InfixOp::NotIn) {
+            let ty = match rhs.kind {
+                ExprKind::IntSet | ExprKind::NatSet => Some(Ty::Int),
+                ExprKind::StrSet => match self.guess_expr_ty(lhs, scope) {
+                    Some(ty @ Ty::Enum(_)) => Some(ty),
+                    _ => Some(Ty::Str),
+                },
+                ExprKind::BoolSet => Some(Ty::Bool),
+                _ => None,
+            };
+            if let Some(ty) = ty {
+                let value = self.emit_expr(lhs, scope, None);
+                let name = fresh_local_name("_operand", scope);
+                let test = if matches!(rhs.kind, ExprKind::NatSet) {
+                    if let Some(ov) = &self.env.nat_override {
+                        format!("{name} in {}", self.set_expr_for_type(ov))
+                    } else {
+                        format!("{name} >= 0")
+                    }
+                } else {
+                    "true".into()
+                };
+                let neg = if matches!(op, InfixOp::NotIn) { "!" } else { "" };
+                return format!("{{ let {name}: {} = {value}; {neg}({test}) }}", ty.render());
+            }
+        }
+
         // Idiomatic Nat / Int membership rewrites:
         // `x \in Nat` -> `x >= 0`, `x \in Nat \ {0}` -> `x >= 1`, `x \in Int` -> `true`!
         if matches!(op, InfixOp::In) {
@@ -8568,6 +8652,52 @@ impl<'a> Emitter<'a> {
         if needs_parens { format!("({s})") } else { s }
     }
 
+    fn inline_print_helper(
+        &mut self,
+        def: &OpDef,
+        args: &[Expr],
+        scope: &Scope,
+        expected: Option<&Ty>,
+    ) -> String {
+        // Substitution protects actual arguments from inner binders, but
+        // a caller local must not capture a module name in the callee.
+        let mut free = HashSet::new();
+        free_idents(&def.body, &mut free);
+        if free
+            .iter()
+            .any(|n| scope.locals.contains_key(n) && !def.params.iter().any(|p| p.name == *n))
+        {
+            return self.unresolved_expr(format!("ambiguous binding in {} for Print", def.name));
+        }
+        // Bound expansion and avoid applying a placeholder to recursive calls.
+        if def.is_recursive || scope.print_depth >= 12 || def.params.iter().any(|p| p.arity != 0) {
+            return self.unresolved_expr(format!("cannot inline {} for Print", def.name));
+        }
+        let bindings =
+            def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
+        let mut inner = scope.clone();
+        inner.print_depth += 1;
+        let body = subst_expr(&def.body, &bindings);
+        format!("({})", self.emit_expr(&body, &inner, expected))
+    }
+
+    // TLC evaluates the logged value before returning the second argument
+    // (TRUE for PrintT). Keep the strict binding inside the original branch.
+    fn emit_print(
+        &mut self,
+        value: &Expr,
+        result: Option<&Expr>,
+        scope: &Scope,
+        expected: Option<&Ty>,
+    ) -> String {
+        let mut inner = scope.clone();
+        inner.in_print = true;
+        let logged = self.emit_expr(value, &inner, None);
+        let ret = result.map_or_else(|| "true".into(), |e| self.emit_expr(e, &inner, expected));
+        let name = fresh_local_name("_printed", scope);
+        format!("{{ let {name} = {logged}; {ret} }}")
+    }
+
     fn emit_apply(
         &mut self,
         callee: &Expr,
@@ -8608,21 +8738,33 @@ impl<'a> Emitter<'a> {
                 let target_callee = Expr::new(ExprKind::Ident(target), callee.span);
                 return self.emit_apply(&target_callee, args, scope, expected);
             }
-            // Inline polymorphic `Print(_, res)` wrapper operators like `PrintVal(id, exp) == Print(<<id, exp>>, TRUE)`!
-            if let Some(&d) = self.defs.get(fname.as_str())
-                && d.params.len() == args.len()
-                && let ExprKind::Apply { callee: pc, args: pargs } = &d.body.kind
-                && pargs.len() == 2
-                && matches!(&pc.kind, ExprKind::Ident(n) if n == "Print")
+            // These ordinary lowerings use placeholders or predicates. They
+            // cannot stand in for an evaluated TLC value or assertion here.
+            if scope.in_print
+                && matches!(
+                    fname.as_str(),
+                    "Assert"
+                        | "TLCSet"
+                        | "TLCGet"
+                        | "JsonSerialize"
+                        | "IsFiniteSet"
+                        | "PrettyPrint"
+                        | "IsStrictlyTotallyOrderedUnder"
+                )
             {
-                let bindings: HashMap<String, Expr> = d
-                    .params
-                    .iter()
-                    .zip(args.iter())
-                    .map(|(p, a)| (p.name.clone(), a.clone()))
-                    .collect();
-                let res = subst_expr(&pargs[1], &bindings);
-                return self.emit_expr(&res, scope, None);
+                return self.unresolved_expr(format!("cannot evaluate {fname} inside Print"));
+            }
+            if (scope.in_print || self.print_wrappers.contains(fname))
+                && !scope.locals.contains_key(fname)
+                && let Some(&def) = self.defs.get(fname.as_str())
+                && def.params.len() == args.len()
+            {
+                if is_action_expr(&def.body, self.env) {
+                    return self.unresolved_expr(format!(
+                        "cannot evaluate action {fname} as a Print expression"
+                    ));
+                }
+                return self.inline_print_helper(def, args, scope, expected);
             }
             // Call synthesized field-passing helper when inside `init` or another field-passing helper.
             if !scope.in_state_method
@@ -8702,10 +8844,10 @@ impl<'a> Emitter<'a> {
                     return "0".into();
                 }
                 "PrintT" if args.len() == 1 => {
-                    return "true".into();
+                    return self.emit_print(&args[0], None, scope, expected);
                 }
                 "Print" if args.len() == 2 => {
-                    return self.emit_expr(&args[1], scope, None);
+                    return self.emit_print(&args[0], Some(&args[1]), scope, expected);
                 }
                 "PrettyPrint" if args.len() == 1 => {
                     return "\"\"".into();
