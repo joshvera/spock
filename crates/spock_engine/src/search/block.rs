@@ -1,6 +1,7 @@
 //! Exact one-worker FIFO. Run complete parents into a block, then
 //! retire the emissions in parent and action order. The ordinary BFS
 //! stays parked until the block search has a complete result.
+mod orbit;
 use crate::{
     code::Compiled,
     hash,
@@ -107,7 +108,9 @@ struct Queue<'a> {
 
 impl<'a> Queue<'a> {
     fn new(budget: &'a Budget, c: &Compiled) -> Result<Self> {
-        let width = c.entry_words();
+        Self::with_width(budget, c, c.entry_words())
+    }
+    fn with_width(budget: &'a Budget, c: &Compiled, width: usize) -> Result<Self> {
         if c.vars < 2 || width > MAX_WIDTH || (width != c.vars && width != 2 * c.vars) {
             return Err(Stop::Resume);
         }
@@ -160,6 +163,10 @@ impl<'a> Queue<'a> {
 
     #[inline]
     fn insert(&mut self, entry: &[u16], hash: u32, parent: u32) -> Result<bool> {
+        Ok(self.find(entry, hash, parent)?.1)
+    }
+
+    fn find(&mut self, entry: &[u16], hash: u32, parent: u32) -> Result<(usize, bool)> {
         let mask = self.slots.len() - 1;
         let mut i = hash as usize & mask;
         loop {
@@ -170,7 +177,7 @@ impl<'a> Queue<'a> {
             if (cell >> 32) as u32 == hash {
                 let index = (cell as u32 - 1) as usize;
                 if self.entry(index)[self.key_at..] == entry[self.key_at..] {
-                    return Ok(false);
+                    return Ok((index, false));
                 }
             }
             i = (i + 1) & mask;
@@ -193,7 +200,7 @@ impl<'a> Queue<'a> {
         if self.len * 5 >= self.slots.len() * 3 {
             self.grow()?;
         }
-        Ok(true)
+        Ok((self.len - 1, true))
     }
 
     #[inline]
@@ -388,6 +395,15 @@ impl Search<'_, '_> {
         }
         if c.vars < 2 || shared.packer.as_ref().is_some_and(|p| p.packed_words * 4 <= c.vars) {
             return Err(Stop::Resume);
+        }
+        if !c.keyed() && c.vars <= MAX_WIDTH / 2 && shared.program.model.symmetry.is_empty() {
+            let r = orbit::attempt(self, req);
+            match r {
+                Err(Stop::Resume) => {
+                    budget.check(0).map_err(|_| Stop::Memory)?;
+                }
+                _ => return r,
+            }
         }
         let mut keys = Keys::default();
         let mut checks = Vm::new(&c.code, c.vars);

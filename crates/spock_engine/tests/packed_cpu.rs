@@ -933,3 +933,140 @@ model m {
     assert_eq!(all.report.distinct, 1201);
     assert!(all.detail.contains("confirmed"), "{}", all.detail);
 }
+
+const HISTORIES: &str = r#"
+type Item = | A | B | C
+struct State {
+    hist: Seq<Item>,
+    used: Set<Item>,
+    count: Map<Item, Int>,
+}
+impl State {
+    action init() -> State {
+        State { hist: [], used: {}, count: {k -> 0 for k: Item} }
+    }
+    action add(self, c: Item) -> State {
+        require self.hist.len() < 8;
+        Self {
+            ..self,
+            hist: self.hist.push(c),
+            used: self.used | {c},
+            count: self.count.update(c, self.count[c] + 1),
+        }
+    }
+    action next(self) -> State {
+        any {
+            any c: Item { self.add(c), self.add(c) },
+            self,
+        }
+    }
+    fn valid(self) -> Bool {
+        all t: Item { self.count[t] <= self.hist.len() }
+    }
+}
+model m { init=State::init; next=State::next; invariants=[State::valid]; }
+"#;
+
+// The first history with three distinct leading items starts with ABC.
+// At length 7, 405 earlier parents have already had all their successors
+// counted, including duplicates and stutters. The next emission discovers
+// the first failing state at length 8. A deadlock on that same parent
+// would leave exactly one fewer distinct and one fewer generated state.
+#[test]
+fn renaming_preserves_the_partial_level_and_concrete_first_failure() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let early = "self.hist[0] == self.hist[1] || self.hist[1] == self.hist[2] || self.hist[0] == self.hist[2]";
+    let ok = compare_auto(&load(HISTORIES));
+    assert!(ok.detail.contains("orbit,"), "{}", ok.detail);
+    assert_eq!(ok.report.outcome, Outcome::Ok);
+    assert_eq!((ok.report.distinct, ok.report.generated, ok.report.depth), (9841, 29522, 9));
+    let bad = HISTORIES
+        .replace("all t: Item", &format!("(self.hist.len() < 8 || {early}) && all t: Item"));
+    let dead = HISTORIES.replace(
+        "        any {",
+        &format!("        require self.hist.len() < 7 || {early};\n        any {{"),
+    );
+    let v = compare_auto(&load(&bad));
+    let d = compare_auto(&load(&dead));
+    for r in [&v, &d] {
+        assert!(r.detail.contains("orbit,") && r.detail.contains("confirmed"), "{}", r.detail);
+    }
+    assert!(matches!(v.report.outcome, Outcome::InvariantViolated { .. }));
+    assert_eq!((v.report.distinct, v.report.generated, v.report.depth), (4496, 10488, 9));
+    assert!(matches!(d.report.outcome, Outcome::Deadlock { .. }));
+    assert_eq!((d.report.distinct, d.report.generated, d.report.depth), (4495, 10487, 9));
+}
+
+#[test]
+fn a_named_constructor_or_an_order_dependent_choice_keeps_concrete_bfs() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    for condition in [
+        "self.hist.len() < 8 || self.hist[0] != C",
+        "self.hist.len() < 8 || self.hist[0] == (choose t in self.used { true })",
+        "self.hist.len() < 8 || self.hist[0] in {A, B}",
+    ] {
+        let src = HISTORIES.replace("all t: Item", &format!("({condition}) && all t: Item"));
+        let run = compare_auto(&load(&src));
+        assert!(!run.detail.contains("orbit,"), "{}", run.detail);
+        assert!(matches!(run.report.outcome, Outcome::InvariantViolated { .. }));
+    }
+}
+
+#[test]
+fn sequence_after_a_record_and_partial_universal_match_the_vm() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let src = HISTORIES
+        .replace("type Item = | A | B | C", "type Item = | A | B | C | D")
+        .replace("self.hist.len() < 8", "self.hist.len() < 6")
+        .replace("struct State {", "struct Pair { x: Int, y: Int }\nstruct State { pair: Pair,")
+        .replace("State { hist: []", "State { pair: Pair {x: 1, y: 2}, hist: []")
+        .replace("all t: Item { self.count[t] <= self.hist.len() }",
+            "self.pair.x < self.pair.y && self.used == self.hist.elements() && all t: Item { self.count[t] == 0 || 6 / self.count[t] >= 1 }");
+    let ok = compare_auto(&load(&src));
+    assert!(ok.detail.contains("orbit,"), "{}", ok.detail);
+    assert_eq!(ok.report.outcome, Outcome::Ok);
+    assert_eq!(ok.report.distinct, 5461);
+    let fault = src.replace("self.count[t] == 0 ||", "self.hist.len() < 6 ||");
+    let run = compare_auto(&load(&fault));
+    assert!(matches!(run.report.outcome, Outcome::Error { .. }));
+    let exists = fault.replace("all t: Item", "exists t: Item");
+    let run = compare_auto(&load(&exists));
+    assert!(!run.detail.contains("orbit,"), "{}", run.detail);
+    assert!(matches!(run.report.outcome, Outcome::Error { .. }));
+}
+
+#[test]
+fn competing_failures_report_the_earlier_parent() {
+    if Backend::default() == Backend::Vm {
+        return;
+    }
+    let model = HISTORIES.replace(
+        "all t: Item",
+        "(self.hist.len() < 8 || self.hist[0] == self.hist[1]) && all t: Item",
+    );
+    for (guard, is_dead) in [
+        ("self.hist[0] != self.hist[1]", true),
+        ("self.hist[0] == self.hist[1] || self.hist[1] != self.hist[2]", false),
+    ] {
+        let src = model.replace(
+            "        any {",
+            &format!("        require self.hist.len() < 7 || {guard};\n        any {{"),
+        );
+        let r = compare_auto(&load(&src));
+        assert!(r.detail.contains("orbit,") && r.detail.contains("confirmed"), "{}", r.detail);
+        assert_eq!(matches!(r.report.outcome, Outcome::Deadlock { .. }), is_dead);
+        assert_eq!(matches!(r.report.outcome, Outcome::InvariantViolated { .. }), !is_dead);
+    }
+    let many = HISTORIES
+        .replace("State { hist: []", "any c: Item { State { hist: [c]")
+        .replace("count: {k -> 0 for k: Item} }", "count: {k -> 0 for k: Item} } }");
+    let run = compare_auto(&load(&many));
+    assert!(!run.detail.contains("orbit,"), "{}", run.detail);
+    assert_eq!(run.report.outcome, Outcome::Ok);
+}

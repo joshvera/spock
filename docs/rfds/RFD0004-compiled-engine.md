@@ -141,6 +141,32 @@ work. Memory exhaustion stops the search. The Linux memory checks reread the
 current process and host usage from open procfs descriptors, with the ordinary
 snapshot as a fallback.
 
+### Counting complete orbits
+
+Some models use a sequence of interchangeable values without declaring a
+symmetry. In auto mode the compiler can check a restricted case by renaming
+the constructors of a single variant with two to four nullary constructors.
+It checks the whole program, including actions, helpers and invariants. A
+literal may only occur in a set listing the whole type. Ordering a value of
+the type or picking one by iteration disqualifies the model. A universal
+check over it may short-circuit only in a position where success implies
+every element was checked, or the whole check was skipped for all renamings.
+
+Unlike a declared symmetry (RFD0007), this changes neither count. The
+initial state must be fixed by every permutation. Each completed level is
+closed under the same permutations. The first concrete parent in an orbit
+reaches every successor orbit reachable from any member, with the same
+multiplicities. Expand it once. Count both discoveries and emissions with
+the appropriate orbit size, the number of permutations divided by the
+number that fix the state. Keep the actual first arrival and its action
+ordinal. For a partial last level, recover the concrete prefixes by tracking
+which permutations of earlier parents were visited and replaying the chosen
+ancestor in source order. Confirm the first failure in the ordinary engine.
+
+If the proof, prefix, representation or recovery fails, discard the
+provisional counts and resume a concrete search. The same memory budget
+applies to the table, renamings and recovery.
+
 ## Motivation
 
 Leo set the direction on 2026-11-28: "we want spock to be stupid fast -- like i'm talking

@@ -172,6 +172,15 @@ impl Request {
     pub(crate) fn block_declined(&mut self) {
         self.detail.push_str(", block declined");
     }
+    pub(crate) fn orbit(&mut self, n: usize, setup: Duration, search: Duration, recover: Duration) {
+        self.detail = format!(
+            "orbit, {n} representatives, transfer+compile {:.2} ms, bfs {:.2} ms, recovery {:.2} ms",
+            setup.as_secs_f64() * 1000.,
+            search.as_secs_f64() * 1000.,
+            recover.as_secs_f64() * 1000.
+        );
+    }
+
     pub(crate) fn confirmed(&mut self) {
         self.detail.push_str(", confirmed path on ordinary CPU");
     }
