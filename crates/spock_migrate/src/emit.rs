@@ -62,6 +62,7 @@ struct Emitter<'a> {
     env: &'a TypeEnv,
     opts: &'a EmitOptions,
     defs: HashMap<&'a str, &'a OpDef>,
+    print_wrappers: HashSet<String>,
     var_set: HashSet<&'a str>,
     spec: SpecStructure,
     inline_subactions: HashSet<String>,
@@ -110,6 +111,7 @@ struct Emitter<'a> {
 #[derive(Clone)]
 struct Scope {
     in_state_method: bool,
+    print_depth: usize,
     in_step_prop: bool,
     /// Local variable renames: TLA+ name -> Spock name.
     locals: HashMap<String, String>,
@@ -135,6 +137,37 @@ struct Scope {
     destructured_fields: HashMap<String, HashMap<String, String>>,
 }
 
+// A wrapper can pass an unevaluated argument through other operators
+// before Print demands it. Track those calls back to their actual arguments.
+fn print_wrappers(module: &TlaModule, env: &TypeEnv) -> HashSet<String> {
+    let mut callers = HashMap::<String, Vec<&str>>::new();
+    for def in module.defs.iter().filter(|d| !d.params.is_empty()) {
+        let mut names = HashSet::new();
+        free_idents(&def.body, &mut names);
+        for name in names {
+            callers.entry(name).or_default().push(&def.name);
+        }
+    }
+    for (name, target) in &env.cfg_overrides {
+        callers.entry(target.clone()).or_default().push(name);
+    }
+    let mut work: Vec<_> = ["Print", "PrintT"]
+        .into_iter()
+        .filter(|n| !module.defs.iter().any(|d| d.name == *n))
+        .collect();
+    let mut wrappers = HashSet::new();
+    while let Some(name) = work.pop() {
+        if let Some(parents) = callers.remove(name) {
+            for parent in parents {
+                if wrappers.insert(parent.to_owned()) {
+                    work.push(parent);
+                }
+            }
+        }
+    }
+    wrappers
+}
+
 impl Scope {
     fn on_suffix(&self, condition: String) -> Self {
         let mut inner = self.clone();
@@ -155,6 +188,7 @@ impl Scope {
     fn new(in_state_method: bool) -> Self {
         Self {
             in_state_method,
+            print_depth: 0,
             in_step_prop: false,
             locals: HashMap::new(),
             reserved_locals: HashSet::new(),
@@ -381,6 +415,7 @@ fn emit_layout(
         cfg,
         env,
         opts,
+        print_wrappers: print_wrappers(module, env),
         defs,
         var_set,
         spec,
@@ -11144,6 +11179,35 @@ impl<'a> Emitter<'a> {
             && !self.env.vars.contains_key(name)
     }
 
+    fn inline_print_helper(
+        &mut self,
+        def: &OpDef,
+        args: &[Expr],
+        scope: &Scope,
+        expected: Option<&Ty>,
+    ) -> String {
+        // Substitution protects actual arguments from inner binders, but
+        // a caller local must not capture a module name in the callee.
+        let mut free = HashSet::new();
+        free_idents(&def.body, &mut free);
+        if free
+            .iter()
+            .any(|n| scope.locals.contains_key(n) && !def.params.iter().any(|p| p.name == *n))
+        {
+            return self.unresolved_expr(format!("ambiguous binding in {} for Print", def.name));
+        }
+        // Bound expansion and avoid applying a placeholder to recursive calls.
+        if def.is_recursive || scope.print_depth >= 12 || def.params.iter().any(|p| p.arity != 0) {
+            return self.unresolved_expr(format!("cannot inline {} for Print", def.name));
+        }
+        let bindings =
+            def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
+        let mut inner = scope.clone();
+        inner.print_depth += 1;
+        let body = subst_expr(&def.body, &bindings);
+        format!("({})", self.emit_expr(&body, &inner, expected))
+    }
+
     fn emit_apply(
         &mut self,
         callee: &Expr,
@@ -11198,21 +11262,16 @@ impl<'a> Emitter<'a> {
                 let value = self.emit_expr(&args[i], scope, expected);
                 return format!("({value})");
             }
-            // Inline polymorphic `Print(_, res)` wrapper operators like `PrintVal(id, exp) == Print(<<id, exp>>, TRUE)`!
-            if let Some(&d) = self.defs.get(fname.as_str())
-                && d.params.len() == args.len()
-                && let ExprKind::Apply { callee: pc, args: pargs } = &d.body.kind
-                && pargs.len() == 2
-                && matches!(&pc.kind, ExprKind::Ident(n) if n == "Print")
+            // Spock functions evaluate their arguments before entering the
+            // body. Substitute a Print wrapper at its original demand site
+            // so an unselected branch cannot force a failing argument.
+            if self.print_wrappers.contains(fname)
+                && !scope.locals.contains_key(fname)
+                && let Some(&def) = self.defs.get(fname.as_str())
+                && def.params.len() == args.len()
+                && !is_action_expr(&def.body, self.env)
             {
-                let bindings: HashMap<String, Expr> = d
-                    .params
-                    .iter()
-                    .zip(args.iter())
-                    .map(|(p, a)| (p.name.clone(), a.clone()))
-                    .collect();
-                let print = subst_expr(&d.body, &bindings);
-                return self.emit_expr(&print, scope, expected);
+                return self.inline_print_helper(def, args, scope, expected);
             }
             // Inline structurally-polymorphic pure operators AND state-reading helpers called
             // inside `Init` (e.g. `ChooseFreeNode` -> `IsFree(n)` in btree)!
@@ -11330,7 +11389,11 @@ impl<'a> Emitter<'a> {
                 {
                     // TLC evaluates the printed value before the return value.
                     // Preserve demanded errors even though Spock omits the output.
+                    let first = self.unsupported_errors.len();
                     let value = self.emit_expr(&args[0], scope, None);
+                    for error in &mut self.unsupported_errors[first..] {
+                        *error = format!("{fname} argument: {error}");
+                    }
                     let result = args.get(1).map_or_else(
                         || "true".to_owned(),
                         |arg| self.emit_expr(arg, scope, expected),
