@@ -1016,8 +1016,7 @@ impl<'a> Emitter<'a> {
         reachable
     }
 
-    /// A record set's field, which decides which records exist. `Nat` is written `0..=10`
-    /// elsewhere; here that would silently drop the records past ten.
+    /// Type-derived field domains also need to reject enumeration of infinite sets.
     fn record_field_set(&self, set: String, domain: &Expr) -> String {
         if self.built_from_nat(domain, &mut HashSet::new()) {
             "/* TODO(migrate): unbounded record field */ _unresolved_tla_expression()".into()
@@ -5951,7 +5950,7 @@ impl<'a> Emitter<'a> {
                 if let Some(ref ov) = self.env.nat_override {
                     self.set_expr_for_type(ov)
                 } else {
-                    "/* TODO(migrate): Nat */ 0..=10".into()
+                    self.unresolved_expr("cannot enumerate Nat without a finite override".into())
                 }
             }
             ExprKind::PrevFuncVal => {
@@ -6098,7 +6097,7 @@ impl<'a> Emitter<'a> {
                         return self.emit_expr(&primed_inner, scope, expected);
                     }
                 }
-                format!("/* TODO: prime {} */ false", self.emit_expr(inner, scope, None))
+                self.unresolved_expr("cannot translate this primed expression".into())
             }
             ExprKind::Prefix(op, rhs) => match op {
                 PrefixOp::Not => {
@@ -6316,16 +6315,15 @@ impl<'a> Emitter<'a> {
                         _ => None,
                     }
                 };
-                let dom_str = domain
-                    .as_deref()
-                    .map(|d| {
-                        if exp_seq_dom.is_some() && matches!(d.kind, ExprKind::FuncSet { .. }) {
-                            self.emit_expr(d, scope, exp_seq_dom.as_ref())
-                        } else {
-                            self.emit_set_value(d, scope)
-                        }
-                    })
-                    .unwrap_or_else(|| "/* TODO: choose domain */ {}".into());
+                let Some(d) = domain.as_deref() else {
+                    return self.unresolved_expr("cannot evaluate unbounded CHOOSE".into());
+                };
+                let dom_str = if exp_seq_dom.is_some() && matches!(d.kind, ExprKind::FuncSet { .. })
+                {
+                    self.emit_expr(d, scope, exp_seq_dom.as_ref())
+                } else {
+                    self.emit_set_value(d, scope)
+                };
                 let p_str = if let Some(ref et) = elem_ty {
                     bind_pat_typed(pat, et, &mut inner)
                 } else {
@@ -8135,24 +8133,32 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        // Idiomatic Nat / Int membership rewrites:
-        // `x \in Nat` -> `x >= 0`, `x \in Nat \ {0}` -> `x >= 1`, `x \in Int` -> `true`!
+        // Membership needs a predicate, not an enumeration. Demand both
+        // operands even when a negative integer fails the first test.
+        if matches!(op, InfixOp::In | InfixOp::NotIn)
+            && let ExprKind::Infix(InfixOp::SetMinus, base, sub) = &rhs.kind
+            && matches!(base.kind, ExprKind::NatSet)
+            && self.env.nat_override.is_none()
+        {
+            let l = self.emit_expr(lhs, scope, Some(&Ty::Int));
+            let r = self.emit_set_value(sub, scope);
+            let value = fresh_local_name("_operand", scope);
+            let excluded = fresh_local_name("_excluded", scope);
+            let neg = if matches!(op, InfixOp::NotIn) { "!" } else { "" };
+            return format!(
+                "{{ let {value}: Int = {l}; let {excluded}: Set<Int> = {r}; {neg}({value} >= 0 && !({value} in {excluded})) }}"
+            );
+        }
         if matches!(op, InfixOp::In) {
             if matches!(rhs.kind, ExprKind::NatSet) {
                 let l = self.emit_expr(lhs, scope, Some(&Ty::Int));
+                if let Some(ty) = &self.env.nat_override {
+                    return format!("({l} in {})", self.set_expr_for_type(ty));
+                }
                 return format!("{l} >= 0");
             }
             if matches!(rhs.kind, ExprKind::IntSet) {
                 return "true".into();
-            }
-            if let ExprKind::Infix(InfixOp::SetMinus, base, sub) = &rhs.kind
-                && matches!(base.kind, ExprKind::NatSet)
-                && let ExprKind::SetLit(xs) = &sub.kind
-                && xs.len() == 1
-                && matches!(xs[0].kind, ExprKind::Int(0))
-            {
-                let l = self.emit_expr(lhs, scope, Some(&Ty::Int));
-                return format!("{l} >= 1");
             }
         }
 
@@ -8409,7 +8415,7 @@ impl<'a> Emitter<'a> {
             if matches!(rhs.kind, ExprKind::IntSet) {
                 return "true".into();
             }
-            if matches!(rhs.kind, ExprKind::NatSet) {
+            if matches!(rhs.kind, ExprKind::NatSet) && self.env.nat_override.is_none() {
                 let l = self.emit_set_value(lhs, scope);
                 return format!("all _x in {l} {{ _x >= 0 }}");
             }
