@@ -5695,7 +5695,7 @@ impl<'a> Emitter<'a> {
             && let Some((ctor, vty)) = self.env.find_sum_variant(&sn, exp_ty)
         {
             let fq = self.env.format_ctor(&sn, &ctor);
-            let def_s = self.emit_default_val(&vty);
+            let def_s = Self::missing_value(&vty);
             return format!("(match {raw} {{ {fq} {{ val }} => val, _ => {def_s} }})");
         } else if let Some(exp_ty) = expected
             && !matches!(exp_ty, Ty::Unknown(_) | Ty::Sum(_) | Ty::Option(_))
@@ -5704,7 +5704,7 @@ impl<'a> Emitter<'a> {
             && let Some((ctor, vty)) = self.env.find_sum_variant(sn, exp_ty)
         {
             let fq = self.env.format_ctor(sn, &ctor);
-            let def_s = self.emit_default_val(&vty);
+            let def_s = Self::missing_value(&vty);
             return format!("(match {raw} {{ Some({fq} {{ val }}) => val, _ => {def_s} }})");
         }
 
@@ -5763,7 +5763,7 @@ impl<'a> Emitter<'a> {
                     inner.render()
                 )
             } else {
-                let def_s = self.emit_default_val(&inner);
+                let def_s = Self::missing_value(&inner);
                 format!("(match {raw} {{ Some(_opt_v) => _opt_v, None => {def_s} }})")
             };
             if let Ty::Sum(sn) = inner.as_ref()
@@ -5799,15 +5799,15 @@ impl<'a> Emitter<'a> {
         }
         // Dead fallback `ELSE m` returning a different `TaggedEnum` than expected
         // (e.g. `EWD998ChanInbox` projecting rich `Message` onto stripped `EWD998ChanMessage`):
-        // emit the expected tagged enum's default variant.
+        // fail if the supposedly unreachable branch actually runs.
         if let Some(Ty::TaggedEnum(exp_te)) = expected
             && matches!(expr.kind, ExprKind::Ident(_) | ExprKind::FuncApply { .. })
             && let Some(Ty::TaggedEnum(got_te)) = self.guess_expr_ty(expr, scope)
             && got_te != *exp_te
         {
-            return self.emit_default_val(&Ty::TaggedEnum(exp_te.clone()));
+            return Self::missing_value(&Ty::TaggedEnum(exp_te.clone()));
         }
-        // Auto-unwrap `Set<Option<T>>` into `Set<T>` via `{ match _ov { Some(_v) => _v, None => def } for _ov in raw }`!
+        // Auto-unwrap `Set<Option<T>>` into `Set<T>` via `{ match _ov { Some(_v) => _v, None => error } for _ov in raw }`!
         if let Some(Ty::Set(exp_elem)) = expected
             && !matches!(exp_elem.as_ref(), Ty::Option(_))
             && !matches!(
@@ -5820,7 +5820,7 @@ impl<'a> Emitter<'a> {
                 || (inner.is_int_like()
                     && (exp_elem.is_int_like() || matches!(exp_elem.as_ref(), Ty::Unknown(_)))))
         {
-            let def_s = self.emit_default_val(exp_elem);
+            let def_s = Self::missing_value(inner);
             return format!(
                 "{{ (match _ov {{ Some(_v) => _v, None => {def_s} }}) for _ov in ({raw}) }}"
             );
@@ -6715,8 +6715,10 @@ impl<'a> Emitter<'a> {
                             inner.render(),
                         );
                     }
-                    let def_s =
-                        ts.get(idx).map(|t| self.emit_default_val(t)).unwrap_or_else(|| "0".into());
+                    let Some(item) = ts.get(idx) else {
+                        return self.unresolved_expr("tuple index out of bounds".into());
+                    };
+                    let def_s = Self::missing_value(item);
                     return format!(
                         "(match {b_raw} {{ Some(_opt_v) => _opt_v.{idx}, None => {def_s} }})"
                     );
@@ -6749,11 +6751,8 @@ impl<'a> Emitter<'a> {
                             _ => {}
                         }
                     }
-                    if !arms.is_empty() {
-                        let def_s = res_ty
-                            .as_ref()
-                            .map(|t| self.emit_default_val(t))
-                            .unwrap_or_else(|| "0".into());
+                    if let Some(ty) = res_ty {
+                        let def_s = Self::missing_value(&ty);
                         arms.push(format!("_ => {def_s}"));
                         return format!("(match {b_raw} {{ {} }})", arms.join(", "));
                     }
@@ -6965,7 +6964,7 @@ impl<'a> Emitter<'a> {
                             let def_s = if fty.is_finite_type(self.env) {
                                 format!("(choose _opt_v: {} {{ false }})", fty.render())
                             } else {
-                                self.emit_default_val(fty)
+                                Self::missing_value(fty)
                             };
                             return format!(
                                 "(match {b} {{ Some(_ov) => _ov.{}, None => {def_s} }})",
@@ -7128,7 +7127,7 @@ impl<'a> Emitter<'a> {
                             && let Some((_, fty)) = st.fields.iter().find(|(k, _)| k == field)
                         {
                             let sp_f = to_snake(field);
-                            let def_s = self.emit_default_val(fty);
+                            let def_s = Self::missing_value(fty);
                             return format!(
                                 "(match {b} {{ {fq} {{ val }} => val.{sp_f}, _ => {def_s} }})"
                             );
@@ -7236,7 +7235,7 @@ impl<'a> Emitter<'a> {
                                 | Ty::Set(_)
                                 | Ty::Str
                         ) {
-                            let default_val = self.emit_default_val(fty);
+                            let default_val = Self::missing_value(fty);
                             let mut arms: Vec<String> = te
                                 .variants
                                 .iter()
@@ -11099,76 +11098,14 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_default_val(&self, ty: &Ty) -> String {
-        match ty {
-            Ty::Bool => "false".into(),
-            Ty::Int | Ty::Nat => "0".into(),
-            Ty::Str => "\"\"".into(),
-            Ty::Option(_) => "None".into(),
-            Ty::Set(_) => "{}".into(),
-            Ty::Seq(_) => "[]".into(),
-            Ty::Map(k, v) => {
-                let dv = self.emit_default_val(v);
-                if k.is_finite_type(self.env) {
-                    format!("{{_dk -> {dv} for _dk: {}}}", k.render())
-                } else {
-                    format!(
-                        "{{ let _ek: Set<{}> = {{}}; {{_dk -> {dv} for _dk in _ek}} }}",
-                        k.render()
-                    )
-                }
-            }
-            Ty::Tuple(ts) => {
-                let parts: Vec<String> = ts.iter().map(|t| self.emit_default_val(t)).collect();
-                format!("({})", parts.join(", "))
-            }
-            Ty::Range { lo, .. } => lo.clone(),
-            Ty::Struct(sn) => {
-                if let Some(sd) = self.env.structs.get(sn) {
-                    let fs: Vec<String> = sd
-                        .fields
-                        .iter()
-                        .map(|(k, ft)| format!("{}: {}", to_snake(k), self.emit_default_val(ft)))
-                        .collect();
-                    format!("{sn} {{ {} }}", fs.join(", "))
-                } else {
-                    "0".into()
-                }
-            }
-            Ty::TaggedEnum(tn) => {
-                if let Some(te) = self.env.tagged_enums.get(tn)
-                    && let Some(v) = te.variants.first()
-                {
-                    let ctor = self.env.format_ctor(tn, &v.ctor_name);
-                    if v.fields.is_empty() {
-                        ctor
-                    } else {
-                        let fs: Vec<String> = v
-                            .fields
-                            .iter()
-                            .map(|(k, ft)| {
-                                format!("{}: {}", to_snake(k), self.emit_default_val(ft))
-                            })
-                            .collect();
-                        format!("{ctor} {{ {} }}", fs.join(", "))
-                    }
-                } else {
-                    "0".into()
-                }
-            }
-            Ty::Sum(sn) => {
-                if let Some(sd) = self.env.sums.get(sn)
-                    && let Some((ctor, vt)) = sd.variants.first()
-                {
-                    let fq = self.env.format_ctor(sn, ctor);
-                    format!("{fq} {{ val: {} }}", self.emit_default_val(vt))
-                } else {
-                    "0".into()
-                }
-            }
-            _ if ty.is_finite_type(self.env) => format!("choose _d: {} {{ false }}", ty.render()),
-            _ => "0".into(),
-        }
+    /// A partial projection has no value on the other variants. Keep the
+    /// failure inside the match arm so guarded reads remain lazy. A typed
+    /// empty domain works even when the result type cannot be enumerated.
+    fn missing_value(ty: &Ty) -> String {
+        format!(
+            "(choose _missing in {{ let _empty: Set<{}> = {{}}; _empty }} {{ false }})",
+            ty.render()
+        )
     }
 
     /// Returns true if `a` and `b` belong to the same Spock value family for set-membership
