@@ -113,6 +113,11 @@ a state excluded by a constraint. A violation reports the offending state and ex
 with code 12. Both `spock check --symbolic` and `spock prove` check the same predicates.
 An explicit `inductive` list must imply these invariants too.
 
+A user-defined `view` still determines which states the explicit checker explores,
+even with `--exact`. States with equal views must agree on each refinement and have
+equivalent future behavior (RFD0007). For example, a constant view can hide a later
+balance violation by merging a changed account with its initial state.
+
 To reuse a predicate, declare an alias such as `type Positive = Int where self > 0;`
 and give each relevant state field the type `Positive`. Here `self` means the value
 of that field. Each use has a separate check. For example, the field `limit: Positive`

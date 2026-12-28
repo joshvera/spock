@@ -54,6 +54,7 @@ fn explicit_inductive_and_constraints_cannot_hide_a_bad_successor() {
         .replace(
             "action init",
             "fn bounded(self) -> Bool { self.x <= self.limit }
+             fn bounded_step(self, next: State) -> Bool { next.x <= next.limit }
              fn nonnegative(self) -> Bool { self.x >= 0 }
              action init",
         )
@@ -65,12 +66,10 @@ fn explicit_inductive_and_constraints_cannot_hide_a_bad_successor() {
 
     let source =
         source.replace("inductive = [State::nonnegative]", "constraints = [State::bounded]");
-    let p = spock_types::load("counter.spock", &source, None).unwrap();
-    let outcome = check_on(&p, &Options::exact(), Backend::Vm).outcome;
-    assert!(
-        matches!(&outcome, Outcome::InvariantViolated {name, ..} if name == "where State"),
-        "{outcome:?}"
-    );
+    violation(&source, "where State", 2);
+    let step = source
+        .replace("constraints = [State::bounded]", "step_constraints = [State::bounded_step]");
+    violation(&step, "where State", 2);
 }
 
 #[test]
