@@ -7,43 +7,32 @@
 
 ## Summary
 
-Extend spock along two connected steps beyond finite explicit-state checking, without
-building a proof assistant:
+Spock checks refinements and contracts in the explicit engine and uses
+the same typed program for symbolic search and induction.
 
-1. **Refinement conditions on types and contracts on functions:** `where` predicates on
-   types and struct fields, plus `requires` and `ensures` on pure functions. The existing
-   explicit-state engine checks them on every reachable state and call, catching mistakes
-   at the place they happen.
-2. **Automatic SMT-backed verification (`spock check --symbolic` and `spock prove`):**
-   translate `spock_ir` to typed SMT-LIB2 and check it with Z3 (or cvc5).
-   - `spock check --symbolic --depth k` checks bounded runs over huge or unbounded data
-     (Apalache's niche).
-   - `spock prove` proves inductive invariants, function contracts, and safety refinement
-     for **every size** — arbitrary unbound atom types and open integer constants (TLAPS's
-     common case) — with zero proof scripts. When an obligation fails, spock prints a
-     concrete two-state counterexample to induction (CTI) in spock syntax.
-3. **Lean 4 export (`spock export --lean`):** anything that needs a hand-written proof
-   (strong mathematical induction, cardinality/pigeonhole arguments, complex liveness) is
-   exported as a Lean 4 file rather than rebuilding a tactic language inside spock.
+1. Type aliases, structs and fields accept `where` predicates. Functions
+   and actions can state preconditions with `requires` and postconditions
+   with `ensures`. Explicit search checks these on actual calls and states.
+2. `spock check --symbolic --depth k` checks bounded runs over large or
+   unbounded domains. `spock prove` checks inductive invariants, function
+   postconditions and safety refinement. A failed step can produce a
+   counterexample to induction. A failed function proof can show the
+   parameter values that contradict its guarantee.
+3. Lean 4 export remains a proposal. The existing Lean development does
+   not establish correctness of the new implementation.
 
-Implementation status: step 2 is implemented: `spock prove`, `spock check --symbolic`,
-abstract types and constants in proof models, `inductive = [..]`, CTIs, vacuity checks and
-CTI triage. Step 1 supports `where` on the model state, structs stored directly
-in it, their fields and direct aliases of field types.
-General type refinements, function contracts, a dedicated contract outcome and step 3
-remain proposals. Suite selection, `expect` grading, exit codes and proof
-progress follow [RFD0021](RFD0021-unified-suites-and-proof-progress.md), and `Nat` follows
-[RFD0018](RFD0018-natural-numbers.md); both are on main and unreleased.
+Suite selection, `expect` grading, exit codes and proof progress follow
+[RFD0021](RFD0021-unified-suites-and-proof-progress.md). The rules for
+`Nat` follow [RFD0018](RFD0018-natural-numbers.md).
 
 ## Motivation
 
 Finite explicit-state checking finds most protocol bugs in milliseconds, and spock checks
-millions of states in seconds. Three gaps remain compared with the full TLA+ ecosystem:
+millions of states in seconds. Three problems motivated this design.
 
 1. **Wrong helpers and bad data hide until an invariant happens to notice.** A helper that
    computes a wrong quorum or looks up a missing key often silently checks a slightly
-   different protocol. Today only integer ranges (`0..=N`) are checked on types; richer
-   type conditions and function contracts have no syntax or runtime check.
+   different protocol. A predicate on the value or on the call can expose the error at its source.
 2. **Bugs that only appear past the model's bounds.** A quorum formula `(n + 1) / 2` passes
    every odd-sized model (`N = 3`, `N = 5`) and breaks at `N = 4`. A race may need 3
    clients when the model checked 2, or an unbounded ballot/epoch counter. Checking a
@@ -133,49 +122,73 @@ the checker creates two invariants, `where State.debit (Account)` and
 on the balance field itself gives the name `where State.debit (Account.balance)`
 for the first account.
 
-Refined structs must be non-generic. The front end rejects constants, containers
-and deeper nesting that would put another occurrence outside these checks.
-A refined alias must be the direct type of a field of the state or of a struct
-stored directly in it. Uses such as `Seq<Positive>`, alias chains, generic
-parameters and constants are rejected. These predicates apply to model states.
-There are no checks on intermediate helper values.
-The word `where` remains available as an identifier outside these clauses.
+Predicates follow alias chains, record fields, tuples, sets, sequences, map
+keys and values, and the payloads of the selected variant. For example,
+`Seq<Option<Positive>>` checks every `Some` value and skips `None`. Write a
+refined alias for a variant payload. A concrete constant must satisfy its
+type when initialized, even if no state reads it. An abstract constant ranges
+over values satisfying its predicates. The prover checks the satisfiability
+of the resulting assumptions by default.
 
-#### Proposed extensions
+A refined alias used in a concrete signature supplies a precondition on
+each parameter and a postcondition on the result. These checks precede the
+explicit clauses at the same boundary. Refined generic declarations and
+refined aliases in local annotations or higher-order signatures have no
+implicit checks and are rejected. Generic functions can declare explicit
+contracts on their instantiated parameters.
 
-The rest of this section proposes general type refinements and contracts on functions.
+#### Function and action contracts
 
 ```rust
-const N: Int;
-
-type Node = 0..N;
-type NonEmpty = Set<Node> where self.len() > 0;
-
-fn quorum_size(n: Int) -> Int
-    requires n >= 1
-    ensures result * 2 > n
+fn debit(balance: Int, amount: Int) -> Int
+    requires amount >= 0
+    requires amount <= balance
+    ensures result == balance - amount
+    ensures result >= 0
 {
-    n / 2 + 1
+    balance - amount
 }
 
-struct State {
-    balance: Int where balance >= 0,
-    ...
+struct State { balance: Int where balance >= 0 }
+impl State {
+    action init() -> State { State { balance: 2 } }
+    action pay(self, amount: Int) -> State
+        requires amount > 0
+        ensures result.balance < self.balance
+    {
+        require self.balance >= amount;
+        State { balance: debit(self.balance, amount) }
+    }
+    action next(self) -> State { self.pay(1) }
+}
+model account {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
 }
 ```
 
-Note the distinction between `require` and `requires`:
+`pay(0)` violates the precondition on entry. When the balance is zero,
+`pay(1)` passes the precondition and the `require` guard disables the step.
+No postcondition runs on a disabled step. In a nondeterministic action each
+yield has its own postcondition check, including calls nested in other
+actions. `result` is scoped to the postcondition. `self` and the other
+parameters still denote the original inputs.
 
-- `require cond;` inside an `action` is a **step guard**. When it is false, that step is
-  simply not enabled.
-- `requires cond` on a `fn` is a **contract**. Calling the function with arguments where
-  `cond` is false is a **bug** — `spock check` stops with a violation (actual exit 12)
-  showing the trace, call, and arguments, and `spock prove` proves it never happens for
-  any reachable state.
+`spock check` reports the shortest failing prefix, clause location, arguments
+and, for a postcondition, the returned value. The raw exit code is 12.
+`expect = contract;` accepts any contract violation and
+`expect = contract(State::pay);` selects one owner. A runtime error while
+evaluating the predicate is still an evaluation error. The GPU path delegates
+models with contracts to the CPU so the diagnostic survives.
 
-During `spock check`, type `where` predicates run alongside range checks on every constant,
-initial state, and successor state, and `requires`/`ensures` run at function entry and
-exit. No solver is needed for this step.
+`spock check --symbolic` checks calls on the bounded paths it explores.
+`spock prove` also checks each function with postconditions on its
+typed input domain, even when the model makes no calls to it. By default it checks that some
+input satisfies the preconditions. An impossible domain produces a vacuity
+failure. A counterexample to induction alone cannot establish that an
+expected failure is reachable. Existing SMT limits on recursion and random
+actions still apply.
 
 ### 2. Proving safety for every size (`spock prove`)
 
@@ -262,34 +275,22 @@ obligations.
 
 ### Language and IR changes (coordinated with front-end session)
 
-Identifier compatibility across all 125 existing `specs/*.spock`: `where`, `requires`, and
-`ensures` have zero hits (`requires` and `ensures` are also contextual between `-> Ret` and
-`{`); `result` appears as a field in `specs/binary_search.spock` so it stays a scoped
-local inside `ensures` rather than a keyword; `inductive` appears as a model name in
-`specs/consensus.spock` so it stays a model setting name rather than a keyword.
+The parser recognizes `where`, `requires` and `ensures` in declaration
+positions. They remain ordinary identifiers elsewhere.
 
-1. **Type refinements (`where`):**
-   - Mirroring `Type::Range`, add `Type::Refined { base: Ty, check: FnId }` (where `check`
-     is `fn(self: base) -> Bool`) to `spock_ir::Type`. This unifies `type Pos = Int where
-     self > 0;`, `Map<K, Pos>`, `Option<Pos>`, `Seq<Pos>`, and field-level `balance: Int
-     where balance >= 0` into one mechanism, unwrapping to `base` for operators just like
-     `Type::Range` unwraps to `Int`. Cross-field struct refinements (`struct Range { lo:
-     Int, hi: Int } where self.lo <= self.hi`) can attach `Option<FnId>` on
-     `TypeDefKind::Struct`.
-   - Checked in `spock_engine::types::TypeChecks` right after range checks, on constants,
-     initial states, and changed fields of successor states.
-   - In `spock_smt`, conjoined into the type-validity predicate `TypeOK_T(x)`.
-2. **Function contracts (`requires`, `ensures`):**
-   - Lowered in `spock_types` to `requires: Vec<Expr>`, `ensures: Vec<Expr>`, and
-     `ensures_result: Option<LocalId>` (binding `result: Ret` in `Function.locals`) on
-     `spock_ir::Function`, keeping `Program::validate` exact.
-   - Checked in `spock_engine`: compiled as checks at function entry and exit; a failure
-     returns `Outcome::ContractViolated` (exit 12) naming the function, clause span, and
-     argument/return values (`expect = contract[(fn)];` in a model's `expect`, graded by the
-     suite commands of RFD0021).
-   - In `spock_smt`: for every function `f(x)` with contracts, emit a contract obligation
-     `assumptions /\ TypeOK(x) /\ requires(x) => ensures(x, body(x))`, and at every call
-     site emit `call_guard => requires(arg)`.
+1. **Type refinements.** Lower each predicate to a named function. Project it
+   through the containing type at every stored occurrence. State predicates
+   become invariants, concrete constant predicates become initializer
+   postconditions and abstract constant predicates become model assumptions.
+   The base value representation stays unchanged.
+2. **Function and action contracts.** A strict let at entry or return
+   evaluates `Builtin::Contract`. Its owner distinguishes a function ID
+   from an action ID. The arguments are the predicate, the original parameter
+   locals in order, and the bound result for a postcondition. The validator
+   checks ownership, arity, Boolean types and the argument bindings. Native
+   and VM execution share a failure instruction, and only its failing path
+   materializes values for the diagnostic. The SMT encoder carries the clause
+   and source span through the evaluation guards of each call.
 3. **Unbounded models and `inductive`:**
    - Today `spock_types` requires every `type T;` and `const C: Ty;` to be bound in a
      `model`. For proof/symbolic models, allow leaving `type T;` or `const C: Ty;` unbound
@@ -443,8 +444,10 @@ and oracles; it is not permission to call unknown/unchecked or empty proof scope
 1. **Dynamic contracts (Slice 1):**
    - Unit tests in `spock_engine` (1 & 4 workers) for `where` on types/fields/collections
      and `requires`/`ensures` on helpers, recursive calls, and actions.
-   - Verify 0% performance regression on `bench/` for specs without contracts, and 179/179
-     oracle parity unchanged.
+   - Compare unannotated models in `specs/pairs.json` with the previous
+     binary. Record bounded runs separately from exhaustive checks.
+   - Exercise Cartesian products, nested calls, short-circuiting and
+     disabled actions in both execution and proof tests.
 2. **Bounded symbolic checking (Slice 2 — built-in 179-model oracle):**
    - Run `spock check --symbolic` against all 179 models in `specs/pairs.json`:
      - Every safety violation with shortest counterexample depth `d` must be `unsat` at
@@ -471,9 +474,9 @@ and oracles; it is not permission to call unknown/unchecked or empty proof scope
 
 ### Rollout
 
-1. **Slice 1 (Step 2 — Dynamic refinements & contracts):**
-   `where` on types/fields and `requires`/`ensures` on functions, checked dynamically by
-   `spock_engine`. Zero external solver dependency.
+1. **Slice 1.** The explicit engine checks `where` on types and fields,
+   and `requires` and `ensures` on functions and actions without an external
+   solver. The same clauses feed bounded checks and induction.
 2. **Slice 2 (SMT core + Bounded symbolic checking):**
    `crates/spock_smt` with Z3 SMT-LIB2 backend; `spock check --symbolic --depth k`
    validated against all 179 models in `specs/`; fixed-model `spock prove`.
@@ -520,26 +523,12 @@ and oracles; it is not permission to call unknown/unchecked or empty proof scope
 
 ## Unresolved questions
 
-### Before acceptance (for Leo and the front-end session)
-
-1. **Binder syntax for `where`:**
-   - (a) `self` inside type refinements (`type Pos = Int where self > 0;`) and the field
-     name on struct fields (`balance: Int where balance >= 0`);
-   - (b) closure syntax everywhere (`type Pos = Int where |x| x > 0;`).
-   Recommendation: (a), matching `self` in `impl` methods and keeping field constraints
-   concise.
-2. **Contract violation outcome in `spock check`:**
-   - (a) report as `Outcome::InvariantViolated` (exit 12), naming the function and
-     `requires`/`ensures`;
-   - (b) add a dedicated `Outcome::ContractViolated` (still exit 12) so reports can print
-     the call's arguments alongside the state trace.
-   Recommendation: (b) — knowing *which arguments* violated `requires` is half the debug.
-3. **`inductive` placement:**
+1. **`inductive` placement:**
    - (a) a model setting `inductive = [State::inv1, State::inv2];` alongside `invariants`;
    - (b) an annotation on invariant functions themselves.
    Recommendation: (a) — the same spec can have different models with different inductive
    invariants, and `..base` model inheritance works automatically.
-4. **Pre-flight finite check before `spock prove`:**
+2. **Pre-flight finite check before `spock prove`:**
    Should `spock prove` on a concrete model run `spock_engine` first to reject non-invariants
    fast, or go straight to SMT unless `--preflight` is passed? Recommendation: on concrete
    models, go straight to SMT (each VC is milliseconds and `spock check` is already one

@@ -1192,6 +1192,10 @@ impl<'a> TlaEmitter<'a> {
     ) -> String {
         let a: Vec<String> = args.iter().map(|e| self.emit_expr(e, locals, bindings)).collect();
         match b {
+            Builtin::Contract { .. } => {
+                self.warn("contract", "The target cannot enforce Spock function or action contracts. The exported predicate alone does not check the contract.".to_owned());
+                a[0].clone()
+            }
             Builtin::Len => match self.program.ty(args[0].ty) {
                 Type::Seq(_) => {
                     self.need_sequences = true;

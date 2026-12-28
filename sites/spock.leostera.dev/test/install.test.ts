@@ -29,7 +29,7 @@ for (const scenario of cases) {
       const downloads = join(root, 'releases');
       const release = join(downloads, scenario.release);
       const archive = `spock-${target}.tar.gz`;
-      const payload = '#!/bin/sh\nprintf "spock fixture\\n"\n';
+      const payload = '#!/bin/sh\nprintf "spock 0.13.0\\n"\n';
       mkdirSync(release, { recursive: true });
       writeFileSync(join(root, 'spock'), payload);
       const packed = Bun.spawnSync(['tar', '-czf', join(release, archive), '-C', root, 'spock']);
@@ -54,9 +54,82 @@ for (const scenario of cases) {
       });
       expect(result.stderr.toString()).toBe('');
       expect(result.exitCode).toBe(0);
-      expect(result.stdout.toString()).toContain(`Installed spock fixture to ${join(dir, 'spock')}`);
+      expect(result.stdout.toString()).toContain(`Installed spock 0.13.0 to ${join(dir, 'spock')}`);
       expect(result.stdout.toString().includes(`Add ${dir} to your PATH`)).toBe(scenario.hint);
       expect(readFileSync(join(dir, 'spock'), 'utf8')).toBe(payload);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+// Use the same release tag for both targets. A CUDA request must never pick up
+// the portable archive, even when only the latter was published.
+const cudaCases = [
+  { name: 'x64', os: 'Linux', arch: 'x86_64', target: 'x86_64-unknown-linux-gnu' },
+  { name: 'arm64', os: 'Linux', arch: 'aarch64', target: 'aarch64-unknown-linux-gnu' },
+  { name: 'arm64 alias', os: 'Linux', arch: 'arm64', target: 'aarch64-unknown-linux-gnu' },
+  { name: 'another spock takes precedence on PATH', path: 'other' },
+  { name: 'a symlink to the installed binary on PATH', path: 'alias' },
+  { name: 'unsupported OS', os: 'Darwin', arch: 'arm64', error: 'requires Linux' },
+  { name: 'invalid option', cuda: 'yes', error: 'must be 0 or 1' },
+  { name: 'missing GNU archive', omit: true, error: 'x86_64-unknown-linux-gnu' },
+  { name: 'bad digest', corrupt: true, error: 'SHA-256' },
+  { name: 'missing glibc loader', payload: 'exit 127', error: 'cannot run' },
+  { name: 'wrong version', payload: 'echo spock 0.20.0', error: 'expected v0.22.0' },
+];
+
+for (const scenario of cudaCases) {
+  test.skipIf(process.platform === 'win32')(`CUDA installer: ${scenario.name}`, () => {
+    const root = mkdtempSync(join(tmpdir(), 'spock-cuda-installer-'));
+    try {
+      const downloads = join(root, 'releases');
+      const release = join(downloads, 'download/v0.22.0');
+      mkdirSync(release, { recursive: true });
+      writeFileSync(join(root, 'uname'), `#!/bin/sh
+case "$1" in
+  -s) echo ${scenario.os ?? 'Linux'} ;;
+  -m) echo ${scenario.arch ?? 'x86_64'} ;;
+esac
+`, { mode: 0o755 });
+
+      const dir = join(root, 'chosen bin');
+      mkdirSync(dir);
+      const installed = join(dir, 'spock');
+      writeFileSync(installed, 'previous');
+      const first = join(root, 'other');
+      mkdirSync(first);
+      const selected = join(first, 'spock');
+      if (scenario.path === 'other') writeFileSync(selected, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      if (scenario.path === 'alias') symlinkSync(installed, selected);
+      const payload = `#!/bin/sh\n${scenario.payload ?? 'echo spock 0.22.0'}\n`;
+      writeFileSync(join(root, 'spock'), payload);
+      const target = scenario.omit ? 'x86_64-unknown-linux-musl' : scenario.target ?? 'x86_64-unknown-linux-gnu';
+      const archive = `spock-${target}.tar.gz`;
+      expect(Bun.spawnSync(['tar', '-czf', join(release, archive), '-C', root, 'spock']).exitCode).toBe(0);
+      const hash = createHash('sha256').update(readFileSync(join(release, archive))).digest('hex');
+      writeFileSync(join(release, 'SHA256SUMS.txt'), `${scenario.corrupt ? '0'.repeat(64) : hash}  ${archive}\n`);
+
+      const result = Bun.spawnSync(['/bin/sh', installer, '0.22.0', dir], {
+        env: {
+          HOME: root, TMPDIR: root, PATH: `${first}:${dir}:${root}:/usr/bin:/bin`,
+          SPOCK_CUDA: scenario.cuda ?? '1', SPOCK_DOWNLOAD_URL: pathToFileURL(downloads).href,
+        },
+      });
+      if (scenario.error) {
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stderr.toString()).toContain(scenario.error);
+        expect(readFileSync(installed, 'utf8')).toBe('previous');
+      } else {
+        expect(result.exitCode).toBe(0);
+        expect(readFileSync(installed, 'utf8')).toBe(payload);
+        if (scenario.path === 'other') {
+          expect(result.stderr.toString()).toContain(`PATH selects ${selected}`);
+          expect(result.stderr.toString()).toContain(`"${installed}" with --gpu`);
+        } else {
+          expect(result.stderr.toString()).toBe('');
+        }
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import platform
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -21,13 +22,18 @@ import zipfile
 REPO = "leostera/spock"
 GITHUB = f"https://api.github.com/repos/{REPO}"
 # This is the expected release matrix, not a list inferred from the assets we receive.
-TARGETS = {
+NPM_TARGETS = {
     "aarch64-apple-darwin": "darwin-arm64",
     "x86_64-apple-darwin": "darwin-x64",
     "aarch64-unknown-linux-musl": "linux-arm64",
     "x86_64-unknown-linux-musl": "linux-x64",
     "x86_64-pc-windows-msvc": "win32-x64",
 }
+GNU_TARGETS = {
+    "aarch64-unknown-linux-gnu": "linux-arm64",
+    "x86_64-unknown-linux-gnu": "linux-x64",
+}
+TARGETS = NPM_TARGETS | GNU_TARGETS
 ARCHIVES = {f"spock-{t}.{'zip' if 'windows' in t else 'tar.gz'}" for t in TARGETS}
 SUMS = "SHA256SUMS.txt"
 NPM = ("spock-cli", "vitest-spock", "tear-spock")
@@ -92,7 +98,7 @@ def verify_native(release_tag, work):
             "expected published non-prerelease")
     assets = {a["name"]: a for a in release["assets"]}
     require(set(assets) == ARCHIVES | {SUMS} and len(release["assets"]) == len(assets),
-            "release asset names do not match the five-target matrix plus SHA256SUMS.txt")
+            "release asset names do not match the seven-target matrix plus SHA256SUMS.txt")
     for name, asset in sorted(assets.items()):
         dest = work / name
         url = f"https://github.com/{REPO}/releases/download/{release_tag}/{name}"
@@ -108,9 +114,13 @@ def verify_native(release_tag, work):
         digest, name = m.groups()
         require(name not in sums, f"duplicate SHA256SUMS entry: {name}")
         sums[name] = digest
-    require(set(sums) == ARCHIVES, "checksum names do not match the five-target matrix")
+    require(set(sums) == ARCHIVES, "checksum names do not match the seven-target matrix")
     for name, digest in sorted(sums.items()):
         require(sha256(work / name) == digest, f"checksum mismatch: {name}")
+    for target, platform_name in GNU_TARGETS.items():
+        binary = native_binary(target, work)
+        check_architecture(binary, platform_name)
+        check_glibc(binary, platform_name)
     print("Native archive SHA-256 verified: " + ", ".join(TARGETS), flush=True)
 
 
@@ -188,14 +198,32 @@ def check_architecture(binary, platform_name):
     require(matches, f"wrong executable architecture: {platform_name}")
 
 
+def check_glibc(binary, platform_name):
+    # These two archives have no npm counterpart. Check the ELF64 PT_INTERP
+    # entry so a static binary for the same CPU cannot pass as a CUDA build.
+    loader = {"linux-arm64": b"/lib/ld-linux-aarch64.so.1\0",
+              "linux-x64": b"/lib64/ld-linux-x86-64.so.2\0"}[platform_name]
+    require(len(binary) >= 64, "missing ELF header")
+    offset = struct.unpack_from("<Q", binary, 32)[0]
+    size, count = struct.unpack_from("<HH", binary, 54)
+    require(size == 56 and offset + count * size <= len(binary), "invalid ELF program headers")
+    interpreters = []
+    for i in range(count):
+        kind, _, start, _, _, length, _, _ = struct.unpack_from("<II6Q", binary, offset + i * size)
+        if kind == 3:  # PT_INTERP
+            interpreters.append(binary[start:start + length])
+    require(interpreters == [loader], f"wrong glibc loader: {platform_name}")
+    require(b"libcuda.so.1" in binary, f"missing CUDA driver support: {platform_name}")
+
+
 def verified_host_binary(cli_tarball, work):
     host = None
     names = {p: f"package/vendor/{p}/" + ("spock.exe" if p == "win32-x64" else "spock")
-             for p in TARGETS.values()}
+             for p in NPM_TARGETS.values()}
     with tarfile.open(fileobj=io.BytesIO(cli_tarball), mode="r:gz") as package:
         paths = [m.name for m in package.getmembers() if m.name.startswith("package/vendor/") and not m.isdir()]
         require(sorted(paths) == sorted(names.values()), "unexpected or missing npm vendor binaries")
-        for target, platform_name in TARGETS.items():
+        for target, platform_name in NPM_TARGETS.items():
             binary = native_binary(target, work)
             check_architecture(binary, platform_name)
             vendor = package.getmember(names[platform_name])
@@ -204,7 +232,7 @@ def verified_host_binary(cli_tarball, work):
             if platform_name == "darwin-arm64":
                 host = binary
     require(host is not None, "macOS ARM64 binary missing")
-    print("All five native binaries match their npm payload and architecture", flush=True)
+    print("All five bundled binaries match their npm payload and architecture", flush=True)
     return host
 
 

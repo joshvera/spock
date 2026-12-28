@@ -1,0 +1,153 @@
+//! A finite source of values is not necessarily an invariant of a state field.
+
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, migrate_str};
+
+fn run(tla: &str, extra: &str, expected_states: u64, fails: bool) {
+    for optimize in [false, true] {
+        let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{extra}");
+        let result =
+            migrate_str(tla, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                .expect("migrate");
+        assert!(
+            result.typecheck_errors.is_empty(),
+            "{:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        let program = spock_types::load("numeric_payloads.spock", &result.code, None).unwrap();
+        let report = check(&program, &Options::exact());
+        if fails {
+            assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }), "{report:?}");
+        } else {
+            assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+            assert_eq!(report.distinct, expected_states, "{}", result.code);
+        }
+        assert!(report.unchecked.is_empty());
+    }
+}
+
+#[test]
+fn a_set_of_pairs_can_grow_beyond_its_initial_range() {
+    // AsksApart and AsksInsideOk both add pairs outside the initial product.
+    run(
+        r#"
+---- MODULE NumericPairs ----
+EXTENDS Naturals
+VARIABLES n, v
+Some == {{<<i, j>>} : i \in 0..1, j \in 0..1}
+Init == n = 0 /\ v \in Some
+Next == n = 0 /\ n' = n + 1 /\ v' = v \cup {<<n + 2, 3>>}
+====
+"#,
+        "",
+        8,
+        false,
+    );
+}
+
+#[test]
+fn a_range_alias_in_a_product_does_not_restrict_other_choices() {
+    // LazySets has an initial sentinel and a later element outside S \X S.
+    run(
+        r#"
+---- MODULE PairAlias ----
+EXTENDS Naturals
+VARIABLES c, e
+S == 1..2
+Init == e = {} /\ c = <<0, 0>>
+Next == e = {} /\ \E p \in S \X S : c' = p /\ e' = {p, <<9, 9>>}
+====
+"#,
+        "",
+        5,
+        false,
+    );
+}
+
+#[test]
+fn a_quantifier_does_not_limit_every_sequence_element() {
+    // LettersSelf can append a literal or a bound variable.
+    run(
+        r#"
+---- MODULE SeqChoice ----
+EXTENDS Naturals, Sequences
+VARIABLE q
+Init == q = <<>>
+Next == Len(q) < 2 /\ \E x \in 98..99 :
+    q' = Append(q, IF Len(q) = 0 THEN 3 ELSE x)
+====
+"#,
+        "",
+        4,
+        false,
+    );
+}
+
+#[test]
+fn a_typeok_bound_is_only_an_obligation_when_selected() {
+    let tla = r#"
+---- MODULE TypeBound ----
+EXTENDS Naturals
+VARIABLE x
+TypeOK == x \in 0..1
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+====
+"#;
+    run(tla, "", 3, false);
+    run(tla, "INVARIANT TypeOK\n", 0, true);
+}
+
+#[test]
+fn map_values_can_leave_the_index_domain() {
+    // Arr, Arm and LongFunction initialize each entry from its own index.
+    run(
+        r#"
+---- MODULE IndexedValues ----
+EXTENDS Naturals
+VARIABLES n, f
+Init == n = 0 /\ f = [i \in 1..2 |-> i]
+Next == n = 0 /\ n' = 1 /\ f' = [i \in 1..2 |-> f[i] + 1]
+====
+"#,
+        "",
+        2,
+        false,
+    );
+}
+
+#[test]
+fn a_record_literal_can_mix_an_index_and_a_larger_value() {
+    // The pretty-print fixture includes {i, i + 1, i + 2} in a record.
+    run(
+        r#"
+---- MODULE RecordValues ----
+EXTENDS Naturals
+VARIABLE f
+Init == f = [i \in 1..2 |-> [numbers |-> {i, i + 1}]]
+Next == f' = f
+====
+"#,
+        "",
+        1,
+        false,
+    );
+}
+
+#[test]
+fn an_unconfigured_type_predicate_does_not_fix_the_map_domain() {
+    // TLC coverage/M constructs active with keys outside the Nodes range.
+    let tla = r#"
+---- MODULE PartialKeys ----
+EXTENDS Naturals
+VARIABLE active
+Nodes == 0..2
+TypeOK == active \in [Nodes -> BOOLEAN]
+Init == active \in [{23, 42, 56} -> BOOLEAN]
+Next == active' \in [{23, 42, 56} -> BOOLEAN]
+====
+"#;
+    run(tla, "", 8, false);
+    run(tla, "INVARIANT TypeOK\n", 0, true);
+}

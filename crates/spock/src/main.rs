@@ -316,6 +316,7 @@ fn check(args: CheckArgs) -> ExitCode {
     } else {
         suite::run::Engine::Explicit {
             gpu: defaults.gpu(args.gpu, args.no_gpu, args.symbolic),
+            prefer_cpu_for_tiny: !args.gpu,
             max_distinct: args.max_distinct.or(defaults.max_distinct),
             max_memory_bytes,
             max_duration: args.max_seconds.map(std::time::Duration::from_secs),

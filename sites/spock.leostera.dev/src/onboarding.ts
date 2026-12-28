@@ -51,6 +51,19 @@ checked against its release's SHA-256 and goes to \`~/.local/bin\`; running it a
 curl -fsSL https://spock.leostera.dev/install.sh | sh
 \`\`\`
 
+For an NVIDIA GPU on Linux x64 or arm64, choose the glibc build when the
+release lists a \`linux-gnu.tar.gz\` archive. You need the NVIDIA driver and
+\`clang++\` with NVPTX support. The default Linux installer and npm package
+use static musl builds for CPU checks.
+
+\`\`\`sh
+curl -fsSL https://spock.leostera.dev/install.sh | SPOCK_CUDA=1 sh
+"$HOME/.local/bin/spock" check spec/protocol.spock --gpu --no-cache
+\`\`\`
+
+Look for \`checked on CUDA GPU\`. Spock reports when it falls back to the CPU.
+For a release without GNU archives, install with Cargo on a glibc host.
+
 If spock came from Cargo or npm, upgrade it the same way, so an old copy doesn't stay first on
 the PATH (npm's package bundles all five platform binaries, with no postinstall):
 
@@ -230,7 +243,7 @@ console.info({ action: "cancel", args: [], state: { free: stock.free, held: stoc
 
 5. Check the captured trace against the model:
 
-- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.20", features = ["tracing"] }\`
+- **Rust (\`cargo test\`):** add \`spock_trace = { version = "0.21", features = ["tracing"] }\`
   under \`[dev-dependencies]\` (zero production dependency). Hook existing \`tracing\` / \`log\`
   events, OTLP/JSON spans, or JSON logs and enforce coverage with
   \`Coverage::new().require_all_actions().require_all_fields()\`.

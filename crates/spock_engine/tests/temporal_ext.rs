@@ -886,6 +886,115 @@ fn exists_var_state_labels_share_one_tuple_per_letter() {
 }
 
 #[test]
+fn exists_var_sparse_step_targets_preserve_tuple_indices() {
+    let src = r#"
+        struct State { bit: Int }
+        impl State {
+            action init() -> State { Self { bit: 0 } }
+            action next(self) -> State { Self { bit: 1 - self.bit } }
+        }
+        fn tracks() -> Temporal {
+            exists_var h in 0..67 {
+                always(fn(s: State) { h == 65 + s.bit }) &&
+                always(fn(s: State, t: State) { after(h) == 131 - h }) &&
+                eventually(fn(s: State) { h == 66 })
+            }
+        }
+        model fair {
+            init = State::init;
+            next = State::next;
+            fairness = [weakly_fair(State::next)];
+            properties = [tracks];
+        }
+        model unfair { ..fair; fairness = []; }
+    "#;
+    assert_eq!(run_both_backends(src, "fair").outcome, Outcome::Ok);
+    match run_both_backends(src, "unfair").outcome {
+        Outcome::TemporalViolated { trace, ending: Ending::Stutters, .. } => {
+            assert_eq!(trace.len(), 1)
+        }
+        other => panic!("expected stuttering counterexample, got {other:?}"),
+    }
+}
+
+#[test]
+fn exists_var_hidden_closures_preserve_partitions_and_errors() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { self }
+        }
+        fn same_team() -> Temporal {
+            exists_var h in 0..4 {
+                always(fn(s: State, t: State) { h / 2 == after(h) / 2 }) &&
+                eventually(fn(s: State) { h == 2 }) &&
+                eventually(fn(s: State) { h == 3 })
+            }
+        }
+        fn split_team() -> Temporal {
+            exists_var h in 0..4 {
+                always(fn(s: State, t: State) { h / 2 == after(h) / 2 }) &&
+                eventually(fn(s: State) { h == 0 }) &&
+                eventually(fn(s: State) { h == 3 })
+            }
+        }
+        fn partial() -> Temporal {
+            exists_var h in 0..2 {
+                always(fn(s: State, t: State) { h == 0 || 1 / after(h) == 1 }) &&
+                eventually(fn(s: State) { s.x == 0 })
+            }
+        }
+        model same { init = State::init; next = State::next; properties = [same_team]; }
+        model split { ..same; properties = [split_team]; }
+        model checked { ..same; properties = [partial]; }
+    "#;
+    // Hidden steps can change the low bit but cannot cross the partition.
+    assert_eq!(run_both_backends(src, "same").outcome, Outcome::Ok);
+    assert!(matches!(
+        run_both_backends(src, "split").outcome,
+        Outcome::TemporalViolated { ending: Ending::Stutters, .. }
+    ));
+    // Reaching 1 from 0 does not authorize skipping the closure at 1.
+    // The reverse step 1 -> 0 is undefined.
+    assert!(matches!(
+        run_both_backends(src, "checked").outcome,
+        Outcome::Error { ref message, .. } if message.contains("division by zero")
+    ));
+}
+
+#[test]
+fn hidden_step_labels_distinguish_blocks_and_both_endpoints() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { Self { x: 1 - self.x } }
+        }
+        fn crosses() -> Temporal {
+            exists_var h in 0..65 {
+                always(fn(s: State) { h == 0 || h == 64 }) &&
+                always(fn(s: State, t: State) { h != after(h) }) &&
+                eventually(fn(s: State) { h == 0 }) &&
+                eventually(fn(s: State) { h == 64 })
+            }
+        }
+        fn stays() -> Temporal {
+            exists_var h in 0..65 {
+                always(fn(s: State) { h == 0 || h == 64 }) &&
+                always(fn(s: State, t: State) { h == after(h) }) &&
+                eventually(fn(s: State) { h == 0 }) &&
+                eventually(fn(s: State) { h == 64 })
+            }
+        }
+        model ok { init = State::init; next = State::next; properties = [crosses]; }
+        model bad { ..ok; properties = [stays]; }
+    "#;
+    assert_eq!(run_both_backends(src, "ok").outcome, Outcome::Ok);
+    assert!(matches!(run_both_backends(src, "bad").outcome, Outcome::TemporalViolated { .. }));
+}
+
+#[test]
 fn exists_var_liveness_weak_eventually_phase2() {
     // Phase 2 weak NBA path (Miyano-Hayashi breakpoint complementation):
     // Hidden prophecy `target: Bool` is constant and must eventually match `s.out == Some(target)`.

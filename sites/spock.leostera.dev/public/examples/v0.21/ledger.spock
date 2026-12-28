@@ -1,0 +1,30 @@
+struct State { reserved: Int }
+
+impl State {
+    action init() -> State { State { reserved: 2 } }
+    action reserve(self) -> State {
+        require self.reserved < 4;
+        State { reserved: self.reserved + 1 }
+    }
+    action release(self) -> State {
+        require self.reserved > 0;
+        State { reserved: self.reserved - 1 }
+    }
+    action next(self) -> State { any { self.reserve(), self.release() } }
+}
+
+model ledger {
+    init = State::init;
+    next = State::next;
+}
+
+test replay {
+    model = ledger;
+    mode = drive;
+    runtime = python;
+    entry = "driver.py";
+    strategy = coverage;
+    seeds = 6;
+    steps = 1;
+    coverage = partial;
+}

@@ -61,6 +61,8 @@ pub enum SymbolicOutcome {
     AssumptionViolated { name: String },
     /// An invariant or state type is violated at `trace.last()`.
     InvariantViolated { name: String, trace: Vec<DecodedState> },
+    /// A reachable call violated a requirement or a returned value violated a guarantee.
+    ContractViolated { name: String, post: bool, span: Option<Span>, trace: Vec<DecodedState> },
     /// An initial property or step property is violated at `trace.last()`.
     PropertyViolated { name: String, trace: Vec<DecodedState> },
     /// The search was inconclusive, including a prefix without a certified fair suffix.
@@ -72,6 +74,26 @@ pub enum SymbolicOutcome {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         trace: Vec<DecodedState>,
     },
+}
+
+impl SymbolicOutcome {
+    fn evaluation(
+        program: &Program,
+        contract: Option<crate::encode::ContractCheck>,
+        message: String,
+        span: Option<Span>,
+        trace: Vec<DecodedState>,
+    ) -> Self {
+        match contract {
+            Some(check) => Self::ContractViolated {
+                name: check.owner.name(program).to_owned(),
+                post: check.post,
+                span,
+                trace,
+            },
+            None => Self::Error { message, span, trace },
+        }
+    }
 }
 
 /// Report of [`check_symbolic`].
@@ -121,7 +143,11 @@ pub fn check_symbolic_with_cache(
     cache_dir: Option<&Path>,
 ) -> SymbolicReport {
     crate::stack::on_big_stack(|| {
-        let flat = spock_ir::sroa::flatten_opaque_fields(program);
+        let flat = if program.has_contracts() {
+            None
+        } else {
+            spock_ir::sroa::flatten_opaque_fields(program)
+        };
         let active = flat.as_ref().map_or(program, |f| &f.program);
         let mut report = check_symbolic_here(active, options, no_cache, cache_dir);
         if let Some(f) = &flat {
@@ -133,6 +159,7 @@ pub fn check_symbolic_with_cache(
                     }
                 }
                 SymbolicOutcome::PropertyViolated { trace, .. }
+                | SymbolicOutcome::ContractViolated { trace, .. }
                 | SymbolicOutcome::Error { trace, .. } => {
                     for s in trace {
                         s.fields = f.unflatten.unflatten_fields(&s.fields);
@@ -197,10 +224,10 @@ fn check_symbolic_here(
     if !enc.const_checks.is_empty() {
         match crate::prove::check_const_checks(&enc, options.solver, &mut session) {
             Ok(crate::prove::ConstCheckResult::AllOk) => {}
-            Ok(crate::prove::ConstCheckResult::Failed { message, span }) => {
+            Ok(crate::prove::ConstCheckResult::Failed { message, span, contract }) => {
                 return finish(
                     0,
-                    SymbolicOutcome::Error { message, span: Some(span), trace: Vec::new() },
+                    SymbolicOutcome::evaluation(program, contract, message, Some(span), Vec::new()),
                     &session,
                 );
             }
@@ -1514,11 +1541,13 @@ fn check_constraints_eval_checks(
                     }
                     let trace =
                         decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
-                    return Ok(Some(SymbolicOutcome::Error {
-                        message: format!("in constraint {}: {}", c.name, ev.reason),
-                        span: ev.span.or(pred_span),
+                    return Ok(Some(SymbolicOutcome::evaluation(
+                        enc.program,
+                        ev.contract,
+                        format!("in constraint {}: {}", c.name, ev.reason),
+                        ev.span.or(pred_span),
                         trace,
-                    }));
+                    )));
                 }
                 (CheckSat::Unknown(r), _) => {
                     return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason: r }));
@@ -1617,11 +1646,13 @@ fn check_constraints_eval_checks(
                         }
                         let trace = decode_trace(enc, session, d, step_branch_args, card)
                             .unwrap_or_default();
-                        return Ok(Some(SymbolicOutcome::Error {
-                            message: format!("in step constraint {}: {}", sc.name, ev.reason),
-                            span: ev.span.or(pred_span),
+                        return Ok(Some(SymbolicOutcome::evaluation(
+                            enc.program,
+                            ev.contract,
+                            format!("in step constraint {}: {}", sc.name, ev.reason),
+                            ev.span.or(pred_span),
                             trace,
-                        }));
+                        )));
                     }
                     (CheckSat::Unknown(r), _) => {
                         return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason: r }));
@@ -1808,11 +1839,13 @@ fn check_branches_eval_checks(
                     } else {
                         Vec::new()
                     };
-                    return Ok(Some(SymbolicOutcome::Error {
-                        message: format!("in action {}: {}", act.name, ev.reason),
-                        span: ev.span.or(Some(act.span)),
+                    return Ok(Some(SymbolicOutcome::evaluation(
+                        enc.program,
+                        ev.contract,
+                        format!("in action {}: {}", act.name, ev.reason),
+                        ev.span.or(Some(act.span)),
                         trace,
-                    }));
+                    )));
                 }
                 (CheckSat::Unknown(r), _) => {
                     return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason: r }));
@@ -2001,11 +2034,13 @@ fn check_depth(
                         });
                         let trace = decode_trace(enc, session, d, step_branch_args, card)
                             .unwrap_or_default();
-                        return Ok(Some(SymbolicOutcome::Error {
-                            message: format!("in step property {}: {}", sp.name, ev.reason),
+                        return Ok(Some(SymbolicOutcome::evaluation(
+                            enc.program,
+                            ev.contract,
+                            format!("in step property {}: {}", sp.name, ev.reason),
                             span,
                             trace,
-                        }));
+                        )));
                     }
                     (CheckSat::Unknown(r), _) => {
                         return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason: r }));
@@ -2131,11 +2166,13 @@ fn check_state_pred(
                 }
                 let trace =
                     decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
-                return Ok(Some(SymbolicOutcome::Error {
-                    message: format!("in {pred_kind} {}: {}", pred.name, ev.reason),
-                    span: ev.span.or(pred_span),
+                return Ok(Some(SymbolicOutcome::evaluation(
+                    enc.program,
+                    ev.contract,
+                    format!("in {pred_kind} {}: {}", pred.name, ev.reason),
+                    ev.span.or(pred_span),
                     trace,
-                }));
+                )));
             }
             (CheckSat::Unknown(r), _) => {
                 return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason: r }));
@@ -3671,11 +3708,13 @@ fn check_forall_pred_wd(
                 }
                 let trace = decode_trace(enc, session, decode_d, step_branch_args, card)
                     .unwrap_or_default();
-                return Ok(Some(SymbolicOutcome::Error {
-                    message: format!("in property {}: {}", fv.name, ev.reason),
-                    span: ev.span.or(Some(fv.span)),
+                return Ok(Some(SymbolicOutcome::evaluation(
+                    enc.program,
+                    ev.contract,
+                    format!("in property {}: {}", fv.name, ev.reason),
+                    ev.span.or(Some(fv.span)),
                     trace,
-                }));
+                )));
             }
             (CheckSat::Unknown(reason), _) => {
                 return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
@@ -3802,11 +3841,13 @@ fn check_pred_wd_with_prefix(
                 }
                 let trace =
                     decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
-                return Ok(Some(SymbolicOutcome::Error {
-                    message: format!("in property {}: {}", pred.name, ev.reason),
-                    span: ev.span.or(span),
+                return Ok(Some(SymbolicOutcome::evaluation(
+                    enc.program,
+                    ev.contract,
+                    format!("in property {}: {}", pred.name, ev.reason),
+                    ev.span.or(span),
                     trace,
-                }));
+                )));
             }
             (CheckSat::Unknown(reason), _) => {
                 return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));
@@ -4041,14 +4082,13 @@ fn check_forall_var_binder_wd(
                     }
                     let trace =
                         decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
-                    return Ok(Some(SymbolicOutcome::Error {
-                        message: format!(
-                            "in property {} (binder `{}`): {}",
-                            fv.name, b.name, ev.reason
-                        ),
-                        span: ev.span.or(Some(fv.span)),
+                    return Ok(Some(SymbolicOutcome::evaluation(
+                        enc.program,
+                        ev.contract,
+                        format!("in property {} (binder `{}`): {}", fv.name, b.name, ev.reason),
+                        ev.span.or(Some(fv.span)),
                         trace,
-                    }));
+                    )));
                 }
                 (CheckSat::Unknown(reason), _) => {
                     return Ok(Some(SymbolicOutcome::Unknown { depth: 0, reason }));
@@ -4132,11 +4172,13 @@ fn check_exists_var_init_wd(
                 }
                 let trace =
                     decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
-                return Ok(Some(SymbolicOutcome::Error {
-                    message: format!("in property {}: {}", ev.name, check.reason),
-                    span: check.span.or(Some(ev.span)),
+                return Ok(Some(SymbolicOutcome::evaluation(
+                    enc.program,
+                    check.contract,
+                    format!("in property {}: {}", ev.name, check.reason),
+                    check.span.or(Some(ev.span)),
                     trace,
-                }));
+                )));
             }
             (CheckSat::Unknown(reason), _) => {
                 return Ok(Some(SymbolicOutcome::Unknown { depth: 0, reason }));
@@ -4239,11 +4281,13 @@ fn check_exists_var_step_wd(
                 }
                 let trace =
                     decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
-                return Ok(Some(SymbolicOutcome::Error {
-                    message: format!("in property {}: {}", ev.name, check.reason),
-                    span: check.span.or(Some(ev.span)),
+                return Ok(Some(SymbolicOutcome::evaluation(
+                    enc.program,
+                    check.contract,
+                    format!("in property {}: {}", ev.name, check.reason),
+                    check.span.or(Some(ev.span)),
                     trace,
-                }));
+                )));
             }
             (CheckSat::Unknown(reason), _) => {
                 return Ok(Some(SymbolicOutcome::Unknown { depth: d, reason }));

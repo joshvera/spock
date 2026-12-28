@@ -79,3 +79,29 @@ test("a disabled initializer cannot prove a state predicate", () => {
   assert.equal(report.failed, 1);
   assert.match(report.text, /init has no enabled branch/);
 });
+
+test("contract diagnostics survive the VM, bounded checker and native prover", () => {
+  const source = `fn bump(n: Int) -> Int requires n >= 0 ensures result > n { n }
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { State { x: bump(self.x) } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }`;
+  const opts = { path: "contract.spock", model: "m" };
+  for (const symbolic of [false, true]) {
+    const report = check(source, symbolic ? { ...opts, symbolic, depth: 2 } : opts);
+    assert.equal(report.outcome.kind, "contract");
+    assert.equal(report.outcome.name, "bump");
+    assert.equal(report.outcome.clause, "ensures");
+    assert.equal(report.outcome.location.line, 1);
+    assert.equal(report.trace[0].state.x, 0);
+    if (!symbolic) {
+      assert.deepEqual(report.outcome.args, [0]);
+      assert.equal(report.outcome.result, 0);
+    }
+  }
+  const report = prove(source, opts);
+  assert.equal(report.outcome.kind, "failed");
+  assert.ok(report.failures.some((failure) => failure.target === "ensures bump"));
+});

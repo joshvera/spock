@@ -34,50 +34,10 @@ pub fn migrate_str(
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),
     };
-    validate_behavior(&module, &cfg)?;
+    validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
     membership::expand_record_membership(&mut module, &cfg);
     Ok(infer_and_emit(&module, &cfg, opts))
-}
-
-/// A missing configured operator can otherwise disappear when unreachable
-/// definitions are pruned. Never return runnable output for a different spec.
-fn validate_behavior(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> {
-    let mut configured = false;
-    let defined = |name: &str| module.defs.iter().any(|d| d.name == name && d.params.is_empty());
-    for name in cfg
-        .specification
-        .iter()
-        .chain(&cfg.init)
-        .chain(&cfg.next)
-        .chain(&cfg.invariants)
-        .chain(&cfg.properties)
-        .chain(&cfg.constraints)
-        .chain(&cfg.action_constraints)
-        .chain(&cfg.view)
-        .chain(&cfg.symmetry)
-        .chain(&cfg.postcondition)
-    {
-        configured = true;
-        if !defined(name) {
-            return Err(format!("missing zero-argument configured operator `{name}`"));
-        }
-        if let Some(target) = cfg.constants.iter().find_map(|c| match &c.kind {
-            cfg::AssignKind::Override(target) if &c.name == name && c.module.is_none() => {
-                Some(target)
-            }
-            _ => None,
-        }) && !defined(target)
-        {
-            return Err(format!("missing operator `{target}` overriding `{name}`"));
-        }
-    }
-    if module.variables.is_empty()
-        && (configured || defined("Spec") || defined("Init") || defined("Next"))
-    {
-        return Err("cannot migrate state checks on a variable-free module".into());
-    }
-    Ok(())
 }
 
 /// Emits `module` with the shapes its unchecked type invariants give variables, but for those that
@@ -173,7 +133,7 @@ pub fn migrate_file(
         TlcConfig::default()
     };
 
-    validate_behavior(&merged, &cfg)?;
+    validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
     membership::expand_record_membership(&mut merged, &cfg);
 
@@ -184,4 +144,63 @@ pub fn migrate_file(
     }
 
     Ok(infer_and_emit(&merged, &cfg, &effective_opts))
+}
+
+/// Verify explicit roots before inference can substitute default actions or omit
+/// unresolved obligations. A configured operator is always invoked with no arguments.
+fn validate_cfg(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> {
+    if let Some(post) = &cfg.postcondition {
+        return Err(format!("unsupported TLC POSTCONDITION `{post}`"));
+    }
+    let defined = |name: &str| module.defs.iter().any(|d| d.name == name && d.params.is_empty());
+    let mut configured = false;
+    let mut require = |kind: &str, name: &str| {
+        configured = true;
+        match module.defs.iter().find(|op| op.name == name) {
+            Some(op) if op.params.is_empty() => {}
+            Some(_) => {
+                return Err(format!(
+                    "{kind} `{name}` in .cfg requires an operator with no arguments"
+                ));
+            }
+            None => return Err(format!("unknown {kind} operator `{name}` in .cfg")),
+        }
+        if let Some(target) = cfg.constants.iter().find_map(|c| match &c.kind {
+            cfg::AssignKind::Override(target) if c.name == name && c.module.is_none() => {
+                Some(target)
+            }
+            _ => None,
+        }) && !defined(target)
+        {
+            return Err(format!("missing operator `{target}` overriding `{name}`"));
+        }
+        Ok(())
+    };
+    for (kind, op) in [
+        ("SPECIFICATION", &cfg.specification),
+        ("INIT", &cfg.init),
+        ("NEXT", &cfg.next),
+        ("VIEW", &cfg.view),
+        ("SYMMETRY", &cfg.symmetry),
+    ] {
+        if let Some(name) = op {
+            require(kind, name)?;
+        }
+    }
+    for (kind, names) in [
+        ("INVARIANT", &cfg.invariants),
+        ("PROPERTY", &cfg.properties),
+        ("CONSTRAINT", &cfg.constraints),
+        ("ACTION_CONSTRAINT", &cfg.action_constraints),
+    ] {
+        for name in names {
+            require(kind, name)?;
+        }
+    }
+    if module.variables.is_empty()
+        && (configured || defined("Spec") || defined("Init") || defined("Next"))
+    {
+        return Err("cannot migrate state checks on a variable-free module".into());
+    }
+    Ok(())
 }

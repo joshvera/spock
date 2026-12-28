@@ -1202,7 +1202,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     fn fail(&mut self, message: &str) {
-        self.code.messages.push(message.to_string());
+        self.code.messages.push(crate::code::Failure::Message(message.to_string()));
         let message = self.code.messages.len() as u32 - 1;
         self.emit(Inst::Fail { message });
     }
@@ -2830,8 +2830,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let dst = self.fresh(Word::bool(!exists));
                 let out = self.label();
                 let exists = *exists;
-                let body_can_fail = self.hoist.can_fail(body);
-                self.nest_unordered(binders, body_can_fail, scope, &mut |c, scope| {
+                // A domain is evaluated in full before the quantifier starts.
+                // A failing body also observes the canonical order of a set.
+                let ordered = self.hoist.can_fail(body);
+                let mut test = |c: &mut Self, scope: &mut Scope| {
                     let b = c.expr(body, scope)?;
                     let skip = c.label();
                     // `all` goes on while its body holds, `any` while it doesn't.
@@ -2840,7 +2842,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     c.emit(Inst::Jump { to: out });
                     c.place(skip);
                     Ok(())
-                })?;
+                };
+                if ordered {
+                    self.nest(binders, scope, &mut test)?;
+                } else {
+                    self.nest_unordered(binders, false, scope, &mut test)?;
+                }
                 self.place(out);
                 dst
             }
@@ -3471,6 +3478,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     && binders.iter().enumerate().all(|(idx, (_, dom))| {
                         let prev = &binders[..idx];
                         let Domain::Set(ds) = dom else { return false };
+                        // An early mismatch must not skip a later domain's error.
+                        if self.hoist.can_fail(ds) {
+                            return false;
+                        }
                         let mut dep = false;
                         ds.visit(&mut |n| {
                             if let ExprKind::Local(l) = n.kind
@@ -3496,6 +3507,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     self.place(done);
                     return Ok(dst);
                 }
+                // Membership consumes the completed set. Short circuit only
+                // when all its elements and filters are total.
                 if self.is_closed_const_root(s) || self.hoist.can_fail(s) {
                     let sv = self.expr(s, scope)?;
                     return Ok(self.op2(Op2::In, x_reg, sv));
@@ -3631,6 +3644,24 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 _ => {}
             }
         }
+        if let Builtin::Contract { owner, post } = b {
+            let cond = self.expr(&args[0], scope)?;
+            let passed = self.label();
+            self.emit(Inst::Test { cond, when: true, to: passed });
+            // Only materialize the receiver and other diagnostic values on failure.
+            // The validation pass restricts these arguments to already bound locals.
+            let values =
+                args[1..].iter().map(|a| Ok((self.expr(a, scope)?, a.ty))).collect::<R<_>>()?;
+            let message = self.code.messages.len() as u32;
+            self.code.messages.push(crate::code::Failure::Contract {
+                name: owner.name(self.p).to_owned(),
+                post,
+                values,
+            });
+            self.emit(Inst::Fail { message });
+            self.place(passed);
+            return Ok(cond);
+        }
         // A comprehension that is only counted, or whose least or greatest element is all that
         // is wanted, is a loop that keeps a count or the best so far: no set is built,
         // sorted or interned, as GameOfLife's neighbour count was, once for each cell of each
@@ -3652,6 +3683,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
         let arg = |i: usize| regs[i];
         Ok(match b {
+            Builtin::Contract { .. } => unreachable!(),
             Builtin::Len => {
                 let dom = self.set_dom_of(args[0].ty);
                 self.op1_hint(Op1::Len, arg(0), dom)
@@ -5288,6 +5320,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             && let Domain::Set(set) = domain
             && !self.is_closed_const_root(set)
             && mentions_active(set, &self.active_quant_locals)
+            && !self.hoist.can_fail(set)
         {
             if let ExprKind::SetOf { binders: inner_binders, filter, value } = &set.kind
                 && inner_binders.len() == 1

@@ -393,7 +393,8 @@ impl<'p> MaskAnalyzer<'p> {
             ExprKind::Builtin(b, es) => {
                 if matches!(
                     b,
-                    Builtin::Head
+                    Builtin::Contract { .. }
+                        | Builtin::Head
                         | Builtin::Tail
                         | Builtin::Slice
                         | Builtin::Min

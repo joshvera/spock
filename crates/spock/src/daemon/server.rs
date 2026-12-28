@@ -982,6 +982,9 @@ impl EngineState {
             spock_engine::Outcome::AssumptionViolated { name } => {
                 (format!("assumption_violated:{name}"), false)
             }
+            spock_engine::Outcome::ContractViolated { name, .. } => {
+                (format!("contract_violated:{name}"), false)
+            }
             spock_engine::Outcome::InvariantViolated { name, .. } => {
                 (format!("invariant_violated:{name}"), false)
             }

@@ -3,8 +3,8 @@
 //! Executes temporal liveness models end-to-end on Apple Silicon Metal:
 //! 1. Exact-state recording BFS (`live_record_expand` + wait-free `live_record_claim`/`commit`)
 //!    that stores exact packed states, deduplicated state IDs, and non-stuttering edges with
-//!    precomputed step-predicate bitmasks.
-//! 2. Parallel GPU evaluation of all state liveness predicates (`live_eval_all_states`).
+//!    formula step-predicate bitmasks.
+//! 2. Parallel evaluation of state formula predicates (`live_eval_all_states`).
 //! 3. Per-property-part product graph reachability, in/out-degree trimming, Orzan coloring SCC
 //!    decomposition, weak/strong fairness verification, and Emerson-Lei strong-fairness pruning.
 //!
@@ -20,10 +20,11 @@ use metal::{Buffer, CommandQueue, ComputePipelineState, Device, MTLSize};
 
 use crate::{
     eval::PackedOutcome,
+    live_scc::{LiveSccParams, RECURRENCE_ROUNDS, build_scc_params, recurrence_params},
     lower::PackedProgram,
     metal_rt::{
         GpuStats, StatusWords, compile_library_with_deadline, decode_fault, try_alloc_uninit,
-        try_alloc_zeroed, try_alloc_zeroed_gpu,
+        try_alloc_zeroed, try_alloc_zeroed_gpu, wait_cmd,
     },
     msl::{emit_msl_liveness, emit_msl_liveness_scc},
 };
@@ -41,30 +42,6 @@ struct LiveRecParams {
     edge_cap: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct LiveSccParams {
-    n_states: u32,
-    n_edges: u32,
-    n_auto: u32,
-    n_verts: u32,
-    all_acc_mask: u32,
-    n_wf: u32,
-    n_sf: u32,
-    n_active_edges: u32,
-    q_state_pos: [u32; 32],
-    q_state_neg: [u32; 32],
-    q_step_pos: [u32; 32],
-    q_step_neg: [u32; 32],
-    q_next_mask: [u32; 32],
-    q_acc_mask: [u32; 32],
-    q_stutter_ok: [u32; 32],
-    wf_en_spec: [u32; 32],
-    wf_tk_spec: [u32; 32],
-    sf_en_spec: [u32; 32],
-    sf_tk_spec: [u32; 32],
-}
-
 const LIVE_REC_KERNEL_NAMES: &[&str] = &[
     "live_record_expand",
     "live_record_claim",
@@ -72,7 +49,11 @@ const LIVE_REC_KERNEL_NAMES: &[&str] = &[
     "live_record_resolve",
     "live_rehash_table",
     "live_eval_all_states",
+    "live_scc_check_edges",
+    "live_fair_states",
+    "live_possible_acceptance",
 ];
+const RECORD_ONLY: &[&str] = LIVE_REC_KERNEL_NAMES.split_at(6).0;
 
 const LIVE_SCC_KERNEL_NAMES: &[&str] = &[
     "live_scc_reach_edges",
@@ -93,6 +74,8 @@ const LIVE_SCC_KERNEL_NAMES: &[&str] = &[
     "live_scc_check_edges",
     "live_scc_decide",
     "live_scc_advance",
+    "live_path_step",
+    "live_possible_acceptance",
 ];
 
 struct CachedSccPipelines {
@@ -117,8 +100,9 @@ fn cached_scc_pipelines(
     if let Some(cached) = cache.get() {
         return Ok(&cached.pipes);
     }
-    let (lib, pipes) =
-        compile_library_with_deadline(emit_msl_liveness_scc().to_owned(), LIVE_SCC_KERNEL_NAMES)?;
+    let mut source = emit_msl_liveness_scc().to_owned();
+    source.push_str(include_str!("metal_recurrence.metal"));
+    let (lib, pipes) = compile_library_with_deadline(source, LIVE_SCC_KERNEL_NAMES)?;
     let cached = cache.get_or_init(|| CachedSccPipelines { _lib: lib, pipes });
     Ok(&cached.pipes)
 }
@@ -188,108 +172,17 @@ fn grow_buffer_blit(
             let blit = cb.new_blit_command_encoder();
             blit.copy_from_buffer(old, 0, &next, 0, copy_bytes as u64);
             blit.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
     }
     Ok(next)
-}
-
-fn build_scc_params(
-    part: &spock_engine::LivePart,
-    n_states: u32,
-    n_edges: u32,
-) -> Result<LiveSccParams, String> {
-    let auto = &part.automaton;
-    let k = auto.labels.len();
-    let n_verts = (n_states as u64)
-        .checked_mul(k as u64)
-        .filter(|&v| v < (1u64 << 31))
-        .ok_or_else(|| "liveness product graph exceeds 2^31 GPU vertices".to_owned())?
-        as u32;
-
-    let mut sp = LiveSccParams {
-        n_states,
-        n_edges,
-        n_auto: k as u32,
-        n_verts,
-        all_acc_mask: if auto.accepting.len() == 32 {
-            u32::MAX
-        } else {
-            (1u32 << auto.accepting.len()) - 1
-        },
-        ..LiveSccParams::default()
-    };
-
-    for (q, lits) in auto.labels.iter().enumerate() {
-        let mut s_pos = 0u32;
-        let mut s_neg = 0u32;
-        let mut e_pos = 0u32;
-        let mut e_neg = 0u32;
-        let mut stutter_ok = true;
-        for lit in lits {
-            let bit = 1u32 << lit.pred;
-            if lit.step {
-                if lit.positive {
-                    e_pos |= bit;
-                } else {
-                    e_neg |= bit;
-                }
-                if lit.stutter != Some(true) {
-                    stutter_ok = false;
-                }
-            } else if lit.positive {
-                s_pos |= bit;
-            } else {
-                s_neg |= bit;
-            }
-        }
-        sp.q_state_pos[q] = s_pos;
-        sp.q_state_neg[q] = s_neg;
-        sp.q_step_pos[q] = e_pos;
-        sp.q_step_neg[q] = e_neg;
-        sp.q_stutter_ok[q] = u32::from(stutter_ok);
-
-        let mut nm = 0u32;
-        for &next_q in &auto.next[q] {
-            nm |= 1u32 << next_q;
-        }
-        sp.q_next_mask[q] = nm;
-
-        let mut acc = 0u32;
-        for (ai, set) in auto.accepting.iter().enumerate() {
-            if set.get(q).copied().unwrap_or(false) {
-                acc |= 1u32 << ai;
-            }
-        }
-        sp.q_acc_mask[q] = acc;
-    }
-
-    let mut n_wf = 0usize;
-    let mut n_sf = 0usize;
-    for f in &part.fair {
-        let en_spec = (f.enabled & 31) | if f.enabled_positive { 0x8000_0000 } else { 0 };
-        let tk_spec = (f.taken & 31) | if f.taken_positive { 0x8000_0000 } else { 0 };
-        if f.strong {
-            sp.sf_en_spec[n_sf] = en_spec;
-            sp.sf_tk_spec[n_sf] = tk_spec;
-            n_sf += 1;
-        } else {
-            sp.wf_en_spec[n_wf] = en_spec;
-            sp.wf_tk_spec[n_wf] = tk_spec;
-            n_wf += 1;
-        }
-    }
-    sp.n_wf = n_wf as u32;
-    sp.n_sf = n_sf as u32;
-    Ok(sp)
 }
 
 pub(crate) fn run_metal_liveness(
     device: &Device,
     queue: &CommandQueue,
     prog: &PackedProgram,
-    init_packed: &[Vec<u32>],
+    init_packed: &crate::Initial<'_>,
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
@@ -312,9 +205,12 @@ pub(crate) fn run_metal_liveness(
 
     let t_compile = Instant::now();
     let msl = emit_msl_liveness(prog).map_err(|e| e.to_string())?;
-    let (_lib, rec_pipes) = compile_library_with_deadline(msl, LIVE_REC_KERNEL_NAMES)?;
+    let defer = live.defers_fairness();
+    let kernels = if defer { LIVE_REC_KERNEL_NAMES } else { RECORD_ONLY };
+    let (_lib, rec_pipes) = compile_library_with_deadline(msl, kernels)?;
     let scc_pipes = scc_pipelines()?;
-    let [p_expand, p_claim, p_commit, p_resolve, p_rehash, p_eval_states] = rec_pipes.as_slice()
+    let [p_expand, p_claim, p_commit, p_resolve, p_rehash, p_eval_states, deferred @ ..] =
+        rec_pipes.as_slice()
     else {
         unreachable!()
     };
@@ -337,6 +233,8 @@ pub(crate) fn run_metal_liveness(
         p_check_edges,
         p_decide,
         p_advance,
+        p_path_step,
+        p_possible,
     ] = scc_pipes
     else {
         unreachable!()
@@ -350,7 +248,14 @@ pub(crate) fn run_metal_liveness(
     let mut t_grow_ms = 0.0f64;
 
     // Recording BFS buffers.
+    // Recording kernels address edges and packed state words with u32 indices.
+    if n_init > u32::MAX as usize || w == 0 {
+        return Err("invalid Metal liveness initial state layout".to_owned());
+    }
     let mut states_cap: usize = (n_init + n_init / 4).max(65_536);
+    if states_cap > u32::MAX as usize / w.max(6) {
+        return Err("Metal liveness initial buffer exceeds the device index range".to_owned());
+    }
     let mut table_cap: usize = (states_cap * 2).next_power_of_two();
     let mut edge_cap: usize = (states_cap * 6).max(1_048_576);
     let mut cand_cap: usize = 2_097_152;
@@ -388,8 +293,7 @@ pub(crate) fn run_metal_liveness(
             blit.copy_from_buffer(dst, 0, &n_dst, 0, copy_bytes);
             blit.copy_from_buffer(bits, 0, &n_bits, 0, copy_bytes);
             blit.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
         Ok((n_src, n_dst, n_bits))
     };
@@ -401,10 +305,19 @@ pub(crate) fn run_metal_liveness(
     // Upload initial packed states into `states[0..n_init]` and hash them into `table`.
     unsafe {
         let ptr = states_buf.contents() as *mut u32;
-        for (i, st) in init_packed.iter().enumerate() {
-            for (wi, &word) in st.iter().enumerate() {
-                *ptr.add(i * w + wi) = word;
+        match init_packed {
+            crate::Initial::Words(words) if w == 1 => {
+                std::ptr::copy_nonoverlapping(words.as_ptr(), ptr, n_init);
             }
+            crate::Initial::Rows(rows) if w > 0 => {
+                for (i, row) in rows.iter().enumerate() {
+                    if row.len() != w {
+                        return Err("invalid Metal liveness initial state width".to_owned());
+                    }
+                    std::ptr::copy_nonoverlapping(row.as_ptr(), ptr.add(i * w), w);
+                }
+            }
+            _ => return Err("invalid Metal liveness initial state layout".to_owned()),
         }
         let ctrl = rec_ctrl_buf.contents() as *mut u32;
         *ctrl.add(0) = n_init as u32;
@@ -425,8 +338,7 @@ pub(crate) fn run_metal_liveness(
             enc.set_bytes(2, mem::size_of::<LiveRecParams>() as u64, &rp as *const _ as *const _);
             dispatch_1d(enc, p_rehash, n_init);
             enc.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
     }
 
@@ -527,8 +439,7 @@ pub(crate) fn run_metal_liveness(
                 );
                 dispatch_1d(enc, p_expand, chunk_len);
                 enc.end_encoding();
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
             t_expand_ms += te.elapsed().as_secs_f64() * 1000.0;
 
@@ -542,14 +453,13 @@ pub(crate) fn run_metal_liveness(
                     0,
                 );
                 blit.end_encoding();
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)
             };
             if st.fault_kind == 11 {
                 // Direct-hit edge buffer overflow: clear partial claims, grow `edge_*`
                 // (preserving committed `0..edge_count`), and retry this chunk cleanly.
                 let tg = Instant::now();
-                clear_slot_claim();
+                clear_slot_claim()?;
                 let est_needed = edge_count
                     .saturating_add(st.next_count as usize)
                     .saturating_add(st.cand_count as usize)
@@ -575,7 +485,7 @@ pub(crate) fn run_metal_liveness(
             if st.fault_kind == 6 {
                 // Candidate buffer overflow: clear partial claims, then split chunk to stay
                 // SLC-resident (growing `cand_cap` only if a small chunk still overflows).
-                clear_slot_claim();
+                clear_slot_claim()?;
                 if chunk_len > 4_096 {
                     chunk_limit = chunk_len / 2;
                     max_out_deg = (max_out_deg * 2).min(256);
@@ -743,8 +653,7 @@ pub(crate) fn run_metal_liveness(
                             dispatch_1d(enc, p_resolve, cand_count);
                             enc.end_encoding();
                         }
-                        cb.commit();
-                        cb.wait_until_completed();
+                        wait_cmd(cb)?;
                     }
                     t_claim_ms += tc.elapsed().as_secs_f64() * 1000.0;
                 } else {
@@ -772,8 +681,7 @@ pub(crate) fn run_metal_liveness(
                             );
                             dispatch_1d(enc, p_claim, cand_count);
                             enc.end_encoding();
-                            cb.commit();
-                            cb.wait_until_completed();
+                            wait_cmd(cb)?;
                         }
                         t_claim_ms += tc.elapsed().as_secs_f64() * 1000.0;
                     }
@@ -830,8 +738,7 @@ pub(crate) fn run_metal_liveness(
                             );
                             dispatch_1d(enc, p_rehash, seen_count);
                             enc.end_encoding();
-                            cb.commit();
-                            cb.wait_until_completed();
+                            wait_cmd(cb)?;
                         }
                         t_rehash_ms += tr.elapsed().as_secs_f64() * 1000.0;
                         continue;
@@ -884,8 +791,7 @@ pub(crate) fn run_metal_liveness(
                             dispatch_1d(enc, p_resolve, cand_count);
                             enc.end_encoding();
                         }
-                        cb.commit();
-                        cb.wait_until_completed();
+                        wait_cmd(cb)?;
                     }
                     t_commit_ms += tcm.elapsed().as_secs_f64() * 1000.0;
                 }
@@ -925,7 +831,7 @@ pub(crate) fn run_metal_liveness(
     drop(cand_slot_buf);
     drop(rec_ctrl_buf);
 
-    // Phase 2: Evaluate all state liveness predicates across `0..seen_count`.
+    // Phase 2: Evaluate state formula predicates across `0..seen_count`.
     let t_phase_bfs_ms = t_bfs.elapsed().as_secs_f64() * 1000.0;
     let t_eval = Instant::now();
     let state_bits_buf = try_alloc_uninit(device, seen_count * 4)?;
@@ -944,22 +850,69 @@ pub(crate) fn run_metal_liveness(
             enc.set_bytes(3, mem::size_of::<LiveRecParams>() as u64, &erp as *const _ as *const _);
             dispatch_1d(enc, p_eval_states, seen_count);
             enc.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
     }
     let eval_st = unsafe { *(status_buf.contents() as *const StatusWords) };
     if let Some(outcome) = decode_fault(prog, eval_st, depth) {
         return Ok((outcome, make_stats(depth, rehashes, table_cap, states_cap)));
     }
-    // `states_buf` is no longer needed once `state_bits_buf` is computed.
-    drop(states_buf);
+    let fair_states = defer.then_some(states_buf);
     let t_eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
     let t_scc_total = Instant::now();
     let mut t_reach_ms = 0.0f64;
     let mut t_trim_ms = 0.0f64;
     let mut t_scc_ms = 0.0f64;
     let mut total_scc_rounds: u32 = 0;
+
+    if let Some(sp) = recurrence_params(live, n_init, seen_count, edge_count)? {
+        let ranks = try_alloc_zeroed_gpu(device, queue, seen_count * 4)?;
+        let possible = try_alloc_zeroed(device, 4)?;
+        let cb = queue.new_command_buffer();
+        for round in 1..=RECURRENCE_ROUNDS {
+            let enc = cb.new_compute_command_encoder();
+            enc.set_buffer(0, Some(&edge_src_buf), 0);
+            enc.set_buffer(1, Some(&edge_dst_buf), 0);
+            enc.set_buffer(2, Some(&ranks), 0);
+            enc.set_bytes(3, 4, &sp.n_edges as *const _ as *const _);
+            enc.set_bytes(4, 4, &round as *const _ as *const _);
+            dispatch_1d(enc, p_path_step, edge_count);
+            enc.end_encoding();
+        }
+        let enc = cb.new_compute_command_encoder();
+        enc.set_buffer(0, Some(&ranks), 0);
+        enc.set_buffer(1, Some(&state_bits_buf), 0);
+        enc.set_buffer(2, Some(&possible), 0);
+        enc.set_bytes(3, mem::size_of_val(&sp) as u64, &sp as *const _ as *const _);
+        enc.set_bytes(4, 4, &RECURRENCE_ROUNDS as *const _ as *const _);
+        let possible_pipe = if let Some(states) = &fair_states {
+            enc.set_buffer(5, Some(states), 0);
+            &deferred[2]
+        } else {
+            p_possible
+        };
+        dispatch_1d(enc, possible_pipe, seen_count);
+        enc.end_encoding();
+        wait_cmd(cb)?;
+        // SAFETY: the command completed, and the shared buffer contains one u32.
+        let mask = unsafe { *possible.contents().cast::<u32>() };
+        if std::env::var_os("SPOCK_GPU_DEBUG").is_some() {
+            eprintln!(
+                "spock_gpu live: BFS={t_phase_bfs_ms:.1}ms eval={t_eval_ms:.1}ms recurrence={:.1}ms possible={mask:#x} required={:#x}",
+                t_scc_total.elapsed().as_secs_f64() * 1e3,
+                sp.all_acc_mask
+            );
+        }
+        // Every accepting run must visit *every* acceptance set infinitely
+        // often. If this test is inconclusive, keep the original graph and
+        // run the full product, including all stutters and fairness checks.
+        if mask != sp.all_acc_mask {
+            return Ok((
+                PackedOutcome::Ok { distinct: seen_count as u64, generated, depth },
+                make_stats(depth, rehashes, table_cap, states_cap),
+            ));
+        }
+    }
 
     // Phase 3: Per-part GPU product reachability + trim + Orzan coloring SCC + fairness check.
     let max_auto = live.parts.iter().map(|p| p.automaton.labels.len()).max().unwrap_or(1);
@@ -1018,8 +971,7 @@ pub(crate) fn run_metal_liveness(
             blit.fill_buffer(&active_buf, metal::NSRange::new(0, (n_verts * 4) as u64), 0);
             blit.fill_buffer(&label_buf, metal::NSRange::new(0, (n_verts * 4) as u64), 0);
             blit.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
         unsafe {
             let act = active_buf.contents() as *mut u32;
@@ -1061,8 +1013,7 @@ pub(crate) fn run_metal_liveness(
                 dispatch_1d(enc, p_reach_edges, e_hi - e_lo);
                 enc.end_encoding();
             }
-            cb.commit();
-            cb.wait_until_completed();
+            wait_cmd(cb)?;
         }
         sp.n_active_edges = 0;
         sp.n_edges = edge_count as u32;
@@ -1096,8 +1047,7 @@ pub(crate) fn run_metal_liveness(
                         enc.end_encoding();
                     }
                 }
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
             let changed = unsafe { *(scc_ctrl_buf.contents() as *const u32).add(0) };
             if changed == 0 {
@@ -1154,8 +1104,7 @@ pub(crate) fn run_metal_liveness(
                     dispatch_1d(enc, p_trim_apply, n_verts);
                     enc.end_encoding();
                 }
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
             let (changed, active) = unsafe {
                 let c = scc_ctrl_buf.contents() as *const u32;
@@ -1176,6 +1125,7 @@ pub(crate) fn run_metal_liveness(
         // retired and cross-partition edges are never scanned again.
         let t_s = Instant::now();
         let mut n_act_edges: usize = if edge_count > 0 {
+            restore_full_edge_list(&mut act_edges_a, &mut act_edges_b, e_bytes)?;
             unsafe {
                 *(scc_ctrl_buf.contents() as *mut u32).add(3) = 0;
             }
@@ -1193,8 +1143,7 @@ pub(crate) fn run_metal_liveness(
                 enc.set_bytes(8, sp_size, &sp as *const _ as *const _);
                 dispatch_1d(enc, p_compact_edges_init, edge_count);
                 enc.end_encoding();
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
             unsafe { *(scc_ctrl_buf.contents() as *const u32).add(3) as usize }
         } else {
@@ -1260,8 +1209,7 @@ pub(crate) fn run_metal_liveness(
                         }
                     }
                 }
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
 
             while unsafe { *(scc_ctrl_buf.contents() as *const u32).add(0) } != 0 {
@@ -1298,8 +1246,7 @@ pub(crate) fn run_metal_liveness(
                             enc.end_encoding();
                         }
                     }
-                    cb.commit();
-                    cb.wait_until_completed();
+                    wait_cmd(cb)?;
                 }
             }
 
@@ -1348,8 +1295,7 @@ pub(crate) fn run_metal_liveness(
                         }
                     }
                 }
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
 
             while unsafe { *(scc_ctrl_buf.contents() as *const u32).add(0) } != 0 {
@@ -1386,8 +1332,7 @@ pub(crate) fn run_metal_liveness(
                             enc.end_encoding();
                         }
                     }
-                    cb.commit();
-                    cb.wait_until_completed();
+                    wait_cmd(cb)?;
                 }
             }
 
@@ -1395,6 +1340,8 @@ pub(crate) fn run_metal_liveness(
             // one commit.
             unsafe {
                 let c = scc_ctrl_buf.contents() as *mut u32;
+                // Propagation has finished. ctrl[0] now reports predicate faults.
+                *c = 0;
                 *c.add(1) = 0;
                 *c.add(2) = 0;
                 *c.add(3) = 0;
@@ -1411,8 +1358,8 @@ pub(crate) fn run_metal_liveness(
             };
             {
                 let cb = queue.new_command_buffer();
-                {
-                    let enc = cb.new_compute_command_encoder();
+                let bind_component = |enc: &metal::ComputeCommandEncoderRef,
+                                      params: &LiveSccParams| {
                     enc.set_buffer(0, Some(&state_bits_buf), 0);
                     enc.set_buffer(1, Some(&active_buf), 0);
                     enc.set_buffer(2, Some(&color_buf), 0);
@@ -1422,8 +1369,19 @@ pub(crate) fn run_metal_liveness(
                     enc.set_buffer(6, Some(&scc_wf_dis_buf), 0);
                     enc.set_buffer(7, Some(&scc_sf_en_buf), 0);
                     enc.set_buffer(8, Some(&scc_cycle_buf), 0);
-                    enc.set_bytes(9, sp_size, &sp as *const _ as *const _);
-                    dispatch_1d(enc, p_check_verts, n_verts);
+                    enc.set_bytes(9, sp_size, params as *const _ as *const _);
+                };
+                let enc = cb.new_compute_command_encoder();
+                let summary = if defer { sp.summary() } else { sp };
+                bind_component(enc, &summary);
+                dispatch_1d(enc, p_check_verts, n_verts);
+                enc.end_encoding();
+                if let Some(states) = &fair_states {
+                    let enc = cb.new_compute_command_encoder();
+                    bind_component(enc, &sp);
+                    enc.set_buffer(10, Some(states), 0);
+                    enc.set_buffer(11, Some(&scc_ctrl_buf), 0);
+                    dispatch_1d(enc, &deferred[1], seen_count);
                     enc.end_encoding();
                 }
                 if n_act_edges > 0 {
@@ -1440,7 +1398,15 @@ pub(crate) fn run_metal_liveness(
                     enc.set_buffer(9, Some(&scc_sf_tk_buf), 0);
                     enc.set_buffer(10, Some(&scc_cycle_buf), 0);
                     enc.set_bytes(11, sp_size, &sp as *const _ as *const _);
-                    dispatch_1d(enc, p_check_edges, n_act_edges);
+                    let pipe = if let Some(states) = &fair_states {
+                        enc.set_buffer(12, Some(states), 0);
+                        enc.set_buffer(13, Some(&scc_acc_buf), 0);
+                        enc.set_buffer(14, Some(&scc_ctrl_buf), 0);
+                        &deferred[0]
+                    } else {
+                        p_check_edges
+                    };
+                    dispatch_1d(enc, pipe, n_act_edges);
                     enc.end_encoding();
                 }
                 {
@@ -1489,14 +1455,19 @@ pub(crate) fn run_metal_liveness(
                     dispatch_1d(enc, p_compact_edges, n_act_edges);
                     enc.end_encoding();
                 }
-                cb.commit();
-                cb.wait_until_completed();
+                wait_cmd(cb)?;
             }
 
-            let (any_active, found_violation, next_edges) = unsafe {
+            let (fault_kind, any_active, found_violation, next_edges) = unsafe {
                 let c = scc_ctrl_buf.contents() as *const u32;
-                (*c.add(1), *c.add(2), *c.add(3) as usize)
+                (*c, *c.add(1), *c.add(2), *c.add(3) as usize)
             };
+            if fault_kind != 0 {
+                let status = StatusWords { fault_kind, ..StatusWords::default() };
+                if let Some(outcome) = decode_fault(prog, status, depth) {
+                    return Ok((outcome, make_stats(depth, rehashes, table_cap, states_cap)));
+                }
+            }
             if found_violation != 0 {
                 return Ok((
                     PackedOutcome::LivenessViolation {
@@ -1544,4 +1515,33 @@ pub(crate) fn run_metal_liveness(
         PackedOutcome::Ok { distinct: seen_count as u64, generated, depth },
         make_stats(depth, rehashes, table_cap, states_cap),
     ))
+}
+
+// Each part starts from the entire recorded graph. An odd number of compaction
+// swaps in the previous part may have left the smaller scratch list in front.
+fn restore_full_edge_list(
+    current: &mut Buffer,
+    scratch: &mut Option<Buffer>,
+    bytes: usize,
+) -> Result<(), String> {
+    if current.length() < bytes as u64 {
+        let full = scratch
+            .as_mut()
+            .filter(|buf| buf.length() >= bytes as u64)
+            .ok_or("no full-size Metal liveness edge list")?;
+        mem::swap(current, full);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_property_starts_with_the_full_edge_list_after_compaction() {
+    let device = Device::system_default().expect("Metal device");
+    let mut current = try_alloc_uninit(&device, 256).unwrap();
+    let mut scratch = Some(try_alloc_uninit(&device, 65_536).unwrap());
+    restore_full_edge_list(&mut current, &mut scratch, 65_536).unwrap();
+    assert!(current.length() >= 65_536);
+    assert!(scratch.as_ref().unwrap().length() < 65_536);
+    restore_full_edge_list(&mut current, &mut scratch, 65_536).unwrap();
+    assert!(current.length() >= 65_536);
 }

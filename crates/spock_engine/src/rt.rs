@@ -38,11 +38,19 @@ pub(crate) fn set_len(store: &Store, w: Word) -> usize {
 pub struct Error {
     pub message: String,
     pub span: Option<Span>,
+    pub(crate) contract: Option<Box<ContractFault>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContractFault {
+    pub name: String,
+    pub post: bool,
+    pub values: Vec<(Word, spock_ir::Ty)>,
 }
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Error {
-        Error { message: message.into(), span: None }
+        Error { message: message.into(), span: None, contract: None }
     }
 
     /// The error, located at `span` unless it already has a location.
@@ -53,7 +61,7 @@ impl Error {
 
     /// The error, said to have happened while evaluating `what`.
     pub fn context(self, what: &str) -> Error {
-        Error { message: format!("evaluating {what}: {}", self.message), span: self.span }
+        Error { message: format!("evaluating {what}: {}", self.message), ..self }
     }
 }
 

@@ -58,11 +58,13 @@ export interface DrawerTelemetry {
   readonly gpuPlot?: SeriesPlot;
 }
 
-export interface HeroBar {
+export type HeroBar = {
   readonly checker: string;
-  readonly secs: number;
   readonly kind: 'spock' | 'gpu' | 'other';
-}
+} & (
+  | { readonly secs: number; readonly status?: never }
+  | { readonly status: string; readonly secs?: never }
+);
 
 export interface HeroTab {
   readonly id: string;
@@ -104,6 +106,7 @@ export interface CheckerMatrixRow {
   readonly detail: string;
   readonly scale: string;
   readonly spock: MatrixCell;
+  readonly stla?: MatrixCell;
   readonly warpspec: MatrixCell;
   readonly manyan: MatrixCell;
   readonly everystate: MatrixCell;
@@ -142,6 +145,7 @@ export interface BenchmarkMatrix {
   readonly version: string;
   readonly date: string;
   readonly machine: string;
+  readonly archiveMachine: string;
   readonly heroTabs: readonly HeroTab[];
   readonly arenaRows: readonly ArenaRow[];
   readonly matrixGroups: readonly CheckerMatrixGroup[];

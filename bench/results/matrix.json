@@ -1,8 +1,9 @@
 {
   "schema": 1,
-  "version": "0.18.0",
-  "date": "2026-12-17",
-  "machine": "Apple M4 Pro (12 workers, 48 GB unified memory)",
+  "version": "0.21.0",
+  "date": "2026-12-28",
+  "machine": "Threadripper 2990WX / Apple M1 Ultra · 12 workers",
+  "archiveMachine": "Apple M4 Pro (12 workers, 48 GB unified memory)",
   "heroTabs": [
     {
       "id": "two-phase",
@@ -11,33 +12,38 @@
       "states": "10,340,352 states",
       "bars": [
         {
-          "checker": "warpspec",
-          "secs": 0.145,
-          "kind": "other"
-        },
-        {
           "checker": "spock",
-          "secs": 0.154,
+          "secs": 0.227357,
           "kind": "spock"
         },
         {
+          "checker": "sTLA+",
+          "secs": 0.278859,
+          "kind": "other"
+        },
+        {
+          "checker": "warpspec",
+          "secs": 2.398529,
+          "kind": "other"
+        },
+        {
           "checker": "everystate",
-          "secs": 3.61,
+          "secs": 8.384187,
           "kind": "other"
         },
         {
           "checker": "manyan",
-          "secs": 6.341,
+          "secs": 11.603096,
           "kind": "other"
         },
         {
           "checker": "TLC",
-          "secs": 36.796,
+          "secs": 107.758764,
           "kind": "other"
         },
         {
           "checker": "Quint",
-          "secs": 102.708,
+          "status": ">120 s",
           "kind": "other"
         }
       ]
@@ -50,32 +56,37 @@
       "bars": [
         {
           "checker": "spock",
-          "secs": 0.074,
+          "secs": 0.136079,
           "kind": "spock"
         },
         {
+          "checker": "sTLA+",
+          "secs": 0.204229,
+          "kind": "other"
+        },
+        {
           "checker": "warpspec",
-          "secs": 0.124,
+          "secs": 0.736973,
           "kind": "other"
         },
         {
           "checker": "manyan",
-          "secs": 3.763,
+          "secs": 5.873962,
           "kind": "other"
         },
         {
           "checker": "everystate",
-          "secs": 23.447,
+          "secs": 40.791697,
           "kind": "other"
         },
         {
           "checker": "TLC",
-          "secs": 30.91,
+          "secs": 47.244011,
           "kind": "other"
         },
         {
           "checker": "Quint",
-          "secs": 36.986,
+          "secs": 54.127894,
           "kind": "other"
         }
       ]
@@ -88,32 +99,37 @@
       "bars": [
         {
           "checker": "spock",
-          "secs": 0.08,
+          "secs": 0.115778,
           "kind": "spock"
         },
         {
+          "checker": "sTLA+",
+          "secs": 0.237992,
+          "kind": "other"
+        },
+        {
           "checker": "warpspec",
-          "secs": 0.168,
+          "secs": 1.090469,
           "kind": "other"
         },
         {
           "checker": "manyan",
-          "secs": 1.674,
-          "kind": "other"
-        },
-        {
-          "checker": "TLC",
-          "secs": 6.012,
+          "secs": 3.081111,
           "kind": "other"
         },
         {
           "checker": "everystate",
-          "secs": 7.643,
+          "secs": 9.127638,
+          "kind": "other"
+        },
+        {
+          "checker": "TLC",
+          "secs": 12.637504,
           "kind": "other"
         },
         {
           "checker": "Quint",
-          "secs": 21.638,
+          "secs": 29.012283,
           "kind": "other"
         }
       ]
@@ -125,33 +141,38 @@
       "states": "823,543 states",
       "bars": [
         {
-          "checker": "spock",
-          "secs": 0.267,
-          "kind": "spock"
-        },
-        {
-          "checker": "everystate",
-          "secs": 0.858,
+          "checker": "sTLA+",
+          "secs": 0.170821,
           "kind": "other"
         },
         {
+          "checker": "spock",
+          "secs": 0.270261,
+          "kind": "spock"
+        },
+        {
           "checker": "manyan",
-          "secs": 1.973,
+          "secs": 3.136371,
+          "kind": "other"
+        },
+        {
+          "checker": "everystate",
+          "secs": 3.816019,
           "kind": "other"
         },
         {
           "checker": "warpspec",
-          "secs": 2.216,
+          "secs": 7.693225,
           "kind": "other"
         },
         {
           "checker": "TLC",
-          "secs": 13.858,
+          "secs": 21.718048,
           "kind": "other"
         },
         {
           "checker": "Quint",
-          "secs": null,
+          "secs": 32.504539,
           "kind": "other"
         }
       ]
@@ -252,7 +273,7 @@
   ],
   "matrixGroups": [
     {
-      "title": "Multi-checker finite models (Apple M4 Pro · 12 workers / Metal GPU · 120 s timeout)",
+      "title": "Spock v0.21.0 · Best time per tool · 2026-12-28",
       "rows": [
         {
           "slug": "two-phase-9",
@@ -261,315 +282,410 @@
           "scale": "10,340,352",
           "spock": {
             "kind": "ok",
-            "secs": 0.154
+            "secs": 0.227357
+          },
+          "stla": {
+            "kind": "ok",
+            "secs": 0.278859
           },
           "warpspec": {
             "kind": "ok",
-            "secs": 0.145
+            "secs": 2.398529
           },
           "manyan": {
             "kind": "ok",
-            "secs": 6.341
+            "secs": 11.603096
           },
           "everystate": {
             "kind": "ok",
-            "secs": 3.61
+            "secs": 8.384187
           },
           "tlc": {
             "kind": "ok",
-            "secs": 36.796
+            "secs": 107.758764
           },
           "quint": {
-            "kind": "ok",
-            "secs": 102.708
+            "kind": "err",
+            "label": ">120 s"
           },
-          "summary": "Two-Phase Commit with 9 resource managers (10.34M exact states). 364× faster than TLC and 794× faster than Quint.",
+          "summary": "Can one participant commit while another aborts? All ports check for conflicting decisions across nine resource managers.",
           "specPath": "specs/two_phase.spock",
-          "reproduceCmd": "spock check specs/two_phase.spock --gpu --no-cache",
+          "reproduceCmd": "python3 bench/featured/run.py two_phase_9 --gpu --warmup",
           "telemetry": {
             "facts": [
               {
-                "label": "Generated & Depth",
-                "value": "123.56M gen · depth 29"
+                "label": "Distinct states",
+                "value": "10,340,352"
               },
               {
-                "label": "Throughput",
-                "value": "44.40M states/s",
-                "good": true
+                "label": "Generated states",
+                "value": "123,558,402"
               },
               {
-                "label": "Unified Mem (vs warpspec (GPU))",
-                "value": "356 MB vs 600 MB",
-                "good": true
+                "label": "Workers",
+                "value": "12"
               },
               {
-                "label": "Metal GPU",
-                "value": "83% GPU · 233 ms (5.76 s CPU)",
-                "good": true
+                "label": "Spock version",
+                "value": "0.21.0"
               }
             ],
-            "barsTitle": "CPU workers vs Metal GPU",
-            "barsCaption": "JIT + parse overhead: 51 ms · exact BFS",
+            "barsTitle": "Best wall time per tool · lower is better",
             "bars": [
               {
-                "label": "8 workers",
-                "secs": 7.6943,
-                "ours": false,
-                "ratioLabel": "0.75×"
-              },
-              {
-                "label": "12 workers",
-                "secs": 5.76,
-                "ours": false,
-                "ratioLabel": "1.00×"
-              },
-              {
-                "label": "Metal GPU",
-                "secs": 0.2329,
+                "label": "spock",
+                "secs": 0.227357,
                 "ours": true,
-                "ratioLabel": "24.7×"
+                "ratioLabel": "best"
+              },
+              {
+                "label": "sTLA+",
+                "secs": 0.278859,
+                "ours": false,
+                "ratioLabel": "1.23×"
+              },
+              {
+                "label": "warpspec",
+                "secs": 2.398529,
+                "ours": false,
+                "ratioLabel": "10.55×"
+              },
+              {
+                "label": "everystate",
+                "secs": 8.384187,
+                "ours": false,
+                "ratioLabel": "36.88×"
+              },
+              {
+                "label": "manyan",
+                "secs": 11.603096,
+                "ours": false,
+                "ratioLabel": "51.03×"
+              },
+              {
+                "label": "TLC",
+                "secs": 107.758764,
+                "ours": false,
+                "ratioLabel": "473.96×"
               }
             ],
-            "memoryPlot": {
-              "title": "Live unified memory (RSS + GPU)",
-              "unit": "MB",
-              "peak": 4798.4,
-              "points": [
-                16.9,
-                16.9,
-                260.4,
-                260.4,
-                260.4,
-                260.4,
-                356.4,
-                356.4,
-                356.4,
-                356.4,
-                23.2,
-                23.2
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "warpspec (GPU)",
-                  "tone": "warpspec",
-                  "points": [
-                    0.2,
-                    278.9,
-                    278.9,
-                    278.9,
-                    136.6,
-                    136.6,
-                    250.6,
-                    137.3,
-                    137.5,
-                    137.6,
-                    138,
-                    139.2
-                  ]
-                },
-                {
-                  "label": "everystate",
-                  "tone": "everystate",
-                  "points": [
-                    19.3,
-                    249.2,
-                    510.1,
-                    663.7,
-                    960.7,
-                    1128.3,
-                    1237.9,
-                    1257.8,
-                    1271.2,
-                    1379.2,
-                    1392.3,
-                    1392.3
-                  ]
-                },
-                {
-                  "label": "manyan",
-                  "tone": "manyan",
-                  "points": [
-                    8.3,
-                    600.5,
-                    2196.5,
-                    2280.8,
-                    2341.9,
-                    2567.2,
-                    4520.2,
-                    4557.6,
-                    4587.7,
-                    4732.9,
-                    4766.1,
-                    4798.4
-                  ]
-                }
-              ],
-              "baseline": {
-                "label": "warpspec (GPU)",
-                "points": [
-                  0.2,
-                  278.9,
-                  278.9,
-                  278.9,
-                  136.6,
-                  136.6,
-                  250.6,
-                  137.3,
-                  137.5,
-                  137.6,
-                  138,
-                  139.2
-                ]
-              },
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock 356 MB · warpspec (GPU) 600 MB · everystate 1.4 GB · manyan 4.8 GB"
-            },
-            "utilPlot": {
-              "title": "CPU utilization (% of 12 cores)",
-              "unit": "%",
-              "peak": 100,
-              "points": [
-                0,
-                0,
-                0.4,
-                0.4,
-                0.4,
-                0.4,
-                0.4,
-                0.4,
-                0.4,
-                0.4,
-                1,
-                1
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "warpspec (GPU)",
-                  "tone": "warpspec",
-                  "points": [
-                    0,
-                    3.3,
-                    3.1,
-                    2.7,
-                    0,
-                    0,
-                    0,
-                    0.1,
-                    0,
-                    0,
-                    0.1,
-                    1
-                  ]
-                },
-                {
-                  "label": "everystate",
-                  "tone": "everystate",
-                  "points": [
-                    0,
-                    49.6,
-                    76.1,
-                    75.2,
-                    69.2,
-                    68.3,
-                    72,
-                    70.7,
-                    71.6,
-                    71.7,
-                    64.1,
-                    0.7
-                  ]
-                },
-                {
-                  "label": "manyan",
-                  "tone": "manyan",
-                  "points": [
-                    0,
-                    2,
-                    2.7,
-                    2,
-                    2.3,
-                    2.7,
-                    2.4,
-                    2.1,
-                    2.6,
-                    2.8,
-                    2.3,
-                    2.3
-                  ]
-                }
-              ],
-              "baseline": {
-                "label": "warpspec (GPU)",
-                "points": [
-                  0,
-                  3.3,
-                  3.1,
-                  2.7,
-                  0,
-                  0,
-                  0,
-                  0.1,
-                  0,
-                  0,
-                  0.1,
-                  1
-                ]
-              },
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock peak 1% (avg 1%) · warpspec (GPU) 4% · everystate 78% · manyan 4%"
-            },
-            "gpuPlot": {
-              "title": "Metal GPU utilization (% of 16 cores)",
-              "unit": "%",
-              "peak": 100,
-              "points": [
-                0,
-                0,
-                51,
-                51,
-                51,
-                51,
-                83,
-                83,
-                83,
-                83,
-                79,
-                79
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "warpspec (GPU)",
-                  "tone": "warpspec",
-                  "points": [
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0
-                  ]
-                }
-              ],
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock peak 83% (avg 53%) · warpspec (GPU) peak 93% · everystate, manyan: 0% (CPU-only)"
-            }
+            "barsCaption": "Multipliers compare each elapsed time to the fastest completed run. Small differences can vary between runs."
           }
         },
+        {
+          "slug": "tcommit-14",
+          "rubric": "TCommit",
+          "detail": "14 RMs",
+          "scale": "4,799,352",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.136079
+          },
+          "stla": {
+            "kind": "ok",
+            "secs": 0.204229
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.736973
+          },
+          "manyan": {
+            "kind": "ok",
+            "secs": 5.873962
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 40.791697
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 47.244011
+          },
+          "quint": {
+            "kind": "ok",
+            "secs": 54.127894
+          },
+          "summary": "If one of fourteen resource managers aborts a transaction, can another still commit it? This model checks the abstract commit protocol.",
+          "specPath": "specs/tcommit.spock",
+          "reproduceCmd": "python3 bench/featured/run.py tcommit_14 --gpu --warmup",
+          "telemetry": {
+            "facts": [
+              {
+                "label": "Distinct states",
+                "value": "4,799,352"
+              },
+              {
+                "label": "Generated states",
+                "value": "67,076,255"
+              },
+              {
+                "label": "Workers",
+                "value": "12"
+              },
+              {
+                "label": "Spock version",
+                "value": "0.21.0"
+              }
+            ],
+            "barsTitle": "Best wall time per tool · lower is better",
+            "bars": [
+              {
+                "label": "spock",
+                "secs": 0.136079,
+                "ours": true,
+                "ratioLabel": "best"
+              },
+              {
+                "label": "sTLA+",
+                "secs": 0.204229,
+                "ours": false,
+                "ratioLabel": "1.50×"
+              },
+              {
+                "label": "warpspec",
+                "secs": 0.736973,
+                "ours": false,
+                "ratioLabel": "5.42×"
+              },
+              {
+                "label": "manyan",
+                "secs": 5.873962,
+                "ours": false,
+                "ratioLabel": "43.17×"
+              },
+              {
+                "label": "everystate",
+                "secs": 40.791697,
+                "ours": false,
+                "ratioLabel": "299.76×"
+              },
+              {
+                "label": "TLC",
+                "secs": 47.244011,
+                "ours": false,
+                "ratioLabel": "347.18×"
+              },
+              {
+                "label": "Quint",
+                "secs": 54.127894,
+                "ours": false,
+                "ratioLabel": "397.77×"
+              }
+            ],
+            "barsCaption": "Multipliers compare each elapsed time to the fastest completed run. Small differences can vary between runs."
+          }
+        },
+        {
+          "slug": "readers-writers-4",
+          "rubric": "ReadersWriters",
+          "detail": "4 actors",
+          "scale": "2,192,020",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.115778
+          },
+          "stla": {
+            "kind": "ok",
+            "secs": 0.237992
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 1.090469
+          },
+          "manyan": {
+            "kind": "ok",
+            "secs": 3.081111
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 9.127638
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 12.637504
+          },
+          "quint": {
+            "kind": "ok",
+            "secs": 29.012283
+          },
+          "summary": "Several readers can share a resource. Check that a writer always has exclusive access.",
+          "specPath": "specs/readers_writers.spock",
+          "reproduceCmd": "python3 bench/featured/run.py readers_writers_4 --gpu --warmup",
+          "telemetry": {
+            "facts": [
+              {
+                "label": "Distinct states",
+                "value": "2,192,020"
+              },
+              {
+                "label": "Generated states",
+                "value": "7,069,237"
+              },
+              {
+                "label": "Workers",
+                "value": "12"
+              },
+              {
+                "label": "Spock version",
+                "value": "0.21.0"
+              }
+            ],
+            "barsTitle": "Best wall time per tool · lower is better",
+            "bars": [
+              {
+                "label": "spock",
+                "secs": 0.115778,
+                "ours": true,
+                "ratioLabel": "best"
+              },
+              {
+                "label": "sTLA+",
+                "secs": 0.237992,
+                "ours": false,
+                "ratioLabel": "2.06×"
+              },
+              {
+                "label": "warpspec",
+                "secs": 1.090469,
+                "ours": false,
+                "ratioLabel": "9.42×"
+              },
+              {
+                "label": "manyan",
+                "secs": 3.081111,
+                "ours": false,
+                "ratioLabel": "26.61×"
+              },
+              {
+                "label": "everystate",
+                "secs": 9.127638,
+                "ours": false,
+                "ratioLabel": "78.84×"
+              },
+              {
+                "label": "TLC",
+                "secs": 12.637504,
+                "ours": false,
+                "ratioLabel": "109.15×"
+              },
+              {
+                "label": "Quint",
+                "secs": 29.012283,
+                "ours": false,
+                "ratioLabel": "250.59×"
+              }
+            ],
+            "barsCaption": "Multipliers compare each elapsed time to the fastest completed run. Small differences can vary between runs."
+          }
+        },
+        {
+          "slug": "ewd426-7",
+          "rubric": "EWD426 TokenRing",
+          "detail": "7 nodes",
+          "scale": "823,543",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.270261
+          },
+          "stla": {
+            "kind": "ok",
+            "secs": 0.170821
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 7.693225
+          },
+          "manyan": {
+            "kind": "ok",
+            "secs": 3.136371
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 3.816019
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 21.718048
+          },
+          "quint": {
+            "kind": "ok",
+            "secs": 32.504539
+          },
+          "summary": "From every starting configuration, does the seven-node ring eventually stabilize and stay stable? Every port checks this temporal property with weak fairness.",
+          "specPath": "specs/token_ring.spock",
+          "reproduceCmd": "python3 bench/featured/run.py ewd426_7 --gpu --warmup",
+          "telemetry": {
+            "facts": [
+              {
+                "label": "Distinct states",
+                "value": "823,543"
+              },
+              {
+                "label": "Generated states",
+                "value": "5,176,556"
+              },
+              {
+                "label": "Workers",
+                "value": "12"
+              },
+              {
+                "label": "Spock version",
+                "value": "0.21.0"
+              }
+            ],
+            "barsTitle": "Best wall time per tool · lower is better",
+            "bars": [
+              {
+                "label": "sTLA+",
+                "secs": 0.170821,
+                "ours": false,
+                "ratioLabel": "best"
+              },
+              {
+                "label": "spock",
+                "secs": 0.270261,
+                "ours": true,
+                "ratioLabel": "1.58×"
+              },
+              {
+                "label": "manyan",
+                "secs": 3.136371,
+                "ours": false,
+                "ratioLabel": "18.36×"
+              },
+              {
+                "label": "everystate",
+                "secs": 3.816019,
+                "ours": false,
+                "ratioLabel": "22.34×"
+              },
+              {
+                "label": "warpspec",
+                "secs": 7.693225,
+                "ours": false,
+                "ratioLabel": "45.04×"
+              },
+              {
+                "label": "TLC",
+                "secs": 21.718048,
+                "ours": false,
+                "ratioLabel": "127.14×"
+              },
+              {
+                "label": "Quint",
+                "secs": 32.504539,
+                "ours": false,
+                "ratioLabel": "190.28×"
+              }
+            ],
+            "barsCaption": "Multipliers compare each elapsed time to the fastest completed run. Small differences can vary between runs."
+          }
+        }
+      ]
+    },
+    {
+      "title": "Earlier runs · Apple M4 Pro · 12 workers / Metal GPU · 120 s timeout",
+      "rows": [
         {
           "slug": "two-phase-10",
           "rubric": "TwoPhase",
@@ -1057,901 +1173,11 @@
               "caption": "Spock peak 100% (avg 77%) · warpspec (GPU) peak 100%"
             }
           }
-        },
-        {
-          "slug": "tcommit-14",
-          "rubric": "TCommit",
-          "detail": "14 RMs",
-          "scale": "4,799,352",
-          "spock": {
-            "kind": "ok",
-            "secs": 0.074
-          },
-          "warpspec": {
-            "kind": "ok",
-            "secs": 0.124
-          },
-          "manyan": {
-            "kind": "ok",
-            "secs": 3.763
-          },
-          "everystate": {
-            "kind": "ok",
-            "secs": 23.447
-          },
-          "tlc": {
-            "kind": "ok",
-            "secs": 30.91
-          },
-          "quint": {
-            "kind": "ok",
-            "secs": 36.986
-          },
-          "summary": "Transaction Commit across 14 resource managers (4.80M states) finished in 88 ms — 514× faster than TLC and 3.0× faster than warpspec.",
-          "specPath": "specs/tcommit.spock",
-          "reproduceCmd": "spock check specs/tcommit.spock --gpu --no-cache",
-          "telemetry": {
-            "facts": [
-              {
-                "label": "Generated & Depth",
-                "value": "67.08M gen · depth 29"
-              },
-              {
-                "label": "Throughput",
-                "value": "33.05M states/s",
-                "good": true
-              },
-              {
-                "label": "Unified Memory",
-                "value": "148 MB · 32 B/st",
-                "good": false
-              },
-              {
-                "label": "Metal GPU",
-                "value": "97% GPU · 145 ms (2.07 s CPU)",
-                "good": true
-              }
-            ],
-            "barsTitle": "Worker scaling & Metal GPU (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 35 ms · exact BFS",
-            "bars": [
-              {
-                "label": "1 worker",
-                "secs": 6.8212,
-                "ours": false,
-                "ratioLabel": "1.0×"
-              },
-              {
-                "label": "4 workers",
-                "secs": 3.4961,
-                "ours": false,
-                "ratioLabel": "1.95×"
-              },
-              {
-                "label": "8 workers",
-                "secs": 2.9312,
-                "ours": false,
-                "ratioLabel": "2.33×"
-              },
-              {
-                "label": "12 workers",
-                "secs": 2.0717,
-                "ours": false,
-                "ratioLabel": "3.29×"
-              },
-              {
-                "label": "Metal GPU",
-                "secs": 0.1452,
-                "ours": true,
-                "ratioLabel": "47×"
-              }
-            ],
-            "memoryPlot": {
-              "title": "Live unified memory (RSS + GPU)",
-              "unit": "MB",
-              "peak": 148.4,
-              "points": [
-                3.8,
-                3.8,
-                3.8,
-                148.4,
-                148.4,
-                148.4,
-                148.4,
-                148.4,
-                148.4,
-                23.2,
-                23.2,
-                23.2
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock 148 MB · 32 B/state"
-            },
-            "utilPlot": {
-              "title": "CPU utilization (% of 12 cores)",
-              "unit": "%",
-              "peak": 100,
-              "points": [
-                0,
-                0,
-                0,
-                0.2,
-                0.2,
-                0.2,
-                0.2,
-                0.2,
-                0.2,
-                0.2,
-                0.2,
-                0.2
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock peak 0% (avg 0%)"
-            },
-            "gpuPlot": {
-              "title": "Metal GPU utilization (% of 16 cores)",
-              "unit": "%",
-              "peak": 100,
-              "points": [
-                0,
-                0,
-                0,
-                65,
-                65,
-                65,
-                65,
-                65,
-                65,
-                97,
-                97,
-                97
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock peak 97% (avg 54%)"
-            }
-          }
-        },
-        {
-          "slug": "readers-writers-4",
-          "rubric": "ReadersWriters",
-          "detail": "4 actors",
-          "scale": "2,192,020",
-          "spock": {
-            "kind": "ok",
-            "secs": 0.08
-          },
-          "warpspec": {
-            "kind": "ok",
-            "secs": 0.168
-          },
-          "manyan": {
-            "kind": "ok",
-            "secs": 1.674
-          },
-          "everystate": {
-            "kind": "ok",
-            "secs": 7.643
-          },
-          "tlc": {
-            "kind": "ok",
-            "secs": 6.012
-          },
-          "quint": {
-            "kind": "ok",
-            "secs": 21.638
-          },
-          "summary": "2.19M exact states in 214 ms — 29.6× faster than TLC and 107× faster than Quint.",
-          "specPath": "specs/readers_writers.spock",
-          "reproduceCmd": "spock check specs/readers_writers.spock --gpu --no-cache",
-          "telemetry": {
-            "facts": [
-              {
-                "label": "Generated & Depth",
-                "value": "7.07M gen · depth 17"
-              },
-              {
-                "label": "Throughput",
-                "value": "6.49M states/s",
-                "good": true
-              },
-              {
-                "label": "Unified Mem (vs warpspec (GPU))",
-                "value": "166 MB vs 774 MB",
-                "good": true
-              },
-              {
-                "label": "Metal GPU",
-                "value": "49% GPU · 338 ms (947 ms CPU)",
-                "good": true
-              }
-            ],
-            "barsTitle": "Worker scaling & Metal GPU (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 265 ms · exact BFS",
-            "bars": [
-              {
-                "label": "1 worker",
-                "secs": 4.0473,
-                "ours": false,
-                "ratioLabel": "1.0×"
-              },
-              {
-                "label": "4 workers",
-                "secs": 1.178,
-                "ours": false,
-                "ratioLabel": "3.44×"
-              },
-              {
-                "label": "8 workers",
-                "secs": 0.9576,
-                "ours": false,
-                "ratioLabel": "4.23×"
-              },
-              {
-                "label": "12 workers",
-                "secs": 0.9466,
-                "ours": false,
-                "ratioLabel": "4.28×"
-              },
-              {
-                "label": "Metal GPU",
-                "secs": 0.338,
-                "ours": true,
-                "ratioLabel": "12×"
-              }
-            ],
-            "memoryPlot": {
-              "title": "Live unified memory (RSS + GPU)",
-              "unit": "MB",
-              "peak": 4226.7,
-              "points": [
-                33.5,
-                33.5,
-                33.5,
-                33.5,
-                33.5,
-                33.5,
-                166.3,
-                166.3,
-                166.3,
-                166.3,
-                166.3,
-                166.3
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "warpspec (GPU)",
-                  "tone": "warpspec",
-                  "points": [
-                    0.2,
-                    138,
-                    151.7,
-                    151.7,
-                    151.6,
-                    151.6,
-                    151.6,
-                    152.2,
-                    152.3,
-                    152.4,
-                    152.6,
-                    230.6
-                  ]
-                },
-                {
-                  "label": "manyan",
-                  "tone": "manyan",
-                  "points": [
-                    8.8,
-                    161.3,
-                    221.9,
-                    325.4,
-                    357.8,
-                    369.6,
-                    374.4,
-                    384.1,
-                    396.7,
-                    403.2,
-                    433.6,
-                    450.2
-                  ]
-                },
-                {
-                  "label": "TLC",
-                  "tone": "tlc",
-                  "points": [
-                    0.3,
-                    261.9,
-                    528.6,
-                    918.9,
-                    1307,
-                    1581.6,
-                    2104.7,
-                    2655.9,
-                    3302.8,
-                    3340.3,
-                    4206.7,
-                    4225.8
-                  ]
-                },
-                {
-                  "label": "everystate",
-                  "tone": "everystate",
-                  "points": [
-                    20.5,
-                    106.3,
-                    210.4,
-                    305.5,
-                    359.9,
-                    404.9,
-                    442.1,
-                    452.3,
-                    453.8,
-                    465.4,
-                    535,
-                    538
-                  ]
-                }
-              ],
-              "baseline": {
-                "label": "warpspec (GPU)",
-                "points": [
-                  0.2,
-                  138,
-                  151.7,
-                  151.7,
-                  151.6,
-                  151.6,
-                  151.6,
-                  152.2,
-                  152.3,
-                  152.4,
-                  152.6,
-                  230.6
-                ]
-              },
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock 166 MB · warpspec (GPU) 774 MB · manyan 450 MB · TLC 4.2 GB · everystate 538 MB"
-            },
-            "utilPlot": {
-              "title": "CPU utilization (% of 12 cores)",
-              "unit": "%",
-              "peak": 100,
-              "points": [
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "warpspec (GPU)",
-                  "tone": "warpspec",
-                  "points": [
-                    0,
-                    0,
-                    2.6,
-                    4.8,
-                    0.4,
-                    0.3,
-                    0.1,
-                    0.2,
-                    0.2,
-                    0.1,
-                    0.1,
-                    0.1
-                  ]
-                },
-                {
-                  "label": "manyan",
-                  "tone": "manyan",
-                  "points": [
-                    0,
-                    2.5,
-                    3.4,
-                    4.9,
-                    5.7,
-                    5.6,
-                    5.1,
-                    4.3,
-                    4.9,
-                    4.7,
-                    4.9,
-                    5.4
-                  ]
-                },
-                {
-                  "label": "TLC",
-                  "tone": "tlc",
-                  "points": [
-                    0,
-                    29.4,
-                    72.3,
-                    61.6,
-                    48.8,
-                    42.4,
-                    67.1,
-                    64.5,
-                    73.2,
-                    68.3,
-                    74.4,
-                    4.4
-                  ]
-                },
-                {
-                  "label": "everystate",
-                  "tone": "everystate",
-                  "points": [
-                    0,
-                    37.2,
-                    80.9,
-                    78.1,
-                    73.8,
-                    78.2,
-                    80.1,
-                    80,
-                    78.5,
-                    81.1,
-                    79.2,
-                    76.9
-                  ]
-                }
-              ],
-              "baseline": {
-                "label": "warpspec (GPU)",
-                "points": [
-                  0,
-                  0,
-                  2.6,
-                  4.8,
-                  0.4,
-                  0.3,
-                  0.1,
-                  0.2,
-                  0.2,
-                  0.1,
-                  0.1,
-                  0.1
-                ]
-              },
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock peak 0% (avg 0%) · warpspec (GPU) 5% · manyan 6% · TLC 77% · everystate 81%"
-            },
-            "gpuPlot": {
-              "title": "Metal GPU utilization (% of 16 cores)",
-              "unit": "%",
-              "peak": 100,
-              "points": [
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                49
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "warpspec (GPU)",
-                  "tone": "warpspec",
-                  "points": [
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0
-                  ]
-                }
-              ],
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock peak 49% (avg 5%) · warpspec (GPU) peak 100% · manyan, TLC, everystate: 0% (CPU-only)"
-            }
-          }
-        },
-        {
-          "slug": "ewd426-7",
-          "rubric": "EWD426 TokenRing",
-          "detail": "7 nodes",
-          "scale": "823,543",
-          "spock": {
-            "kind": "ok",
-            "secs": 0.267
-          },
-          "warpspec": {
-            "kind": "ok",
-            "secs": 2.216
-          },
-          "manyan": {
-            "kind": "ok",
-            "secs": 1.973
-          },
-          "everystate": {
-            "kind": "ok",
-            "secs": 0.858
-          },
-          "tlc": {
-            "kind": "ok",
-            "secs": 13.858
-          },
-          "quint": {
-            "kind": "err",
-            "label": "TLC error"
-          },
-          "summary": "Dijkstra self-stabilizing 7-node token ring (823K states) in 115 ms — 31× faster than warpspec and 15× faster than TLC.",
-          "specPath": "specs/token_ring.spock",
-          "reproduceCmd": "spock check specs/token_ring.spock --no-cache",
-          "telemetry": {
-            "facts": [
-              {
-                "label": "Generated & Depth",
-                "value": "5.18M gen · depth 1"
-              },
-              {
-                "label": "Throughput",
-                "value": "1.48M states/s",
-                "good": true
-              },
-              {
-                "label": "Unified Mem (vs everystate)",
-                "value": "423 MB vs 2028 MB",
-                "good": true
-              },
-              {
-                "label": "Metal GPU",
-                "value": "98% GPU · 558 ms (917 ms CPU)",
-                "good": true
-              }
-            ],
-            "barsTitle": "Worker scaling & Metal GPU (vs 1w)",
-            "barsCaption": "JIT + parse overhead: 292 ms · exact BFS",
-            "bars": [
-              {
-                "label": "1 worker",
-                "secs": 1.5602,
-                "ours": false,
-                "ratioLabel": "1.0×"
-              },
-              {
-                "label": "4 workers",
-                "secs": 0.8074,
-                "ours": false,
-                "ratioLabel": "1.93×"
-              },
-              {
-                "label": "8 workers",
-                "secs": 0.7307,
-                "ours": false,
-                "ratioLabel": "2.14×"
-              },
-              {
-                "label": "12 workers",
-                "secs": 0.9172,
-                "ours": false,
-                "ratioLabel": "1.70×"
-              },
-              {
-                "label": "Metal GPU",
-                "secs": 0.5577,
-                "ours": true,
-                "ratioLabel": "2.80×"
-              }
-            ],
-            "memoryPlot": {
-              "title": "Live unified memory (RSS + GPU)",
-              "unit": "MB",
-              "peak": 2027.5,
-              "points": [
-                0.2,
-                119.9,
-                119.9,
-                146.4,
-                167.6,
-                381,
-                381,
-                406.1,
-                406.2,
-                406.2,
-                406.2,
-                422.8
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "everystate",
-                  "tone": "everystate",
-                  "points": [
-                    66,
-                    216,
-                    421.6,
-                    1982.8,
-                    1998.1,
-                    2013.9,
-                    2027.1,
-                    2027.5,
-                    2027.5,
-                    2027.2,
-                    2027.2,
-                    2027.2
-                  ]
-                },
-                {
-                  "label": "manyan",
-                  "tone": "manyan",
-                  "points": [
-                    32.9,
-                    190.8,
-                    418.3,
-                    420.8,
-                    425.2,
-                    426.7,
-                    428.3,
-                    433.6,
-                    442.1,
-                    443.2,
-                    524.9,
-                    572.4
-                  ]
-                },
-                {
-                  "label": "warpspec (GPU)",
-                  "tone": "warpspec",
-                  "points": [
-                    160.5,
-                    820.8,
-                    820.6,
-                    688.1,
-                    502.2,
-                    510.4,
-                    522.1,
-                    616.3,
-                    617.3,
-                    664.9,
-                    665.3,
-                    689.4
-                  ]
-                },
-                {
-                  "label": "TLC",
-                  "tone": "tlc",
-                  "points": [
-                    0.2,
-                    530.2,
-                    1118.9,
-                    1673.3,
-                    1668.4,
-                    1655.5,
-                    1661.2,
-                    1702.8,
-                    1702.8,
-                    1702.8,
-                    1702.8,
-                    1703.1
-                  ]
-                }
-              ],
-              "baseline": {
-                "label": "everystate (12w)",
-                "points": [
-                  66,
-                  216,
-                  421.6,
-                  1982.8,
-                  1998.1,
-                  2013.9,
-                  2027.1,
-                  2027.5,
-                  2027.5,
-                  2027.2,
-                  2027.2,
-                  2027.2
-                ]
-              },
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock 423 MB · everystate 2.0 GB · manyan 572 MB · warpspec (GPU) 951 MB · TLC 1.7 GB"
-            },
-            "utilPlot": {
-              "title": "CPU utilization (% of 12 cores)",
-              "unit": "%",
-              "peak": 100,
-              "points": [
-                0,
-                0,
-                0,
-                6.4,
-                0.1,
-                0.1,
-                0.1,
-                0.1,
-                0.7,
-                0.7,
-                0.7,
-                0.7
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "everystate",
-                  "tone": "everystate",
-                  "points": [
-                    0,
-                    0,
-                    0,
-                    15.4,
-                    30,
-                    51.9,
-                    67.7,
-                    67.7,
-                    67.7,
-                    2.7,
-                    2.7,
-                    2.7
-                  ]
-                },
-                {
-                  "label": "manyan",
-                  "tone": "manyan",
-                  "points": [
-                    0,
-                    3.9,
-                    5.6,
-                    5.7,
-                    6.1,
-                    6.8,
-                    7.1,
-                    7.6,
-                    6.6,
-                    7.1,
-                    7.1,
-                    7.4
-                  ]
-                },
-                {
-                  "label": "warpspec (GPU)",
-                  "tone": "warpspec",
-                  "points": [
-                    0,
-                    7,
-                    7,
-                    7.1,
-                    8,
-                    8.1,
-                    8.2,
-                    0.5,
-                    0.3,
-                    1.1,
-                    0.6,
-                    1.2
-                  ]
-                },
-                {
-                  "label": "TLC",
-                  "tone": "tlc",
-                  "points": [
-                    0,
-                    37.7,
-                    46.3,
-                    40.1,
-                    40.5,
-                    38.2,
-                    8.3,
-                    8.6,
-                    8.3,
-                    8.3,
-                    8.3,
-                    3.8
-                  ]
-                }
-              ],
-              "baseline": {
-                "label": "everystate (12w)",
-                "points": [
-                  0,
-                  0,
-                  0,
-                  15.4,
-                  30,
-                  51.9,
-                  67.7,
-                  67.7,
-                  67.7,
-                  2.7,
-                  2.7,
-                  2.7
-                ]
-              },
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock peak 6% (avg 1%) · everystate 68% · manyan 8% · warpspec (GPU) 11% · TLC 59%"
-            },
-            "gpuPlot": {
-              "title": "Metal GPU utilization (% of 16 cores)",
-              "unit": "%",
-              "peak": 100,
-              "points": [
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                61,
-                98,
-                93,
-                0
-              ],
-              "primaryLabel": "Spock (GPU)",
-              "baselines": [
-                {
-                  "label": "warpspec (GPU)",
-                  "tone": "warpspec",
-                  "points": [
-                    0,
-                    0,
-                    56,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0
-                  ]
-                }
-              ],
-              "xStart": "0%",
-              "xMid": "50% run",
-              "xEnd": "100%",
-              "caption": "Spock peak 98% (avg 21%) · warpspec (GPU) peak 100% · everystate, manyan, TLC: 0% (CPU-only)"
-            }
-          }
         }
       ]
     },
     {
-      "title": "Protocol & mega-state models (up to 562M exact states)",
+      "title": "Earlier runs · Apple M4 Pro · protocol models up to 562M states",
       "rows": [
         {
           "slug": "bakery-2",

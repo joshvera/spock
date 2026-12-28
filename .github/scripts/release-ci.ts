@@ -49,13 +49,18 @@ async function inspectPayloads(root: string, manifest: Manifest): Promise<void> 
     requireThat(pkg.name === name && pkg.version === manifest.version, `packed npm version differs: ${name}`);
   }
   const vendor = await tarFiles(localFile(root, manifest.npm["spock-cli"]!.path));
-  const expectedPaths = Object.values(TARGETS).map(p => `package/vendor/${p}/${p === "win32-x64" ? "spock.exe" : "spock"}`);
+  const expectedPaths = Object.values(TARGETS).filter(p => p !== null)
+    .map(p => `package/vendor/${p}/${p === "win32-x64" ? "spock.exe" : "spock"}`);
   requireThat(sameNames([...vendor.keys()].filter(p => p.startsWith("package/vendor/")), expectedPaths), "unexpected vendor file inventory");
   for (const [target, platform] of Object.entries(TARGETS)) {
     const path = manifest.archives[archiveName(target)]!.path;
     const native = target.includes("windows") ? await zipMember(join(root, path))
       : await tarMember(localFile(root, path), "spock");
     requireThat(native.byteLength > 0 && native.byteLength <= 64 * 1024 * 1024, "native binary exceeds verifier size contract");
+    if (platform === null) {
+      requireThat(Buffer.from(native).includes("libcuda.so.1"), `missing CUDA driver support: ${target}`);
+      continue;
+    }
     const file = vendor.get(`package/vendor/${platform}/${platform === "win32-x64" ? "spock.exe" : "spock"}`)!;
     requireThat(hash(new Uint8Array(await file.arrayBuffer())) === hash(native), `vendor/archive differs: ${target}`);
   }

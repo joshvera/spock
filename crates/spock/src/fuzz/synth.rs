@@ -1,15 +1,11 @@
-//! Full-language `.spock` spec synthesizer:
-//! - 12 targeted language archetypes covering ~95%+ of Spock's types, builtins, temporal/branching/
-//!   past/probabilistic properties, generics, traits, floats, rationals, text, bitvecs, HOFs, and
-//!   model clauses.
-//! - Archetype 12: a true type-directed random program generator that builds fresh typed state
-//!   structs, nested expression trees, action trees, and invariants on every seed.
+//! Targeted Spock models and a type-directed random program generator.
+//! Keep the generator last so the scheduler can give it extra weight.
 
 use std::fmt::Write as _;
 
 use super::Rng;
 
-pub const NUM_ARCHETYPES: usize = 18;
+pub const NUM_ARCHETYPES: usize = 19;
 
 pub fn synthesize_spec(archetype: usize, rng: &mut Rng) -> String {
     match archetype % NUM_ARCHETYPES {
@@ -30,8 +26,43 @@ pub fn synthesize_spec(archetype: usize, rng: &mut Rng) -> String {
         14 => synth_actors(rng),
         15 => synth_edge_exprs(rng),
         16 => synth_try_op_sroa_por(rng),
+        17 => synth_contracts(rng),
         _ => synth_type_directed_random(rng),
     }
+}
+
+/// A debit reaches zero in a bounded number of steps. Tighten one
+/// boundary or pass zero to exercise failures, including before a guard.
+fn synth_contracts(rng: &mut Rng) -> String {
+    let amount = rng.range(1, 3);
+    let initial = amount * rng.range(1, 5);
+    let fault = rng.usize(6);
+    let argument = if fault == 0 { 0 } else { amount };
+    let funds = if fault == 1 { "n < b" } else { "n <= b" };
+    let debit = if fault == 2 { "result > 0" } else { "result == b - n" };
+    let payment =
+        if fault == 3 { "result.balance > 0" } else { "result.balance == self.balance - n" };
+    format!(
+        r#"type Balance = Int where self >= 0;
+fn debit(b: Balance, n: Int) -> Balance
+    requires n > 0 && {funds}
+    ensures {debit}
+{{ b - n }}
+struct S {{ balance: Balance }}
+impl S {{
+    action init() -> S {{ S {{ balance: {initial} }} }}
+    action pay(self, n: Int) -> S
+        requires n > 0
+        ensures {payment}
+    {{
+        require n > 0 && self.balance >= n;
+        S {{ balance: debit(self.balance, n) }}
+    }}
+    action next(self) -> S {{ self.pay({argument}) }}
+}}
+model m {{ init = S::init; next = S::next; deadlock = false; }}
+"#
+    )
 }
 
 /// Archetype 0: Multi-process atoms, tagged enums, Map<Proc, Phase>, Set<Proc>, symmetry,

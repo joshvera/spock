@@ -154,6 +154,254 @@ Inv == Len(v) = 0
 }
 
 #[test]
+fn overlapping_action_bindings_must_all_hold() {
+    let tla = r#"
+---- MODULE Intersect ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == ACTION
+Spec == Init /\ [][Next]_x
+Safe == x = 0
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [true, false] {
+        for action in [
+            r"x' = 1 /\ UNCHANGED x",
+            r"x' = x /\ x' = 1",
+            r"x' = 1 /\ x' = x",
+            r"x' \in {0, 1} /\ UNCHANGED x",
+            r"x' \in {0} /\ x' \in {0, 1}",
+        ] {
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let m = migrate_str(&tla.replace("ACTION", action), Some(cfg), &options).unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{action}: {:?}", m.typecheck_errors);
+            assert_eq!(check_migrated("intersect.spock", &m.code).outcome, Outcome::Ok, "{action}");
+        }
+    }
+}
+
+#[test]
+fn a_guard_arm_of_a_fair_action_can_take_a_changing_edge() {
+    let tla = r#"
+---- MODULE Mixed ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+A == ACTION
+Spec == Init /\ [][Next]_x /\ FAIR_(x)(A)
+One == <>(x = 1)
+Two == <>(x = 2)
+====
+"#;
+    for optimize in [true, false] {
+        for fairness in ["WF", "SF"] {
+            let check = |action: &str, goal: &str| {
+                let cfg = format!("SPECIFICATION Spec\nPROPERTY {goal}\n");
+                let source = tla.replace("ACTION", action).replace("FAIR", fairness);
+                let options = MigrateOptions { optimize, ..Default::default() };
+                let m = migrate_str(&source, Some(&cfg), &options).unwrap();
+                assert!(m.typecheck_errors.is_empty(), "{action}: {:?}", m.typecheck_errors);
+                check_migrated("mixed.spock", &m.code).outcome
+            };
+            // The toggle is fair because 0 -> 1 satisfies the first arm.
+            let action = r"x = 0 \/ x' = 2";
+            assert!(matches!(check(action, "Two"), Outcome::TemporalViolated { .. }));
+            assert_eq!(check(action, "One"), Outcome::Ok);
+            // Neither a singleton self choice nor an empty choice can enable a move.
+            assert_eq!(check(r"x = 0 \/ x' \in {x}", "One"), Outcome::Ok);
+            assert!(matches!(
+                check(r"x = 1 \/ x' \in {}", "One"),
+                Outcome::TemporalViolated { .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn unprimed_fairness_is_an_assumption_only_in_the_spec() {
+    // The explicit domain preserves all taken edges and supplies a
+    // different value at every state. TLC needs this binding for ENABLED.
+    let tla = r#"
+---- MODULE FairGuard ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Guard == x = 0
+K == 0
+C == K
+Plain == Init /\ [][Next]_x
+Fair == FAIR
+Live == Plain /\ Fair
+One == <>(x = 1)
+Two == <>(x = 2)
+Three == <>(x = 3)
+====
+"#;
+    for optimize in [true, false] {
+        for fairness in ["WF_", "SF_"] {
+            let check = |spec: &str, clause: &str, prop: &str| {
+                let cfg = format!("SPECIFICATION {spec}\nPROPERTY {prop}\n");
+                let source = tla.replace("FAIR", &format!("{fairness}{clause}"));
+                let options = MigrateOptions { optimize, ..Default::default() };
+                let m = migrate_str(&source, Some(&cfg), &options).unwrap();
+                assert!(m.typecheck_errors.is_empty(), "{clause}: {:?}", m.typecheck_errors);
+                check_migrated("fair_guard.spock", &m.code).outcome
+            };
+            for guard in ["TRUE", "x = 0", "Guard", r"TRUE /\ x' \in 0..2", r"x = 0 /\ x' \in 0..2"]
+            {
+                let clause = format!("(x)({guard})");
+                assert!(matches!(
+                    check("Plain", &clause, "Fair"),
+                    Outcome::TemporalViolated { .. }
+                ));
+                assert_eq!(check("Live", &clause, "One"), Outcome::Ok, "{guard}");
+                assert!(matches!(
+                    check("Live", &clause, "Three"),
+                    Outcome::TemporalViolated { .. }
+                ));
+            }
+            // Guard can be disabled permanently by reaching x = 1.
+            assert!(matches!(check("Live", "(x)(Guard)", "Two"), Outcome::TemporalViolated { .. }));
+            for clause in ["(C)(TRUE)", "(<<>>)(TRUE)", "(<<0, 0>>)(TRUE)"] {
+                assert_eq!(check("Plain", clause, "Fair"), Outcome::Ok);
+                assert!(matches!(check("Live", clause, "One"), Outcome::TemporalViolated { .. }));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_computed_guard_view_must_not_make_a_proof_vacuous() {
+    let tla = r#"
+---- MODULE GuardView ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+View == x % 1
+Spec == Init /\ [][Next]_x /\ CLAUSE
+Impossible == <>(x = 2)
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nPROPERTY Impossible\n";
+    for optimize in [true, false] {
+        for fairness in ["WF_", "SF_"] {
+            let migrate = |clause: &str| {
+                let options = MigrateOptions { optimize, ..Default::default() };
+                migrate_str(&tla.replace("CLAUSE", clause), Some(cfg), &options).unwrap()
+            };
+            let m = migrate(&format!("{fairness}View(TRUE)"));
+            assert!(
+                m.typecheck_errors.iter().any(|err| err.contains("explicit successor bindings"))
+            );
+            assert!(spock_types::load("guard.spock", &m.code, None).is_err());
+            for clause in [
+                format!(r"{fairness}View(x' \in 0..1)"),
+                format!(r"\A i \in 0..1 : {fairness}(i)(TRUE)"),
+                format!(r"\A i \in 0..1 : {fairness}(i)(x' \in 0..1)"),
+                format!(r"\A i \in 0..1 : {fairness}(i)(Next)"),
+                format!(r"\A i \in 0..1 : {fairness}(x)(x = i)"),
+            ] {
+                let m = migrate(&clause);
+                assert!(m.typecheck_errors.is_empty(), "{clause}: {:?}", m.typecheck_errors);
+                assert!(matches!(
+                    check_migrated("guard.spock", &m.code).outcome,
+                    Outcome::TemporalViolated { .. }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn intermittent_unprimed_guard_distinguishes_strong_and_weak_assumptions() {
+    // On the y-only cycle the guard recurs but never stays true.
+    let tla = r#"
+---- MODULE Intermittent ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x = 0 /\ ((x' = 0 /\ y' = 1-y) \/ (y = 1 /\ x' = 1 /\ UNCHANGED y))
+Spec == Init /\ [][Next]_<<x,y>> /\ WF_<<x,y>>(Next) /\ FAIR
+Wake == <>(x=1)
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nPROPERTY Wake\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [true, false] {
+        let check = |fairness: &str| {
+            let source = tla.replace("FAIR", &format!(r"{fairness}_(x)(x=0 /\ y=1)"));
+            let options = MigrateOptions { optimize, ..Default::default() };
+            let m = migrate_str(&source, Some(cfg), &options).unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}", m.typecheck_errors);
+            check_migrated("intermittent.spock", &m.code).outcome
+        };
+        assert!(matches!(check("WF"), Outcome::TemporalViolated { .. }));
+        assert_eq!(check("SF"), Outcome::Ok);
+    }
+}
+
+#[test]
+fn fairness_needs_a_successor_that_changes_the_view() {
+    let tla = r#"
+---- MODULE FairMove ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 - x /\ UNCHANGED y
+Spec == Init /\ [][Next]_<<x, y>>
+Flip(n) == x' = n - x /\ UNCHANGED y
+Other == Flip(1)
+View == x % 1
+Prop == FAIR
+====
+"#;
+    for optimize in [true, false] {
+        for fairness in ["WF_", "SF_"] {
+            for (expr, enabled) in [
+                ("(y)(Other)", false),
+                ("(View)(Other)", false),
+                ("(y)(Flip(1))", false),
+                (r"(y)(x' = 1 - x /\ UNCHANGED y)", false),
+                (r"(y)(x' \in {x, 1 - x} /\ UNCHANGED y)", false),
+                (r"(x)(x' \in {x} /\ UNCHANGED y)", false),
+                (r"(x)(x' \in {} /\ UNCHANGED y)", false),
+                (r"(x)(x' \in {x, 1 - x} /\ UNCHANGED y)", true),
+                ("(x)(Other)", true),
+                (r"(x)(y' = y /\ (x' = 1 - x \/ x' = x))", true),
+                (r"(x)(y' = y /\ (IF x = 0 THEN x' = 1 ELSE x' = 0))", true),
+                (r"(x)(y' = y /\ (\E n \in {1 - x} : x' = n))", true),
+                (r"(x)(y' = y /\ x' = 1 - y')", true),
+                (r"(x)(x' = 1 - x /\ x' > 4 /\ UNCHANGED y)", false),
+                (r"(x)(x' = 1 - x /\ UNCHANGED <<x, y>>)", false),
+                (r"(x)(x' = 1 - x /\ x' = x /\ UNCHANGED y)", false),
+                // An unspecified y' can differ from y even when Next never changes it.
+                ("(y)(x' = 1 - x)", true),
+            ] {
+                let prop = format!("{fairness}{expr}");
+                let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+                let options = MigrateOptions { optimize, ..Default::default() };
+                let m = migrate_str(&tla.replace("FAIR", &prop), Some(cfg), &options).unwrap();
+                assert!(m.typecheck_errors.is_empty(), "{prop}: {:?}", m.typecheck_errors);
+                let result = check_migrated("fair_move.spock", &m.code).outcome;
+                // An enabled move makes the initial infinite stutter unfair.
+                if enabled {
+                    assert!(
+                        matches!(result, Outcome::TemporalViolated { .. }),
+                        "{prop}: {result:?}"
+                    );
+                } else {
+                    assert_eq!(result, Outcome::Ok, "{prop}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn fairness_projects_both_enabled_and_taken_steps() {
     // Next flips x but cannot change y. Fairness on y alone cannot
     // exclude the infinite initial stutter. Compare FuzzTLA irontla-038-v10.
@@ -1614,11 +1862,30 @@ fn fairness_in_a_property_that_cannot_be_written_is_refused() {
     };
     // The subscript names what the property binds.
     refused(CYCLE, "A \\/ T", "\\A i \\in {1, 2} : (WF_(<<x, i>>)(A) => <>(y = i))");
-    // `A` lets `y` be anything, and `Next` steps it both ways, so running `A` would count only
-    // one of them. Nor can these be written out: the subscript has `y`, or the choice may be empty.
+    // Computed views over an unsaid variable or coupled primed constraints cannot be written out.
     let next = "(A /\\ y' = y) \\/ (A /\\ y' = 1 - y)";
-    refused("x' = 1 - x", next, "WF_vars(A) => <>(x = 1)");
-    refused("x' \\in {v \\in {0, 1} : v > x}", next, "WF_x(A) => <>(x = 1)");
+    refused("x' = 1 - x", next, "WF_(x + y)(A) => <>(x = 1)");
+    refused("x' \\in {0, 1} /\\ x' > y'", "x' = 1 - x /\\ y' = y", "WF_x(A) => <>(x = 1)");
+    // Actions with an unconstrained bare variable in the subscript or a primed choice are
+    // lowered directly to exact enabledness formulas matching TLC.
+    assert_ends_as_tlc(
+        "WF_vars with unsaid bare y",
+        &fairness_model("x' = 1 - x", next, "WF_vars(A) => <>(x = 1)"),
+        LIVE_CFG,
+        Tlc::Ok(4),
+    );
+    assert_ends_as_tlc(
+        "WF_x with primed choice",
+        &fairness_model("x' \\in {v \\in {0, 1} : v > x}", next, "WF_x(A) => <>(x = 1)"),
+        LIVE_CFG,
+        Tlc::Ok(3),
+    );
+    assert_ends_as_tlc(
+        "WF_x with primed choice becomes disabled at x = 1",
+        &fairness_model("x' \\in {v \\in {0, 1} : v > x}", next, "WF_x(A) => []<>(x = 0)"),
+        LIVE_CFG,
+        Tlc::Liveness,
+    );
 }
 
 #[test]

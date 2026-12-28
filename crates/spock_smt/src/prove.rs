@@ -78,6 +78,9 @@ pub struct Failure {
     pub label: String,
     pub action: Option<ActionId>,
     pub target: String,
+    /// Exact clause or subexpression, if more precise than the named target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_span: Option<Span>,
     pub cti: Cti,
     pub smt: Option<String>,
 }
@@ -172,6 +175,7 @@ struct VcTask {
     label: String,
     action: Option<ActionId>,
     target: String,
+    target_span: Option<Span>,
     /// Optional stronger queries (short-circuit-free and/or without `wd(Ind)(s_cur)` hypotheses)
     /// tried in order first; if any is `Unsat`, `body` is guaranteed `Unsat`.
     fast_bodies: Vec<String>,
@@ -180,6 +184,8 @@ struct VcTask {
     /// Whether `s_cur` is declared (pre-state) and `s_next` is declared (post-state).
     has_pre: bool,
     has_post: bool,
+    /// A step's arguments, or the free input symbols of a universal function
+    /// obligation (no action, pre-state or post-state).
     step_args: Vec<(String, spock_ir::Ty, String)>,
     /// True when this obligation is an evaluation check inside an unordered short-circuiting
     /// quantifier/choose. A `Sat` counterexample degrades to `Unknown` ("evaluation order").
@@ -201,9 +207,16 @@ pub fn prove_with_progress(
     observer: &dyn ProveObserver,
 ) -> ProveReport {
     crate::stack::on_big_stack(|| {
+        let progress = ProveProgress::new(observer);
+        // Contracts are observable even on unused functions. Field projection
+        // and EPR only consider what the model reaches, so build the VCs on
+        // the original program before either optimization can drop a check.
+        if program.has_contracts() {
+            return prove_smt_body(program, options, &progress, Started::now());
+        }
         let flat = spock_ir::sroa::flatten_opaque_fields(program);
         let active = flat.as_ref().map_or(program, |f| &f.program);
-        let mut report = prove_here(active, options, &ProveProgress::new(observer));
+        let mut report = prove_here(active, options, &progress);
         if let Some(f) = &flat
             && let ProveOutcome::Failed { failures } = &mut report.outcome
         {
@@ -297,7 +310,29 @@ fn prove_smt_body(
         match Session::start(options.solver, options.timeout, options.dump_smt) {
             Ok(mut session) => match check_const_checks(&enc, options.solver, &mut session) {
                 Ok(ConstCheckResult::AllOk) => {}
-                Ok(ConstCheckResult::Failed { message, span }) => {
+                Ok(ConstCheckResult::Failed { message, span, contract }) => {
+                    if let Some(contract) = contract {
+                        return ProveReport {
+                            obligations: 1,
+                            proved: 0,
+                            failed: 1,
+                            unknown: 0,
+                            unknowns: Vec::new(),
+                            proved_total_maps: Vec::new(),
+                            elapsed: started.elapsed(),
+                            outcome: ProveOutcome::Failed {
+                                failures: vec![Failure {
+                                    kind: ObligationKind::WellDefined,
+                                    label: message,
+                                    action: None,
+                                    target: contract.label(program),
+                                    target_span: Some(span),
+                                    cti: Cti { pre: None, post: None },
+                                    smt: session.transcript().map(str::to_owned),
+                                }],
+                            },
+                        };
+                    }
                     return ProveReport {
                         obligations: 0,
                         proved: 0,
@@ -375,6 +410,7 @@ fn prove_smt_body(
                             label: "assumptions are contradictory (vacuous proof)".to_owned(),
                             action: None,
                             target: "assumptions".to_owned(),
+                            target_span: None,
                             cti: Cti { pre: None, post: None },
                             smt: None,
                         }],
@@ -490,7 +526,14 @@ fn prove_smt_body(
     let witness = options.check_vacuity
         && (!tasks.is_empty() || statically_proved > 0)
         && !enc.init_branches.iter().any(|b| b.guard == "true" && b.axioms.is_empty());
-    let queued = tasks.len() + usize::from(witness);
+    let contract_witnesses = enc
+        .function_contracts
+        .iter()
+        .filter(|(_, contract)| {
+            options.check_vacuity && (contract.smt != "true" || !contract.axioms.is_empty())
+        })
+        .collect::<Vec<_>>();
+    let queued = tasks.len() + usize::from(witness) + contract_witnesses.len();
     let total = queued + statically_proved + pre_unknowns.len();
     progress.planned(ObligationPlan { statically_proved, queued });
 
@@ -512,30 +555,38 @@ fn prove_smt_body(
             }
         };
 
+    // Existence is a separate query. The universal postcondition by
+    // itself would be trivially true over an empty argument domain.
+    if !contract_witnesses.is_empty() {
+        // Reuse the process across independent queries (one reset per
+        // function), especially for projects with many refined types.
+        let mut session = Session::start(options.solver, options.timeout, options.dump_smt);
+        for (fid, contract) in contract_witnesses {
+            let mut query = contract_prefix(contract);
+            writeln!(query, "(assert {})", contract.smt);
+            let label = format!("{} admits arguments satisfying its preconditions", contract.name);
+            let scope =
+                progress.start(ObligationId::new(results.len()), ObligationKind::Vacuity, &label);
+            let sat = session
+                .as_mut()
+                .map_err(|e| e.clone())
+                .and_then(|s| check_witness(s, &enc, &assumptions, &query));
+            let result = witness_result(
+                sat,
+                &label,
+                Some((&contract.name, enc.program.fns[fid.index()].span)),
+            );
+            scope.finish(result.progress_outcome());
+            results.push(result);
+        }
+    }
     if witness {
         // Report this separately and after ordinary VCs so a disabled branch
         // never hides an earlier well-definedness failure.
-        let kind = ObligationKind::Vacuity;
         let label = "initial state satisfiability under the model assumptions";
-        let scope = progress.start(ObligationId::new(tasks.len()), kind, label);
-        let result = match check_init_sat(&enc, &assumptions, options) {
-            Ok(CheckSat::Sat) => VcResult::Proved(ProofSource::Solver),
-            Ok(CheckSat::Unsat) => VcResult::Failed(Failure {
-                kind,
-                label: label.to_owned(),
-                action: None,
-                target: "init".to_owned(),
-                cti: Cti { pre: None, post: None },
-                smt: None,
-            }),
-            Ok(CheckSat::Unknown(reason)) => VcResult::Unknown(UnknownObligation {
-                kind,
-                label: label.to_owned(),
-                reason,
-                smt: None,
-            }),
-            Err(message) => VcResult::Error(message),
-        };
+        let scope =
+            progress.start(ObligationId::new(results.len()), ObligationKind::Vacuity, label);
+        let result = witness_result(check_init_sat(&enc, &assumptions, options), label, None);
         scope.finish(result.progress_outcome());
         results.push(result);
     }
@@ -656,6 +707,54 @@ fn check_assumptions_sat(enc: &Encoded<'_>, options: &ProveOptions) -> Result<Ch
     attach_transcript_on_err(res, &session)
 }
 
+fn witness_result(
+    sat: Result<CheckSat, String>,
+    label: &str,
+    function: Option<(&str, Span)>,
+) -> VcResult {
+    let kind = ObligationKind::Vacuity;
+    match sat {
+        Ok(CheckSat::Sat) => VcResult::Proved(ProofSource::Solver),
+        Ok(CheckSat::Unsat) => VcResult::Failed(Failure {
+            kind,
+            label: match function {
+                Some((name, _)) => format!(
+                    "{name} has no well-typed arguments satisfying its preconditions under the model assumptions (vacuous proof)"
+                ),
+                None => label.to_owned(),
+            },
+            action: None,
+            target: function.map_or("init", |(name, _)| name).to_owned(),
+            target_span: function.map(|(_, span)| span),
+            cti: Cti { pre: None, post: None },
+            smt: None,
+        }),
+        Ok(CheckSat::Unknown(reason)) => VcResult::Unknown(UnknownObligation {
+            kind,
+            label: label.to_owned(),
+            reason,
+            smt: None,
+        }),
+        Err(message) => VcResult::Error(message),
+    }
+}
+
+fn check_witness(
+    session: &mut Session,
+    enc: &Encoded<'_>,
+    assumptions: &str,
+    query: &str,
+) -> Result<CheckSat, String> {
+    let sat = session
+        .reset()
+        .and_then(|()| session.send(&enc.preamble))
+        .and_then(|()| session.send(assumptions))
+        .and_then(|()| session.send(query))
+        .and_then(|()| session.check_sat());
+    let checked = crosscheck_abstract_unsat(enc, session, assumptions, query, sat, false);
+    Ok(attach_transcript_on_err(checked, session)?.0)
+}
+
 /// Existential over branches and abstract parameters. The state is a total
 /// expression once its well-definedness obligations have been discharged.
 /// Do not assert the invariant here: it is a conclusion of initiation.
@@ -670,15 +769,7 @@ fn check_init_sat(
         if branch.guard == "false" {
             continue;
         }
-        let body = branch_guard(branch);
-        let sat = session
-            .reset()
-            .and_then(|()| session.send(&enc.preamble))
-            .and_then(|()| session.send(assumptions))
-            .and_then(|()| session.send(&body))
-            .and_then(|()| session.check_sat());
-        let checked = crosscheck_abstract_unsat(enc, &mut session, assumptions, &body, sat, false);
-        match attach_transcript_on_err(checked, &session)?.0 {
+        match check_witness(&mut session, enc, assumptions, &branch_guard(branch))? {
             CheckSat::Sat => return Ok(CheckSat::Sat),
             CheckSat::Unsat => {}
             unknown @ CheckSat::Unknown(_) => result = unknown,
@@ -866,12 +957,60 @@ fn wd_fast_bodies(
     out
 }
 
+/// Only the program preamble and model assumptions precede this prefix.
+/// In particular, no state invariant restricts a pure function's arguments.
+fn contract_prefix(contract: &NamedPred) -> Source {
+    let mut prefix = Source::default();
+    for sk in &contract.skolems {
+        sk.declare(&mut prefix);
+    }
+    for ax in &contract.axioms {
+        writeln!(prefix, "(assert {ax})");
+    }
+    prefix
+}
+
+fn build_contract_tasks(f: &spock_ir::Function, contract: &NamedPred, tasks: &mut Vec<VcTask>) {
+    let prefix = contract_prefix(contract);
+    // The first skolems are the (ordered) parameter symbols. Local witnesses
+    // introduced by the body do not belong in the reported counterexample.
+    let args = f.locals[..f.params as usize]
+        .iter()
+        .zip(&contract.skolems)
+        .map(|(local, symbol)| (local.name.clone(), local.ty, symbol.name.clone()))
+        .collect::<Vec<_>>();
+    let mut push = |reason: &str, goal: &str, uncertain_order, target_span| {
+        tasks.push(VcTask {
+            kind: ObligationKind::WellDefined,
+            label: format!("function {} / {reason}", contract.name),
+            target: reason.to_owned(),
+            target_span,
+            action: None,
+            fast_bodies: Vec::new(),
+            body: format!("{prefix}(assert (not {goal}))\n"),
+            has_pre: false,
+            has_post: false,
+            step_args: args.clone(),
+            uncertain_order,
+        });
+    };
+    for goal in &contract.choose_defined {
+        push("choose witness", goal, false, Some(f.span));
+    }
+    for ev in &contract.eval_checks {
+        push(&ev.reason, &ev.smt, ev.uncertain_order, ev.span);
+    }
+}
+
 fn build_tasks(
     enc: &Encoded<'_>,
     proved_dom_fns: &[String],
     guarantees_statuses: &[GuaranteesEnvStatus],
 ) -> (Vec<VcTask>, usize) {
     let mut tasks = Vec::new();
+    for (fid, contract) in &enc.function_contracts {
+        build_contract_tasks(&enc.program.fns[fid.index()], contract, &mut tasks);
+    }
     let mut statically_proved = 0usize;
     let state_def_id = enc.program.state.0 as usize;
     let num_fields = state_field_count(enc.program);
@@ -943,6 +1082,7 @@ fn build_tasks(
             .eval_checks
             .iter()
             .map(|ev| crate::encode::EvalCheck {
+                contract: ev.contract,
                 reason: ev.reason.clone(),
                 smt: rename(&ev.smt),
                 simple_smt: ev.simple_smt.as_deref().map(rename),
@@ -992,6 +1132,7 @@ fn build_tasks(
                     label: format!("{branch_name} satisfies choose witness"),
                     action: Some(b.action),
                     target: "choose witness".to_owned(),
+                    target_span: None,
                     fast_bodies: Vec::new(),
                     body: body.into_string(),
                     has_pre: false,
@@ -1014,6 +1155,7 @@ fn build_tasks(
                     label: format!("{branch_name} evaluation well-defined: {}", ev.reason),
                     action: Some(b.action),
                     target: ev.reason.clone(),
+                    target_span: ev.span,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: false,
@@ -1032,6 +1174,7 @@ fn build_tasks(
                 label: format!("{branch_name} satisfies State types"),
                 action: Some(b.action),
                 target: "State types".to_owned(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body: body.into_string(),
                 has_pre: false,
@@ -1057,6 +1200,7 @@ fn build_tasks(
                     label: format!("{branch_name} / {} satisfies choose witness", ind.name),
                     action: Some(b.action),
                     target: ind.name.clone(),
+                    target_span: None,
                     fast_bodies: Vec::new(),
                     body: body.into_string(),
                     has_pre: false,
@@ -1080,7 +1224,8 @@ fn build_tasks(
                         ind.name, ev.reason
                     ),
                     action: Some(b.action),
-                    target: ind.name.clone(),
+                    target: ev.target(&ind.name),
+                    target_span: ev.span,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: false,
@@ -1096,6 +1241,7 @@ fn build_tasks(
                 label: format!("{branch_name} establishes {}", ind.name),
                 action: Some(b.action),
                 target: ind.name.clone(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body: body.into_string(),
                 has_pre: false,
@@ -1121,6 +1267,7 @@ fn build_tasks(
                     label: format!("{branch_name} / {} satisfies choose witness", prop.name),
                     action: Some(b.action),
                     target: prop.name.clone(),
+                    target_span: None,
                     fast_bodies: Vec::new(),
                     body: body.into_string(),
                     has_pre: false,
@@ -1144,7 +1291,8 @@ fn build_tasks(
                         prop.name, ev.reason
                     ),
                     action: Some(b.action),
-                    target: prop.name.clone(),
+                    target: ev.target(&prop.name),
+                    target_span: ev.span,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: false,
@@ -1160,6 +1308,7 @@ fn build_tasks(
                 label: format!("{branch_name} satisfies {}", prop.name),
                 action: Some(b.action),
                 target: prop.name.clone(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body: body.into_string(),
                 has_pre: false,
@@ -1212,6 +1361,7 @@ fn build_tasks(
                     label: format!("{act_name} satisfies choose witness"),
                     action: Some(b.action),
                     target: "choose witness".to_owned(),
+                    target_span: None,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: true,
@@ -1238,6 +1388,7 @@ fn build_tasks(
                     label: format!("{act_name} evaluation well-defined: {}", ev.reason),
                     action: Some(b.action),
                     target: ev.reason.clone(),
+                    target_span: ev.span,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: true,
@@ -1262,6 +1413,7 @@ fn build_tasks(
                         label: format!("{act_name} preserves State types"),
                         action: Some(b.action),
                         target: "State types".to_owned(),
+                        target_span: None,
                         fast_bodies: Vec::new(),
                         body: body.into_string(),
                         has_pre: true,
@@ -1280,6 +1432,7 @@ fn build_tasks(
                     label: format!("{act_name} preserves State types"),
                     action: Some(b.action),
                     target: "State types".to_owned(),
+                    target_span: None,
                     fast_bodies: Vec::new(),
                     body: body.into_string(),
                     has_pre: true,
@@ -1316,6 +1469,7 @@ fn build_tasks(
                     label: format!("{act_name} / {} satisfies choose witness", ind.name),
                     action: Some(b.action),
                     target: ind.name.clone(),
+                    target_span: None,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: true,
@@ -1344,7 +1498,8 @@ fn build_tasks(
                         ind.name, ev.reason
                     ),
                     action: Some(b.action),
-                    target: ind.name.clone(),
+                    target: ev.target(&ind.name),
+                    target_span: ev.span,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: true,
@@ -1360,6 +1515,7 @@ fn build_tasks(
                 label: format!("{act_name} preserves {}", ind.name),
                 action: Some(b.action),
                 target: ind.name.clone(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body: body.into_string(),
                 has_pre: true,
@@ -1388,6 +1544,7 @@ fn build_tasks(
                 label: format!("{act_name} satisfies {}", sp.name),
                 action: Some(b.action),
                 target: sp.name.clone(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body: body.into_string(),
                 has_pre: true,
@@ -1430,6 +1587,7 @@ fn build_tasks(
             label: format!("inductive implies {}", inv.name),
             action: None,
             target: inv.name.clone(),
+            target_span: None,
             fast_bodies: Vec::new(),
             body: body.into_string(),
             has_pre: true,
@@ -1457,7 +1615,12 @@ fn build_tasks(
             || (inv.skolems.is_empty()
                 && inv.axioms.is_empty()
                 && enc.inductive.iter().any(|ind| {
-                    ind.skolems.is_empty() && ind.axioms.is_empty() && ind.smt == inv.smt
+                    // Equal return values do not imply equal evaluation
+                    // obligations. Only reuse the same function's checks.
+                    ind.name == inv.name
+                        && ind.skolems.is_empty()
+                        && ind.axioms.is_empty()
+                        && ind.smt == inv.smt
                 }))
         {
             continue;
@@ -1483,6 +1646,7 @@ fn build_tasks(
                 label: format!("{} satisfies choose witness", inv.name),
                 action: None,
                 target: inv.name.clone(),
+                target_span: None,
                 fast_bodies,
                 body: body.into_string(),
                 has_pre: true,
@@ -1508,7 +1672,8 @@ fn build_tasks(
                 kind: ObligationKind::WellDefined,
                 label: format!("{} evaluation well-defined: {}", inv.name, ev.reason),
                 action: None,
-                target: inv.name.clone(),
+                target: ev.target(&inv.name),
+                target_span: ev.span,
                 fast_bodies,
                 body: body.into_string(),
                 has_pre: true,
@@ -1552,6 +1717,7 @@ fn build_tasks(
                     label: format!("{act_name} / {} satisfies choose witness", sp.name),
                     action: Some(b.action),
                     target: sp.name.clone(),
+                    target_span: None,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: true,
@@ -1580,7 +1746,8 @@ fn build_tasks(
                         sp.name, ev.reason
                     ),
                     action: Some(b.action),
-                    target: sp.name.clone(),
+                    target: ev.target(&sp.name),
+                    target_span: ev.span,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: true,
@@ -1616,6 +1783,7 @@ fn build_tasks(
                 label: format!("{} satisfies choose witness", c.name),
                 action: None,
                 target: c.name.clone(),
+                target_span: None,
                 fast_bodies,
                 body: body.into_string(),
                 has_pre: true,
@@ -1641,7 +1809,8 @@ fn build_tasks(
                 kind: ObligationKind::WellDefined,
                 label: format!("{} evaluation well-defined: {}", c.name, ev.reason),
                 action: None,
-                target: c.name.clone(),
+                target: ev.target(&c.name),
+                target_span: ev.span,
                 fast_bodies,
                 body: body.into_string(),
                 has_pre: true,
@@ -1683,6 +1852,7 @@ fn build_tasks(
                     label: format!("{act_name} / {} satisfies choose witness", sc.name),
                     action: Some(b.action),
                     target: sc.name.clone(),
+                    target_span: None,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: true,
@@ -1711,7 +1881,8 @@ fn build_tasks(
                         sc.name, ev.reason
                     ),
                     action: Some(b.action),
-                    target: sc.name.clone(),
+                    target: ev.target(&sc.name),
+                    target_span: ev.span,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: true,
@@ -1898,6 +2069,7 @@ fn build_guarantees_tasks(
                 label: format!("{branch_name} / {} satisfies choose witness", g.name),
                 action: Some(b.action),
                 target: g.name.clone(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body: body.into_string(),
                 has_pre: false,
@@ -1918,7 +2090,8 @@ fn build_guarantees_tasks(
                 kind: ObligationKind::WellDefined,
                 label: format!("{branch_name} / {} evaluation well-defined: {}", g.name, ev.reason),
                 action: Some(b.action),
-                target: g.name.clone(),
+                target: ev.target(&g.name),
+                target_span: ev.span,
                 fast_bodies,
                 body: body.into_string(),
                 has_pre: false,
@@ -1934,6 +2107,7 @@ fn build_guarantees_tasks(
             label: format!("{branch_name} satisfies {} (initial)", g.name),
             action: Some(b.action),
             target: g.name.clone(),
+            target_span: None,
             fast_bodies: Vec::new(),
             body: body.into_string(),
             has_pre: false,
@@ -2026,6 +2200,7 @@ fn build_guarantees_tasks(
                 label: format!("{act_name} / {} satisfies choose witness", g.name),
                 action: Some(b.action),
                 target: g.name.clone(),
+                target_span: None,
                 fast_bodies,
                 body,
                 has_pre: true,
@@ -2052,7 +2227,8 @@ fn build_guarantees_tasks(
                 kind: ObligationKind::WellDefined,
                 label: format!("{act_name} / {} evaluation well-defined: {}", g.name, ev.reason),
                 action: Some(b.action),
-                target: g.name.clone(),
+                target: ev.target(&g.name),
+                target_span: ev.span,
                 fast_bodies,
                 body,
                 has_pre: true,
@@ -2069,6 +2245,7 @@ fn build_guarantees_tasks(
             label: format!("{act_name} satisfies {}", g.name),
             action: Some(b.action),
             target: g.name.clone(),
+            target_span: None,
             fast_bodies: Vec::new(),
             body,
             has_pre: true,
@@ -2177,6 +2354,7 @@ fn build_forall_var_tasks(
                 label: format!("{} (binder `{}`) satisfies choose witness", fv.name, b.name),
                 action: None,
                 target: fv.name.clone(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body: body.into_string(),
                 has_pre: false,
@@ -2196,7 +2374,8 @@ fn build_forall_var_tasks(
                     fv.name, b.name, ev.reason
                 ),
                 action: None,
-                target: fv.name.clone(),
+                target: ev.target(&fv.name),
+                target_span: ev.span,
                 fast_bodies: Vec::new(),
                 body: body.into_string(),
                 has_pre: false,
@@ -2237,6 +2416,7 @@ fn build_forall_var_tasks(
                     label: format!("{branch_name} / {} satisfies choose witness", fv.name),
                     action: Some(b.action),
                     target: fv.name.clone(),
+                    target_span: None,
                     fast_bodies: Vec::new(),
                     body: body.into_string(),
                     has_pre: false,
@@ -2266,7 +2446,8 @@ fn build_forall_var_tasks(
                         fv.name, ev.reason
                     ),
                     action: Some(b.action),
-                    target: fv.name.clone(),
+                    target: ev.target(&fv.name),
+                    target_span: ev.span,
                     fast_bodies,
                     body: body.into_string(),
                     has_pre: false,
@@ -2283,6 +2464,7 @@ fn build_forall_var_tasks(
                 label: format!("{branch_name} satisfies {}", fv.name),
                 action: Some(b.action),
                 target: fv.name.clone(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body: body.into_string(),
                 has_pre: false,
@@ -2360,6 +2542,7 @@ fn build_forall_var_tasks(
                     label: format!("{act_name} / {} satisfies choose witness", fv.name),
                     action: Some(b.action),
                     target: fv.name.clone(),
+                    target_span: None,
                     fast_bodies,
                     body,
                     has_pre: true,
@@ -2392,7 +2575,8 @@ fn build_forall_var_tasks(
                         fv.name, ev.reason
                     ),
                     action: Some(b.action),
-                    target: fv.name.clone(),
+                    target: ev.target(&fv.name),
+                    target_span: ev.span,
                     fast_bodies,
                     body,
                     has_pre: true,
@@ -2408,6 +2592,7 @@ fn build_forall_var_tasks(
                 label: format!("{act_name} preserves {}", fv.name),
                 action: Some(b.action),
                 target: fv.name.clone(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body,
                 has_pre: true,
@@ -2466,6 +2651,7 @@ fn build_forall_var_tasks(
                     label: format!("{act_name} / {} satisfies choose witness", fv.name),
                     action: Some(b.action),
                     target: fv.name.clone(),
+                    target_span: None,
                     fast_bodies,
                     body,
                     has_pre: true,
@@ -2505,7 +2691,8 @@ fn build_forall_var_tasks(
                         fv.name, ev.reason
                     ),
                     action: Some(b.action),
-                    target: fv.name.clone(),
+                    target: ev.target(&fv.name),
+                    target_span: ev.span,
                     fast_bodies,
                     body,
                     has_pre: true,
@@ -2522,6 +2709,7 @@ fn build_forall_var_tasks(
                 label: format!("{act_name} satisfies {}", fv.name),
                 action: Some(b.action),
                 target: fv.name.clone(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body,
                 has_pre: true,
@@ -2583,6 +2771,7 @@ fn build_forall_var_tasks(
                     label: format!("stutter / {} satisfies choose witness", fv.name),
                     action: None,
                     target: fv.name.clone(),
+                    target_span: None,
                     fast_bodies,
                     body,
                     has_pre: true,
@@ -2619,7 +2808,8 @@ fn build_forall_var_tasks(
                     kind: ObligationKind::WellDefined,
                     label: format!("stutter / {} evaluation well-defined: {}", fv.name, ev.reason),
                     action: None,
-                    target: fv.name.clone(),
+                    target: ev.target(&fv.name),
+                    target_span: ev.span,
                     fast_bodies,
                     body,
                     has_pre: true,
@@ -2636,6 +2826,7 @@ fn build_forall_var_tasks(
                 label: format!("visible stutter satisfies {}", fv.name),
                 action: None,
                 target: fv.name.clone(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body,
                 has_pre: true,
@@ -2985,7 +3176,7 @@ fn crosscheck_abstract_unsat(
 
 pub(crate) enum ConstCheckResult {
     AllOk,
-    Failed { message: String, span: Span },
+    Failed { message: String, span: Span, contract: Option<crate::encode::ContractCheck> },
     Unknown { name: String, reason: String },
 }
 
@@ -3063,6 +3254,7 @@ pub(crate) fn check_const_checks(
                             return Ok(ConstCheckResult::Failed {
                                 message: ct.message.clone(),
                                 span: ct.span,
+                                contract: ct.contract,
                             });
                         }
                         CheckSat::Unknown(reason) => {
@@ -3076,7 +3268,11 @@ pub(crate) fn check_const_checks(
                         reason: format!("evaluation order: {}", ct.message),
                     });
                 }
-                return Ok(ConstCheckResult::Failed { message: ct.message.clone(), span: ct.span });
+                return Ok(ConstCheckResult::Failed {
+                    message: ct.message.clone(),
+                    span: ct.span,
+                    contract: ct.contract,
+                });
             }
             CheckSat::Unknown(reason) => {
                 return Ok(ConstCheckResult::Unknown { name: ct.name.clone(), reason });
@@ -3125,11 +3321,34 @@ fn finish_task(
             } else {
                 None
             };
+            // Universal function VCs have no state trace. Report their actual
+            // input model when available, keeping the target stable for grading.
+            let mut label = task.label.clone();
+            if task.action.is_none()
+                && !task.has_pre
+                && !task.has_post
+                && !task.step_args.is_empty()
+            {
+                let terms =
+                    task.step_args.iter().map(|(_, _, arg)| arg.clone()).collect::<Vec<_>>();
+                if let Ok(values) = session.get_values(&terms) {
+                    let inputs = task
+                        .step_args
+                        .iter()
+                        .zip(&values)
+                        .map(|((name, _, _), value)| {
+                            format!("{name} = {}", crate::decode::format_sexp(value))
+                        })
+                        .collect::<Vec<_>>();
+                    label.push_str(&format!(" [{}]", inputs.join(", ")));
+                }
+            }
             VcResult::Failed(Failure {
                 kind: task.kind,
-                label: task.label.clone(),
+                label,
                 action: task.action,
                 target: task.target.clone(),
+                target_span: task.target_span,
                 cti: Cti { pre, post },
                 smt: session.transcript().map(str::to_owned),
             })
@@ -3256,6 +3475,7 @@ model m { init = State::init; next = State::step; deadlock = false; invariants =
                 label: "broken query".to_owned(),
                 action: None,
                 target: "broken".to_owned(),
+                target_span: None,
                 fast_bodies: Vec::new(),
                 body: "(assert undeclared_constant)\n".to_owned(),
                 has_pre: false,
