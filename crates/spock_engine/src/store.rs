@@ -323,7 +323,13 @@ impl Store {
             next_chunk,
             single_thread,
             empty_words: [Word::ABSENT; 10],
-            small_l1: Box::new([SmallL1::EMPTY; SMALL_L1_SIZE]),
+            // Allocate directly on the heap so debug builds don't place a 32 KiB
+            // `[SmallL1; 512]` temporary on small caller thread stacks (e.g. 64 KiB).
+            small_l1: vec![SmallL1::EMPTY; SMALL_L1_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("SMALL_L1_SIZE"),
         }
     }
 

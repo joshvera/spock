@@ -1518,16 +1518,16 @@ impl Session {
         backend: Backend,
     ) -> Result<Session, Outcome> {
         let opened = threads::on_session_stack(|| {
-            Session::open_here(program, options, backend, Draws::Reject)
+            let (model, progress) = Session::open_here(program, options, backend, Draws::Reject)?;
+            let model = Arc::new(model);
+            // SAFETY: `model` lives at a stable address behind `Arc<Model>` (no `Unique` retag on
+            // move), is never mutated through `&mut Model`, and `machines` is declared before `model`
+            // so Rust always drops `machines` before dropping the `Arc<Model>`.
+            let model_ref: &'static Model = unsafe { &*Arc::as_ptr(&model) };
+            let machines = Machines::new(model_ref);
+            Ok(Session { machines, progress, model })
         });
-        let (model, progress) = opened.unwrap_or_else(|no| Err(no_stack(no, None)))?;
-        let model = Arc::new(model);
-        // SAFETY: `model` lives at a stable address behind `Arc<Model>` (no `Unique` retag on
-        // move), is never mutated through `&mut Model`, and `machines` is declared before `model`
-        // so Rust always drops `machines` before dropping the `Arc<Model>`.
-        let model_ref: &'static Model = unsafe { &*Arc::as_ptr(&model) };
-        let machines = Machines::new(model_ref);
-        Ok(Session { machines, progress, model })
+        opened.unwrap_or_else(|no| Err(no_stack(no, None)))
     }
 
     /// [`Session::open_on`]'s model and progress, on the caller's stack.
