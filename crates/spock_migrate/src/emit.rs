@@ -681,7 +681,18 @@ impl<'a> Emitter<'a> {
 
         if self.uses_pow {
             out.push_str(
-                "fn pow(base: Int, exp: Int) -> Int {\n    if exp <= 0 { 1 } else { base * pow(base, exp - 1) }\n}\n\n",
+                "fn _tla_pow(base: Int, exp: Int) -> Int {
+    if exp < 0 || (base == 0 && exp == 0) {
+        choose _defined_power in {0} { false }
+    } else if exp == 0 {
+        1
+    } else if exp == 1 {
+        base
+    } else {
+        let half = _tla_pow(base, exp / 2);
+        if exp % 2 == 0 { half * half } else { half * half * base }
+    }
+}\n\n",
             );
         }
 
@@ -5672,7 +5683,14 @@ impl<'a> Emitter<'a> {
                         format!("!{inner}")
                     }
                 }
-                PrefixOp::Neg => format!("-{}", self.emit_expr(rhs, scope, Some(&Ty::Int))),
+                PrefixOp::Neg => {
+                    let operand = self.emit_expr(rhs, scope, Some(&Ty::Int));
+                    if needs_unary_parens(rhs) {
+                        format!("-({operand})")
+                    } else {
+                        format!("-{operand}")
+                    }
+                }
                 PrefixOp::Domain => {
                     let s = self.emit_expr(rhs, scope, None);
                     match self.guess_expr_ty(rhs, scope) {
@@ -8444,26 +8462,27 @@ impl<'a> Emitter<'a> {
             InfixOp::Sub => "-",
             InfixOp::Mul => "*",
             InfixOp::Div => {
-                // TLA+ `\div` is floor division (rounds toward -infinity), whereas Spock `/`
-                // truncates toward zero. When LHS may be negative, emit floor division!
-                if expr_may_be_negative(lhs)
-                    || matches!(self.guess_expr_ty(lhs, scope), Some(Ty::Int))
-                {
-                    return format!(
-                        "(if ({l}) >= 0 || ({l}) % {r} == 0 {{ ({l}) / {r} }} else {{ ({l}) / {r} - 1 }})"
-                    );
-                }
-                "/"
+                // TLC rounds down for *either* sign of the divisor. Bind both
+                // operands once, then correct truncation on unlike signs only.
+                let pair = fresh_local_name("_div_args", scope);
+                return format!(
+                    "{{ let {pair} = ({l}, {r}); let _quotient = {pair}.0 / {pair}.1; \
+                       if ({pair}.0 < 0) != ({pair}.1 < 0) && {pair}.0 % {pair}.1 != 0 \
+                       {{ _quotient - 1 }} else {{ _quotient }} }}"
+                );
             }
             InfixOp::Mod => {
-                // TLA+ `%` is Euclidean modulo (always in `0..b` for `b > 0`), whereas Spock `%`
-                // is truncated remainder. When LHS may be negative, emit Euclidean `((l % r) + r) % r`!
-                if expr_may_be_negative(lhs)
-                    || matches!(self.guess_expr_ty(lhs, scope), Some(Ty::Int))
-                {
-                    return format!("((({l}) % {r}) + {r}) % {r}");
-                }
-                "%"
+                // A nonpositive modulus is undefined. An empty choice fails
+                // only when demanded, just like the lowering of TLC Assert.
+                // Adding a positive modulus to a nonnegative remainder could
+                // overflow even when the result fits.
+                let pair = fresh_local_name("_mod_args", scope);
+                return format!(
+                    "{{ let {pair} = ({l}, {r}); \
+                       if {pair}.1 <= 0 {{ choose _positive_modulus in {{0}} {{ false }} }} \
+                       else {{ let _rem = {pair}.0 % {pair}.1; \
+                       if _rem < 0 {{ _rem + {pair}.1 }} else {{ _rem }} }} }}"
+                );
             }
             InfixOp::Concat => {
                 // Propagate `Seq` expectation into both operands so `<<a, b>> \o s` emits `[a, b] ++ s`!
@@ -8505,7 +8524,7 @@ impl<'a> Emitter<'a> {
             }
             InfixOp::Pow => {
                 self.uses_pow = true;
-                return format!("pow({l}, {r})");
+                return format!("_tla_pow({l}, {r})");
             }
             other => return format!("/* TODO: op {other:?} */ ({l}, {r})"),
         };
@@ -11675,19 +11694,6 @@ fn walk_module_refs(expr: &Expr, defs: &HashMap<String, &OpDef>, out: &mut HashS
             walk_module_refs(body, defs, out);
         }
         _ => {}
-    }
-}
-
-fn expr_may_be_negative(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Int(n) => *n < 0,
-        ExprKind::Prefix(PrefixOp::Neg, _) => true,
-        ExprKind::Infix(InfixOp::Sub, _, _) => true,
-        ExprKind::Infix(_, a, b) => expr_may_be_negative(a) || expr_may_be_negative(b),
-        ExprKind::If { then_br, else_br, .. } => {
-            expr_may_be_negative(then_br) || expr_may_be_negative(else_br)
-        }
-        _ => false,
     }
 }
 

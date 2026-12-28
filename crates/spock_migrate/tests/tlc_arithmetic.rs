@@ -1,0 +1,73 @@
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, migrate_str};
+
+fn check_expr(expr: &str, error: bool) {
+    for optimize in [true, false] {
+        let src = format!(
+            r#"
+---- MODULE Arithmetic ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Safe == {expr}
+====
+"#
+        );
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let migrated =
+            migrate_str(&src, Some("INIT Init\nNEXT Next\nINVARIANT Safe"), &opts).unwrap();
+        assert!(
+            migrated.typecheck_errors.is_empty(),
+            "{expr}: {:?}\n{}",
+            migrated.typecheck_errors,
+            migrated.code
+        );
+        let program = spock_types::load("arithmetic.spock", &migrated.code, None).unwrap();
+        let report = check(&program, &Options::exact());
+        if error {
+            assert!(
+                matches!(report.outcome, Outcome::Error { .. }),
+                "{expr}: {:?}\n{}",
+                report.outcome,
+                migrated.code
+            );
+        } else {
+            assert_eq!(report.outcome, Outcome::Ok, "{expr}\n{}", migrated.code);
+            assert_eq!(report.distinct, 2);
+            assert!(report.unchecked.is_empty());
+        }
+    }
+}
+
+#[test]
+fn invalid_arithmetic_fails_only_if_evaluated() {
+    for value in ["2 ^ (x - 1)", "x ^ x", "1 % (2 * x - 1)", "5 % x", r"5 \div x"] {
+        check_expr(&format!("PrintT({value})"), true);
+        check_expr(&format!(r"x = 0 \/ PrintT({value})"), false);
+    }
+}
+
+#[test]
+fn signed_division_and_modulus_match_tlc() {
+    for expr in [
+        r"4 \div (-3) = -2",
+        r"(-4) \div (-3) = 1",
+        r"(-4) \div 3 = -2",
+        r"6 \div (-3) = -2",
+        r"(-4) % 3 = 2",
+        r"-(x - 2) = 2 - x",
+        r"(1 % 9223372036854775807) = 1",
+    ] {
+        check_expr(expr, false);
+    }
+}
+
+#[test]
+fn powers_are_exact_beyond_tlc_integer_width() {
+    for expr in
+        ["2 ^ 31 = 2147483648", "1 ^ 1000000 = 1", "(-3) ^ 3 = -27", "2 ^ x = x + 1", "0 ^ 1 = 0"]
+    {
+        check_expr(expr, false);
+    }
+}
