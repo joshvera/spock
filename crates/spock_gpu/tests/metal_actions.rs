@@ -87,3 +87,38 @@ fn mixed_runs_keep_the_last_duplicate_action() {
         assert_eq!(native, expected);
     }
 }
+
+// The first expansion fills half the flat slab. The second promotes
+// mid-level. The last expansion can only find old states from depth 1.
+#[cfg(target_os = "macos")]
+#[test]
+fn promotion_keeps_seen_states_frontier_depth_and_level_counts() {
+    let (pp, init, generated) = program(
+        r#"
+struct State { step: 0..=2, x: 0..=2097151, a: 0..=65535, b: 0..=65535, c: 0..=65535 }
+impl State {
+    action init() -> State { any i in 0..=65535 { State { step: 0, x: i, a: 1, b: 2, c: 3 } } }
+    action burst(self) -> State {
+        require self.step == 0;
+        any k in 0..=31 { Self { ..self, step: 1, x: self.x * 32 + k } }
+    }
+    action advance(self) -> State { require self.step == 1; Self { ..self, step: 2 } }
+    action back(self) -> State { require self.step == 2; Self { ..self, step: 0, x: self.x % 65536 } }
+    action next(self) -> State { any { self.burst(), self.advance(), self.back() } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+    );
+    let distinct = 65_536 + 2 * 2_097_152;
+    for (cap, expected) in [
+        (None, PackedOutcome::Ok { distinct, generated: distinct + 2_097_152, depth: 3 }),
+        (
+            Some(2_200_000),
+            PackedOutcome::MaxDistinctExceeded { distinct, generated: distinct, depth: 3 },
+        ),
+    ] {
+        let (outcome, stats) = spock_gpu::run_native_gpu(&pp, &init, generated, cap).unwrap();
+        assert_eq!(outcome, expected);
+        assert_eq!(stats.levels, if cap.is_some() { 2 } else { 3 });
+    }
+}
