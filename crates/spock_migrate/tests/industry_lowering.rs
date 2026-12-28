@@ -70,3 +70,20 @@ Good == CASE [a |-> x].a = 0 -> TRUE [] OTHER -> x = 1
         2,
     );
 }
+
+#[test]
+fn a_sum_variant_can_have_a_set_field() {
+    verify(
+        r"---- MODULE SetProjection ----
+EXTENDS Integers
+VARIABLE x
+A == [items: SUBSET {1}]
+B == [done: BOOLEAN]
+Choices == A \cup B
+Init == x \in Choices
+Next == UNCHANGED x
+Good == x \in B \/ x.items \subseteq {1}
+====",
+        4,
+    );
+}

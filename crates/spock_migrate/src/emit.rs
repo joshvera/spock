@@ -5498,7 +5498,7 @@ impl<'a> Emitter<'a> {
         {
             let fq = self.env.format_ctor(&sn, &ctor);
             let def_s = self.emit_default_val(&vty);
-            return format!("(match {raw} {{ {fq} {{ val }} => val, _ => {def_s} }})");
+            return format!("(match {raw} {{ {fq} {{ val }} => val, _ => ({def_s}) }})");
         } else if let Some(exp_ty) = expected
             && !matches!(exp_ty, Ty::Unknown(_) | Ty::Sum(_) | Ty::Option(_))
             && let Some(Ty::Option(inner)) = self.guess_expr_ty(expr, scope)
@@ -5507,7 +5507,7 @@ impl<'a> Emitter<'a> {
         {
             let fq = self.env.format_ctor(sn, &ctor);
             let def_s = self.emit_default_val(&vty);
-            return format!("(match {raw} {{ Some({fq} {{ val }}) => val, _ => {def_s} }})");
+            return format!("(match {raw} {{ Some({fq} {{ val }}) => val, _ => ({def_s}) }})");
         }
 
         // Coerce a homogeneous tuple `(T, T, ...)` into `Seq<T>` when `Seq<_>` is expected
@@ -5775,20 +5775,7 @@ impl<'a> Emitter<'a> {
                     && let Some((ctor, _)) = self.env.find_sum_variant(sum_n, inner_ty)
                 {
                     let fq = self.env.format_ctor(sum_n, &ctor);
-                    // If the named set def is a `RecordSet` with singleton field constraints (e.g.
-                    // `FreeRegValue == [adr: Adr, val: Val, op: {"Free"}]`), emit the RecordSet
-                    // directly instead of widening `op` to the full `Op` enum!
-                    let base = if let Some(&d) = self.defs.get(name.as_str())
-                        && d.params.is_empty()
-                        && let ExprKind::RecordSet(fs) = &d.body.kind
-                        && fs
-                            .iter()
-                            .any(|(_, v)| matches!(&v.kind, ExprKind::SetLit(xs) if xs.len() == 1))
-                    {
-                        self.emit_expr(&d.body, scope, Some(&Ty::Set(Box::new(inner_ty.clone()))))
-                    } else {
-                        self.set_expr_for_type(inner_ty)
-                    };
+                    let base = self.named_set(name, inner_ty, scope);
                     return format!("{{ {fq} {{ val: _v }} for _v in {base} }}");
                 }
                 self.emit_ident(name, scope)
@@ -6481,7 +6468,7 @@ impl<'a> Emitter<'a> {
                             .as_ref()
                             .map(|t| self.emit_default_val(t))
                             .unwrap_or_else(|| "0".into());
-                        arms.push(format!("_ => {def_s}"));
+                        arms.push(format!("_ => ({def_s})"));
                         return format!("(match {b_raw} {{ {} }})", arms.join(", "));
                     }
                 }
@@ -6821,7 +6808,7 @@ impl<'a> Emitter<'a> {
                             let sp_f = to_snake(field);
                             let def_s = self.emit_default_val(fty);
                             return format!(
-                                "(match {b} {{ {fq} {{ val }} => val.{sp_f}, _ => {def_s} }})"
+                                "(match {b} {{ {fq} {{ val }} => val.{sp_f}, _ => ({def_s}) }})"
                             );
                         }
                         b = format!(
@@ -6937,7 +6924,7 @@ impl<'a> Emitter<'a> {
                                     Some(format!("{ctor} {{ {sp_f}, .. }} => {}", lift_field(vft)))
                                 })
                                 .collect();
-                            arms.push(format!("_ => {default_val}"));
+                            arms.push(format!("_ => ({default_val})"));
                             return format!("(match {b} {{ {} }})", arms.join(", "));
                         }
                         if fty.is_finite_type(self.env) {
@@ -7168,11 +7155,25 @@ impl<'a> Emitter<'a> {
         match &expr.kind {
             ExprKind::Ident(n) => {
                 if let Some(ty) = self.env.set_def_types.get(n) {
-                    return self.set_expr_for_type(ty);
+                    return self.named_set(n, ty, scope);
                 }
                 self.emit_expr(expr, scope, None)
             }
             _ => self.emit_expr(expr, scope, None),
+        }
+    }
+
+    fn named_set(&mut self, name: &str, ty: &Ty, scope: &Scope) -> String {
+        // A record type alone cannot recover the finite domains of its
+        // fields, e.g. SUBSET {1}. Enumerate the declared set.
+        if let Some(&d) = self.defs.get(name)
+            && d.params.is_empty()
+            && matches!(d.body.kind, ExprKind::RecordSet(_))
+            && matches!(ty, Ty::Struct(_))
+        {
+            self.emit_expr(&d.body, scope, Some(&Ty::Set(Box::new(ty.clone()))))
+        } else {
+            self.set_expr_for_type(ty)
         }
     }
 
