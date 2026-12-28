@@ -4520,6 +4520,7 @@ impl<'a> Emitter<'a> {
                 if let ExprKind::Ident(n) = &c.kind
                     && self.env.ops.get(n).is_some_and(|s| s.is_action)
                     && let Some(&def) = self.defs.get(n.as_str())
+                    && !def.is_recursive
                     && def.params.is_empty()
                 {
                     self.flatten_action_conjuncts(&def.body, &mut expanded);
@@ -4530,6 +4531,7 @@ impl<'a> Emitter<'a> {
                     && let ExprKind::Ident(n) = &callee.kind
                     && self.env.ops.get(n).is_some_and(|s| s.is_action)
                     && let Some(&def) = self.defs.get(n.as_str())
+                    && !def.is_recursive
                     && def.params.len() == args.len()
                 {
                     let bindings: HashMap<String, Expr> = def
@@ -4547,6 +4549,24 @@ impl<'a> Emitter<'a> {
             }
             if did_inline {
                 flat = expanded;
+            }
+        }
+
+        // A standalone action call can stay a call. Merging a recursive
+        // partial update with siblings would unfold it without a base case
+        // at translation time, even when its runtime argument decreases.
+        for c in &flat {
+            let callee = match &c.kind {
+                ExprKind::Apply { callee, .. } => callee.as_ref(),
+                _ => c,
+            };
+            if let ExprKind::Ident(n) = &callee.kind
+                && self.defs.get(n.as_str()).is_some_and(|d| d.is_recursive)
+                && self.env.ops.get(n).is_some_and(|sig| sig.is_action)
+            {
+                return self.unresolved_expr(format!(
+                    "cannot inline recursive action {n} into a conjunction"
+                ));
             }
         }
 
@@ -5407,6 +5427,7 @@ impl<'a> Emitter<'a> {
             if let ExprKind::Ident(n) = &c.kind
                 && self.inline_subactions.contains(n)
                 && let Some(&def) = self.defs.get(n.as_str())
+                && !def.is_recursive
                 && def.params.is_empty()
             {
                 self.flatten_action_conjuncts(&def.body, out);
@@ -5417,6 +5438,7 @@ impl<'a> Emitter<'a> {
                 && let ExprKind::Ident(n) = &callee.kind
                 && self.inline_subactions.contains(n)
                 && let Some(&def) = self.defs.get(n.as_str())
+                && !def.is_recursive
             {
                 let bindings: HashMap<String, Expr> = def
                     .params
@@ -8960,6 +8982,11 @@ impl<'a> Emitter<'a> {
                 && let Some(&d) = self.defs.get(fname.as_str())
                 && d.params.len() == args.len()
             {
+                if d.is_recursive {
+                    return self.unresolved_expr(format!(
+                        "cannot inline recursive operator {fname} in this context"
+                    ));
+                }
                 let bindings: HashMap<String, Expr> = d
                     .params
                     .iter()

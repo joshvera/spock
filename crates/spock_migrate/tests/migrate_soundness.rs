@@ -1226,3 +1226,57 @@ Impossible == []<>(owner = 0)
         assert!(matches!(check("Impossible"), Outcome::TemporalViolated { .. }));
     }
 }
+
+#[test]
+fn recursive_helpers_are_not_unfolded_indefinitely_during_migration() {
+    let partial_update = r#"
+---- MODULE Partial ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+RECURSIVE Store(_)
+Store(n) == IF n = 0 THEN x' = 1 ELSE Store(n-1)
+Next == Store(1) /\ UNCHANGED y
+====
+"#;
+    let state_read = r#"
+---- MODULE Read ----
+EXTENDS Naturals
+VARIABLES x, y
+RECURSIVE Load(_)
+Load(n) == IF n = 0 THEN x ELSE Load(n-1)
+Init == x = 0 /\ y = Load(1)
+Next == UNCHANGED <<x,y>>
+====
+"#;
+    let pure = r#"
+---- MODULE Pure ----
+EXTENDS Naturals
+VARIABLE x
+RECURSIVE Sum(_)
+Sum(n) == IF n = 0 THEN 0 ELSE n + Sum(n-1)
+Init == x = Sum(3)
+Next == UNCHANGED x
+Good == x = 6
+====
+"#;
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let cfg = "INIT Init\nNEXT Next\n";
+        for (source, name) in [(partial_update, "Store"), (state_read, "Load")] {
+            let m = migrate_str(source, Some(cfg), &opts).unwrap();
+            assert!(
+                m.typecheck_errors
+                    .iter()
+                    .any(|error| error.contains("cannot inline recursive") && error.contains(name)),
+                "{:?}\n{}",
+                m.typecheck_errors,
+                m.code
+            );
+            assert!(m.code.contains("_unresolved_tla_expression"));
+        }
+        let m = migrate_str(pure, Some(&format!("{cfg}INVARIANT Good\n")), &opts).unwrap();
+        assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+        assert_eq!(check_migrated("pure.spock", &m.code).outcome, Outcome::Ok);
+    }
+}
