@@ -15,6 +15,7 @@ pub const STDLIB_MODULES: &[&str] = &[
     "Sequences",
     "FiniteSets",
     "Bags",
+    "BagsExt",
     "TLC",
     "TLCExt",
     "DyadicRationals",
@@ -245,6 +246,24 @@ pub(crate) fn resolve_source(source: &str) -> Result<TlaModule, String> {
         return Ok(module);
     }
     modules.expanded(&root)
+}
+
+// Only the collection operators dispatched specially by the importer. An
+// unqualified declaration must not replace one already in scope through EXTENDS
+// or an unaliased INSTANCE. In particular TLC does not re-export Sequences.
+pub(crate) fn collection_owner(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Tail" | "Append" | "SubSeq" | "Head" | "Len" | "SelectSeq" | "Seq" => "Sequences",
+        "SetToBag" | "BagToSet" | "BagIn" | "CopiesIn" => "Bags",
+        "BagAdd" | "BagRemove" => "BagsExt",
+        "Cardinality" => "FiniteSets",
+        "ToSet" | "IsPrefix" | "IsStrictPrefix" | "BoundedSeq" | "LongestCommonPrefix" => {
+            "SequencesExt"
+        }
+        "Range" => "Functions",
+        "Transpose" | "IsTreeWithRoot" => "Graphs",
+        _ => return None,
+    })
 }
 
 impl ModuleLoader {
