@@ -4280,6 +4280,7 @@ fn infer_expr(
                 .map(|a| infer_expr(a, locals, defs, op_sigs, var_set, env, solver))
                 .collect();
             if let ExprKind::Ident(fname) = &callee.kind {
+                let builtin = !defs.contains_key(fname) && !env.cfg_overrides.contains_key(fname);
                 match fname.as_str() {
                     "Len" | "Cardinality" => {
                         if fname == "Len" && arg_tys.len() == 1 {
@@ -4315,7 +4316,7 @@ fn infer_expr(
                         solver.unify(&arg_tys[0], &rel_ty);
                         return Ty::Bool;
                     }
-                    "LongestCommonPrefix" if arg_tys.len() == 1 => {
+                    "LongestCommonPrefix" if builtin && arg_tys.len() == 1 => {
                         let e = solver.fresh();
                         let s = solver
                             .unify(&arg_tys[0], &Ty::Set(Box::new(Ty::Seq(Box::new(e.clone())))));
@@ -4337,7 +4338,7 @@ fn infer_expr(
                         );
                         return solver.unify(&arg_tys[0], &rel_ty);
                     }
-                    "Transpose" if arg_tys.len() == 1 => {
+                    "Transpose" if builtin && arg_tys.len() == 1 => {
                         return arg_tys[0].clone();
                     }
                     "op_powpow" if arg_tys.len() == 2 && !defs.contains_key("op_powpow") => {
@@ -4345,16 +4346,16 @@ fn infer_expr(
                         solver.unify(&arg_tys[1], &Ty::Int);
                         return Ty::Int;
                     }
-                    "IsStrictPrefix" | "IsPrefix" if arg_tys.len() == 2 => {
+                    "IsStrictPrefix" | "IsPrefix" if builtin && arg_tys.len() == 2 => {
                         let e = solver.fresh();
                         let s0 = solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
                         solver.unify(&arg_tys[1], &s0);
                         return Ty::Bool;
                     }
-                    "IsTreeWithRoot" if arg_tys.len() == 2 => {
+                    "IsTreeWithRoot" if builtin && arg_tys.len() == 2 => {
                         return Ty::Bool;
                     }
-                    "SetToBag" if arg_tys.len() == 1 => {
+                    "SetToBag" if builtin && arg_tys.len() == 1 => {
                         let e = solver.fresh();
                         let s = solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
                         let elem = match solver.resolve(&s) {
@@ -4363,7 +4364,7 @@ fn infer_expr(
                         };
                         return Ty::Map(Box::new(elem), Box::new(Ty::Int));
                     }
-                    "BagToSet" if arg_tys.len() == 1 => {
+                    "BagToSet" if builtin && arg_tys.len() == 1 => {
                         let e = solver.fresh();
                         let m = solver
                             .unify(&arg_tys[0], &Ty::Map(Box::new(e.clone()), Box::new(Ty::Int)));
@@ -4373,21 +4374,21 @@ fn infer_expr(
                         };
                         return Ty::Set(Box::new(elem));
                     }
-                    "BagIn" if arg_tys.len() == 2 => {
+                    "BagIn" if builtin && arg_tys.len() == 2 => {
                         solver.unify(
                             &arg_tys[1],
                             &Ty::Map(Box::new(arg_tys[0].clone()), Box::new(Ty::Int)),
                         );
                         return Ty::Bool;
                     }
-                    "CopiesIn" if arg_tys.len() == 2 => {
+                    "CopiesIn" if builtin && arg_tys.len() == 2 => {
                         solver.unify(
                             &arg_tys[1],
                             &Ty::Map(Box::new(arg_tys[0].clone()), Box::new(Ty::Int)),
                         );
                         return Ty::Int;
                     }
-                    "BagAdd" | "BagRemove" if arg_tys.len() == 2 => {
+                    "BagAdd" | "BagRemove" if builtin && arg_tys.len() == 2 => {
                         return solver.unify(
                             &arg_tys[0],
                             &Ty::Map(Box::new(arg_tys[1].clone()), Box::new(Ty::Int)),
@@ -4409,27 +4410,27 @@ fn infer_expr(
                         solver.unify(&arg_tys[1], &b0);
                         return Ty::Bool;
                     }
-                    "Head" if arg_tys.len() == 1 && !defs.contains_key(fname) => {
+                    "Head" if builtin && arg_tys.len() == 1 => {
                         let e = solver.fresh();
                         solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e.clone())));
                         return solver.resolve(&e);
                     }
-                    "Tail" if arg_tys.len() == 1 => {
+                    "Tail" if builtin && arg_tys.len() == 1 => {
                         let e = solver.fresh();
                         let s = Ty::Seq(Box::new(e));
                         return solver.unify(&arg_tys[0], &s);
                     }
-                    "Append" if arg_tys.len() == 2 => {
+                    "Append" if builtin && arg_tys.len() == 2 => {
                         let s = Ty::Seq(Box::new(arg_tys[1].clone()));
                         return solver.unify(&arg_tys[0], &s);
                     }
-                    "SubSeq" if arg_tys.len() == 3 => {
+                    "SubSeq" if builtin && arg_tys.len() == 3 => {
                         let e = solver.fresh();
                         solver.unify(&arg_tys[1], &Ty::Int);
                         solver.unify(&arg_tys[2], &Ty::Int);
                         return solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
                     }
-                    "SelectSeq" if arg_tys.len() == 2 => {
+                    "SelectSeq" if builtin && arg_tys.len() == 2 => {
                         let e = solver.fresh();
                         let seq_ty = solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e.clone())));
                         let elem = match solver.resolve(&seq_ty) {

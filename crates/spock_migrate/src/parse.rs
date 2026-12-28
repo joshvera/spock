@@ -58,6 +58,19 @@ pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
     }
     let mut mods = Vec::new();
     collect_modules(root, source, &mut mods);
+    // Check direct imports before merging definitions from different modules.
+    for module in &mods {
+        if module.extends.iter().any(|name| name == "Sequences")
+            && let Some(def) = module.defs.iter().find(|d| {
+                matches!(
+                    d.name.as_str(),
+                    "Tail" | "Append" | "SubSeq" | "Head" | "Len" | "SelectSeq" | "Seq"
+                )
+            })
+        {
+            return Err(format!("{} is already defined by Sequences", def.name));
+        }
+    }
     if mods.is_empty() { Err("no TLA+ module found in source".to_string()) } else { Ok(mods) }
 }
 
