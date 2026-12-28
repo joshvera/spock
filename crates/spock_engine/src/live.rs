@@ -222,6 +222,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn initial_stutter_agrees_with_search_and_requires_an_accepting_first_root() {
+        use super::{
+            Atom, Automaton, Bits, FairInstance, Literal, Part, PartSearch, Planner, Values,
+        };
+
+        let graph = Graph::new(2, &[(0, 1), (1, 0)]);
+        let states = [Bits::new(2)];
+        states[0].set_word(0, 2);
+        let steps = [Bits::new(2)];
+        let values = Values { graph: &graph, states: &states, steps: &steps };
+        let state = Literal { atom: Atom { step: false, pred: 0 }, positive: true, stutter: None };
+        let step =
+            Literal { atom: Atom { step: true, pred: 0 }, positive: false, stutter: Some(true) };
+        let automaton = Automaton {
+            initial: vec![0],
+            labels: vec![vec![state, step]],
+            next: vec![vec![0]],
+            accepting: vec![vec![true], vec![true]],
+        };
+        let part = Part { name: "live".into(), owner: 0, automaton, fair: vec![] };
+        let mut plan = Planner::default().finish(vec![part]);
+        let witness = plan.initial_stutter(0, &values, &[1, 0]).unwrap();
+        let full = PartSearch::new(&plan, 0, &values, &[1, 0]).finish().unwrap();
+        assert_eq!((witness.states, witness.back_to), (full.states, full.back_to));
+
+        // A later root also has a zero-length prefix. Let BFS break ties.
+        assert!(plan.initial_stutter(0, &values, &[0, 1]).is_none());
+        let initial = &[1];
+        plan.parts[0].automaton.labels[0][1].stutter = Some(false);
+        assert!(plan.initial_stutter(0, &values, initial).is_none());
+        plan.parts[0].automaton.labels[0][1].stutter = Some(true);
+        plan.parts[0].automaton.accepting[1][0] = false;
+        assert!(plan.initial_stutter(0, &values, initial).is_none());
+        plan.parts[0].automaton.accepting[1][0] = true;
+        plan.parts[0].automaton.next[0].clear();
+        assert!(plan.initial_stutter(0, &values, initial).is_none());
+        plan.parts[0].automaton.next[0].push(0);
+        plan.parts[0].fair.push(FairInstance {
+            strong: false,
+            enabled: 0,
+            enabled_positive: true,
+            taken: 0,
+            taken_positive: true,
+        });
+        assert!(plan.initial_stutter(0, &values, initial).is_none());
+        assert!(PartSearch::new(&plan, 0, &values, initial).finish().is_none());
+    }
+
     /// The graph `Graph::new` should build: every state's successors sorted and unique,
     /// without the state itself.
     fn obvious(states: usize, steps: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
@@ -1197,6 +1246,14 @@ impl Values<'_> {
         self.steps[predicate as usize].get(e as usize)
     }
 
+    /// Whether literal `l` holds on state `s`, or its step `e`.
+    fn literal(&self, l: &Literal, s: u32, e: u32) -> bool {
+        match l.stutter {
+            Some(value) if l.atom.step && e == STUTTER => value,
+            _ => self.holds(l.atom, s, e) == l.positive,
+        }
+    }
+
     /// Whether `atom` holds on state `s`, or on its step `e`, which isn't a stutter.
     pub(crate) fn holds(&self, atom: Atom, s: u32, e: u32) -> bool {
         match (atom.step, e) {
@@ -1301,8 +1358,35 @@ impl<'v> PartSearch<'v> {
 }
 
 impl Plan {
+    /// A violation already witnessed by stuttering forever at the first product root.
+    /// BFS picks that root before all other ties, and a loop meeting every acceptance
+    /// set there is exactly the cycle lasso construction would pick without fairness.
+    /// Only use this for one witness: continuations need *all* accepting components.
+    pub fn initial_stutter(&self, k: usize, values: &Values<'_>, initial: &[u32]) -> Option<Lasso> {
+        let part = &self.parts[k];
+        let automaton = &part.automaton;
+        let s = *initial.first()?;
+        let q = *automaton.initial.first()?;
+        if part.fair.is_empty()
+            && automaton.accepting.iter().all(|set| set[q as usize])
+            && automaton.stutters(values, s, q)
+        {
+            Some(Lasso { name: part.name.clone(), states: vec![s], back_to: 0 })
+        } else {
+            None
+        }
+    }
+
     pub fn part_owners(&self) -> impl Iterator<Item = usize> + '_ {
         self.parts.iter().map(|part| part.owner)
+    }
+}
+
+impl Automaton {
+    /// The only graph step back to the same state is the implicit stutter.
+    fn stutters(&self, values: &Values<'_>, s: u32, q: u32) -> bool {
+        self.next[q as usize].contains(&q)
+            && self.labels[q as usize].iter().all(|l| values.literal(l, s, STUTTER))
     }
 }
 
@@ -1476,20 +1560,14 @@ impl<'v> Product<'v> {
         id
     }
 
-    /// Whether literal `l` holds on state `s`, or its step `e`.
-    fn holds(&self, l: &Literal, s: u32, e: u32) -> bool {
-        match l.stutter {
-            Some(value) if l.atom.step && e == STUTTER => value,
-            _ => self.values.holds(l.atom, s, e) == l.positive,
-        }
-    }
-
     /// Whether node `n` has successors at all: whether its automaton state's literals on
     /// states hold on its state.
     #[inline(always)]
     fn open(&self, n: u32) -> bool {
         let (s, q) = self.nodes[n as usize];
-        self.automaton.labels[q as usize].iter().all(|l| l.atom.step || self.holds(l, s, STUTTER))
+        self.automaton.labels[q as usize]
+            .iter()
+            .all(|l| l.atom.step || self.values.literal(l, s, STUTTER))
     }
 
     /// A walk through expanded node `n`'s successors, from the first.
@@ -1542,7 +1620,7 @@ impl<'v> Product<'v> {
         let &first = self.automaton.next[q as usize].first()?;
         loop {
             let (t, e) = self.graph.step(s, at.k)?;
-            if label.iter().all(|l| !l.atom.step || self.holds(l, s, e)) {
+            if label.iter().all(|l| !l.atom.step || self.values.literal(l, s, e)) {
                 (at.t, at.e, at.r) = (t, e, 1);
                 return Some((t, first, e));
             }
@@ -1567,7 +1645,7 @@ impl<'v> Product<'v> {
         let from = self.kept.as_ref().map_or(0, |kept| kept.succ.len());
         if self.open(n) {
             for (t, e) in graph.steps(s) {
-                if label.iter().all(|l| !l.atom.step || self.holds(l, s, e)) {
+                if label.iter().all(|l| !l.atom.step || self.values.literal(l, s, e)) {
                     for &r in &automaton.next[q as usize] {
                         let m = self.node(t, r);
                         if let Some(kept) = &mut self.kept {
@@ -1664,10 +1742,7 @@ impl<'v> Product<'v> {
             return kept.of(n).iter().any(|(m, _)| *m == n);
         }
         let (s, q) = self.nodes[n as usize];
-        let label = &self.automaton.labels[q as usize];
-        self.open(n)
-            && self.automaton.next[q as usize].contains(&q)
-            && label.iter().all(|l| !l.atom.step || self.holds(l, s, STUTTER))
+        self.automaton.stutters(self.values, s, q)
     }
 
     /// The lasso to the fair component nearest `roots`, if any. Tarjan's algorithm finds the

@@ -2405,6 +2405,10 @@ impl Search<'_, '_> {
         let values = eval.values();
         let mut found = None;
         for (k, owner) in plan.part_owners().enumerate() {
+            if let Some(lasso) = plan.initial_stutter(k, &values, initial) {
+                found = Some((lasso, owner + 1));
+                break;
+            }
             let part = live::PartSearch::new(&plan, k, &values, initial);
             if let Some(job) = part.fairness()
                 && let Some(err) = run_live(shared, self.crew.as_mut(), &eval, ids, job)
