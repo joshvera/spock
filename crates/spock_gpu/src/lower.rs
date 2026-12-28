@@ -9455,12 +9455,11 @@ pub fn program_prefers_unsigned3(program: &Program, init_states: &[Vec<Value>]) 
 /// Like [`program_prefers_unsigned3`], scanning [`spock_engine::RawSeed`] words directly
 /// without decoding every initial state into `Vec<Value>`.
 pub fn program_prefers_unsigned3_raw(program: &Program, raw: &spock_engine::RawSeed<'_>) -> bool {
-    if raw.is_empty() || !raw.all_ints_in_range(0, 7) {
-        return false;
-    }
-    // Check syntax identically to `program_prefers_unsigned3` using a dummy state that passes
-    // `val_fits_u3`.
-    program_prefers_unsigned3(program, &[Vec::new()])
+    // Reject incompatible syntax before walking a potentially large initial frontier.
+    // The empty dummy state always satisfies the value check.
+    !raw.is_empty()
+        && program_prefers_unsigned3(program, &[Vec::new()])
+        && raw.all_ints_in_range(0, 7)
 }
 
 fn dense_variant_tag_cond(
