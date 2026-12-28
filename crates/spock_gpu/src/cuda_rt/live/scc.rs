@@ -188,13 +188,52 @@ impl Search<'_> {
     }
 }
 
+/// Only clang and disk I/O run on the worker. Loading PTX requires the
+/// checking thread's CUDA context and can wait until BFS has succeeded.
+pub(super) struct Pending {
+    source: String,
+    image: Option<Result<super::PtxImage, String>>,
+}
+
+pub(super) fn compile_recording<'a>(
+    ctx: &'a CudaCtx,
+    recording: &str,
+    budget: &mut Duration,
+) -> Result<(CudaMod<'a>, Pending), String> {
+    let source = kernels::source()?;
+    // Resolve the check's thread-local cache policy before spawning. The
+    // generic SCC kernels are independent of the model-specific recording.
+    let cache = super::ptx_cache_dir();
+    let (major, minor) = (ctx.sm_major, ctx.sm_minor);
+    let deadline = std::time::Instant::now() + *budget;
+    let (module, image) = std::thread::scope(|scope| {
+        let src = &source;
+        let worker = std::thread::Builder::new()
+            .name("spock-scc-ptx".into())
+            .spawn_scoped(scope, move || {
+                super::compile_cuda_to_ptx(src, major, minor, deadline, cache, true)
+            })
+            .ok();
+        let (module, _, _, _) = compile_and_load(ctx, recording, budget)?;
+        // Both compilers share a wall-clock budget. Charge only the wait
+        // beyond the recording compile, and fall back to serial on spawn failure.
+        let wait = std::time::Instant::now();
+        let image = worker.and_then(|w| w.join().ok());
+        *budget = budget.saturating_sub(wait.elapsed());
+        Ok::<_, String>((module, image))
+    })?;
+    Ok((module, Pending { source, image }))
+}
+
 pub(super) fn run(
     ctx: &CudaCtx,
     live: &PackedLiveness,
     graph: Graph<'_>,
     budget: &mut Duration,
+    pending: Pending,
 ) -> Result<Option<PackedOutcome>, String> {
-    let (module, _, _, _) = compile_and_load(ctx, &kernels::source()?, budget)?;
+    let (module, _, _, _) =
+        super::load_or_compile(ctx, &pending.source, budget, pending.image.transpose()?)?;
     check_graph(ctx, &module, live, graph)
 }
 

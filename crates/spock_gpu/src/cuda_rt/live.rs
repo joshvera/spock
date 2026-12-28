@@ -132,7 +132,7 @@ pub(super) fn run(
         scc::append_fair(&mut source)?;
         source = crate::msl::within_cap(source, crate::msl::CodegenTarget::Cuda)?;
     }
-    let (module, _, _, _) = compile_and_load(ctx, &source, budget)?;
+    let (module, pending_scc) = scc::compile_recording(ctx, &source, budget)?;
     let f_expand = module.func("live_expand")?;
     let f_claim = module.func("live_claim")?;
     let f_commit = module.func("live_commit")?;
@@ -313,7 +313,7 @@ pub(super) fn run(
         );
     }
     let budget_before = *budget;
-    let outcome = scc::run(ctx, live, graph, budget)?;
+    let outcome = scc::run(ctx, live, graph, budget, pending_scc)?;
     let scc_compile = budget_before.saturating_sub(*budget).as_secs_f64() * 1e3;
     stats.compile_ms += scc_compile;
     stats.bfs_ms = (start.elapsed().as_secs_f64() * 1e3 - scc_compile).max(0.);

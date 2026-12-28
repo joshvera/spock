@@ -852,13 +852,16 @@ fn ptx_cache_binds_entries_to_keys_and_prunes_only_owned_files() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+type PtxImage = (String, Option<PathBuf>, bool);
+
 fn compile_cuda_to_ptx(
     src: &str,
     sm_major: i32,
     sm_minor: i32,
     deadline: Instant,
+    cache_dir: Option<PathBuf>,
     allow_cache: bool,
-) -> Result<(String, Option<std::path::PathBuf>, bool), String> {
+) -> Result<PtxImage, String> {
     if src.len() > crate::msl::MAX_SOURCE_BYTES {
         return Err(format!(
             "generated CUDA ({} bytes) exceeds GPU compile cap of {} bytes",
@@ -874,7 +877,7 @@ fn compile_cuda_to_ptx(
 
     // Content-addressed PTX cache on disk (atomic tmp+rename) so warm Linux CUDA runs skip
     // spawning `clang++` and hit NVIDIA's ComputeCache directly (~40-100x faster warm JIT!).
-    let cache_path = ptx_cache_dir().map(|dir| {
+    let cache_path = cache_dir.map(|dir| {
         let clang_meta = std::fs::metadata(clang)
             .ok()
             .map(|m| {
@@ -993,13 +996,26 @@ fn compile_and_load<'a>(
     src: &str,
     budget: &mut std::time::Duration,
 ) -> Result<(CudaMod<'a>, f64, f64, usize), String> {
+    load_or_compile(ctx, src, budget, None)
+}
+
+fn load_or_compile<'a>(
+    ctx: &'a CudaCtx,
+    src: &str,
+    budget: &mut std::time::Duration,
+    prepared: Option<PtxImage>,
+) -> Result<(CudaMod<'a>, f64, f64, usize), String> {
     if budget.is_zero() {
         return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
     }
     let start = Instant::now();
     let deadline = start + *budget;
-    let (ptx, cache_path, from_cache) =
-        compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline, true)?;
+    let (ptx, cache_path, from_cache) = match prepared {
+        Some(image) => image,
+        None => {
+            compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline, ptx_cache_dir(), true)?
+        }
+    };
     let mut clang_dur = start.elapsed();
     if Instant::now() >= deadline {
         return Err(format!(
@@ -1016,8 +1032,14 @@ fn compile_and_load<'a>(
             if retry >= deadline {
                 return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
             }
-            let (fresh_ptx, _, _) =
-                compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline, false)?;
+            let (fresh_ptx, _, _) = compile_cuda_to_ptx(
+                src,
+                ctx.sm_major,
+                ctx.sm_minor,
+                deadline,
+                ptx_cache_dir(),
+                false,
+            )?;
             clang_dur += retry.elapsed();
             if Instant::now() >= deadline {
                 return Err(format!(
