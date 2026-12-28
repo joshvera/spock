@@ -9337,7 +9337,7 @@ impl<'a> Emitter<'a> {
                     let s = self.emit_expr(&args[0], scope, exp);
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
-                "Head" if args.len() == 1 => {
+                "Head" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                     let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
                     let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
                     let s = self.emit_expr(&args[0], scope, exp);
@@ -10601,11 +10601,15 @@ impl<'a> Emitter<'a> {
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
                     match fname.as_str() {
-                        "Head" if args.len() == 1 => match self.guess_expr_ty(&args[0], scope) {
-                            Some(Ty::Seq(inner)) => return Some(*inner),
-                            Some(Ty::Tuple(ts)) if !ts.is_empty() => return Some(ts[0].clone()),
-                            _ => {}
-                        },
+                        "Head" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                            match self.guess_expr_ty(&args[0], scope) {
+                                Some(Ty::Seq(inner)) => return Some(*inner),
+                                Some(Ty::Tuple(ts)) if !ts.is_empty() => {
+                                    return Some(ts[0].clone());
+                                }
+                                _ => {}
+                            }
+                        }
                         "Tail" | "Append" | "SelectSeq" | "SubSeq" if !args.is_empty() => {
                             return match self.guess_expr_ty(&args[0], scope) {
                                 Some(Ty::Seq(t)) => Some(Ty::Seq(t)),

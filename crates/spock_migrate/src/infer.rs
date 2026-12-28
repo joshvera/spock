@@ -4324,7 +4324,7 @@ fn infer_expr(
                         solver.unify(&arg_tys[1], &b0);
                         return Ty::Bool;
                     }
-                    "Head" if arg_tys.len() == 1 => {
+                    "Head" if arg_tys.len() == 1 && !defs.contains_key(fname) => {
                         let e = solver.fresh();
                         solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e.clone())));
                         return solver.resolve(&e);
