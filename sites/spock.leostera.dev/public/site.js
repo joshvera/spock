@@ -42,7 +42,7 @@ const fmtTime = (secs) =>
     ? Math.round(secs * 1000) + ' ms'
     : secs >= 100
       ? Math.round(secs).toLocaleString('en-US') + ' s'
-      : secs.toFixed(2) + ' s';
+      : secs.toFixed(secs < 10 ? 2 : 1) + ' s';
 
 const HERO_REALTIME_SECS = 4.0;
 const HERO_WARP_SECS = 2.0;

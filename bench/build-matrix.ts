@@ -11,6 +11,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { date, featuredGroup, heroTabs, machine, version } from './featured/results.ts';
 import type {
   ArenaRow,
   BarEntry,
@@ -18,8 +19,6 @@ import type {
   CheckerMatrixGroup,
   CheckerMatrixRow,
   DrawerTelemetry,
-  HeroBar,
-  HeroTab,
   MatrixCell,
   NumericBenchRow,
   SeriesLine,
@@ -448,37 +447,7 @@ const proofs = readJson<ProofsJson>('proofs.json');
 const numbers = readJson<NumbersJson>('numbers.json');
 const gpuNums = readJson<GpuNumbersJson>('gpu-numbers.json');
 
-// 1. Landing Hero Tabs
-const heroSpec = (
-  id: string,
-  label: string,
-  title: string,
-  key: keyof CheckersJson['specs'],
-): HeroTab => {
-  const s = checkers.specs[key]!;
-  const entries = ['spock', 'warpspec', 'manyan', 'everystate', 'TLC', 'Quint'].map((checker): HeroBar => {
-    const kind = checker === 'spock' ? 'spock' : 'other';
-    const cell = rawToCell(s.wall_s[checker], { errLabel: 'error' });
-    return cell.kind === 'ok'
-      ? { checker, secs: cell.secs, kind }
-      : { checker, status: cell.label ?? 'no run', kind };
-  });
-  entries.sort((a, b) => (a.secs ?? Infinity) - (b.secs ?? Infinity));
-  return {
-    id,
-    label,
-    title,
-    states: `${fmtInt(s.distinct_states)} states`,
-    bars: entries,
-  };
-};
-
-const heroTabs: HeroTab[] = [
-  heroSpec('two-phase', 'TwoPhase', 'Two-Phase Commit (9 RMs)', 'two_phase_9'),
-  heroSpec('tcommit', 'TCommit', 'Transaction Commit (14 RMs)', 'tcommit_14'),
-  heroSpec('readwrite', 'ReadWrite', 'Readers-Writers (4 actors)', 'readers_writers_4'),
-  heroSpec('tokenring', 'TokenRing', 'EWD426 Token Ring (7 nodes)', 'ewd426_7'),
-];
+// Homepage and CPU table share the same validated results in featured/results.ts.
 
 // 2. 158 Real-Specs Arena (current Spock v0.18 vs ttla 0.12.0 — zero historical v0.17 rows)
 const arenaAutoRatio = arena.totals_s.ttla_012_auto / arena.totals_s.spock_v018_exact_auto;
@@ -568,17 +537,8 @@ const MATRIX_DEF: {
   }[];
 }[] = [
   {
-    title: 'Multi-checker finite models (Apple M4 Pro · 12 workers / Metal GPU · 120 s timeout)',
+    title: 'Earlier runs · Apple M4 Pro · 12 workers / Metal GPU · 120 s timeout',
     items: [
-      {
-        key: 'two_phase_9',
-        slug: 'two-phase-9',
-        rubric: 'TwoPhase',
-        detail: '9 RMs',
-        specPath: 'specs/two_phase.spock',
-        reproduceCmd: 'spock check specs/two_phase.spock --gpu --no-cache',
-        summary: 'Two-Phase Commit with 9 resource managers (10.34M exact states). 364× faster than TLC and 794× faster than Quint.',
-      },
       {
         key: 'two_phase_10',
         slug: 'two-phase-10',
@@ -597,37 +557,10 @@ const MATRIX_DEF: {
         reproduceCmd: 'spock check specs/two_phase.spock --gpu --no-cache',
         summary: '367M exact states explored in 4.06 s with zero lossy fingerprints — 1.40× faster than warpspec; every CPU-only checker times out.',
       },
-      {
-        key: 'tcommit_14',
-        slug: 'tcommit-14',
-        rubric: 'TCommit',
-        detail: '14 RMs',
-        specPath: 'specs/tcommit.spock',
-        reproduceCmd: 'spock check specs/tcommit.spock --gpu --no-cache',
-        summary: 'Transaction Commit across 14 resource managers (4.80M states) finished in 88 ms — 514× faster than TLC and 3.0× faster than warpspec.',
-      },
-      {
-        key: 'readers_writers_4',
-        slug: 'readers-writers-4',
-        rubric: 'ReadersWriters',
-        detail: '4 actors',
-        specPath: 'specs/readers_writers.spock',
-        reproduceCmd: 'spock check specs/readers_writers.spock --gpu --no-cache',
-        summary: '2.19M exact states in 214 ms — 29.6× faster than TLC and 107× faster than Quint.',
-      },
-      {
-        key: 'ewd426_7',
-        slug: 'ewd426-7',
-        rubric: 'EWD426 TokenRing',
-        detail: '7 nodes',
-        specPath: 'specs/token_ring.spock',
-        reproduceCmd: 'spock check specs/token_ring.spock --no-cache',
-        summary: 'Dijkstra self-stabilizing 7-node token ring (823K states) in 115 ms — 31× faster than warpspec and 15× faster than TLC.',
-      },
     ],
   },
   {
-    title: 'Protocol & mega-state models (up to 562M exact states)',
+    title: 'Earlier runs · Apple M4 Pro · protocol models up to 562M states',
     items: [
       {
         key: 'bakery_2',
@@ -981,12 +914,13 @@ const numericRows: NumericBenchRow[] = [
 
 const matrix: BenchmarkMatrix = {
   schema: 1,
-  version: '0.18.0',
-  date: arena.date,
-  machine: arena.machine,
+  version,
+  date,
+  machine,
+  archiveMachine: arena.machine,
   heroTabs,
   arenaRows,
-  matrixGroups,
+  matrixGroups: [featuredGroup, ...matrixGroups],
   proofRows,
   numericRows,
 };
@@ -994,5 +928,5 @@ const matrix: BenchmarkMatrix = {
 const outPath = resolve(RESULTS_DIR, 'matrix.json');
 writeFileSync(outPath, JSON.stringify(matrix, null, 2) + '\n');
 console.log(
-  `Wrote ${outPath} (${heroTabs.length} hero tabs, ${arenaRows.length} arena/v0.18 rows, ${matrixGroups.reduce((s, g) => s + g.rows.length, 0)} matrix rows, ${proofRows.length} proof rows, ${numericRows.length} numeric rows)`,
+  `Wrote ${outPath} (${heroTabs.length} hero tabs, ${arenaRows.length} arena/v0.18 rows, ${matrix.matrixGroups.reduce((s, g) => s + g.rows.length, 0)} matrix rows, ${proofRows.length} proof rows, ${numericRows.length} numeric rows)`,
 );

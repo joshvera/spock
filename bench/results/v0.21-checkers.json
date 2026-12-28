@@ -1,0 +1,258 @@
+{
+  "date": "2026-12-28",
+  "machine": "Threadripper 2990WX",
+  "os": "Linux x86-64",
+  "workers": 12,
+  "timeout": 120,
+  "versions": {
+    "spock": "0.21.0",
+    "sTLA+": "1.12.0",
+    "warpspec": "0.4.0",
+    "manyan": "0.37.6",
+    "everystate": "0.4.14",
+    "TLC": "1.8.0 (52a6ba2)",
+    "Quint": "0.35.1 (TLC backend)"
+  },
+  "results": {
+    "two_phase_9": {
+      "spock": {
+        "generated": 123558402,
+        "distinct": 10340352,
+        "seconds": [
+          5.888947,
+          5.86238,
+          5.82605
+        ]
+      },
+      "sTLA+": {
+        "generated": 123558402,
+        "distinct": 10340352,
+        "seconds": [
+          0.871932,
+          0.82981,
+          0.841856
+        ]
+      },
+      "warpspec": {
+        "generated": 123558402,
+        "distinct": 10340352,
+        "seconds": [
+          2.398529,
+          3.056151,
+          2.42435
+        ]
+      },
+      "manyan": {
+        "generated": 123558402,
+        "distinct": 10340352,
+        "seconds": [
+          11.603096,
+          12.32393,
+          12.269789
+        ]
+      },
+      "everystate": {
+        "generated": 123558402,
+        "distinct": 10340352,
+        "seconds": [
+          8.995957,
+          8.384187,
+          8.477244
+        ]
+      },
+      "TLC": {
+        "generated": 123558402,
+        "distinct": 10340352,
+        "seconds": [
+          107.758764
+        ]
+      },
+      "Quint": {
+        "status": "timeout"
+      }
+    },
+    "tcommit_14": {
+      "spock": {
+        "generated": 67076255,
+        "distinct": 4799352,
+        "seconds": [
+          2.591593,
+          2.656138,
+          2.677775
+        ]
+      },
+      "sTLA+": {
+        "generated": 67076255,
+        "distinct": 4799352,
+        "seconds": [
+          0.780764,
+          0.770774,
+          0.754606
+        ]
+      },
+      "warpspec": {
+        "generated": 67076255,
+        "distinct": 4799352,
+        "seconds": [
+          1.284411,
+          0.741288,
+          0.736973
+        ]
+      },
+      "manyan": {
+        "generated": 67076255,
+        "distinct": 4799352,
+        "seconds": [
+          5.948341,
+          5.923034,
+          5.873962
+        ]
+      },
+      "everystate": {
+        "generated": 67076255,
+        "distinct": 4799352,
+        "seconds": [
+          40.791697
+        ]
+      },
+      "TLC": {
+        "generated": 67076255,
+        "distinct": 4799352,
+        "seconds": [
+          47.244011
+        ]
+      },
+      "Quint": {
+        "generated": 67076255,
+        "distinct": 4799352,
+        "seconds": [
+          54.127894
+        ]
+      }
+    },
+    "readers_writers_4": {
+      "spock": {
+        "generated": 7069237,
+        "distinct": 2192020,
+        "seconds": [
+          1.11818,
+          1.146052,
+          1.246065
+        ]
+      },
+      "sTLA+": {
+        "generated": 7069237,
+        "distinct": 2192020,
+        "seconds": [
+          0.421107,
+          0.410858,
+          0.421655
+        ]
+      },
+      "warpspec": {
+        "generated": 7069237,
+        "distinct": 2192020,
+        "seconds": [
+          1.090469,
+          1.142,
+          1.126368
+        ]
+      },
+      "manyan": {
+        "generated": 7069237,
+        "distinct": 2192020,
+        "seconds": [
+          3.12728,
+          3.081111,
+          3.279873
+        ]
+      },
+      "everystate": {
+        "generated": 7069237,
+        "distinct": 2192020,
+        "seconds": [
+          9.209043,
+          9.801323,
+          9.127638
+        ]
+      },
+      "TLC": {
+        "generated": 7069237,
+        "distinct": 2192020,
+        "seconds": [
+          12.637504,
+          13.697122,
+          14.025541
+        ]
+      },
+      "Quint": {
+        "generated": 7069237,
+        "distinct": 2192020,
+        "seconds": [
+          29.012283
+        ]
+      }
+    },
+    "ewd426_7": {
+      "spock": {
+        "generated": 5176556,
+        "distinct": 823543,
+        "seconds": [
+          1.787578,
+          1.826985,
+          1.745351
+        ]
+      },
+      "sTLA+": {
+        "generated": 5176556,
+        "distinct": 823543,
+        "seconds": [
+          0.447082,
+          0.370014,
+          0.381529
+        ]
+      },
+      "warpspec": {
+        "generated": 5176556,
+        "distinct": 823543,
+        "seconds": [
+          7.939294,
+          7.892739,
+          7.693225
+        ]
+      },
+      "manyan": {
+        "generated": 5176556,
+        "distinct": 823543,
+        "seconds": [
+          3.397832,
+          3.521111,
+          3.136371
+        ]
+      },
+      "everystate": {
+        "generated": 5176556,
+        "distinct": 823543,
+        "seconds": [
+          3.816019,
+          4.581798,
+          3.894989
+        ]
+      },
+      "TLC": {
+        "generated": 5176556,
+        "distinct": 823543,
+        "seconds": [
+          21.718048
+        ]
+      },
+      "Quint": {
+        "generated": 5176556,
+        "distinct": 823543,
+        "seconds": [
+          32.504539
+        ]
+      }
+    }
+  }
+}

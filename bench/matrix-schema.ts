@@ -106,6 +106,7 @@ export interface CheckerMatrixRow {
   readonly detail: string;
   readonly scale: string;
   readonly spock: MatrixCell;
+  readonly stla?: MatrixCell;
   readonly warpspec: MatrixCell;
   readonly manyan: MatrixCell;
   readonly everystate: MatrixCell;
@@ -144,6 +145,7 @@ export interface BenchmarkMatrix {
   readonly version: string;
   readonly date: string;
   readonly machine: string;
+  readonly archiveMachine: string;
   readonly heroTabs: readonly HeroTab[];
   readonly arenaRows: readonly ArenaRow[];
   readonly matrixGroups: readonly CheckerMatrixGroup[];
