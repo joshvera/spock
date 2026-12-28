@@ -4,7 +4,7 @@
 - Status: Draft
 - Author: Leo Ostera
 - Start Date: 2026-11-30
-- Updated: 2026-12-02 (invariants, step properties and safety properties checked on traces)
+- Updated: 2026-12-28 (using logged arguments to bind choices in `next`)
 
 ## Summary
 
@@ -381,7 +381,8 @@ pub struct Options {
 - **The trace is accepted** iff some behavior of the model matches it. A behavior may go on
   past the last line.
 
-The model's invariants, constraints, symmetry and view don't apply. A trace's states are
+Invariants apply to every state a matching behavior can reach. Step properties apply to
+every changing step it takes. Constraints, symmetry and view don't apply. A trace's states are
 concrete, so a symmetry's renamings would change what they match. A constraint bounds
 model checking, not the system. A step to a state outside its types, which the engine can't
 hold in a state's slots, is an error at the line where it matches.
@@ -406,6 +407,18 @@ Each state kept remembers the state it came from and its step: the line, a hidde
 or a stutter, with the action's arguments. A behavior is one path back from a state in the
 last set. The answer is exact: the sets hold every state a matching behavior can be in at
 each line, so an empty one means no behavior matches.
+
+When `next` is just `any a: Lamp, b: Lamp { self.press(a, b) }`, a line that gives
+`press` and both arguments can bind `a` and `b` directly. For 100 lamps, this runs one
+call instead of 10,000. The call still runs its guards, and its successor goes through
+the same matching and safety checks. The generated count measures the work actually done.
+
+This shortcut requires a model without hidden actions and one distinct choice per
+argument, passed unchanged in order. Each choice ranges over a whole atom type or
+`Bool`. Skipping calls must preserve evaluation errors. The compiler accepts only a
+subset of expressions it can prove safe. For a read such as `self.on[a]`, the engine
+also checks that the current map contains every key. Otherwise it runs the full
+`next`, as it does for partial arguments and to explain a divergence.
 
 Matching compares machine words, and decodes nothing. Before the search, the engine interns
 every value the trace saw in the check's store, where two values are equal exactly when

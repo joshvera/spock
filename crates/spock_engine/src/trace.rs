@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+mod direct;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use spock_ir::{
@@ -28,7 +30,7 @@ use crate::{
     Backend,
     clock::Instant,
     code::{Arg, Compiled, Fields, Site},
-    compile::{compile, compile_with_extra},
+    compile::compile_with_extra,
     layout::Domain,
     order::cmp,
     properties,
@@ -779,6 +781,7 @@ fn collect_witnesses_here(
         program,
         store,
         compiled,
+        direct: None,
         steps,
         hidden,
         any_hidden,
@@ -1080,6 +1083,7 @@ struct Model {
     program: Program,
     store: Store,
     compiled: Compiled,
+    direct: Option<direct::Call>,
     /// Whether each action names a step, by index.
     steps: Vec<bool>,
     /// Whether the system logs each action, by index: a hidden one it doesn't.
@@ -1139,6 +1143,7 @@ impl Model {
         let m = Matcher {
             program: &self.program,
             compiled: &self.compiled,
+            direct: self.direct.as_ref(),
             store: &self.store,
             events,
             lines,
@@ -1232,7 +1237,7 @@ impl Session {
         }
         let (program, initial) = (lowered.program.into_owned(), lowered.initial);
         let mut heap = Heap::new(store.writer(0));
-        let compiled = match compile(&program, &initial, &[], &mut heap, backend) {
+        let (compiled, direct) = match direct::compile(&program, &initial, &mut heap, backend) {
             Ok(compiled) => compiled,
             Err(err) => return Err(error(err.message, err.span)),
         };
@@ -1282,8 +1287,17 @@ impl Session {
             generated: 0,
             most: 0,
         };
-        let model =
-            Model { program, store, compiled, steps, hidden, any_hidden, max_states, max_hidden };
+        let model = Model {
+            program,
+            store,
+            compiled,
+            direct,
+            steps,
+            hidden,
+            any_hidden,
+            max_states,
+            max_hidden,
+        };
         Ok((model, progress))
     }
 
@@ -1623,6 +1637,7 @@ impl Model {
             program: &self.program,
             store: &self.store,
             compiled: &self.compiled,
+            direct: self.direct.as_ref(),
             events: &[],
             lines: &[],
             hidden: &self.hidden,
@@ -1696,6 +1711,7 @@ impl Model {
             program: &self.program,
             store: &self.store,
             compiled: &self.compiled,
+            direct: self.direct.as_ref(),
             events: &[],
             lines: &[],
             hidden: &self.hidden,
@@ -1771,6 +1787,7 @@ impl Model {
             program: &self.program,
             store: &self.store,
             compiled: &self.compiled,
+            direct: self.direct.as_ref(),
             events: &[],
             lines: &[],
             hidden: &self.hidden,
@@ -2736,6 +2753,7 @@ fn grow(store: &Store) -> Result<(), Error> {
 struct Matcher<'a, 's> {
     program: &'a Program,
     compiled: &'a Compiled,
+    direct: Option<&'a direct::Call>,
     store: &'s Store,
     /// The line of the trace each event starts at.
     events: &'a [u32],
@@ -3118,7 +3136,13 @@ impl<'s> Check<'_, 's> {
             if let Err(error) = grow(m.store) {
                 return Err(Stop::Spec { error, from: Some(from) });
             }
-            let run = vm.run(heap, &m.compiled.next, &cur, &mut |heap, succ, emitted| {
+            let entry = m
+                .direct
+                .and_then(|call| {
+                    call.bind(line, &m.compiled.code.layout, m.store, &cur, &mut vm.regs)
+                })
+                .unwrap_or(&m.compiled.next);
+            let run = vm.run(heap, entry, &cur, &mut |heap, succ, emitted| {
                 *generated += 1;
                 let site = m.site(emitted.site);
                 let hidden = can_hide && m.hidden[site.action as usize];
