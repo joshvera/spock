@@ -50,6 +50,7 @@ fn tag(o: &Outcome) -> String {
     match o {
         Outcome::Ok => "ok".into(),
         Outcome::AssumptionViolated { name } => format!("assumption:{name}"),
+        Outcome::ContractViolated { name, trace, .. } => format!("contract:{name}@{}", trace.len()),
         Outcome::InvariantViolated { name, trace } => format!("invariant:{name}@{}", trace.len()),
         Outcome::PropertyViolated { name, trace } => format!("property:{name}@{}", trace.len()),
         Outcome::TemporalViolated { name, .. } => format!("temporal:{name}"),

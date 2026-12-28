@@ -890,6 +890,7 @@ fn binop_name(op: BinOp) -> &'static str {
 
 fn builtin_name(b: Builtin) -> &'static str {
     match b {
+        Builtin::Contract { .. } => "Contract",
         Builtin::Len => "Len",
         Builtin::Keys => "Keys",
         Builtin::HasKey => "HasKey",

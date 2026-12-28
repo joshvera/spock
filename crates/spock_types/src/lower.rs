@@ -43,6 +43,7 @@ fn step_predicate(span: Span, around: Around) -> R<()> {
 mod bitvec;
 mod branching;
 mod clauses;
+mod contracts;
 mod defunc;
 mod generics;
 mod ghost;
@@ -2449,16 +2450,6 @@ impl<'a> Lowerer<'a> {
             self.in_unit(unit, |this| {
                 let file = this.unit().file;
                 for item in &file.items {
-                    let declarations = match item {
-                        Item::Fn(f) => std::slice::from_ref(f),
-                        Item::Impl(i) => &i.items[..],
-                        _ => &[],
-                    };
-                    for f in declarations {
-                        if let Some(clause) = f.contracts.first() {
-                            return err(clause.span, "contract checking is not available yet");
-                        }
-                    }
                     if let Item::Fn(f) = item
                         && !f.type_params.is_empty()
                     {
@@ -2506,6 +2497,9 @@ impl<'a> Lowerer<'a> {
                 _ => None,
             };
             if let Some(fairness) = formula {
+                if let Some(clause) = f.contracts.first() {
+                    return err(clause.span, "a temporal formula cannot have contracts");
+                }
                 if f.kind == FnKind::Action || f.self_param.is_some() || !f.params.is_empty() {
                     return err(
                         f.name.span,
@@ -2627,17 +2621,20 @@ impl<'a> Lowerer<'a> {
         f: &'a FnItem,
     ) -> R<()> {
         let key = self.callable_key(owner, trait_path, f);
-        let callable = self.callables[&key].clone();
+        let owner_ty = owner.map(|name| self.named_type(name)).transpose()?;
+        self.define_body(&key, owner_ty, f)
+    }
+
+    /// Normal and monomorphized callables share the same contract boundaries.
+    fn define_body(&mut self, key: &str, owner_ty: Option<Ty>, f: &'a FnItem) -> R<()> {
+        let callable = self.callables[key].clone();
         let (params, kind) = match &callable {
             Callable::Fn { params, .. } => (params.clone(), Ctx::Fn),
             Callable::Action { params, .. } => (params.clone(), Ctx::Action),
             Callable::Formula { .. } => return Ok(()),
         };
         let mut body = self.body(kind);
-        body.owner = match owner {
-            Some(owner) => Some(self.named_type(owner)?),
-            None => None,
-        };
+        body.owner = owner_ty;
         let mut types = params.iter();
         if let Some(sp) = f.self_param {
             body.has_self = true;
@@ -2656,7 +2653,7 @@ impl<'a> Lowerer<'a> {
         body.param_count = body.locals.len();
         let prev_self = self.self_ty;
         self.self_ty = body.owner;
-        let result = match callable {
+        let result = (|| match callable {
             Callable::Fn { id, ret, .. } => {
                 let value = if try_op::block_has_try(&f.body) {
                     let body_expr =
@@ -2665,8 +2662,10 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.block(&mut body, &f.body, Some(ret))?
                 };
+                let checks =
+                    self.contracts(&mut body, &f.contracts, ir::ContractOwner::Function(id), ret)?;
                 let function = &mut self.program.fns[id.index()];
-                function.body = value;
+                function.body = checks.function(value);
                 function.locals = body.locals;
                 Ok(())
             }
@@ -2675,14 +2674,16 @@ impl<'a> Lowerer<'a> {
                 if let Some(span) = body.trait_ctor_span {
                     self.trait_ctor_actions.insert(id, span);
                 }
-                self.check_action_linearity(id, &key, f.self_param.map(|s| s.mode), &body, &step)?;
+                self.check_action_linearity(id, key, f.self_param.map(|s| s.mode), &body, &step)?;
+                let checks =
+                    self.contracts(&mut body, &f.contracts, ir::ContractOwner::Action(id), ret)?;
                 let action = &mut self.program.actions[id.index()];
-                action.body = step;
+                action.body = checks.action(step);
                 action.locals = body.locals;
                 Ok(())
             }
             Callable::Formula { .. } => Ok(()),
-        };
+        })();
         self.self_ty = prev_self;
         result
     }
@@ -7103,9 +7104,9 @@ impl<'a> Lowerer<'a> {
     }
 
     /// `expect = ok | deadlock | assumption[(f)] | invariant[(f)] | step_property[(f)]
-    /// | property[(f)]`: what a suite (`spock check`, `spock prove`) expects the model to produce.
+    /// | property[(f)] | contract[(f)]`: what a suite (`spock check`, `spock prove`) expects the model to produce.
     fn expect_setting(&self, value: &Expr, m: &ir::Model) -> R<crate::Expect> {
-        let help = "expect is `ok`, `deadlock`, `assumption`, `invariant`, `step_property` or \
+        let help = "expect is `ok`, `deadlock`, `assumption`, `invariant`, `contract`, `step_property` or \
                     `property`";
         let (kind, arg) = match &value.kind {
             ExprKind::Path(p) if p.segments.len() == 1 => (p.segments[0].text.as_str(), None),
@@ -7115,7 +7116,10 @@ impl<'a> Lowerer<'a> {
                     if matches!(kind, "ok" | "deadlock") {
                         return err(value.span, format!("`{kind}` takes no name"));
                     }
-                    if !matches!(kind, "assumption" | "invariant" | "step_property" | "property") {
+                    if !matches!(
+                        kind,
+                        "assumption" | "invariant" | "contract" | "step_property" | "property"
+                    ) {
                         return err(value.span, help);
                     }
                     if args.len() != 1 || args[0].name.is_some() {
@@ -7164,6 +7168,19 @@ impl<'a> Lowerer<'a> {
                     format!("{} isn't one of the model's assumptions", target.text()),
                 ),
             },
+            ("contract", None) => {
+                if !self.program.has_contracts() {
+                    return err(value.span, "the model has no contracts");
+                }
+                Ok(crate::Expect::Contract(None))
+            }
+            ("contract", Some(target)) => {
+                let name = self.qualify(target);
+                if !self.declares_contract(&name) {
+                    return err(target.span, format!("{} has no contract", target.text()));
+                }
+                Ok(crate::Expect::Contract(Some(name)))
+            }
             ("invariant", None) => Ok(crate::Expect::Invariant(None)),
             ("invariant", Some(target)) => {
                 match has_fn(&m.invariants, target).or_else(|| has_fn(&m.inductive, target)) {

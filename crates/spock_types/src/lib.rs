@@ -53,6 +53,8 @@ pub enum Expect {
     Assumption(Option<String>),
     /// Any violated invariant (including range checks), or the one named.
     Invariant(Option<String>),
+    /// Any failed precondition or postcondition, or one on the named callable.
+    Contract(Option<String>),
     /// Any violated step property, or the one named.
     StepProperty(Option<String>),
     /// Any violated temporal property, or the one named.
@@ -68,6 +70,8 @@ impl fmt::Display for Expect {
             Expect::Assumption(Some(n)) => write!(f, "assumption({n})"),
             Expect::Invariant(None) => f.write_str("invariant"),
             Expect::Invariant(Some(n)) => write!(f, "invariant({n})"),
+            Expect::Contract(None) => f.write_str("contract"),
+            Expect::Contract(Some(n)) => write!(f, "contract({n})"),
             Expect::StepProperty(None) => f.write_str("step_property"),
             Expect::StepProperty(Some(n)) => write!(f, "step_property({n})"),
             Expect::Property(None) => f.write_str("property"),

@@ -25,6 +25,7 @@ fn outcome_tag(o: &Outcome) -> String {
     match o {
         Outcome::Ok => "Ok".to_owned(),
         Outcome::AssumptionViolated { name } => format!("Assumption({name})"),
+        Outcome::ContractViolated { name, .. } => format!("Contract({name})"),
         Outcome::InvariantViolated { name, .. } => format!("Invariant({name})"),
         Outcome::PropertyViolated { name, .. } => format!("Property({name})"),
         Outcome::TemporalViolated { name, .. } => format!("Temporal({name})"),
@@ -1388,6 +1389,7 @@ fn parity_p2ah_p2ak_raw() {
     let tag_cpu = |o: &Outcome| -> &'static str {
         match o {
             Outcome::Ok => "ok",
+            Outcome::ContractViolated { .. } => "contract",
             Outcome::InvariantViolated { .. } => "inv",
             Outcome::PropertyViolated { .. } => "prop",
             Outcome::Deadlock { .. } => "deadlock",

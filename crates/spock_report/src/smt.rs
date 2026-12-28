@@ -19,7 +19,7 @@ fn as_state(s: &DecodedState) -> State {
 /// as a clear failure message (`"A doesn't preserve B"`, `"A doesn't establish B"`, ...).
 fn failure_headline(f: &Failure) -> String {
     if f.kind == ObligationKind::Vacuity {
-        if f.target == "init" {
+        if f.target == "init" && f.target_span.is_none() {
             return "init has no enabled branch under the model assumptions (vacuous proof)"
                 .to_owned();
         }
@@ -120,10 +120,10 @@ fn temporal_is_smt_safety(t: &Temporal, extensions: Extensions) -> bool {
 fn write_failure(out: &mut String, sources: &Sources, f: &Failure) {
     let program = sources.program;
     let target = f.target.split_once('#').map_or(f.target.as_str(), |(base, _)| base);
-    let span = match f.kind {
+    let span = f.target_span.or_else(|| match f.kind {
         ObligationKind::Vacuity => None,
         _ => sources.function(target),
-    };
+    });
     *out += &sources.error(failure_headline(f), span);
     match (&f.cti.pre, &f.cti.post) {
         (Some(pre), Some(post)) => {
@@ -280,6 +280,14 @@ pub fn symbolic(sources: &Sources, report: &SymbolicReport) -> String {
             sources.error(format!("invariant {name} is violated"), sources.function(name))
                 + &behavior("a shortest behavior to a state that violates it", trace)
         }
+        SymbolicOutcome::ContractViolated { name, post, span, trace } => {
+            let clause = if *post { "ensures" } else { "requires" };
+            let mut out = sources.error(format!("{clause} clause failed in {name}"), *span);
+            if !trace.is_empty() {
+                out += &behavior("a behavior reaching the failing call", trace);
+            }
+            out
+        }
         SymbolicOutcome::PropertyViolated { name, trace } => {
             sources.error(format!("step property {name} is violated"), sources.function(name))
                 + &behavior("a shortest behavior whose last step violates it", trace)
@@ -366,6 +374,7 @@ mod tests {
                     label: "State::a preserves State::inv".into(),
                     action: None,
                     target: "State::inv".into(),
+                    target_span: None,
                     cti: Cti { pre: None, post: None },
                     smt: None,
                 }],

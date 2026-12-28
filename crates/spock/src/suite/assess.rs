@@ -185,7 +185,7 @@ pub(crate) fn symbolic_exit(outcome: &SymbolicOutcome) -> i32 {
     match outcome {
         SymbolicOutcome::Ok => 0,
         SymbolicOutcome::AssumptionViolated { .. } => 10,
-        SymbolicOutcome::InvariantViolated { .. } => 12,
+        SymbolicOutcome::InvariantViolated { .. } | SymbolicOutcome::ContractViolated { .. } => 12,
         SymbolicOutcome::PropertyViolated { .. } => 13,
         SymbolicOutcome::Unknown { .. } => 15,
         SymbolicOutcome::Error { .. } => i32::from(SPEC_ERROR),
@@ -201,7 +201,11 @@ pub(crate) fn is_abstract(program: &Program) -> bool {
 /// Whether `program`'s model asks for anything a proof checks.
 pub(crate) fn has_proof_obligations(program: &Program) -> bool {
     let m = &program.model;
-    if !m.invariants.is_empty() || !m.inductive.is_empty() || !m.step_properties.is_empty() {
+    if program.has_contracts()
+        || !m.invariants.is_empty()
+        || !m.inductive.is_empty()
+        || !m.step_properties.is_empty()
+    {
         return true;
     }
     m.properties.iter().any(|p| spock_report::temporal_proof_candidate(&p.formula))
@@ -242,6 +246,7 @@ fn matches_check_expect(expect: &Expect, outcome: &Outcome) -> bool {
         (Expect::Ok, Outcome::Ok) => true,
         (Expect::Deadlock, Outcome::Deadlock { .. }) => true,
         (Expect::Assumption(want), Outcome::AssumptionViolated { name }) => named(want, name),
+        (Expect::Contract(want), Outcome::ContractViolated { name, .. }) => named(want, name),
         (Expect::Invariant(want), Outcome::InvariantViolated { name, .. }) => named(want, name),
         (Expect::StepProperty(want), Outcome::PropertyViolated { name, .. }) => named(want, name),
         (Expect::Property(want), Outcome::TemporalViolated { name, .. }) => named(want, name),
@@ -254,6 +259,7 @@ fn describe_check(outcome: &Outcome) -> String {
         Outcome::Ok => "ok".into(),
         Outcome::Deadlock { .. } => "deadlock".into(),
         Outcome::AssumptionViolated { name } => format!("assumption({name})"),
+        Outcome::ContractViolated { name, .. } => format!("contract({name})"),
         Outcome::InvariantViolated { name, .. } => format!("invariant({name})"),
         Outcome::PropertyViolated { name, .. } => format!("step_property({name})"),
         Outcome::TemporalViolated { name, .. } => format!("property({name})"),
@@ -271,6 +277,7 @@ fn symbolic_verdict(expect: &Expect, report: &SymbolicReport, unchecked: &[Strin
         (Expect::Ok, SymbolicOutcome::Ok) => Verdict::Matched,
         (_, SymbolicOutcome::Ok) => Verdict::Incomplete,
         (Expect::Assumption(want), SymbolicOutcome::AssumptionViolated { name })
+        | (Expect::Contract(want), SymbolicOutcome::ContractViolated { name, .. })
         | (Expect::Invariant(want), SymbolicOutcome::InvariantViolated { name, .. })
         | (Expect::StepProperty(want), SymbolicOutcome::PropertyViolated { name, .. })
             if named(want, name) =>
@@ -285,6 +292,7 @@ fn describe_symbolic(report: &SymbolicReport) -> String {
     match &report.outcome {
         SymbolicOutcome::Ok => format!("ok up to depth {}", report.depth_checked),
         SymbolicOutcome::AssumptionViolated { name } => format!("assumption({name})"),
+        SymbolicOutcome::ContractViolated { name, .. } => format!("contract({name})"),
         SymbolicOutcome::InvariantViolated { name, .. } => format!("invariant({name})"),
         SymbolicOutcome::PropertyViolated { name, .. } => format!("step_property({name})"),
         SymbolicOutcome::Unknown { depth, reason } => format!("unknown at depth {depth}: {reason}"),
@@ -304,7 +312,10 @@ fn is_initiation(kind: ObligationKind) -> bool {
 /// A well-definedness failure without a pre-state: evaluating `init` itself fails, the runtime
 /// error `spock check` reports with exit 150.
 fn is_evaluation_error(failure: &Failure) -> bool {
-    failure.kind == ObligationKind::WellDefined && failure.cti.pre.is_none()
+    failure.kind == ObligationKind::WellDefined
+        && failure.cti.pre.is_none()
+        && !failure.target.starts_with("requires ")
+        && !failure.target.starts_with("ensures ")
 }
 
 /// Whether a failed obligation is only a counterexample to induction, whose pre-state may be
@@ -328,6 +339,7 @@ fn matches_prove_expect(expect: &Expect, outcome: &ProveOutcome, unchecked: &[St
         (Expect::Ok, ProveOutcome::Proved) => unchecked.is_empty(),
         (Expect::Assumption(want), ProveOutcome::Failed { failures }) => failures.iter().any(|f| {
             f.kind == ObligationKind::Vacuity
+                && f.target_span.is_none()
                 && f.target != "init"
                 && named(want, base_target(&f.target))
         }),
@@ -381,7 +393,10 @@ fn proved_verdict(expect: &Expect, unchecked: &[String], checked_vacuity: bool) 
         Expect::Assumption(_) if !checked_vacuity => Verdict::Incomplete,
         // The invariants and step properties hold on every reachable state, and the
         // assumptions are satisfiable: the expected violation can't happen.
-        Expect::Assumption(_) | Expect::Invariant(_) | Expect::StepProperty(_) => Verdict::Mismatch,
+        Expect::Assumption(_)
+        | Expect::Contract(_)
+        | Expect::Invariant(_)
+        | Expect::StepProperty(_) => Verdict::Mismatch,
     }
 }
 
@@ -393,6 +408,7 @@ fn failed_verdict(expect: &Expect, failures: &[Failure]) -> Verdict {
         Expect::Ok => Verdict::Mismatch,
         // Consecution CTIs alone do not meet a reachable-violation expectation. Grading
         // stays conservative; separate bounded triage may still report a reachable witness.
+        Expect::Contract(_) => Verdict::Incomplete,
         _ if failures.iter().all(|f| is_cti_only(f.kind)) => Verdict::Incomplete,
         _ => Verdict::Mismatch,
     }
@@ -430,6 +446,7 @@ fn describe_failures(report: &ProveReport, failures: &[Failure], expect: &Expect
     };
     let target = base_target(&f.target);
     match f.kind {
+        ObligationKind::Vacuity if f.target_span.is_some() => f.label.clone(),
         ObligationKind::Vacuity if f.target == "init" => "init has no enabled branch".into(),
         ObligationKind::Vacuity => "assumption".into(),
         ObligationKind::WellDefined => format!("well-definedness CTI ({target})"),
@@ -469,6 +486,7 @@ mod tests {
 
     fn failure(kind: ObligationKind, pre: bool) -> Failure {
         Failure {
+            target_span: None,
             kind,
             label: "test obligation".to_owned(),
             action: None,
@@ -529,6 +547,10 @@ mod tests {
         );
         assert_eq!(proof_verdict(&Expect::Ok, &vacuity, &[], true), Verdict::Mismatch);
         assert_eq!(proof_verdict(&Expect::Assumption(None), &vacuity, &[], true), Verdict::Matched);
+        let mut empty_domain = failure(ObligationKind::Vacuity, false);
+        empty_domain.target_span = Some(spock_ir::Span::default());
+        let impossible = ProveOutcome::Failed { failures: vec![empty_domain] };
+        assert!(!matches_prove_expect(&Expect::Assumption(None), &impossible, &[]));
         let mut empty_init = failure(ObligationKind::Vacuity, false);
         empty_init.target = "init".into();
         let disabled = ProveOutcome::Failed { failures: vec![empty_init] };

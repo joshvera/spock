@@ -386,7 +386,8 @@ pub fn check_report(source: &str, options: &CheckOptions) -> String {
         let sources =
             Sources { spec: path, source, program: &program, files: &files, color: false };
         let location = match &report.outcome {
-            spock_smt::SymbolicOutcome::Error { span: Some(span), .. } => {
+            spock_smt::SymbolicOutcome::ContractViolated { span: Some(span), .. }
+            | spock_smt::SymbolicOutcome::Error { span: Some(span), .. } => {
                 span_location(&sources, *span)
             }
             _ => None,
@@ -410,7 +411,8 @@ pub fn check_report(source: &str, options: &CheckOptions) -> String {
     report.elapsed = started.elapsed_or(report.elapsed);
     let sources = Sources { spec: path, source, program: &program, files: &files, color: false };
     let location = match &report.outcome {
-        Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
+        Outcome::ContractViolated { span: Some(span), .. }
+        | Outcome::Error { span: Some(span), .. } => span_location(&sources, *span),
         _ => None,
     };
     let printed = options.text.then(|| spock_report::check(&sources, &report));

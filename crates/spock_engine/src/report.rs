@@ -206,6 +206,16 @@ pub enum Outcome {
     AssumptionViolated { name: String },
     /// `trace` is a shortest behavior to the violating state.
     InvariantViolated { name: String, trace: Vec<State> },
+    /// A precondition failed at an actual call, or a postcondition at a return.
+    /// The trace reaches the calling state. The result is present only for ensures.
+    ContractViolated {
+        name: String,
+        post: bool,
+        span: Option<Span>,
+        args: Vec<Value>,
+        result: Option<Value>,
+        trace: Vec<State>,
+    },
     /// A step property is violated by the trace's last step.
     PropertyViolated { name: String, trace: Vec<State> },
     /// A temporal property is false of a behavior: `trace`, then as `ending` says (RFD0006).
@@ -224,7 +234,7 @@ impl Outcome {
             Outcome::Ok => 0,
             Outcome::AssumptionViolated { .. } => 10,
             Outcome::Deadlock { .. } => 11,
-            Outcome::InvariantViolated { .. } => 12,
+            Outcome::InvariantViolated { .. } | Outcome::ContractViolated { .. } => 12,
             Outcome::PropertyViolated { .. } | Outcome::TemporalViolated { .. } => 13,
             Outcome::Error { .. } => 150,
         }
@@ -248,6 +258,7 @@ impl Outcome {
             | Outcome::PropertyViolated { trace, .. }
             | Outcome::TemporalViolated { trace, .. }
             | Outcome::Deadlock { trace }
+            | Outcome::ContractViolated { trace, .. }
             | Outcome::Error { trace, .. } => trace,
         }
     }

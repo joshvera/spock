@@ -62,6 +62,11 @@ pub fn export_spock_str(
     let program = lower(&file, "<input>.spock", opts.model.as_deref())
         .map_err(|diags| diags.into_iter().map(|d| d.message).collect::<Vec<_>>().join("\n"))?;
     let module_name = opts.module_name.clone().unwrap_or_else(|| pascal_ident(&program.model.name));
+    if program.has_contracts() {
+        return Err(
+            "cannot export a model with requires or ensures without losing contract checks".into(),
+        );
+    }
     Ok(export_program(&program, target, &module_name))
 }
 
@@ -87,6 +92,11 @@ pub fn export_spock_file(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| pascal_ident(&program.model.name));
     let module_name = opts.module_name.clone().unwrap_or(default_mod);
+    if program.has_contracts() {
+        return Err(
+            "cannot export a model with requires or ensures without losing contract checks".into(),
+        );
+    }
     Ok(export_program(&program, target, &module_name))
 }
 

@@ -48,9 +48,25 @@ impl Skolem {
     }
 }
 
+/// Preserve contract identity through guards and renamings. Diagnostics must
+/// distinguish a false clause from a failing operation inside that clause.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ContractCheck {
+    pub owner: spock_ir::ContractOwner,
+    pub post: bool,
+}
+
+impl ContractCheck {
+    pub fn label(self, p: &Program) -> String {
+        let clause = if self.post { "ensures" } else { "requires" };
+        format!("{clause} {}", self.owner.name(p))
+    }
+}
+
 /// A well-definedness obligation emitted for a partial operation (`div`, `rem`, `slice`, etc.).
 #[derive(Debug, Clone)]
 pub struct EvalCheck {
+    pub(crate) contract: Option<ContractCheck>,
     pub reason: String,
     pub smt: String,
     /// Optional stronger (quantifier-short-circuit-free) form `forall x in D. wd(x)`. If `Unsat`
@@ -67,6 +83,12 @@ pub struct EvalCheck {
     /// the corresponding totality predicate (`dom_f<fi>` / `dom2_f<fi>`) so `prove` can discharge
     /// it statically whenever that predicate is proved inductively total.
     pub map_dom_fn: Option<String>,
+}
+
+impl EvalCheck {
+    pub fn target(&self, predicate: &str) -> String {
+        if self.contract.is_some() { self.reason.clone() } else { predicate.to_owned() }
+    }
 }
 
 /// One symbolic transition branch of an action (a leaf of `Step::Any` / `Step::If` / `Step::Match`).
@@ -120,6 +142,7 @@ pub struct NamedPred {
 /// assumptions or proofs run (exit 150 on failure, matching `spock check`).
 #[derive(Debug, Clone)]
 pub struct ConstCheck {
+    pub(crate) contract: Option<ContractCheck>,
     pub name: String,
     pub message: String,
     pub smt: String,
@@ -248,6 +271,9 @@ pub struct Encoded<'p> {
     pub const_ints: FxHashMap<ConstId, i64>,
     /// Well-definedness and type-range checks on bound constants.
     pub const_checks: Vec<ConstCheck>,
+    /// Universal, model-independent obligations on each contracted function.
+    /// Parameters are fresh constants. The predicate is its precondition.
+    pub function_contracts: Vec<(FnId, NamedPred)>,
     /// Assumptions as SMT Bool formulas: `(name, smt)`.
     pub assumptions: Vec<(String, String)>,
     /// `TypeOK` formula on a state variable `s` (`typeok_state s`).
@@ -570,6 +596,8 @@ impl<'p> Encoder<'p> {
         // Emit non-recursive pure functions that don't require extra Skolem axioms.
         self.emit_functions()?;
 
+        let function_contracts =
+            if self.mode == EncodeMode::Prove { self.function_contracts()? } else { Vec::new() };
         let state_ty = self.state_ty()?;
         let state_sort = self.sort(state_ty);
         let state_typeok = self.ty_needs_typeok(state_ty);
@@ -596,6 +624,7 @@ impl<'p> Encoder<'p> {
             let preamble_end = self.preamble.len();
             for ev in eval_checks {
                 self.const_checks.push(ConstCheck {
+                    contract: ev.contract,
                     name: f.name.clone(),
                     message: format!("evaluating {}: {}", f.name, ev.reason),
                     smt: ev.smt,
@@ -606,6 +635,7 @@ impl<'p> Encoder<'p> {
             }
             for smt_cd in choose_defined {
                 self.const_checks.push(ConstCheck {
+                    contract: None,
                     name: f.name.clone(),
                     message: format!(
                         "evaluating {}: choose found no element for which its condition holds",
@@ -704,6 +734,7 @@ impl<'p> Encoder<'p> {
             state_sort,
             const_ints: self.const_ints,
             const_checks: self.const_checks,
+            function_contracts,
             assumptions,
             state_typeok,
             state_field_typeoks,
@@ -1059,16 +1090,18 @@ impl<'p> Encoder<'p> {
                 let preamble_end = self.preamble.len();
                 for ev in eval_checks {
                     self.const_checks.push(ConstCheck {
+                        contract: ev.contract,
                         name: c.name.clone(),
                         message: format!("evaluating the constant {}: {}", c.name, ev.reason),
                         smt: ev.smt,
-                        span: c.span,
+                        span: ev.span.unwrap_or(c.span),
                         preamble_end,
                         uncertain_order: ev.uncertain_order,
                     });
                 }
                 for smt in choose_defined {
                     self.const_checks.push(ConstCheck {
+                        contract: None,
                         name: c.name.clone(),
                         message: format!(
                             "evaluating the constant {}: choose found no element for which its condition holds",
@@ -1082,6 +1115,7 @@ impl<'p> Encoder<'p> {
                 }
                 if self.ty_needs_typeok(c.ty) {
                     self.const_checks.push(ConstCheck {
+                        contract: None,
                         name: c.name.clone(),
                         message: format!("the constant {} is outside its type", c.name),
                         smt: format!("(typeok_{} c_{i})", c.ty.0),
@@ -1518,6 +1552,78 @@ impl<'p> Encoder<'p> {
         writeln!(self.preamble, "(define-fun fn_{} ({params}) {ret_sort} {body})", fid.0);
         self.fn_defined.insert(fid);
         Ok(())
+    }
+
+    /// A postcondition quantifies over all well-typed arguments satisfying the
+    /// function's own preconditions. No state invariant, reachability condition
+    /// or call site may narrow that domain. Call sites separately assert the
+    /// requirements via `builtin` under the guards actually taken at runtime.
+    fn function_contracts(&mut self) -> Result<Vec<(FnId, NamedPred)>, EncodeError> {
+        let mut contracts = Vec::new();
+        for (index, f) in self.p.fns.iter().enumerate() {
+            let mut has_post = false;
+            f.body.visit(&mut |expr| {
+                has_post |=
+                    matches!(expr.kind, ExprKind::Builtin(Builtin::Contract { post: true, .. }, _));
+            });
+            if !has_post {
+                continue;
+            }
+            // A synthetic, zero-argument refinement initializer is evaluated
+            // unconditionally by define_consts, before model assumptions. Its
+            // complete input domain has therefore already been checked.
+            if f.params == 0
+                && let Some(name) = f.name.strip_prefix("where const ")
+                && self.p.consts.iter().any(|c| {
+                    c.name == name
+                        && matches!(c.value.as_ref().map(|v| &v.kind),
+                        Some(ExprKind::Call(fid, args)) if fid.index() == index && args.is_empty())
+                })
+            {
+                continue;
+            }
+            let mut env = FxHashMap::default();
+            let mut params = Vec::new();
+            let mut types = Vec::new();
+            for i in 0..f.params {
+                let name = self.fresh("contract_arg");
+                let ty = f.locals[i as usize].ty;
+                params.push(Skolem::constant(name.clone(), self.sort(ty)));
+                if self.ty_needs_typeok(ty) {
+                    types.push(format!("(typeok_{} {name})", ty.0));
+                }
+                env.insert(LocalId(i), name);
+            }
+            let mut ctx = ExprCtx::new(self, &f.locals, env);
+            ctx.typeok_locals.extend((0..f.params).map(LocalId));
+            ctx.skolems = params;
+            ctx.axioms = types;
+            let mut body = &f.body;
+            let mut requires = Vec::new();
+            // Only strip the outer declaration checks. Nested calls remain
+            // assertions, including calls in the preconditions themselves.
+            while let ExprKind::Let { value, body: rest, .. } = &body.kind
+                && let ExprKind::Builtin(Builtin::Contract { post: false, .. }, args) = &value.kind
+            {
+                let guard = ctx.expr(&args[0])?;
+                ctx.scope.push(ScopeFrame::Guard(guard.clone()));
+                requires.push(guard);
+                body = rest;
+            }
+            ctx.expr(body)?;
+            contracts.push((
+                FnId(index as u32),
+                NamedPred {
+                    name: f.name.clone(),
+                    smt: smt_and(&requires),
+                    skolems: ctx.skolems,
+                    axioms: ctx.axioms,
+                    choose_defined: ctx.choose_defined,
+                    eval_checks: ctx.eval_checks,
+                },
+            ));
+        }
+        Ok(contracts)
     }
 
     fn encode_state_pred(
@@ -3844,6 +3950,7 @@ fn guard_eval_checks(prior_guards: &[String], checks: Vec<EvalCheck>, out: &mut 
         let simple_smt =
             ev.simple_smt.map(|s| if g == "true" { s } else { format!("(=> {g} {s})") });
         out.push(EvalCheck {
+            contract: ev.contract,
             reason: ev.reason,
             smt,
             simple_smt,
@@ -4119,12 +4226,23 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     }
 
     fn emit_eval_check_with_dom(&mut self, reason: &str, cond: String, map_dom_fn: Option<String>) {
+        self.emit_check(reason, cond, map_dom_fn, None);
+    }
+
+    fn emit_check(
+        &mut self,
+        reason: &str,
+        cond: String,
+        map_dom_fn: Option<String>,
+        contract: Option<ContractCheck>,
+    ) {
         if self.eval_mode != EvalCheckMode::None {
             let has_sc = self.scope.iter().any(|f| matches!(f, ScopeFrame::ShortCircuitGuard(_)));
             let simple_smt = (has_sc || self.in_unordered_short_circuit)
                 .then(|| self.close_in_scope_opts(cond.clone(), false));
             let closed = self.close_in_scope_opts(cond, true);
             self.eval_checks.push(EvalCheck {
+                contract,
                 reason: reason.to_owned(),
                 smt: closed,
                 simple_smt,
@@ -4144,6 +4262,7 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 .then(|| self.close_in_scope_opts(cond.clone(), false));
             let closed = self.close_in_scope_opts(cond, true);
             self.eval_checks.push(EvalCheck {
+                contract: None,
                 reason: "integer overflow".to_owned(),
                 smt: closed,
                 simple_smt,
@@ -5547,7 +5666,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                     };
                     for ev in &b.eval_checks {
                         let check_smt = close_over_branch(ev.smt.clone(), false);
-                        self.emit_eval_check(&ev.reason, check_smt);
+                        // Closing the branch under enabled() must preserve the
+                        // nested clause's identity, source site and order certainty.
+                        let span = self.cur_span;
+                        let uncertain = self.in_unordered_short_circuit;
+                        self.cur_span = ev.span.or(span);
+                        self.in_unordered_short_circuit |= ev.uncertain_order;
+                        self.emit_check(&ev.reason, check_smt, None, ev.contract);
+                        self.cur_span = span;
+                        self.in_unordered_short_circuit = uncertain;
                     }
                     for cd in &b.choose_defined {
                         let check_smt = close_over_branch(cd.clone(), false);
@@ -5588,9 +5715,13 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         binders: &[(LocalId, Domain)],
         filter: Option<&Expr>,
     ) -> Result<(), EncodeError> {
-        let needs_dom_scan = binders
-            .iter()
-            .any(|(_, d)| matches!(d, Domain::Set(s) if matches!(&s.kind, ExprKind::SetOf { .. })));
+        // The projected membership formula only evaluates later domains
+        // under the *queried* tuple prefix. Eager construction evaluates
+        // each one under every admitted prefix, even if the query misses.
+        let needs_dom_scan = binders.iter().enumerate().any(|(index, (_, d))| {
+            matches!(d, Domain::Set(s) if matches!(&s.kind, ExprKind::SetOf { .. })
+                || (index > 0 && expr_may_eval_error(self.enc.p, s, self.eval_mode)))
+        });
         if filter.is_none() && !needs_dom_scan {
             return Ok(());
         }
@@ -5882,6 +6013,15 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         span: Span,
     ) -> Result<String, EncodeError> {
         match b {
+            Builtin::Contract { owner, post } => {
+                // The parameter and result arguments are already evaluated locals.
+                // The assertion must be checked on the path to the call even
+                // when a later action guard disables the transition.
+                let predicate = self.expr(&args[0])?;
+                let contract = ContractCheck { owner, post };
+                self.emit_check(&contract.label(self.enc.p), predicate, None, Some(contract));
+                Ok("true".to_owned())
+            }
             Builtin::BitVec(op) => self.encode_bitvec_op(op, args, span),
             Builtin::Float(op) => self.encode_float_op(op, args, span),
             Builtin::Rational(op) => self.encode_rational_op(op, args, span),
@@ -8446,7 +8586,8 @@ fn expr_may_eval_error(p: &Program, e: &Expr, mode: EvalCheckMode) -> bool {
             | ExprKind::Enabled(..)
             | ExprKind::Binary(BinOp::Div | BinOp::Rem, ..)
             | ExprKind::Builtin(
-                Builtin::Head
+                Builtin::Contract { .. }
+                | Builtin::Head
                 | Builtin::Tail
                 | Builtin::Slice
                 | Builtin::Min
@@ -9567,6 +9708,7 @@ fn rename_pred_to_next(
             .eval_checks
             .iter()
             .map(|ev| EvalCheck {
+                contract: ev.contract,
                 reason: ev.reason.clone(),
                 smt: apply(ev.smt.clone()),
                 simple_smt: ev.simple_smt.as_ref().map(|s| apply(s.clone())),

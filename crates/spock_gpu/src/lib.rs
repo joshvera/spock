@@ -298,6 +298,11 @@ pub fn check_with_options(
     backend: Backend,
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
+    if program.has_contracts() {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(
+            "contract diagnostics require the CPU engine",
+        )));
+    }
     // Skip seeding as well as driver calls once CUDA requires a process restart.
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     if matches!(backend, Backend::Auto | Backend::Cuda)

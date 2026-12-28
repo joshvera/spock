@@ -1855,6 +1855,7 @@ fn record_report_coverage(trace: &mut TraceBits, domain: u16, r: &Report) {
         Outcome::TemporalViolated { .. } => 5,
         Outcome::Deadlock { .. } => 6,
         Outcome::Error { .. } => 7,
+        Outcome::ContractViolated { .. } => 8,
     };
     let distinct_bucket = (64 - r.distinct.leading_zeros()) as u64;
     let depth_bucket = (32 - r.depth.leading_zeros()) as u64;
@@ -1906,6 +1907,7 @@ fn outcome_tag(o: &Outcome) -> &'static str {
         Outcome::TemporalViolated { .. } => "temporal",
         Outcome::Deadlock { .. } => "deadlock",
         Outcome::Error { .. } => "error",
+        Outcome::ContractViolated { .. } => "contract",
     }
 }
 
@@ -2046,6 +2048,15 @@ fn compare_cpu_vs_smt(
             trace_len: 0,
             error: None,
         },
+        SymbolicOutcome::ContractViolated { name, trace, .. } => OutcomeSummary {
+            engine: "smt".to_owned(),
+            kind: "contract".to_owned(),
+            name: Some(name.clone()),
+            distinct: 0,
+            depth: trace.len() as u32,
+            trace_len: trace.len(),
+            error: None,
+        },
         SymbolicOutcome::InvariantViolated { name, trace } => OutcomeSummary {
             engine: "smt".to_owned(),
             kind: "invariant".to_owned(),
@@ -2072,6 +2083,14 @@ fn compare_cpu_vs_smt(
         (Outcome::Ok, SymbolicOutcome::Ok) => None,
         (Outcome::Ok, SymbolicOutcome::AssumptionViolated { name }) => {
             Some(format!("CPU ok, but SMT reported assumption violation `{name}`"))
+        }
+        (Outcome::Ok, SymbolicOutcome::ContractViolated { name, .. }) => {
+            Some(format!("SMT found a contract failure in {name} but explicit search passed"))
+        }
+        (Outcome::ContractViolated { name, trace, .. }, SymbolicOutcome::Ok)
+            if trace.len() <= smt_depth =>
+        {
+            Some(format!("explicit search found a contract failure in {name} but SMT passed"))
         }
         (Outcome::Ok, SymbolicOutcome::InvariantViolated { name, trace }) => Some(format!(
             "CPU ok, but SMT reported invariant violation `{name}` at len {}",
@@ -2145,9 +2164,9 @@ fn summarize(engine: &str, r: &Report) -> OutcomeSummary {
     let (name, trace_len, error) = match &r.outcome {
         Outcome::Ok => (None, 0, None),
         Outcome::AssumptionViolated { name } => (Some(name.clone()), 0, None),
-        Outcome::InvariantViolated { name, trace } | Outcome::PropertyViolated { name, trace } => {
-            (Some(name.clone()), trace.len(), None)
-        }
+        Outcome::ContractViolated { name, trace, .. }
+        | Outcome::InvariantViolated { name, trace }
+        | Outcome::PropertyViolated { name, trace } => (Some(name.clone()), trace.len(), None),
         Outcome::TemporalViolated { name, .. } => (Some(name.clone()), 0, None),
         Outcome::Deadlock { trace } => (None, trace.len(), None),
         Outcome::Error { message, .. } => (None, 0, Some(message.clone())),

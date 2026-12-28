@@ -573,6 +573,13 @@ pub(crate) enum Arg {
     Next,
 }
 
+/// Failure metadata indexed by the same Fail instruction in native code and the VM.
+/// Contract operands are read only on the failing branch, while the frame is live.
+pub(crate) enum Failure {
+    Message(String),
+    Contract { name: String, post: bool, values: Vec<(Reg, spock_ir::Ty)> },
+}
+
 #[derive(Default)]
 pub(crate) struct Code {
     pub insts: Vec<Inst>,
@@ -584,7 +591,7 @@ pub(crate) struct Code {
     pub labels: Vec<u32>,
     pub masks: Vec<Vec<u32>>,
     pub sites: Vec<Site>,
-    pub messages: Vec<String>,
+    pub messages: Vec<Failure>,
     pub args: Vec<Reg>,
     pub functions: Vec<FnCode>,
     /// Where each field of the state lives.

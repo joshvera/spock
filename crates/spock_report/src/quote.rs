@@ -66,7 +66,7 @@ pub fn for_check(model: &str, outcome: &Outcome) -> Option<String> {
         Outcome::Ok => None,
         Outcome::AssumptionViolated { name } => Some(pick(ASSUMPTION, &format!("{model}:{name}"))),
         Outcome::Deadlock { .. } => Some(pick(DEADLOCK, model)),
-        Outcome::InvariantViolated { name, .. } => {
+        Outcome::ContractViolated { name, .. } | Outcome::InvariantViolated { name, .. } => {
             Some(pick(INVARIANT, &format!("{model}:{name}")))
         }
         Outcome::PropertyViolated { name, .. } | Outcome::TemporalViolated { name, .. } => {
@@ -120,7 +120,8 @@ pub fn for_symbolic(model: &str, outcome: &SymbolicOutcome) -> Option<String> {
         SymbolicOutcome::AssumptionViolated { name } => {
             Some(pick(ASSUMPTION, &format!("{model}:{name}")))
         }
-        SymbolicOutcome::InvariantViolated { name, .. } => {
+        SymbolicOutcome::ContractViolated { name, .. }
+        | SymbolicOutcome::InvariantViolated { name, .. } => {
             Some(pick(INVARIANT, &format!("{model}:{name}")))
         }
         SymbolicOutcome::PropertyViolated { name, .. } => {
