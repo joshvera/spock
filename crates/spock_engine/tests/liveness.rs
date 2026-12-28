@@ -861,3 +861,32 @@ fn named_atoms_share_columns_across_parts_but_keep_property_order() {
     assert!(matches!(report.outcome, Outcome::Error { ref message, .. }
         if message == "evaluating bad: division by zero"));
 }
+
+#[test]
+fn direct_labels_distinguish_step_ends_and_never_hide_partial_entries() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { Self { x: 1 } }
+        }
+        fn source() -> Temporal { eventually(fn(s: State, t: State) { 0 == s.x }) }
+        fn target() -> Temporal { eventually(fn(s: State, t: State) { t.x == 0 }) }
+        fn visits() -> Temporal { all i in 0..=1 { eventually(fn(s: State) { i == s.x }) } }
+        fn changed() -> Temporal { eventually(fn(s: State, t: State) { t.x != 0 }) }
+        fn partial() -> Temporal { eventually(fn(s: State) { 1 / (1 - s.x) == 1 }) }
+        model good {
+            init = State::init;
+            next = State::next;
+            fairness = [weakly_fair(State::next)];
+            properties = [visits, source, changed];
+        }
+        model wrong_end { ..good; properties = [target]; }
+        model late { ..good; fairness = []; properties = [visits, partial]; }
+    "#;
+    assert_eq!(check_both(&load(src, "good")).outcome, Outcome::Ok);
+    assert_eq!(lasso(&check_both(&load(src, "wrong_end"))), (vec![0, 1], 1));
+    let report = check_both(&load(src, "late"));
+    assert!(matches!(report.outcome, Outcome::Error { ref message, .. }
+        if message == "evaluating partial: division by zero"));
+}

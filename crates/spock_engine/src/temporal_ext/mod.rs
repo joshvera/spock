@@ -372,7 +372,7 @@ impl ModelFair<'_> {
         let succs = base_graph.successors(vis_s);
         let pos = succs.binary_search(&vis_t).expect("visible edge in base graph");
         let e = (edges.start + pos) as u32;
-        v.step(f.taken, e) == f.taken_positive
+        v.step(f.taken, vis_s, e) == f.taken_positive
     }
 }
 

@@ -139,15 +139,26 @@ For a property `P`:
    state and step predicates, each with the values of the binders: the same predicate
    written twice in a property is one atom. A state predicate reads the state a transition
    leaves, a step predicate reads the step.
-2. **The predicates' values.** The workers evaluate every atom of every part on every state
-   and step of the graph, as TLC does during its search, into a bit per state or step. An
-   error is the one in the first state, in the graph's order. Workers claim neighbouring
-   states, whose bits share words, so each keeps a word per predicate and sets it in the
-   shared bits when it moves on to another word or ends a claim: setting each bit with an
-   atomic of its own made them fight over cache lines (2026-11-30).
+2. **The predicates' values.** A formula error on any reachable state or non-stuttering
+   step takes precedence over a violation, even in a later property or an unused disjunct.
+   The CPU workers check every potentially partial predicate in graph order and report
+   the earliest error. Argument-free calls to a named predicate in properties without
+   locals share one column, attributed to the first property that uses it.
+   - **Direct reads.** The CPU product can read a label on demand if its entire compiled
+     entry loads a single current or next state slot, compares it for word equality or
+     inequality with a constant or bound argument, and returns that comparison. These
+     instructions cannot fail. A stutter uses the literal's bracket without any read.
+     VM coverage still runs every instruction. A different instruction sequence always
+     falls back to the workers.
+   - **Packed labels.** Workers store one bit per state or step. They claim neighbouring
+     states, whose bits share words. Each keeps a word per predicate until it moves on to
+     another word or ends a claim. An atomic per bit caused contention (2026-11-30).
 3. **The product.** Nodes are pairs of a graph state and an automaton state, from the
    initial states with the automaton's initial states. It is built as it is searched, and
-   not stored apart from the nodes it visits.
+   stores only the nodes it visits. If the first root accepts a self-loop on the
+   implicit stutter, meets every acceptance set, and has no fairness clauses, it is
+   already the first shortest lasso. The CPU can report it after the error checks.
+   Computing fair continuations still needs all qualifying components.
    - **A node's successors** are its state's steps that its automaton state's literals
      allow, to each next automaton state. The search reads them several times: to number
      the nodes, to find the components, and for each candidate's fairness. They used to be
@@ -159,7 +170,9 @@ For a property `P`:
      report is the same, to the lasso. How many there will be isn't known before they are
      made: the bound, the graph's steps times the automaton's, is far too high for an
      automaton of many states. The walks under way when it lets go, Tarjan's, go on from as
-     many successors as each had passed.
+     many successors as each had passed. The product releases the buffer before the
+     first insertion over the limit. On a walk, the previous target in the sorted row
+     tells whether the cursor has passed the implicit stutter, even for filtered edges.
    - **What it costs.** A product under the limit is searched as before, within a few
      percent (aba_asyn_byz's `four`, 6%). Over it, the check takes a third to a half longer:
      bcast_folklore's `four` takes 1.4 GB and 67 s instead of 22 GB and 48 s on a Linux
@@ -179,8 +192,11 @@ For a property `P`:
      every model.
 4. **Fair cycles.** Tarjan's algorithm finds the product's strongly connected components.
    A component is a candidate when it has a cycle and meets each acceptance set. The
-   workers then evaluate the fairness's predicates on the candidates' states and steps
-   only. A candidate violates `P` when:
+   workers evaluate model fairness on candidate states and internal non-stuttering
+   edges only. Parts share both true and false results within one check. State and
+   edge coverage are separate because two products can admit opposite edges between
+   the same states. Fairness extracted from a formula uses that formula's labels.
+   A candidate violates `P` when:
    - every `weakly_fair(a)` is satisfied in it: a node where `a` isn't enabled, or a step
      inside it that takes `a`;
    - every `strongly_fair(a)` is satisfied in it: a step inside it that takes `a`, or no

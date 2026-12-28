@@ -2396,13 +2396,19 @@ impl Search<'_, '_> {
                 );
             }
         };
-        let eval = Arc::new(live::Eval::new(&plan, graph));
-        if let Some(err) =
-            run_live(shared, self.crew.as_mut(), &eval, ids, live::Job::formulas(&plan))
+        let (eval, job) = live::Eval::ltl(&plan, graph, shared.compiled);
+        let eval = Arc::new(eval);
+        if let Some(job) = job
+            && let Some(err) = run_live(shared, self.crew.as_mut(), &eval, ids, job)
         {
             return (evaluation_error(&err, self.shared.program, self.shared.store, Vec::new()), 0);
         }
-        let values = eval.values();
+        let read = |s: u32, slot: usize| {
+            // SAFETY: these ids are from this set. Product traversal runs
+            // between worker jobs and retains no references across them.
+            unsafe { shared.read_state(ids[s as usize], &mut Vec::new())[slot] }
+        };
+        let values = eval.values().with_reader(&read);
         let mut found = None;
         let mut coverage = plan.fair_coverage();
         for (k, owner) in plan.part_owners().enumerate() {
