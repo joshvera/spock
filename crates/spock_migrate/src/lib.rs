@@ -31,6 +31,7 @@ pub fn migrate_str(
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),
     };
+    validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
     let env = infer::infer_module(&module, &cfg);
     Ok(emit::emit_spock(&module, &cfg, &env, opts))
@@ -63,6 +64,7 @@ pub fn migrate_file(
         TlcConfig::default()
     };
 
+    validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
 
     let mut effective_opts = opts.clone();
@@ -73,4 +75,39 @@ pub fn migrate_file(
 
     let env = infer::infer_module(&merged, &cfg);
     Ok(emit::emit_spock(&merged, &cfg, &env, &effective_opts))
+}
+
+/// Verify explicit roots before inference can substitute default actions or omit
+/// unresolved obligations. A configured operator is always invoked with no arguments.
+fn validate_cfg(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> {
+    if let Some(post) = &cfg.postcondition {
+        return Err(format!("unsupported TLC POSTCONDITION `{post}`"));
+    }
+    let require = |kind: &str, name: &str| match module.defs.iter().find(|op| op.name == name) {
+        Some(op) if op.params.is_empty() => Ok(()),
+        Some(_) => Err(format!("{kind} `{name}` in .cfg requires an operator with no arguments")),
+        None => Err(format!("unknown {kind} operator `{name}` in .cfg")),
+    };
+    for (kind, op) in [
+        ("SPECIFICATION", &cfg.specification),
+        ("INIT", &cfg.init),
+        ("NEXT", &cfg.next),
+        ("VIEW", &cfg.view),
+        ("SYMMETRY", &cfg.symmetry),
+    ] {
+        if let Some(name) = op {
+            require(kind, name)?;
+        }
+    }
+    for (kind, names) in [
+        ("INVARIANT", &cfg.invariants),
+        ("PROPERTY", &cfg.properties),
+        ("CONSTRAINT", &cfg.constraints),
+        ("ACTION_CONSTRAINT", &cfg.action_constraints),
+    ] {
+        for name in names {
+            require(kind, name)?;
+        }
+    }
+    Ok(())
 }
