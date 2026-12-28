@@ -4,8 +4,8 @@ Discovery never runs fixture commands. Only a single exhaustive TLC check can
 be compared to Spock. Keep every other case in the inventory with its reason.
 """
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 
 def _cases(source: Path):
@@ -62,7 +62,12 @@ def materialize(upstream: Path, dest: Path) -> list[dict]:
     for source in sorted(folder.glob("*.txt")):
         names = set()
         for name, files, steps in _cases(source):
-            if not name or name in names or name in (".", "..") or Path(name).name != name:
+            if (
+                not name
+                or name in names
+                or name in (".", "..")
+                or Path(name).name != name
+            ):
                 raise ValueError(f"invalid or duplicate case {name!r} in {source}")
             names.add(name)
             case_id = f"{source.relative_to(upstream).as_posix()}/{name}"
@@ -77,11 +82,13 @@ def materialize(upstream: Path, dest: Path) -> list[dict]:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("".join(lines), encoding="utf-8")
             args, excluded = _command(files, steps)
-            records.append({
-                "id": case_id,
-                "module": str(root / "M.tla"),
-                "config": str(root / "M.cfg") if "M.cfg" in files else None,
-                "args": args,
-                "excluded": excluded,
-            })
+            records.append(
+                {
+                    "id": case_id,
+                    "module": str(root / "M.tla"),
+                    "config": str(root / "M.cfg") if "M.cfg" in files else None,
+                    "args": args,
+                    "excluded": excluded,
+                }
+            )
     return records
