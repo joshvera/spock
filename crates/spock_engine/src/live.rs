@@ -154,21 +154,22 @@ impl Graph {
             .chain((at..edges.end).map(step))
     }
 
-    /// The `k`th of [`Graph::steps`], if there are that many.
-    fn step(&self, s: u32, k: u32) -> Option<(u32, u32)> {
+    /// Resume [`Graph::steps`] at step `k`. After the first step, `previous` is the
+    /// target of step `k - 1`, even when the automaton rejected it. The targets are
+    /// sorted, so it tells us whether the walk already passed the implicit stutter.
+    fn step(&self, s: u32, k: u32, previous: u32) -> Option<(u32, u32)> {
         let edges = self.edges(s);
         let k = k as usize;
         if k > edges.len() {
             return None;
         }
-        let below = self.succ[edges.clone()].partition_point(|t| *t < s);
-        Some(match k.cmp(&below) {
-            std::cmp::Ordering::Less => (self.succ[edges.start + k], (edges.start + k) as u32),
-            std::cmp::Ordering::Equal => (s, STUTTER),
-            std::cmp::Ordering::Greater => {
-                (self.succ[edges.start + k - 1], (edges.start + k - 1) as u32)
-            }
-        })
+        let passed = k != 0 && previous >= s;
+        let e = edges.start + k - usize::from(passed);
+        if !passed && (e == edges.end || self.succ[e] > s) {
+            Some((s, STUTTER))
+        } else {
+            Some((self.succ[e], e as u32))
+        }
     }
 }
 
@@ -269,6 +270,78 @@ mod tests {
         });
         assert!(plan.initial_stutter(0, &values, initial).is_none());
         assert!(PartSearch::new(&plan, 0, &values, initial).finish().is_none());
+    }
+
+    #[test]
+    fn rewalking_filtered_steps_resumes_on_either_side_of_stutter() {
+        use super::{Atom, Automaton, Bits, Literal, Product, STUTTER, Values};
+
+        let edges: Vec<_> = (0..4).flat_map(|s| (0..4).map(move |t| (s, t))).collect();
+        let graph = Graph::new(5, &edges);
+        for stutter in [false, true] {
+            let step = Literal {
+                atom: Atom { step: true, pred: 0 },
+                positive: true,
+                stutter: Some(stutter),
+            };
+            let automaton = Automaton {
+                initial: vec![0],
+                labels: vec![vec![step], vec![]],
+                next: vec![vec![1, 0], vec![1]],
+                accepting: vec![],
+            };
+            for mask in [0, 0x5a5, 0xfff] {
+                let steps = [Bits::new(graph.succ.len())];
+                steps[0].set_word(0, mask);
+                let values = Values { graph: &graph, states: &[], steps: &steps };
+                let mut product = Product::new(&values, &automaton, &[]);
+                product.kept = None;
+                for s in 0..5 {
+                    let n = product.node(s, 0);
+                    let _ = product.expand(n);
+                    let expected: Vec<_> = graph
+                        .steps(s)
+                        .filter(|&(_, e)| if e == STUTTER { stutter } else { values.step(0, e) })
+                        .flat_map(|(t, e)| [(t, 1, e), (t, 0, e)])
+                        .collect();
+                    for passed in 0..=expected.len() {
+                        let mut at = product.rewalk(n, passed as u32);
+                        let remaining: Vec<_> =
+                            std::iter::from_fn(|| product.walk(n, &mut at)).collect();
+                        assert_eq!(remaining, &expected[passed..]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_the_edge_limit_drops_storage_before_finishing_the_row() {
+        use super::{Automaton, Kept, Product, Values};
+
+        let graph = Graph::new(8, &[(0, 1), (0, 2), (0, 3), (1, 4), (1, 5), (1, 6), (1, 7)]);
+        let values = Values { graph: &graph, states: &[], steps: &[] };
+        let automaton = Automaton {
+            initial: vec![0],
+            labels: vec![vec![]],
+            next: vec![vec![0]],
+            accepting: vec![],
+        };
+        let mut product = Product::new(&values, &automaton, &[]);
+        product.most = 4;
+        product.kept = Some(Kept::default());
+        let root = product.node(0, 0);
+        assert!(product.expand(root).is_none());
+        assert_eq!(product.kept.as_ref().unwrap().succ.len(), 4);
+
+        // The stutter crosses the limit. New nodes from the rest of this row
+        // must still be numbered, but must not need entries in the old ranges.
+        let one = product.id(1, 0);
+        let old = product.expand(one).unwrap();
+        assert!(product.kept.is_none());
+        assert_eq!(old.len(), 4);
+        assert_eq!(old[root as usize], (0, 4));
+        assert_eq!(product.successors(one).collect::<Vec<_>>(), graph.steps(1).collect::<Vec<_>>());
     }
 
     /// The graph `Graph::new` should build: every state's successors sorted and unique,
@@ -1619,9 +1692,10 @@ impl<'v> Product<'v> {
         let label = &self.automaton.labels[q as usize];
         let &first = self.automaton.next[q as usize].first()?;
         loop {
-            let (t, e) = self.graph.step(s, at.k)?;
+            let (t, e) = self.graph.step(s, at.k, at.t)?;
+            at.t = t;
             if label.iter().all(|l| !l.atom.step || self.values.literal(l, s, e)) {
-                (at.t, at.e, at.r) = (t, e, 1);
+                (at.e, at.r) = (e, 1);
                 return Some((t, first, e));
             }
             at.k += 1;
@@ -1642,6 +1716,7 @@ impl<'v> Product<'v> {
         let (s, q) = self.nodes[n as usize];
         let (graph, automaton) = (self.graph, self.automaton);
         let label = &automaton.labels[q as usize];
+        let mut dropped = None;
         let from = self.kept.as_ref().map_or(0, |kept| kept.succ.len());
         if self.open(n) {
             for (t, e) in graph.steps(s) {
@@ -1649,22 +1724,25 @@ impl<'v> Product<'v> {
                     for &r in &automaton.next[q as usize] {
                         let m = self.node(t, r);
                         if let Some(kept) = &mut self.kept {
-                            kept.succ.push((m, e));
+                            if kept.succ.len() == self.most {
+                                // One push past the default limit can grow the buffer from
+                                // 1 GiB to 2 GiB just to discard it at the end of this row.
+                                // Only walks already in progress need their old ranges.
+                                dropped = self.kept.take().map(|kept| kept.ranges);
+                            } else {
+                                kept.succ.push((m, e));
+                            }
                         }
                     }
                 }
             }
         }
         self.expanded[n as usize] = true;
-        let kept = self.kept.as_mut()?;
-        match u32::try_from(kept.succ.len()) {
-            // `from` is no more than `most`, which fits a `u32` too.
-            Ok(to) if kept.succ.len() <= self.most => {
-                kept.ranges[n as usize] = (from as u32, to);
-                None
-            }
-            _ => self.kept.take().map(|kept| kept.ranges),
+        if let Some(kept) = &mut self.kept {
+            // Both offsets are at most `most`, which fits a `u32`.
+            kept.ranges[n as usize] = (from as u32, kept.succ.len() as u32);
         }
+        dropped
     }
 
     /// The walk through expanded node `n`'s successors that has passed `passed` of them, for
