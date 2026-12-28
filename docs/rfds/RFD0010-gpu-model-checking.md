@@ -107,6 +107,12 @@ engine, saying why on stderr. A program that uses `Nat` (RFD0018) is ineligible,
 safety-only mode and before any seed state is evaluated, and packed lowering refuses it on its
 own: `Nat requires the CPU check: the GPU has no Nat boundary check yet`.
 
+Each CUDA check owns its context. A failed check still destroys that context.
+For faults that [NVIDIA's CUresult reference](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html)
+says require a process restart, later checks in this process fall back to the
+CPU before GPU seeding. Spock never resets the device. A context-local failure
+such as a device assertion still allows the next check to create a fresh context.
+
 ### 5. Phased Implementation
 
 1. **Phase 1 (`crates/spock_gpu`, packed CPU oracle):** `PackedLayout`, flat action-mask lowering

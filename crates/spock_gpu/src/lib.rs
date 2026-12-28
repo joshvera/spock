@@ -298,6 +298,13 @@ pub fn check_with_options(
     backend: Backend,
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
+    // Skip seeding as well as driver calls once CUDA requires a process restart.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if matches!(backend, Backend::Auto | Backend::Cuda)
+        && let Err(reason) = cuda_rt::check_process()
+    {
+        return Ok(GpuCheckResult::Ineligible(Ineligible::new(reason)));
+    }
     // GPU tables store concrete states. Without orbit canonicalization the
     // same --max-distinct can stop a check that would finish on the CPU.
     if options.auto_symmetry {

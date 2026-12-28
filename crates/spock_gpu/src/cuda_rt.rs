@@ -48,6 +48,68 @@ type CuModule = *mut c_void;
 type CuFunction = *mut c_void;
 type CuDevicePtr = u64;
 
+// CUDA Driver API, CUresult: these faults require restarting the process.
+// A destroyed context (709), assertion (710), OOM or failed JIT does not.
+// Each check owns a private context. Never reset the device or another
+// worker's context, and do not retry a process fault on every model.
+#[derive(Default)]
+struct ProcessFault(OnceLock<CuResult>);
+
+impl ProcessFault {
+    fn observe(&self, code: CuResult) {
+        if matches!(code, 226 | 700 | 702 | 714..=719 | 721 | 810 | 911) {
+            let _ = self.0.set(code);
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match self.0.get() {
+            Some(code) => Err(format!("CUDA error {code} requires a process restart")),
+            None => Ok(()),
+        }
+    }
+}
+
+static PROCESS_FAULT: ProcessFault = ProcessFault(OnceLock::new());
+
+pub(super) fn check_process() -> Result<(), String> {
+    PROCESS_FAULT.check()
+}
+
+// Only an invalid image, missing device binary, invalid PTX or unsupported
+// PTX version can justify discarding a cached module and compiling it again.
+fn rejected_image(code: CuResult) -> bool {
+    matches!(code, 200 | 209 | 218 | 222)
+}
+
+#[test]
+fn process_faults_disable_future_checks_without_resetting_other_contexts() {
+    let fault = ProcessFault::default();
+    for code in [0, 1, 2, 100, 200, 209, 218, 222, 701, 709, 710, 720, 909, 999] {
+        fault.observe(code);
+        assert_eq!(fault.check(), Ok(()), "CUresult {code}");
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(|| fault.observe(700));
+    });
+    let reason = fault.check().unwrap_err();
+    assert!(reason.contains("700") && reason.contains("restart"), "{reason}");
+    for code in [0, 2, 710, 719] {
+        fault.observe(code);
+        assert_eq!(fault.check(), Err(reason.clone()));
+    }
+}
+
+#[test]
+fn only_image_errors_should_evict_cached_ptx() {
+    for code in [200, 209, 218, 222] {
+        assert!(rejected_image(code));
+    }
+    for code in [2, 201, 700, 702, 709, 710, 719, 810] {
+        assert!(!rejected_image(code));
+    }
+}
+
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -211,6 +273,7 @@ impl CudaApi {
         if code == 0 {
             return Ok(());
         }
+        PROCESS_FAULT.observe(code);
         let mut p: *const c_char = ptr::null();
         // SAFETY: `cuGetErrorName` writes a static NUL-terminated string pointer into `p`.
         let name = unsafe {
@@ -236,6 +299,7 @@ struct CudaCtx {
 
 impl CudaCtx {
     fn new() -> Result<Self, String> {
+        check_process()?;
         let api = CudaApi::load()?;
         // SAFETY: `cuInit(0)` initializes the CUDA driver; safe to call multiple times.
         api.check(unsafe { (api.cuInit)(0) }, "cuInit")?;
@@ -269,13 +333,13 @@ impl CudaCtx {
             "cuDeviceGetAttribute(minor)",
         )?;
         // SAFETY: `sm_count` is a valid out-pointer for device `dev`.
-        let _ = unsafe {
+        PROCESS_FAULT.observe(unsafe {
             (api.cuDeviceGetAttribute)(&mut sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev)
-        };
+        });
         // SAFETY: `l2_bytes` is a valid out-pointer for device `dev`.
-        let _ = unsafe {
+        PROCESS_FAULT.observe(unsafe {
             (api.cuDeviceGetAttribute)(&mut l2_bytes, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev)
-        };
+        });
         let mut total_mem = 0usize;
         // SAFETY: `total_mem` is a valid out-pointer for device `dev`.
         api.check(unsafe { (api.cuDeviceTotalMem_v2)(&mut total_mem, dev) }, "cuDeviceTotalMem")?;
@@ -298,7 +362,12 @@ impl CudaCtx {
         let mut total = 0usize;
         // SAFETY: `free` and `total` are valid out-pointers in the active CUDA context.
         let rc = unsafe { (self.api.cuMemGetInfo_v2)(&mut free, &mut total) };
-        if rc == 0 { free } else { self.total_mem / 2 }
+        if rc == 0 {
+            free
+        } else {
+            PROCESS_FAULT.observe(rc);
+            self.total_mem / 2
+        }
     }
 
     /// Computes hardware-tuned `(part_k, tgs_per_part)` so simultaneously executing partitions
@@ -325,25 +394,23 @@ impl CudaCtx {
         Ok(buf)
     }
 
-    fn load_ptx(&self, ptx: &str) -> Result<CudaMod<'_>, String> {
+    fn load_ptx(&self, ptx: &str) -> Result<CudaMod<'_>, (CuResult, String)> {
         let mut c_ptx = Vec::with_capacity(ptx.len() + 1);
         c_ptx.extend_from_slice(ptx.as_bytes());
         c_ptx.push(0);
         let mut module: CuModule = ptr::null_mut();
         // SAFETY: `c_ptx` is a valid NUL-terminated PTX image; `cuModuleLoadDataEx` compiles it
         // into the current CUDA context and writes the handle to `module`.
-        self.api.check(
-            unsafe {
-                (self.api.cuModuleLoadDataEx)(
-                    &mut module,
-                    c_ptx.as_ptr().cast::<c_void>(),
-                    0,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            },
-            "cuModuleLoadDataEx",
-        )?;
+        let code = unsafe {
+            (self.api.cuModuleLoadDataEx)(
+                &mut module,
+                c_ptx.as_ptr().cast::<c_void>(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        self.api.check(code, "cuModuleLoadDataEx").map_err(|reason| (code, reason))?;
         Ok(CudaMod { api: self.api, module })
     }
 
@@ -390,7 +457,7 @@ impl Drop for CudaCtx {
         if !self.ctx.is_null() {
             // SAFETY: `self.ctx` was created by `cuCtxCreate_v2` and is destroyed once here.
             unsafe {
-                let _ = (self.api.cuCtxDestroy_v2)(self.ctx);
+                PROCESS_FAULT.observe((self.api.cuCtxDestroy_v2)(self.ctx));
             }
             self.ctx = ptr::null_mut();
         }
@@ -489,7 +556,7 @@ impl Drop for CudaBuf<'_> {
         if self.ptr != 0 {
             // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` and is freed once here.
             unsafe {
-                let _ = (self.api.cuMemFree_v2)(self.ptr);
+                PROCESS_FAULT.observe((self.api.cuMemFree_v2)(self.ptr));
             }
             self.ptr = 0;
         }
@@ -519,7 +586,7 @@ impl Drop for CudaMod<'_> {
         if !self.module.is_null() {
             // SAFETY: `self.module` was loaded by `cuModuleLoadDataEx` and is unloaded once here.
             unsafe {
-                let _ = (self.api.cuModuleUnload)(self.module);
+                PROCESS_FAULT.observe((self.api.cuModuleUnload)(self.module));
             }
             self.module = ptr::null_mut();
         }
@@ -906,7 +973,7 @@ fn compile_and_load<'a>(
     }
     let (module, ptx_len) = match ctx.load_ptx(&ptx) {
         Ok(m) => (m, ptx.len()),
-        Err(_) if from_cache => {
+        Err((code, _)) if from_cache && rejected_image(code) => {
             if let Some(ref path) = cache_path {
                 let _ = std::fs::remove_file(path);
             }
@@ -922,9 +989,9 @@ fn compile_and_load<'a>(
                     "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget before ptxas"
                 ));
             }
-            (ctx.load_ptx(&fresh_ptx)?, fresh_ptx.len())
+            (ctx.load_ptx(&fresh_ptx).map_err(|(_, reason)| reason)?, fresh_ptx.len())
         }
-        Err(e) => return Err(e),
+        Err((_, reason)) => return Err(reason),
     };
     // A failed load and a fresh compile share one deadline. Debit the
     // elapsed interval once, including the retry in the clang timing only.
