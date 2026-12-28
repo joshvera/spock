@@ -218,10 +218,18 @@ export function run(spockBin, argsList, ndjson, timeoutMs, expectedModel) {
       new ProtocolError(`spock trace stdout is not valid JSON: ${err.message}`),
     );
   }
-  if (!doc || typeof doc !== "object" || doc.version !== 1 || !doc.outcome) {
+  if (
+    !doc ||
+    typeof doc !== "object" ||
+    !(doc.version === 1 || doc.version === 2 || doc.version === 3) ||
+    !doc.outcome
+  ) {
     return new GleamError(
-      new ProtocolError("spock trace report missing version 1 or outcome"),
+      new ProtocolError("spock trace report missing version 1..3 or outcome"),
     );
+  }
+  if (doc.outcome.kind === "gate_failed") {
+    doc.outcome = { ...doc.outcome, kind: "coverage" };
   }
   const kind = doc.outcome.kind;
   // A run past --max-states is an error with cause "budget", exit 20.

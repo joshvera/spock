@@ -236,8 +236,9 @@ module Spock
         unless doc.is_a?(Hash)
           raise ProtocolError.new("spock trace report is not a JSON object", exit_code: exit_code, stderr: stderr.strip)
         end
-        unless doc["version"] == 1
-          raise ProtocolError.new("unsupported report version #{doc['version'].inspect}", exit_code: exit_code, stderr: stderr.strip)
+        version = doc["version"]
+        unless [1, 2, 3].include?(version)
+          raise ProtocolError.new("unsupported report version #{version.inspect}", exit_code: exit_code, stderr: stderr.strip)
         end
 
         outcome = doc["outcome"]
@@ -245,6 +246,7 @@ module Spock
           raise ProtocolError.new("spock trace report missing outcome.kind", exit_code: exit_code, stderr: stderr.strip)
         end
 
+        outcome = outcome.merge("kind" => "coverage") if outcome["kind"] == "gate_failed"
         kind = outcome["kind"]
         expected_exit = EXIT_FOR_KIND[kind]
         # A run past --max-states is an error with cause "budget", exit 20.
@@ -281,7 +283,7 @@ module Spock
               end
 
         Report.new(
-          version: 1,
+          version: version,
           spec: doc["spec"].to_s,
           model: doc["model"],
           trace: doc["trace"].to_s,

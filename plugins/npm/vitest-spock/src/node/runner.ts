@@ -189,6 +189,9 @@ function parseTraceJson(
     try {
       const parsed = JSON.parse(trimmed) as Partial<TraceReport>;
       if (parsed && typeof parsed === "object" && parsed.outcome && typeof parsed.outcome.kind === "string") {
+        if ((parsed.outcome as { kind: string }).kind === "gate_failed") {
+          (parsed.outcome as { kind: string }).kind = "coverage";
+        }
         return parsed as TraceReport;
       }
     } catch {

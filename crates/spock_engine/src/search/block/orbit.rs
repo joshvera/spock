@@ -362,6 +362,7 @@ pub(super) fn attempt(s: &mut Search, req: &mut Request) -> Result<Report> {
         elapsed: Duration::ZERO,
         unchecked: vec![],
         witnesses: vec![],
+        search: None,
     };
     let mut buf = space(budget, FANOUT * c.vars)?;
     let setup = start.elapsed();

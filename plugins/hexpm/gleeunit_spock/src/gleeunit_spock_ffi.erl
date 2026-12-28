@@ -224,8 +224,16 @@ validate_report(Status, Stdout, ExpectedModel) ->
             {error, {protocol_error, iolist_to_binary(io_lib:format("spock trace stdout is not valid JSON: ~p", [Reason]))}}
     end.
 
-validate_doc(Status, #{<<"version">> := 1, <<"outcome">> := Outcome} = Doc, ExpectedModel) when is_map(Outcome) ->
-    Kind = maps:get(<<"kind">>, Outcome, <<>>),
+validate_doc(Status, #{<<"version">> := Version, <<"outcome">> := RawOutcome} = RawDoc, ExpectedModel)
+  when is_integer(Version), Version >= 1, Version =< 3, is_map(RawOutcome) ->
+    RawKind = maps:get(<<"kind">>, RawOutcome, <<>>),
+    Kind =
+        case RawKind of
+            <<"gate_failed">> -> <<"coverage">>;
+            _ -> RawKind
+        end,
+    Outcome = RawOutcome#{<<"kind">> => Kind},
+    Doc = RawDoc#{<<"outcome">> => Outcome},
     case exit_for_outcome(Kind, Outcome) of
         unknown ->
             {error, {protocol_error, iolist_to_binary([<<"unknown outcome kind: ">>, to_bin(Kind)])}};
@@ -250,7 +258,7 @@ validate_doc(Status, #{<<"version">> := 1, <<"outcome">> := Outcome} = Doc, Expe
             end
     end;
 validate_doc(_Status, _Doc, _ExpectedModel) ->
-    {error, {protocol_error, <<"spock trace report missing version 1 or outcome">>}}.
+    {error, {protocol_error, <<"spock trace report missing version 1..3 or outcome">>}}.
 
 %% A run past --max-states is an error with cause "budget", exit 20.
 exit_for_outcome(<<"error">>, #{<<"cause">> := <<"budget">>}) -> 20;

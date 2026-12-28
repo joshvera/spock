@@ -36,6 +36,7 @@ impl Proof<'_> {
                 let Type::Set(t) = self.p.ty(e.ty) else { return false };
                 *t
             }
+            Domain::Seq(_) => return false,
         };
         (moved && self.moved(ty))
             || self.number(ty)

@@ -248,10 +248,11 @@ object SpockTrace {
         val root = parsed.asJsonObject
         val version = root.intOrNull("version")
         val outObj = root.objOrNull("outcome")
-        val kind = outObj?.stringOrNull("kind")
-        if (version != 1 || outObj == null || kind == null) {
-            throw SpockProtocolException("spock trace report missing version 1 or outcome.kind", exitCode, errText)
+        val rawKind = outObj?.stringOrNull("kind")
+        if (version == null || version !in 1..3 || outObj == null || rawKind == null) {
+            throw SpockProtocolException("spock trace report missing version 1..3 or outcome.kind", exitCode, errText)
         }
+        val kind = if (rawKind == "gate_failed") "coverage" else rawKind
         // A run past --max-states is an error with cause "budget", exit 20.
         val budget = kind == "error" && outObj.stringOrNull("cause") == "budget"
         val expectedExit = (if (budget) EXIT_BUDGET else exitForKind[kind])
@@ -296,7 +297,7 @@ object SpockTrace {
         }
 
         return TraceReport(
-            version = 1,
+            version = version,
             spec = root.stringOrNull("spec") ?: "",
             model = model,
             tracePath = root.stringOrNull("trace") ?: "",

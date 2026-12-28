@@ -439,7 +439,7 @@ public enum SpockTrace {
         case "invariant": return 12
         case "step_property": return 13
         case "diverges": return 14
-        case "coverage": return 16
+        case "coverage", "gate_failed": return 16
         case "error": return 150
         default: return nil
         }
@@ -472,11 +472,11 @@ public enum SpockTrace {
             )
         }
         guard let doc = rawObj as? [String: Any],
-              let version = doc["version"] as? Int, version == 1,
+              let version = doc["version"] as? Int, (1...3).contains(version),
               let outcomeObj = doc["outcome"] as? [String: Any],
               let kind = outcomeObj["kind"] as? String else {
             throw SpockProtocolError(
-                "spock trace report missing version 1 or outcome.kind",
+                "spock trace report missing version 1..3 or outcome.kind",
                 exitCode: exitCode,
                 stderr: stderrText
             )
@@ -518,7 +518,7 @@ public enum SpockTrace {
                 name: outcomeObj["name"] as? String ?? "",
                 line: outcomeObj["line"] as? Int ?? 0
             )
-        case "coverage":
+        case "coverage", "gate_failed":
             outcome = .coverage(errors: outcomeObj["errors"] as? [String] ?? [])
         case "error":
             outcome = .checkerError(message: outcomeObj["message"] as? String ?? "")
@@ -544,7 +544,7 @@ public enum SpockTrace {
         }
 
         return Report(
-            version: 1,
+            version: version,
             spec: doc["spec"] as? String ?? "",
             model: model,
             trace: doc["trace"] as? String ?? "",

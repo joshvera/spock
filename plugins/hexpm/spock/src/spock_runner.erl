@@ -374,8 +374,14 @@ parse_report(Stdout, Stderr, ExitCode, ExpectedModel) ->
             {error, {protocol_error, {no_json_report, ExitCode, string:trim(Stderr)}}};
         _ ->
             try json:decode(Trimmed) of
-                #{<<"version">> := 1, <<"outcome">> := #{<<"kind">> := Kind} = Outcome} = Doc
-                  when is_binary(Kind) ->
+                #{<<"version">> := Version, <<"outcome">> := #{<<"kind">> := RawKind} = RawOutcome} = Doc
+                  when is_integer(Version), Version >= 1, Version =< 3, is_binary(RawKind) ->
+                    Kind =
+                        case RawKind of
+                            <<"gate_failed">> -> <<"coverage">>;
+                            _ -> RawKind
+                        end,
+                    Outcome = RawOutcome#{<<"kind">> => Kind},
                     case exit_for_outcome(Kind, Outcome) of
                         error ->
                             {error, {protocol_error, {unknown_outcome, Kind}}};
@@ -388,7 +394,7 @@ parse_report(Stdout, Stderr, ExitCode, ExpectedModel) ->
                                     {error, {protocol_error, {model_mismatch, Model, ExpectedModel}}};
                                 false ->
                                     {ok, #{
-                                        version => 1,
+                                        version => Version,
                                         spec => maps:get(<<"spec">>, Doc, <<>>),
                                         model => Model,
                                         trace => maps:get(<<"trace">>, Doc, <<>>),

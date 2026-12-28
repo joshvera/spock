@@ -109,11 +109,12 @@ function parseReport(
     return makeErrorReport(spec, model, `spock trace emitted non-object JSON (exit ${exitCode})`);
   }
   const obj = parsed as Record<string, unknown>;
-  if (obj["version"] !== 1) {
+  const version = obj["version"];
+  if (version !== 1 && version !== 2 && version !== 3) {
     return makeErrorReport(
       spec,
       model,
-      `unsupported spock trace JSON version: ${String(obj["version"])}`,
+      `unsupported spock trace JSON version: ${String(version)}`,
     );
   }
   const outcome = obj["outcome"];
@@ -123,6 +124,9 @@ function parseReport(
     typeof (outcome as { kind?: unknown }).kind !== "string"
   ) {
     return makeErrorReport(spec, model, "spock trace JSON report is missing outcome.kind");
+  }
+  if ((outcome as { kind: string }).kind === "gate_failed") {
+    (outcome as { kind: string }).kind = "coverage";
   }
   const kind = (outcome as { kind: string }).kind;
   const expectedKind = EXPECTED_OUTCOME_BY_EXIT[exitCode];

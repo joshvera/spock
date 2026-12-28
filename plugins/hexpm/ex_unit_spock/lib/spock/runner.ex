@@ -188,8 +188,11 @@ defmodule Spock.Runner do
       {:error, {:protocol_error, {:no_json_report, exit_code, String.trim(stderr)}}}
     else
       case JSON.decode(trimmed) do
-        {:ok, %{"version" => 1, "outcome" => %{"kind" => kind} = outcome} = doc}
-        when is_binary(kind) ->
+        {:ok, %{"version" => version, "outcome" => %{"kind" => raw_kind} = raw_outcome} = doc}
+        when is_integer(version) and version >= 1 and version <= 3 and is_binary(raw_kind) ->
+          kind = if raw_kind == "gate_failed", do: "coverage", else: raw_kind
+          outcome = Map.put(raw_outcome, "kind", kind)
+
           case exit_for_outcome(kind, outcome) do
             :error ->
               {:error, {:protocol_error, {:unknown_outcome, kind}}}
@@ -205,7 +208,7 @@ defmodule Spock.Runner do
               else
                 {:ok,
                  %{
-                   version: 1,
+                   version: version,
                    spec: Map.get(doc, "spec", ""),
                    model: model,
                    trace: Map.get(doc, "trace", ""),

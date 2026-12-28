@@ -17,7 +17,12 @@ pub struct Run {
 }
 
 pub fn failure(message: String) -> Report {
-    empty_report(Outcome::Error { message, span: None, trace: vec![] })
+    empty_report(Outcome::Error {
+        message,
+        span: None,
+        trace: vec![],
+        kind: crate::rt::ErrorKind::Internal,
+    })
 }
 
 fn empty_report(outcome: Outcome) -> Report {
@@ -30,6 +35,7 @@ fn empty_report(outcome: Outcome) -> Report {
         distinct_by_depth: vec![],
         unchecked: vec![],
         witnesses: vec![],
+        search: None,
     }
 }
 

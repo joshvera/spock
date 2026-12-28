@@ -211,7 +211,7 @@ function parseAndValidateReport(
     throw new SpockProtocolError("spock trace report is not a JSON object", exitCode, stderr);
   }
   const report = raw as Partial<TraceReport>;
-  if (report.version !== 1) {
+  if (report.version !== 1 && report.version !== 2 && report.version !== 3) {
     throw new SpockProtocolError(
       `unsupported spock trace report version: ${String(report.version)}`,
       exitCode,
@@ -220,6 +220,9 @@ function parseAndValidateReport(
   }
   if (!report.outcome || typeof report.outcome !== "object" || typeof report.outcome.kind !== "string") {
     throw new SpockProtocolError("spock trace report is missing outcome.kind", exitCode, stderr);
+  }
+  if ((report.outcome as { kind: string }).kind === "gate_failed") {
+    (report.outcome as { kind: string }).kind = "coverage";
   }
   const kind = report.outcome.kind as TraceOutcome["kind"];
   // A run past --max-states is an error with cause "budget", exit 20.

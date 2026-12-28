@@ -538,8 +538,11 @@ func parseReport(stdout []byte, exit int, expectedModel string) (*Report, error)
 	if dec.More() {
 		return nil, errors.New("report has trailing data")
 	}
-	if report.Version != 1 {
+	if report.Version < 1 || report.Version > 3 {
 		return nil, fmt.Errorf("unsupported report version %d", report.Version)
+	}
+	if report.Outcome.Kind == "gate_failed" {
+		report.Outcome.Kind = "coverage"
 	}
 	expectedExit, ok := exitForKind(report.Outcome.Kind)
 	if !ok {

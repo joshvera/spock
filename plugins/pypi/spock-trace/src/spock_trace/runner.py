@@ -356,15 +356,18 @@ def _parse_report(
         ) from err
     if not isinstance(doc, dict):
         raise SpockProtocolError("spock trace report is not a JSON object", completed.returncode, stderr)
-    if doc.get("version") != 1:
+    version = doc.get("version")
+    if isinstance(version, bool) or version not in (1, 2, 3):
         raise SpockProtocolError(
-            f"unsupported spock trace report version: {doc.get('version')!r}",
+            f"unsupported spock trace report version: {version!r}",
             completed.returncode,
             stderr,
         )
     outcome = doc.get("outcome")
     if not isinstance(outcome, dict) or not isinstance(outcome.get("kind"), str):
         raise SpockProtocolError("spock trace report missing outcome.kind", completed.returncode, stderr)
+    if outcome["kind"] == "gate_failed":
+        outcome = {**outcome, "kind": "coverage"}
     kind = outcome["kind"]
     expected_exit = EXIT_FOR_KIND.get(kind)
     # A run past --max-states is an error with cause "budget", exit 20.
@@ -388,7 +391,7 @@ def _parse_report(
     fail_line = raw_line if isinstance(raw_line, int) and not isinstance(raw_line, bool) else None
     observed_fail_step = _extract_ndjson_line(ndjson, fail_line) if kind == "diverges" else None
     return TraceReport(
-        version=1,
+        version=version,
         spec=str(doc.get("spec", "")),
         model=doc.get("model") if isinstance(doc.get("model"), str) else None,
         trace=str(doc.get("trace", "")),

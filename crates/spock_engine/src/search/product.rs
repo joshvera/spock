@@ -42,10 +42,10 @@ fn injective(p: &Program) -> bool {
         if bound.len() == 64 || bound.contains(local) {
             return false;
         }
-        if let Domain::Set(expr) = domain
-            && !matches!(p.ty(expr.ty), Type::Set(_))
-        {
-            return false;
+        match domain {
+            Domain::Type(_) => {}
+            Domain::Set(expr) if matches!(p.ty(expr.ty), Type::Set(_)) => {}
+            _ => return false,
         }
         bound.push(*local);
         step = then;
@@ -99,7 +99,15 @@ impl Search<'_, '_> {
             return None;
         }
         let memory = || {
-            Some((Outcome::Error { message: OUT_OF_MEMORY.into(), span: None, trace: vec![] }, 0))
+            Some((
+                Outcome::Error {
+                    message: OUT_OF_MEMORY.into(),
+                    span: None,
+                    trace: vec![],
+                    kind: crate::rt::ErrorKind::Internal,
+                },
+                0,
+            ))
         };
         if !shared.check_memory(0) {
             return memory();

@@ -472,6 +472,7 @@ impl Search<'_, '_> {
             elapsed: Duration::ZERO,
             unchecked: vec![],
             witnesses: vec![],
+            search: None,
         };
         let transfer = begin.elapsed();
         drop((checks, keys));

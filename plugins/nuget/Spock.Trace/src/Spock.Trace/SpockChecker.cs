@@ -268,14 +268,16 @@ public static class SpockChecker
         {
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("version", out var verEl) || verEl.GetInt32() != 1 ||
+                !root.TryGetProperty("version", out var verEl) || verEl.ValueKind != JsonValueKind.Number ||
+                !verEl.TryGetInt32(out var version) || version < 1 || version > 3 ||
                 !root.TryGetProperty("outcome", out var outEl) || outEl.ValueKind != JsonValueKind.Object ||
                 !outEl.TryGetProperty("kind", out var kindEl) || kindEl.ValueKind != JsonValueKind.String)
             {
-                throw new SpockProtocolException("spock trace report missing version 1 or outcome.kind", exitCode, errText);
+                throw new SpockProtocolException("spock trace report missing version 1..3 or outcome.kind", exitCode, errText);
             }
 
-            var kind = kindEl.GetString()!;
+            var rawKind = kindEl.GetString()!;
+            var kind = rawKind == "gate_failed" ? "coverage" : rawKind;
             if (!ExitForKind.TryGetValue(kind, out var expectedExit))
             {
                 throw new SpockProtocolException($"unknown outcome kind \"{kind}\"", exitCode, errText);
@@ -334,7 +336,7 @@ public static class SpockChecker
             }
 
             return new TraceReport(
-                1,
+                version,
                 root.TryGetProperty("spec", out var specEl) ? specEl.GetString() ?? "" : "",
                 model,
                 root.TryGetProperty("trace", out var trEl) ? trEl.GetString() ?? "" : "",
