@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { OUT, render } from '../scripts/examples.ts';
 import { EXAMPLES } from '../src/try/examples.ts';
-import { featuredGroup, heroTabs, verifiedTime } from '../../../bench/featured/results.ts';
+import { fastestRun, featuredGroup, heroTabs, verifiedTime } from '../../../bench/featured/results.ts';
 import { heroBenchChart } from '../src/results.ts';
 import { handle } from '../src/worker.ts';
 import { paint } from '../src/sessions.ts';
@@ -552,10 +552,11 @@ describe('spock.leostera.dev worker', () => {
     }
   });
 
-  test('the homepage and checker table agree on every published CPU comparison', async () => {
+  test('the homepage and checker table show one best time per tool and model', async () => {
     const html = await handle(new Request('https://spock.leostera.dev/'))!.text();
     const details = await handle(new Request('https://spock.leostera.dev/benchmarks'))!.text();
-    expect(html).toContain('Threadripper 2990WX');
+    expect(html).toContain('Best time per tool');
+    expect(details).toContain('Apple M1 Ultra');
     expect(details).toContain('<th>sTLA+</th>');
     expect(details).toContain('v0.21-checkers.json');
     expect(heroTabs).toHaveLength(4);
@@ -565,7 +566,9 @@ describe('spock.leostera.dev worker', () => {
       const drawer = details.split(`data-detail-for="${row.slug}"`)[1]!.split('</tr>')[0]!;
       expect(drawer).toContain(row.reproduceCmd);
       expect(drawer).toContain('Threadripper 2990WX');
-      expect(drawer).not.toContain('Metal');
+      expect(drawer).toContain('Apple M1 Ultra');
+      expect(panel).not.toMatch(/CPU|GPU|Metal|CUDA/);
+      expect(new Set(tab.bars.map((bar) => bar.checker)).size).toBe(7);
       expect(tab.bars).toHaveLength(7);
       expect(panel).toContain('sTLA+');
       expect(panel).not.toMatch(/NaN|Infinity|null/);
@@ -582,7 +585,7 @@ describe('spock.leostera.dev worker', () => {
   test('only complete samples with matching generated and distinct counts can win', () => {
     const counts = { generated: 200, distinct: 90 };
     const time = (seconds: number[]) => verifiedTime({ ...counts, seconds }, counts);
-    expect(time([3, 1, 2])).toEqual({ kind: 'ok', secs: 2 });
+    expect(time([3, 1, 2])).toEqual({ kind: 'ok', secs: 1 });
     expect(time([15])).toEqual({ kind: 'ok', secs: 15 });
     for (const samples of [[], [1], [0, 1, 2], [1, 2], [2, 1, NaN], [Infinity]]) {
       expect(time(samples).kind).toBe('err');
@@ -591,6 +594,20 @@ describe('spock.leostera.dev worker', () => {
       expect(verifiedTime({ ...counts, ...wrong, seconds: [20] }, counts).kind).toBe('err');
     }
     expect(verifiedTime({ status: 'timeout' }, counts).kind).toBe('err');
+  });
+
+  test('choose the fastest valid launch across configurations regardless of their order', () => {
+    const counts = { generated: 200, distinct: 90 };
+    const first = { ...counts, seconds: [0.8, 0.9, 0.7] };
+    const second = { ...counts, seconds: [1.2, 0.6, 1.1] };
+    const mismatch = { ...first, distinct: 91, seconds: [0.1, 0.2, 0.3] };
+    const timeout = { status: 'timeout' };
+    const best = { kind: 'ok', secs: 0.6 } as const;
+    expect(fastestRun([first, second], counts)).toEqual({ cell: best, index: 1 });
+    expect(fastestRun([second, first], counts)).toEqual({ cell: best, index: 0 });
+    expect(fastestRun([timeout, mismatch, second, undefined], counts)).toEqual({ cell: best, index: 2 });
+    expect(fastestRun([timeout, undefined], counts).cell).toEqual({ kind: 'err', label: '>120 s' });
+    expect(fastestRun([undefined], counts).cell.kind).toBe('na');
   });
 
   test('a missing result never enters the benchmark scale, ranking or replay', () => {

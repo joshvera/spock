@@ -111,7 +111,7 @@ export function heroBenchChart(tabs: readonly HeroTab[] = HERO_TABS): string {
           <div class="hero-chart-head">
             <div>
               <h2>${esc(t.title)}</h2>
-              <p>${esc(t.states)} · CPU</p>
+              <p>${esc(t.states)}</p>
             </div>
             <div class="hero-chart-controls">
               <span class="hero-warp-pill" data-bench-warp hidden aria-hidden="true"></span>
@@ -138,7 +138,7 @@ export function heroBenchChart(tabs: readonly HeroTab[] = HERO_TABS): string {
         ${panels}
       </div>
       <div class="hero-chart-foot">
-        <span class="hero-chart-meta">Spock v${esc(MATRIX.version)} · ${esc(MATRIX.machine)}</span>
+        <span class="hero-chart-meta">Spock v${esc(MATRIX.version)} · Best time per tool</span>
         <a class="hero-repro-link" href="/benchmarks">All benchmarks →</a>
       </div>
     </div>`;

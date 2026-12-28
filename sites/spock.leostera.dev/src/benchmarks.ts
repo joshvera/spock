@@ -495,8 +495,9 @@ function renderCheckerMatrix(openSlug?: string): string {
   return `<section class="umatrix-section" id="checkers" data-bench-panel="checkers">
     <div class="umatrix-section-head">
       <h2>Model checkers</h2>
-      <p>Lower times are better. For the first four rows, we timed each command from start to finish on the same 12 CPU cores. We only rank successful checks with matching counts of generated and distinct states.
-        We report the median of three runs if the first took under 15 seconds, and a single run otherwise. Each run has a 120-second limit.
+      <p>For the first four models, we show each tool’s fastest verified time from launch to exit.
+        Both generated and distinct state counts must match. We ran all seven tools on a Threadripper 2990WX
+        and also timed Spock and sTLA+ on an Apple M1 Ultra. Each run used 12 workers and a 120-second limit.
         <a class="inline-link" href="${REPO_BLOB}bench/featured/README.md">Method and versions</a> ·
         <a class="inline-link" href="${REPO_BLOB}bench/results/v0.21-checkers.json">Raw timings</a></p>
     </div>
@@ -905,7 +906,7 @@ export function benchmarksPage(openSlug?: string): string {
       ? `https://spock.leostera.dev/benchmarks/${effectiveOpen}`
       : 'https://spock.leostera.dev/benchmarks',
     description:
-      `CPU benchmarks for Spock v${MATRIX.version}, sTLA+, warpspec, manyan, everystate, TLC and Quint, plus earlier Metal GPU and 158-spec arena results.`,
+      `Model checking benchmarks for Spock v${MATRIX.version}, sTLA+, warpspec, manyan, everystate, TLC and Quint, plus earlier Metal GPU and 158-spec arena results.`,
     body,
   });
 }

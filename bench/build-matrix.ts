@@ -447,7 +447,7 @@ const proofs = readJson<ProofsJson>('proofs.json');
 const numbers = readJson<NumbersJson>('numbers.json');
 const gpuNums = readJson<GpuNumbersJson>('gpu-numbers.json');
 
-// Homepage and CPU table share the same validated results in featured/results.ts.
+// Homepage and checker table share the same validated results in featured/results.ts.
 
 // 2. 158 Real-Specs Arena (current Spock v0.18 vs ttla 0.12.0 — zero historical v0.17 rows)
 const arenaAutoRatio = arena.totals_s.ttla_012_auto / arena.totals_s.spock_v018_exact_auto;
