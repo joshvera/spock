@@ -512,3 +512,65 @@ fn a_constant_tuple_key_reads_its_slot() {
     assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }), "{report:?}");
     assert_eq!(report.distinct, 2);
 }
+
+#[test]
+fn dynamic_tuple_slots_check_membership_before_reading_or_writing() {
+    use spock_engine::{Backend, Options, check_on};
+    let source = r#"
+struct State { counts:Map<(0..2,Bool),Int>, n:Int }
+impl State {
+    action init()->State { State {counts:{ k -> 0 for k:(0..2,Bool) },n:0} }
+    action next(self)->State {
+        if self.n==4 { self } else {
+            let k = (self.n / 2,self.n % 2 == 1);
+            require self.counts.contains_key(k);
+            Self { ..self, counts:self.counts.update(k,self.counts[k]+1),n:self.n+1 }
+        }
+    }
+    fn valid(self)->Bool {
+        self.n!=4 || (self.counts[(0,false)]==1 && self.counts[(0,true)]==1
+            && self.counts[(1,false)]==1 && self.counts[(1,true)]==1)
+    }
+}
+model m { init=State::init;next=State::next;invariants=[State::valid]; }
+"#;
+    let check = |src: &str| {
+        let p = load(src, "m");
+        let opts = Options { workers: 1, sleep: false, ..Options::exact() };
+        let reference = check_on(&p, &opts, Backend::Vm);
+        let got = check_on(&p, &opts, Backend::default());
+        assert_eq!(got.outcome, reference.outcome);
+        assert_eq!(got.distinct_by_depth, reference.distinct_by_depth);
+        assert_eq!(got.generated, reference.generated);
+        got
+    };
+    let ok = check(source);
+    assert_eq!(ok.outcome, Outcome::Ok);
+    assert_eq!((ok.distinct, ok.generated), (5, 6));
+    let missing = source.replace("self.n==4", "self.n==5");
+    assert!(matches!(check(&missing).outcome, Outcome::Deadlock { .. }));
+    let read = missing.replace("require self.counts.contains_key(k);", "");
+    assert!(matches!(check(&read).outcome, Outcome::Error { .. }));
+    let write = read.replace("self.counts[k]+1", "1");
+    assert!(matches!(check(&write).outcome, Outcome::InvariantViolated { .. }));
+
+    // A state field forces a dynamic lookup even for an already interned
+    // tuple outside the domain. It must miss, never alias the last key.
+    let before = source
+        .replace("struct State {", "const PRIOR: (Int,Bool); struct State { prior:(Int,Bool),")
+        .replace("State {counts:", "State {prior:PRIOR, counts:")
+        .replace("let k = (self.n / 2,self.n % 2 == 1);", "let k = self.prior;")
+        .replace("model m {", "model m { const PRIOR=(-1,false);");
+    assert!(matches!(check(&before).outcome, Outcome::Deadlock { .. }));
+    let nested = source
+        .replace("(0..2,Bool)", "((0..2,Bool),Bool)")
+        .replace("self.n % 2 == 1);", "self.n % 2 == 1); let k2=(k,true);")
+        .replace("contains_key(k)", "contains_key(k2)")
+        .replace(".update(k,", ".update(k2,")
+        .replace("counts[k]", "counts[k2]")
+        .replace("counts[(", "counts[((")
+        .replace(")]==1", "),true)]==1");
+    let r = check(&nested);
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert_eq!((r.distinct, r.generated), (5, 6));
+}

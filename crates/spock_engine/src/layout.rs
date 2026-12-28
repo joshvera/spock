@@ -126,6 +126,8 @@ pub(crate) enum Immediate {
     /// An atom, or a constructor without a payload, of one type: the word's high 32 bits are
     /// `high`, and its low 32 its index.
     Named { high: u64 },
+    /// All tuple keys were interned in slot order at this exact stride.
+    Stride { first: u64, step: u64 },
     /// A boolean: `true` is 1.
     Bool,
 }
@@ -140,7 +142,21 @@ impl Domain {
                 Some(Immediate::Named { high: (tag as u64) << 24 | u64::from(ty) })
             }
             Index::Bool => Some(Immediate::Bool),
-            Index::Tuple(_) => None,
+            Index::Tuple(_) => {
+                // Inspect the actual words, not an assumed interning order.
+                // At most MAX_KEYS, and only at native compilation time.
+                let first = self.keys.first()?.raw();
+                let step = self.keys.get(1)?.raw().checked_sub(first)?;
+                if step == 0
+                    || !self
+                        .keys
+                        .windows(2)
+                        .all(|a| a[1].raw().checked_sub(a[0].raw()) == Some(step))
+                {
+                    return None;
+                }
+                Some(Immediate::Stride { first, step })
+            }
         }
     }
 
