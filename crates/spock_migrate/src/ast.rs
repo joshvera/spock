@@ -261,6 +261,9 @@ pub enum ExprKind {
         /// Imported VARIABLEs resolved to outer operators. Only ENABLED
         /// quantifies their successors independently of the outer state.
         shadowed: Vec<String>,
+        /// For non-injective INSTANCE substitutions, the changing relation
+        /// in the source module, before substituting its current values.
+        instance_guard: Option<Box<Expr>>,
         vars: Box<Expr>,
         action: Box<Expr>,
     },

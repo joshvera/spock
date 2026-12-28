@@ -784,13 +784,13 @@ fn expand_single_instance(
     // The current values of two formals may coincide without their
     // existentially bound successors being the same variable.
     let mut targets = HashSet::new();
-    let shared_target = sub.variables.iter().any(|v| {
+    let needs_witnesses = sub.variables.iter().any(|v| {
         let target = match sub_map.get(v).map(|e| &e.kind) {
             Some(ExprKind::Ident(name)) => name,
             None => v,
-            _ => return false,
+            _ => return true,
         };
-        !targets.insert(target)
+        !parent_vars.contains(target) || !targets.insert(target)
     });
     for (prefixed, mut d) in to_emit {
         let mut local_map = sub_map.clone();
@@ -802,7 +802,7 @@ fn expand_single_instance(
             let pnames: Vec<String> = inst.params.iter().map(|p| p.name.clone()).collect();
             d.body = rewrite_param_inst_internal(&d.body, &internal_param_ops, &pnames);
         }
-        if shared_target {
+        if needs_witnesses {
             d.body = separate_witnesses(&d.body, sub, false, &mut 4096, 0)?;
         }
         d.body = crate::action::subst_expr(&d.body, &local_map);
@@ -1503,6 +1503,32 @@ fn separate_witnesses(
             }
             _ => {}
         }
+    }
+    if let ExprKind::Fairness { vars, action, instance_guard: None, .. } = &e.kind {
+        // WF_v(A) and SF_v(A) use two different relations. Taken edges
+        // evaluate A and v after substitution. ENABLED <<A>>_v binds each
+        // source variable's successor independently, even if two current
+        // values are the same expression of an outer state variable.
+        let relation = separate_witnesses(action, module, true, remaining, depth + 1)?;
+        let view = separate_witnesses(vars, module, true, remaining, depth + 1)?;
+        let primes = module
+            .variables
+            .iter()
+            .map(|name| {
+                let id = Expr::new(ExprKind::Ident(format!("{INSTANCE_WITNESS}{name}")), e.span);
+                let prime = Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(id)), e.span);
+                (name.clone(), prime)
+            })
+            .collect();
+        let next = crate::action::subst_expr(&view, &primes);
+        let changed =
+            Expr::new(ExprKind::Infix(InfixOp::Neq, Box::new(next), Box::new(view)), e.span);
+        let guard = Expr::new(ExprKind::ConjList(vec![relation, changed]), e.span);
+        let mut fair = e.clone();
+        if let ExprKind::Fairness { instance_guard, .. } = &mut fair.kind {
+            *instance_guard = Some(Box::new(guard));
+        }
+        return Ok(fair);
     }
     let child_active = active || matches!(&e.kind, ExprKind::Prefix(PrefixOp::Enabled, _));
     let mut error = None;
@@ -2593,12 +2619,15 @@ pub(super) fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mu
             action: Box::new(f(action)),
             vars: Box::new(f(vars)),
         },
-        ExprKind::Fairness { strong, vars, action, shadowed } => ExprKind::Fairness {
-            strong: *strong,
-            shadowed: shadowed.clone(),
-            vars: Box::new(f(vars)),
-            action: Box::new(f(action)),
-        },
+        ExprKind::Fairness { strong, vars, action, shadowed, instance_guard } => {
+            ExprKind::Fairness {
+                strong: *strong,
+                shadowed: shadowed.clone(),
+                instance_guard: instance_guard.as_ref().map(|e| Box::new(f(e))),
+                vars: Box::new(f(vars)),
+                action: Box::new(f(action)),
+            }
+        }
         ExprKind::Lambda { params, body } => {
             ExprKind::Lambda { params: params.clone(), body: Box::new(f(body)) }
         }
@@ -4072,6 +4101,7 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
                     ExprKind::Fairness {
                         strong,
                         shadowed: Vec::new(),
+                        instance_guard: None,
                         vars: Box::new(lower_expr(kids[0], src)),
                         action: Box::new(lower_expr(kids[1], src)),
                     },

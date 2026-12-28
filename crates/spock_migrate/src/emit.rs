@@ -3494,9 +3494,10 @@ impl<'a> Emitter<'a> {
             ExprKind::Stutter { no_stutter, action, vars } => {
                 self.emit_step_temporal_arg_in(action, vars, *no_stutter, tscope)
             }
-            ExprKind::Fairness { strong, vars, action, shadowed } => {
+            ExprKind::Fairness { strong, vars, action, shadowed, instance_guard } => {
+                let direct = shadowed.is_empty() && instance_guard.is_none();
                 let kw = if *strong { "strongly_fair" } else { "weakly_fair" };
-                if shadowed.is_empty()
+                if direct
                     && let ExprKind::Ident(n) = &action.kind
                     && let Some(sp) = self.op_names.get(n)
                     && self.env.ops.get(n).is_some_and(|s| s.is_action)
@@ -3513,7 +3514,7 @@ impl<'a> Emitter<'a> {
                     // ENABLED <<A>>_v needs a successor of A that changes v.
                     // Use the same action and projection for both enabledness
                     // and taken edges, including for actions other than Next.
-                    if shadowed.is_empty()
+                    if direct
                         && tscope.temporal_vars.is_empty()
                         && self.complete_fair_action(&expanded)
                     {
@@ -3522,23 +3523,25 @@ impl<'a> Emitter<'a> {
                     // Abstract actions can leave state fields unconstrained.
                     // A State update would silently copy them from the source.
                     let view = self.view_expr(vars, tscope);
-                    let mut guard_body =
-                        if !shadowed.is_empty() || self.projected_action(&expanded, view, tscope) {
-                            let changing = Expr::new(
-                                ExprKind::Stutter {
-                                    no_stutter: true,
-                                    action: Box::new(expanded.clone()),
-                                    vars: vars.clone(),
-                                },
-                                action.span,
-                            );
-                            replace_standalone_self(
-                                &self.enabled_in_instance(&changing, &scope, shadowed),
-                            )
-                        } else {
-                            self.emit_enabled_body(&expanded, &scope, true)
-                        };
-                    if shadowed.is_empty() && self.constant_fair_view(view, tscope) {
+                    let mut guard_body = if let Some(guard) = instance_guard {
+                        replace_standalone_self(&self.explicit_enabled(guard, &scope))
+                    } else if !shadowed.is_empty() || self.projected_action(&expanded, view, tscope)
+                    {
+                        let changing = Expr::new(
+                            ExprKind::Stutter {
+                                no_stutter: true,
+                                action: Box::new(expanded.clone()),
+                                vars: vars.clone(),
+                            },
+                            action.span,
+                        );
+                        replace_standalone_self(
+                            &self.enabled_in_instance(&changing, &scope, shadowed),
+                        )
+                    } else {
+                        self.emit_enabled_body(&expanded, &scope, true)
+                    };
+                    if direct && self.constant_fair_view(view, tscope) {
                         // A fixed view can never change. Keep the left guard
                         // and evaluate the view only when it is demanded.
                         let value = replace_standalone_self(&self.emit_view(view, &scope));
@@ -16656,7 +16659,7 @@ impl<'a> Emitter<'a> {
     // A concrete update would lose any changing edge taken through that arm.
     fn needs_fairness_formula(&self, f: &FairnessSpec) -> bool {
         let action = &f.action;
-        if !f.shadowed.is_empty() || !self.is_step_pred_expr(action) {
+        if f.instance_guard.is_some() || !f.shadowed.is_empty() || !self.is_step_pred_expr(action) {
             return true;
         }
         let expanded = self.inline_step_action(action, 8);
@@ -16720,7 +16723,8 @@ impl<'a> Emitter<'a> {
             matches!(&v.kind, ExprKind::Ident(n) if self.var_set.contains(n.as_str())
                 && !scope.locals.contains_key(n))
         };
-        if f.shadowed.is_empty()
+        if f.instance_guard.is_none()
+            && f.shadowed.is_empty()
             && !selector(view)
             && !matches!(&view.kind, ExprKind::TupleLit(xs) if xs.iter().any(selector))
             && !self.constant_fair_view(view, &scope)
@@ -16729,7 +16733,8 @@ impl<'a> Emitter<'a> {
                 "fairness assumption with an unprimed action and a computed view needs explicit successor bindings".into(),
             );
         }
-        if f.shadowed.is_empty() && self.is_step_pred_expr(&f.action) {
+        if f.instance_guard.is_none() && f.shadowed.is_empty() && self.is_step_pred_expr(&f.action)
+        {
             // Mixed disjunctions share a single enabledness test. For one
             // projected field each equality or choice determines that test.
             let expanded = self.inline_step_action(&f.action, 8);
@@ -16752,6 +16757,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Fairness {
                 strong: f.strong,
                 shadowed: f.shadowed,
+                instance_guard: f.instance_guard,
                 vars: Box::new(f.vars),
                 action: Box::new(f.action),
             },

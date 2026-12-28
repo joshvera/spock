@@ -1526,6 +1526,7 @@ Inv == F[x] = IF x = c1 THEN 1 ELSE 2
 enum Tlc {
     Ok(u64),
     Invariant,
+    Liveness,
 }
 
 /// Migrates with and without optimizations, and checks that each model ends as Java TLC ends on
@@ -1546,6 +1547,7 @@ fn assert_ends_as_tlc(name: &str, tla: &str, cfg: &str, tlc: Tlc) -> String {
         let agrees = match tlc {
             Tlc::Ok(distinct) => report.outcome == Outcome::Ok && report.distinct == distinct,
             Tlc::Invariant => matches!(report.outcome, Outcome::InvariantViolated { .. }),
+            Tlc::Liveness => matches!(report.outcome, Outcome::TemporalViolated { .. }),
         };
         assert!(
             agrees,
@@ -1612,4 +1614,50 @@ Inv == TRUE
 "#;
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     assert_ends_as_tlc("inline", inline, cfg, Tlc::Ok(4));
+}
+
+const LIVE_CFG: &str = "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+
+fn instanced_model(a: &str, sub: &str, with: &str, next: &str, live: &str) -> String {
+    format!(
+        "---- MODULE T ----\nEXTENDS Integers\n\
+         ---- MODULE Low ----\nEXTENDS Integers\nVARIABLES c, d\nA == {a}\n\
+         Fair == WF_{sub}(A)\n====\n\
+         VARIABLE x\nL == INSTANCE Low WITH {with}\nInit == x = 0\nNext == {next}\n\
+         Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == {live}\n====\n"
+    )
+}
+
+#[test]
+fn an_instance_takes_its_variables_for_independent_in_its_own_fairness() {
+    let flip = r"d' = 1 - d /\ UNCHANGED c";
+    let check = |sub: &str, next: &str, live: &str, tlc: Tlc| {
+        let tla = instanced_model(flip, sub, "c <- x + 0, d <- x", next, live);
+        assert_ends_as_tlc(&format!("WF_{sub}, {next}: {live}"), &tla, LIVE_CFG, tlc);
+    };
+    // `A` flips `d` and keeps `c`, which no step of `T` can do to `x` and `x + 0`: it is enabled
+    // all the same, and no step is one.
+    check("<<c, d>>", "x' = 1 - x", "L!Fair", Tlc::Liveness);
+    // No step of `A` changes `c`, so `WF_c(A)` says nothing, though `x` does change.
+    check("c", "x' = x", "L!Fair", Tlc::Ok(1));
+    check("c", "x' = x", "~L!Fair", Tlc::Liveness);
+    // The same holds for coincident plain-variable substitutions, with
+    // either weak or strong fairness. A step in the outer model can never
+    // both flip x and keep x unchanged.
+    for mapping in ["c <- x, d <- x", "c <- x + 0, d <- x"] {
+        let one = instanced_model(flip, "<<c, d>>", mapping, "UNCHANGED x", "L!Fair");
+        for clause in ["WF_", "SF_"] {
+            let model = one.replace("Fair == WF_", &format!("Fair == {clause}"));
+            assert_ends_as_tlc(mapping, &model, LIVE_CFG, Tlc::Liveness);
+        }
+    }
+    // If both variables flip, an actual step can satisfy the obligation.
+    let both = instanced_model(
+        r"d' = 1 - d /\ c' = 1 - c",
+        "<<c, d>>",
+        "c <- x, d <- x",
+        "x' = 1 - x",
+        "L!Fair",
+    );
+    assert_ends_as_tlc("both flip", &both, LIVE_CFG, Tlc::Ok(2));
 }

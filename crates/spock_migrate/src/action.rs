@@ -21,6 +21,7 @@ pub struct SpecStructure {
 pub struct FairnessSpec {
     pub strong: bool,
     pub shadowed: Vec<String>,
+    pub instance_guard: Option<Box<Expr>>,
     pub vars: Expr,
     pub action: Expr,
     pub binders: Vec<QuantBound>,
@@ -233,13 +234,16 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
 fn collect_fairness(expr: &Expr, binders: &mut Vec<QuantBound>, out: &mut Vec<FairnessSpec>) {
     for clause in split_conjuncts(expr) {
         match &clause.kind {
-            ExprKind::Fairness { strong, vars, action, shadowed } => out.push(FairnessSpec {
-                strong: *strong,
-                shadowed: shadowed.clone(),
-                vars: (**vars).clone(),
-                action: (**action).clone(),
-                binders: binders.clone(),
-            }),
+            ExprKind::Fairness { strong, vars, action, shadowed, instance_guard } => {
+                out.push(FairnessSpec {
+                    strong: *strong,
+                    shadowed: shadowed.clone(),
+                    instance_guard: instance_guard.clone(),
+                    vars: (**vars).clone(),
+                    action: (**action).clone(),
+                    binders: binders.clone(),
+                })
+            }
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
                 let outer = binders.len();
                 binders.extend_from_slice(bounds);
@@ -798,12 +802,17 @@ fn subst_expr_inner(
             action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
             vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
         },
-        ExprKind::Fairness { strong, vars, action, shadowed } => ExprKind::Fairness {
-            strong: *strong,
-            shadowed: shadowed.clone(),
-            vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
-            action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
-        },
+        ExprKind::Fairness { strong, vars, action, shadowed, instance_guard } => {
+            ExprKind::Fairness {
+                strong: *strong,
+                shadowed: shadowed.clone(),
+                instance_guard: instance_guard
+                    .as_ref()
+                    .map(|e| Box::new(subst_expr_inner(e, bindings, rhs_frees))),
+                vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
+                action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
+            }
+        }
         ExprKind::Lambda { params, body } => {
             let mut inner = bindings.clone();
             for p in params {
