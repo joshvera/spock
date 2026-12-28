@@ -277,6 +277,38 @@ plus Linux NVIDIA GeForce RTX 2080 Ti (68 SMs, 11 GiB GDDR6, `sm_75`, 616 GB/s):
 
 The `spock_gpu` M4 Pro times are best of several runs on an idle machine; the `warpspec` times come from separate sessions on the same M4 Pro, not alternating runs. An independent re-measurement of EWD998 under desktop load 4–6.5 gave `spock_gpu` 1.85–2.84 s BFS, which spans `warpspec`'s 1.873 s, so this table claims no speed-up over `warpspec` until both are re-measured back to back. The RTX 2080 Ti CUDA column is a separate discrete 616 GB/s GDDR6 host. *TLC's `EWD998.cfg` checks temporal properties `Liveness` and `TDSpec`; GPU runs check safety only (`skip_liveness = true`). CUDA cold wall-clock clears `~/.cache/spock/cuda-ptx` while `~/.nv/ComputeCache` retains driver SASS.
 
+### Paired CUDA checks of EWD998, 2026-12-28
+
+The [seven alternating pairs](data/0010-ewd998-cuda.json) use the same
+three-node safety model, constraints and invariants on an RTX 2080 Ti.
+Spock ran `gpucheck specs/ewd998.spock --model small --backends cuda --workers 1`.
+A local rebuild of WarpSpec v0.3.2 (`a05f149`) ran `check` with
+`EWD998_N3_safety.cfg`, `--gpu --threads 1 --json`. Both returned success,
+1,520,618 distinct states and depth 59 on every run.
+
+The first pair started with separate empty caches. Each later pair reused
+those caches in fresh processes, alternating which program ran first.
+The GPU reported 0% utilization twice before each pair. An earlier run
+overlapped the workspace GPU tests and was excluded. The host still carried
+other CPU work. Wall time includes startup, parsing, driver setup and exit.
+Spock reports `bfs_ms` and WarpSpec reports `runner.seconds`. Their timer
+boundaries and state representations differ, so these runs establish no
+general speed advantage.
+
+| Tool | First process | Six warm processes, median (range) | Internal timer, warm median |
+| --- | ---: | ---: | ---: |
+| Spock | 2140.08 ms | 408.39 ms (386.96–530.03) | 15.60 ms |
+| WarpSpec | 2040.95 ms | 551.80 ms (505.13–614.80) | 9.15 ms |
+
+The generated counts reveal a difference in how overlapping guards are
+counted. Spock's `initiate_probe` fires once if any of three conditions
+holds. Of the eligible states, 426,892 satisfy two conditions and 151,746
+satisfy all three. Counting each true alternative separately adds
+426,892 + 2 × 151,746 = 730,384 firings. A control run split only this
+guard into three action branches. It raised Spock's generated count from
+10,507,635 to WarpSpec's 11,238,019 while preserving the verdict, distinct
+count and depth. The data file includes the control diff and result.
+
 ### PaxosCommit follow-up, 2026-12-27
 
 The [individual runs](data/0010-paxos-two-rms.json) reproduce the state count
@@ -298,7 +330,8 @@ compiling its Metal pipeline for the supplied PaxosCommit configuration.
 Its configuration checks `PCTypeOK`, while the Spock port checks consistency.
 An attempt to match the consistency predicate was stopped after two minutes
 without a result. These runs establish the counts and device-specific timings.
-An alternating comparison still needs matching checks and an idle host.
+A comparison of the historical M4 Pro PaxosCommit timings still needs
+matching predicates and an idle M4 Pro.
 
 Corpus coverage: **100 / 184 (54.3%)** safety-eligible on Metal (0 parity failures; **41 / 41** `corpus_census` + 18-group strict adversarial regression verified with 0 mismatches on CUDA);
 **52 / 184** models run directly on GPU under default `spock check --gpu` on Metal (59 counting 7 init-decided models; temporal models fall back
