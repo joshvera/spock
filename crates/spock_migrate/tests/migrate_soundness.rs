@@ -1116,6 +1116,29 @@ fn fairness_over_a_nested_choice_asks_for_one_change_not_one_at_each_level() {
 }
 
 #[test]
+fn fairness_compares_what_an_action_keeps_wherever_its_binders_are_written() {
+    // `L` keeps `Copy(x)`, which binds `i` as `A`'s choice does, so inside the choice it is
+    // written with another name.
+    let check = |live: &str, tlc: Tlc| {
+        let tla = format!(
+            "---- MODULE T ----\nEXTENDS Integers\nVARIABLES x, y, z\n\
+             ---- MODULE Low ----\nEXTENDS Integers\nVARIABLES c, d, y\n\
+             A == \\E i \\in {{1 - y}} : y' = i /\\ d' = d /\\ UNCHANGED c\n\
+             Fair == WF_<<c, y>>(A)\n====\n\
+             Copy(f) == [i \\in {{0}} |-> f[i]]\n\
+             L == INSTANCE Low WITH c <- Copy(x), d <- x\n\
+             Init == x = [k \\in {{0}} |-> 0] /\\ y = 0 /\\ z = 0\n\
+             W == \\/ z' = 1 - z /\\ UNCHANGED <<x, y>>\n     \
+             \\/ y' = 1 - y /\\ UNCHANGED <<x, z>>\n\
+             Spec == Init /\\ [][W]_<<x, y, z>>\nLive == {live}\n====\n"
+        );
+        assert_ends_as_tlc(live, &tla, LIVE_CFG, tlc);
+    };
+    check("L!Fair => <>(y = 1)", Tlc::Ok(4));
+    check("L!Fair", Tlc::Liveness);
+}
+
+#[test]
 fn record_built_in_place_is_tested_field_by_field() {
     let model = r#"
 ---- MODULE T ----

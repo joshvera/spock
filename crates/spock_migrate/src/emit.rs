@@ -2486,10 +2486,11 @@ impl<'a> Emitter<'a> {
                     .iter()
                     .map(|part| self.emit_expr(part, &scope, None))
                     .collect::<BTreeSet<_>>();
+                let subscript = Subscript { parts, scope: scope.clone() };
                 let way = vec![expanded];
                 let mut budget = 512;
                 let Some(guard_body) =
-                    self.exact_enabled(way, Said::default(), &parts, &scope, &mut budget)
+                    self.exact_enabled(way, Said::default(), &subscript, &scope, &mut budget)
                 else {
                     return self.unresolved_expr(what);
                 };
@@ -11261,14 +11262,15 @@ impl<'a> Emitter<'a> {
         &mut self,
         mut rest: Vec<Expr>,
         mut said: Said,
-        parts: &BTreeSet<String>,
+        subscript: &Subscript,
         scope: &Scope,
         budget: &mut usize,
     ) -> Option<String> {
         *budget = budget.checked_sub(1)?;
         let Some(next) = rest.pop() else {
             let changes = said.changes.join(" || ");
-            return parts
+            return subscript
+                .parts
                 .iter()
                 .all(|p| said.values.contains(p))
                 .then(|| if changes.is_empty() { "false".to_string() } else { changes });
@@ -11279,24 +11281,24 @@ impl<'a> Emitter<'a> {
         match &next.kind {
             ExprKind::ConjList(es) => {
                 rest.extend(es.iter().rev().cloned());
-                self.exact_enabled(rest, said, parts, scope, budget)
+                self.exact_enabled(rest, said, subscript, scope, budget)
             }
             ExprKind::Infix(InfixOp::And, a, b) => {
                 rest.extend([(**b).clone(), (**a).clone()]);
-                self.exact_enabled(rest, said, parts, scope, budget)
+                self.exact_enabled(rest, said, subscript, scope, budget)
             }
-            ExprKind::DisjList(es) => self.either(es, &rest, &said, parts, scope, budget),
+            ExprKind::DisjList(es) => self.either(es, &rest, &said, subscript, scope, budget),
             ExprKind::Infix(InfixOp::Or, a, b) => {
                 let es = [(**a).clone(), (**b).clone()];
-                self.either(&es, &rest, &said, parts, scope, budget)
+                self.either(&es, &rest, &said, subscript, scope, budget)
             }
             ExprKind::If { cond, then_br, else_br } if !expr_has_prime(cond) => {
                 let cond = guard(self, cond);
                 let mut other = rest.clone();
                 other.push((**else_br).clone());
                 rest.push((**then_br).clone());
-                let then = self.exact_enabled(rest, said.clone(), parts, scope, budget)?;
-                let other = self.exact_enabled(other, said, parts, scope, budget)?;
+                let then = self.exact_enabled(rest, said.clone(), subscript, scope, budget)?;
+                let other = self.exact_enabled(other, said, subscript, scope, budget)?;
                 Some(format!("(if {cond} {{ {then} }} else {{ {other} }})"))
             }
             ExprKind::Let { defs, body }
@@ -11304,7 +11306,7 @@ impl<'a> Emitter<'a> {
             {
                 let values = defs.iter().map(|d| (d.name.clone(), d.body.clone())).collect();
                 rest.push(subst_expr(body, &values));
-                self.exact_enabled(rest, said, parts, scope, budget)
+                self.exact_enabled(rest, said, subscript, scope, budget)
             }
             ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
                 // What is written already, and what is still to be, must not fall under this
@@ -11331,7 +11333,7 @@ impl<'a> Emitter<'a> {
                 let binders = self.emit_binders_into(&bounds, scope, &mut inner);
                 let binders = binders.replace("self.", "st.");
                 rest.push(subst_expr(body, &renames));
-                let body = self.exact_enabled(rest, said, parts, &inner, budget)?;
+                let body = self.exact_enabled(rest, said, subscript, &inner, budget)?;
                 Some(format!("(exists {binders} {{ {body} }})"))
             }
             ExprKind::Prefix(PrefixOp::Unchanged, unchanged) => {
@@ -11339,18 +11341,18 @@ impl<'a> Emitter<'a> {
                 self.subscript_parts(unchanged, 32, &mut each);
                 let each: Vec<Expr> = each.into_iter().cloned().collect();
                 for value in &each {
-                    let value = self.emit_expr(value, scope, None);
+                    let value = self.emit_expr(value, &subscript.scope, None);
                     said.values.insert(value).then_some(())?;
                 }
-                self.exact_enabled(rest, said, parts, scope, budget)
+                self.exact_enabled(rest, said, subscript, scope, budget)
             }
             ExprKind::Infix(InfixOp::Eq, lhs, rhs)
                 if let ExprKind::Postfix(PostfixOp::Prime, target) = &lhs.kind
                     && !expr_has_prime(rhs)
                     && !is_action_expr(rhs, self.env) =>
             {
-                let value = self.emit_expr(target, scope, None);
-                let counts = parts.contains(&value);
+                let value = self.emit_expr(target, &subscript.scope, None);
+                let counts = subscript.parts.contains(&value);
                 said.values.insert(value).then_some(())?;
                 if counts {
                     let kind = ExprKind::Infix(InfixOp::Neq, target.clone(), rhs.clone());
@@ -11358,11 +11360,11 @@ impl<'a> Emitter<'a> {
                     said.changes.push(format!("({change})"));
                     free_idents(&next, &mut said.names);
                 }
-                self.exact_enabled(rest, said, parts, scope, budget)
+                self.exact_enabled(rest, said, subscript, scope, budget)
             }
             _ if !expr_has_prime(&next) && !is_action_expr(&next, self.env) => {
                 let cond = guard(self, &next);
-                let then = self.exact_enabled(rest, said, parts, scope, budget)?;
+                let then = self.exact_enabled(rest, said, subscript, scope, budget)?;
                 Some(format!("(({cond}) && ({then}))"))
             }
             _ => None,
@@ -11375,7 +11377,7 @@ impl<'a> Emitter<'a> {
         es: &[Expr],
         rest: &[Expr],
         said: &Said,
-        parts: &BTreeSet<String>,
+        subscript: &Subscript,
         scope: &Scope,
         budget: &mut usize,
     ) -> Option<String> {
@@ -11383,7 +11385,7 @@ impl<'a> Emitter<'a> {
         for e in es {
             let mut rest = rest.to_vec();
             rest.push(e.clone());
-            ways.push(self.exact_enabled(rest, said.clone(), parts, scope, budget)?);
+            ways.push(self.exact_enabled(rest, said.clone(), subscript, scope, budget)?);
         }
         Some(format!("({})", ways.join(" || ")))
     }
@@ -11999,6 +12001,13 @@ fn ty_has_unknown(t: &Ty) -> bool {
         Ty::Tuple(ts) => ts.iter().any(ty_has_unknown),
         _ => false,
     }
+}
+
+/// The values that make up a fairness's subscript, and the scope they are written in. What an
+/// action gives a next value is written there too, so that the two compare.
+struct Subscript {
+    parts: BTreeSet<String>,
+    scope: Scope,
 }
 
 /// What one way of taking an action says about the next state.
