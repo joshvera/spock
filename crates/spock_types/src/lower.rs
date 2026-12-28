@@ -1631,16 +1631,25 @@ impl<'a> Lowerer<'a> {
 
     /// The type of the qualified name `key`, written `name`.
     fn type_named(&mut self, key: &str, name: &ast::Ident) -> R<Ty> {
+        self.named_at(key, name, None)
+    }
+
+    /// Apply alias checks after normal name resolution. In particular an
+    /// unrelated refinement must not give aliases precedence over builtins.
+    fn named_at(&mut self, key: &str, name: &ast::Ident, slot: Option<&Slot>) -> R<Ty> {
         let ty = self.resolve_type(key, name)?;
-        if let Some(TypeName::Alias(index)) = self.types.get(key)
-            && self.aliases[*index].guarded
+        if let Some(TypeName::Alias(index)) = self.types.get(key).copied()
+            && self.aliases[index].guarded
         {
-            return err(
-                name.span,
-                format!(
-                    "refined alias {key} is only supported in a state field, constant or concrete callable signature"
-                ),
-            );
+            let Some(slot) = slot else {
+                return err(
+                    name.span,
+                    format!(
+                        "refined alias {key} is only supported in a state field, constant or concrete callable signature"
+                    ),
+                );
+            };
+            self.record_alias(index, slot.clone());
         }
         Ok(ty)
     }
@@ -1827,22 +1836,12 @@ impl<'a> Lowerer<'a> {
                 if self.generic_types.contains_key(&qkey) {
                     return self.instantiate_generic_type(&qkey, args, t.span);
                 }
-                if args.is_empty()
-                    && let Some(slot) = slot.as_deref()
-                    && let Some(TypeName::Alias(index)) = self.types.get(&qkey).copied()
-                {
-                    let ty = self.resolve_type(&qkey, path.last())?;
-                    if self.aliases[index].guarded {
-                        self.record_alias(index, slot.clone());
-                    }
-                    return Ok(ty);
-                }
                 if unit != self.cur {
                     if !args.is_empty() {
                         return err(t.span, format!("{} takes no type arguments", path.text()));
                     }
                     let written = ast::Ident { text: path.text(), span: path.span };
-                    return self.type_named(&qkey, &written);
+                    return self.named_at(&qkey, &written, slot.as_deref());
                 }
                 let name = path.last();
                 let arity = |n: usize| -> R<()> {
@@ -1912,7 +1911,7 @@ impl<'a> Lowerer<'a> {
                     ),
                     _ => {
                         arity(0)?;
-                        self.named_type(name)
+                        self.named_at(&qkey, name, slot.as_deref())
                     }
                 }
             }

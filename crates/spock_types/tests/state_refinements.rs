@@ -415,3 +415,26 @@ fn an_implicit_return_contract_is_available_as_a_suite_expectation() {
     let loaded = spock_types::load_with_expect("m.spock", &source, None).unwrap();
     assert_eq!(loaded.expect, spock_types::Expect::Contract(Some("zero".to_owned())));
 }
+
+#[test]
+fn an_unrelated_refinement_cannot_change_the_resolution_of_builtin_numbers() {
+    let source = format!(
+        "type Small = Int where true; type u32 = Bool; fn f(x: u32) -> u32 {{ x }}\n{MODEL}"
+    );
+    let p = load("m.spock", &source, None).unwrap();
+    let f = p.fns.iter().find(|f| f.name == "f").unwrap();
+    assert!(matches!(p.ty(f.ret), spock_ir::Type::BitVec(_)));
+}
+
+#[test]
+fn shared_tuple_aliases_keep_shared_predicates_and_compact_names() {
+    let mut source = "type A0 = Int where self > 0;\n".to_string();
+    for n in 0..12 {
+        source.push_str(&format!("type A{} = (A{n}, A{n});\n", n + 1));
+    }
+    source.push_str("fn accept(values: A12) -> Bool { true }\n");
+    source.push_str(MODEL);
+    let p = load("m.spock", &source, None).unwrap();
+    assert!(p.fns.len() < 60);
+    assert!(p.fns.iter().all(|f| f.name.len() < 100));
+}

@@ -206,7 +206,17 @@ impl Lowerer<'_> {
             }
             terms = level;
         }
-        let name = format!("where {} ({})", self.program.show(ty), origin.0);
+        // Printing a structural type here would expand shared aliases. A
+        // chain of pairs of the preceding alias can double in text per link.
+        let container = match self.program.ty(ty) {
+            Type::Def(id) => self.program.def(*id).name.as_str(),
+            Type::Set(_) => "Set",
+            Type::Seq(_) => "Seq",
+            Type::Map(..) => "Map",
+            Type::Tuple(_) => "tuple",
+            _ => unreachable!("a projection has a containing type"),
+        };
+        let name = format!("where {container} ({})", self.program.fns.len());
         self.add_fn(make, name, 1, frame, terms.pop().expect("one or more checks"))
     }
 
