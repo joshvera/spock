@@ -2,7 +2,7 @@
 //! and Phase 2 (NBA projection + Miyano–Hayashi weak & KV/Schewe rank-based Büchi complementation)
 //! checkers for `Temporal::ExistsVar` (`\EE x: T . F`, RFD0027).
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use rustc_hash::FxHashMap;
 use spock_ir::LocalId;
@@ -516,6 +516,24 @@ fn live_projection(adj: &[Vec<u32>], accepting: &[Vec<bool>]) -> (Vec<bool>, boo
     (live, weak)
 }
 
+#[derive(Clone)]
+enum HiddenClosure {
+    Masks {
+        reachable: BeliefSet,
+        accepting: BeliefSet,
+    },
+    /// Another control at the same model state stores both masks directly.
+    Shared(usize),
+}
+
+/// One block of hidden step labels. A false result is distinct from a
+/// pair that has not been visited, including after an evaluation error.
+#[derive(Default)]
+struct StepLabels {
+    known: u64,
+    positive: u64,
+}
+
 /// Lazily evaluates the stuttering-closed projected transition-based Büchi automaton `B_proj`
 /// over control states `p = q * K + x` (`0..Q_B * K`).
 struct ProjAutomaton<'p, 'v, 'a, 'c, 's> {
@@ -529,9 +547,11 @@ struct ProjAutomaton<'p, 'v, 'a, 'c, 's> {
     k: usize,
     n: usize,
     state_val_cache: FxHashMap<(u32, usize), bool>,
-    step_val_cache: FxHashMap<(u32, u32, usize, u32, usize), bool>,
-    valid_cache: FxHashMap<u32, Vec<bool>>,
-    hidden_cache: FxHashMap<(u32, usize), (BeliefSet, BeliefSet)>,
+    /// Keyed by predicate, both outer states and block of hidden pairs.
+    step_val_cache: FxHashMap<(u32, u32, u32, u32), StepLabels>,
+    args: Vec<Word>,
+    valid_cache: FxHashMap<u32, Rc<BeliefSet>>,
+    hidden_cache: FxHashMap<(u32, usize), HiddenClosure>,
     post_cache: FxHashMap<(u32, u32, usize), (BeliefSet, BeliefSet)>,
     /// Optional per-model-state mask of live `(u, p)` pairs in `M x B_proj`.
     live_mask: Option<Vec<BeliefSet>>,
@@ -578,6 +598,7 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
             n,
             state_val_cache: FxHashMap::default(),
             step_val_cache: FxHashMap::default(),
+            args: Vec::new(),
             valid_cache: FxHashMap::default(),
             hidden_cache: FxHashMap::default(),
             post_cache: FxHashMap::default(),
@@ -597,10 +618,11 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
             return Ok(v);
         }
         let pred = &self.state_preds[pred_id as usize].0;
-        let mut args = pred.args.clone();
-        self.view.fill_pre(u, &mut args);
-        self.dom.write_pre(x, &mut args);
-        let v = self.ctx.eval_state_bool(pred.f, self.view.visible_state(u), &args)?;
+        let args = &mut self.args;
+        args.clone_from(&pred.args);
+        self.view.fill_pre(u, args);
+        self.dom.write_pre(x, args);
+        let v = self.ctx.eval_state_bool(pred.f, self.view.visible_state(u), args)?;
         self.state_val_cache.insert((pred_id, x), v);
         Ok(v)
     }
@@ -613,22 +635,33 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         v: u32,
         x2: usize,
     ) -> Result<bool, Error> {
-        if let Some(&res) = self.step_val_cache.get(&(pred_id, u, x, v, x2)) {
-            return Ok(res);
+        // The same domain is used at both ends. Flatten it in traversal
+        // order so consecutive targets usually share a single table entry.
+        const { assert!(MAX_BELIEF_DOMAIN <= u16::MAX as usize) };
+        debug_assert!(x < self.k && x2 < self.k);
+        let pair = x * self.k + x2;
+        let bit = 1u64 << (pair % 64);
+        let labels = self.step_val_cache.entry((pred_id, u, v, (pair / 64) as u32)).or_default();
+        if labels.known & bit != 0 {
+            return Ok(labels.positive & bit != 0);
         }
         let pred = &self.step_preds[pred_id as usize].0;
-        let mut args = pred.args.clone();
-        self.view.fill_pre(u, &mut args);
-        self.view.fill_post(v, &mut args);
-        self.dom.write_pre(x, &mut args);
-        self.dom.write_post(x2, &mut args);
+        let args = &mut self.args;
+        args.clone_from(&pred.args);
+        self.view.fill_pre(u, args);
+        self.view.fill_post(v, args);
+        self.dom.write_pre(x, args);
+        self.dom.write_post(x2, args);
         let res = self.ctx.eval_step_bool(
             pred.f,
             self.view.visible_state(u),
             self.view.visible_state(v),
-            &args,
+            args,
         )?;
-        self.step_val_cache.insert((pred_id, u, x, v, x2), res);
+        if res {
+            labels.positive |= bit;
+        }
+        labels.known |= bit;
         Ok(res)
     }
 
@@ -671,24 +704,27 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         Ok(true)
     }
 
-    fn valid_at(&mut self, u: u32) -> Result<Vec<bool>, Error> {
+    // Share a packed mask across incoming edges. Each label occupies one
+    // contiguous row of k controls, in the original tuple order.
+    fn valid_at(&mut self, u: u32) -> Result<Rc<BeliefSet>, Error> {
         if let Some(cached) = self.valid_cache.get(&u) {
             return Ok(cached.clone());
         }
-        let mut valid = vec![false; self.n];
+        let mut valid = BeliefSet::empty(self.n);
         for q in 0..self.nba.labels.len() {
             // All literals in the label must share one witness. Evaluate
             // all tuples in order so errors in partial predicates still surface.
             for x in 0..self.dom.len {
                 if self.state_lits_hold(&self.nba.labels[q], u, x)? {
                     let offset = if self.k == 1 { 0 } else { x };
-                    valid[q * self.k + offset] = true;
+                    valid.insert(q * self.k + offset);
                 }
             }
         }
         // Only the projected label mask is needed after leaving u.
         self.state_val_cache.clear();
-        self.valid_cache.insert(u, valid.clone());
+        let valid = Rc::new(valid);
+        self.valid_cache.insert(u, Rc::clone(&valid));
         Ok(valid)
     }
 
@@ -696,11 +732,9 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         let valid = self.valid_at(u0)?;
         let mut set = BeliefSet::empty(self.n);
         for &q in &self.nba.initial {
-            for x in 0..self.k {
-                let p = q as usize * self.k + x;
-                if valid[p] {
-                    set.insert(p);
-                }
+            let start = q as usize * self.k;
+            for p in valid.iter_ones_in(start..start + self.k) {
+                set.insert(p);
             }
         }
         Ok(set)
@@ -715,7 +749,7 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
     }
 
     /// Computes `(reach_plain, reach_acc)` from `p` via `0+` hidden-only steps at fixed `u`.
-    fn hidden_closure(&mut self, u: u32, p: usize) -> Result<(BeliefSet, BeliefSet), Error> {
+    fn hidden_closure(&mut self, u: u32, p: usize) -> Result<HiddenClosure, Error> {
         if let Some(cached) = self.hidden_cache.get(&(u, p)) {
             return Ok(cached.clone());
         }
@@ -734,13 +768,11 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         while let Some((cur, seen_acc)) = queue.pop_front() {
             let q = cur / self.k;
             let x = cur % self.k;
-            let next_qs = self.nba.next[q].clone();
-            for q2 in next_qs {
-                for x2 in 0..self.k {
-                    let p2 = q2 as usize * self.k + x2;
-                    if !valid_u[p2] {
-                        continue;
-                    }
+            let nba = self.nba;
+            for &q2 in &nba.next[q] {
+                let start = q2 as usize * self.k;
+                for p2 in valid_u.iter_ones_in(start..start + self.k) {
+                    let x2 = p2 - start;
                     let next_acc = seen_acc || self.nba.accepting[q2 as usize];
                     let already =
                         if next_acc { reach_acc.contains(p2) } else { reach_plain.contains(p2) };
@@ -759,8 +791,23 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
             }
         }
 
-        self.hidden_cache.insert((u, p), (reach_plain.clone(), reach_acc.clone()));
-        Ok((reach_plain, reach_acc))
+        // Finish the traversal first: a different starting tuple may expose a
+        // predicate error even if it eventually reaches the same controls.
+        // Try one representative in this label, without indexing all masks.
+        let start = p / self.k * self.k;
+        if start < p
+            && let Some(rep) = reach_plain.iter_ones_in(start..p).next()
+            && let Some(HiddenClosure::Masks { reachable, accepting }) =
+                self.hidden_cache.get(&(u, rep))
+            && *reachable == reach_plain
+            && *accepting == reach_acc
+        {
+            self.hidden_cache.insert((u, p), HiddenClosure::Shared(rep));
+            return Ok(HiddenClosure::Shared(rep));
+        }
+        let closure = HiddenClosure::Masks { reachable: reach_plain, accepting: reach_acc };
+        self.hidden_cache.insert((u, p), closure.clone());
+        Ok(closure)
     }
 
     /// Computes `(succ_all, succ_acc)` from `p` across step `u -> v` (`same_u` iff `u == v` stutter),
@@ -775,7 +822,12 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
         if let Some(cached) = self.post_cache.get(&(u, v, p)) {
             return Ok(cached.clone());
         }
-        let (reach_plain, reach_acc) = self.hidden_closure(u, p)?;
+        // For fixed (u, v) only the two closure masks affect the result.
+        // Shared points directly to Masks, so redirection takes one hop.
+        let (reach_plain, reach_acc) = match self.hidden_closure(u, p)? {
+            HiddenClosure::Masks { reachable, accepting } => (reachable, accepting),
+            HiddenClosure::Shared(rep) => return self.post_step_raw(u, v, same_u, rep),
+        };
         let valid_v = self.valid_at(v)?;
         let mut succ_all = BeliefSet::empty(self.n);
         let mut succ_acc = BeliefSet::empty(self.n);
@@ -784,13 +836,11 @@ impl<'p, 'v, 'a, 'c, 's> ProjAutomaton<'p, 'v, 'a, 'c, 's> {
             let qm = pm / self.k;
             let xm = pm % self.k;
             let m_acc = reach_acc.contains(pm);
-            let next_qs = self.nba.next[qm].clone();
-            for q2 in next_qs {
-                for x2 in 0..self.k {
-                    let p2 = q2 as usize * self.k + x2;
-                    if !valid_v[p2] {
-                        continue;
-                    }
+            let nba = self.nba;
+            for &q2 in &nba.next[qm] {
+                let start = q2 as usize * self.k;
+                for p2 in valid_v.iter_ones_in(start..start + self.k) {
+                    let x2 = p2 - start;
                     let edge_acc = m_acc || self.nba.accepting[q2 as usize];
                     if succ_acc.contains(p2) || (!edge_acc && succ_all.contains(p2)) {
                         continue;

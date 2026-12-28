@@ -316,6 +316,21 @@ impl ClosureParam {
     }
 }
 
+/// A predicate between the return type and the body. The span includes
+/// the contextual keyword so a failure can point to the whole clause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContractClause {
+    pub kind: ContractKind,
+    pub predicate: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContractKind {
+    Requires,
+    Ensures,
+}
+
 /// `fn f(self, x: T) -> R { .. }` or `action a(self, x: T) -> State { .. }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnItem {
@@ -327,6 +342,7 @@ pub struct FnItem {
     pub self_param: Option<SelfParam>,
     pub params: Vec<Param>,
     pub ret: TypeExpr,
+    pub contracts: Vec<ContractClause>,
     pub body: Block,
     pub span: Span,
 }

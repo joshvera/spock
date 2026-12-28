@@ -10,6 +10,8 @@
 //!   exact table with lazy L2-resident radix-partitioned scatter/insert.
 //! - **SLAB (`total_bits > 63`, arbitrary `W` words):** 3-kernel wait-free exact multi-word table.
 
+mod live;
+
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     io::Write,
@@ -297,12 +299,35 @@ struct CudaCtx {
     total_mem: usize,
 }
 
+// The driver is process-wide. Contexts must still be created, used and
+// destroyed on the checking thread. Do not cache a transient driver error.
+static INITIALIZED: OnceLock<&'static CudaApi> = OnceLock::new();
+
+fn driver() -> Result<&'static CudaApi, String> {
+    check_process()?;
+    if let Some(api) = INITIALIZED.get() {
+        return Ok(api);
+    }
+    let api = CudaApi::load()?;
+    // SAFETY: cuInit(0) initializes the driver and is safe to call repeatedly.
+    api.check(unsafe { (api.cuInit)(0) }, "cuInit")?;
+    Ok(INITIALIZED.get_or_init(|| api))
+}
+
+pub(crate) fn warm_up() {
+    if INITIALIZED.get().is_none() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new().name("spock-cuda-init".into()).spawn(|| {
+                let _ = driver();
+            });
+        });
+    }
+}
+
 impl CudaCtx {
     fn new() -> Result<Self, String> {
-        check_process()?;
-        let api = CudaApi::load()?;
-        // SAFETY: `cuInit(0)` initializes the CUDA driver; safe to call multiple times.
-        api.check(unsafe { (api.cuInit)(0) }, "cuInit")?;
+        let api = driver()?;
         let mut dev: CuDevice = 0;
         // SAFETY: `dev` is a valid out-pointer.
         api.check(unsafe { (api.cuDeviceGet)(&mut dev, 0) }, "cuDeviceGet")?;
@@ -707,7 +732,7 @@ const PTX_FOOTER: &str = "\n// spock-ptx-v3 ";
 
 fn prune_ptx_cache(dir: &Path, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<_> = entries
+    let candidates: Vec<_> = entries
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let name = entry.file_name();
@@ -715,6 +740,16 @@ fn prune_ptx_cache(dir: &Path, keep: usize) {
             if key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return None;
             }
+            Some(entry)
+        })
+        .collect();
+    // The common not-yet-full cache needs no per-file metadata or PTX I/O.
+    if candidates.len() <= keep {
+        return;
+    }
+    let mut files: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|entry| {
             let meta = entry.metadata().ok()?;
             if !meta.is_file() {
                 return None;
@@ -817,13 +852,16 @@ fn ptx_cache_binds_entries_to_keys_and_prunes_only_owned_files() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+type PtxImage = (String, Option<PathBuf>, bool);
+
 fn compile_cuda_to_ptx(
     src: &str,
     sm_major: i32,
     sm_minor: i32,
     deadline: Instant,
+    cache_dir: Option<PathBuf>,
     allow_cache: bool,
-) -> Result<(String, Option<std::path::PathBuf>, bool), String> {
+) -> Result<PtxImage, String> {
     if src.len() > crate::msl::MAX_SOURCE_BYTES {
         return Err(format!(
             "generated CUDA ({} bytes) exceeds GPU compile cap of {} bytes",
@@ -839,7 +877,7 @@ fn compile_cuda_to_ptx(
 
     // Content-addressed PTX cache on disk (atomic tmp+rename) so warm Linux CUDA runs skip
     // spawning `clang++` and hit NVIDIA's ComputeCache directly (~40-100x faster warm JIT!).
-    let cache_path = ptx_cache_dir().map(|dir| {
+    let cache_path = cache_dir.map(|dir| {
         let clang_meta = std::fs::metadata(clang)
             .ok()
             .map(|m| {
@@ -958,13 +996,26 @@ fn compile_and_load<'a>(
     src: &str,
     budget: &mut std::time::Duration,
 ) -> Result<(CudaMod<'a>, f64, f64, usize), String> {
+    load_or_compile(ctx, src, budget, None)
+}
+
+fn load_or_compile<'a>(
+    ctx: &'a CudaCtx,
+    src: &str,
+    budget: &mut std::time::Duration,
+    prepared: Option<PtxImage>,
+) -> Result<(CudaMod<'a>, f64, f64, usize), String> {
     if budget.is_zero() {
         return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
     }
     let start = Instant::now();
     let deadline = start + *budget;
-    let (ptx, cache_path, from_cache) =
-        compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline, true)?;
+    let (ptx, cache_path, from_cache) = match prepared {
+        Some(image) => image,
+        None => {
+            compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline, ptx_cache_dir(), true)?
+        }
+    };
     let mut clang_dur = start.elapsed();
     if Instant::now() >= deadline {
         return Err(format!(
@@ -981,8 +1032,14 @@ fn compile_and_load<'a>(
             if retry >= deadline {
                 return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
             }
-            let (fresh_ptx, _, _) =
-                compile_cuda_to_ptx(src, ctx.sm_major, ctx.sm_minor, deadline, false)?;
+            let (fresh_ptx, _, _) = compile_cuda_to_ptx(
+                src,
+                ctx.sm_major,
+                ctx.sm_minor,
+                deadline,
+                ptx_cache_dir(),
+                false,
+            )?;
             clang_dur += retry.elapsed();
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -1168,10 +1225,26 @@ pub fn run_cuda(
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
+    run_cuda_init(prog, &crate::Initial::Rows(init_packed.into()), init_generated, max_distinct)
+}
+
+pub(crate) fn run_cuda_init(
+    prog: &PackedProgram,
+    init_packed: &crate::Initial<'_>,
+    init_generated: u64,
+    max_distinct: Option<u64>,
+) -> Result<(PackedOutcome, GpuStats), String> {
     let ctx = CudaCtx::new()?;
     let t_compile = Instant::now();
     // Cumulative compile-only budget across tiers (never counts BFS wall time: P2-AQ).
     let mut compile_budget = std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
+    if prog.liveness.is_some() {
+        if max_distinct.is_some() {
+            return Err("max_distinct with liveness falls back to CPU".to_owned());
+        }
+        return live::run(&ctx, prog, init_packed, init_generated, &mut compile_budget);
+    }
+    let init_packed = init_packed.rows()?;
     let src = emit_cuda(prog)?;
     let (module, clang_ms, ptxas_ms, ptx_len) = compile_and_load(&ctx, &src, &mut compile_budget)?;
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;

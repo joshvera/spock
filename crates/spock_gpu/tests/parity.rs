@@ -25,6 +25,7 @@ fn outcome_tag(o: &Outcome) -> String {
     match o {
         Outcome::Ok => "Ok".to_owned(),
         Outcome::AssumptionViolated { name } => format!("Assumption({name})"),
+        Outcome::ContractViolated { name, .. } => format!("Contract({name})"),
         Outcome::InvariantViolated { name, .. } => format!("Invariant({name})"),
         Outcome::PropertyViolated { name, .. } => format!("Property({name})"),
         Outcome::TemporalViolated { name, .. } => format!("Temporal({name})"),
@@ -1389,6 +1390,7 @@ fn parity_p2ah_p2ak_raw() {
     let tag_cpu = |o: &Outcome| -> &'static str {
         match o {
             Outcome::Ok => "ok",
+            Outcome::ContractViolated { .. } => "contract",
             Outcome::InvariantViolated { .. } => "inv",
             Outcome::PropertyViolated { .. } => "prop",
             Outcome::Deadlock { .. } => "deadlock",
@@ -2495,8 +2497,8 @@ model spans { init = State::init; next = State::grow; invariants = [State::spans
     assert_parity("spans_small", &load_src(&src.replace("z: 70000", "z: 60000"), "spans"));
 }
 
-/// P1-V residual: `choose`, set and map comprehensions, and constant-argument recursion all
-/// re-lower their body per element or call; the unroll and visit budgets stop each quickly.
+/// P1-V residual: nested set loops hit the trip budget, and the unroll or
+/// visit budget stops constant-argument recursion.
 #[test]
 fn p1v_residual_relowering_is_bounded() {
     let src = r#"
@@ -2517,7 +2519,11 @@ model q13 { init = State::init; next = State::b; invariants = [State::q13]; dead
         let (elapsed, reason) = lower_only(src, m);
         let reason = reason.unwrap_or_else(|| panic!("p1v residual::{m}: lowered for the GPU"));
         assert!(
-            reason.contains("unrolling") || reason.contains("expression visits"),
+            if m == "q13" {
+                reason.contains("unrolling") || reason.contains("expression visits")
+            } else {
+                reason.contains("set loop trip product")
+            },
             "p1v residual::{m}: wrong reason: {reason}"
         );
         assert_gave_up_within(&format!("p1v residual::{m}"), elapsed, 30.0);
@@ -3097,16 +3103,18 @@ model m { init = State::init; next = State::next; }
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg_attr(target_os = "linux", ignore = "requires an NVIDIA GPU and CUDA-capable clang++")]
 #[test]
-fn metal_liveness_parity() {
-    fn assert_metal_live(label: &str, prog: &spock_ir::Program, expect_ok: bool) {
+fn native_liveness_parity() {
+    fn assert_native_live(label: &str, prog: &Program, expect_ok: bool) -> Report {
         let opts = Options { por: false, ..Options::default() };
         let cpu = cpu_check(prog, &opts);
-        let res = gpu_check(prog, &opts, Backend::Metal).expect("metal liveness check");
+        let res = gpu_check(prog, &opts, Backend::Auto).expect("native liveness check");
         let GpuCheckResult::Checked { report: gpu, replayed_on_cpu, .. } = res else {
-            panic!("{label}: expected Metal liveness to run on GPU, got Ineligible");
+            panic!("{label}: expected native liveness to run on GPU, got Ineligible");
         };
+        assert_eq!(gpu.unchecked, cpu.unchecked, "{label}: unchecked properties");
         assert_eq!(
             matches!(cpu.outcome, Outcome::Ok),
             expect_ok,
@@ -3116,7 +3124,7 @@ fn metal_liveness_parity() {
         assert_eq!(
             std::mem::discriminant(&gpu.outcome),
             std::mem::discriminant(&cpu.outcome),
-            "{label}: Metal vs CPU outcome mismatch: gpu={:?} cpu={:?}",
+            "{label}: GPU vs CPU outcome mismatch: gpu={:?} cpu={:?}",
             gpu.outcome,
             cpu.outcome
         );
@@ -3146,11 +3154,12 @@ fn metal_liveness_parity() {
                 "{label}: failing liveness model must replay on CPU for exact shortest lasso"
             );
         }
+        gpu
     }
 
     // 1. Passing weakly-fair liveness (real spec: token_ring).
     let tr = load_spec("token_ring.spock", Some("six"));
-    assert_metal_live("token_ring_six", &tr, true);
+    assert_native_live("token_ring_six", &tr, true);
 
     // 2. Passing multi-part LTL + weakly_fair (real spec: cf1s_folklore scaled to 2 procs for fast test).
     let cf1s_src = format!(
@@ -3161,7 +3170,7 @@ fn metal_liveness_parity() {
         )
         .unwrap()
     );
-    assert_metal_live("cf1s_two_procs", &load_src(&cf1s_src, "two_procs"), true);
+    assert_native_live("cf1s_two_procs", &load_src(&cf1s_src, "two_procs"), true);
 
     // 3. Failing liveness (unfair stutter violates eventually(x == 2)).
     let unfair_fail = r#"
@@ -3183,7 +3192,7 @@ model m {
     deadlock = false;
 }
 "#;
-    assert_metal_live("unfair_fail", &load_src(unfair_fail, "m"), false);
+    assert_native_live("unfair_fail", &load_src(unfair_fail, "m"), false);
 
     // 4. Same spec WITH weakly_fair(State::step) -> passes on GPU!
     let wf_pass = r#"
@@ -3206,7 +3215,7 @@ model m {
     deadlock = false;
 }
 "#;
-    assert_metal_live("wf_pass", &load_src(wf_pass, "m"), true);
+    assert_native_live("wf_pass", &load_src(wf_pass, "m"), true);
 
     // 5. Strong fairness (Emerson-Lei): `toggle` flips `ready` 0 <-> 1, `done` only enabled when
     //    `ready == 1`. Under WF(done), `toggle` can starve `done` (fails); under SF(done),
@@ -3236,8 +3245,8 @@ impl State {
     let sf_passes = format!(
         "{sf_base}\nmodel m {{ init = State::init; next = State::next; fairness = [weakly_fair(State::toggle), strongly_fair(State::finish)]; properties = [State::finishes]; deadlock = false; }}"
     );
-    assert_metal_live("sf_needed_wf_fails", &load_src(&sf_wf_fails, "m"), false);
-    assert_metal_live("sf_emerson_lei_passes", &load_src(&sf_passes, "m"), true);
+    assert_native_live("sf_needed_wf_fails", &load_src(&sf_wf_fails, "m"), false);
+    assert_native_live("sf_emerson_lei_passes", &load_src(&sf_passes, "m"), true);
 
     // 6. Safety invariant violated during liveness BFS (must detect at exact shortest depth).
     let live_inv_fail = r#"
@@ -3262,7 +3271,7 @@ model m {
     deadlock = false;
 }
 "#;
-    assert_metal_live("live_inv_fail", &load_src(live_inv_fail, "m"), false);
+    assert_native_live("live_inv_fail", &load_src(live_inv_fail, "m"), false);
 
     // 7. 0-edge stuttering-only spec (passes for always(eventually(x == 0)), fails for eventually(x == 1)).
     let zero_edge_ok = r#"
@@ -3285,8 +3294,79 @@ impl State {
 }
 model m { init = State::init; next = State::next; properties = [State::p]; deadlock = false; }
 "#;
-    assert_metal_live("zero_edge_ok", &load_src(zero_edge_ok, "m"), true);
-    assert_metal_live("zero_edge_fail", &load_src(zero_edge_fail, "m"), false);
+    assert_native_live("zero_edge_ok", &load_src(zero_edge_ok, "m"), true);
+    assert_native_live("zero_edge_fail", &load_src(zero_edge_fail, "m"), false);
+
+    // Init covers every state. The precheck can rule out a recurrent bad state
+    // in the first graph, but must admit both a fair two-cycle and an isolated
+    // bad state where Next is disabled. All three have the same property.
+    for (label, step, expected_ok) in [
+        ("transient", "Self { x: 1 }", true),
+        ("cycle", "Self { x: 1 - (self.x % 2) }", false),
+        ("disabled", "require self.x > 0; Self { x: 1 }", false),
+    ] {
+        let src = format!(
+            r#"
+            struct State {{ x: 0..4096 }}
+            impl State {{
+                action init() -> State {{ any x in 0..4096 {{ State {{ x }} }} }}
+                action next(self) -> State {{ {step} }}
+                fn good(self) -> Bool {{ self.x != 0 }}
+                fn stable() -> Temporal {{ eventually(always(State::good)) }}
+            }}
+            model m {{
+                init = State::init; next = State::next; properties = [State::stable];
+                fairness = [weakly_fair(State::next)]; deadlock = false;
+            }}
+        "#
+        );
+        assert_native_live(label, &load_src(&src, "m"), expected_ok);
+    }
+
+    // Four parents reach each new state. Replay duplicate claims across table
+    // growth with 74-bit states and check that all three words survive.
+    let wide = r#"
+struct State { phase: 0..4, v: 0..4096, p1: 0..1048576, p2: 0..1048576, p3: 0..1048576 }
+impl State {
+    action init() -> State {
+        any x in 0..4096 { State { phase: 0, v: x, p1: x, p2: x, p3: x } }
+    }
+    action next(self) -> State {
+        require self.phase < 3;
+        any k in 0..4 {
+            State {
+                phase: self.phase + 1,
+                v: (self.v + k) % 4096,
+                p1: (self.v + k) % 4096,
+                p2: (self.v + k) % 4096,
+                p3: (self.v + k) % 4096,
+            }
+        }
+    }
+    fn good(self) -> Bool {
+        self.phase == 3 && self.v == self.p1 && self.p1 == self.p2 && self.p2 == self.p3
+    }
+    fn finishes() -> Temporal { eventually(State::good) }
+}
+model fair {
+    init = State::init; next = State::next; properties = [State::finishes];
+    fairness = [weakly_fair(State::next)]; deadlock = false;
+}
+model unfair {
+    init = State::init; next = State::next; properties = [State::finishes]; deadlock = false;
+}
+"#;
+    for (model, expect_ok) in [("fair", true), ("unfair", false)] {
+        let report = assert_native_live(model, &load_src(wide, model), expect_ok);
+        assert_eq!((report.distinct, report.generated, report.depth), (16_384, 53_248, 4));
+        assert!(report.unchecked.is_empty());
+        if !expect_ok {
+            assert!(matches!(
+                report.outcome,
+                Outcome::TemporalViolated { ending: spock_engine::Ending::Stutters, .. }
+            ));
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -3638,4 +3718,227 @@ model m { init = State::init; next = State::next; invariants = [State::valid]; }
     assert!(reason.is_none(), "{reason:?}");
     eprintln!("constant tree lowered in {elapsed:?}");
     assert_parity("recursive constant calls", &load_src(src, "m"));
+}
+
+#[test]
+fn fairness_extracted_from_a_property_is_not_deferred() {
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { Self { x: 1 - self.x } }
+            fn progress() -> Temporal { eventually(fn(s: State) { s.x == 1 }) }
+            fn guarded() -> Temporal { weakly_fair(State::next) ==> State::progress() }
+        }
+        model declared {
+            init = State::init; next = State::next;
+            fairness = [weakly_fair(State::next)]; properties = [State::progress];
+        }
+        model extracted {
+            init = State::init; next = State::next;
+            properties = [State::guarded];
+        }
+    "#;
+    for (model, deferred) in [("declared", true), ("extracted", false)] {
+        let program = load_src(src, model);
+        spock_engine::seed_with(&program, &Options::default(), |seed| {
+            let spock_engine::RawSeedResult::Ready(raw) = seed else { panic!("no live plan") };
+            let packed = spock_gpu::lower::lower_with_total_maps_and_live(
+                raw.lowered_program(),
+                raw.consts(),
+                vec![false],
+                8,
+                3,
+                false,
+                raw.live_plan(),
+            )
+            .unwrap();
+            let live = packed.liveness.unwrap();
+            let [fair] = &live.parts[0].fair[..] else { panic!("expected one fairness clause") };
+            let mask = u32::from(deferred);
+            assert_eq!(live.deferred_states, mask << fair.enabled, "{model}");
+            assert_eq!(live.deferred_steps, mask << fair.taken, "{model}");
+        });
+    }
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg_attr(target_os = "linux", ignore = "requires an NVIDIA GPU and CUDA-capable clang++")]
+#[test]
+fn native_liveness_fairness_demand() {
+    // Match the CPU's candidate SCC coverage, including across parts and properties.
+    let src = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action next(self) -> State { any x in 0..=2 { Self { x } } }
+            action advance(self) -> State { Self { x: (self.x + 1) % 3 } }
+            action reverse(self) -> State { Self { x: (self.x + 2) % 3 } }
+            action partial(self) -> State {
+                require 1 / self.x == 1;
+                Self { x: 0 }
+            }
+            action reverse_or_partial(self) -> State { any { self.reverse(), self.partial() } }
+            action to_two(self) -> State {
+                require 1 / (2 - self.x) >= 0;
+                Self { x: 2 }
+            }
+        }
+        fn forward() -> Temporal {
+            always(eventually(fn(s: State, t: State) { t.x == (s.x + 1) % 3 }))
+        }
+        fn backward() -> Temporal {
+            always(eventually(fn(s: State, t: State) { t.x == (s.x + 2) % 3 }))
+        }
+        fn twice() -> Temporal { forward() && forward() }
+        fn both() -> Temporal { forward() && backward() }
+        fn seen_two() -> Temporal { always(eventually(fn(s: State) { s.x == 2 })) }
+        fn seen_zero() -> Temporal { always(eventually(fn(s: State) { s.x == 0 })) }
+        fn initial() -> Temporal { eventually(fn(s: State) { s.x == 0 }) }
+        fn extracted() -> Temporal { weakly_fair(State::to_two) ==> seen_two() }
+        model early {
+            init = State::init;
+            next = State::next;
+            fairness = [strongly_fair(State::advance), weakly_fair(State::reverse_or_partial)];
+            properties = [twice];
+        }
+        model late_edge { ..early; properties = [forward, backward]; }
+        model late_part { ..early; properties = [both]; }
+        model forward_only { ..late_edge; fairness = [strongly_fair(State::advance)]; }
+        model states { ..early; fairness = [weakly_fair(State::to_two)]; properties = [seen_two]; }
+        model strong { ..states; fairness = [strongly_fair(State::to_two)]; }
+        model late_state { ..states; properties = [seen_two, seen_zero]; }
+        model none { ..states; properties = [initial]; }
+        model formula { ..states; fairness = []; properties = [extracted]; }
+    "#;
+    let opts = Options { workers: 1, por: false, ..Options::default() };
+    let run = |model: &str| {
+        let prog = load_src(src, model);
+        let cpu = cpu_check(&prog, &opts);
+        let GpuCheckResult::Checked { report, replayed_on_cpu, .. } =
+            gpu_check(&prog, &opts, Backend::Auto).expect("native liveness")
+        else {
+            panic!("{model}: expected a native GPU check");
+        };
+        assert_eq!(report.outcome, cpu.outcome, "{model}");
+        assert_eq!(report.unchecked, cpu.unchecked, "{model}");
+        assert_eq!(
+            (report.distinct, report.generated, report.depth),
+            (cpu.distinct, cpu.generated, cpu.depth),
+            "{model}"
+        );
+        assert_eq!(replayed_on_cpu, !matches!(cpu.outcome, Outcome::Ok), "{model}");
+
+        // A false-positive GPU lasso also causes replay, which can mask a missed fault.
+        // Check the raw classification in addition to the public report.
+        use spock_gpu::{
+            eval::PackedOutcome, lower::lower_with_total_maps_and_live, run_native_gpu,
+        };
+        if !matches!(cpu.outcome, Outcome::Ok) {
+            let (mut packed, init, generated) = spock_engine::seed_with(&prog, &opts, |seed| {
+                let spock_engine::RawSeedResult::Ready(raw) = seed else {
+                    panic!("{model}: missing live seed");
+                };
+                let packed = lower_with_total_maps_and_live(
+                    raw.lowered_program(),
+                    raw.consts(),
+                    vec![false],
+                    6,
+                    3,
+                    false,
+                    raw.live_plan(),
+                )
+                .expect("lower live model");
+                let init: Vec<_> = (0..raw.len())
+                    .map(|i| packed.layout.pack_state_raw(&raw, i, &[false]).unwrap())
+                    .collect();
+                (packed, init, raw.init_generated())
+            });
+            // With 32 predicates bit 31 is a real value. Set it eagerly:
+            // treating it as "ready" would skip the demanded partial labels.
+            if matches!(model, "late_state" | "late_edge") {
+                let live = packed.liveness.as_mut().unwrap();
+                live.state_preds.resize(32, spock_gpu::lower::PExpr::Bool(true));
+                live.step_preds.resize(32, spock_gpu::lower::PExpr::Bool(true));
+            }
+            let (outcome, _) = run_native_gpu(&packed, &init, generated, None).unwrap();
+            match cpu.outcome {
+                Outcome::Error { .. } => assert_eq!(outcome, PackedOutcome::EvalError, "{model}"),
+                Outcome::TemporalViolated { .. } => assert!(
+                    matches!(outcome, PackedOutcome::LivenessViolation { .. }),
+                    "{model}: {outcome:?}"
+                ),
+                _ => panic!("{model}: unexpected outcome {:?}", cpu.outcome),
+            }
+        }
+
+        report
+    };
+
+    // !seen_two omits 2. !forward visits all states but only reverse edges and
+    // stutters, so reverse_or_partial never needs its second arm from state 0.
+    for model in ["none", "states", "strong", "early"] {
+        assert_eq!(run(model).outcome, Outcome::Ok, "{model}");
+    }
+    // New states and new edges between already-seen states must both be checked.
+    // Fairness in the formula itself is evaluated with the formula.
+    for (model, unchecked, context) in [
+        ("late_state", "seen_zero", "the fairness"),
+        ("late_edge", "backward", "the fairness"),
+        ("late_part", "both", "the fairness"),
+        ("formula", "extracted", "extracted"),
+    ] {
+        let report = run(model);
+        assert_eq!(report.unchecked, [unchecked], "{model}");
+        let Outcome::Error { message, .. } = report.outcome else {
+            panic!("{model}: expected the demanded fairness fault");
+        };
+        assert_eq!(message, format!("evaluating {context}: division by zero"), "{model}");
+    }
+    assert!(matches!(
+        run("forward_only").outcome,
+        Outcome::TemporalViolated { name, .. } if name == "backward"
+    ));
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "musl"))))]
+#[cfg_attr(target_os = "linux", ignore = "requires an NVIDIA GPU and CUDA-capable clang++")]
+#[test]
+fn native_liveness_recurrence_respects_fairness_demand() {
+    // All states are initial. The only accepting stutter for !stable is
+    // at zero, where the non-stuttering action is required for fairness.
+    let src = r#"
+        struct State { x: 0..4096 }
+        impl State {
+            action init() -> State { any x in 0..4096 { State { x } } }
+            action next(self) -> State { require self.x < 4095; Self { x: self.x + 1 } }
+            action partial(self) -> State {
+                require 1 / (BAD - self.x) != 0;
+                self.next()
+            }
+            fn good(self) -> Bool { self.x != 0 }
+            fn stable() -> Temporal { eventually(always(State::good)) }
+        }
+        model m {
+            init = State::init; next = State::next; deadlock = false;
+            fairness = [weakly_fair(State::partial)]; properties = [State::stable];
+        }
+    "#;
+    let opts = Options { workers: 1, por: false, ..Options::default() };
+    for bad in ["1", "0"] {
+        let p = load_src(&src.replace("BAD", bad), "m");
+        let cpu = cpu_check(&p, &opts);
+        if bad == "1" {
+            assert_eq!(cpu.outcome, Outcome::Ok);
+        } else {
+            assert!(matches!(cpu.outcome, Outcome::Error { .. }));
+        }
+        let GpuCheckResult::Checked { report, replayed_on_cpu, .. } =
+            gpu_check(&p, &opts, Backend::Auto).unwrap()
+        else {
+            panic!("expected native liveness")
+        };
+        assert_eq!(report.outcome, cpu.outcome);
+        assert_eq!(replayed_on_cpu, bad == "0");
+    }
 }

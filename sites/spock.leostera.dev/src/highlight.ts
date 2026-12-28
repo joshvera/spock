@@ -90,7 +90,7 @@ function readNumber(src: string, start: number, allowSuffix: boolean): number {
 
 const SPOCK_KEYWORDS = new Set([
   'use', 'const', 'type', 'enum', 'struct', 'actor', 'trait', 'impl', 'fn', 'action',
-  'spec', 'test', 'model', 'let', 'require', 'invariant', 'any', 'all', 'exists',
+  'spec', 'test', 'model', 'let', 'require', 'requires', 'ensures', 'invariant', 'any', 'all', 'exists',
   'choose', 'random', 'as', 'in', 'if', 'else', 'match', 'receive', 'send', 'send_all',
   'for', 'self', 'Self', 'true', 'false', 'via', 'where', 'extends', 'expect',
 ]);

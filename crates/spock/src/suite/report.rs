@@ -291,7 +291,8 @@ fn actual_json(case: &Case, run: &CaseRun, presentation: Presentation) -> String
             match answer {
                 Answer::Checked { report, warnings, .. } => {
                     let location = match &report.outcome {
-                        spock_engine::Outcome::Error { span: Some(span), .. } => {
+                        spock_engine::Outcome::ContractViolated { span: Some(span), .. }
+                        | spock_engine::Outcome::Error { span: Some(span), .. } => {
                             crate::span_location(&sources, *span)
                         }
                         _ => None,
@@ -308,7 +309,10 @@ fn actual_json(case: &Case, run: &CaseRun, presentation: Presentation) -> String
                 }
                 Answer::Symbolic { report, .. } => {
                     let location = match &report.outcome {
-                        spock_smt::SymbolicOutcome::Error { span: Some(span), .. } => {
+                        spock_smt::SymbolicOutcome::ContractViolated {
+                            span: Some(span), ..
+                        }
+                        | spock_smt::SymbolicOutcome::Error { span: Some(span), .. } => {
                             crate::span_location(&sources, *span)
                         }
                         _ => None,

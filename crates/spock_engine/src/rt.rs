@@ -39,6 +39,7 @@ pub struct Error {
     pub message: String,
     pub span: Option<Span>,
     pub kind: ErrorKind,
+    pub(crate) contract: Option<Box<ContractFault>>,
 }
 
 /// What an error says about the spec: that a value it asked for doesn't exist, that it asked
@@ -73,10 +74,17 @@ impl ErrorKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContractFault {
+    pub name: String,
+    pub post: bool,
+    pub values: Vec<(Word, spock_ir::Ty)>,
+}
+
 impl Error {
     /// An [`ErrorKind::Internal`] error.
     pub fn new(message: impl Into<String>) -> Error {
-        Error { message: message.into(), span: None, kind: ErrorKind::Internal }
+        Error { message: message.into(), span: None, kind: ErrorKind::Internal, contract: None }
     }
 
     pub fn undefined(message: impl Into<String>) -> Error {

@@ -1,0 +1,81 @@
+{
+  "two_phase_9": {
+    "protocol": "TwoPhase (9 RMs)",
+    "distinct": 10340352,
+    "generated": 123558402,
+    "base": "two_phase",
+    "model": "model nine_rms { type RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9}; init = State::init; next = State::next; invariants = [State::consistent]; }",
+    "tla": "TwoPhase",
+    "directory": "transaction_commit",
+    "dependencies": [
+      "TCommit"
+    ],
+    "config": "INIT TPInit\nNEXT TPNext\nINVARIANT TPConsistent\nCONSTANTS\n  RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9}\n",
+    "quint": "TwoPhaseCommit/two_phase_commit.qnt",
+    "main": "two_phase_9",
+    "args": [
+      "--invariant",
+      "consistency"
+    ],
+    "invariant": "TPConsistent == \\A rm1, rm2 \\in RM : ~(rmState[rm1] = \"aborted\" /\\ rmState[rm2] = \"committed\")"
+  },
+  "tcommit_14": {
+    "protocol": "TCommit (14 RMs)",
+    "distinct": 4799352,
+    "generated": 67076255,
+    "base": "tcommit",
+    "model": "model fourteen_rms { type RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14}; init = State::init; next = State::next; invariants = [State::consistent]; deadlock = false; }",
+    "tla": "TCommit",
+    "directory": "transaction_commit",
+    "dependencies": [],
+    "config": "INIT TCInit\nNEXT TCNext\nINVARIANT TCConsistent\nCHECK_DEADLOCK FALSE\nCONSTANTS\n  RM = {r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14}\n",
+    "quint": null,
+    "main": "tcommit_14",
+    "args": [
+      "--invariant",
+      "consistent"
+    ]
+  },
+  "readers_writers_4": {
+    "protocol": "ReadersWriters (4 actors)",
+    "distinct": 2192020,
+    "generated": 7069237,
+    "base": "readers_writers",
+    "model": "model four { const NUM_ACTORS = 4; init = State::init; next = State::next; invariants = [State::safety]; deadlock = false; }",
+    "tla": "MC",
+    "directory": "ReadersWriters",
+    "dependencies": [
+      "ReadersWriters"
+    ],
+    "config": "SPECIFICATION Spec\nINVARIANT Safety\nCHECK_DEADLOCK FALSE\nCONSTANTS\n  NumActors = 4\n",
+    "quint": "ReadersWriters/ReadersWriters.qnt",
+    "main": "ReadersWriters_4",
+    "args": [
+      "--init",
+      "Init",
+      "--step",
+      "Next",
+      "--invariant",
+      "Safety"
+    ]
+  },
+  "ewd426_7": {
+    "protocol": "EWD426 TokenRing (7 nodes)",
+    "distinct": 823543,
+    "generated": 5176556,
+    "base": "token_ring",
+    "model": "model seven { const N = 7; const M = 7; init = State::init; next = State::next; assumptions = [n_assumption, m_assumption, nm_assumption]; fairness = [weakly_fair(State::next)]; properties = [State::stab]; deadlock = false; }",
+    "tla": "TokenRing",
+    "directory": "ewd426",
+    "dependencies": [],
+    "config": "SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTIES Stab\nCHECK_DEADLOCK FALSE\nCONSTANTS\n  N = 7\n  M = 7\n",
+    "quint": "ewd426/ewd426.qnt",
+    "main": "ewd426_7",
+    "args": [
+      "--invariant",
+      "typeOK",
+      "--temporal",
+      "stab"
+    ]
+  }
+}

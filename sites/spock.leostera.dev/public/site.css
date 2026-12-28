@@ -330,6 +330,7 @@ code, pre { font-family: var(--font-mono); font-variant-ligatures: none; }
   margin-bottom: 16px;
 }
 .hero-chart-head h2 {
+  text-wrap: balance;
   font-family: var(--font-display);
   font-size: 18px;
   font-weight: 800;
@@ -475,7 +476,7 @@ code, pre { font-family: var(--font-mono); font-variant-ligatures: none; }
   border-top: 1px solid var(--hair-strong);
   background: color-mix(in srgb, var(--surface-tint) 50%, var(--surface));
 }
-.hero-chart-meta { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-3); }
+.hero-chart-meta { text-wrap: pretty; font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-3); }
 .hero-repro-link {
   flex: none;
   font-size: 12px;
@@ -2340,7 +2341,21 @@ body:not(.play) > main {
   .works-with-inner { flex-direction: column; align-items: flex-start; gap: 10px; }
   .works-with-viewport { width: 100%; }
   .hero-bar-row, .hero-axis-row { grid-template-columns: 94px minmax(0, 1fr) 82px; gap: 8px; }
+  .hero-chart-tab { padding-inline: 2px; font-size: clamp(11px, 3.3vw, 13px); }
+  .hero-chart-body { padding-inline: 14px; }
+  .hero-chart-controls { position: relative; }
+  .hero-warp-pill { position: absolute; top: calc(100% + 4px); right: 0; }
   .hero-chart-foot { flex-direction: column; align-items: flex-start; gap: 8px; }
+  .hero-chart-meta { font-size: 11px; }
+}
+
+@media (max-width: 374px) {
+  .hero-bar-row, .hero-axis-row { grid-template-columns: 84px minmax(0, 1fr) 74px; gap: 5px; }
+  .hero-bar-label strong, .hero-bar-val { font-size: 11px; }
+  .hero-chart-head h2 { font-size: 16px; }
+  .hero-chart-tab { font-size: 10.5px; }
+  .hero-chart-meta { font-size: 10.5px; }
+  .bench-axis-ticks { font-size: 10px; }
 }
 
 /* ── AlloyKit-style Unified Benchmark Matrix (/benchmarks) ──────────────── */

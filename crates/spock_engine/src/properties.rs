@@ -23,8 +23,8 @@
 
 use std::borrow::Cow;
 
+use rustc_hash::FxHashMap;
 use serde::Serialize;
-
 use spock_ir::{
     Action, ActionId, BinOp, BranchOp, Builtin, Domain, Expr, ExprKind, Fairness, FnId, Function,
     Local, LocalId, Model, PathStep, Pattern, Program, Property, Span, Step, Temporal, Ty, Type,
@@ -301,6 +301,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
     let mut initial = Vec::new();
     let mut unchecked = Vec::new();
     let mut live = Live::default();
+    let mut named = FxHashMap::default();
     let mut temporal_ext = temporal_ext::Properties::default();
     let mut probability = Vec::new();
     for property in properties {
@@ -345,6 +346,7 @@ pub(crate) fn lower(program: &Program) -> Result<Lowered<'_>, Error> {
                         program: &mut lowered,
                         property,
                         fns: &mut live.fns,
+                        named: &mut named,
                         atoms: Vec::new(),
                     };
                     let mut formula = t.formula(formula);
@@ -389,6 +391,8 @@ struct Template<'a> {
     program: &'a mut Program,
     property: &'a Property,
     fns: &'a mut Vec<(FnId, usize, usize)>,
+    /// State and step calls without binder arguments, across all liveness parts.
+    named: &'a mut FxHashMap<(FnId, bool), FnId>,
     /// The predicates made so far, each of the part it was made of: the same part twice is
     /// the same atom, which the liveness check evaluates once and sees as one.
     atoms: Vec<(&'a Temporal, FnId)>,
@@ -399,6 +403,22 @@ impl<'a> Template<'a> {
         let level = level(formula);
         if level != Level::Temporal {
             let step = level == Level::Step;
+            // With no locals or arguments, two calls to the same predicate
+            // have exactly the same inputs. Share the wrapper so the planner
+            // uses a single column and keeps the first error in property order.
+            let named = match formula {
+                Temporal::State(f, args) | Temporal::Step(f, args)
+                    if args.is_empty() && self.property.locals.is_empty() =>
+                {
+                    Some((*f, step))
+                }
+                _ => None,
+            };
+            if let Some(key) = named
+                && let Some(&f) = self.named.get(&key)
+            {
+                return Formula::Atom { f, step };
+            }
             if let Some((_, f)) = self.atoms.iter().find(|(made, _)| *made == formula) {
                 return Formula::Atom { f: *f, step };
             }
@@ -406,7 +426,11 @@ impl<'a> Template<'a> {
             let f = function(self.program, self.property, &[], formula, states);
             self.program.fns[f.index()].params += self.property.locals.len() as u32;
             self.fns.push((f, states as usize, self.property.locals.len()));
-            self.atoms.push((formula, f));
+            if let Some(key) = named {
+                self.named.insert(key, f);
+            } else {
+                self.atoms.push((formula, f));
+            }
             return Formula::Atom { f, step };
         }
         let mut boxed = |formula: &'a Temporal| Box::new(self.formula(formula));

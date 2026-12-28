@@ -14,7 +14,6 @@ use crate::{
 
 const SLOTS: usize = 16;
 const ENTRIES: usize = 2048;
-const MAX_PREDICATES: usize = 16;
 type Inputs = [u16; SLOTS];
 
 #[derive(Default)]
@@ -88,7 +87,7 @@ pub(in crate::search::block) struct Checks<'c, 's> {
 impl<'c, 's> Checks<'c, 's> {
     pub(in crate::search::block) fn new(c: &'c Compiled, budget: &Budget) -> Result<Self> {
         let mut memo = Vec::new();
-        if c.invariants.len() <= MAX_PREDICATES {
+        if c.invariants.len() <= crate::compile::MAX_MEMO_PREDICATES {
             memo = space(budget, c.invariants.len())?;
             for invariant in &c.invariants {
                 memo.push(Projection::new(c, invariant.reads, budget)?);

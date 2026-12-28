@@ -838,3 +838,24 @@ fn caller(x: Int) -> Int {
     assert_eq!(show("forall_var + 1"), "(+ forall_var 1)");
     assert_eq!(show("exists_var(1, 2)"), "(call exists_var 1 2)");
 }
+
+#[test]
+fn contract_clause_spans_and_positions() {
+    use spock_syntax::ast::{ContractKind, Item};
+    let source = "fn size(x: Int) -> Int requires x >= 1 ensures result >= x { x }";
+    let file = spock_syntax::parse(source).unwrap();
+    let Item::Fn(f) = &file.items[0] else { panic!() };
+    let [pre, post] = f.contracts.as_slice() else { panic!() };
+    assert_eq!(pre.kind, ContractKind::Requires);
+    assert_eq!(post.kind, ContractKind::Ensures);
+    assert_eq!(&source[pre.span.lo as usize..pre.span.hi as usize], "requires x >= 1");
+    assert_eq!(&source[post.span.lo as usize..post.span.hi as usize], "ensures result >= x");
+    for invalid in [
+        "fn f() -> Int requires { 1 }",
+        "fn f() -> Int ensures true; { 1 }",
+        "fn f() -> Int { requires true; 1 }",
+        "trait T { fn f() -> Int ensures true; }",
+    ] {
+        assert!(spock_syntax::parse(invalid).is_err(), "{invalid}");
+    }
+}

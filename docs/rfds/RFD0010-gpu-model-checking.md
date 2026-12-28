@@ -97,10 +97,67 @@ CPU runner nor the GPU kernels store parent pointers. When the GPU reports an in
 step-property violation, or deadlock at depth `D`, the host replays a bounded CPU search (or
 invokes `spock_engine`) up to depth `D` to reconstruct Spock's exact shortest counterexample diff.
 
+### Recorded graphs and temporal checks on Metal and CUDA
+
+Both devices can record the exact graph during BFS. Edges carry step predicate bits.
+After recording, the device evaluates state predicates and checks each negated property
+on the product of the graph and its generalized Büchi automaton. Stutters are implicit.
+The two backends share the automaton layout, product transitions, acceptance and fairness
+rules. The CPU reconstructs a trace for a reported violation.
+
+The planner marks predicates used in a property before simplifying the formula or
+extracting fairness clauses. Both devices evaluate those predicates during recording
+and state labeling. A predicate used only by model fairness waits until the component
+check knows which states and transitions can matter. This keeps a partial predicate
+outside the relevant components from causing an unnecessary CPU replay.
+
+For each component, first collect its acceptance sets, size and stutter loops. Evaluate
+enabledness on the concrete states of accepting cyclic components. Evaluate taken
+actions on real edges only when an allowed automaton transition joins vertices of the
+same such component. A real internal edge already proves a cycle because the recorder
+omits self-loops. Strong fairness pruning reuses the enabledness bits. A later part
+can demand a new edge between two already checked states.
+
+This keeps the packed state buffer alive during the product search. When a label word
+uses fewer than 32 bits, bit 31 marks the complete fairness result across parts and
+pruning rounds. A full word keeps all 32 predicates and permits recomputation. One
+thread owns each concrete state or compacted edge in the corresponding pass. Deferred
+faults take precedence over a lasso in the same round and follow the usual width retry
+and CPU replay rules.
+
+For a large graph where every reachable state is initial, a bounded scan can sometimes
+prove that a fair accepting cycle is impossible before allocating the product. Starting
+with all states, each pass marks destinations of paths one edge longer. Every state
+visited infinitely often along an infinite sequence of real edges has incoming paths
+of every finite length. If only finitely many real edges occur, the final state must
+disable every fairness action for its stuttering suffix to be fair. Include both groups
+of states, then take the union of acceptance sets allowed by their state labels.
+Ignoring step conditions and automaton reachability here can only enlarge that union.
+
+In this scan, only a short incoming path to a state that contributes an acceptance set
+requires a speculative enabledness check. A fault here makes the scan inconclusive.
+The component check determines whether the predicate is actually required.
+
+If an acceptance set is missing, no fair accepting run exists. Otherwise Spock runs
+the full SCC check on the original graph. The 64-pass limit affects the cost and
+the number of inconclusive scans. It never bounds the behaviors that Spock checks.
+
+The Linux hardware tests require an NVIDIA GPU and NVPTX-capable `clang++`.
+
+```sh
+cargo gc test -p spock_gpu --lib cuda_rt::live::scc -- --include-ignored --test-threads=1
+cargo gc test -p spock_gpu --test parity native_liveness -- --ignored --test-threads=1
+```
+
+On macOS the parity test runs by default. Both devices must match the CPU verdict,
+including failing properties, fair stutters and duplicate successors in multiword states.
+
 ### 4. Eligibility and Graceful Fallback
 
-GPU acceleration targets safety checking (`invariants`, `step_properties`, `deadlock`, `terminal`,
-`constraints`, `step_constraints`). Models with temporal `properties`/`fairness`, `symmetry`,
+GPU acceleration covers safety checking (`invariants`, `step_properties`, `deadlock`, `terminal`,
+`constraints`, `step_constraints`) and eligible LTL properties with fairness. The packed
+temporal plan allows up to 32 state predicates and 32 step predicates. Each part supports
+up to 32 automaton states, 32 acceptance sets and 32 fairness obligations. Models with `symmetry`,
 `view`, unbounded `Seq`, variable-domain nested maps, or non-constant recursive functions report
 their exact reason for ineligibility, and `spock check --gpu` then falls back to the Cranelift CPU
 engine, saying why on stderr. A program that uses `Nat` (RFD0018) is ineligible, even in
@@ -214,6 +271,53 @@ Compiler & codegen highlights:
   outlining for large models (`tcp.spock`), and a fail-closed 8 MiB / 20 s compile cap that falls
   back cleanly to `spock_engine`.
 
+### Dispatch and flat storage, 2026-12-28
+
+A model with an explicit `--gpu` request still goes through eligibility checks.
+When GPU use comes from project configuration, the CLI keeps models of at
+most 256 Boolean and literal-range state valuations on the CPU. Unknown
+bounds take the normal path. This decision happens before seeding and never
+starts a second search. Device discovery overlaps seeding on Metal. CUDA
+driver initialization overlaps seeding too, with a private context created
+on the calling thread for each check.
+
+Range binders use scalar loops. Set choices and comprehensions iterate the
+occupied bits of each word, preserving order across word boundaries.
+Small literal sets of plain `Int` use exact ordering and deduplication.
+Unsupported sizes and exhausted lowering budgets take the CPU path.
+Metal shares an outlined action body only if successive emitted bodies
+differ by the consecutive choice index. Each choice still generates its
+own successor and can report its own error.
+
+The flat Metal slab batches duplicate-heavy levels into smaller chunks.
+Only a completed BFS level is a safe checkpoint. When storage changes,
+the partitioned table imports that entire prefix of exact states, queues
+only its final frontier, and carries the depth and generated count forward.
+Work on a partially committed level is discarded. A state limit takes
+effect after the full level so later chunks can still expose a violation.
+
+[Eight alternating warm pairs plus one warmup](data/0010-flat-metal.json)
+on an Apple M1 Ultra under desktop load gave these medians for
+`redteam/gpu/regress/slab_flat/dup_wide.spock`. All 18 executions reached
+278,528 distinct states, generated 13,635,584 states and finished at depth 8.
+The executable was `gpucheck` with `--model m --backends metal --workers 1`.
+The baseline predates action sharing and slab promotion. Both binaries
+include device warmup. The compile timer in the baseline includes the
+discarded flat search, so only the end-to-end process times are comparable.
+
+| Measurement | Baseline | After both changes |
+| --- | ---: | ---: |
+| Process wall time | 161.5 ms | 113.5 ms |
+| Final table slots | 16,777,216 | 2,097,152 |
+| Outlined actions | 192 | 3 |
+| Metal source bytes | 239,100 | 23,387 |
+
+The promotion regression crosses the flat limit during the second expansion,
+then generates only duplicates of depth-one states. It verifies 4,259,840
+distinct and 6,356,992 generated states at depth 3 and repeats the run with
+a 2,200,000-state limit. The same build reproduced the six-word PaxosCommit
+counts below on Metal. The M4 Pro times in the paper remain historical.
+
 ### Verified Exact-State Benchmarks (Apple M4 Pro Metal & NVIDIA RTX 2080 Ti CUDA)
 
 On the same 12-core Apple M4 Pro (16 GPU cores, 48 GiB Unified Memory) against
@@ -229,6 +333,38 @@ plus Linux NVIDIA GeForce RTX 2080 Ti (68 SMs, 11 GiB GDDR6, `sm_75`, 616 GB/s):
 | `lamport_mutex` (`N = 4, C = 5`) | `SLAB` (12w) | 561,679,480 | 1,824 s | 19.175 s (def) / 13.506 s (`2^31`) | 13.172 s BFS (42.6M/s) | OOM (>11 GiB VRAM) |
 
 The `spock_gpu` M4 Pro times are best of several runs on an idle machine; the `warpspec` times come from separate sessions on the same M4 Pro, not alternating runs. An independent re-measurement of EWD998 under desktop load 4–6.5 gave `spock_gpu` 1.85–2.84 s BFS, which spans `warpspec`'s 1.873 s, so this table claims no speed-up over `warpspec` until both are re-measured back to back. The RTX 2080 Ti CUDA column is a separate discrete 616 GB/s GDDR6 host. *TLC's `EWD998.cfg` checks temporal properties `Liveness` and `TDSpec`; GPU runs check safety only (`skip_liveness = true`). CUDA cold wall-clock clears `~/.cache/spock/cuda-ptx` while `~/.nv/ComputeCache` retains driver SASS.
+
+### Paired CUDA checks of EWD998, 2026-12-28
+
+The [seven alternating pairs](data/0010-ewd998-cuda.json) use the same
+three-node safety model, constraints and invariants on an RTX 2080 Ti.
+Spock ran `gpucheck specs/ewd998.spock --model small --backends cuda --workers 1`.
+A local rebuild of WarpSpec v0.3.2 (`a05f149`) ran `check` with
+`EWD998_N3_safety.cfg`, `--gpu --threads 1 --json`. Both returned success,
+1,520,618 distinct states and depth 59 on every run.
+
+The first pair started with separate empty caches. Each later pair reused
+those caches in fresh processes, alternating which program ran first.
+The GPU reported 0% utilization twice before each pair. An earlier run
+overlapped the workspace GPU tests and was excluded. The host still carried
+other CPU work. Wall time includes startup, parsing, driver setup and exit.
+Spock reports `bfs_ms` and WarpSpec reports `runner.seconds`. Their timer
+boundaries and state representations differ, so these runs establish no
+general speed advantage.
+
+| Tool | First process | Six warm processes, median (range) | Internal timer, warm median |
+| --- | ---: | ---: | ---: |
+| Spock | 2140.08 ms | 408.39 ms (386.96–530.03) | 15.60 ms |
+| WarpSpec | 2040.95 ms | 551.80 ms (505.13–614.80) | 9.15 ms |
+
+The generated counts reveal a difference in how overlapping guards are
+counted. Spock's `initiate_probe` fires once if any of three conditions
+holds. Of the eligible states, 426,892 satisfy two conditions and 151,746
+satisfy all three. Counting each true alternative separately adds
+426,892 + 2 × 151,746 = 730,384 firings. A control run split only this
+guard into three action branches. It raised Spock's generated count from
+10,507,635 to WarpSpec's 11,238,019 while preserving the verdict, distinct
+count and depth. The data file includes the control diff and result.
 
 ### PaxosCommit follow-up, 2026-12-27
 
@@ -251,7 +387,8 @@ compiling its Metal pipeline for the supplied PaxosCommit configuration.
 Its configuration checks `PCTypeOK`, while the Spock port checks consistency.
 An attempt to match the consistency predicate was stopped after two minutes
 without a result. These runs establish the counts and device-specific timings.
-An alternating comparison still needs matching checks and an idle host.
+A comparison of the historical M4 Pro PaxosCommit timings still needs
+matching predicates and an idle M4 Pro.
 
 Corpus coverage: **100 / 184 (54.3%)** safety-eligible on Metal (0 parity failures; **41 / 41** `corpus_census` + 18-group strict adversarial regression verified with 0 mismatches on CUDA);
 **52 / 184** models run directly on GPU under default `spock check --gpu` on Metal (59 counting 7 init-decided models; temporal models fall back

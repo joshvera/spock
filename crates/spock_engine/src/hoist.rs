@@ -316,7 +316,8 @@ impl<'p> Hoist<'p> {
                         (Some(lo), Some(hi)) => hi > lo && hi.abs_diff(lo) > MAX_ELEMENTS as u64,
                         _ => true,
                     },
-                    Builtin::Subsets
+                    Builtin::Contract { .. }
+                    | Builtin::Subsets
                     | Builtin::Maps
                     | Builtin::Head
                     | Builtin::Tail

@@ -14,7 +14,7 @@ No `postinstall` scripts, no `trustedDependencies`, no platform subpackages, and
 
 ## Usage
 
-This guide describes **0.20.0**. Keep the npm package, native CLI and specs at the same
+This guide describes **0.21.0**. Keep the npm package, native CLI and specs at the same
 release. See the [migration guide](../../docs/migration.md) when upgrading from 0.13.0.
 
 Run every model recursively under the project's `./spec` directory, in parallel and cached.
@@ -109,3 +109,7 @@ For each replay, start a fresh implementation, capture its initial state, dispat
 - Linux x64 (`linux-x64`, static musl)
 - Linux arm64 (`linux-arm64`, static musl)
 - Windows x64 (`win32-x64`)
+
+For NVIDIA CUDA on Linux, use a [glibc build](https://github.com/leostera/spock#nvidia-gpus-on-linux)
+and invoke it directly with `--gpu`. The npm wrapper always runs the bundled
+binary, which uses the CPU on Linux.

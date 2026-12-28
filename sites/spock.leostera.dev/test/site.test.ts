@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { OUT, render } from '../scripts/examples.ts';
 import { EXAMPLES } from '../src/try/examples.ts';
+import { fastestRun, featuredGroup, heroTabs, verifiedTime } from '../../../bench/featured/results.ts';
+import { heroBenchChart } from '../src/results.ts';
 import { handle } from '../src/worker.ts';
 import { paint } from '../src/sessions.ts';
 
@@ -64,6 +66,8 @@ describe('spock.leostera.dev worker', () => {
     // Agents install or upgrade to the latest release, never keep whatever is installed.
     expect(txt).toContain('releases/latest');
     expect(txt).toContain('install.sh | sh');
+    expect(txt).toContain('install.sh | SPOCK_CUDA=1 sh');
+    expect(txt).toContain('checked on CUDA GPU');
     expect(txt).toContain('spock-cli@latest');
     expect(txt).not.toMatch(/\(v0\.\d+\)/);
   });
@@ -205,7 +209,7 @@ describe('spock.leostera.dev worker', () => {
     expect(idx?.headers.get('content-security-policy')).toContain("default-src 'none'");
     const idxHtml = await idx!.text();
     expect(idxHtml).toContain('<h1 id="changelog-title">Changelog</h1>');
-    for (const slug of ['v0.20', 'v0.19', 'v0.18', 'v0.17', 'v0.16', 'v0.15', 'v0.14', 'v0.13']) {
+    for (const slug of ['v0.21', 'v0.20', 'v0.19', 'v0.18', 'v0.17', 'v0.16', 'v0.15', 'v0.14', 'v0.13']) {
       expect(idxHtml).toContain(`id="${slug}"`);
       expect(idxHtml).toContain(`href="/changelog/${slug}"`);
       const postRes = handle(new Request(`https://spock.leostera.dev/changelog/${slug}`));
@@ -217,6 +221,13 @@ describe('spock.leostera.dev worker', () => {
       expect(handle(new Request(`https://spock.leostera.dev/changelog/${slug}/`))?.status).toBe(301);
       expect(handle(new Request(`https://spock.leostera.dev/changelog/${slug}.0`))?.status).toBe(301);
     }
+
+    const v21Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.21'))!.text();
+    expect(v21Html).toContain('<h1 id="post-title">Who broke the contract?</h1>');
+    expect(v21Html).toContain('https://spock.leostera.dev/og/v0.21.png');
+    expect(v21Html).toContain('compare/v0.20.0...v0.21.0');
+    expect(v21Html).toContain('debit(2, 1)');
+    expect(v21Html).not.toContain('\u0000SLOT');
 
     const v20Html = await handle(new Request('https://spock.leostera.dev/changelog/v0.20'))!.text();
     expect(v20Html).toContain('<h1 id="post-title">What if both sides break their promises?</h1>');
@@ -453,10 +464,10 @@ describe('spock.leostera.dev worker', () => {
     const repo = 'https://github.com/leostera/spock';
     const html = await handle(new Request(`${origin}/features`))!.text();
     const guide = await handle(new Request(`${origin}/install.md`))!.text();
-    expect(html).toContain('Spock 0.20.0 CLI');
-    expect(guide).toContain('## Examples from Spock 0.20.0');
-    expect(html).toContain(`href="${repo}/tree/v0.20.0/examples"`);
-    expect(guide).toContain(`${repo}/tree/v0.20.0/examples`);
+    expect(html).toContain('Spock 0.21.0 CLI');
+    expect(guide).toContain('## Examples from Spock 0.21.0');
+    expect(html).toContain(`href="${repo}/tree/v0.21.0/examples"`);
+    expect(guide).toContain(`${repo}/tree/v0.21.0/examples`);
 
     for (const [file, chapter] of [
       ['recovery_routes.spock', 'paths-and-deadlines'],
@@ -465,7 +476,7 @@ describe('spock.leostera.dev worker', () => {
       ['retry_delivery.spock', 'chance-and-schedulers'],
       ['sequence_window.spock', 'machine-arithmetic'],
     ] as const) {
-      const source = `${repo}/blob/v0.20.0/examples/${file}`;
+      const source = `${repo}/blob/v0.21.0/examples/${file}`;
       expect(html).toContain(`href="${source}"`);
       expect(guide).toContain(source);
       expect(readFileSync(resolve(import.meta.dir, '../../../examples', file), 'utf8').trim()).not.toBe('');
@@ -484,7 +495,7 @@ describe('spock.leostera.dev worker', () => {
   });
 
   test('all pages share consistent shell, prose column width, strict CSP, and defined CSS tokens', async () => {
-    const pages = ['/', '/learn', '/features', '/research', '/benchmarks', '/benchmarks/arena-158-auto', '/compare', '/changelog', '/changelog/v0.20', '/changelog/v0.19', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16'];
+    const pages = ['/', '/learn', '/features', '/research', '/benchmarks', '/benchmarks/arena-158-auto', '/compare', '/changelog', '/changelog/v0.21', '/changelog/v0.20', '/changelog/v0.19', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16'];
     for (const path of pages) {
       const res = handle(new Request(`https://spock.leostera.dev${path}`));
       expect(res?.status).toBe(200);
@@ -492,11 +503,11 @@ describe('spock.leostera.dev worker', () => {
       const html = await res!.text();
       expect(html).toContain('media="(prefers-color-scheme: dark)"');
       expect(html).toContain('href="/fonts/bricolage.woff2"');
-      expect(html).toContain('href="/changelog/v0.20"');
+      expect(html).toContain('href="/changelog/v0.21"');
       expect(html).toContain('href="/changelog"');
       expect(html).not.toMatch(/ style=/);
     }
-    for (const prosePath of ['/research', '/changelog', '/changelog/v0.20', '/changelog/v0.19', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16']) {
+    for (const prosePath of ['/research', '/changelog', '/changelog/v0.21', '/changelog/v0.20', '/changelog/v0.19', '/changelog/v0.18', '/changelog/v0.17', '/changelog/v0.16']) {
       const html = await handle(new Request(`https://spock.leostera.dev${prosePath}`))!.text();
       expect(html).toContain('class="container col-prose"');
     }
@@ -527,6 +538,7 @@ describe('spock.leostera.dev worker', () => {
       ['/compare/tla', ['<span class="k">VARIABLES</span>', '<span class="b">\\in</span>', '<span class="k">action</span>', '<span class="t">RMState</span>']],
       ['/compare/quint', ['<span class="k">action</span>', '<span class="t">Set</span>', '<span class="f">tmCommit</span>']],
       ['/compare/lemmascript', ['<span class="b">//@</span>', '<span class="k">requires</span>', '<span class="k">function</span>', '<span class="k">invariant</span>']],
+      ['/changelog/v0.21', ['<span class="k">where</span>', '<span class="k">requires</span>', '<span class="k">ensures</span>']],
       ['/changelog/v0.20', ['<span class="f">guarantees</span>', '<span class="f">after</span>', '<span class="b">always</span>', '<span class="k">via</span>']],
       ['/changelog/v0.19', ['<span class="k">actor</span>', '<span class="k">receive</span>', '<span class="k">send_all</span>']],
       ['/changelog/v0.17', ['<span class="k">struct</span>', '<span class="g">#', '<span class="t">Rational</span>']],
@@ -540,6 +552,85 @@ describe('spock.leostera.dev worker', () => {
         expect(html).toContain(needle);
       }
     }
+  });
+
+  test('the homepage and checker table show one best time per tool and model', async () => {
+    const html = await handle(new Request('https://spock.leostera.dev/'))!.text();
+    const details = await handle(new Request('https://spock.leostera.dev/benchmarks'))!.text();
+    expect(html).toContain('Best time per tool');
+    expect(details).toContain('Apple M1 Ultra');
+    expect(details).toContain('<th>sTLA+</th>');
+    expect(details).toContain('v0.21-checkers.json');
+    expect(heroTabs).toHaveLength(4);
+    for (const [index, tab] of heroTabs.entries()) {
+      const row = featuredGroup.rows[index]!;
+      const panel = html.split(`id="hchart-${tab.id}"`)[1]!.split('hero-axis-row')[0]!;
+      const drawer = details.split(`data-detail-for="${row.slug}"`)[1]!.split('</tr>')[0]!;
+      expect(drawer).toContain(row.reproduceCmd);
+      expect(drawer).toContain('Threadripper 2990WX');
+      expect(drawer).toContain('Apple M1 Ultra');
+      expect(panel).not.toMatch(/CPU|GPU|Metal|CUDA/);
+      expect(new Set(tab.bars.map((bar) => bar.checker)).size).toBe(7);
+      expect(tab.bars).toHaveLength(7);
+      expect(panel).toContain('sTLA+');
+      expect(panel).not.toMatch(/NaN|Infinity|null/);
+      const times = tab.bars.flatMap((bar) => bar.secs === undefined ? [] : [bar.secs]);
+      expect(times.every((t) => Number.isFinite(t) && t > 0)).toBe(true);
+      expect(times).toEqual([...times].sort((a, b) => a - b));
+      expect([...panel.matchAll(/data-secs="([^"]+)"/g)].map((m) => Number(m[1]))).toEqual(times);
+      expect(row.telemetry.bars.map((bar) => bar.secs)).toEqual(times);
+      expect(row.stla?.kind).toBe('ok');
+      expect(row.spock.kind).toBe('ok');
+    }
+  });
+
+  test('only complete samples with matching generated and distinct counts can win', () => {
+    const counts = { generated: 200, distinct: 90 };
+    const time = (seconds: number[]) => verifiedTime({ ...counts, seconds }, counts);
+    expect(time([3, 1, 2])).toEqual({ kind: 'ok', secs: 1 });
+    expect(time([15])).toEqual({ kind: 'ok', secs: 15 });
+    for (const samples of [[], [1], [0, 1, 2], [1, 2], [2, 1, NaN], [Infinity]]) {
+      expect(time(samples).kind).toBe('err');
+    }
+    for (const wrong of [{ distinct: 91 }, { generated: 201 }]) {
+      expect(verifiedTime({ ...counts, ...wrong, seconds: [20] }, counts).kind).toBe('err');
+    }
+    expect(verifiedTime({ status: 'timeout' }, counts).kind).toBe('err');
+  });
+
+  test('choose the fastest valid launch across configurations regardless of their order', () => {
+    const counts = { generated: 200, distinct: 90 };
+    const first = { ...counts, seconds: [0.8, 0.9, 0.7] };
+    const second = { ...counts, seconds: [1.2, 0.6, 1.1] };
+    const mismatch = { ...first, distinct: 91, seconds: [0.1, 0.2, 0.3] };
+    const timeout = { status: 'timeout' };
+    const best = { kind: 'ok', secs: 0.6 } as const;
+    expect(fastestRun([first, second], counts)).toEqual({ cell: best, index: 1 });
+    expect(fastestRun([second, first], counts)).toEqual({ cell: best, index: 0 });
+    expect(fastestRun([timeout, mismatch, second, undefined], counts)).toEqual({ cell: best, index: 2 });
+    expect(fastestRun([timeout, undefined], counts).cell).toEqual({ kind: 'err', label: '>120 s' });
+    expect(fastestRun([undefined], counts).cell.kind).toBe('na');
+  });
+
+  test('a missing result never enters the benchmark scale, ranking or replay', () => {
+    const tab = { id: 'tokenring', label: 'Ring', title: 'Token Ring', states: '823,543 states' };
+    // Earlier matrix snapshots serialized Number('error') as null.
+    const untimed = [
+      { checker: 'Quint', kind: 'other' as const, status: 'error' },
+      ...[null, 'error', 0, -1, NaN, Infinity].map((secs) => ({ checker: 'invalid', kind: 'other' as const, secs: secs as number })),
+    ];
+    const html = heroBenchChart([{ ...tab, bars: [
+      { checker: 'other', kind: 'other', secs: 0.25 },
+      { checker: 'spock', kind: 'spock', secs: 0.5 },
+      ...untimed,
+    ] }]);
+    expect(html.match(/data-secs="[^"]*"/g)).toEqual(['data-secs="0.25"', 'data-secs="0.5"']);
+    expect(html).toContain('>error</span>');
+    expect(html).not.toMatch(/NaN|Infinity|null/);
+    expect(html.match(/data-bar-badge/g)).toHaveLength(1);
+    const empty = heroBenchChart([{ ...tab, bars: untimed }]);
+    expect(empty).toContain('data-bench-replay disabled');
+    expect(empty).not.toMatch(/data-bench-row|NaN|Infinity|null/);
   });
 
   test('landing hero benchmark replay runs 1:1 for 4s then time-warps remaining work into 2s', async () => {

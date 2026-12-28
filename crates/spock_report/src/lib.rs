@@ -153,6 +153,20 @@ pub fn check(sources: &Sources, report: &Report) -> String {
             sources.error(format!("invariant {name} is violated"), sources.function(name))
                 + &behavior("a shortest behavior to a state that violates it", trace)
         }
+        Outcome::ContractViolated { name, post, span, args, result, trace } => {
+            let clause = if *post { "ensures" } else { "requires" };
+            let values =
+                args.iter().map(|value| value.show(program)).collect::<Vec<_>>().join(", ");
+            let mut message = format!("{clause} clause failed in {name}({values})");
+            if let Some(value) = result {
+                message += &format!(" returning {}", value.show(program));
+            }
+            let mut out = sources.error(message, *span);
+            if !trace.is_empty() {
+                out += &behavior("a behavior reaching the failing call", trace);
+            }
+            out
+        }
         Outcome::PropertyViolated { name, trace } => {
             sources.error(format!("step property {name} is violated"), sources.function(name))
                 + &behavior("a shortest behavior whose last step violates it", trace)

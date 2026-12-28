@@ -9,6 +9,6 @@
     "bench:v18": "bun bench/run-v18.ts",
     "bughunt:sync": "bun bughunt/build-catalog.ts",
     "release": "bun scripts/release.ts",
-    "test:release": "bun test ./scripts/release/ ./.github/scripts/ ./npm/spock-cli/test/"
+    "test:release": "bun test ./scripts/release/ ./.github/scripts/ ./npm/spock-cli/test/ ./sites/spock.leostera.dev/test/install.test.ts"
   }
 }

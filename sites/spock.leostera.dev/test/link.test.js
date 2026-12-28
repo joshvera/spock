@@ -3,6 +3,8 @@
 import { describe, expect, test } from 'bun:test';
 
 import { MAX_LINES, MAX_PACKED, MAX_SPEC, pack, unpack } from '../public/try/link.js';
+import { V0_21 } from '../src/changelog/posts/v0.21.ts';
+import { changelogPost } from '../src/changelog/render.ts';
 import { EXAMPLES } from '../src/try/examples.ts';
 
 const base64url = (bytes) =>
@@ -14,6 +16,16 @@ const deflate = async (bytes) =>
   );
 
 describe('a spec in a link', () => {
+  test('the v0.21 playground link opens the exact payment example shown in the post', async () => {
+    const html = changelogPost(V0_21);
+    const hash = html.match(/href="\/try#([^"]+)"/)?.[1];
+    const params = new URLSearchParams(hash?.replaceAll('&amp;', '&'));
+    const listing = V0_21.sections.flatMap((section) => section.blocks)
+      .find((block) => block.kind === 'code' && block.lang === 'spock');
+    expect(params.get('file')).toBe('account.spock');
+    expect(await unpack(params.get('spec'))).toBe(listing.code);
+  });
+
   test('comes back as it went in', async () => {
     for (const { source } of EXAMPLES) {
       const packed = await pack(source);

@@ -58,6 +58,7 @@ impl Gen<'_> {
             self_param: Some(SelfParam { mode: SelfMode::Move, span: sp() }),
             params: vec![],
             ret: self.ty(1),
+            contracts: vec![],
             body,
             span: sp(),
         };

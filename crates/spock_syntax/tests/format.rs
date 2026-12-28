@@ -407,3 +407,24 @@ fn trailing_line_comments_do_not_break_the_preceding_type() {
         assert_eq!(plain.lines().count() > 1, width > 100);
     }
 }
+
+#[test]
+fn contracts_indent_each_predicate_and_preserve_contextual_names() {
+    let src = "fn requires(result:Int,ensures:Bool)->Bool requires ensures requires result>0 ensures result{ensures} impl S{action inc(self)->S requires(self.n>=0)ensures result.n==self.n+1{Self{n:self.n+1}}}";
+    let out = stable(src);
+    assert!(
+        out.contains(
+            "-> Bool\n    requires ensures\n    requires result > 0\n    ensures result\n{"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "-> S\n        requires (self.n >= 0)\n        ensures result.n == self.n + 1\n    {"
+        ),
+        "{out}"
+    );
+    stable(
+        "fn f(a:Seq<Int>)->Bool requires all i in a {i>0} // required\n ensures !result || a.len()>0 {true}",
+    );
+}

@@ -1,0 +1,525 @@
+{
+  "metadata": {
+    "start": "2026-12-28T15:52:58.025+00:00",
+    "gpu": "NVIDIA GeForce RTX 2080 Ti, 595.99.02, 11264 MiB",
+    "gpu_baseline": {
+      "utilization.gpu": "0",
+      "utilization.memory": "7",
+      "memory.used": "588",
+      "pstate": "P8",
+      "clocks.current.sm": "300",
+      "temperature.gpu": "32",
+      "power.draw": "29.52",
+      "at": "2026-12-28T15:52:58.111+00:00",
+      "load_1_5_15": [
+        13.0498046875,
+        13.9541015625,
+        12.099609375
+      ],
+      "host_available_MiB": 8148
+    },
+    "gpu_baseline_compute_contexts": 4,
+    "logical_cpus": 64,
+    "cpu": "AMD Ryzen Threadripper 2990WX 32-Core Processor",
+    "os": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "clang": "Homebrew clang version 23.1.6",
+    "build": "nice -n 12 cargo gc --dry-run build --release --locked -p warpspec -j2",
+    "warpspec": "a05f1491237def232bd3580661fb7dfcc30146f5",
+    "warpspec_build_profile": {
+      "lto": "off",
+      "codegen-units": 32,
+      "debug": 0,
+      "incremental": false
+    },
+    "spock": "Release gpucheck with the range, integer-set and action-domain changes through fee7d11b. Binary and model digests below.",
+    "sha256": {
+      "./gpucheck": "4497d7736a4bad1ccaf9f29ccdf94568903c39f3fe1a3f2033bb4ed1160c7857",
+      "./target/release/warpspec": "be8cacf856491df9c23a5eb116693cbb36d047614cff2a9acae62f9439eb3dee",
+      "warpspec/specs/ewd998/EWD998.tla": "8c8510241ee4ba261aa43a7e1815da859ce6ac9c816bb9780c79f8c6733d983e",
+      "warpspec/specs/ewd998/EWD998_N3_safety.cfg": "696c0ce2fc55ca722d4152e5e574dae0b06f4c46f1846c96d8018218db6bd233",
+      "warpspec/specs/ewd998/AsyncTerminationDetection.tla": "2330b05aed17a7aa966daeabbb22b1df2c25398a812e2dd41f7b7e3928601b15",
+      "specs/ewd998.spock": "edc537c9655c5a0024549991645bc80cad742d069972be0065b972c8013cff33",
+      "specs/async_termination_detection.spock": "28887638bb4ce5e1d1f60e578e40bc9d49363d8a375d762f064be3be20e3e8f2"
+    },
+    "argv": {
+      "spock": [
+        "./gpucheck",
+        "specs/ewd998.spock",
+        "--model",
+        "small",
+        "--backends",
+        "cuda",
+        "--workers",
+        "1"
+      ],
+      "warpspec": [
+        "./target/release/warpspec",
+        "check",
+        "warpspec/specs/ewd998/EWD998.tla",
+        "warpspec/specs/ewd998/EWD998_N3_safety.cfg",
+        "--gpu",
+        "--threads",
+        "1",
+        "--json",
+        "--cache-dir",
+        "idle/cache-warpspec"
+      ]
+    },
+    "timing": "Wall time measured around each fresh subprocess, including startup through exit. Each tool began with independent empty application and CUDA caches and reused its own caches for six more runs. Launch order alternated with no pause within a pair.",
+    "gating": "The shared GPU lock was held after the workspace GPU tests completed. Every pair required two consecutive 0% GPU utilization samples at least 650 ms apart, less than 850 MiB resident, no additional compute contexts and at least 3500 MiB available host memory. The CPU was shared.",
+    "end": "2026-12-28T15:53:25.695+00:00",
+    "sha256_unchanged": true
+  },
+  "gate": {
+    "workspace_gpu_tests_done": "2026-12-28T15:52:49.592693+00:00"
+  },
+  "summary": {
+    "spock": {
+      "counts": [
+        1520618,
+        10507635,
+        59
+      ],
+      "first_process_wall_ms": 2140.076764,
+      "first_inner_ms": 45.1,
+      "warm_process_wall_ms": {
+        "median": 408.393,
+        "min": 386.9622,
+        "max": 530.0331,
+        "samples": [
+          386.962245,
+          387.582639,
+          530.033125,
+          414.673003,
+          413.099279,
+          403.686674
+        ]
+      },
+      "warm_inner_ms": {
+        "median": 15.6,
+        "min": 15.3,
+        "max": 17.5,
+        "samples": [
+          15.4,
+          15.3,
+          15.8,
+          17.1,
+          17.5,
+          15.4
+        ]
+      }
+    },
+    "warpspec": {
+      "counts": [
+        1520618,
+        11238019,
+        59,
+        9631005
+      ],
+      "first_process_wall_ms": 2040.948909,
+      "first_inner_ms": 10.176635999999998,
+      "warm_process_wall_ms": {
+        "median": 551.8045,
+        "min": 505.1293,
+        "max": 614.8006,
+        "samples": [
+          565.927374,
+          505.129344,
+          560.617266,
+          542.99173,
+          614.800592,
+          523.883066
+        ]
+      },
+      "warm_inner_ms": {
+        "median": 9.1495,
+        "min": 9.1221,
+        "max": 9.5203,
+        "samples": [
+          9.122125,
+          9.165347,
+          9.136382,
+          9.143695000000001,
+          9.155297,
+          9.520283
+        ]
+      }
+    },
+    "notes": "Counts [distinct, generated_all, depth] with generated_in_model as fourth number for WarpSpec. Inner times are tool-specific Spock bfs_ms and WarpSpec runner.seconds * 1000.",
+    "loadavg_1m": [
+      13.0498046875,
+      18.388671875,
+      18.388671875,
+      18.197265625,
+      18.02099609375,
+      18.01904296875,
+      18.01904296875
+    ],
+    "host_available_MiB": [
+      12337,
+      10979,
+      9176,
+      9819,
+      9992,
+      9020,
+      11910
+    ],
+    "gpu_percent_busy_before": [
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ]
+    ],
+    "gpu_before_MiB": [
+      588,
+      588,
+      588,
+      588,
+      588,
+      588,
+      588
+    ],
+    "gpu_pstate_before": [
+      "P8",
+      "P5",
+      "P8",
+      "P8",
+      "P8",
+      "P8",
+      "P8"
+    ],
+    "gpu_max_contexts_after": 4,
+    "oracle": {
+      "initial": 192,
+      "distinct": 1520618,
+      "depth": 59,
+      "generated": 10507635,
+      "in_model": 8900621,
+      "pos0_true_guards_histogram": [
+        110,
+        232918,
+        426892,
+        151746
+      ],
+      "extra_if_guard_paths_counted": 730384,
+      "all_guard_paths": 11238019,
+      "all_guard_paths_in_model": 9631005
+    }
+  },
+  "disjunct_control": {
+    "argv": [
+      "./gpucheck",
+      "specs/guard_paths.spock",
+      "--model",
+      "small",
+      "--backends",
+      "cuda",
+      "--workers",
+      "1"
+    ],
+    "report": {
+      "file": "specs/guard_paths.spock",
+      "model": "small",
+      "backend": "cuda",
+      "outcome": "ok",
+      "distinct": 1520618,
+      "generated": 11238019,
+      "depth": 59,
+      "int_bits": 6,
+      "seq_cap": 3,
+      "words": 2,
+      "total_bits": 39,
+      "actions": 17,
+      "tries": "",
+      "seed_ms": 31.7,
+      "lower_ms": 0.8,
+      "ms": 1895.0,
+      "compile_ms": 1529.9,
+      "bfs_ms": 16.0,
+      "expand_ms": 3.8,
+      "claim_ms": 1.8,
+      "rehash_ms": 1.7,
+      "levels": 59,
+      "rehashes": 7,
+      "table_cap": 8388608
+    },
+    "gpu_before": [
+      {
+        "utilization.gpu": "0",
+        "utilization.memory": "0",
+        "memory.used": "588",
+        "pstate": "P8",
+        "clocks.current.sm": "420",
+        "temperature.gpu": "33",
+        "power.draw": "29.89",
+        "at": "2026-12-28T15:53:27.222+00:00",
+        "load_1_5_15": [
+          17.77685546875,
+          15.11376953125,
+          12.55078125
+        ],
+        "host_available_MiB": 11803
+      },
+      {
+        "utilization.gpu": "0",
+        "utilization.memory": "6",
+        "memory.used": "588",
+        "pstate": "P8",
+        "clocks.current.sm": "420",
+        "temperature.gpu": "32",
+        "power.draw": "29.71",
+        "at": "2026-12-28T15:53:27.953+00:00",
+        "load_1_5_15": [
+          17.77685546875,
+          15.11376953125,
+          12.55078125
+        ],
+        "host_available_MiB": 11733
+      }
+    ],
+    "diff": [
+      "--- specs/ewd998.spock",
+      "+++ specs/guard_paths.spock",
+      "@@ -59,13 +59,16 @@",
+      "     // The previous round was inconclusive: the initiator starts a new one.",
+      "     action initiate_probe(self) -> State {",
+      "         require self.token.pos == 0;",
+      "-        require self.token.color == Black",
+      "-            || self.color[0] == Black",
+      "-            || self.counter[0] + self.token.q > 0;",
+      "-        Self {",
+      "-            ..self,",
+      "-            token: Token { pos: N - 1, q: 0, color: White },",
+      "-            color: self.color.update(0, White),",
+      "+        // Audit only. Count each true disjunct as a separate way of firing.",
+      "+        any branch in 0..=2 {",
+      "+            require (branch == 0 && self.token.color == Black)",
+      "+                || (branch == 1 && self.color[0] == Black)",
+      "+                || (branch == 2 && self.counter[0] + self.token.q > 0);",
+      "+            Self {",
+      "+                ..self,",
+      "+                token: Token { pos: N - 1, q: 0, color: White },",
+      "+                color: self.color.update(0, White),",
+      "+            }",
+      "         }",
+      "     }",
+      " "
+    ]
+  },
+  "runs": [
+    {
+      "pair": 0,
+      "phase": "first",
+      "tool": "spock",
+      "start": "2026-12-28T15:53:00.007+00:00",
+      "process_wall_ms": 2140.076764,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated": 10507635,
+      "bfs_ms": 45.1
+    },
+    {
+      "pair": 0,
+      "phase": "first",
+      "tool": "warpspec",
+      "start": "2026-12-28T15:53:02.147+00:00",
+      "process_wall_ms": 2040.948909,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated_all": 11238019,
+      "generated_in_model": 9631005,
+      "seconds": 0.010176636
+    },
+    {
+      "pair": 1,
+      "phase": "warm",
+      "tool": "warpspec",
+      "start": "2026-12-28T15:53:06.773+00:00",
+      "process_wall_ms": 565.927374,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated_all": 11238019,
+      "generated_in_model": 9631005,
+      "seconds": 0.009122125
+    },
+    {
+      "pair": 1,
+      "phase": "warm",
+      "tool": "spock",
+      "start": "2026-12-28T15:53:07.339+00:00",
+      "process_wall_ms": 386.962245,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated": 10507635,
+      "bfs_ms": 15.4
+    },
+    {
+      "pair": 2,
+      "phase": "warm",
+      "tool": "spock",
+      "start": "2026-12-28T15:53:10.255+00:00",
+      "process_wall_ms": 387.582639,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated": 10507635,
+      "bfs_ms": 15.3
+    },
+    {
+      "pair": 2,
+      "phase": "warm",
+      "tool": "warpspec",
+      "start": "2026-12-28T15:53:10.643+00:00",
+      "process_wall_ms": 505.129344,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated_all": 11238019,
+      "generated_in_model": 9631005,
+      "seconds": 0.009165347
+    },
+    {
+      "pair": 3,
+      "phase": "warm",
+      "tool": "warpspec",
+      "start": "2026-12-28T15:53:14.190+00:00",
+      "process_wall_ms": 560.617266,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated_all": 11238019,
+      "generated_in_model": 9631005,
+      "seconds": 0.009136382
+    },
+    {
+      "pair": 3,
+      "phase": "warm",
+      "tool": "spock",
+      "start": "2026-12-28T15:53:14.751+00:00",
+      "process_wall_ms": 530.033125,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated": 10507635,
+      "bfs_ms": 15.8
+    },
+    {
+      "pair": 4,
+      "phase": "warm",
+      "tool": "spock",
+      "start": "2026-12-28T15:53:17.821+00:00",
+      "process_wall_ms": 414.673003,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated": 10507635,
+      "bfs_ms": 17.1
+    },
+    {
+      "pair": 4,
+      "phase": "warm",
+      "tool": "warpspec",
+      "start": "2026-12-28T15:53:18.236+00:00",
+      "process_wall_ms": 542.99173,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated_all": 11238019,
+      "generated_in_model": 9631005,
+      "seconds": 0.009143695
+    },
+    {
+      "pair": 5,
+      "phase": "warm",
+      "tool": "warpspec",
+      "start": "2026-12-28T15:53:21.147+00:00",
+      "process_wall_ms": 614.800592,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated_all": 11238019,
+      "generated_in_model": 9631005,
+      "seconds": 0.009155297
+    },
+    {
+      "pair": 5,
+      "phase": "warm",
+      "tool": "spock",
+      "start": "2026-12-28T15:53:21.762+00:00",
+      "process_wall_ms": 413.099279,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated": 10507635,
+      "bfs_ms": 17.5
+    },
+    {
+      "pair": 6,
+      "phase": "warm",
+      "tool": "spock",
+      "start": "2026-12-28T15:53:24.604+00:00",
+      "process_wall_ms": 403.686674,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated": 10507635,
+      "bfs_ms": 15.4
+    },
+    {
+      "pair": 6,
+      "phase": "warm",
+      "tool": "warpspec",
+      "start": "2026-12-28T15:53:25.008+00:00",
+      "process_wall_ms": 523.883066,
+      "exit_code": 0,
+      "outcome": "ok",
+      "distinct": 1520618,
+      "depth": 59,
+      "generated_all": 11238019,
+      "generated_in_model": 9631005,
+      "seconds": 0.009520283
+    }
+  ]
+}
