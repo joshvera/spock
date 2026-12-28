@@ -76,3 +76,18 @@ fn enabled_does_not_read_an_outer_successor() {
         );
     }
 }
+
+#[test]
+fn enabled_quantifiers_share_the_same_successor() {
+    run(r"\A i \in {1, 2} : x' = i", Some(1));
+    run(r"\A i \in {1, 2} : x' \in {1, 2}", Some(2));
+    run(r"(\A i \in {} : x' = i) /\ x' = 1", Some(2));
+}
+
+#[test]
+fn enabled_selects_only_the_demanded_function_body() {
+    run(r"[i \in {0,1} |-> x' = 1 \div i][1]", Some(2));
+    run(r"[i \in {1} |-> x' = i][2]", None);
+    run(r"[i \in {1}, j \in {2} |-> x' = i /\ y' = j][1,2]", Some(2));
+    run(r"[<<i, j>> \in {<<1,2>>} |-> x' = i /\ y' = j][<<1,2>>]", Some(2));
+}

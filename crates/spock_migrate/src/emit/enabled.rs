@@ -80,6 +80,83 @@ impl Search<'_, '_> {
                 let test = self.visit(todo, &inner, depth)?;
                 return Ok(format!("(exists {bindings} {{ {test} }})"));
             }
+            // Each conjunct of a bounded universal acts on the same successor.
+            // Instantiate literal domains in order. Nonliteral domains with no
+            // fresh assignments remain ordinary quantified state predicates.
+            ExprKind::Quant { kind: QuantKind::Forall, bounds, body }
+                if let [bound] = bounds.as_slice()
+                    && let [BoundPat::Ident(name)] = bound.pats.as_slice()
+                    && let ExprKind::SetLit(values) = &bound.domain.kind
+                    && values.len() <= 64
+                    && values.iter().all(|v| {
+                        matches!(v.kind, ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_))
+                    })
+                    && self.emitter.is_step_pred_expr(body) =>
+            {
+                let parts = values
+                    .iter()
+                    .map(|v| subst_expr(body, &HashMap::from([(name.clone(), v.clone())])))
+                    .collect();
+                let conjunction = Expr::new(ExprKind::ConjList(parts), expr.span);
+                return self.visit_with(todo, &conjunction, scope, depth);
+            }
+            // Applying an action-valued function evaluates only the selected
+            // body. An invalid index must raise an error instead of disabling
+            // this branch or evaluating an arbitrary body.
+            ExprKind::FuncApply { base, args }
+                if let ExprKind::FuncLit { bounds, body } = &base.kind
+                    && self.emitter.is_step_pred_expr(body) =>
+            {
+                let arity: usize = bounds.iter().map(|b| b.pats.len()).sum();
+                let args = match args.as_slice() {
+                    [arg]
+                        if arity > 1
+                            && let ExprKind::TupleLit(items) = &arg.kind =>
+                    {
+                        items.as_slice()
+                    }
+                    args => args,
+                };
+                if arity != args.len() {
+                    return Err("wrong arity in action-valued function application".into());
+                }
+                let mut guards = Vec::new();
+                let mut bindings = HashMap::new();
+                let params = bounds.iter().flat_map(|b| b.pats.iter().map(|p| (p, &b.domain)));
+                for ((pat, domain), arg) in params.zip(args) {
+                    let test = Expr::new(
+                        ExprKind::Infix(
+                            InfixOp::In,
+                            Box::new(arg.clone()),
+                            Box::new(domain.clone()),
+                        ),
+                        expr.span,
+                    );
+                    guards.push(self.predicate(&test, scope)?);
+                    match pat {
+                        BoundPat::Ident(n) => {
+                            bindings.insert(n.clone(), arg.clone());
+                        }
+                        BoundPat::Tuple(names) => {
+                            let ExprKind::TupleLit(values) = &arg.kind else {
+                                return Err(
+                                    "tuple argument required for action-valued function".into()
+                                );
+                            };
+                            if values.len() != names.len() {
+                                return Err("wrong tuple arity for action-valued function".into());
+                            }
+                            bindings.extend(names.iter().cloned().zip(values.iter().cloned()));
+                        }
+                    }
+                }
+                let selected = subst_expr(body, &bindings);
+                let test = self.visit_with(todo, &selected, scope, depth)?;
+                let domain = guards.join(" && ");
+                return Ok(format!(
+                    "(if {domain} {{ {test} }} else {{ choose _index: Bool {{ false }} }})"
+                ));
+            }
             ExprKind::UnboundedQuant { .. } | ExprKind::TemporalQuant { .. } => {
                 return Err("cannot enumerate an unbounded or temporal quantifier".into());
             }
@@ -168,7 +245,7 @@ impl Search<'_, '_> {
                 inner.primed_locals.insert(name.clone(), local.clone());
                 let rest = self.visit(todo, &inner, depth)?;
                 if *op == InfixOp::In {
-                    if matches!(&rhs.kind,ExprKind::SetLit(xs) if xs.is_empty()) {
+                    if matches!(&rhs.kind, ExprKind::SetLit(xs) if xs.is_empty()) {
                         return Ok("false".to_owned());
                     }
                     let set = self.emitter.emit_set_value(rhs, scope);
