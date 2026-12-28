@@ -646,7 +646,7 @@ impl SeenSet {
                     let tag = (hash >> TAG_SHIFT) | 1;
                     *entry = (hash, (tag << TAG_SHIFT) | id.0);
                     #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
-                    prefetch_read(slots.as_ptr().wrapping_add(hash as usize & mask));
+                    prefetch_read(slice.as_ptr().wrapping_add(hash as usize & mask));
                     #[cfg(target_arch = "aarch64")]
                     // SAFETY: write prefetch of destination slot in the new table.
                     unsafe {
