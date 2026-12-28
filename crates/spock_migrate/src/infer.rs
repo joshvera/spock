@@ -368,6 +368,8 @@ struct Solver {
     signed_args: HashMap<String, HashSet<usize>>,
     /// Records inferred from literal expressions have no declared field domains.
     literal_structs: HashSet<String>,
+    /// An EXCEPT can replace a field with a value outside its generator.
+    updated_fields: HashMap<String, HashSet<String>>,
     /// Distinct `Ty::Struct(a)` vs `Ty::Struct(b)` pairs unified during inference (candidates
     /// for synthesizing a `TaggedEnum` when they share a string-literal tag field, e.g. EWD998PCal).
     struct_clashes: Vec<(String, String)>,
@@ -385,6 +387,7 @@ impl Solver {
             pass: 0,
             signed_args: HashMap::new(),
             literal_structs: HashSet::new(),
+            updated_fields: HashMap::new(),
             struct_clashes: Vec::new(),
             value_set_clashes: Vec::new(),
         }
@@ -1248,6 +1251,18 @@ pub(super) fn infer_with_string_enums(
         &mut env,
         &mut solver,
     );
+
+    // Widen only after all record domains have been matched to their
+    // structs. Doing this sooner creates a second struct for the generator.
+    for (name, fields) in &solver.updated_fields {
+        if let Some(sd) = env.structs.get_mut(name) {
+            for (field, ty) in &mut sd.fields {
+                if fields.contains(field) {
+                    widen_inferred_numbers(ty, &env.aliases);
+                }
+            }
+        }
+    }
 
     // 11. Detect total maps (initialized over full key type & only updated via domain-preserving ops).
     detect_total_maps(module, cfg, &defs_by_name, &mut env);
@@ -4127,7 +4142,7 @@ fn infer_expr(
             let bt = infer_expr(base, locals, defs, op_sigs, var_set, env, solver);
             for upd in updates {
                 let mut cur = solver.resolve(&bt);
-                for step in &upd.path {
+                for (index, step) in upd.path.iter().enumerate() {
                     match step {
                         ExceptStep::Index(args) => {
                             let ats: Vec<_> = args
@@ -4150,6 +4165,13 @@ fn infer_expr(
                                 && let Some(sd) = env.structs.get(sn)
                                 && let Some((_, ft)) = sd.fields.iter().find(|(k, _)| k == f)
                             {
+                                if index + 1 == upd.path.len() {
+                                    solver
+                                        .updated_fields
+                                        .entry(sn.clone())
+                                        .or_default()
+                                        .insert(f.clone());
+                                }
                                 cur = ft.clone();
                             } else {
                                 cur = solver.fresh();

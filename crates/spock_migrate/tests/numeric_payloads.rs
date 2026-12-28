@@ -175,3 +175,22 @@ TypeOK == reads \in [id: DOMAIN_IDS]
         run(&source.replace("id |-> i]", "id |-> <<3, i[2]>>]"), cfg, 0, true);
     }
 }
+
+#[test]
+fn except_may_move_a_record_outside_its_initial_generator() {
+    // NipFiDisconnect starts with generations 1 and 2. Regrant adds 3.
+    let tla = r#"
+---- MODULE Regrant ----
+EXTENDS Naturals, FiniteSets
+VARIABLE sockets
+Sessions == {s \in [generation : {1,2}, active : BOOLEAN] : s.active}
+Fresh == {[s EXCEPT !.generation = 3] : s \in Sessions}
+Init == sockets = Sessions
+Next == sockets' = sockets \cup Fresh
+Good == Cardinality(Sessions) = 2 /\ Cardinality(Fresh) = 1
+TypeOK == sockets \subseteq [generation : {1,2}, active : BOOLEAN]
+====
+"#;
+    run(tla, "INVARIANT Good\n", 2, false);
+    run(tla, "INVARIANT TypeOK\n", 0, true);
+}
