@@ -4870,40 +4870,46 @@ impl<'a> Emitter<'a> {
         let mut primed_choices: Vec<(String, Expr)> = Vec::new();
         let mut unchanged: HashSet<String> = HashSet::new();
 
-        for c in flat {
-            match &c.kind {
-                ExprKind::Bool(true) if self.opts.optimize => {}
-                ExprKind::Prefix(PrefixOp::Unchanged, inner) => {
-                    collect_unchanged_vars(inner, &self.var_set, &mut unchanged);
-                }
-                ExprKind::Infix(InfixOp::Eq, lhs, rhs) => {
-                    if let ExprKind::Postfix(PostfixOp::Prime, var_e) = &lhs.kind
-                        && let ExprKind::Ident(v) = &var_e.kind
-                        && self.var_set.contains(v.as_str())
-                    {
-                        // Identity elision: `turn' = turn` -> UNCHANGED!
-                        if self.opts.optimize && matches!(&rhs.kind, ExprKind::Ident(rv) if rv == v)
-                        {
-                            unchanged.insert(v.clone());
-                            continue;
-                        }
-                        primed_assigns.push((v.clone(), (**rhs).clone()));
-                        continue;
-                    }
-                    guards.push(c);
-                }
-                ExprKind::Infix(InfixOp::In, lhs, rhs) => {
-                    if let ExprKind::Postfix(PostfixOp::Prime, var_e) = &lhs.kind
-                        && let ExprKind::Ident(v) = &var_e.kind
-                        && self.var_set.contains(v.as_str())
-                    {
-                        primed_choices.push((v.clone(), (**rhs).clone()));
-                        continue;
-                    }
-                    guards.push(c);
-                }
-                _ => guards.push(c),
+        // Determine fixed variables before selecting generators. In [A]_v /\ [B]_w
+        // either action can constrain a variable the other leaves unchanged.
+        flat.retain(|c| {
+            if let ExprKind::Prefix(PrefixOp::Unchanged, inner) = &c.kind {
+                collect_unchanged_vars(inner, &self.var_set, &mut unchanged);
+                return false;
             }
+            if self.opts.optimize
+                && let ExprKind::Infix(InfixOp::Eq, lhs, rhs) = &c.kind
+                && let ExprKind::Postfix(PostfixOp::Prime, var) = &lhs.kind
+                && let ExprKind::Ident(v) = &var.kind
+                && self.var_set.contains(v.as_str())
+                && matches!(&rhs.kind, ExprKind::Ident(rv) if rv == v)
+            {
+                unchanged.insert(v.clone());
+                return false;
+            }
+            true
+        });
+
+        for mut c in flat {
+            if self.opts.optimize && matches!(c.kind, ExprKind::Bool(true)) {
+                continue;
+            }
+            if let ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::In), lhs, rhs) = &mut c.kind
+                && let ExprKind::Postfix(PostfixOp::Prime, var) = &lhs.kind
+                && let ExprKind::Ident(v) = &var.kind
+                && self.var_set.contains(v.as_str())
+            {
+                if !unchanged.contains(v) {
+                    let generators =
+                        if *op == InfixOp::Eq { &mut primed_assigns } else { &mut primed_choices };
+                    generators.push((v.clone(), (**rhs).clone()));
+                    continue;
+                }
+                // This is a guard on the old value. Keep any other primed
+                // references in the RHS for the usual dependency analysis.
+                *lhs = var.clone();
+            }
+            guards.push(c);
         }
 
         let mut stmts: Vec<String> = Vec::new();
