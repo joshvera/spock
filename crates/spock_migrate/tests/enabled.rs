@@ -1,0 +1,78 @@
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, MigrateResult, migrate_str};
+
+fn translate(action: &str, optimize: bool) -> MigrateResult {
+    let tla = format!(
+        r#"
+---- MODULE EnabledWitness ----
+EXTENDS Integers, Sequences
+VARIABLES x,y
+Init == x = 0 /\ y = 0
+Next == (ENABLED ({action}) /\ x' = 1 /\ y' = 1) \/ UNCHANGED <<x,y>>
+====
+"#
+    );
+    migrate_str(
+        &tla,
+        Some("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"),
+        &MigrateOptions { optimize, ..Default::default() },
+    )
+    .unwrap()
+}
+
+fn run(action: &str, states: Option<u64>) {
+    for optimize in [false, true] {
+        let m = translate(action, optimize);
+        assert!(m.typecheck_errors.is_empty(), "{action}: {:?}\n{}", m.typecheck_errors, m.code);
+        let p = spock_types::load("enabled.spock", &m.code, None).unwrap();
+        let r = check(&p, &Options::exact());
+        if let Some(expected) = states {
+            assert_eq!(r.outcome, Outcome::Ok, "{action}\n{}", m.code);
+            assert_eq!(r.distinct, expected, "{action}\n{}", m.code);
+        } else {
+            assert!(
+                matches!(r.outcome, Outcome::Error { .. }),
+                "{action}: {:?}\n{}",
+                r.outcome,
+                m.code
+            );
+        }
+    }
+}
+
+#[test]
+fn enabled_demands_assignments_only_along_a_live_path() {
+    run(r"x' = 1 /\ y' = 5 \div 0", None);
+    run(r"x' = 1 /\ y' = 5 \div 0 /\ FALSE", None);
+    run(r"FALSE /\ y' = 5 \div 0", Some(1));
+    run(r"x' = 1 \/ y' = 5 \div 0", Some(2));
+    run(r"CASE FALSE -> x' = 1", None);
+    run(r"CASE FALSE -> y' = 5 \div 0 [] OTHER -> x' = 1", Some(2));
+}
+
+#[test]
+fn enabled_searches_for_a_single_consistent_witness() {
+    run(r"x' = 1 /\ x' = 2", Some(1));
+    run(r"x' \in {} /\ y' = 5 \div 0", Some(1));
+    run(r"y' = 1 /\ x' = y' /\ x' = 1", Some(2));
+    run(r"x' \in {1,2} /\ x' = 3", Some(1));
+    run(r"x' \in {1,2} /\ x' = 2", Some(2));
+    run(r"(x' = 1 \/ x' = 2) /\ x' = 2", Some(2));
+    run(r"(TRUE \/ (1 \div 0 = 0)) /\ FALSE", None);
+    run(r"(\E i \in {1,2} : x' = i) /\ x' = 2", Some(2));
+    run(r"UNCHANGED x /\ x' = 1", Some(1));
+    run(r"x' = 1 /\ UNCHANGED x", Some(1));
+}
+
+#[test]
+fn enabled_does_not_read_an_outer_successor() {
+    for action in [r"x' = y' /\ y' = 1", r"1 = x'", r"x' # 1", r"\E j : x' = j"] {
+        let m = translate(action, true);
+        assert!(
+            m.typecheck_errors.iter().any(|e| e.contains("ENABLED")),
+            "{action}: {:?}\n{}",
+            m.typecheck_errors,
+            m.code
+        );
+    }
+}

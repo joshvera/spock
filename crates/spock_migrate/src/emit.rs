@@ -1,5 +1,7 @@
 //! Idiomatic, optimizing Spock code emitter with formatting and type-check validation.
 
+mod enabled;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::action::{
@@ -5871,32 +5873,7 @@ impl<'a> Emitter<'a> {
                     let s = self.emit_expr(rhs, scope, None);
                     format!("{}.flatten()", wrap_recv(&s, rhs))
                 }
-                PrefixOp::Enabled => {
-                    // Direct call to an action (`ENABLED Next`, `ENABLED Act(x)`): use Spock's native
-                    // `enabled(self.act())`! Inline action blocks (`Let`, `ConjList`, `Quant`, etc.)
-                    // lower to boolean guard predicates via `emit_enabled_body`.
-                    let is_direct_action_call = match &rhs.kind {
-                        ExprKind::Ident(n) => {
-                            self.env.ops.get(n).is_some_and(|s| s.is_action)
-                                && !self.inline_subactions.contains(n)
-                        }
-                        ExprKind::Apply { callee, .. } => {
-                            matches!(&callee.kind, ExprKind::Ident(n) if self.env.ops.get(n).is_some_and(|s| s.is_action) && !self.inline_subactions.contains(n))
-                        }
-                        _ => false,
-                    };
-                    if is_direct_action_call {
-                        let act = self.emit_action_expr(rhs, scope);
-                        format!("enabled({act})")
-                    } else {
-                        let body = self.emit_enabled_body(rhs, scope, false);
-                        if scope.in_state_method {
-                            format!("({})", body.replace("st.", "self."))
-                        } else {
-                            format!("({body})")
-                        }
-                    }
-                }
+                PrefixOp::Enabled => self.explicit_enabled(rhs, scope),
                 PrefixOp::Unchanged => {
                     if matches!(&rhs.kind, ExprKind::TupleLit(xs) if xs.is_empty()) {
                         "true".into()
