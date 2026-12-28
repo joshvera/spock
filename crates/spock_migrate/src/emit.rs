@@ -12254,6 +12254,9 @@ impl<'a> Emitter<'a> {
                 .is_some_and(|d| d.params.is_empty() && self.expr_may_choose(&d.body, depth + 1)),
             ExprKind::Apply { callee, args } => {
                 let in_callee = match &callee.kind {
+                    ExprKind::Ident(n) if n == "Assert" && !self.defs.contains_key("Assert") => {
+                        true
+                    }
                     ExprKind::Ident(n) => self
                         .defs
                         .get(n.as_str())
