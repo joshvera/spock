@@ -297,12 +297,35 @@ struct CudaCtx {
     total_mem: usize,
 }
 
+// The driver is process-wide. Contexts must still be created, used and
+// destroyed on the checking thread. Do not cache a transient driver error.
+static INITIALIZED: OnceLock<&'static CudaApi> = OnceLock::new();
+
+fn driver() -> Result<&'static CudaApi, String> {
+    check_process()?;
+    if let Some(api) = INITIALIZED.get() {
+        return Ok(api);
+    }
+    let api = CudaApi::load()?;
+    // SAFETY: cuInit(0) initializes the driver and is safe to call repeatedly.
+    api.check(unsafe { (api.cuInit)(0) }, "cuInit")?;
+    Ok(INITIALIZED.get_or_init(|| api))
+}
+
+pub(crate) fn warm_up() {
+    if INITIALIZED.get().is_none() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new().name("spock-cuda-init".into()).spawn(|| {
+                let _ = driver();
+            });
+        });
+    }
+}
+
 impl CudaCtx {
     fn new() -> Result<Self, String> {
-        check_process()?;
-        let api = CudaApi::load()?;
-        // SAFETY: `cuInit(0)` initializes the CUDA driver; safe to call multiple times.
-        api.check(unsafe { (api.cuInit)(0) }, "cuInit")?;
+        let api = driver()?;
         let mut dev: CuDevice = 0;
         // SAFETY: `dev` is a valid out-pointer.
         api.check(unsafe { (api.cuDeviceGet)(&mut dev, 0) }, "cuDeviceGet")?;

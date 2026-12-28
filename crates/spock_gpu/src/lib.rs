@@ -373,6 +373,17 @@ pub fn check_with_options(
         Err(reason) => return Ok(GpuCheckResult::Ineligible(reason)),
     };
 
+    // Overlap first-use driver discovery with CPU seeding and lowering.
+    // Failed or unavailable worker threads leave the synchronous path intact.
+    #[cfg(target_os = "macos")]
+    if matches!(backend, Backend::Auto | Backend::Metal) {
+        metal_rt::warm_up();
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if matches!(backend, Backend::Auto | Backend::Cuda) {
+        cuda_rt::warm_up();
+    }
+
     // Seed initial states and bit-pack straight from the engine's raw `Seen`/`Store` words
     // without allocating `Vec<Vec<spock_ir::Value>>` or per-state `BTreeMap`s. Returning
     // `(consts, total_maps, int_widths, prog, init_packed, init_generated)` drops the CPU

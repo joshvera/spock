@@ -34,6 +34,28 @@ use crate::{
     },
 };
 
+// Share the retained device with the pipeline compiler. Command queues
+// and all per-check storage remain local to each run.
+static DEVICE: OnceLock<Device> = OnceLock::new();
+
+fn default_device() -> Result<Device, String> {
+    if let Some(device) = DEVICE.get() {
+        return Ok(device.clone());
+    }
+    let device =
+        Device::system_default().ok_or_else(|| "no Metal GPU device available".to_owned())?;
+    Ok(DEVICE.get_or_init(|| device).clone())
+}
+
+pub(crate) fn warm_up() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("spock-metal-init".into()).spawn(|| {
+            let _ = default_device();
+        });
+    });
+}
+
 /// Timing breakdown from a GPU Metal run (useful for benchmarking and diagnostics).
 #[derive(Clone, Debug, Default)]
 pub struct GpuStats {
@@ -460,8 +482,7 @@ pub(crate) fn compile_library_with_deadline(
     }
     let archive_dir = metal_archive_dir();
     compile_with_deadline(move || {
-        let device =
-            Device::system_default().ok_or_else(|| "no Metal GPU device available".to_owned())?;
+        let device = default_device()?;
         let opts = metal::CompileOptions::new();
         opts.set_fast_math_enabled(false);
         let lib = device
@@ -679,8 +700,7 @@ pub fn run_metal(
     budget.check(0).map_err(|msg| msg.to_owned())?;
     let _budget_guard = MetalBudgetGuard::enter(budget);
     let _compile_budget = CompileBudget::enter();
-    let device =
-        Device::system_default().ok_or_else(|| "no Metal GPU device available".to_owned())?;
+    let device = default_device()?;
     let queue = device.new_command_queue();
 
     if prog.liveness.is_some() {
