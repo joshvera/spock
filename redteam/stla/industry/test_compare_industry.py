@@ -110,6 +110,8 @@ class IndustryClassificationTests(unittest.TestCase):
 
     def test_warned_runs_keep_counts_but_cannot_win(self):
         self.assert_status("warnings-review", 0, "Warning: view\n" + REFERENCE, 0, report())
+        for header in ("*** Warnings: 2", "WARNINGS: 1", "Warning : duplicate symbol"):
+            self.assert_status("warnings-review", 0, header + "\n" + REFERENCE, 0, report())
         row = self.assert_status(
             "warnings-review", 0, REFERENCE, 0, report(), migration="diagnostics: defaulted"
         )
@@ -312,6 +314,8 @@ class WitnessTests(unittest.TestCase):
             dict(migration="optimizations:\n  - string-set enums: synthesized 1"),
         ):
             self.assertEqual(self.compare(**opts)["status"], "same-failure-class-review")
+        warned = self.compare("*** Warnings: 2\n" + TRACE)
+        self.assertEqual(warned["witness_review"], "diagnostics")
         self.assertEqual(self.compare(check=failure(unchecked=["P"]))["status"], "unchecked")
         temporal = failure(outcome={"kind": "property", "name": "State::no_late_cas"})
         self.assertEqual(self.compare(check=temporal, rc=13)["witness_review"], "temporal")

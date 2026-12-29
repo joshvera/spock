@@ -304,13 +304,6 @@
       "status": "witness-match",
       "reference": 12
     },
-    "8caa09a4a4c76cf4e5fd": {
-      "project": "informalsystems/modelator",
-      "module": "tests/sampleFiles/check/correct/dir1/Hello.tla",
-      "config": "tests/sampleFiles/check/correct/dir1/Hello.cfg",
-      "status": "clean-match",
-      "reference": 0
-    },
     "b401688ef9d46f13ec10": {
       "project": "informalsystems/modelator",
       "module": "tests/sampleFiles/check/flawed/dir1/Hello.tla",

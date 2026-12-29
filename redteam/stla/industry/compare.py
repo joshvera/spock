@@ -22,6 +22,9 @@ COUNTS = re.compile(
 DEPTH = re.compile(
     rf"^The depth of the complete state graph search is ({NUMBER})\.$", re.MULTILINE
 )
+# SANY emits a block headed "*** Warnings: N" for duplicate declarations.
+# Runtime warnings typically use the singular "Warning:" form.
+WARNING = re.compile(r"warnings?[ \t]*:", re.IGNORECASE)
 LIMIT = re.compile(
     r"outofmemoryerror|out of (?:available )?memory|memory allocation .*failed|"
     r"stack overflow|stackoverflowerror|stopped after |timed out|timeout exceeded",
@@ -231,7 +234,7 @@ def _witness(result, report, reference, migration, code, config, source) -> str 
     if not result["target_match"]:
         return "target"
     if (
-        "Warning:" in reference
+        WARNING.search(reference)
         or "diagnostics:" in migration
         or "TODO" in code
         or SUCCESS in reference
@@ -382,6 +385,6 @@ def classify(
         or not 0 < result["depth"] <= result["distinct"] <= result["generated"]
     ):
         return verdict("incomplete")
-    if "Warning:" in reference or "diagnostics:" in migration or "TODO" in code:
+    if WARNING.search(reference) or "diagnostics:" in migration or "TODO" in code:
         return verdict("warnings-review")
     return verdict("clean-match")
