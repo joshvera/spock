@@ -139,6 +139,19 @@ pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), 
     ] {
         for name in roots {
             let Some(def) = module.defs.iter().find(|d| &d.name == name) else { continue };
+            // A theorem quantifies over all behaviors. TLC can only
+            // discharge Spec => P under that same configured Spec.
+            if def.is_theorem
+                && !(kind == "PROPERTY"
+                    && matches!(&def.body.kind,
+                        ExprKind::Infix(InfixOp::Implies, lhs, _)
+                            if matches!(&lhs.kind, ExprKind::Ident(n) if Some(n) == cfg.specification.as_ref())
+                    ))
+            {
+                return Err(format!(
+                    "{kind} {name} is a theorem. TLC requires a PROPERTY of the form Spec => P under SPECIFICATION Spec"
+                ));
+            }
             if matches!(resolve(module, &def.body).kind, ExprKind::Bool(false)) {
                 return Err(format!("{kind} operator `{name}` in .cfg is equal to FALSE"));
             }

@@ -107,3 +107,44 @@ fn false_constant_hooks_are_configuration_errors_even_when_aliased() {
         }
     }
 }
+
+#[test]
+fn named_theorem_requires_the_configured_specification_as_its_premise() {
+    let source = MODEL.replace(
+        "Post == FALSE",
+        r"Other == Spec
+THEOREM Plain == [](x = FALSE)
+THEOREM Foreign == Other => [](x = FALSE)
+THEOREM T == Spec => [](x = FALSE)",
+    );
+    for config in [
+        "SPECIFICATION Spec INVARIANT T",
+        "SPECIFICATION Spec PROPERTY Plain",
+        "SPECIFICATION Spec PROPERTY Foreign",
+        "INIT Init NEXT Next PROPERTY T",
+    ] {
+        let err = migrate_str(&source, Some(config), &Default::default()).unwrap_err();
+        assert!(err.contains("theorem"), "{config}: {err}");
+    }
+    for optimize in [false, true] {
+        for (next, holds) in [("~x", false), ("x", true)] {
+            let m = migrate_str(
+                &source.replace("~x", next),
+                Some("SPECIFICATION Spec PROPERTY T"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let p = spock_types::load("theorem.spock", &m.code, None).unwrap();
+            let report = spock_engine::check(&p, &spock_engine::Options::exact());
+            if holds {
+                assert!(matches!(report.outcome, spock_engine::Outcome::Ok), "{report:?}");
+            } else {
+                assert!(
+                    matches!(report.outcome, spock_engine::Outcome::InvariantViolated { ref name, ref trace } if name == "State::t" && trace.len() == 2),
+                    "{report:?}"
+                );
+            }
+        }
+    }
+}

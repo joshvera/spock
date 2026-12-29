@@ -124,6 +124,7 @@ pub(crate) fn name_inline_init(module: &mut TlaModule, cfg: &TlcConfig) {
         body: Expr::new(ExprKind::ConjList(state), span),
         is_local: true,
         is_recursive: false,
+        is_theorem: false,
         span,
     });
     temporal.insert(0, Expr::new(ExprKind::Ident(name), span));

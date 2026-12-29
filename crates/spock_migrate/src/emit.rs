@@ -2418,7 +2418,18 @@ impl<'a> Emitter<'a> {
 
     fn emit_temporal_fn(&mut self, def: &OpDef, out: &mut String) {
         let fname = self.op_names[&def.name].clone();
-        let mut body = self.emit_temporal_expr(&def.body);
+        // The configured behavior already satisfies the specification.
+        // Its premise need not (and for fairness cannot) be reconstructed
+        // as an independent subformula of the theorem.
+        let body = match &def.body.kind {
+            ExprKind::Infix(InfixOp::Implies, _, conclusion)
+                if def.is_theorem && self.cfg.properties.contains(&def.name) =>
+            {
+                conclusion.as_ref()
+            }
+            _ => &def.body,
+        };
+        let mut body = self.emit_temporal_expr(body);
         if self.cfg.properties.contains(&def.name) {
             // A state predicate G leaves all primed values free. Emitting G
             // as a State update would copy every field, making <<G>>_v

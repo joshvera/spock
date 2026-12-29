@@ -1109,6 +1109,7 @@ pub fn hoist_recursive_let_funcs(module: &mut TlaModule) {
                 body: new_fbody,
                 is_local: d.is_local,
                 is_recursive: true,
+                is_theorem: false,
                 span: d.span,
             });
             d.body = Expr::new(
@@ -1204,6 +1205,7 @@ fn hoist_rec_let_in_expr(
                     body: new_fbody,
                     is_local: true,
                     is_recursive: true,
+                    is_theorem: false,
                     span: ld.span,
                 });
                 rewrites.push((ld.name.clone(), fn_name, captured));
@@ -1252,6 +1254,7 @@ fn hoist_rec_let_in_expr(
                     body: new_fbody,
                     is_local: true,
                     is_recursive: true,
+                    is_theorem: false,
                     span: ld.span,
                 });
                 op_rewrites.push((ld.name.clone(), fn_name, captured));
@@ -1980,6 +1983,7 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                             body: expr.clone(),
                             is_local: false,
                             is_recursive: false,
+                            is_theorem: false,
                             span,
                         });
                     }
@@ -2055,7 +2059,7 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                     if stmt_n.kind() == "operator_definition" {
                         let d = lower_op_def(stmt_n, src, false);
                         if !d.name.is_empty() && !defs.iter().any(|ex| ex.name == d.name) {
-                            defs.push(d);
+                            defs.push(OpDef { is_theorem: true, ..d });
                         }
                     } else if let Some(name_n) = child.child_by_field_name("name") {
                         let tname = text_of(name_n, src).trim().to_string();
@@ -2067,6 +2071,7 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                                 body,
                                 is_local: false,
                                 is_recursive: false,
+                                is_theorem: true,
                                 span: span_of(child),
                             });
                         }
@@ -2074,12 +2079,12 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                 } else {
                     // Fallback: `THEOREM Name == body` where tree-sitter attaches `operator_definition`
                     // as the first named child before any proof.
-                    let mut cursor = node.walk();
-                    for child in node.named_children(&mut cursor) {
+                    let mut cursor = child.walk();
+                    for child in child.named_children(&mut cursor) {
                         if child.kind() == "operator_definition" {
                             let d = lower_op_def(child, src, false);
                             if !d.name.is_empty() && !defs.iter().any(|ex| ex.name == d.name) {
-                                defs.push(d);
+                                defs.push(OpDef { is_theorem: true, ..d });
                             }
                             break;
                         }
@@ -2141,7 +2146,15 @@ fn lower_op_def(node: Node<'_>, src: &Lowering<'_>, is_local: bool) -> OpDef {
         .child_by_field_name("definition")
         .map(|n| lower_expr(n, src))
         .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("empty def".into()), span_of(node)));
-    OpDef { name, params, body, is_local, is_recursive: false, span: span_of(node) }
+    OpDef {
+        name,
+        params,
+        body,
+        is_local,
+        is_recursive: false,
+        is_theorem: false,
+        span: span_of(node),
+    }
 }
 
 /// `f[x \in S] == body` is equivalent to `f == [x \in S |-> body]`.
@@ -2160,7 +2173,15 @@ fn lower_func_def(node: Node<'_>, src: &Lowering<'_>, is_local: bool) -> OpDef {
             Expr::new(ExprKind::Unsupported("empty func def".into()), span_of(node))
         });
     let body = Expr::new(ExprKind::FuncLit { bounds, body: Box::new(body_expr) }, span_of(node));
-    OpDef { name, params: vec![], body, is_local, is_recursive: false, span: span_of(node) }
+    OpDef {
+        name,
+        params: vec![],
+        body,
+        is_local,
+        is_recursive: false,
+        is_theorem: false,
+        span: span_of(node),
+    }
 }
 
 fn lower_module_def(node: Node<'_>, src: &Lowering<'_>, is_local: bool) -> Option<InstanceDef> {
