@@ -2510,6 +2510,12 @@ impl<'a> Emitter<'a> {
         guard_name: Option<&str>,
         out: &mut String,
     ) {
+        // `[n \in Nat |-> e]` is a recursive function, not a map. TLC applies
+        // it at concrete indices and never enumerates Nat. Do that only when
+        // every use is an application, and only when no finite override exists.
+        if guard_name.is_none() && self.emit_applied_nat_function(def, sig, is_method, out) {
+            return;
+        }
         let fname = guard_name.unwrap_or(&self.op_names[&def.name]).to_owned();
         let mut scope = Scope::new(is_method);
         let mut param_strs = Vec::new();
@@ -6716,8 +6722,8 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::BoolSet => "{true, false}".into(),
             ExprKind::NatSet => {
-                if let Some(ref ov) = self.env.nat_override {
-                    self.set_expr_for_type(ov)
+                if let Some(set) = self.finite_nat_set() {
+                    set
                 } else {
                     self.unresolved_expr("enumerating Nat requires a finite override".into())
                 }
@@ -7390,6 +7396,19 @@ impl<'a> Emitter<'a> {
                 format!("maps({d}, {c})")
             }
             ExprKind::FuncApply { base, args } => {
+                if let ExprKind::Ident(name) = &base.kind
+                    && args.len() == 1
+                    && self.is_applied_nat_function(name)
+                {
+                    let arg = self.emit_expr(&args[0], scope, Some(&Ty::Int));
+                    let sp = self.op_names.get(name).cloned().unwrap_or_else(|| to_snake(name));
+                    let call = if self.env.ops.get(name).is_some_and(|s| s.uses_state) && scope.in_state_method {
+                        format!("self.{sp}({arg})")
+                    } else {
+                        format!("{sp}({arg})")
+                    };
+                    return call;
+                }
                 let b_raw = self.emit_expr(base, scope, None);
                 let b_str = wrap_recv(&b_raw, base);
                 let b_ty = self.guess_expr_ty(base, scope);
@@ -8092,18 +8111,7 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Except { base, updates } => self.emit_except(base, updates, scope, expected),
             ExprKind::ModuleRef { prefix, op } => {
-                let defs_owned = self.defs_owned();
-                if let Some(sub) = crate::infer::resolve_subexpr_ref(prefix, op, &defs_owned) {
-                    return self.emit_expr(sub, scope, expected);
-                }
-                let name = match &op.kind {
-                    ExprKind::Ident(name) => name.as_str(),
-                    _ => "<expression>",
-                };
-                self.unresolved_expr(format!(
-                    "unresolved module reference {}!{name}",
-                    prefix.join("!")
-                ))
+                self.emit_module_ref(prefix, op, scope, expected)
             }
             ExprKind::Unsupported(txt) => {
                 self.unresolved_expr(format!("unsupported TLA+ expression {txt}"))
@@ -8205,6 +8213,264 @@ impl<'a> Emitter<'a> {
             return self.emit_expr(&recovered, scope, None);
         }
         to_snake(name)
+    }
+
+    // A configured `Nat <- 0..N` or `Nat = {0, 1, 2}` is a finite set.
+    // An unbounded Nat stays a hole: inventing `0..N` would hide states.
+    fn finite_nat_set(&self) -> Option<String> {
+        if let Some(ov) = &self.env.nat_override {
+            return Some(self.set_expr_for_type(ov));
+        }
+        let assign = self.cfg.constants.iter().find(|c| c.name == "Nat" && c.module.is_none())?;
+        let crate::cfg::AssignKind::Value(crate::cfg::CfgVal::Set(items)) = &assign.kind else {
+            return None;
+        };
+        if items.is_empty() || !items.iter().all(|item| matches!(item, crate::cfg::CfgVal::Int(_))) {
+            return None;
+        }
+        let nums: Vec<String> = items
+            .iter()
+            .map(|item| match item {
+                crate::cfg::CfgVal::Int(n) => n.to_string(),
+                _ => unreachable!(),
+            })
+            .collect();
+        Some(format!("{{{}}}", nums.join(", ")))
+    }
+
+    fn is_applied_nat_function(&self, name: &str) -> bool {
+        if self.env.nat_override.is_some() || self.cfg.constants.iter().any(|c| c.name == "Nat") {
+            return false;
+        }
+        let Some(def) = self.defs.get(name) else { return false };
+        let ExprKind::FuncLit { bounds, .. } = &def.body.kind else { return false };
+        let [bound] = bounds.as_slice() else { return false };
+        if bound.pats.len() != 1 || !matches!(bound.domain.kind, ExprKind::NatSet | ExprKind::IntSet) {
+            return false;
+        }
+        self.only_applied_as_function(name)
+    }
+
+    fn only_applied_as_function(&self, name: &str) -> bool {
+        fn bounds_ok(bounds: &[crate::ast::QuantBound], name: &str) -> bool {
+            bounds.iter().all(|bound| walk(&bound.domain, name))
+        }
+        fn walk(expr: &Expr, name: &str) -> bool {
+            match &expr.kind {
+                ExprKind::FuncApply { base, args }
+                    if matches!(&base.kind, ExprKind::Ident(n) if n == name) =>
+                {
+                    args.iter().all(|arg| walk(arg, name))
+                }
+                ExprKind::Ident(n) if n == name => false,
+                ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::NatSet
+                | ExprKind::IntSet | ExprKind::BoolSet | ExprKind::StrSet | ExprKind::PrevFuncVal
+                | ExprKind::Unsupported(_) => true,
+                ExprKind::Ident(_) => true,
+                ExprKind::Apply { callee, args } | ExprKind::FuncApply { base: callee, args } => {
+                    walk(callee, name) && args.iter().all(|arg| walk(arg, name))
+                }
+                ExprKind::ModuleRef { op, .. } => walk(op, name),
+                ExprKind::Prefix(_, inner) | ExprKind::Postfix(_, inner) | ExprKind::FieldAccess(inner, _) => {
+                    walk(inner, name)
+                }
+                ExprKind::Infix(_, lhs, rhs) => walk(lhs, name) && walk(rhs, name),
+                ExprKind::ConjList(xs)
+                | ExprKind::DisjList(xs)
+                | ExprKind::SetLit(xs)
+                | ExprKind::TupleLit(xs) => xs.iter().all(|x| walk(x, name)),
+                ExprKind::Quant { bounds, body, .. } => bounds_ok(bounds, name) && walk(body, name),
+                ExprKind::UnboundedQuant { body, .. } | ExprKind::TemporalQuant { body, .. } => {
+                    walk(body, name)
+                }
+                ExprKind::Choose { domain, body, .. } => {
+                    domain.as_ref().is_none_or(|d| walk(d, name)) && walk(body, name)
+                }
+                ExprKind::If { cond, then_br, else_br } => {
+                    walk(cond, name) && walk(then_br, name) && walk(else_br, name)
+                }
+                ExprKind::Case { arms, other } => {
+                    arms.iter().all(|(g, v)| walk(g, name) && walk(v, name))
+                        && other.as_ref().is_none_or(|o| walk(o, name))
+                }
+                ExprKind::Let { defs, body } => {
+                    defs.iter().all(|d| walk(&d.body, name)) && walk(body, name)
+                }
+                ExprKind::SetFilter { bound, filter } => walk(&bound.domain, name) && walk(filter, name),
+                ExprKind::SetMap { expr, bounds } | ExprKind::FuncLit { bounds, body: expr } => {
+                    bounds_ok(bounds, name) && walk(expr, name)
+                }
+                ExprKind::FuncSet { domain, codomain } => walk(domain, name) && walk(codomain, name),
+                ExprKind::RecordLit(fields) | ExprKind::RecordSet(fields) => {
+                    fields.iter().all(|(_, v)| walk(v, name))
+                }
+                ExprKind::Except { base, updates } => {
+                    walk(base, name)
+                        && updates.iter().all(|u| {
+                            walk(&u.value, name)
+                                && u.path.iter().all(|step| match step {
+                                    crate::ast::ExceptStep::Index(xs) => xs.iter().all(|x| walk(x, name)),
+                                    crate::ast::ExceptStep::Field(_) => true,
+                                })
+                        })
+                }
+                ExprKind::Fairness { vars, action, .. } | ExprKind::Stutter { vars, action, .. } => {
+                    walk(vars, name) && walk(action, name)
+                }
+                ExprKind::Lambda { body, .. } => walk(body, name),
+            }
+        }
+        self.module.defs.iter().all(|d| d.name == name || walk(&d.body, name))
+            && self.module.assumes.iter().all(|a| walk(&a.expr, name))
+    }
+
+    fn emit_applied_nat_function(
+        &mut self,
+        def: &OpDef,
+        sig: &crate::infer::OpSig,
+        is_method: bool,
+        out: &mut String,
+    ) -> bool {
+        if !self.is_applied_nat_function(&def.name) {
+            return false;
+        }
+        let ExprKind::FuncLit { bounds, body } = &def.body.kind else { return false };
+        let BoundPat::Ident(param) = &bounds[0].pats[0] else { return false };
+        let fname = self.op_names[&def.name].clone();
+        let mut scope = Scope::new(is_method);
+        let mut params = Vec::new();
+        if is_method {
+            params.push("self".to_string());
+        }
+        for (pname, pty) in &sig.params {
+            let sp = fresh_local_name(pname, &scope);
+            scope.locals.insert(pname.clone(), sp.clone());
+            scope.local_tys.insert(pname.clone(), pty.clone());
+            params.push(format!("{sp}: {}", pty.render()));
+        }
+        let sp = fresh_local_name(param, &scope);
+        scope.locals.insert(param.clone(), sp.clone());
+        scope.local_tys.insert(param.clone(), Ty::Int);
+        params.push(format!("{sp}: Int"));
+        let ret = match &sig.ret {
+            Ty::Map(_, value) => value.render(),
+            other if !matches!(other, Ty::Unknown(_) | Ty::Var(_)) => other.render(),
+            _ => "Int".to_string(),
+        };
+        let rendered = self.emit_expr(body, &scope, Some(&Ty::Int));
+        let indent = if is_method { "    " } else { "" };
+        out.push_str(&format!(
+            "{indent}fn {fname}({}) -> {ret} {{\n{indent}    {rendered}\n{indent}}}\n\n",
+            params.join(", ")
+        ));
+        true
+    }
+
+    fn atom_excluded_from(&self, lhs: &Expr, rhs: &Expr, scope: &Scope) -> bool {
+        let Some(Ty::Atom(_)) = self.guess_expr_ty(lhs, scope) else { return false };
+        fn number_or_string(expr: &Expr) -> bool {
+            match &expr.kind {
+                ExprKind::NatSet | ExprKind::IntSet | ExprKind::StrSet => true,
+                ExprKind::SetFilter { bound, .. } => number_or_string(&bound.domain),
+                _ => false,
+            }
+        }
+        number_or_string(rhs)
+    }
+
+    fn emit_module_ref(
+        &mut self,
+        prefix: &[String],
+        op: &Expr,
+        scope: &Scope,
+        expected: Option<&Ty>,
+    ) -> String {
+        let defs_owned = self.defs_owned();
+        if let Some(sub) = crate::infer::resolve_subexpr_ref(prefix, op, &defs_owned) {
+            return self.emit_expr(sub, scope, expected);
+        }
+        let (callee, args) = match &op.kind {
+            ExprKind::Apply { callee, args } => (callee.as_ref(), args.as_slice()),
+            ExprKind::Ident(_) => (op, &[][..]),
+            _ => {
+                return self.unresolved_expr(format!(
+                    "unresolved module reference {}!<expression>",
+                    prefix.join("!")
+                ));
+            }
+        };
+        let ExprKind::Ident(name) = &callee.kind else {
+            return self.unresolved_expr(format!(
+                "unresolved module reference {}!<expression>",
+                prefix.join("!")
+            ));
+        };
+        let qualified = format!("{}_{name}", prefix.join("_"));
+        if self.defs.contains_key(qualified.as_str()) {
+            let rewritten = Expr::new(ExprKind::Ident(qualified), callee.span);
+            return if args.is_empty() {
+                self.emit_expr(&rewritten, scope, expected)
+            } else {
+                self.emit_apply(&rewritten, args, scope, expected)
+            };
+        }
+        // `LET T == INSTANCE TLC IN T!PrintT(msg)` is TLC's operator, not a
+        // user definition. The instance alias does not change PrintT.
+        if matches!(
+            name.as_str(),
+            "PrintT" | "Print" | "Assert" | "ToString" | "TLCGet" | "TLCSet" | "RandomElement"
+        ) {
+            return if args.is_empty() {
+                self.emit_expr(callee, scope, expected)
+            } else {
+                self.emit_apply(callee, args, scope, expected)
+            };
+        }
+        self.unresolved_expr(format!("unresolved module reference {}!{name}", prefix.join("!")))
+    }
+
+    fn emit_fold_set(
+        &mut self,
+        op: &Expr,
+        base: &Expr,
+        set: &Expr,
+        scope: &Scope,
+        expected: Option<&Ty>,
+    ) -> String {
+        let acc_ty = self.guess_expr_ty(base, scope).or(expected.cloned()).unwrap_or(Ty::Int);
+        let elem_ty = match self.guess_expr_ty(set, scope) {
+            Some(Ty::Set(elem)) => *elem,
+            _ => Ty::Int,
+        };
+        let step = match &op.kind {
+            ExprKind::Lambda { params, body } if params.len() == 2 => {
+                let mut inner = Scope::new(false);
+                inner.locals.insert(params[0].clone(), "_acc".into());
+                inner.local_tys.insert(params[0].clone(), acc_ty.clone());
+                inner.locals.insert(params[1].clone(), "_elem".into());
+                inner.local_tys.insert(params[1].clone(), elem_ty.clone());
+                self.emit_expr(body, &inner, Some(&acc_ty))
+            }
+            ExprKind::Ident(name) => {
+                let sp = self.op_names.get(name).cloned().unwrap_or_else(|| to_snake(name));
+                format!("{sp}(_acc, _elem)")
+            }
+            _ => {
+                return self.unresolved_expr(
+                    "FoldSet operator must be a lambda or an operator name".into(),
+                );
+            }
+        };
+        let base_s = self.emit_expr(base, scope, Some(&acc_ty));
+        let set_s = self.emit_set_value(set, scope);
+        let hname = format!("_fold_set_{}", self.extra_helpers.len());
+        let acc = acc_ty.render();
+        let elem = elem_ty.render();
+        let code = format!(
+            "fn {hname}(_s: Set<{elem}>, _acc: {acc}) -> {acc} {{\n    if _s.is_empty() {{ _acc }} else {{\n        let _elem = choose _x in _s {{ true }};\n        {hname}(_s - {{_elem}}, {step})\n    }}\n}}"
+        );
+        self.extra_helpers.push((hname.clone(), code));
+        format!("{hname}({set_s}, {base_s})")
     }
 
     // A constant `KeyEntries = {"k1","k2"}` is typed `Set<EnumVal>` after
@@ -9073,6 +9339,13 @@ impl<'a> Emitter<'a> {
 
         // Membership still demands the left operand. In particular, a
         // division error or a nonnumeric value cannot turn into TRUE.
+        // A model value is not a number or a string. TLC decides
+        // `a \in Nat` and `a \in STRING` without enumerating those sets.
+        if matches!(op, InfixOp::In | InfixOp::NotIn) && self.atom_excluded_from(lhs, rhs, scope) {
+            let value = self.emit_expr(lhs, scope, None);
+            let answer = if matches!(op, InfixOp::In) { "false" } else { "true" };
+            return format!("{{ let _excluded = {value}; {answer} }}");
+        }
         if matches!(op, InfixOp::In | InfixOp::NotIn) && matches!(rhs.kind, ExprKind::IntSet) {
             let value = self.emit_expr(lhs, scope, Some(&Ty::Int));
             let v = fresh_local_name("_int_value", scope);
@@ -10625,6 +10898,13 @@ impl<'a> Emitter<'a> {
                 }
                 // Print discards the rendered text. Evaluate the value so a
                 // demanded error still fires, and yield a String for `\o`.
+                // Community `FoldSet(Op, v, S)` is `Op(v, elem)` until S is empty.
+                // CHOOSE picks the element, as in the TLA+ definition. The parser
+                // still drops a recursive higher-order definition before emit;
+                // this arm runs when the Apply is kept.
+                "FoldSet" if args.len() == 3 && !self.defs.contains_key("FoldSet") => {
+                    return self.emit_fold_set(&args[0], &args[1], &args[2], scope, expected);
+                }
                 "ToString" if args.len() == 1 && !self.defs.contains_key("ToString") => {
                     let value = self.emit_expr(&args[0], scope, None);
                     let pair = fresh_local_name("_shown", scope);

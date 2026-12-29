@@ -163,3 +163,106 @@ C == B(A)
     assert!(migrated.code.contains("fn invariant1"), "{}", migrated.code);
     assert!(!migrated.code.contains("_unresolved_tla_expression"), "{}", migrated.code);
 }
+
+#[test]
+fn nat_function_is_applied_without_enumerating_nat() {
+    let code = typechecks(
+        r#"
+---- MODULE Fact ----
+EXTENDS Naturals
+fact[n \in Nat] == IF n = 0 THEN 1 ELSE n * fact[n - 1]
+ASSUME fact[4] = 24
+====
+"#,
+        "",
+    );
+    assert!(code.contains("fn fact(n: Int)"), "{code}");
+    assert!(code.contains("fact(4)"), "{code}");
+    assert!(!code.contains("_unresolved_tla_expression"), "{code}");
+}
+
+#[test]
+fn configured_nat_set_is_emitted_and_unbounded_nat_is_not_invented() {
+    let bounded = typechecks(
+        r#"
+---- MODULE Bound ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == x \in Nat
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS Nat = {0, 1, 2}\n",
+    );
+    assert!(bounded.contains("{0, 1, 2}") || bounded.contains("0 in {0, 1, 2}") || bounded.contains("in {0, 1, 2}"), "{bounded}");
+    assert!(!bounded.contains("_unresolved_tla_expression"), "{bounded}");
+
+    let open = migrate_str(
+        r#"
+---- MODULE Open ----
+EXTENDS Naturals, FiniteSets
+ASSUME Cardinality({n \in Nat : n < 2}) = 2
+====
+"#,
+        None,
+        &MigrateOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        open.typecheck_errors.iter().any(|e| e.contains("enumerating Nat")),
+        "{:?}\n{}",
+        open.typecheck_errors,
+        open.code
+    );
+}
+
+#[test]
+fn model_value_membership_does_not_enumerate_nat_or_string() {
+    let code = typechecks(
+        r#"
+---- MODULE AtomNat ----
+EXTENDS Naturals, TLC
+CONSTANTS a
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == /\ a \notin STRING
+       /\ a \notin {i \in Nat : i > 7}
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS a = a\n",
+    );
+    assert!(!code.contains("_unresolved_tla_expression"), "{code}");
+    assert!(code.contains("_excluded"), "{code}");
+}
+
+#[test]
+fn instance_tlc_print_is_a_call() {
+    let code = typechecks(
+        r#"
+---- MODULE PrintedInstance ----
+EXTENDS Naturals
+ASSUME LET T == INSTANCE TLC IN T!PrintT("ok")
+====
+"#,
+        "",
+    );
+    assert!(code.contains("_print_args"), "{code}");
+    assert!(!code.contains("unresolved module reference"), "{code}");
+}
+
+#[test]
+fn fold_set_call_is_lowered_when_the_apply_is_kept() {
+    let code = typechecks(
+        r#"
+---- MODULE Fold ----
+EXTENDS Integers, FiniteSets
+ASSUME FoldSet(LAMBDA x, y : x + y, 0, {1, 2, 3}) = 6
+====
+"#,
+        "",
+    );
+    assert!(code.contains("_fold_set_"), "{code}");
+    assert!(!code.contains("_unresolved_tla_expression"), "{code}");
+}
