@@ -624,6 +624,120 @@ pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConf
     for d in &mut module.defs {
         d.body = expand_primed_arg_calls(&d.body, &op_defs, &overrides, 0);
     }
+    specialize_recursive_witnesses(module);
+}
+
+// A recursive function takes values, but ENABLED rebinds primes in its
+// arguments to a different successor. A forwarded n' must refer to that
+// inner witness, even when the call is many recursive steps away. Make one
+// function per choice of captured state fields, preserving the recursive
+// calls and the ordinary argument values everywhere outside ENABLED.
+fn specialize_recursive_witnesses(module: &mut TlaModule) {
+    fn captures(e: &Expr, names: &mut HashSet<String>) {
+        if let ExprKind::Prefix(PrefixOp::Enabled, action) = &e.kind {
+            crate::action::free_idents(action, names);
+            return;
+        }
+        map_expr_children_mut(e, &mut |child| {
+            captures(child, names);
+            Expr::new(ExprKind::Bool(false), child.span)
+        });
+    }
+    fn bind(e: &Expr, def: &OpDef, name: &str, actuals: &HashMap<String, Expr>) -> Expr {
+        if let ExprKind::Prefix(PrefixOp::Enabled, _) = &e.kind {
+            return crate::action::subst_expr(e, actuals);
+        }
+        if let ExprKind::Apply { callee, args } = &e.kind
+            && matches!(&callee.kind, ExprKind::Ident(n) if n == &def.name)
+        {
+            if def.params.iter().zip(args).any(|(p, a)| {
+                actuals.contains_key(&p.name)
+                    && !matches!(&a.kind, ExprKind::Ident(n) if n == &p.name)
+            }) {
+                return Expr::new(
+                    ExprKind::Unsupported(format!(
+                        "recursive call changes a primed ENABLED argument of {}",
+                        def.name
+                    )),
+                    e.span,
+                );
+            }
+            let callee = Box::new(Expr::new(ExprKind::Ident(name.to_owned()), callee.span));
+            let args = args.iter().map(|a| bind(a, def, name, actuals)).collect();
+            return Expr::new(ExprKind::Apply { callee, args }, e.span);
+        }
+        map_expr_children_mut(e, &mut |child| bind(child, def, name, actuals))
+    }
+    let mut candidates = HashMap::new();
+    for d in &module.defs {
+        if !d.is_recursive || d.params.is_empty() {
+            continue;
+        }
+        let mut names = HashSet::new();
+        captures(&d.body, &mut names);
+        names.retain(|name| d.params.iter().any(|p| name == &p.name));
+        if !names.is_empty() {
+            candidates.insert(d.name.clone(), (d.clone(), names));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let mut copies = BTreeMap::new();
+    let mut used: HashSet<_> = module
+        .defs
+        .iter()
+        .map(|d| d.name.clone())
+        .chain(module.variables.iter().cloned())
+        .chain(module.constants.iter().map(|c| c.name.clone()))
+        .collect();
+    let mut specialize = |mut e: Expr| -> Expr {
+        let ExprKind::Apply { callee, args } = &mut e.kind else { return e };
+        let ExprKind::Ident(n) = &callee.kind else { return e };
+        let Some((def, captures)) = candidates.get(n) else { return e };
+        let mut key = Vec::new();
+        let mut actuals = HashMap::new();
+        for (p, a) in def.params.iter().zip(args.iter()) {
+            if !captures.contains(&p.name) || !crate::action::expr_has_prime(a) {
+                continue;
+            }
+            if let ExprKind::Postfix(PostfixOp::Prime, arg) = &a.kind
+                && let ExprKind::Ident(var) = &arg.kind
+                && module.variables.contains(var)
+            {
+                key.push((p.name.clone(), var.clone()));
+                actuals.insert(p.name.clone(), a.clone());
+            } else {
+                return Expr::new(
+                    ExprKind::Unsupported(format!(
+                        "compound primed ENABLED argument of recursive operator {n}"
+                    )),
+                    e.span,
+                );
+            }
+        }
+        if key.is_empty() {
+            return e;
+        }
+        let index = copies.len();
+        let copy = copies.entry((n.clone(), key)).or_insert_with(|| {
+            let mut name = format!("{n}Witness{index}");
+            while !used.insert(name.clone()) {
+                name.push('_');
+            }
+            OpDef { body: bind(&def.body, def, &name, &actuals), name, ..def.clone() }
+        });
+        callee.kind = ExprKind::Ident(copy.name.clone());
+        e
+    };
+    fn rewrite(e: &Expr, specialize: &mut impl FnMut(Expr) -> Expr) -> Expr {
+        let expr = map_expr_children_mut(e, &mut |c| rewrite(c, specialize));
+        if matches!(expr.kind, ExprKind::Apply { .. }) { specialize(expr) } else { expr }
+    }
+    for d in &mut module.defs {
+        d.body = rewrite(&d.body, &mut specialize);
+    }
+    module.defs.extend(copies.into_values());
 }
 
 // '!' cannot occur inside a source identifier. These names are confined to

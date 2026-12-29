@@ -91,3 +91,44 @@ Next == x' \in 0..3 /\ (Same22(x) \/ x < 2)
         assert!(r.unchecked.is_empty());
     }
 }
+
+#[test]
+fn recursive_enabled_rebinds_forwarded_primes_at_any_depth() {
+    let src = r"---- MODULE Deep ----
+EXTENDS Naturals
+VARIABLES a,b
+RECURSIVE Search(_,_)
+Search(v,k) == IF k = 0 THEN ENABLED (a' = 7 /\ b' = v /\ b' = 7)
+               ELSE v < 5 /\ Search(v,k-1)
+Checks(v) == Search(v,12)
+Init == a = 0 /\ b = 0
+Next == a < 3 /\ a' = a + 1 /\ b' = a
+Allowed == Checks(a') /\ (a = 2 => Checks(b'))
+====";
+    let cfg = "INIT Init NEXT Next ACTION_CONSTRAINT Allowed CHECK_DEADLOCK FALSE";
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        for (trigger, states) in [(2, 3), (9, 4)] {
+            let src = src.replace("a = 2 =>", &format!("a = {trigger} =>"));
+            let out = migrate_str(&src, Some(cfg), &opts).unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+            let p = spock_types::load("deep.spock", &out.code, None).unwrap();
+            let result = check(&p, &Options::exact());
+            // v reads the outer successor in the recursive guard. Inside
+            // ENABLED, a' is 7 but a reference to b' is not bound yet.
+            if trigger == 2 {
+                assert!(
+                    matches!(&result.outcome, Outcome::Error {message,..} if message.contains("choose found no element")),
+                    "{:?}",
+                    result.outcome
+                );
+            } else {
+                assert_eq!(result.outcome, Outcome::Ok);
+            }
+            assert_eq!(result.distinct, states);
+            assert_eq!(result.generated, 4);
+            assert!(result.unchecked.is_empty());
+        }
+    }
+}
