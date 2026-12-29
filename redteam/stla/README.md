@@ -2,6 +2,8 @@
 
 Use this audit when changing TLA+ import or model checking. It translates each model with `spock migrate`, checks the generated Spock model with one worker and `--exact --no-cache`, and runs sTLA+ on the original TLA+ input. Every fixture gets a record, including failed migrations, intentionally invalid inputs and excluded runs.
 
+The [external inventory](external/README.md) records the 434 TLC test-model and 194 Examples selections made by sTLA+ and checks them offline against local checkouts.
+
 The [industry suite](industry/README.md) separately covers models from the 60 public projects in the sTLA+ benchmark. It includes an offline regression test and a live comparison runner.
 
 ## Run on Linux
