@@ -440,6 +440,12 @@ struct Solver {
     join_fields: bool,
     /// Exact payload inclusions discovered while joining field producers.
     field_supersets: HashMap<String, HashSet<String>>,
+    /// Strict variant-set inclusions between synthesized `Ty::Sum` types.
+    sum_supersets: HashMap<String, HashSet<String>>,
+    /// Sets of strings appearing in constant string tuples/sequences (e.g. `order == <<...>>`).
+    /// A string-set enum that strictly overlaps one of these would split the sequence into
+    /// a mixed tuple of `Enum` and `String`.
+    seq_string_sets: Vec<BTreeSet<String>>,
     string_enums: bool,
     next_var: usize,
     subst: HashMap<usize, Ty>,
@@ -463,6 +469,8 @@ impl Solver {
         Self {
             join_fields: false,
             field_supersets: HashMap::new(),
+            sum_supersets: HashMap::new(),
+            seq_string_sets: Vec::new(),
             string_enums,
             next_var: 0,
             subst: HashMap::new(),
@@ -646,8 +654,34 @@ impl Solver {
         true
     }
 
+    fn splits_string_sequence(&self, strs: &[String]) -> bool {
+        self.seq_string_sets.iter().any(|seq| {
+            strs.iter().any(|s| seq.contains(s)) && !seq.iter().all(|s| strs.contains(s))
+        })
+    }
+
+    fn record_sum_supersets(&mut self, sum_ty: &Ty, env: &TypeEnv) {
+        let Ty::Sum(name) = sum_ty else { return };
+        let Some(sd) = env.sums.get(name) else { return };
+        for (other_name, other_sd) in &env.sums {
+            if other_name == name {
+                continue;
+            }
+            if other_sd.variants.len() < sd.variants.len()
+                && other_sd.variants.iter().all(|(_, vt)| env.find_sum_variant(name, vt).is_some())
+            {
+                self.sum_supersets.entry(other_name.clone()).or_default().insert(name.clone());
+            } else if sd.variants.len() < other_sd.variants.len()
+                && sd.variants.iter().all(|(_, vt)| env.find_sum_variant(other_name, vt).is_some())
+            {
+                self.sum_supersets.entry(name.clone()).or_default().insert(other_name.clone());
+            }
+        }
+    }
+
     fn field_widens(&self, from: &str, to: &str) -> bool {
         self.field_supersets.get(from).is_some_and(|s| s.contains(to))
+            || self.sum_supersets.get(from).is_some_and(|s| s.contains(to))
     }
 
     fn unify(&mut self, a_in: &Ty, b_in: &Ty) -> Ty {
@@ -952,6 +986,32 @@ fn infer_layout(
             env.str_const_ops.insert(d.name.clone(), s.clone());
         }
     }
+    for d in &module.defs {
+        if d.params.is_empty()
+            && let ExprKind::TupleLit(items) = &d.body.kind
+            && items.len() >= 2
+        {
+            let mut strs = BTreeSet::new();
+            let all_strings = items.iter().all(|it| match &it.kind {
+                ExprKind::Str(s) => {
+                    strs.insert(s.clone());
+                    true
+                }
+                ExprKind::Ident(n) => {
+                    if let Some(s) = env.str_const_ops.get(n) {
+                        strs.insert(s.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            });
+            if all_strings && strs.len() >= 2 {
+                solver.seq_string_sets.push(strs);
+            }
+        }
+    }
     let var_set: HashSet<String> = module.variables.iter().cloned().collect();
 
     // 1. Record `.cfg` overrides (`C <- MCOp`).
@@ -1171,7 +1231,11 @@ fn infer_layout(
         if d.params.len() == 1
             && !d.is_recursive
             && !crate::action::expr_has_prime(&d.body)
-            && let ExprKind::FuncLit { body, .. } = &d.body.kind
+            && let Some(body) = match &d.body.kind {
+                ExprKind::FuncLit { body, .. } => Some(body.as_ref()),
+                ExprKind::SetMap { expr, .. } => Some(expr.as_ref()),
+                _ => None,
+            }
             && let ExprKind::FuncApply { base, .. } = &body.kind
             && matches!(&base.kind, ExprKind::Ident(p) if p == &d.params[0].name)
         {
@@ -2380,6 +2444,9 @@ fn discover_named_types(
                 }
             }
         }
+        if solver.splits_string_sequence(&all_strs) {
+            continue;
+        }
         let full_set: BTreeSet<&str> = all_strs.iter().map(String::as_str).collect();
         let existing_enum = env.enums.iter().find_map(|(ename, edef)| {
             let existing: BTreeSet<&str> = edef.variants.iter().map(|(s, _)| s.as_str()).collect();
@@ -2764,7 +2831,7 @@ fn type_from_set_expr(
             if let Some(strs) = extract_string_set(expr, defs)
                 && strs.len() >= 2
             {
-                if !solver.string_enums {
+                if !solver.string_enums || solver.splits_string_sequence(&strs) {
                     return Ty::Str;
                 }
                 let key_set: BTreeSet<&str> = strs.iter().map(String::as_str).collect();
@@ -2969,7 +3036,8 @@ fn type_from_set_expr(
         }
         ExprKind::SetLit(items) => {
             if let Some(strs) = extract_string_set(expr, defs) {
-                if !solver.string_enums && strs.len() > 1 {
+                if (!solver.string_enums && strs.len() > 1) || solver.splits_string_sequence(&strs)
+                {
                     return Ty::Str;
                 }
                 // Reuse existing enum with identical or smallest-superset string set if one exists!
@@ -4367,7 +4435,62 @@ fn infer_expr(
                 (&r1, &r2),
                 (Ty::Struct(_), Ty::Bool | Ty::Int) | (Ty::Bool | Ty::Int, Ty::Struct(_))
             ) {
-                return find_or_create_sum_type(&r1, &r2, "conditional", env);
+                let sum = find_or_create_sum_type(&r1, &r2, "conditional", env);
+                solver.record_sum_supersets(&sum, env);
+                return sum;
+            }
+            if let (Ty::Sum(s1), Ty::Sum(s2)) = (&r1, &r2)
+                && s1 != s2
+            {
+                let sum = find_or_create_sum_type(&r1, &r2, "conditional", env);
+                solver.record_sum_supersets(&sum, env);
+                return sum;
+            }
+            // Joining `Option<A>` with an incompatible non-Option branch `B` (e.g.
+            // `IF t.slot = global THEN t.node ELSE t.slot` where `t.node: Option<Node>` and
+            // `t.slot: SlotVal`) needs `Option<Sum(A, B)>` so neither payload is dropped.
+            if let Some((opt_in, other)) = match (&r1, &r2) {
+                (Ty::Option(a), b) if !matches!(b, Ty::Option(_) | Ty::Var(_) | Ty::Unknown(_)) => {
+                    Some((a.as_ref(), b))
+                }
+                (a, Ty::Option(b)) if !matches!(a, Ty::Option(_) | Ty::Var(_) | Ty::Unknown(_)) => {
+                    Some((b.as_ref(), a))
+                }
+                _ => None,
+            } {
+                let disjoint = !matches!(opt_in, Ty::Var(_) | Ty::Unknown(_))
+                    && opt_in != other
+                    && !(opt_in.is_int_like() && other.is_int_like())
+                    && !matches!(other, Ty::Sum(sn) if env.find_sum_variant(sn, opt_in).is_some())
+                    && !matches!(opt_in, Ty::Sum(sn) if env.find_sum_variant(sn, other).is_some())
+                    && matches!(
+                        (opt_in, other),
+                        (Ty::Atom(_), Ty::Sum(_) | Ty::Atom(_) | Ty::Alias(_) | Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Struct(_))
+                            | (Ty::Sum(_) | Ty::Alias(_) | Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Struct(_), Ty::Atom(_))
+                    );
+                if disjoint {
+                    let sum = find_or_create_sum_type(opt_in, other, "conditional", env);
+                    solver.record_sum_supersets(&sum, env);
+                    return Ty::Option(Box::new(sum));
+                }
+            }
+            // Joining `Set<A>` with `Set<B>` where `A` and `B` are disjoint concrete domains
+            // (e.g. `IF IsReplicated(sid) THEN Slot \ VSlotsOf(sid) ELSE Node \ VSlotsOf(sid)`)
+            // needs `Set<Sum(A, B)>` rather than dropping the second domain.
+            if let (Ty::Set(a), Ty::Set(b)) = (&r1, &r2)
+                && a != b
+                && !matches!(a.as_ref(), Ty::Var(_) | Ty::Unknown(_))
+                && !matches!(b.as_ref(), Ty::Var(_) | Ty::Unknown(_))
+                && !(a.is_int_like() && b.is_int_like())
+                && matches!(
+                    (a.as_ref(), b.as_ref()),
+                    (Ty::Atom(_), Ty::Atom(_) | Ty::Alias(_) | Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Struct(_) | Ty::Sum(_))
+                        | (Ty::Alias(_) | Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Struct(_) | Ty::Sum(_), Ty::Atom(_))
+                )
+            {
+                let sum = find_or_create_sum_type(a, b, "conditional", env);
+                solver.record_sum_supersets(&sum, env);
+                return Ty::Set(Box::new(sum));
             }
             // An unbound parameter may be a model value at its call
             // sites. Avoid fixing it to the other arm before those calls
