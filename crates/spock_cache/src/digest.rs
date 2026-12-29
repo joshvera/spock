@@ -1,6 +1,6 @@
 //! BLAKE3 digests: of file contents, and of the values cache keys are made of.
 
-use std::fmt;
+use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,12 +14,21 @@ impl Digest {
         Self(*blake3::hash(bytes).as_bytes())
     }
 
+    /// Hashes a stream without allocating a buffer the size of the file.
+    pub(crate) fn of_reader(reader: impl io::Read) -> io::Result<Self> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(reader)?;
+        Ok(Self(*hasher.finalize().as_bytes()))
+    }
+
     /// Hashes `value`'s JSON, which is self-delimiting: two different values never hash the same
     /// bytes. Returns `None` if it doesn't serialize (a path that isn't UTF-8).
     pub fn try_of(value: &impl Serialize) -> Option<Self> {
-        let mut hasher = blake3::Hasher::new();
-        serde_json::to_writer(&mut hasher, value).ok()?;
-        Some(Self(*hasher.finalize().as_bytes()))
+        // JSON emits even punctuation as separate writes. Batch them into
+        // full BLAKE3 chunks and flush the last partial buffer before finalizing.
+        let mut writer = io::BufWriter::with_capacity(16 * 1024, blake3::Hasher::new());
+        serde_json::to_writer(&mut writer, value).ok()?;
+        Some(Self(*writer.into_inner().ok()?.finalize().as_bytes()))
     }
 
     /// Hashes `value` as [`Self::try_of`] does, for values that always serialize.
@@ -52,6 +61,16 @@ impl fmt::Display for Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_files_and_buffered_keys_keep_their_digests() {
+        for size in [0, 1, 16_384, 65_537] {
+            let bytes = vec![42u8; size];
+            assert_eq!(Digest::of_reader(&bytes[..]).unwrap(), Digest::of_bytes(&bytes));
+            let json = serde_json::to_vec(&bytes).unwrap();
+            assert_eq!(Digest::of(&bytes), Digest::of_bytes(&json));
+        }
+    }
 
     /// Keys are made of several fields: no two different tuples share a digest, however their
     /// bytes line up (`("ab", "c")` and `("a", "bc")`).

@@ -164,6 +164,12 @@ struct Kept {
     when: SystemTime,
 }
 
+/// Decode a hit before recording its use. A fresh hit needs no merge or second store read.
+fn lookup(store: &Store, key: &Digest) -> Option<(Kept, bool)> {
+    let (bytes, refresh) = store.get_with_refresh(key, RETENTION)?;
+    Some((postcard::from_bytes(bytes).ok()?, refresh))
+}
+
 /// What a report depends on.
 #[derive(Serialize)]
 struct Key<'a> {
@@ -220,10 +226,10 @@ pub fn check_in(program: &Program, options: &Options, session: Option<&Session<'
     let Some(key) = key else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
     };
-    if let Some(kept) =
-        session.snapshot.get(&key).and_then(|bytes| postcard::from_bytes::<Kept>(bytes).ok())
-    {
-        session.pending.lock().unwrap_or_else(|e| e.into_inner()).used.push(key);
+    if let Some((kept, refresh)) = lookup(&session.snapshot, &key) {
+        if refresh {
+            session.pending.lock().unwrap_or_else(|e| e.into_inner()).used.push(key);
+        }
         return Checked { report: kept.report, source: Source::Cache { when: kept.when } };
     }
     let report = spock_engine::check(program, options);
@@ -249,8 +255,10 @@ pub fn check(program: &Program, options: &Options, cache: Option<&Cache>) -> Che
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
     };
     let store: Store = cache.dir.read(STORE).unwrap_or_default();
-    if let Some(kept) = store.get(&key).and_then(|bytes| postcard::from_bytes::<Kept>(bytes).ok()) {
-        cache.commit(&Generation { used: vec![key], added: Vec::new() });
+    if let Some((kept, refresh)) = lookup(&store, &key) {
+        if refresh {
+            cache.commit(&Generation { used: vec![key], added: Vec::new() });
+        }
         return Checked { report: kept.report, source: Source::Cache { when: kept.when } };
     }
     drop(store);
