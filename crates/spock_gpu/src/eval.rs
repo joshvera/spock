@@ -579,6 +579,13 @@ fn eval_bitvec_op(
     }
 }
 
+#[test]
+fn packed_f32_from_int_rounds_once() {
+    let ty = FloatType::F32;
+    let bits = eval_float_op(FloatOp::FromInt(ty), ty, 18_014_401_730_707_455, None).unwrap();
+    assert_eq!(bits, 0x5a80_0001);
+}
+
 fn eval_float_op(op: FloatOp, ty: FloatType, va: i64, vb: Option<i64>) -> Result<i64, EvalFault> {
     let fa = || FloatVal::from_bits(ty, (va as u64) & ((1u64 << ty.bits()) - 1));
     let fb = || {
@@ -586,7 +593,7 @@ fn eval_float_op(op: FloatOp, ty: FloatType, va: i64, vb: Option<i64>) -> Result
         FloatVal::from_bits(ty, raw & ((1u64 << ty.bits()) - 1))
     };
     let res = match op {
-        FloatOp::FromInt(ft) => FloatVal::from_f64(ft, va as f64).bits as i64,
+        FloatOp::FromInt(ft) => FloatVal::from_i64(ft, va).bits as i64,
         FloatOp::Add | FloatOp::Sub | FloatOp::Mul | FloatOp::Div | FloatOp::Min | FloatOp::Max => {
             fa().eval_binary(op, fb()).bits as i64
         }

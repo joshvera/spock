@@ -4911,7 +4911,7 @@ impl<'a> LowerCtx<'a> {
         if let Sym::Const(va) = &a {
             match (&op, va, b.as_ref()) {
                 (FloatOp::FromInt(_), Value::Int(n), None) => {
-                    return Ok(Sym::Const(Value::Float(FloatVal::from_f64(ft, *n as f64))));
+                    return Ok(Sym::Const(Value::Float(FloatVal::from_i64(ft, *n))));
                 }
                 (FloatOp::Neg, Value::Float(fa), None) => {
                     return Ok(Sym::Const(Value::Float(fa.negate())));

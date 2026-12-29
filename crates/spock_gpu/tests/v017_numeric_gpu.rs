@@ -337,3 +337,28 @@ model ieee_edge {
 "#;
     assert_gpu_parity(src, "ieee_edge");
 }
+
+#[test]
+fn f32_from_int_rounds_large_integers_once_in_a_successor() {
+    // Just below an f32 midpoint. Going through f64 first rounds up.
+    let src = r#"
+        struct State { x: f32 }
+        impl State {
+            action init() -> State { Self { x: 0.0f32 } }
+            action next(self) -> State { Self { x: f32::from_int(18014401730707455) } }
+            fn ok(self) -> Bool { self.x != 18014400656965632.0f32 }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            invariants = [State::ok];
+            deadlock = false;
+        }
+    "#;
+    let program = spock_types::load("f32_from_int.spock", src, Some("m")).unwrap();
+    assert!(matches!(
+        cpu_check(&program, &Options::default()).outcome,
+        Outcome::InvariantViolated { .. }
+    ));
+    assert_gpu_parity(src, "m");
+}
