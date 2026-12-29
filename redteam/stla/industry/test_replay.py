@@ -2,7 +2,7 @@ import json
 import unittest
 
 from compare import classify
-from replay import confirmed, projection
+from replay import confirmed, projection, replay_status
 
 TRACE = r"""Error: Invariant Safe is violated.
 Error: The behavior up to this point is:
@@ -52,6 +52,42 @@ class WitnessReplay(unittest.TestCase):
             self.assertIsNone(projection(original | change, LOG, TRACE))
             self.assertFalse(confirmed(original | change, 12, alternate, 12, LOG, **MODEL))
         self.assertFalse(original["eligible"])
+
+    def test_alternate_invariant_still_preserves_deferred_liveness(self):
+        model = MODEL | {
+            "config": MODEL["config"] + "PROPERTY Progress\n",
+            "code": MODEL["code"].replace("model probe {", """    fn progress() -> Temporal { eventually(ok) }
+model probe { properties = [State::progress];"""),
+        }
+        setup = "Implied-temporal checking--satisfiability problem has 1 branches.\n"
+        ref = setup + TRACE
+        other = ref.replace('"left"', '"right"')
+        check = json.dumps(json.loads(LOG) | {"unchecked": ["State::progress"]})
+        original = classify(12, ref, 12, check, **model)
+        self.assertEqual(original["status"], "unchecked")
+        self.assertEqual(replay_status(original), "replayed-early-invariant")
+        self.assertTrue(confirmed(original, 12, other, 12, check, **model))
+        self.assertFalse(confirmed(original, 12, other, 12, LOG, **model))
+        self.assertFalse(confirmed(original, 12, other.replace(setup, ""), 12, check, **model))
+        self.assertFalse(confirmed(original | {"unchecked": ["State::other"]}, 12, other, 12, check, **model))
+
+    def test_atom_keys_need_configured_identity_before_rendering(self):
+        result = classify(12, TRACE, 12, LOG, **MODEL)
+        code = """type Actors;
+struct State { x: Map<Actors, Int>, input: Bool, }
+model probe {
+    type Actors = {Client, Server};
+}
+"""
+        report = json.loads(LOG)
+        for frame in report["trace"]:
+            frame["state"] = {"x": [["Server", 0]], "input": True}
+        cfg = "CONSTANTS\nActors = {Client, Server}\n"
+        def project(config):
+            return projection(result, json.dumps(report), TRACE, code=code, config=config)
+        self.assertIn("x[Server] = 0", project(cfg + "Server = Server\n"))
+        self.assertNotIn("x[Server]", project(cfg))
+        self.assertNotIn("x[Server]", project(cfg + "Server = Client\n"))
 
     def test_untrusted_strings_are_not_inserted_into_the_module(self):
         original = classify(12, TRACE, 12, LOG, **MODEL)

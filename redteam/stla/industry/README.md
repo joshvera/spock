@@ -63,7 +63,7 @@ The positive control conjoins the original invariant with equality of a state va
 
 Pass `--replay-witnesses` to ask sTLA+ to reproduce a different counterexample for the same configured invariant. The runner first preserves the unrestricted result. It then extends the unchanged module and adds a state constraint over the proposed trace. The filter can restrict which states sTLA+ explores. It cannot add an initial state or transition. A filter may omit fields that cannot be rendered safely. The verifier still requires every typed field of every state and the same invariant to match the new reference log.
 
-This gives a `replayed-witness` result. The state filter alone cannot validate deadlocks, because it could remove the final state's only successor.
+This gives a `replayed-witness` result. If both searches stopped before checking liveness, the stricter early-witness rules apply to the replay as well. The `replayed-early-invariant` result includes the exact deferred obligations. The state filter alone cannot validate deadlocks, because it could remove the final state's only successor.
 
 ### Alternate deadlock witnesses
 

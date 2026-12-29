@@ -77,7 +77,7 @@ def _typed_literal(value, ty, labels):
     return None
 
 
-def _project(name, value, ty, labels):
+def _project(name, value, ty, labels, schema):
     from_json(value, ty)  # Validate the exact JSON shape before rendering it.
     if ty[0] != "Map":
         text = _typed_literal(value, ty, labels)
@@ -87,6 +87,14 @@ def _project(name, value, ty, labels):
     keys, checks = [], []
     for key, item in value:
         k = _typed_literal(key, ty[1], labels)
+        # A bare model value is a usable TLA+ identifier only when
+        # configured as its own constant, not just a domain element.
+        if ty[1][0] == "atom" and re.fullmatch(IDENT, key):
+            try:
+                schema.require_identity(key)
+            except ValueError:
+                return None
+            k = key
         v = _typed_literal(item, ty[2], labels)
         if k is None or v is None:
             return None
@@ -101,8 +109,10 @@ def replay_status(result):
         return None
     if result.get("status") == "same-failure-class-review":
         return {"invariant": "replayed-witness", "deadlock": "replayed-deadlock"}.get(result.get("kind"))
-    if result.get("status") == "unchecked" and result.get("unchecked") and result.get("kind") == "deadlock":
-        return "replayed-early-witness"
+    if result.get("status") == "unchecked" and result.get("unchecked"):
+        return {
+            "deadlock": "replayed-early-witness", "invariant": "replayed-early-invariant",
+        }.get(result.get("kind"))
     return None
 
 
@@ -115,7 +125,8 @@ def projection(result, check, reference, *, code="", migration="", config="", so
         report = json.loads(check, object_pairs_hook=_unique)
         if code:
             enums = enum_labels(migration, code, _unique)
-            fields = Schema(code, enums, config, source, migration, _snake).fields("State")
+            schema = Schema(code, enums, config, source, migration, _snake)
+            fields = schema.fields("State")
     except (ValueError, RecursionError):
         return None
     if not isinstance(report, dict) or not isinstance(report.get("trace"), list):
@@ -135,7 +146,7 @@ def projection(result, check, reference, *, code="", migration="", config="", so
         for v in sorted(names.keys() & state.keys()):
             if fields is not None:
                 try:
-                    clause = _project(names[v], state[v], fields[v], labels)
+                    clause = _project(names[v], state[v], fields[v], labels, schema)
                 except (ValueError, KeyError, RecursionError):
                     return None
                 if clause is not None:
@@ -195,7 +206,7 @@ def confirmed(original, replay_exit, replay_log, check_exit, check, **model):
     status = replay_status(original)
     if not status:
         return False
-    if status == "replayed-witness":
+    if status in ("replayed-witness", "replayed-early-invariant"):
         if replay_exit != 12 or check_exit != 12:
             return False
     elif (
@@ -205,7 +216,7 @@ def confirmed(original, replay_exit, replay_log, check_exit, check, **model):
     ):
         return False
     second = classify(replay_exit, replay_log, check_exit, check, **model)
-    expected = "early-witness" if status == "replayed-early-witness" else "witness-match"
+    expected = "early-witness" if original.get("unchecked") else "witness-match"
     return (second["status"] == expected
             and second.get("unchecked") == original.get("unchecked")
             and second.get("ref_target") == original.get("ref_target"))
