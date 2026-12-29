@@ -1629,9 +1629,18 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 })
             }
             Step::Any(branches) => {
+                // A successor search tries each branch in order. Reuse the
+                // immutable reads before the first jump of an earlier branch,
+                // even if its guard failed. Never carry them past this choice.
+                let outer = scope.projections.len();
                 for b in branches {
+                    let start = self.code.insts.len();
                     self.step(b, scope, y)?;
+                    if matches!(y, Yield::Emit) && !self.splits && self.arms.is_none() {
+                        scope.remember_prefix(&self.code.insts[start..]);
+                    }
                 }
+                scope.projections.truncate(outer);
                 Ok(())
             }
             Step::Match { scrutinee, arms } => {
@@ -1863,6 +1872,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let names = on_self && self.actions.last().is_some_and(|f| f.names);
         let frame = Frame { action, args: binds, names };
         if tail {
+            // Inlined tail actions share their caller's registers and current
+            // state. Projections refer to registers, independent of local IDs.
+            inner.projections.clone_from(&scope.projections);
             self.actions.push(frame);
             let body = self.body(action);
             self.step(&body, &mut inner, y)?;
@@ -5138,6 +5150,73 @@ mod tests {
             let options = crate::Options { workers: 1, ..crate::Options::exact() };
             let report = crate::check_on(&program, &options, backend);
             assert_eq!(report.outcome, crate::Outcome::Ok);
+        }
+    }
+
+    #[test]
+    fn action_guards_share_a_successful_read_per_iteration() {
+        let source = r#"
+            struct Row { phase: Int }
+            struct State { rows: Map<Int, Row>, seen: Int }
+            impl State {
+                action init() -> State {
+                    State { rows: { 1 -> Row { phase: 0 }, 2 -> Row { phase: 1 } }, seen: 0 }
+                }
+                action left(self, p: Int) -> State {
+                    require self.rows[p].phase == 0;
+                    Self { ..self, seen: p }
+                }
+                action right(self, p: Int) -> State {
+                    require self.rows[p].phase == 1;
+                    Self { ..self, seen: p + 2 }
+                }
+                action next(self) -> State {
+                    any p in 1..=2 { any { self.left(p), self.right(p) } }
+                }
+                fn ok(self) -> Bool { self.seen in {0, 1, 4} }
+            }
+            model m { init = State::init; next = State::next; invariants = [State::ok]; }
+        "#;
+        let program = spock_types::load("guards.spock", source, None).unwrap();
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm).unwrap();
+        let gets =
+            compiled.code.insts.iter().filter(|i| matches!(i, Inst::Op2 { op: Op2::Get, .. }));
+        assert_eq!(gets.count(), 1);
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let options = crate::Options { workers: 1, ..crate::Options::exact() };
+            let report = crate::check_on(&program, &options, backend);
+            assert_eq!(report.outcome, crate::Outcome::Ok);
+            assert_eq!((report.distinct, report.generated), (3, 7));
+        }
+    }
+
+    #[test]
+    fn action_guards_cannot_reuse_a_conditional_or_nested_read() {
+        let source = r#"
+            struct State { rows: Map<Int, Int>, ready: Bool }
+            impl State {
+                action init() -> State { State { rows: { 1 -> 0 }, ready: false } }
+                action first(self, p: Int) -> State {
+                    require self.ready;
+                    any { self.read(p), self.read(p) }
+                }
+                action read(self, p: Int) -> State { require self.rows[p] == 0; self }
+                action next(self) -> State {
+                    any p in 1..=2 { any { self.first(p), self.read(p) } }
+                }
+            }
+            model m { init = State::init; next = State::next; }
+        "#;
+        let program = spock_types::load("guards.spock", source, None).unwrap();
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let options = crate::Options { workers: 1, ..crate::Options::exact() };
+            let report = crate::check_on(&program, &options, backend);
+            let crate::Outcome::Error { message, .. } = report.outcome else {
+                panic!("{:?}", report.outcome);
+            };
+            assert!(message.contains("key isn't in the map"), "{message}");
         }
     }
 
