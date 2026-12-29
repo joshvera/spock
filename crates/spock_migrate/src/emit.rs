@@ -8252,6 +8252,22 @@ impl<'a> Emitter<'a> {
             || (singleton_set(lhs) && singleton_set(rhs))
     }
 
+    fn seq_domain<'b>(&self, expr: &'b Expr, scope: &Scope) -> Option<&'b Expr> {
+        if let ExprKind::Apply { callee, args } = &expr.kind
+            && matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
+            && let [domain] = args.as_slice()
+            && !self.env.cfg_overrides.contains_key("Seq")
+            && !self.defs.contains_key("Seq")
+            && !self.env.consts.contains_key("Seq")
+            && !self.env.vars.contains_key("Seq")
+            && !scope.locals.contains_key("Seq")
+        {
+            Some(domain)
+        } else {
+            None
+        }
+    }
+
     fn emit_infix(
         &mut self,
         op: &InfixOp,
@@ -8260,6 +8276,15 @@ impl<'a> Emitter<'a> {
         scope: &Scope,
         expected: Option<&Ty>,
     ) -> String {
+        // Seq(S) = Seq(T) iff S = T. A differing element gives a
+        // singleton sequence witness. Compare the domains themselves so
+        // that errors in either operand are still demanded.
+        if matches!(op, InfixOp::Eq | InfixOp::Neq)
+            && let Some(left) = self.seq_domain(lhs, scope)
+            && let Some(right) = self.seq_domain(rhs, scope)
+        {
+            return self.emit_infix(op, left, right, scope, expected);
+        }
         if matches!(op, InfixOp::In | InfixOp::NotIn)
             && let ExprKind::RecordLit(fields) = &lhs.kind
             && let Some(check) = self.literal_record_membership(fields, rhs, scope)
@@ -8270,12 +8295,8 @@ impl<'a> Emitter<'a> {
         // structurally, without trying to enumerate an infinite S such as Nat.
         if matches!(op, InfixOp::In | InfixOp::NotIn)
             && let ExprKind::TupleLit(items) = &lhs.kind
-            && let ExprKind::Apply { callee, args } = &rhs.kind
-            && matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
-            && args.len() == 1
-            && !self.env.cfg_overrides.contains_key("Seq")
-            && !self.defs.contains_key("Seq")
-            && self.known_empty_set(&args[0]).is_some()
+            && let Some(domain) = self.seq_domain(rhs, scope)
+            && self.known_empty_set(domain).is_some()
         {
             let Some(first) = items.first() else {
                 return matches!(op, InfixOp::In).to_string();

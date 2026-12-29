@@ -113,3 +113,40 @@ Partial == <<-1, 1 \div i>> \in Seq(Nat)
     run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }));
     run(source, "Partial", |o| matches!(o, Outcome::Error { .. }));
 }
+
+#[test]
+fn symbolic_sequence_equality_observes_both_domains() {
+    let source = r"---- MODULE SequenceEquality ----
+EXTENDS Integers, Sequences
+VARIABLE i
+Init == i = 0
+Next == i' = 1 - i
+Good == /\ Seq({1}) = Seq({1})
+        /\ Seq({i, 1}) = Seq(i..1)
+        /\ Seq({}) # Seq({i})
+        /\ Seq({}) = Seq(1..0)
+        /\ (i = 0 \/ Seq({1 \div i}) = Seq({1}))
+Bad == Seq({i}) = Seq({0})
+Partial == Seq({1}) # Seq({1 \div i})
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Bad",
+        |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
+    );
+    run(source, "Partial", |o| matches!(o, Outcome::Error { .. }));
+}
+
+#[test]
+fn local_seq_operator_compares_its_results() {
+    let source = r"---- MODULE LocalSeq ----
+EXTENDS Naturals
+VARIABLE i
+Init == i = 0
+Next == UNCHANGED i
+Seq(s) == s % 2
+Good == Seq(1) = Seq(3)
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+}
