@@ -8471,6 +8471,42 @@ impl<'a> Emitter<'a> {
         self.unresolved_expr(format!("unresolved module reference {}!{name}", prefix.join("!")))
     }
 
+    fn guess_fold_set_acc_ty(
+        &self,
+        op: &Expr,
+        base: &Expr,
+        set: &Expr,
+        scope: &Scope,
+        expected: Option<&Ty>,
+    ) -> Option<Ty> {
+        let empty_tuple_base = matches!(&base.kind, ExprKind::TupleLit(xs) if xs.is_empty());
+        let base_ty = if empty_tuple_base { None } else { self.guess_expr_ty(base, scope) };
+        if let Some(ty) = base_ty {
+            return Some(ty);
+        }
+        if let Some(ty) = expected {
+            return Some(ty.clone());
+        }
+        let from_op = match &op.kind {
+            ExprKind::Lambda { params, body } if params.len() == 2 => {
+                let mut probe = scope.clone();
+                probe.local_tys.remove(&params[0]);
+                if let Some(Ty::Set(elem)) = self.guess_expr_ty(set, scope) {
+                    probe.local_tys.insert(params[1].clone(), *elem);
+                } else {
+                    probe.local_tys.remove(&params[1]);
+                }
+                self.guess_expr_ty(body, &probe)
+            }
+            ExprKind::Ident(name) => {
+                let eff = self.env.cfg_overrides.get(name).unwrap_or(name);
+                self.env.ops.get(eff).map(|sig| sig.ret.clone())
+            }
+            _ => None,
+        };
+        from_op.or_else(|| empty_tuple_base.then(|| Ty::Seq(Box::new(Ty::Int))))
+    }
+
     fn emit_fold_set(
         &mut self,
         op: &Expr,
@@ -8479,7 +8515,9 @@ impl<'a> Emitter<'a> {
         scope: &Scope,
         expected: Option<&Ty>,
     ) -> String {
-        let acc_ty = self.guess_expr_ty(base, scope).or(expected.cloned()).unwrap_or(Ty::Int);
+        let acc_ty = self
+            .guess_fold_set_acc_ty(op, base, set, scope, expected)
+            .unwrap_or(Ty::Int);
         let elem_ty = match self.guess_expr_ty(set, scope) {
             Some(Ty::Set(elem)) => *elem,
             _ => Ty::Int,
@@ -9961,8 +9999,16 @@ impl<'a> Emitter<'a> {
             // Propagate the sequence context through conditionals and filtered
             // Cartesian products so all operands use the same representation.
             let mut operand = |e: &Expr| {
+                let is_fold_set = matches!(
+                    &e.kind,
+                    ExprKind::Apply { callee, args }
+                        if args.len() == 3
+                            && matches!(&callee.kind, ExprKind::Ident(n) if n == "FoldSet")
+                            && !self.defs.contains_key("FoldSet")
+                );
                 if let Some(Ty::Set(el)) = &set_exp
                     && (matches!(e.kind, ExprKind::SetLit(_) | ExprKind::SetMap { .. })
+                        || is_fold_set
                         || (matches!(el.as_ref(), Ty::Option(_))
                             && matches!(e.kind, ExprKind::SetFilter { .. }))
                         || matches!(el.as_ref(), Ty::Sum(_) | Ty::Seq(_)))
@@ -12947,6 +12993,18 @@ impl<'a> Emitter<'a> {
                                 _ => {}
                             }
                         }
+                        "Append" if args.len() == 2 && !self.defs.contains_key(fname.as_str()) => {
+                            return match self.guess_expr_ty(&args[0], scope) {
+                                Some(Ty::Seq(t)) => Some(Ty::Seq(t)),
+                                Some(Ty::Tuple(ts)) if !ts.is_empty() => {
+                                    Some(Ty::Seq(Box::new(ts[0].clone())))
+                                }
+                                Some(other) => Some(other),
+                                None => self
+                                    .guess_expr_ty(&args[1], scope)
+                                    .map(|t| Ty::Seq(Box::new(t))),
+                            };
+                        }
                         "Tail" | "Append" | "SelectSeq" | "SubSeq" if !args.is_empty() => {
                             return match self.guess_expr_ty(&args[0], scope) {
                                 Some(Ty::Seq(t)) => Some(Ty::Seq(t)),
@@ -12955,6 +13013,15 @@ impl<'a> Emitter<'a> {
                                 }
                                 other => other,
                             };
+                        }
+                        "FoldSet" if args.len() == 3 && !self.defs.contains_key("FoldSet") => {
+                            return self.guess_fold_set_acc_ty(
+                                &args[0],
+                                &args[1],
+                                &args[2],
+                                scope,
+                                None,
+                            );
                         }
                         "ToSet" if args.len() == 1 => {
                             if let Some(Ty::Seq(inner)) = self.guess_expr_ty(&args[0], scope) {

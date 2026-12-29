@@ -303,3 +303,71 @@ Inv ==
     assert_eq!(report.outcome, spock_engine::Outcome::Ok);
     assert_eq!(report.distinct, 2);
 }
+
+#[test]
+fn fold_set_infers_empty_accumulator_type_from_operator_and_set_context() {
+    let code = typechecks(
+        r#"
+---- MODULE FoldAccTy ----
+EXTENDS Integers, FiniteSets, Sequences
+VARIABLES flag, actions
+
+RECURSIVE FoldSet(_,_,_)
+FoldSet(Op(_,_), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE x \in S : TRUE
+         IN FoldSet(Op, Op(v, w), S \ {w})
+
+Drop == "drop"
+Retire == "retire"
+
+KeepValid ==
+    FoldSet(
+        LAMBDA have, act :
+            CASE act = Drop -> IF flag THEN have \cup {Drop} ELSE have
+              [] act = Retire -> have \cup {Retire},
+        {},
+        actions
+    )
+
+Deleted(keep) ==
+    FoldSet(
+        LAMBDA have, act :
+            CASE act = Drop -> have \cup {Drop}
+              [] act = Retire -> IF ~flag THEN have \cup {Retire} ELSE have,
+        {},
+        actions
+    ) \ keep
+
+NoopDiff(other) ==
+    FoldSet(LAMBDA have, act : have, {}, actions) \ other
+
+AsLet ==
+    LET filtered == FoldSet(
+            LAMBDA have, act : IF act = Drop THEN have \cup {act} ELSE have,
+            {},
+            actions
+        )
+    IN Drop \in filtered
+
+AsSeq ==
+    Len(FoldSet(LAMBDA acc, act : Append(acc, act), <<>>, actions)) = Cardinality(actions)
+
+Init == flag = TRUE /\ actions = {Drop, Retire}
+Next == flag' = ~flag /\ UNCHANGED actions
+Inv ==
+    /\ KeepValid = IF flag THEN {Drop, Retire} ELSE {Retire}
+    /\ Deleted({Drop}) = IF flag THEN {} ELSE {Retire}
+    /\ NoopDiff({Drop}) = {}
+    /\ AsLet
+    /\ AsSeq
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    assert!(code.contains("self._fold_set_"), "{code}");
+    let program = spock_types::load("fold_acc_ty.spock", &code, None).unwrap();
+    let report = spock_engine::check(&program, &spock_engine::Options::exact());
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok);
+    assert_eq!(report.distinct, 2);
+}
