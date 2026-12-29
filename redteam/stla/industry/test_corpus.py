@@ -70,6 +70,15 @@ class IndustryInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 execute(model, Path("."), Path("/tool"), "check", 30, "", workers=0)
 
+    def test_address_space_limit_is_explicit_and_positive(self):
+        with patch("runner.populate"), patch("runner.invoke", return_value=(0, 5, "")) as call:
+            for limit in (4, 8):
+                execute({}, Path("."), Path("/tool"), "check", 30, "", spock_gib=limit)
+                self.assertEqual(call.call_args.kwargs["spock_gib"], limit)
+        for bad in (0, -1, True):
+            with self.assertRaises(ValueError):
+                execute({}, Path("."), Path("/tool"), "check", 30, "", spock_gib=bad)
+
     def test_performance_gate(self):
         good = dict(eligible=True, distinct=5, generated=8, depth=2,
                     reference_ns=15, check_ns=4, migrate_ns=3, end_to_end_ns=7)

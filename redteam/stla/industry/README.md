@@ -58,3 +58,7 @@ Use `--workers 8` to give both tools eight workers. With `--repeats 3`, each eli
 Pass `--replay-witnesses` to ask sTLA+ to reproduce a different counterexample for the same configured invariant. The runner first preserves the unrestricted result. It then extends the unchanged module and adds a state constraint over the proposed trace. The filter can restrict which states sTLA+ explores. It cannot add an initial state or transition. A filter may omit fields that cannot be rendered safely. The verifier still requires every typed field of every state and the same invariant to match the new reference log.
 
 The separate `replayed-witness` result never earns timing credit. This check cannot validate deadlocks, liveness or successful searches because restricting the states can change those verdicts. Both logs stay in the output directory. The offline regressions store both logs for any replayed case.
+
+### Memory for large runs
+
+The offline extended suite allows 8 GiB of virtual address space per Spock check and 240 seconds per process. The short smoke test retains its 4 GiB and 20 second limits. For example, WorkQueueV6 builds a temporal graph of over six million states and can exceed the smaller limit. On the live runner use `--spock-gib 8 --seconds 240` to reproduce those limits. The runner records the Spock limit in `run.json`. This virtual address limit includes reserved stacks. It differs from peak resident memory and from sTLA+'s 4096 MiB heap setting.

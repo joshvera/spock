@@ -13,11 +13,13 @@ def key(case):
     return hashlib.sha256((case["project"] + "/" + case["config"] + "\n" + case["module"]).encode()).hexdigest()[:20]
 
 
-def invoke(exe, args, folder, seconds, *, spock, sandbox=True):
+def invoke(exe, args, folder, seconds, *, spock, sandbox=True, spock_gib=4):
     """Include process startup and shutdown. Keep the model directory private."""
     limits = ["prlimit", "--core=0", "--stack=33554432", "--fsize=8388608"]
     if spock:
-        limits.append("--as=4294967296")
+        if type(spock_gib) is not int or spock_gib < 1:
+            raise ValueError("expected a positive Spock address-space limit")
+        limits.append(f"--as={spock_gib << 30}")
     cmd = [
         *limits, "--", "bwrap", "--unshare-all", "--die-with-parent",
         "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib",
@@ -82,7 +84,7 @@ def populate(case, root, work):
         target.write_bytes(data)
 
 
-def execute(case, root, exe, stage, seconds, code=None, *, sandbox=True, workers=1):
+def execute(case, root, exe, stage, seconds, code=None, *, sandbox=True, workers=1, spock_gib=4):
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
     with tempfile.TemporaryDirectory() as tmp:
@@ -102,7 +104,10 @@ def execute(case, root, exe, stage, seconds, code=None, *, sandbox=True, workers
                 args = ["migrate", module, config, "--model", "probe", "-o", "probe.spock"]
             else:
                 raise ValueError(stage)
-        status, ns, log = invoke(exe, args, work, seconds, spock=stage != "reference", sandbox=sandbox)
+        status, ns, log = invoke(
+            exe, args, work, seconds, spock=stage != "reference",
+            sandbox=sandbox, spock_gib=spock_gib,
+        )
         generated = work / "probe.spock"
         result = generated.read_text() if stage == "migrate" and generated.is_file() else None
         return status, ns, log, result

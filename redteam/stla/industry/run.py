@@ -29,7 +29,10 @@ def run_one(case, root, opts, folder, reverse):
         if action == "check" and code is None:
             continue
         exe = opts.stla if action == "reference" else opts.spock
-        status, elapsed, log, generated = execute(case, root, exe, action, opts.seconds, code, workers=opts.workers)
+        status, elapsed, log, generated = execute(
+            case, root, exe, action, opts.seconds, code, workers=opts.workers,
+            spock_gib=opts.spock_gib,
+        )
         (folder / f"{action}.log").write_text(log)
         logs[action] = log
         result[action] = status
@@ -86,12 +89,16 @@ def main():
     p.add_argument("--repeats", type=int, default=0, help="0 for audit, or at least 3 after one warm-up")
     p.add_argument("--sources", type=Path, help="local root for the projects without archived bytes")
     p.add_argument("--fetch", action="store_true", help="fetch missing files from pinned revisions")
+    p.add_argument("--spock-gib", type=int, default=4,
+                   help="Spock virtual address-space limit in GiB (default 4)")
     p.add_argument("--all", action="store_true", help="include projects without archived bytes")
     p.add_argument("--replay-witnesses", action="store_true",
                    help="ask sTLA+ to reproduce alternate invariant counterexamples")
     p.add_argument("--project", action="append", default=[])
     p.add_argument("--keys", type=Path, help="one case key per line")
     opts = p.parse_args()
+    if opts.spock_gib < 1:
+        p.error("expected a positive Spock address-space limit")
     if opts.workers < 1:
         p.error("expected a positive worker count")
     if (opts.repeats != 0 and opts.repeats < 3) or opts.seconds <= 0:
@@ -113,7 +120,7 @@ def main():
         spock=digest(opts.spock), stla=digest(opts.stla), corpus=digest(BASE / "models.json"),
         system=platform.platform(), cpus=sorted(os.sched_getaffinity(0)),
         repeats=opts.repeats, seconds=opts.seconds, count=len(selected), workers=opts.workers,
-        replay_witnesses=opts.replay_witnesses,
+        replay_witnesses=opts.replay_witnesses, spock_gib=opts.spock_gib,
     ), indent=2))
     counts = collections.Counter()
     passed = 0

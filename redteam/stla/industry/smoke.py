@@ -18,7 +18,7 @@ def main():
     p.add_argument("--spock", type=Path, required=True)
     p.add_argument("--extended", action="store_true", help="include larger and repeated model variants")
     opts = p.parse_args()
-    timeout = 90 if opts.extended else 20
+    timeout = 240 if opts.extended else 20
     exe = opts.spock.resolve(strict=True)
     manifest = read_manifest()
     index = {key(c): c for c in cases(manifest)}
@@ -39,7 +39,10 @@ def main():
             m, _, output, code = execute(case, root, exe, "migrate", timeout, sandbox=False)
             status = "import-failed"
             if m == 0 and code:
-                rc, _, log, _ = execute(case, root, exe, "check", timeout, code, sandbox=False)
+                rc, _, log, _ = execute(
+                    case, root, exe, "check", timeout, code, sandbox=False,
+                    spock_gib=8 if opts.extended else 4,
+                )
                 config = (root / case["project"] / case["config"]).read_text(errors="replace")
                 model = dict(
                     migration=output, code=code, config=config,
