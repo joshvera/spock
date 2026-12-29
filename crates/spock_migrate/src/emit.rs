@@ -6769,7 +6769,12 @@ impl<'a> Emitter<'a> {
                         // Binding a state alias to its current value would lose
                         // the identity needed by primes, including under ENABLED.
                         let state_alias = matches!(&ld.body.kind, ExprKind::Ident(n) if self.var_set.contains(n.as_str()));
+                        // An untyped empty set acquires its element type at each use.
+                        // In particular it can be the domain of an empty function.
+                        let empty_literal =
+                            matches!(&ld.body.kind, ExprKind::SetLit(xs) if xs.is_empty());
                         if state_alias
+                            || empty_literal
                             || depends_on_lazy
                             || (body_has_if && self.expr_may_choose(&ld.body, 0))
                         {
@@ -8082,6 +8087,35 @@ impl<'a> Emitter<'a> {
         matches!(bounds, [b] if self.known_empty_set(&b.domain) == Some(true))
     }
 
+    // The empty tuple and the function with empty domain are identical.
+    // Compare these values and their singleton sets without assigning a
+    // fictitious element type or demanding the body of an empty function.
+    fn same_empty_value(&self, lhs: &Expr, rhs: &Expr) -> bool {
+        let empty_fn = |e: &Expr| match &e.kind {
+            ExprKind::TupleLit(xs) => xs.is_empty(),
+            ExprKind::FuncLit { bounds, .. } => self.empty_binder(bounds),
+            _ => false,
+        };
+        let singleton_fn = |e: &Expr| match &e.kind {
+            ExprKind::SetLit(xs) => matches!(xs.as_slice(), [x] if empty_fn(x)),
+            ExprKind::FuncSet { domain, codomain } => {
+                self.known_empty_set(domain) == Some(true)
+                    && self.known_empty_set(codomain).is_some()
+            }
+            _ => false,
+        };
+        let singleton_set = |e: &Expr| match &e.kind {
+            ExprKind::SetLit(xs) => {
+                matches!(xs.as_slice(), [x] if self.known_empty_set(x) == Some(true))
+            }
+            ExprKind::Prefix(PrefixOp::Powerset, arg) => self.known_empty_set(arg) == Some(true),
+            _ => false,
+        };
+        (empty_fn(lhs) && empty_fn(rhs))
+            || (singleton_fn(lhs) && singleton_fn(rhs))
+            || (singleton_set(lhs) && singleton_set(rhs))
+    }
+
     fn emit_infix(
         &mut self,
         op: &InfixOp,
@@ -8149,9 +8183,7 @@ impl<'a> Emitter<'a> {
                     }
                     return ((left == right) == matches!(op, InfixOp::Eq)).to_string();
                 }
-                if matches!((&lhs.kind, &rhs.kind),
-                    (ExprKind::TupleLit(a), ExprKind::TupleLit(b)) if a.is_empty() && b.is_empty())
-                {
+                if self.same_empty_value(lhs, rhs) {
                     return matches!(op, InfixOp::Eq).to_string();
                 }
             }
