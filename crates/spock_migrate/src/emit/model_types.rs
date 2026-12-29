@@ -11,22 +11,39 @@ type Tags = BTreeMap<char, Vec<String>>;
 #[derive(Default)]
 pub(super) struct ModelTypes(HashMap<String, Tags>);
 
+fn atom_tag(atom: &str) -> char {
+    match atom.as_bytes() {
+        [tag, b'_', _, ..] => *tag as char,
+        _ => '\0',
+    }
+}
+
 impl ModelTypes {
     pub(super) fn collect(em: &Emitter<'_>, used: &HashSet<String>) -> Self {
         let mut groups = Self::default();
+        let mut renamed = HashMap::new();
         for item in &em.cfg.constants {
             if let AssignKind::Value(CfgVal::ModelValue(atom)) = &item.kind
                 && item.module.is_none()
-                && let [tag, b'_', _, ..] = atom.as_bytes()
                 && let Some(info) = em.env.consts.get(&item.name)
-                && !em.is_unused_bare_mv_const(info, used)
                 && let Ty::Atom(carrier) = &info.ty
             {
+                // Aliases can rename a member even when the constant itself
+                // is unused. Keep the correspondence local to its carrier.
+                if let Some(name) = &info.model_value
+                    && name != atom
+                {
+                    renamed.insert((carrier, atom), name);
+                }
+                let tag = atom_tag(atom);
+                if tag == '\0' || em.is_unused_bare_mv_const(info, used) {
+                    continue;
+                }
                 groups
                     .0
                     .entry(carrier.clone())
                     .or_default()
-                    .entry(*tag as char)
+                    .entry(tag)
                     .or_default()
                     .push(info.spock_name.clone());
             }
@@ -38,21 +55,15 @@ impl ModelTypes {
             if let AssignKind::Value(CfgVal::Set(values)) = &item.kind
                 && item.module.is_none()
                 && let Some(info) = em.env.atom_types.get(&item.name)
-                && !values.is_empty()
+                && let Some(CfgVal::ModelValue(first)) = values.first()
                 && values.len() == info.model_atoms.len()
-                && values
-                    .iter()
-                    .zip(&info.model_atoms)
-                    .all(|(value, name)| matches!(value, CfgVal::ModelValue(raw) if raw == name))
+                && values.iter().zip(&info.model_atoms).all(|(value, name)| {
+                    matches!(value, CfgVal::ModelValue(raw)
+                        if atom_tag(raw) == atom_tag(first)
+                            && renamed.get(&(&info.spock_name, raw)).copied().unwrap_or(raw) == name)
+                })
             {
-                let kind = |atom: &String| match atom.as_bytes() {
-                    [ch, b'_', _, ..] => *ch as char,
-                    _ => '\0',
-                };
-                let first = kind(&info.model_atoms[0]);
-                if info.model_atoms.iter().all(|atom| kind(atom) == first) {
-                    groups.0.insert(info.spock_name.clone(), BTreeMap::from([(first, vec![])]));
-                }
+                groups.0.insert(info.spock_name.clone(), BTreeMap::from([(atom_tag(first), vec![])]));
             }
         }
         // Ordinary models have no extra work at comparison sites.

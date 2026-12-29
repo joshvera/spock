@@ -70,3 +70,41 @@ Inv == {predicate}
         );
     }
 }
+
+#[test]
+fn configured_atom_renaming_preserves_tags_of_unnamed_peers() {
+    // A scalar alias renames A_1 to a_1_atom in the carrier. Only the
+    // original spelling determines its tag. A_2 has no scalar name.
+    let source = r"---- MODULE Aliased ----
+CONSTANTS Nodes, First, Other
+VARIABLE x
+Init == x \in Nodes
+Next == UNCHANGED x
+Inv == x = First \/ x # Other
+====";
+    for (nodes, first, other, error) in [
+        ("A_1,A_2", "A_1", "B_1", true),
+        ("A_1,A_2", "A_2", "a_3", true),
+        ("A_1,A_2", "A_1", "A_3", false),
+        ("A_1,k", "A_1", "B_1", false),
+        ("K,M", "K", "B_1", false),
+    ] {
+        let cfg = format!(
+            "CONSTANTS Nodes = {{{nodes}}} First = {first} Other = {other}\nINIT Init\nNEXT Next\nINVARIANT Inv"
+        );
+        for optimize in [true, false] {
+            let m =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let program = spock_types::load("aliases.spock", &m.code, None).unwrap();
+            let result = check(&program, &Options::exact());
+            assert!(result.unchecked.is_empty());
+            match result.outcome {
+                Outcome::Error { trace, .. } if error => assert_eq!(trace.len(), 1),
+                Outcome::Ok if !error => assert_eq!(result.distinct, 2),
+                other => panic!("{other:?}\n{cfg}\n{}", m.code),
+            }
+        }
+    }
+}
