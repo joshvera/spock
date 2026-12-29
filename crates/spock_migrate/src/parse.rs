@@ -1883,10 +1883,17 @@ impl std::ops::Deref for Lowering<'_> {
 
 impl Lowering<'_> {
     fn declare(&mut self, node: Node<'_>) {
-        if node.kind() == "local_definition" {
+        if matches!(node.kind(), "local_definition" | "constant_declaration") {
             for child in node.named_children(&mut node.walk()) {
                 self.declare(child);
             }
+        } else if node.kind() == "operator_declaration"
+            && let Some(name) = node.child_by_field_name("name")
+            && name.kind().ends_with("_op_symbol")
+            && let Some(symbol) = name.named_child(0)
+        {
+            // Keep the spelling used by a symbolic constant's .cfg override.
+            self.symbols.insert(symbol.kind(), text_of(name, self).to_owned());
         } else if node.kind() == "operator_definition"
             && let Some(name) = node.child_by_field_name("name")
             && name.kind().ends_with("_op_symbol")

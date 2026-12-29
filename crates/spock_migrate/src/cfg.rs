@@ -70,6 +70,7 @@ fn is_keyword(s: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Tok {
     Ident(String),
+    Symbol(String),
     Int(i64),
     Str(String),
     Eq,
@@ -193,6 +194,22 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                     i += 1;
                 }
                 toks.push(Tok::Ident(src[start..i].to_string()));
+            }
+            b'\\' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                toks.push(Tok::Symbol(src[start..i].to_owned()));
+            }
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'.' | b'<' | b'>' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i] == b || bytes[i] == b'=') {
+                    i += 1;
+                }
+                toks.push(Tok::Symbol(src[start..i].to_owned()));
             }
             other => {
                 // Skip rare punctuation like `(` / `)` around overrides if any.
@@ -327,9 +344,14 @@ pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
                 }
             }
             "CONSTANT" | "CONSTANTS" => {
-                while let Some(Tok::Ident(name)) = toks.get(i) {
+                while let Some(Tok::Ident(name) | Tok::Symbol(name)) = toks.get(i) {
                     if is_keyword(name) {
                         break;
+                    }
+                    if matches!(toks[i], Tok::Symbol(_))
+                        && !matches!(toks.get(i + 1), Some(Tok::LArrow))
+                    {
+                        return Err(format!("expected <- after operator {name} in .cfg"));
                     }
                     let cname = name.clone();
                     i += 1;
@@ -347,7 +369,12 @@ pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
                         Some(Tok::LArrow) => {
                             i += 1;
                             let module = take_module(&toks, &mut i)?;
-                            let target = take_name(&toks, &mut i, "<-")?;
+                            let target = if let Some(Tok::Symbol(name)) = toks.get(i) {
+                                i += 1;
+                                name.clone()
+                            } else {
+                                take_name(&toks, &mut i, "<-")?
+                            };
                             cfg.constants.push(ConstAssignment {
                                 name: cname,
                                 module,

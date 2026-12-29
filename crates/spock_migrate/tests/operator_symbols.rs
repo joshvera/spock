@@ -83,3 +83,48 @@ fn a_symbol_in_argument_or_prefix_position_does_not_declare_it() {
         assert!(err.contains("undeclared operator '+'"), "{err}");
     }
 }
+
+#[test]
+fn configured_replacements_reach_prefix_and_infix_calls() {
+    let source = r"---- MODULE Overrides ----
+EXTENDS Naturals, Sequences
+CONSTANTS _++_, Plus(_, _), Measure(_)
+VARIABLE x
+Pair(a, b) == <<a, b>>
+Init == x = 2
+Next == x' = x
+Good == /\ x ++ 1 = <<2, 1>>
+        /\ Plus(x, 3) = 5
+        /\ (x \circ 4) = 6
+        /\ Measure(<<1, 2, 3>>) = 3
+Bad == (x \o 4) = 8
+====";
+    for optimize in [false, true] {
+        for invariant in ["Good", "Bad"] {
+            let cfg = format!(
+                r"INIT Init NEXT Next INVARIANT {invariant}
+CONSTANTS ++ <- Pair Plus <- + \o <- + Measure <- Len"
+            );
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let m = migrate_str(source, Some(&cfg), &opts).unwrap();
+            assert!(m.diagnostics.is_empty(), "{:?}\n{}", m.diagnostics, m.code);
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let p = spock_types::load("overrides.spock", &m.code, None).unwrap();
+            let report = check(&p, &Options { workers: 1, ..Options::exact() });
+            if invariant == "Good" {
+                assert_eq!(report.outcome, Outcome::Ok);
+                assert_eq!((report.distinct, report.generated), (1, 2));
+            } else {
+                assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
+            }
+        }
+    }
+    for cfg in [
+        "CONSTANTS ++ <- Len",
+        "CONSTANT Measure <- +",
+        "CONSTANT Plus = +",
+        "CONSTANTS Plus <- **",
+    ] {
+        assert!(migrate_str(source, Some(cfg), &MigrateOptions::default()).is_err(), "{cfg}");
+    }
+}

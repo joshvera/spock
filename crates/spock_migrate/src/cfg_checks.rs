@@ -218,6 +218,70 @@ pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), 
     Ok(())
 }
 
+// Built-in infix operators are represented directly in the AST. Handle
+// them before inference, so an override can also change the operand types.
+fn infix(module: &TlaModule, name: &str) -> Option<InfixOp> {
+    if module.constants.iter().any(|c| c.name == name) {
+        return None;
+    }
+    if matches!(name, r"\o" | r"\circ") {
+        return module.extends.iter().any(|m| m == "Sequences").then_some(InfixOp::Concat);
+    }
+    if !module.extends.iter().any(|m| matches!(m.as_str(), "Naturals" | "Integers" | "Reals")) {
+        return None;
+    }
+    Some(match name {
+        "+" => InfixOp::Add,
+        "-" => InfixOp::Sub,
+        "*" => InfixOp::Mul,
+        r"\div" => InfixOp::Div,
+        "%" => InfixOp::Mod,
+        "^" => InfixOp::Pow,
+        ".." => InfixOp::Range,
+        "<" => InfixOp::Lt,
+        ">" => InfixOp::Gt,
+        "<=" | r"\leq" => InfixOp::Le,
+        ">=" | r"\geq" => InfixOp::Ge,
+        _ => return None,
+    })
+}
+
+struct BuiltinOverride<'a> {
+    source: &'a str,
+    source_op: Option<InfixOp>,
+    target: &'a str,
+    target_op: Option<InfixOp>,
+}
+
+fn rewrite_calls(expr: &Expr, overrides: &[BuiltinOverride<'_>]) -> Expr {
+    let out = crate::parse::map_expr_children_mut(expr, &mut |e| rewrite_calls(e, overrides));
+    let item = overrides.iter().find(|item| match &out.kind {
+        ExprKind::Apply { callee, .. } => {
+            matches!(&callee.kind, ExprKind::Ident(n) if n == item.source)
+        }
+        ExprKind::Infix(op, _, _) => item.source_op.as_ref() == Some(op),
+        _ => false,
+    });
+    let Some(item) = item else { return out };
+    let args = match out.kind {
+        ExprKind::Apply { args, .. } => args,
+        ExprKind::Infix(_, a, b) => vec![*a, *b],
+        _ => unreachable!(),
+    };
+    let kind = if let Some(op) = &item.target_op {
+        match <[Expr; 2]>::try_from(args) {
+            Ok([a, b]) => ExprKind::Infix(op.clone(), Box::new(a), Box::new(b)),
+            Err(_) => ExprKind::Unsupported(format!("wrong arity for {}", item.source)),
+        }
+    } else {
+        ExprKind::Apply {
+            callee: Box::new(Expr::new(ExprKind::Ident(item.target.to_owned()), expr.span)),
+            args,
+        }
+    };
+    Expr::new(kind, expr.span)
+}
+
 /// Interpret a nullary definition override before inference. The emitter already
 /// handles constant assignments and calls with arguments, but references to
 /// a named state expression would otherwise still call its old definition.
@@ -237,10 +301,11 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result
                 }
                 "Append" | "SelectSeq" => Some(2),
                 "SubSeq" => Some(3),
-                _ => None,
+                _ => infix(module, name).map(|_| 2),
             })
     };
     let mut replace = Vec::new();
+    let mut builtins = Vec::new();
     for entry in &cfg.constants {
         let source = &entry.name;
         if let Some(scope) = &entry.module
@@ -273,6 +338,31 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result
                 ".cfg override {source} <- {target} requires {lhs} arguments, found {rhs}"
             ));
         }
+        let source_op = infix(module, source);
+        let target_op = infix(module, target);
+        // The parser lowers spellings such as \o and \circ to one operator.
+        // The same alias cannot turn a rejected chain into a single rewrite.
+        if let Some(op) = &target_op
+            && cfg.constants.iter().any(|other| {
+                other.module == entry.module
+                    && infix(module, &other.name).as_ref() == Some(op)
+                    && matches!(other.kind, AssignKind::Override(_))
+            })
+        {
+            return Err(format!("chained overrides through {target} in .cfg"));
+        }
+        if lhs > 0
+            && (source_op.is_some()
+                || target_op.is_some()
+                || module.constants.iter().any(|c| &c.name == source)
+                    && !module.defs.iter().any(|d| &d.name == target)
+                    && !module.constants.iter().any(|c| &c.name == target))
+        {
+            if entry.module.is_some() {
+                return Err(format!("unsupported scoped operator override {source} <- {target}"));
+            }
+            builtins.push(BuiltinOverride { source, source_op, target, target_op });
+        }
         if lhs == 0
             && let Some(index) = module.defs.iter().position(|op| &op.name == source)
             && let Some(def) = module.defs.iter().find(|op| &op.name == target)
@@ -292,6 +382,14 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result
     }
     for (index, body) in replace {
         module.defs[index].body = body;
+    }
+    if !builtins.is_empty() {
+        for def in &mut module.defs {
+            def.body = rewrite_calls(&def.body, &builtins);
+        }
+        for assumption in &mut module.assumes {
+            assumption.expr = rewrite_calls(&assumption.expr, &builtins);
+        }
     }
     Ok(())
 }
