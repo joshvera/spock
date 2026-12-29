@@ -13,12 +13,15 @@
 mod live;
 
 use std::{
+    cell::RefCell,
     ffi::{CStr, CString, c_char, c_int, c_void},
     io::Write,
+    marker::PhantomData,
     mem,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
+    rc::Rc,
     sync::OnceLock,
     time::Instant,
 };
@@ -299,6 +302,8 @@ struct CudaCtx {
     sm_count: usize,
     l2_bytes: usize,
     total_mem: usize,
+    // Only the resident worker keeps modules between checks.
+    modules: Option<RefCell<Vec<CachedModule>>>,
 }
 
 // The driver is process-wide. Contexts must still be created, used and
@@ -381,6 +386,7 @@ impl CudaCtx {
             sm_count: sm_count.max(16) as usize,
             l2_bytes: l2_bytes.max(2 << 20) as usize,
             total_mem,
+            modules: None,
         })
     }
 
@@ -421,7 +427,19 @@ impl CudaCtx {
         Ok(buf)
     }
 
-    fn load_ptx(&self, ptx: &str) -> Result<CudaMod<'_>, (CuResult, String)> {
+    fn load_ptx(&self, ptx: &str, cache_enabled: bool) -> Result<CudaMod<'_>, (CuResult, String)> {
+        // PTX compilation and disk-cache validation have already run. Match
+        // the complete image in this context. The most recent entry is last.
+        let cache = self.modules.as_ref().filter(|_| cache_enabled && ptx.len() <= MAX_MODULE_PTX);
+        if let Some(cache) = cache {
+            let mut entries = cache.borrow_mut();
+            if let Some(index) = entries.iter().position(|entry| entry.ptx.as_ref() == ptx) {
+                let hit = entries.remove(index);
+                let owner = Rc::clone(&hit.owner);
+                entries.push(hit);
+                return Ok(CudaMod { owner, _context: PhantomData });
+            }
+        }
         let mut c_ptx = Vec::with_capacity(ptx.len() + 1);
         c_ptx.extend_from_slice(ptx.as_bytes());
         c_ptx.push(0);
@@ -438,7 +456,20 @@ impl CudaCtx {
             )
         };
         self.api.check(code, "cuModuleLoadDataEx").map_err(|reason| (code, reason))?;
-        Ok(CudaMod { api: self.api, module })
+        let owner = Rc::new(LoadedModule { api: self.api, module });
+        if let Some(cache) = cache
+            && !ptx.split_ascii_whitespace().any(|word| word.starts_with(".global"))
+        {
+            // Generated kernels receive state through arguments. Keep no
+            // module declaring mutable device globals across checks.
+            let mut entries = cache.borrow_mut();
+            if entries.len() == MAX_MODULES {
+                // An active tier can still hold a reference to an evicted module.
+                entries.remove(0);
+            }
+            entries.push(CachedModule { ptx: ptx.into(), owner: Rc::clone(&owner) });
+        }
+        Ok(CudaMod { owner, _context: PhantomData })
     }
 
     fn launch(
@@ -481,6 +512,8 @@ impl CudaCtx {
 
 impl Drop for CudaCtx {
     fn drop(&mut self) {
+        // Unload retained modules while their owning context is still live.
+        drop(self.modules.take());
         if !self.ctx.is_null() {
             // SAFETY: `self.ctx` was created by `cuCtxCreate_v2` and is destroyed once here.
             unsafe {
@@ -590,25 +623,42 @@ impl Drop for CudaBuf<'_> {
     }
 }
 
-struct CudaMod<'a> {
-    api: &'a CudaApi,
+const MAX_MODULES: usize = 4;
+const MAX_MODULE_PTX: usize = 2 * 1024 * 1024;
+
+struct CachedModule {
+    ptx: Box<str>,
+    owner: Rc<LoadedModule>,
+}
+
+struct LoadedModule {
+    api: &'static CudaApi,
     module: CuModule,
+}
+
+// The cache and active launches share ownership. A checked-out handle
+// cannot outlive the context that loaded it, even after eviction.
+struct CudaMod<'a> {
+    owner: Rc<LoadedModule>,
+    _context: PhantomData<&'a CudaCtx>,
 }
 
 impl CudaMod<'_> {
     fn func(&self, name: &str) -> Result<CuFunction, String> {
         let cname = CString::new(name).map_err(|e| format!("kernel name {name:?}: {e}"))?;
         let mut f: CuFunction = ptr::null_mut();
-        // SAFETY: `self.module` is a live `CUmodule` and `cname` is NUL-terminated.
-        self.api.check(
-            unsafe { (self.api.cuModuleGetFunction)(&mut f, self.module, cname.as_ptr()) },
+        // SAFETY: the owner holds a live module and cname is NUL-terminated.
+        self.owner.api.check(
+            unsafe {
+                (self.owner.api.cuModuleGetFunction)(&mut f, self.owner.module, cname.as_ptr())
+            },
             &format!("cuModuleGetFunction({name})"),
         )?;
         Ok(f)
     }
 }
 
-impl Drop for CudaMod<'_> {
+impl Drop for LoadedModule {
     fn drop(&mut self) {
         if !self.module.is_null() {
             // SAFETY: `self.module` was loaded by `cuModuleLoadDataEx` and is unloaded once here.
@@ -1024,7 +1074,7 @@ fn load_or_compile<'a>(
             "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget before ptxas"
         ));
     }
-    let (module, ptx_len) = match ctx.load_ptx(&ptx) {
+    let (module, ptx_len) = match ctx.load_ptx(&ptx, cache_path.is_some()) {
         Ok(m) => (m, ptx.len()),
         Err((code, _)) if from_cache && rejected_image(code) => {
             if let Some(ref path) = cache_path {
@@ -1034,7 +1084,7 @@ fn load_or_compile<'a>(
             if retry >= deadline {
                 return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
             }
-            let (fresh_ptx, _, _) = compile_cuda_to_ptx(
+            let (fresh_ptx, fresh_path, _) = compile_cuda_to_ptx(
                 src,
                 ctx.sm_major,
                 ctx.sm_minor,
@@ -1048,7 +1098,10 @@ fn load_or_compile<'a>(
                     "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget before ptxas"
                 ));
             }
-            (ctx.load_ptx(&fresh_ptx).map_err(|(_, reason)| reason)?, fresh_ptx.len())
+            (
+                ctx.load_ptx(&fresh_ptx, fresh_path.is_some()).map_err(|(_, reason)| reason)?,
+                fresh_ptx.len(),
+            )
         }
         Err((_, reason)) => return Err(reason),
     };
@@ -1246,13 +1299,14 @@ pub struct CudaSession {
 impl CudaSession {
     /// Initialize the driver and make the worker's context current.
     pub fn new() -> Result<Self, String> {
-        let ctx = CudaCtx::new()?;
+        let mut ctx = CudaCtx::new()?;
         check_process()?;
+        ctx.modules = Some(RefCell::default());
         Ok(Self { context: CheckContext { ctx: Some(ctx), resident: true } })
     }
 
-    /// Run a complete check with fresh modules, buffers and search state.
-    /// Passing None disables Spock's on-disk PTX cache for this request.
+    /// Run a complete check with fresh buffers and search state.
+    /// Passing None bypasses both the disk PTX cache and module reuse.
     pub fn check(
         &mut self,
         program: &spock_ir::Program,
@@ -1322,7 +1376,7 @@ impl CheckContext {
         }
         let result = run(&ctx)?;
         if self.resident {
-            // All request-local modules and buffers have now been dropped.
+            // All request-local handles and buffers have now been dropped.
             // Surface asynchronous failures before permitting another check.
             check_process()?;
             ctx.sync()?;
@@ -1409,6 +1463,36 @@ fn resident_checks_keep_only_the_context() {
         assert!(session.healthy());
         assert_eq!(session.context.ctx.as_ref().unwrap().ctx, original);
     }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn resident_modules_match_exact_images_and_respect_cache_policy() {
+    let image = |n: usize| {
+        format!(
+            ".version 6.4\n.target sm_75\n.address_size 64\n.visible .entry probe{n}() {{ ret; }}\n"
+        )
+    };
+    let session = CudaSession::new().unwrap();
+    let ctx = session.context.ctx.as_ref().unwrap();
+    let first = ctx.load_ptx(&image(0), true).unwrap();
+    let hit = ctx.load_ptx(&image(0), true).unwrap();
+    assert!(Rc::ptr_eq(&first.owner, &hit.owner));
+    let uncached = ctx.load_ptx(&image(0), false).unwrap();
+    assert!(!Rc::ptr_eq(&first.owner, &uncached.owner));
+    let mutable = format!("{}\n.global .u32 counter;\n", image(20));
+    let a = ctx.load_ptx(&mutable, true).unwrap();
+    let b = ctx.load_ptx(&mutable, true).unwrap();
+    assert!(!Rc::ptr_eq(&a.owner, &b.owner));
+    for n in 1..=MAX_MODULES {
+        let other = ctx.load_ptx(&image(n), true).unwrap();
+        assert!(!Rc::ptr_eq(&first.owner, &other.owner));
+    }
+    assert_eq!(ctx.modules.as_ref().unwrap().borrow().len(), MAX_MODULES);
+    // The original handle remains usable after eviction.
+    first.func("probe0").unwrap();
+    let fresh = ctx.load_ptx(&image(0), true).unwrap();
+    assert!(!Rc::ptr_eq(&first.owner, &fresh.owner));
 }
 
 #[test]
