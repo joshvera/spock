@@ -1907,6 +1907,37 @@ impl Lowering<'_> {
         }
     }
 
+    fn unary(&self, sym: &str, operand: Expr, node: Node<'_>) -> Expr {
+        let sp = span_of(node);
+        if let Some(name) = self.symbols.get(sym) {
+            return Lowering::call(name, vec![operand], sp);
+        }
+        if sym == "prime" {
+            return Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(operand)), sp);
+        }
+        let op = match sym {
+            "lnot" => PrefixOp::Not,
+            "negative" => PrefixOp::Neg,
+            "domain" => PrefixOp::Domain,
+            "powerset" => PrefixOp::Powerset,
+            "union" => PrefixOp::Union,
+            "unchanged" => PrefixOp::Unchanged,
+            "enabled" => PrefixOp::Enabled,
+            "always" => PrefixOp::Always,
+            "eventually" => PrefixOp::Eventually,
+            _ => {
+                return Expr::new(ExprKind::Unsupported(text_of(node, self).into()), sp);
+            }
+        };
+        // Fold negative integer literal `-1` directly into `Int(-1)`.
+        if op == PrefixOp::Neg
+            && let ExprKind::Int(n) = operand.kind
+        {
+            return Expr::new(ExprKind::Int(-n), sp);
+        }
+        Expr::new(ExprKind::Prefix(op, Box::new(operand)), sp)
+    }
+
     fn infix(&self, sym: &str, lhs: Expr, rhs: Expr, sp: Span) -> Expr {
         if let Some(name) = self.symbols.get(sym) {
             return Lowering::call(name, vec![lhs, rhs], sp);
@@ -2446,30 +2477,7 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
                 .child_by_field_name("rhs")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing rhs".into()), sp));
-            if let Some(name) = src.symbols.get(sym) {
-                return Lowering::call(name, vec![rhs], sp);
-            }
-            let op = match sym {
-                "lnot" => PrefixOp::Not,
-                "negative" => PrefixOp::Neg,
-                "domain" => PrefixOp::Domain,
-                "powerset" => PrefixOp::Powerset,
-                "union" => PrefixOp::Union,
-                "unchanged" => PrefixOp::Unchanged,
-                "enabled" => PrefixOp::Enabled,
-                "always" => PrefixOp::Always,
-                "eventually" => PrefixOp::Eventually,
-                _ => {
-                    return Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp);
-                }
-            };
-            // Fold negative integer literal `-1` directly into `Int(-1)`.
-            if op == PrefixOp::Neg
-                && let ExprKind::Int(n) = rhs.kind
-            {
-                return Expr::new(ExprKind::Int(-n), sp);
-            }
-            Expr::new(ExprKind::Prefix(op, Box::new(rhs)), sp)
+            src.unary(sym, rhs, node)
         }
 
         "bound_postfix_op" => {
@@ -2478,13 +2486,7 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
                 .child_by_field_name("lhs")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing lhs".into()), sp));
-            if let Some(name) = src.symbols.get(sym) {
-                return Lowering::call(name, vec![lhs], sp);
-            }
-            match sym {
-                "prime" => Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(lhs)), sp),
-                _ => Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp),
-            }
+            src.unary(sym, lhs, node)
         }
 
         "bound_infix_op" => {
@@ -2517,20 +2519,18 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
                         sp,
                     );
                 }
-                if let Some(id) = src.symbols.get(symbol.kind()) {
-                    return Lowering::call(
-                        id,
-                        args.into_iter().map(|n| lower_expr(n, src)).collect(),
-                        sp,
-                    );
+                if matches!(name.kind(), "prefix_op_symbol" | "postfix_op_symbol")
+                    && let [arg] = args.as_slice()
+                {
+                    return src.unary(symbol.kind(), lower_expr(*arg, src), node);
                 }
             }
             Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp)
         }
 
         // Higher-order operators may accept a symbol as an actual parameter.
-        // Wrap an infix operation in a lambda for the ordinary beta reducer.
-        "infix_op_symbol" => {
+        // Wrap built-in operations in lambdas for the ordinary beta reducer.
+        "infix_op_symbol" | "prefix_op_symbol" | "postfix_op_symbol" => {
             let Some(symbol) = node.named_child(0) else {
                 return Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp);
             };
@@ -2538,14 +2538,15 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
                 return Expr::new(ExprKind::Ident(name.clone()), sp);
             }
             let arg = |s: &str| Expr::new(ExprKind::Ident(s.to_owned()), sp);
-            let body = src.infix(symbol.kind(), arg("_lhs"), arg("_rhs"), sp);
-            Expr::new(
-                ExprKind::Lambda {
-                    params: vec!["_lhs".into(), "_rhs".into()],
-                    body: Box::new(body),
-                },
-                sp,
-            )
+            let (params, body) = if node.kind() == "infix_op_symbol" {
+                (
+                    vec!["_lhs".into(), "_rhs".into()],
+                    src.infix(symbol.kind(), arg("_lhs"), arg("_rhs"), sp),
+                )
+            } else {
+                (vec!["_arg".into()], src.unary(symbol.kind(), arg("_arg"), node))
+            };
+            Expr::new(ExprKind::Lambda { params, body: Box::new(body) }, sp)
         }
 
         "bound_op" => {
