@@ -1,0 +1,561 @@
+"""Concrete trace equality across the representations emitted by both tools."""
+import json
+import unittest
+
+if __package__:
+    from .test_compare_industry import CONFIG, SOURCE, TRACE, failure
+    from .compare import classify
+else:
+    from test_compare_industry import CONFIG, SOURCE, TRACE, failure
+    from compare import classify
+
+
+class StructuredWitnessTests(unittest.TestCase):
+    def check(self, ty, value, printed, *, declarations="", expected=True):
+        trace = json.loads(failure())["trace"]
+        for frame in trace:
+            frame["state"]["history"] = value
+        ref = TRACE
+        for prior in ("<<>>", "<<1, 2>>", "<<1, 2, 2>>"):
+            ref = ref.replace("history = " + prior + "\n", "history = " + printed + "\n")
+        code = declarations + SOURCE.replace("history: Seq<Int>", f"history: {ty}")
+        row = classify(12, ref, 12, failure(trace=trace), code=code, config=CONFIG)
+        self.assertFalse(row["eligible"])
+        self.assertEqual(row["status"], "witness-match" if expected else "same-failure-class-review", row)
+
+    def test_nested_sets_of_records_in_a_map_keep_keys_and_field_names(self):
+        decl = "struct Entry { request_id: Int, labels: Set<String>, ready: Bool, }\n"
+        ty = "Map<String, Set<Entry>>"
+        label = "], @@ x |-> 8"
+        value = [["x", []], ["Y", [dict(request_id=2, labels=[label, "a"], ready=False)]]]
+        printed = '[ Y |-> {[labels |-> {"a", "], @@ x |-> 8"}, ready |-> FALSE,\n  requestID |-> 2]}, x |-> {} ]'
+        self.check(ty, value, printed, declarations=decl)
+        for old, new in (("Y |", "y |"), ("FALSE", "0"), ("requestID", "id"),
+                         ("FALSE", "TRUE"), ("x |-> {}", "Y |-> {}"), ("x |-> {}", "x |-> {}, more |-> {}"),
+                         ("8", "9"), ("2]", "2, requestID |-> 2]")):
+            with self.subTest(old=old, new=new):
+                self.check(ty, value, printed.replace(old, new, 1), declarations=decl, expected=False)
+        self.check(ty, value + [["x", []]], printed, declarations=decl, expected=False)
+        self.check(ty, value, printed, declarations=decl + decl, expected=False)
+
+    def test_integer_map_keys_are_one_based_when_printed_as_tuples(self):
+        decl = "type Pages = 1..=N;\n"
+        ty = "Map<Pages, Seq<(Bool, Int)>>"
+        value = [[2, []], [1, [[True, -1], [False, 5]]]]
+        printed = "<< << <<TRUE, -1>>, <<FALSE, 5>> >>, <<>> >>"
+        self.check(ty, value, printed, declarations=decl)
+        for bad in ([[2, []], [0, value[1][1]]], [[2, []], [1, list(reversed(value[1][1]))]],
+                    [[2, []], [1, [[1, -1], [False, 5]]]], [[1, []], [1, value[1][1]]], value[:1]):
+            self.check(ty, bad, printed, declarations=decl, expected=False)
+        self.check(ty, value, printed + " suffix", declarations=decl, expected=False)
+        self.check(ty, value, printed, declarations=decl * 2, expected=False)
+        self.check(ty, value, printed, declarations=decl + "type Pages;\n", expected=False)
+        self.check("Seq<Seq<(Bool, Int)>>", value, printed, expected=False)
+
+    def test_function_with_tuple_keys_and_nested_set_intervals(self):
+        ty = "Map<(String, Int), Set<Int>>"
+        value = [[["key", 0], [3, 1, 2]], [["key", 1], []]]
+        printed = '(<<"key", 1>> :> {} @@\n  <<"key", 0>> :> 1..3)'
+        self.check(ty, value, printed)
+        for old, new in (("1..3", "1..10000000000000000"), ("1..3", "2..4"),
+                         ("1..3", "{3, 1, 2, 1}"), ("@@", ","), ("0>>", "1>>"),
+                         ("1..3", "1.3"), (":>", "|->"), ('"key"', "key")):
+            with self.subTest(old=old):
+                self.check(ty, value, printed.replace(old, new), expected=False)
+
+    def test_unsupported_or_ambiguous_types_do_not_match_empty_values(self):
+        for ty, decl in (("Set<Unknown>", ""), ("Set<(Int,)>", ""), ("Set<Set<Int>", ""),
+                         ("Set<Bad>", "struct Bad { items: Set<Bad> }\n"),
+                         ("Set<Thing>", "struct Thing { x: Int }\ntype Thing = 0..5;\n")):
+            self.check(ty, [], "{}", declarations=decl, expected=False)
+
+
+class EnumWitnessTests(unittest.TestCase):
+    labels = {"Phase": [["idle", "Idle"], ["busy", "Busy"], ["done", "Done"]]}
+    code = "type Phase =\n    | Idle\n    | Busy\n    | Done\n\n" + SOURCE.replace("phase: String", "phase: Phase")
+
+    def check(self, *, labels=None, code=None, ref=TRACE, value="Busy", expected=False):
+        frames = json.loads(failure())["trace"]
+        for frame, label in zip(frames, ("Idle", value, "Done")):
+            frame["state"]["phase"] = label
+        if not isinstance(labels, str):
+            labels = json.dumps(self.labels if labels is None else labels)
+        log = ("optimizations:\n  - string-set enums: synthesized 1 compact unit enum(s)\n"
+               "  - string-set labels: " + labels + "\n")
+        row = classify(12, ref, 12, failure(trace=frames), code=code or self.code, config=CONFIG,
+                       migration=log)
+        self.assertFalse(row["eligible"])
+        status = "witness-match" if expected else "same-failure-class-review"
+        self.assertEqual(row["status"], status, row)
+
+    def test_only_proven_constructor_pairs_preserve_the_original_string(self):
+        self.check(expected=True)
+        self.check(value="busy")
+        self.check(value="Done")
+        self.check(value={"Busy": None})
+        self.check(ref=TRACE.replace('"busy"', '"Busy"'))
+        self.check(ref=TRACE.replace('"busy"', "Busy"))
+        self.check(code=self.code.replace("    | Busy", "    | Other"))
+        self.check(code=self.code.replace("    | Done", "    | Done\n    | Extra"))
+        self.check(code=self.code + "type Phase = | Another\n")
+        self.check(code=self.code.replace("    | Busy", "    | Busy { n: Int }"))
+
+    def test_incomplete_or_ambiguous_label_maps_cannot_certify_a_trace(self):
+        entries = self.labels["Phase"]
+        for labels in (
+            {}, {"Phase": []}, {"Other": entries}, {"Phase": entries[:-1]},
+            {"Phase": entries[::-1]}, {"Phase": entries + [["Busy", "Busy"]]},
+            {"Phase": entries + [["busy", "Other"]]}, {"Phase": entries + [["x", "X"]]},
+            {"Phase": [entries[0], ["busy", "Done"], entries[2]]},
+            {"Phase": [entries[0], ["busy", []], entries[2]]},
+            "{}", '{"Phase":[],' + json.dumps(self.labels)[1:],
+            json.dumps(self.labels) + "\n  - string-set labels: {}",
+            json.dumps(self.labels) + " trailing",
+        ):
+            with self.subTest(labels=labels):
+                self.check(labels=labels)
+
+    def test_field_renaming_is_consistent_and_collision_free(self):
+        ref = TRACE.replace("phase =", "exists =")
+        code = SOURCE.replace("phase: String", "exists_v: String")
+        frames = json.loads(failure())["trace"]
+        for frame in frames:
+            frame["state"]["exists_v"] = frame["state"].pop("phase")
+        for text, expected in (
+            (ref, "witness-match"),
+            (ref.replace("exists =", "exists_v =", 1), "same-failure-class-review"),
+            (ref.replace("delta =", "exists_v ="), "same-failure-class-review"),
+        ):
+            row = classify(12, text, 12, failure(trace=frames), code=code, config=CONFIG)
+            self.assertEqual(row["status"], expected)
+
+
+class ModelValueTests(unittest.TestCase):
+    def check(self, *, ref=None, values=None, domain="n1, n2", cfg="n2, n1", expected=False):
+        code = "type Nodes;\n" + SOURCE.replace("ids: Set<Int>", "ids: Set<Nodes>")
+        code = code.replace("model probe { ", "model probe {\n    type Nodes = {" + domain + "};\n    ")
+        code = code.replace("; }", ";\n}")
+        trace = json.loads(failure())["trace"]
+        trace[1]["state"]["ids"] = ["n2", "n1"] if values is None else values
+        trace[2]["state"]["ids"] = ["n2"]
+        ref = TRACE.replace("{1, 2}", ref or "{n1, n2}").replace("{2}", "{n2}")
+        config = CONFIG + "CONSTANT Nodes = {" + cfg + "}\n"
+        row = classify(12, ref, 12, failure(trace=trace), code=code, config=config)
+        self.assertEqual(row["status"], "witness-match" if expected else "same-failure-class-review", row)
+
+    def test_model_values_must_be_bare_members_of_both_domains(self):
+        self.check(expected=True)
+        self.check(ref='{"n1", "n2"}')
+        self.check(ref="{n2, n3}", values=["n2", "n3"])
+        self.check(ref="{n1, n1}", values=["n1", "n1"])
+        self.check(ref="{n2, TRUE}", values=["n2", "TRUE"], domain="n2, TRUE", cfg="n2, TRUE")
+        self.check(domain="n1,n2,n3")
+        self.check(domain="n1,n2,n2")
+        self.check(cfg="n1,n1")
+        self.check(cfg='"n1","n2"')
+        self.check(cfg="n1,n2}\nCONSTANT Nodes={n1,n2")
+
+
+class ConstantWitnessTests(unittest.TestCase):
+    source = """---- MODULE Toy ----
+EXTENDS Base
+Small == 2
+----
+MC_Inputs == <<"a", "b", "b">>
+====
+"""
+    config = "CONSTANTS\nN <- Small\nInputs <- MC_Inputs\n" + CONFIG
+    code = ("const N: Int;\nconst INPUTS: Seq<String>;\n" + SOURCE.replace(
+        "probe { ", 'probe {\n    const N = 2;\n    const INPUTS = ["a", "b", "b"];\n    '
+    ).replace("; }", ";\n}"))
+
+    def check(self, source=None, code=None, config=None, expected=False):
+        row = classify(12, TRACE, 12, failure(), code=code or self.code, config=config or self.config,
+                       source=self.source if source is None else source)
+        self.assertEqual(row["status"], "witness-match" if expected else "same-failure-class-review", row)
+
+    def test_only_complete_literal_overrides_with_matching_bindings(self):
+        self.check(expected=True)
+        self.check(source="")
+        self.check(config=self.config.replace("CONSTANTS", "PROPERTY"))
+        self.check(config=self.config.replace("CONSTANTS", ""))
+        self.check(source=self.source.replace("Small == 2", "====\\nSmall == 2").removesuffix("====\\n"))
+        self.check(source=self.source.replace("Small == 2", "    Small == 2"))
+        for replacement in ("Small == 3", "Small == 2\n+ 1", "Small == 2+0", "(* Small == 2\n----\n*)",
+                            "Small == 2\nSmall == 2", "N == 7\nSmall == 2", "Small(x) == 2"):
+            self.check(self.source.replace("Small == 2", replacement))
+        self.check(code=self.code.replace("N: Int", "N: Bool"))
+        self.check(code=self.code.replace('"a", "b"', '"b", "a"'))
+        self.check(code=self.code.replace('"b", "b"', '"b"'))
+        for cfg in ("N <- Wrong", "Small <- Another", "N = 2", "Unverified <- Small"):
+            self.check(config=self.config + cfg + "\n")
+
+    def test_literal_tuple_overrides_require_exact_arity_and_each_typed_slot(self):
+        code = self.code.replace("Seq<String>", "(String, String, String)").replace(
+            '["a", "b", "b"]', '("a", "b", "b")'
+        )
+        self.check(code=code, expected=True)
+        self.check(code=code.replace("String, String, String", "String, Int, String"))
+        self.check(code=code.replace('("a", "b", "b")', '("b", "a", "b")'))
+        self.check(code=code.replace("String, String, String", "String, String"))
+
+    def test_string_set_override_requires_bijective_label_provenance(self):
+        code = EnumWitnessTests.code.replace("probe { ", "probe {\n    ").replace("; }", ";\n}")
+        frames = json.loads(failure())["trace"]
+        for frame in frames:
+            frame["state"]["phase"] = frame["state"]["phase"].title()
+        log = ("optimizations:\n  - string-set enums: synthesized 1 compact unit enum(s)\n"
+               "  - string-set labels: " + json.dumps(EnumWitnessTests.labels) + "\n")
+        for raw, ok in (('{"done", "idle", "busy"}', True), ('{"idle","idle","done"}', False),
+                        ('{"done","busy","Idle"}', False), ('{"busy","idle"}', False)):
+            row = classify(12, TRACE, 12, failure(trace=frames), code=code, migration=log,
+                           config="CONSTANT\nphase <- Small\n" + CONFIG,
+                           source="---- MODULE Toy ----\nSmall == " + raw + "\n====")
+            self.assertEqual(row["status"], "witness-match" if ok else "same-failure-class-review", row)
+
+class StructuralSumTests(unittest.TestCase):
+    """Several nominal record sets can encode the same TLA+ value."""
+    code = """type Packet =
+    | VRequest { val: Request }
+    | VReply { val: Reply }
+
+struct Request { op: Int, src: Int }
+struct Reply { op: 1..=N, src: Int }
+""" + SOURCE.replace("history: Seq<Int>", "history: Set<Packet>")
+    module = """---- MODULE Packets ----
+Request ==
+    [op: 0..N, src: Nodes]
+Reply == [op: 1..N, src: Nodes]
+====
+"""
+    entry = {"VRequest": {"val": {"op": 1, "src": 2}}}
+
+    def check(self, data, *, module=None, code=None, valid=False):
+        trace = json.loads(failure())["trace"]
+        for frame in trace[1:]:
+            frame["state"]["history"] = data
+        ref = TRACE.replace("<<>>", "{}").replace("<<1, 2>>", "{[src |-> 2, op |-> 1]}")
+        ref = ref.replace("<<1, 2, 2>>", "{[op |-> 1, src |-> 2]}")
+        row = classify(12, ref, 12, failure(trace=trace), config=CONFIG,
+                       code=code or self.code, source=self.module if module is None else module)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_wrappers_require_source_domains_equal_fields_and_exact_payloads(self):
+        entry, reply = self.entry, {"VReply": self.entry["VRequest"]}
+        self.check([entry], valid=True)
+        self.check([reply], valid=True)
+        for bad in (
+            [entry, reply], [entry | reply], [{"VUnknown": entry["VRequest"]}],
+            [{"VReply": {"val": {"op": 0, "src": 2}}}], [{"VRequest": {}}],
+            [{"VRequest": {"val": {"op": True, "src": 2}}}],
+            [{"VReply": entry["VRequest"] | {"tag": 1}}],
+        ):
+            self.check(bad)
+        self.check([entry], module="")
+        self.check([entry], module=self.module.replace("src: Nodes", "other: Nodes", 1))
+        self.check([entry], code=self.code.replace("op: 1..=N", "op: Bool"))
+        self.check([entry], code=self.code.replace("VReply", "Other"))
+        self.check([entry], code=self.code.replace("VReply { val: Reply", "VRequest { val: Request"))
+        self.check([entry], code=self.code.replace("src: Int", "src: Packet", 1))
+
+
+class OptionalAtomTests(unittest.TestCase):
+    module = """---- MODULE Pending ----
+Statuses == {Idle, Busy}
+====
+"""
+    log = ("optimizations:\n  - sentinel collapse: lowered None sentinel to Option<T>\n"
+           "  - sentinel name: Nil\n")
+    config = CONFIG + "CONSTANTS\nIdle = Idle\nBusy = Busy\nNil = Nil\n"
+    code = (
+        "type Statuses;\nconst IDLE: Statuses;\nconst BUSY: Statuses;\n"
+        + SOURCE.replace("phase: String", "phase: Option<Statuses>").replace(
+            "probe { ", "probe {\n    type Statuses = {Idle, Busy};\n"
+            "    const IDLE = Idle;\n    const BUSY = Busy;\n    "
+        ).replace("; }", ";\n}")
+    )
+
+    def check(self, first="None", *, config=None, code=None, module=None, log=None, valid=False):
+        trace = json.loads(failure())["trace"]
+        for frame, value in zip(trace, (first, {"Some": "Idle"}, {"Some": "Busy"})):
+            frame["state"]["phase"] = value
+        ref = TRACE.replace('"idle"', "Nil").replace('"busy"', "Idle").replace('"done"', "Busy")
+        row = classify(12, ref, 12, failure(trace=trace), config=config or self.config,
+                       code=code or self.code, source=self.module if module is None else module,
+                       migration=self.log if log is None else log)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_sentinel_and_all_atoms_require_exact_bindings(self):
+        self.check(valid=True)
+        for bad in (None, "Nil", {"Some": "Nil"}, {"Some": "Idle"}, {"None": "Nil"}):
+            self.check(first=bad)
+        self.check(log="")
+        self.check(log=self.log * 2)
+        self.check(log=self.log.replace("Nil", "Idle"))
+        self.check(config=self.config.replace("Nil = Nil", "Nil = Other"))
+        self.check(config=self.config.replace("Idle = Idle", "Idle = Busy"))
+        self.check(config=self.config + "Nil = Nil\n")
+        self.check(code=self.code.replace("const IDLE = Idle", "const IDLE = Busy"))
+        self.check(code=self.code.replace("IDLE =", "X =").replace("BUSY =", "IDLE =").replace("X =", "BUSY ="))
+        self.check(module=self.module.replace("Idle, Busy", "Busy, Idle, Idle"))
+        self.check(module=self.module.replace("Idle, Busy", "Busy, Other"))
+        self.check(config="(* Statuses = {Idle, Busy} *)\n" + CONFIG + "CONSTANT Nil = Nil")
+        self.check(module=self.module.replace("Statuses", r"\* Statuses"))
+        self.check(module=self.module.replace("====", "\\cup {Other}\n===="))
+
+
+class ConditionalPayloadTests(unittest.TestCase):
+    source = """---- MODULE Conditional ----
+FreshContext(n) == [draw |-> n]
+Value == [ext |-> IF Extended THEN FreshContext(7) ELSE FALSE,
+          det |-> IF Extended THEN <<v.ext.ids, v.ext.armed>> ELSE <<>>]
+====
+"""
+    code = """type ConditionalVal =
+    | VRec5 { val: Rec5 }
+    | VBool { val: Bool }
+
+struct Rec5 { draw: Int }
+struct Snapshot { ext: ConditionalVal, det: Option<(String, Set<Int>)> }
+
+fn fresh_context(n: Int) -> ConditionalVal {
+    (VRec5 { val: Rec5 { draw: n } })
+}
+fn snapshot() -> Snapshot {
+    Snapshot {
+        ext:
+            if extended() {
+                fresh_context(7)
+            } else {
+                (VBool { val: false })
+            },
+        det: if extended() { Some(("A", {2, 3})) } else { None },
+    }
+}
+""" + SOURCE.replace("phase: String", "phase: Snapshot")
+    value = {"ext": {"VRec5": {"val": {"draw": 7}}}, "det": {"Some": ["A", [3, 2]]}}
+    printed = '[ext |-> [draw |-> 7], det |-> <<"A", {2, 3}>>]'
+
+    def check(self, *, code=None, source=None, value=None, printed=None, valid=False):
+        ref = TRACE
+        frames = json.loads(failure())["trace"]
+        for frame in frames:
+            ref = ref.replace('phase = "' + frame["state"]["phase"] + '"',
+                              "phase = " + (printed or self.printed))
+            frame["state"]["phase"] = self.value
+        frames[1]["state"]["phase"] = value or self.value
+        row = classify(12, ref, 12, failure(trace=frames), config=CONFIG,
+                       code=code or self.code, source=self.source if source is None else source)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_prove_record_and_tuple_wrappers_before_reading_the_payload(self):
+        self.check(valid=True)
+        for bad in (
+            {"ext": {"VBool": {"val": False}}}, {"ext": {"VRec6": {"val": {"draw": 7}}}},
+            {"ext": {"VRec5": {"val": {"draw": 8}}}}, {"ext": {"VRec5": {"draw": 7}}},
+            {"ext": self.value["ext"] | {"VBool": {"val": True}}},
+            {"det": "None"}, {"det": {"Some": ["A", [3, 3]]}}, {"det": {"Some": ["B", [2, 3]]}},
+            {"det": {"Some": ["A", [2, 3], 1]}}, {"det": self.value["det"] | {"extra": 0}},
+        ):
+            self.check(value=self.value | bad)
+        for old, new in (("draw", "Draw"), ("7", "8"), ("2, 3", "2")):
+            self.check(printed=self.printed.replace(old, new))
+        self.check(source="")
+        for old, new in (
+            ("ELSE FALSE", "ELSE TRUE"), ("ELSE <<>>", "ELSE <<0>>"),
+            ("FreshContext(7)", "Other(7)"), ("v.ext.ids, ", ""),
+            ("IF Extended", "IF Wrong"), ("det |->", r"\* det |->"),
+            ("====", "Duplicate == [ext |-> FALSE]\n===="),
+        ):
+            self.check(source=self.source.replace(old, new))
+        for old, new in (
+            ("VBool { val: Bool", "VOther { val: Bool"), ("val: false", "val: true"),
+            ("fn fresh_context", "fn other"), ("Some((", "Other(("),
+            ("| VRec5", "| VRec6"), ("fresh_context(7)", "other(7)"),
+        ):
+            self.check(code=self.code.replace(old, new))
+
+
+class PooledAtomTests(unittest.TestCase):
+    source = r"""---- MODULE Broker ----
+CONSTANTS Variants, Observations
+Init ==
+    /\ phase = [k \in Keys |-> "none"]
+    /\ reports = [k \in Keys |-> "none"]
+TypeOK ==
+    /\ phase \in [Keys -> Variants \cup {"none"}]
+    /\ reports \in [Keys -> Observations \cup {"none"}]
+====
+"""
+    config = CONFIG + "CONSTANTS\n    Variants = {a, b}\n    Observations = {s, f}\n"
+    code = """type Atom;
+type Keys = 1..=1;
+const VARIANTS: Set<Atom>;
+const OBSERVATIONS: Set<Atom>;
+const NONE: Atom;
+""" + SOURCE.replace("phase: String", "phase: Map<Keys, Atom>, reports: Map<Keys, Atom>").replace(
+        "impl State {", """impl State {
+    action init() -> State {
+        State {
+            phase: {k -> NONE for k: Keys},
+            reports: {k -> NONE for k: Keys},
+        }
+    }"""
+    ).replace("model probe { ", """model probe {
+    type Atom = {s, f, a, b, none_atom};
+    const NONE = none_atom;
+    const VARIANTS = {a, b};
+    const OBSERVATIONS = {s, f};
+    """).replace("; }", ";\n}")
+
+    def check(self, *, first='"none"', second="a", code=None, source=None, config=None, valid=False):
+        ref = TRACE
+        frames = json.loads(failure())["trace"]
+        for frame, literal, value in zip(frames, (first, second, "b"), ("none_atom", "a", "b")):
+            state = frame["state"]
+            ref = ref.replace('phase = "' + state["phase"] + '"',
+                              'phase = <<' + literal + '>>\n/\\ reports = <<"none">>')
+            state.update(phase=[[1, value]], reports=[[1, "none_atom"]])
+        row = classify(12, ref, 12, failure(trace=frames), config=config or self.config,
+                       code=code or self.code, source=self.source if source is None else source)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_quoted_sentinel_cannot_be_confused_with_bare_model_values(self):
+        self.check(valid=True)
+        self.check(first="none_atom")
+        self.check(first="none")
+        self.check(first='"NONE"')
+        self.check(second='"a"')
+        self.check(source="")
+        self.check(source=self.source.replace('"none"', '"missing"', 1))
+        self.check(source=self.source.replace("Variants \\cup", "Other \\cup"))
+        self.check(config=self.config.replace("{s, f}", "{a, f}"))
+        self.check(config=self.config + "    Other = {none_atom}\n")
+        self.check(config=self.config.replace("{a, b}", '{"a", "b"}'))
+        for old, new in (
+            ("const NONE = none_atom", "const NONE = a"),
+            ("const NONE: Atom", "const NONE: String"),
+            ("{a, b}", "{s, f}"), ("s, f, a", "s, f, extra, a"),
+            ("-> NONE", "-> a"), ("none_atom}", "none_atom, none_atom}"),
+        ):
+            self.check(code=self.code.replace(old, new))
+
+
+class ExtendedLiteralTests(unittest.TestCase):
+    wrapper = """---- MODULE Case ----
+EXTENDS Parent
+Kinds == <<"get", "put">>
+====
+"""
+    parent = """---- MODULE Parent ----
+EXTENDS Integers, TLC
+CONSTANTS Workers, Commands
+Owners == <<1, 1>>
+Other == <<2, 1>>
+====
+"""
+    cfg = CONFIG + "CONSTANTS\n  Commands <- Kinds\n  Workers <- Owners\n"
+    code = ("const WORKERS: (Int, Int);\nconst COMMANDS: (String, String);\n"
+            + SOURCE.replace("probe { ", 'probe {\n    const WORKERS = (1, 1);\n'
+                                         '    const COMMANDS = ("get", "put");\n    ').replace("; }", ";\n}"))
+
+    def check(self, *, extension=None, cfg=None, code=None, source=None, valid=False):
+        row = classify(12, TRACE, 12, failure(), config=cfg or self.cfg, code=code or self.code,
+                       source=source or self.wrapper, extension=self.parent if extension is None else extension)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_only_single_public_direct_literal_can_supply_an_override(self):
+        self.check(valid=True)
+        self.check(extension="")
+        self.check(cfg=self.cfg + "  Owners <- Other\n")
+        self.check(code=self.code.replace("(1, 1)", "(1, 2)"))
+        for old, new in (
+            ("MODULE Parent", "MODULE Other"), ("Integers", "CustomModule"),
+            ("Workers", "OtherConstant"), ("Owners ==", "LOCAL\nOwners =="),
+            ("Owners ==", "LOCAL Owners =="), ("Owners ==", "(*\nOwners =="),
+            ("Owners ==", "INSTANCE Other\nOwners =="), ("Owners ==", "Test == LET\nOwners =="),
+            ("Owners ==", "Owners(a) == a\nOwners =="), ("1, 1", "1, 2"),
+            ("Other ==", "\\cup <<>>\nOther =="), ("Other ==", "Owners =="),
+            ("Owners ==", "RECURSIVE Owners(_)\nOwners =="),
+        ):
+            self.check(extension=self.parent.replace(old, new))
+        for extra in ("EXTENDS Other", "INSTANCE Parent", "Owners == <<1, 1>>", "LOCAL Owners == <<1, 1>>"):
+            self.check(source=self.wrapper.replace("====", extra + "\n===="))
+        self.check(source=self.wrapper.replace("EXTENDS Parent", "EXTENDS Parent, Other"))
+
+    def test_dependency_source_is_restricted_to_the_pinned_group(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        if __package__:
+            from .witness_constants import constant_extension
+        else:
+            from witness_constants import constant_extension
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "project").mkdir()
+            case = dict(project="project", module="Case.tla", config="Case.cfg", files={})
+            for file, text in [("Case.tla", self.wrapper), ("Case.cfg", self.cfg), ("Parent.tla", self.parent)]:
+                (root / "project" / file).write_text(text)
+                case["files"][file] = sha256(text.encode()).hexdigest()
+            self.assertEqual(constant_extension(case, root), self.parent)
+            for extra in ("nested/Parent.tla", "TLC.tla"):
+                self.assertFalse(constant_extension(case | {"files": case["files"] | {extra: "x"}}, root))
+            (root / "project" / "Parent.tla").write_text("different")
+            with self.assertRaises(ValueError):
+                constant_extension(case, root)
+            del case["files"]["Parent.tla"]
+            self.assertFalse(constant_extension(case, root))
+
+
+class AnonymousMessageTests(unittest.TestCase):
+    source = r"""---- MODULE Takeover ----
+Send == messages' = messages \cup {[t |-> "renew", h |-> h, e |-> host[h].epoch, s |-> Clock(h)]}
+Reply(ok) == [t |-> "lease", h |-> m.h, s |-> m.s, ok |-> ok]
+====
+"""
+    code = """type DataMsgVal =
+    | VRec10 { val: Rec10 }
+    | VRec11 { val: Rec11 }
+
+struct Rec10 { t: String, h: String, e: Int, s: Int }
+struct Rec11 { t: String, h: String, s: Int, ok: Bool }
+
+fn messages() -> Set<DataMsgVal> {
+    {VRec10 { val: _v } for _v in {Rec10 { t: "renew", h: "A", e: 2, s: 1 }}}
+    | {VRec11 { val: _v } for _v in {Rec11 { t: "lease", h: "A", s: 1, ok: true }}}
+}
+""" + SOURCE.replace("history: Seq<Int>", "history: Set<DataMsgVal>")
+    renew = {"VRec10": {"val": {"t": "renew", "h": "A", "e": 2, "s": 1}}}
+    lease = {"VRec11": {"val": {"t": "lease", "h": "A", "s": 1, "ok": True}}}
+    first = '[h |-> "A", s |-> 1, e |-> 2, t |-> "renew"]'
+    second = '[t |-> "lease", h |-> "A", s |-> 1, ok |-> TRUE]'
+
+    def check(self, *, code=None, source=None, printed=None, item=None, valid=False):
+        frames = json.loads(failure())["trace"]
+        frames[1]["state"]["history"] = [item or self.renew]
+        frames[2]["state"]["history"] = [self.lease, self.renew]
+        ref = TRACE.replace("<<>>", "{}").replace("<<1, 2>>", "{" + (printed or self.first) + "}")
+        ref = ref.replace("<<1, 2, 2>>", "{" + self.first + ", " + self.second + "}")
+        row = classify(12, ref, 12, failure(trace=frames), code=code or self.code, config=CONFIG,
+                       source=self.source if source is None else source)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_each_constructor_requires_matching_source_tag_shape_and_typed_payload(self):
+        self.check(valid=True)
+        self.check(source="")
+        self.check(item={"VRec11": self.renew["VRec10"]})
+        self.check(item=self.renew | self.lease)
+        for change in ({"t": "lease"}, {"s": True}, {"extra": 1}, {"h": "B"}):
+            self.check(item={"VRec10": {"val": self.renew["VRec10"]["val"] | change}})
+        for old, new in (("renew", "lease"), ("h |", "H |"), ("e |-> 2", "e |-> 3"),
+                         ("e |-> 2, ", ""), ("e |-> 2", "e |-> 2, e |-> 2")):
+            self.check(printed=self.first.replace(old, new))
+        for old, new in (("renew", "lease"), ("h |-> h", "h |-> h, h |-> h"),
+                         ("Send ==", r"\* Send =="), ("e |->", "other |->"),
+                         ('"renew"', "dynamic"), ("ok |->", "dynamic |->")):
+            self.check(source=self.source.replace(old, new))
+        for old, new in (("renew", "lease"), ("VRec11 { val: Rec11", "VRec10 { val: Rec10"),
+                         ("| VRec11", "| VOther"), ("ok: Bool", "ok: Int"),
+                         ("Rec10 { t:", "Rec11 { t:"), ("VRec10 { val: _v", "VRec11 { val: _v")):
+            self.check(code=self.code.replace(old, new))

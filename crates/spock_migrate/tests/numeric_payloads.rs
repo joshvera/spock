@@ -151,3 +151,46 @@ Next == active' \in [{23, 42, 56} -> BOOLEAN]
     run(tla, "", 8, false);
     run(tla, "INVARIANT TypeOK\n", 0, true);
 }
+
+#[test]
+fn a_product_union_keeps_the_sentinel_and_checks_the_full_domain() {
+    let tla = r#"
+---- MODULE ProductIds ----
+EXTENDS Naturals
+CONSTANT Files
+VARIABLE reads
+Epochs == 1..2
+Ids == Epochs \X Files
+NoId == <<0, CHOOSE f \in Files: TRUE>>
+EmptyReads == [id |-> NoId]
+Init == reads = EmptyReads
+Next == \E i \in Ids: reads' = [id |-> i]
+TypeOK == reads \in [id: DOMAIN_IDS]
+====
+"#;
+    let cfg = "CONSTANT Files = {A,B}\nINVARIANT TypeOK\n";
+    for domain in [r"Ids \cup {NoId}", r"{NoId} \cup Ids"] {
+        let source = tla.replace("DOMAIN_IDS", domain);
+        run(&source, cfg, 5, false);
+        run(&source.replace("id |-> i]", "id |-> <<3, i[2]>>]"), cfg, 0, true);
+    }
+}
+
+#[test]
+fn except_may_move_a_record_outside_its_initial_generator() {
+    // NipFiDisconnect starts with generations 1 and 2. Regrant adds 3.
+    let tla = r#"
+---- MODULE Regrant ----
+EXTENDS Naturals, FiniteSets
+VARIABLE sockets
+Sessions == {s \in [generation : {1,2}, active : BOOLEAN] : s.active}
+Fresh == {[s EXCEPT !.generation = 3] : s \in Sessions}
+Init == sockets = Sessions
+Next == sockets' = sockets \cup Fresh
+Good == Cardinality(Sessions) = 2 /\ Cardinality(Fresh) = 1
+TypeOK == sockets \subseteq [generation : {1,2}, active : BOOLEAN]
+====
+"#;
+    run(tla, "INVARIANT Good\n", 2, false);
+    run(tla, "INVARIANT TypeOK\n", 0, true);
+}

@@ -59,6 +59,35 @@ impl Client {
             return Ok(client);
         }
         spawn_detached(&path)?;
+        Self::wait_for(path)
+    }
+
+    // Automatic GPU checks must use this same binary (even when renamed).
+    // Avoid activating unrelated cloud services on an implicit start.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    pub(super) fn connect_for_cuda() -> Result<Self, String> {
+        let path = default_socket_path();
+        if let Ok(client) = Self::connect(Some(&path)) {
+            return Ok(client);
+        }
+        if !Path::new("/dev/nvidiactl").exists() && !Path::new("/dev/dxg").exists() {
+            return Err("no local NVIDIA device".into());
+        }
+        super::ensure_secure_socket_dir(&path)?;
+        use std::os::unix::process::CommandExt as _;
+        Command::new("/proc/self/exe")
+            .process_group(0)
+            .args(["daemon", "serve", "--no-mesh", "--no-cloud", "--idle-secs", "600", "--socket"])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to start GPU daemon: {e}"))?;
+        Self::wait_for(path)
+    }
+
+    fn wait_for(path: PathBuf) -> Result<Self, String> {
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut backoff = Duration::from_millis(15);
         while Instant::now() < deadline {
@@ -93,8 +122,19 @@ impl Client {
             let mut line =
                 serde_json::to_string(&req).map_err(|e| format!("serialize req: {e}"))?;
             line.push('\n');
+            if line.len() as u64 > MAX_RPC_LINE_BYTES {
+                return Err("request exceeds the daemon frame limit".into());
+            }
             {
                 let stream = self.reader.get_mut();
+                // A healthy local GPU check may take more than 120 seconds.
+                // Never time it out and start a competing copy in the CLI.
+                let timeout = match method {
+                    "cuda.identity" => Some(Duration::from_secs(2)),
+                    "cuda.check" => None,
+                    _ => Some(IO_TIMEOUT),
+                };
+                stream.set_read_timeout(timeout).map_err(|e| e.to_string())?;
                 stream
                     .write_all(line.as_bytes())
                     .map_err(|e| format!("write to spock daemon: {e}"))?;

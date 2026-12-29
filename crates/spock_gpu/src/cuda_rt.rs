@@ -13,12 +13,15 @@
 mod live;
 
 use std::{
+    cell::RefCell,
     ffi::{CStr, CString, c_char, c_int, c_void},
     io::Write,
+    marker::PhantomData,
     mem,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
+    rc::Rc,
     sync::OnceLock,
     time::Instant,
 };
@@ -52,8 +55,8 @@ type CuDevicePtr = u64;
 
 // CUDA Driver API, CUresult: these faults require restarting the process.
 // A destroyed context (709), assertion (710), OOM or failed JIT does not.
-// Each check owns a private context. Never reset the device or another
-// worker's context, and do not retry a process fault on every model.
+// Each check or resident worker owns a private context. Never reset the
+// device or another worker's context, or retry a process fault on each model.
 #[derive(Default)]
 struct ProcessFault(OnceLock<CuResult>);
 
@@ -175,6 +178,7 @@ struct CudaApi {
     cuDeviceTotalMem_v2: unsafe extern "C" fn(*mut usize, CuDevice) -> CuResult,
     cuCtxCreate_v2: unsafe extern "C" fn(*mut CuContext, u32, CuDevice) -> CuResult,
     cuCtxDestroy_v2: unsafe extern "C" fn(CuContext) -> CuResult,
+    cuCtxGetCurrent: unsafe extern "C" fn(*mut CuContext) -> CuResult,
     cuMemAlloc_v2: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult,
     cuMemFree_v2: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
     cuMemGetInfo_v2: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
@@ -250,6 +254,7 @@ impl CudaApi {
             cuDeviceTotalMem_v2: sym!("cuDeviceTotalMem_v2"),
             cuCtxCreate_v2: sym!("cuCtxCreate_v2"),
             cuCtxDestroy_v2: sym!("cuCtxDestroy_v2"),
+            cuCtxGetCurrent: sym!("cuCtxGetCurrent"),
             cuMemAlloc_v2: sym!("cuMemAlloc_v2"),
             cuMemFree_v2: sym!("cuMemFree_v2"),
             cuMemGetInfo_v2: sym!("cuMemGetInfo_v2"),
@@ -297,6 +302,8 @@ struct CudaCtx {
     sm_count: usize,
     l2_bytes: usize,
     total_mem: usize,
+    // Only the resident worker keeps modules between checks.
+    modules: Option<RefCell<Vec<CachedModule>>>,
 }
 
 // The driver is process-wide. Contexts must still be created, used and
@@ -379,6 +386,7 @@ impl CudaCtx {
             sm_count: sm_count.max(16) as usize,
             l2_bytes: l2_bytes.max(2 << 20) as usize,
             total_mem,
+            modules: None,
         })
     }
 
@@ -419,7 +427,19 @@ impl CudaCtx {
         Ok(buf)
     }
 
-    fn load_ptx(&self, ptx: &str) -> Result<CudaMod<'_>, (CuResult, String)> {
+    fn load_ptx(&self, ptx: &str, cache_enabled: bool) -> Result<CudaMod<'_>, (CuResult, String)> {
+        // PTX compilation and disk-cache validation have already run. Match
+        // the complete image in this context. The most recent entry is last.
+        let cache = self.modules.as_ref().filter(|_| cache_enabled && ptx.len() <= MAX_MODULE_PTX);
+        if let Some(cache) = cache {
+            let mut entries = cache.borrow_mut();
+            if let Some(index) = entries.iter().position(|entry| entry.ptx.as_ref() == ptx) {
+                let hit = entries.remove(index);
+                let owner = Rc::clone(&hit.owner);
+                entries.push(hit);
+                return Ok(CudaMod { owner, _context: PhantomData });
+            }
+        }
         let mut c_ptx = Vec::with_capacity(ptx.len() + 1);
         c_ptx.extend_from_slice(ptx.as_bytes());
         c_ptx.push(0);
@@ -436,7 +456,20 @@ impl CudaCtx {
             )
         };
         self.api.check(code, "cuModuleLoadDataEx").map_err(|reason| (code, reason))?;
-        Ok(CudaMod { api: self.api, module })
+        let owner = Rc::new(LoadedModule { api: self.api, module });
+        if let Some(cache) = cache
+            && !ptx.split_ascii_whitespace().any(|word| word.starts_with(".global"))
+        {
+            // Generated kernels receive state through arguments. Keep no
+            // module declaring mutable device globals across checks.
+            let mut entries = cache.borrow_mut();
+            if entries.len() == MAX_MODULES {
+                // An active tier can still hold a reference to an evicted module.
+                entries.remove(0);
+            }
+            entries.push(CachedModule { ptx: ptx.into(), owner: Rc::clone(&owner) });
+        }
+        Ok(CudaMod { owner, _context: PhantomData })
     }
 
     fn launch(
@@ -479,6 +512,8 @@ impl CudaCtx {
 
 impl Drop for CudaCtx {
     fn drop(&mut self) {
+        // Unload retained modules while their owning context is still live.
+        drop(self.modules.take());
         if !self.ctx.is_null() {
             // SAFETY: `self.ctx` was created by `cuCtxCreate_v2` and is destroyed once here.
             unsafe {
@@ -588,25 +623,42 @@ impl Drop for CudaBuf<'_> {
     }
 }
 
-struct CudaMod<'a> {
-    api: &'a CudaApi,
+const MAX_MODULES: usize = 4;
+const MAX_MODULE_PTX: usize = 2 * 1024 * 1024;
+
+struct CachedModule {
+    ptx: Box<str>,
+    owner: Rc<LoadedModule>,
+}
+
+struct LoadedModule {
+    api: &'static CudaApi,
     module: CuModule,
+}
+
+// The cache and active launches share ownership. A checked-out handle
+// cannot outlive the context that loaded it, even after eviction.
+struct CudaMod<'a> {
+    owner: Rc<LoadedModule>,
+    _context: PhantomData<&'a CudaCtx>,
 }
 
 impl CudaMod<'_> {
     fn func(&self, name: &str) -> Result<CuFunction, String> {
         let cname = CString::new(name).map_err(|e| format!("kernel name {name:?}: {e}"))?;
         let mut f: CuFunction = ptr::null_mut();
-        // SAFETY: `self.module` is a live `CUmodule` and `cname` is NUL-terminated.
-        self.api.check(
-            unsafe { (self.api.cuModuleGetFunction)(&mut f, self.module, cname.as_ptr()) },
+        // SAFETY: the owner holds a live module and cname is NUL-terminated.
+        self.owner.api.check(
+            unsafe {
+                (self.owner.api.cuModuleGetFunction)(&mut f, self.owner.module, cname.as_ptr())
+            },
             &format!("cuModuleGetFunction({name})"),
         )?;
         Ok(f)
     }
 }
 
-impl Drop for CudaMod<'_> {
+impl Drop for LoadedModule {
     fn drop(&mut self) {
         if !self.module.is_null() {
             // SAFETY: `self.module` was loaded by `cuModuleLoadDataEx` and is unloaded once here.
@@ -1022,7 +1074,7 @@ fn load_or_compile<'a>(
             "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget before ptxas"
         ));
     }
-    let (module, ptx_len) = match ctx.load_ptx(&ptx) {
+    let (module, ptx_len) = match ctx.load_ptx(&ptx, cache_path.is_some()) {
         Ok(m) => (m, ptx.len()),
         Err((code, _)) if from_cache && rejected_image(code) => {
             if let Some(ref path) = cache_path {
@@ -1032,7 +1084,7 @@ fn load_or_compile<'a>(
             if retry >= deadline {
                 return Err(format!("CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget"));
             }
-            let (fresh_ptx, _, _) = compile_cuda_to_ptx(
+            let (fresh_ptx, fresh_path, _) = compile_cuda_to_ptx(
                 src,
                 ctx.sm_major,
                 ctx.sm_minor,
@@ -1046,7 +1098,10 @@ fn load_or_compile<'a>(
                     "CUDA JIT exceeded {COMPILE_DEADLINE_SECS}s compile budget before ptxas"
                 ));
             }
-            (ctx.load_ptx(&fresh_ptx).map_err(|(_, reason)| reason)?, fresh_ptx.len())
+            (
+                ctx.load_ptx(&fresh_ptx, fresh_path.is_some()).map_err(|(_, reason)| reason)?,
+                fresh_ptx.len(),
+            )
         }
         Err((_, reason)) => return Err(reason),
     };
@@ -1225,16 +1280,237 @@ pub fn run_cuda(
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
-    run_cuda_init(prog, &crate::Initial::Rows(init_packed.into()), init_generated, max_distinct)
+    run_cuda_init(
+        &CudaCtx::new()?,
+        prog,
+        &crate::Initial::Rows(init_packed.into()),
+        init_generated,
+        max_distinct,
+    )
 }
 
-pub(crate) fn run_cuda_init(
+/// A prewarmed, private CUDA context for one dedicated worker thread.
+/// Create, use and drop it on that thread. The raw context handle keeps
+/// the session from being sent to or shared with other threads.
+pub struct CudaSession {
+    context: CheckContext,
+}
+
+impl CudaSession {
+    /// Initialize the driver and make the worker's context current.
+    pub fn new() -> Result<Self, String> {
+        let mut ctx = CudaCtx::new()?;
+        check_process()?;
+        ctx.modules = Some(RefCell::default());
+        Ok(Self { context: CheckContext { ctx: Some(ctx), resident: true } })
+    }
+
+    /// Run a complete check with fresh buffers and search state.
+    /// Passing None bypasses both the disk PTX cache and module reuse.
+    pub fn check(
+        &mut self,
+        program: &spock_ir::Program,
+        options: &spock_engine::Options,
+        cache_root: Option<&Path>,
+    ) -> Result<crate::GpuCheckResult, String> {
+        if !self.healthy() {
+            return Err("CUDA session is no longer usable".into());
+        }
+        let _cache = crate::CacheScope::enter(cache_root);
+        crate::check_with_context(
+            program,
+            options,
+            crate::GpuOptions::default(),
+            crate::Backend::Auto,
+            &mut self.context,
+        )
+    }
+
+    /// Retire this worker after a failed dispatch or a process-wide fault.
+    /// An ineligible model can return before dispatch and leave it healthy.
+    pub fn healthy(&self) -> bool {
+        self.context.ctx.is_some() && check_process().is_ok()
+    }
+}
+
+// Ordinary checks acquire a context lazily and keep it only for layout
+// retries. A resident worker also keeps it between completed checks.
+#[derive(Default)]
+pub(super) struct CheckContext {
+    ctx: Option<CudaCtx>,
+    resident: bool,
+}
+
+impl CheckContext {
+    pub(super) fn run(
+        &mut self,
+        prog: &PackedProgram,
+        init_packed: &crate::Initial<'_>,
+        init_generated: u64,
+        max_distinct: Option<u64>,
+    ) -> Result<(PackedOutcome, GpuStats), String> {
+        self.attempt(|ctx| run_cuda_init(ctx, prog, init_packed, init_generated, max_distinct))
+    }
+
+    fn attempt(
+        &mut self,
+        run: impl FnOnce(&CudaCtx) -> Result<(PackedOutcome, GpuStats), String>,
+    ) -> Result<(PackedOutcome, GpuStats), String> {
+        // Take ownership until the attempt completes. An error or panic
+        // drops the context instead of handing it to the next request.
+        let ctx = match self.ctx.take() {
+            Some(ctx) => {
+                check_process()?;
+                ctx
+            }
+            None if self.resident => return Err("CUDA session is no longer usable".into()),
+            None => CudaCtx::new()?,
+        };
+        if self.resident {
+            let mut current = ptr::null_mut();
+            // SAFETY: current is a valid out-pointer on the owning thread.
+            ctx.api.check(unsafe { (ctx.api.cuCtxGetCurrent)(&mut current) }, "cuCtxGetCurrent")?;
+            if current != ctx.ctx {
+                return Err("CUDA worker's private context is no longer current".into());
+            }
+        }
+        let result = run(&ctx)?;
+        if self.resident {
+            // All request-local handles and buffers have now been dropped.
+            // Surface asynchronous failures before permitting another check.
+            check_process()?;
+            ctx.sync()?;
+        }
+        if self.resident
+            || matches!(result.0, PackedOutcome::IntOverflow | PackedOutcome::SeqOverflow)
+        {
+            self.ctx = Some(ctx);
+        }
+        Ok(result)
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn only_layout_retries_keep_the_cuda_context() {
+    let mut retry = CheckContext::default();
+    let mut original = ptr::null_mut();
+    retry
+        .attempt(|ctx| {
+            original = ctx.ctx;
+            Ok((PackedOutcome::IntOverflow, GpuStats::default()))
+        })
+        .unwrap();
+    retry
+        .attempt(|ctx| {
+            assert_eq!(ctx.ctx, original);
+            ctx.alloc(4)?.upload_pod(&37u32)?;
+            Ok((PackedOutcome::SeqOverflow, GpuStats::default()))
+        })
+        .unwrap();
+    retry
+        .attempt(|ctx| {
+            assert_eq!(ctx.ctx, original);
+            Ok((PackedOutcome::EvalError, GpuStats::default()))
+        })
+        .unwrap();
+    assert!(retry.ctx.is_none());
+    assert!(retry.attempt(|_| Err("driver failure".to_owned())).is_err());
+    assert!(retry.ctx.is_none());
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn resident_checks_keep_only_the_context() {
+    use crate::GpuCheckResult;
+    use spock_engine::{Options, Outcome};
+
+    let source = "struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State {
+                require self.x < 9;
+                Self { ..self, x: self.x + 1 }
+            }
+            fn small(self) -> Bool { self.x < 3 }
+        }
+        model pass { init = State::init; next = State::next; deadlock = false; }
+        model fail { init = State::init; next = State::next; invariants = [State::small]; }";
+    let load = |name| {
+        spock_types::load("session.spock", source, Some(name))
+            .unwrap_or_else(|d| panic!("{}", d.render("session.spock", source)))
+    };
+    let pass = load("pass");
+    let fail = load("fail");
+    let options = Options { workers: 1, coi: false, por: false, ..Options::default() };
+    let mut session = CudaSession::new().unwrap();
+    let original = session.context.ctx.as_ref().unwrap().ctx;
+    let limited = Options { max_generated: Some(1), ..options };
+    assert!(matches!(session.check(&pass, &limited, None).unwrap(), GpuCheckResult::Ineligible(_)));
+    for (model, replay) in [(&pass, false), (&fail, true), (&pass, false)] {
+        let result = session.check(model, &options, None).unwrap();
+        let GpuCheckResult::Checked { report, replayed_on_cpu, .. } = result else {
+            panic!("expected a CUDA check: {result:?}")
+        };
+        assert_eq!(replayed_on_cpu, replay);
+        assert!(report.unchecked.is_empty());
+        if replay {
+            assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
+        } else {
+            assert!(matches!(report.outcome, Outcome::Ok));
+            assert_eq!((report.distinct, report.generated, report.depth), (10, 10, 10));
+        }
+        assert!(session.healthy());
+        assert_eq!(session.context.ctx.as_ref().unwrap().ctx, original);
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn resident_modules_match_exact_images_and_respect_cache_policy() {
+    let image = |n: usize| {
+        format!(
+            ".version 6.4\n.target sm_75\n.address_size 64\n.visible .entry probe{n}() {{ ret; }}\n"
+        )
+    };
+    let session = CudaSession::new().unwrap();
+    let ctx = session.context.ctx.as_ref().unwrap();
+    let first = ctx.load_ptx(&image(0), true).unwrap();
+    let hit = ctx.load_ptx(&image(0), true).unwrap();
+    assert!(Rc::ptr_eq(&first.owner, &hit.owner));
+    let uncached = ctx.load_ptx(&image(0), false).unwrap();
+    assert!(!Rc::ptr_eq(&first.owner, &uncached.owner));
+    let mutable = format!("{}\n.global .u32 counter;\n", image(20));
+    let a = ctx.load_ptx(&mutable, true).unwrap();
+    let b = ctx.load_ptx(&mutable, true).unwrap();
+    assert!(!Rc::ptr_eq(&a.owner, &b.owner));
+    for n in 1..=MAX_MODULES {
+        let other = ctx.load_ptx(&image(n), true).unwrap();
+        assert!(!Rc::ptr_eq(&first.owner, &other.owner));
+    }
+    assert_eq!(ctx.modules.as_ref().unwrap().borrow().len(), MAX_MODULES);
+    // The original handle remains usable after eviction.
+    first.func("probe0").unwrap();
+    let fresh = ctx.load_ptx(&image(0), true).unwrap();
+    assert!(!Rc::ptr_eq(&first.owner, &fresh.owner));
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn failed_resident_dispatch_retires_the_session() {
+    let mut session = CudaSession::new().unwrap();
+    assert!(session.context.attempt(|_| Err("driver failure".into())).is_err());
+    assert!(!session.healthy());
+    assert!(session.context.attempt(|_| panic!("must not recreate the context")).is_err());
+}
+
+fn run_cuda_init(
+    ctx: &CudaCtx,
     prog: &PackedProgram,
     init_packed: &crate::Initial<'_>,
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
-    let ctx = CudaCtx::new()?;
     let t_compile = Instant::now();
     // Cumulative compile-only budget across tiers (never counts BFS wall time: P2-AQ).
     let mut compile_budget = std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
@@ -1242,11 +1518,11 @@ pub(crate) fn run_cuda_init(
         if max_distinct.is_some() {
             return Err("max_distinct with liveness falls back to CPU".to_owned());
         }
-        return live::run(&ctx, prog, init_packed, init_generated, &mut compile_budget);
+        return live::run(ctx, prog, init_packed, init_generated, &mut compile_budget);
     }
     let init_packed = init_packed.rows()?;
     let src = emit_cuda(prog)?;
-    let (module, clang_ms, ptxas_ms, ptx_len) = compile_and_load(&ctx, &src, &mut compile_budget)?;
+    let (module, clang_ms, ptxas_ms, ptx_len) = compile_and_load(ctx, &src, &mut compile_budget)?;
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
     if std::env::var_os("SPOCK_CUDA_DEBUG").is_some() {
         eprintln!(
@@ -1262,7 +1538,7 @@ pub(crate) fn run_cuda_init(
 
     if prog.layout.total_bits <= 52 {
         if let Some(res) = run_quot32(
-            &ctx,
+            ctx,
             &module,
             prog,
             init_packed,
@@ -1275,10 +1551,10 @@ pub(crate) fn run_cuda_init(
         }
         let t2 = Instant::now();
         let src2 = emit_cuda_inline63(prog)?;
-        let (mod2, _, _, _) = compile_and_load(&ctx, &src2, &mut compile_budget)?;
+        let (mod2, _, _, _) = compile_and_load(ctx, &src2, &mut compile_budget)?;
         let c2 = compile_ms + t2.elapsed().as_secs_f64() * 1000.0;
         if let Some(res) = run_inline63(
-            &ctx,
+            ctx,
             &mod2,
             prog,
             init_packed,
@@ -1291,13 +1567,13 @@ pub(crate) fn run_cuda_init(
         }
         let t3 = Instant::now();
         let src3 = emit_cuda_slab(prog)?;
-        let (mod3, _, _, _) = compile_and_load(&ctx, &src3, &mut compile_budget)?;
+        let (mod3, _, _, _) = compile_and_load(ctx, &src3, &mut compile_budget)?;
         let c3 = c2 + t3.elapsed().as_secs_f64() * 1000.0;
-        return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
+        return run_slab(ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
     }
     if prog.layout.total_bits <= 63 {
         if let Some(res) = run_inline63(
-            &ctx,
+            ctx,
             &module,
             prog,
             init_packed,
@@ -1310,11 +1586,11 @@ pub(crate) fn run_cuda_init(
         }
         let t3 = Instant::now();
         let src3 = emit_cuda_slab(prog)?;
-        let (mod3, _, _, _) = compile_and_load(&ctx, &src3, &mut compile_budget)?;
+        let (mod3, _, _, _) = compile_and_load(ctx, &src3, &mut compile_budget)?;
         let c3 = compile_ms + t3.elapsed().as_secs_f64() * 1000.0;
-        return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
+        return run_slab(ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
     }
-    run_slab(&ctx, &module, prog, init_packed, init_generated, max_distinct, compile_ms)
+    run_slab(ctx, &module, prog, init_packed, init_generated, max_distinct, compile_ms)
 }
 
 #[allow(clippy::too_many_arguments)]

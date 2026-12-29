@@ -188,6 +188,12 @@ pub struct NoMemory {
     pub(crate) of: &'static str,
 }
 
+impl NoMemory {
+    pub(crate) fn slots(len: usize) -> Self {
+        Self { len, of: "slots" }
+    }
+}
+
 impl std::fmt::Display for NoMemory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "out of memory for a table of {} {}", self.len, self.of)
@@ -526,7 +532,11 @@ pub(crate) fn in_parallel(threads: usize, jobs: usize, job: impl Fn(usize) + Syn
     }
     std::thread::scope(|s| {
         for _ in 1..threads {
-            s.spawn(work);
+            // Rehashing may hold a grow lock. If the OS cannot map another
+            // stack, finish the queue with the threads already running.
+            if std::thread::Builder::new().spawn_scoped(s, work).is_err() {
+                break;
+            }
         }
         work();
     });

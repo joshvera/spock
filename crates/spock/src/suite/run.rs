@@ -407,6 +407,33 @@ fn tiny_state_space(program: &Program) -> bool {
     true
 }
 
+/// Keep full local execution available for older daemons, driver diagnostics
+/// and interrupted requests. Ineligibility still uses the normal CPU path.
+fn gpu_check(
+    program: &Program,
+    options: &Options,
+    cache: &CacheSettings,
+) -> (Result<spock_gpu::GpuCheckResult, String>, Option<u32>) {
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if std::env::var_os("SPOCK_GPU_DAEMON").as_deref() != Some(std::ffi::OsStr::new("0"))
+        && std::env::var_os("SPOCK_GPU_DEBUG").is_none()
+        && std::env::var_os("SPOCK_CUDA_DEBUG").is_none()
+    {
+        let root =
+            if cache.enabled { cache.dir.clone().or_else(Cache::default_path) } else { None };
+        if let Ok((pid, result)) = spock_cli::daemon::cuda::check(program, options, root) {
+            return (Ok(result), Some(pid));
+        }
+    }
+    let backend = spock_gpu::Backend::Auto;
+    let result = match (cache.enabled, cache.dir.as_deref()) {
+        (false, _) => spock_gpu::check_with_cache(program, options, backend, None),
+        (true, Some(dir)) => spock_gpu::check_with_cache(program, options, backend, Some(dir)),
+        (true, None) => spock_gpu::check(program, options, backend),
+    };
+    (result, None)
+}
+
 /// The GPU's report when it checked the model; otherwise a note says why it didn't, and the
 /// CPU engine checks it.
 fn check_on_gpu(
@@ -416,24 +443,21 @@ fn check_on_gpu(
     notes: &mut Vec<String>,
 ) -> Option<spock_engine::Report> {
     let label = gpu_label();
-    let backend = spock_gpu::Backend::Auto;
-    let result = match (cache.enabled, cache.dir.as_deref()) {
-        (false, _) => spock_gpu::check_with_cache(program, options, backend, None),
-        (true, Some(dir)) => spock_gpu::check_with_cache(program, options, backend, Some(dir)),
-        (true, None) => spock_gpu::check(program, options, backend),
-    };
+    let (result, worker) = gpu_check(program, options, cache);
     match result {
         Ok(spock_gpu::GpuCheckResult::Checked { report, stats, int_bits, replayed_on_cpu }) => {
             if !report.outcome.is_out_of_memory() {
                 let words = if stats.state_words == 1 { "word" } else { "words" };
+                let worker =
+                    worker.map(|pid| format!(", resident worker {pid}")).unwrap_or_default();
                 notes.push(if replayed_on_cpu {
                     format!(
-                        "spock: checked on {label} ({} {words}, {int_bits}b ints; replayed on CPU)",
+                        "spock: checked on {label} ({} {words}, {int_bits}b ints{worker}; replayed on CPU)",
                         stats.state_words
                     )
                 } else {
                     format!(
-                        "spock: checked on {label} ({} {words}, {int_bits}b ints, jit {:.1} ms, bfs {:.1} ms)",
+                        "spock: checked on {label} ({} {words}, {int_bits}b ints, jit {:.1} ms, bfs {:.1} ms{worker})",
                         stats.state_words, stats.compile_ms, stats.bfs_ms
                     )
                 });

@@ -1,0 +1,407 @@
+"""Compare exhaustive sTLA+ and Spock runs before including them in timings."""
+
+import json
+import math
+import re
+
+if __package__:
+    from .witness_constants import configuration_text, literal_overrides
+    from .witness_values import Schema, enum_labels, same_value
+else:
+    from witness_constants import configuration_text, literal_overrides
+    from witness_values import Schema, enum_labels, same_value
+
+EXIT = {"ok": 0, "deadlock": 11, "invariant": 12, "property": 13, "step_property": 13}
+SUCCESS = "Model checking completed. No error has been found."
+NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+# Ignore TLC's periodic progress lines. Only the final summary measures the graph.
+COUNTS = re.compile(
+    rf"^({NUMBER}) states generated, ({NUMBER}) distinct states found, "
+    rf"({NUMBER}) states left on queue\.$",
+    re.MULTILINE,
+)
+DEPTH = re.compile(
+    rf"^The depth of the complete state graph search is ({NUMBER})\.$", re.MULTILINE
+)
+# SANY emits a block headed "*** Warnings: N" for duplicate declarations.
+# Runtime warnings typically use the singular "Warning:" form.
+WARNING = re.compile(r"warnings?[ \t]*:", re.IGNORECASE)
+LIMIT = re.compile(
+    r"outofmemoryerror|out of (?:available )?memory|memory allocation .*failed|"
+    r"stack overflow|stackoverflowerror|stopped after |timed out|timeout exceeded",
+    re.IGNORECASE,
+)
+
+
+def _summary(text: str) -> dict:
+    counts, depth = COUNTS.findall(text), DEPTH.findall(text)
+    if len(counts) != 1 or len(depth) != 1:
+        return {}
+    values = (*counts[0], depth[0])
+    if any(len(n) > 26 for n in values):
+        return {}
+    generated, distinct, queued, level = (int(n.replace(",", "")) for n in values)
+    return dict(
+        ref_generated=generated, ref_distinct=distinct, ref_depth=level, ref_queue=queued
+    )
+
+
+def _unique(items):
+    result = dict(items)
+    if len(items) != len(result):
+        raise ValueError("duplicate report key")
+    return result
+
+
+def _invalid_number(value):
+    raise ValueError(f"non-finite report number {value}")
+
+
+# Keep this recognizer deliberately narrow. JSON alone cannot distinguish
+# sets, tuples, maps or enum labels, so use the generated State field types.
+# A concrete path proves witness agreement, never exhaustive search parity.
+FAILURE = re.compile(
+    r"^Error: (?:Invariant ([A-Za-z_]\w*) is violated\.|Deadlock reached\.)\n"
+    r"Error: The behavior up to this point is:\n",
+    re.MULTILINE,
+)
+STEP_FAILURE = re.compile(
+    r"^Error: Action property ([A-Za-z_]\w*) is violated\.\n"
+    r"Error: The behavior up to this point is:\n",
+    re.MULTILINE,
+)
+TEMPORAL_FAILURE = re.compile(
+    r"^Error: Temporal property ([A-Za-z_]\w*) was violated\.\n\n"
+    r"Error: The following behavior constitutes a counter-example:\n\n",
+    re.MULTILINE,
+)
+CLOSURE = re.compile(
+    r"^(?:State (\d+): Stuttering\n"
+    r"|Back to state (\d+): <([A-Za-z_]\w*) line \d+, col \d+ to line \d+, "
+    r"col \d+ of module \w+>\n\n)"
+    r"Finished checking temporal properties in [^\n]+ at [^\n]+\n\Z",
+    re.MULTILINE,
+)
+STATE = re.compile(
+    r"^State (\d+): <(Initial predicate|[^\n]+ line \d+, col \d+ to line \d+, "
+    r"col \d+ of module \w+)>$", re.MULTILINE
+)
+
+
+def _snake(name: str) -> str:
+    # Match the importer's ASCII casing rules, including CASBeforeWrite.
+    return re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
+
+
+# Keep in sync with spock_migrate::infer::escape_spock_keyword.
+FIELD_KEYWORDS = {
+    "in": "input", "self": "p", "type": "kind", "match": "matched", "let": "let_v",
+    "fn": "fn_v", "action": "act", "model": "mdl", "spec": "spc", "struct": "strct",
+    "impl": "imp", "trait": "trt", "const": "cst", "use": "used", "any": "any_v",
+    "all": "all_v", "exists": "exists_v", "choose": "chosen", "require": "req",
+    "if": "if_v", "else": "else_v", "for": "for_v", "true": "true_v", "false": "false_v",
+    "init": "init_v",
+}
+
+
+def _field_name(name):
+    # TLA+ permits identifiers that are keywords in Spock. Mirror the
+    # importer's escaping and still require a one-to-one match in every state.
+    key = _snake(name)
+    return FIELD_KEYWORDS.get(key, key)
+
+
+def _configured(target, config: str, code: str, source: str, labels, kind, extension) -> bool:
+    """Exclude projections, overrides, symmetry and ambiguous target names."""
+    cfg = configuration_text(config)
+    if not cfg.strip() or re.search(r"\b(?:SYMMETRY|VIEW|ALIAS)\b", cfg):
+        return False
+    if "<-" in cfg and not literal_overrides(cfg, source, code, labels, extension):
+        return False
+    if re.search(r"\bsymmetry\b", code):
+        return False
+    if len(re.findall(r"^model\s+\w+\s*\{", code, re.MULTILINE)) != 1:
+        return False
+    model = re.search(r"^model probe \{(.*)\}\s*\Z", code, re.MULTILINE | re.DOTALL)
+    if not model or re.search(r"\b(?:symmetry|view)\s*=", model[1]):
+        return False
+    if target is None:
+        return not (
+            re.search(r"\bCHECK_DEADLOCK\s+FALSE\b", cfg)
+            or re.search(r"\bdeadlock\s*=\s*false\b", model[1])
+        )
+
+    # Only accept the ordinary ASCII case conversion, with a unique inverse
+    # among the configured names. Do not guess at prefixed or renamed targets.
+    name = _snake(target)
+    names = re.findall(r"\b[A-Za-z_]\w*\b", cfg)
+    if [n for n in names if _snake(n) == name] != [target]:
+        return False
+    directive, other = r"INVARIANTS?", r"PROPERT(?:Y|IES)"
+    if kind in ("property", "step_property"):
+        directive, other = other, directive
+    declarations = re.split(
+        rf"\b(?:INIT|NEXT|SPECIFICATION|CONSTANTS?|{other}|"
+        r"CHECK_DEADLOCK|(?:ACTION_)?CONSTRAINTS?)\b", cfg
+    )
+    if not any(
+        re.search(rf"\b{directive}\s+(?:\w+\s+)*{target}\b", d)
+        for d in declarations
+    ):
+        return False
+    section = {"property": "properties", "step_property": "step_properties"}.get(kind, "invariants")
+    sections = re.findall(rf"\b{section}\s*=\s*\[([^\]]*)\]", model[1])
+    if len(sections) != 1:
+        return False
+    entries = [i.strip() for i in sections[0].split(",")]
+    return entries.count("State::" + name) == 1
+
+
+def _compare_states(body, headers, report, code, labels, config, source, migration) -> str | None:
+    trace = report["trace"]
+    try:
+        schema = Schema(code, labels, config, source, migration, _snake)
+        fields = schema.fields("State")
+    except (ValueError, RecursionError):
+        return "state-schema"
+    if "back_step" in report and not schema.valid_transition(**report["back_step"]):
+        return "closure"
+    record_names = {}
+    raw_names = None
+    for i, (ref, frame) in enumerate(zip(headers, trace)):
+        if ref[1] != str(i + 1) or (ref[2] == "Initial predicate") != (i == 0):
+            return "numbering"
+        if (
+            not isinstance(frame, dict)
+            or set(frame) != {"state", "action", "args"}
+            or not isinstance(frame["args"], list)
+            or (i == 0 and (frame["action"] is not None or frame["args"]))
+            or (i and not schema.valid_transition(frame["action"], frame["args"]))
+            or not isinstance(frame["state"], dict)
+            or frame["state"].keys() != fields.keys()
+        ):
+            return "state-schema"
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(body)
+        # TLC indents wrapped record fields. Keep them with the assignment.
+        lines = re.split(r"\n(?![ \t])", body[ref.end():end].strip("\n"))
+        seen = {}
+        for line in lines:
+            entry = re.fullmatch(r"(?:/\\ )?([A-Za-z_]\w*) = (.+)", line, re.DOTALL)
+            if not entry:
+                return "state-format"
+            field = _field_name(entry[1])
+            if field in seen or field not in fields:
+                return "state-schema"
+            seen[field] = entry[1]
+            value, ty = frame["state"][field], fields[field]
+            if not same_value(entry[2], value, ty, record_names, _field_name):
+                return "state-value"
+        if seen.keys() != fields.keys() or (raw_names is not None and raw_names != seen):
+            return "state-schema"
+        raw_names = seen
+    return None
+
+
+def _same_loop(report, closing):
+    """TLC state numbers start at one, Spock's loop index starts at zero."""
+    index = report.get("back_to")
+    if closing is None or type(index) is not int or not 0 <= index < len(report["trace"]):
+        return False
+    if closing[1] is not None:
+        return (
+            index == len(report["trace"]) - 1
+            and closing[1] == str(index + 2)
+            and "back_step" not in report
+        )
+    return closing[2] == str(index + 1) and report.get("back_step") == {
+        "action": "State::" + _snake(closing[3]), "args": [],
+    }
+
+
+def _witness(result, report, reference, migration, code, config, source, extension) -> str | None:
+    """Return a reason for manual review, or None for an identical trace or lasso."""
+    trace = report["trace"]
+    result["trace_length"] = len(trace)
+    kind = result["kind"]
+    pattern = {"step_property": STEP_FAILURE, "property": TEMPORAL_FAILURE}.get(kind, FAILURE)
+    header = pattern.search(reference)
+    if header is None and kind in ("property", "step_property"):
+        return "temporal"
+    if header is None or len(re.findall(r"^Error:", reference, re.MULTILINE)) != 2:
+        return "failure-header"
+    target = header[1]
+    result["ref_target"] = target
+    expected = {"kind": "deadlock"}
+    if target:
+        expected = {"kind": "invariant" if pattern is FAILURE else kind, "name": "State::" + _snake(target)}
+    result["target_match"] = report["outcome"] == expected
+    if not result["target_match"]:
+        return "target"
+    if (
+        WARNING.search(reference)
+        or "diagnostics:" in migration
+        or "TODO" in code
+        or SUCCESS in reference
+        or "Exception " in reference
+        or "\ufffd" in reference
+    ):
+        return "diagnostics"
+    try:
+        labels = enum_labels(migration, code, _unique)
+    except (ValueError, RecursionError):
+        return "diagnostics"
+    if not _configured(target, config, code, source, labels, kind, extension):
+        return "configuration"
+    if (
+        report.get("passed") is not False
+        or report.get("expectation_matched") is not False
+        or report.get("expected") != "ok"
+        or (kind != "property" and ("back_to" in report or "back_step" in report))
+        or (kind == "step_property" and len(trace) < 2)
+        or "ref_depth" not in result
+        or result["ref_queue"] > result["ref_distinct"]
+    ):
+        return "incomplete"
+    # A lasso can be longer than the search depth. Require the same
+    # completed finite graph summary and verify the closing edge separately.
+    if kind == "property" and (
+        result["ref_queue"] != 0
+        or result["depth"] < 1
+        or any(result[k] != result["ref_" + k] for k in ("depth", "generated", "distinct"))
+    ):
+        return "incomplete"
+    # In BFS an invariant fails on discovery. A deadlock fails on expansion,
+    # by which time siblings may already have generated one more level.
+    max_depth = len(trace) + (result["kind"] == "deadlock")
+    for prefix in ("", "ref_"):
+        level = result[prefix + "depth"]
+        if kind != "property" and not len(trace) <= level <= max_depth:
+            return "incomplete"
+        if not level <= result[prefix + "distinct"] <= result[prefix + "generated"]:
+            return "incomplete"
+    summary = COUNTS.search(reference)
+    depth = DEPTH.search(reference)
+    if (
+        reference[summary.end():depth.start()] != "\n"
+        or not re.fullmatch(r"\nFinished in [^\n]+ at \([^\n]+\)\n?", reference[depth.end():])
+    ):
+        return "incomplete"
+    body = reference[header.end():summary.start()]
+    if kind == "property":
+        closing = CLOSURE.search(body)
+        if not _same_loop(report, closing):
+            return "closure"
+        body = body[:closing.start()]
+    headers = list(STATE.finditer(body))
+    result["ref_trace_length"] = len(headers)
+    if len(headers) != len(trace) or headers[0].start() != 0:
+        return "length"
+    return _compare_states(body, headers, report, code, labels, config, source, migration)
+
+
+def classify(
+    stla_exit: int,
+    reference: str,
+    spock_exit: int,
+    check: str,
+    *,
+    migration: str = "",
+    code: str = "",
+    config: str = "",
+    source: str = "",
+    extension: str = "",
+) -> dict:
+    """Return a verdict and graph counts for one model named probe.
+
+    Call after successful import. Pass the importer log and generated source to
+    quarantine diagnostics and placeholders. Both streams must be from the same
+    configuration. Supply the original TLC config for finite trace checks.
+    Provide the original module for literal constant overrides and
+    constant_extension(case, root) for any pinned direct dependency.
+    Only complete matching searches can enter timings.
+    """
+    reference = reference.replace("\r\n", "\n")
+    result = _summary(reference)
+
+    def verdict(status):
+        return dict(result, status=status, eligible=status == "clean-match")
+
+    if stla_exit in (1, 124, 125, 126, 127) or stla_exit < 0 or LIMIT.search(reference):
+        return verdict("reference-incomplete")
+    if spock_exit < 0 or spock_exit in (124, 125, 126, 127) or LIMIT.search(check):
+        return verdict("check-incomplete")
+
+    try:
+        report = json.loads(check, object_pairs_hook=_unique, parse_constant=_invalid_number)
+    except (ValueError, RecursionError):
+        return verdict("invalid-report")
+    if (
+        not isinstance(report, dict)
+        or type(report.get("version")) is not int
+        or report["version"] != 1
+        or report.get("model") != "probe"
+        or report.get("spec", "probe.spock") != "probe.spock"
+        or type(report.get("seconds", 0)) not in (int, float)
+        or not 0 <= report.get("seconds", 0) < math.inf
+        or not isinstance(report.get("outcome"), dict)
+    ):
+        return verdict("invalid-report")
+    outcome = report["outcome"]
+    kind = outcome.get("kind")
+    if not isinstance(kind, str):
+        return verdict("invalid-report")
+    result.update(kind=kind, target=outcome.get("name"))
+    for field in ("distinct", "generated", "depth"):
+        value = report.get(field)
+        if type(value) is not int or value < 0:
+            return verdict("invalid-report")
+        result[field] = value
+
+    if report.get("unchecked") != []:
+        return verdict("unchecked")
+    if kind == "error":
+        return verdict("evaluation-error-review")
+    if kind not in EXIT or spock_exit != EXIT[kind]:
+        return verdict("unexpected-status")
+    if stla_exit != 0:
+        if kind == "ok":
+            return verdict("unexpected-success")
+        if stla_exit != spock_exit:
+            return verdict("different-failure")
+        if not isinstance(report.get("trace"), list) or not report["trace"]:
+            return verdict("missing-witness")
+        reason = _witness(result, report, reference, migration, code, config, source, extension)
+        if reason is None:
+            return verdict("witness-match")
+        result["witness_review"] = reason
+        return verdict("same-failure-class-review")
+
+    if (
+        reference.splitlines().count(SUCCESS) != 1
+        or re.search(r"^Error:|^Exception ", reference, re.MULTILINE)
+        or result.get("ref_queue") != 0
+        or not re.search(
+            r"\nFinished in \d+s at \(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\)\n?\Z", reference
+        )
+        or not (reference.index(SUCCESS) < COUNTS.search(reference).start()
+                < DEPTH.search(reference).start())
+    ):
+        return verdict("reference-incomplete")
+    if kind != "ok":
+        return verdict("unexpected-violation")
+    for field in ("distinct", "depth", "generated"):
+        if result[field] != result["ref_" + field]:
+            return verdict(field + "-difference")
+    if (
+        outcome != {"kind": "ok"}
+        or "back_to" in report or "back_step" in report
+        or report.get("passed") is not True
+        or report.get("expectation_matched") is not True
+        or report.get("expected") != "ok"
+        or report.get("trace") != []
+        or not 0 < result["depth"] <= result["distinct"] <= result["generated"]
+    ):
+        return verdict("incomplete")
+    if WARNING.search(reference) or "diagnostics:" in migration or "TODO" in code:
+        return verdict("warnings-review")
+    return verdict("clean-match")

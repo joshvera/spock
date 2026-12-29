@@ -704,7 +704,7 @@ fn depth<'m>(
     // semantics): then the search visits every (state, cut) and keeps the violation with the
     // fewest events matched. A model that checks neither stops at the first match.
     let exhaustive =
-        !check.m.compiled.invariants.is_empty() || !check.m.compiled.step_properties.is_empty();
+        !check.m.compiled.invariants.is_empty() || check.m.compiled.step_properties.is_some();
     let mut violated: Option<(usize, Outcome)> = None;
     let mut matching: Option<(usize, Vec<crate::trace::Matched>)> = None;
     let violation = |outcome: &Outcome| {

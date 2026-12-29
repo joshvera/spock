@@ -115,7 +115,12 @@ impl Expander {
             return refuse();
         }
         match &value.kind {
-            ExprKind::RecordLit(fields) => Some(self.record_member(value, fields, set, depth)),
+            ExprKind::RecordLit(fields) => {
+                if self.has_scalar_record_mismatch(fields, set, 0) {
+                    return None;
+                }
+                Some(self.record_member(value, fields, set, depth))
+            }
             ExprKind::If { cond, then_br, else_br } => {
                 let kept = self.member(then_br, set, depth + 1).is_none()
                     && self.member(else_br, set, depth + 1).is_none();
@@ -195,6 +200,63 @@ impl Expander {
             *value = replace_at(&update.value, value);
         }
         Some(Expr::new(ExprKind::RecordLit(fields), base.span))
+    }
+
+    /// True when `fields \in set` resolves to a single `RecordSet` whose matching fields have a
+    /// direct scalar type mismatch (e.g. `[a |-> "q"] \in [a: Nat]`). Leaving these unexpanded
+    /// lets the emitter's `literal_record_membership` emit on-demand runtime checks.
+    fn has_scalar_record_mismatch(
+        &self,
+        fields: &[(String, Expr)],
+        set: &Expr,
+        depth: usize,
+    ) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        match &set.kind {
+            ExprKind::Ident(name) => self
+                .def(name)
+                .filter(|d| d.params.is_empty())
+                .is_some_and(|d| self.has_scalar_record_mismatch(fields, &d.body, depth + 1)),
+            ExprKind::RecordSet(sets) => {
+                let scalar_lit = |e: &Expr| match &e.kind {
+                    ExprKind::Int(_)
+                    | ExprKind::Prefix(PrefixOp::Neg, _)
+                    | ExprKind::Infix(
+                        InfixOp::Add
+                        | InfixOp::Sub
+                        | InfixOp::Mul
+                        | InfixOp::Div
+                        | InfixOp::Mod
+                        | InfixOp::Pow,
+                        _,
+                        _,
+                    ) => Some(0u8),
+                    ExprKind::Bool(_) => Some(1u8),
+                    ExprKind::Str(_) => Some(2u8),
+                    _ => None,
+                };
+                let scalar_set = |s: &Expr| match &s.kind {
+                    ExprKind::NatSet | ExprKind::IntSet | ExprKind::Infix(InfixOp::Range, _, _) => {
+                        Some(0u8)
+                    }
+                    ExprKind::BoolSet => Some(1u8),
+                    ExprKind::StrSet => Some(2u8),
+                    ExprKind::SetLit(xs) => {
+                        let first = scalar_lit(xs.first()?)?;
+                        xs.iter().all(|x| scalar_lit(x) == Some(first)).then_some(first)
+                    }
+                    _ => None,
+                };
+                sets.iter().any(|(field, fset)| {
+                    fields.iter().find(|(k, _)| k == field).is_some_and(|(_, value)| {
+                        matches!((scalar_lit(value), scalar_set(fset)), (Some(a), Some(b)) if a != b)
+                    })
+                })
+            }
+            _ => false,
+        }
     }
 
     /// `[fields] \in set`, where `record` is that value.

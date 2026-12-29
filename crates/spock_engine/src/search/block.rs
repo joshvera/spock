@@ -418,7 +418,7 @@ impl Search<'_, '_> {
             || shared.sleep.get().is_some()
             || !c.constraints.is_empty()
             || !c.step_constraints.is_empty()
-            || !c.step_properties.is_empty()
+            || c.step_properties.is_some()
             || c.terminal.is_some()
             || c.view.is_some()
             || !c.por_candidates.is_empty()

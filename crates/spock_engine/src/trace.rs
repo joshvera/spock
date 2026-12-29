@@ -42,7 +42,7 @@ use crate::{
     properties,
     report::{State, Value, decode, decode_fields},
     rt::{Error, Heap},
-    search::{failing, panic_message},
+    search::{failing, failing_step, panic_message},
     store::{SESSION_FIRST_CHUNK, SESSION_LOG2, Store},
     threads::{self, NoStack},
     vm::{Emitted, Noted, Vm},
@@ -4416,15 +4416,10 @@ impl<'s> Check<'_, 's> {
                     }
                 }
                 // A step that doesn't change the state satisfies every step property (RFD0001).
-                if !m.compiled.step_properties.is_empty() && succ != &cur[..] {
-                    match failing(
-                        checks,
-                        heap,
-                        &m.compiled.step_properties,
-                        &cur,
-                        Some(succ),
-                        Fields::ALL,
-                    ) {
+                if let Some(properties) = &m.compiled.step_properties
+                    && succ != &cur[..]
+                {
+                    match failing_step(checks, heap, properties, &cur, succ) {
                         Ok(Some(name)) => {
                             let id = nodes.push(succ, from, violating_step, &args);
                             stop = Some(Stop::Property { name, at: id });
@@ -4499,19 +4494,26 @@ impl<'s> Check<'_, 's> {
                         let kind = Step::Part { event: i as u32, k: k as u32 + 1, of, site };
                         let id = self.nodes.push(&step.slots, parent, kind, args);
                         if step.slots[..] != *before {
-                            let checks_of = [
-                                (&m.compiled.invariants, None),
-                                (&m.compiled.step_properties, Some(before)),
-                            ];
-                            for (n, (preds, prior)) in checks_of.into_iter().enumerate() {
-                                let (state, next) = match prior {
-                                    Some(prior) => (prior, Some(&step.slots[..])),
-                                    None => (&step.slots[..], None),
-                                };
-                                match failing(checks, heap, preds, state, next, Fields::ALL) {
-                                    Ok(Some(name)) if n == 0 => {
-                                        return Err(Stop::Invariant { name, at: id });
-                                    }
+                            match failing(
+                                checks,
+                                heap,
+                                &m.compiled.invariants,
+                                &step.slots[..],
+                                None,
+                                Fields::ALL,
+                            ) {
+                                Ok(Some(name)) => return Err(Stop::Invariant { name, at: id }),
+                                Err(error) => return Err(Stop::Spec { error, from: Some(id) }),
+                                Ok(None) => {}
+                            }
+                            if let Some(properties) = &m.compiled.step_properties {
+                                match failing_step(
+                                    checks,
+                                    heap,
+                                    properties,
+                                    before,
+                                    &step.slots[..],
+                                ) {
                                     Ok(Some(name)) => return Err(Stop::Property { name, at: id }),
                                     Err(error) => {
                                         return Err(Stop::Spec { error, from: Some(id) });

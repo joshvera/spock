@@ -3,6 +3,8 @@
 //! background file-watching pre-warming, trace generation, and live trace/drive sessions.
 
 pub mod client;
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+pub mod cuda;
 pub mod mesh;
 pub mod protocol;
 pub mod server;
