@@ -2279,13 +2279,17 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
     }
 
-    /// Builds an unbuilt state, because the code uses it as a value.
-    fn build_state(&mut self, src: Src) -> Reg {
+    /// Materialize a state once, taking any replacement fields from registers.
+    fn build_state(&mut self, src: Src, replacements: &[Option<Reg>]) -> Reg {
         let n = self.p.state_fields().len();
         let b = self.builder();
         self.emit(Inst::BuildStart { b });
         for i in 0..n as u32 {
-            let r = self.load_field(src, i);
+            let r = replacements
+                .get(i as usize)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| self.load_field(src, i));
             self.emit(Inst::BuildPush { b, src: r });
         }
         let dst = self.reg();
@@ -2407,7 +2411,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             ExprKind::Const(id) => self.konst(self.consts[id.index()]),
             ExprKind::Local(l) => match self.bound(scope, *l)? {
                 Bind::Reg(r) => r,
-                Bind::State(src) => self.build_state(src),
+                Bind::State(src) => self.build_state(src, &[]),
                 Bind::StateField(src, i) => self.load_field(src, i),
                 Bind::MapAt { keys, vals, idx } => {
                     let dst = self.reg();
@@ -2522,6 +2526,29 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let dst = self.reg();
                 self.emit(Inst::BuildFinish { b, dst, kind: Build::Map });
                 dst
+            }
+            ExprKind::Update { base, updates }
+                if self.state_of(base, scope) == Some(Src::Cur)
+                    && *p.ty(base.ty) == Type::Def(p.state)
+                    && updates.iter().all(|(path, _)| {
+                        matches!(path.first(), Some(PathStep::Field(i)) if (*i as usize) < p.state_fields().len())
+                    }) =>
+            {
+                // A bound successor (including a fairness probe) needs only the
+                // final tuple. Each path edits the previous version of its field,
+                // while its keys and values still read the unchanged state.
+                let mut fields = vec![None; p.state_fields().len()];
+                for (path, value) in updates {
+                    let Some((PathStep::Field(i), rest)) = path.split_first() else { unreachable!() };
+                    let slot = &mut fields[*i as usize];
+                    *slot = Some(if rest.is_empty() {
+                        self.expr(value, scope)?
+                    } else {
+                        let current = slot.unwrap_or_else(|| self.load_field(Src::Cur, *i));
+                        self.update_path(current, p.state_fields()[*i as usize].ty, rest, value, scope)?
+                    });
+                }
+                self.build_state(Src::Cur, &fields)
             }
             ExprKind::Update { base, updates } => {
                 let mut v = self.expr(base, scope)?;
@@ -5123,6 +5150,54 @@ mod tests {
                 Inst::BuildFinish { .. } | Inst::Op2 { op: Op2::Range | Op2::RangeExcl, .. }
             )
         })
+    }
+
+    #[test]
+    fn a_bound_state_update_keeps_prior_writes_and_evaluates_overwritten_values() {
+        for (changes, expected) in [
+            ("b: self.a, a: self.b", Some("s.a == 1 && s.b == 0 && s.table[1] == 7")),
+            (
+                "table: self.table.update(2, 3).update(1, self.table[2]).update(2, 9),
+                 xs: self.xs.update(0, 4).update(1, self.xs[0])",
+                Some("s.table[1] == 6 && s.table[2] == 9 && s.xs[0] == 4 && s.xs[1] == 5"),
+            ),
+            ("b: 1 / self.a, a: self.table[self.a]", None),
+            ("table: self.table.update(2, 1 / self.a).update(2, 9), a: self.table[self.a]", None),
+        ] {
+            let predicate = expected.unwrap_or("s.a == 0");
+            let source = format!(
+                r#"
+                struct State {{ a: Int, b: Int, table: Map<Int, Int>, xs: Seq<Int> }}
+                impl State {{
+                    action init() -> State {{
+                        State {{ a: 0, b: 1, table: {{1 -> 7, 2 -> 6}}, xs: [5, 8] }}
+                    }}
+                    action next(self) -> State {{ self }}
+                    fn ok(self) -> Bool {{
+                        let s = Self {{ ..self, {changes} }};
+                        {predicate}
+                    }}
+                }}
+                model m {{ init = State::init; next = State::next; invariants = [State::ok]; }}
+                "#
+            );
+            let program = spock_types::load("bound.spock", &source, None).unwrap();
+            let store = Store::new(12, 1);
+            let mut heap = Heap::new(store.writer(0));
+            let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm).unwrap();
+            assert!(!compiled.code.insts.iter().any(|i| matches!(i, Inst::SetField { .. })));
+            for backend in [Backend::Vm, Backend::MachineCode] {
+                let options = crate::Options { workers: 1, ..crate::Options::exact() };
+                let report = crate::check_on(&program, &options, backend);
+                if expected.is_some() {
+                    assert_eq!(report.outcome, crate::Outcome::Ok);
+                } else {
+                    assert!(
+                        matches!(&report.outcome, crate::Outcome::Error { message, .. } if message.contains("division by zero"))
+                    );
+                }
+            }
+        }
     }
 
     #[test]
