@@ -3393,6 +3393,20 @@ fn infer_expr(
                         }
                         return Ty::Int;
                     }
+                    "Permutations"
+                        if arg_tys.len() == 1
+                            && !defs.contains_key(fname.as_str())
+                            && !locals.contains_key(fname)
+                            && !env.cfg_overrides.contains_key(fname) =>
+                    {
+                        // Each permutation is a bijection from the set onto itself.
+                        // The .cfg SYMMETRY directive is optional. A model can still
+                        // declare helpers for use by other configurations.
+                        let elem = solver.fresh();
+                        solver.unify(&arg_tys[0], &Ty::Set(Box::new(elem.clone())));
+                        let elem = Box::new(solver.resolve(&elem));
+                        return Ty::Set(Box::new(Ty::Map(elem.clone(), elem)));
+                    }
                     "RandomElement" | "Max" | "Min"
                         if arg_tys.len() == 1 && !defs.contains_key(fname.as_str()) =>
                     {
