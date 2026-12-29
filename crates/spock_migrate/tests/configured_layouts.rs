@@ -113,3 +113,29 @@ Bad == kid.pending
         assert!(matches!(outcome, Outcome::Error { message, .. } if message.contains("initial")));
     }
 }
+
+#[test]
+fn shared_field_except_dispatches_on_the_current_record() {
+    let src = r#"---- MODULE Queue ----
+EXTENDS Naturals
+VARIABLE q
+Start(i) == [t |-> "start", c |-> i, token |-> 1]
+Cancel(i) == [t |-> "cancel", c |-> i, flag |-> TRUE]
+Init == q = {}
+Next == \/ q' = q \cup {Start(1)}
+        \/ q' = q \cup {Cancel(1)}
+        \/ \E m \in q: /\ m.c = 1
+                      /\ q' = q \cup {[m EXCEPT !.c = @ + 1]}
+Good == \A m \in q : IF m.t = "cancel" THEN m.flag ELSE m.token = 1
+Bad == Start(2) \notin q \/ Cancel(2) \notin q
+===="#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS Good Bad";
+    for optimize in [false, true] {
+        let outcome = check_model(src, cfg, optimize);
+        assert!(
+            matches!(&outcome, Outcome::InvariantViolated { name, trace, .. }
+                  if name.ends_with("bad") && trace.len() == 5),
+            "{outcome:?}"
+        );
+    }
+}

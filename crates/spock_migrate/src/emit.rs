@@ -11201,7 +11201,11 @@ impl<'a> Emitter<'a> {
                 .collect();
             if !upd_fields.is_empty()
                 && let Some(sum_def) = self.env.sums.get(sn)
-                && let Some((ctor, st_name)) = sum_def.variants.iter().find_map(|(c, vt)| {
+            {
+                // A field can occur on several wire layouts. Only unwrap a
+                // unique owner here. Otherwise apply_except_path dispatches on
+                // the actual value and retains its constructor and other fields.
+                let mut owners = sum_def.variants.iter().filter_map(|(c, vt)| {
                     if let Ty::Struct(stn) = vt
                         && let Some(sd) = self.env.structs.get(stn)
                         && upd_fields.iter().all(|uf| sd.fields.iter().any(|(k, _)| k == uf))
@@ -11210,18 +11214,21 @@ impl<'a> Emitter<'a> {
                     } else {
                         None
                     }
-                })
-            {
-                let fq = self.env.format_ctor(sn, &ctor);
-                sum_rewrap = Some((fq, st_name.clone(), sn.clone()));
-                base_ty = Some(Ty::Struct(st_name));
+                });
+                if let Some((ctor, st_name)) = owners.next()
+                    && owners.next().is_none()
+                {
+                    let fq = self.env.format_ctor(sn, &ctor);
+                    sum_rewrap = Some((fq, st_name.clone(), sn.clone()));
+                    base_ty = Some(Ty::Struct(st_name));
+                }
             }
         }
         // If `base_ty` is still unknown and updates touch record fields, infer the struct from
         // the updated field names (or `base`'s RecordLit fields)!
         let option_rewrap =
             matches!(expected, Some(Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Struct(_)));
-        if !matches!(base_ty, Some(Ty::Struct(_) | Ty::TaggedEnum(_))) {
+        if !matches!(base_ty, Some(Ty::Struct(_) | Ty::TaggedEnum(_) | Ty::Sum(_))) {
             let upd_fields: Vec<&str> = updates
                 .iter()
                 .filter_map(|u| match u.path.first() {
