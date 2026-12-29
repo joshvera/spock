@@ -228,3 +228,32 @@ fn direct_gpu_seed_keeps_the_packing_budget_and_checks_initial_invariants() {
         });
     }
 }
+
+#[test]
+fn gpu_integer_scan_checks_the_prefix_and_every_remaining_state() {
+    use spock_engine::{Options, RawSeedResult, seed_with};
+
+    let program = load(
+        "struct State { x: Int, y: Int }
+         impl State {
+             action init() -> State {
+                 let x = one_of(0..4097);
+                 State { x, y: if x == 64 { -1 } else { 0 } }
+             }
+             action next(self) -> State { self }
+         }
+         model m { init = State::init; next = State::next; }",
+        "m",
+    );
+    for workers in [1, 4] {
+        let options = Options { workers, ..Options::exact() };
+        seed_with(&program, &options, |result| {
+            let RawSeedResult::Ready(raw) = result else { panic!("missing initial states") };
+            assert_eq!(raw.len(), 4097);
+            assert!(raw.all_ints_in_range(-1, 4096));
+            assert!(!raw.all_ints_in_range(-1, 7));
+            assert!(!raw.all_ints_in_range(0, 4096));
+            assert!(!raw.all_ints_in_range(-1, 4095));
+        });
+    }
+}

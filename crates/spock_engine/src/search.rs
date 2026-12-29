@@ -1027,6 +1027,25 @@ impl RawSeed<'_> {
         self.classify(self.state_slots(state_idx)[at.slot as usize + key_idx])
     }
 
+    fn all_initial(&self, check: impl Fn(&[StateId]) -> bool + Sync) -> bool {
+        if self.workers == 1 || self.init_ids.len() < 4_096 {
+            return check(self.init_ids);
+        }
+        // A narrow integer or total-map layout often fails in the first few
+        // states. Reject it before starting threads to check the rest.
+        let (first, rest) = self.init_ids.split_at(64);
+        if !check(first) {
+            return false;
+        }
+        let chunk_len = rest.len().div_ceil(self.workers);
+        let check = &check;
+        std::thread::scope(|s| {
+            let handles: Vec<_> =
+                rest.chunks(chunk_len).map(|chunk| s.spawn(move || check(chunk))).collect();
+            handles.into_iter().all(|h| h.join().expect("initial scan worker"))
+        })
+    }
+
     /// Whether every initial state has all slots of slotted map field `field` populated
     /// (none equal to `Word::ABSENT`).
     pub fn slotted_map_all_present(&self, field: usize) -> bool {
@@ -1035,7 +1054,7 @@ impl RawSeed<'_> {
         };
         let start = self.layout.fields[field].slot as usize;
         let width = self.layout.domains[keys_id as usize].keys.len();
-        let check_slice = |ids: &[StateId]| -> bool {
+        self.all_initial(|ids| {
             for &id in ids {
                 let words = as_words(unsafe { self.seen.get(id) });
                 if words[start..start + width].contains(&Word::ABSENT) {
@@ -1043,20 +1062,7 @@ impl RawSeed<'_> {
                 }
             }
             true
-        };
-        if self.workers > 1 && self.init_ids.len() >= 4_096 {
-            let chunk_len = self.init_ids.len().div_ceil(self.workers);
-            std::thread::scope(|s| {
-                let handles: Vec<_> = self
-                    .init_ids
-                    .chunks(chunk_len)
-                    .map(|c| s.spawn(move || check_slice(c)))
-                    .collect();
-                handles.into_iter().all(|h| h.join().expect("total-map scan worker"))
-            })
-        } else {
-            check_slice(self.init_ids)
-        }
+        })
     }
 
     /// Whether every integer anywhere in every initial state lies in `lo..=hi` (and no
@@ -1108,7 +1114,7 @@ impl RawSeed<'_> {
         if vars == 0 {
             return true;
         }
-        let check_slice = |ids: &[StateId]| -> bool {
+        self.all_initial(|ids| {
             for &id in ids {
                 let words = as_words(unsafe { self.seen.get(id) });
                 if !words[..vars].iter().all(|&w| word_ok(self.store, w, lo, hi)) {
@@ -1116,20 +1122,7 @@ impl RawSeed<'_> {
                 }
             }
             true
-        };
-        if self.workers > 1 && self.init_ids.len() >= 4_096 {
-            let chunk_len = self.init_ids.len().div_ceil(self.workers);
-            std::thread::scope(|s| {
-                let handles: Vec<_> = self
-                    .init_ids
-                    .chunks(chunk_len)
-                    .map(|c| s.spawn(move || check_slice(c)))
-                    .collect();
-                handles.into_iter().all(|h| h.join().expect("u3 scan worker"))
-            })
-        } else {
-            check_slice(self.init_ids)
-        }
+        })
     }
 
     /// Decodes a single field `field` of initial state `state_idx` into a [`spock_ir::Value`].
@@ -1293,7 +1286,9 @@ fn seed_here<R: Send>(
         if matches!(program.actions[program.model.init.index()].body, spock_ir::Step::Yield(_)) {
             1
         } else {
-            requested
+            // Seeding runs a single parallel job before handing off to the GPU.
+            // Match the packing limit to bound thread creation and split overhead.
+            requested.min(12)
         };
     let store = Arc::new(Store::new(FIRST_LOG2, workers + 1));
     store.set_single_threaded(threads::inline(workers));
@@ -1874,19 +1869,13 @@ impl Search<'_, '_> {
             return Some(self.timeout(limit, u32::from(self.distinct > 0)));
         }
         self.keep(&mut found, None);
-        let seen = shared.seen;
-        let mut new: Vec<(u64, StateId)> =
-            found.iter().flat_map(|f| f.new.iter().map(|id| (seen.mark(*id), *id))).collect();
-        new.sort_unstable();
-        let mut units: Vec<(u64, u64)> =
-            found.iter().flat_map(|f| f.units.iter().copied()).collect();
-        units.sort_unstable();
-        if let Some(stopped) = self.initial_problem(&found, &new, &units) {
+        if let Some(stopped) = self.initial_problem(&found) {
             return Some(stopped);
         }
-        self.generated = units.iter().map(|(_, n)| n).sum();
-        self.distinct = new.len();
-        self.frontiers.push(new.into_iter().map(|(_, id)| id).collect());
+        self.generated = found.iter().flat_map(|f| &f.units).map(|(_, n)| n).sum();
+        let frontier = self.ordered_frontier(&mut found);
+        self.distinct = frontier.len();
+        self.frontiers.push(frontier);
         if let Some(max) = self.options.max_distinct
             && self.distinct as u64 > max
         {
@@ -1910,12 +1899,7 @@ impl Search<'_, '_> {
 
     /// The first problem among the initial states, in the order one worker would meet them,
     /// with the counts truncated to it, and the depth.
-    fn initial_problem(
-        &mut self,
-        found: &[Found],
-        new: &[(u64, StateId)],
-        units: &[(u64, u64)],
-    ) -> Option<(Outcome, u32)> {
+    fn initial_problem(&mut self, found: &[Found]) -> Option<(Outcome, u32)> {
         let shared = self.shared;
         let seen = shared.seen;
         let violation = found
@@ -1929,7 +1913,9 @@ impl Search<'_, '_> {
         }
         // The states found before `pos`: in the units before its unit, then in its unit.
         let before = |pos: u64| -> u64 {
-            let earlier = units.iter().take_while(|(unit, _)| *unit < pos >> 32);
+            // Each unit belongs to one worker. Count earlier units in place,
+            // regardless of the order the workers finished in.
+            let earlier = found.iter().flat_map(|f| &f.units).filter(|(unit, _)| *unit < pos >> 32);
             earlier.map(|(_, n)| n).sum::<u64>() + (pos & 0xffff_ffff)
         };
         let error = |err: &Error, trace| {
@@ -1940,7 +1926,7 @@ impl Search<'_, '_> {
         if let Some((mark, id, result)) = violation
             && event.is_none_or(|(pos, _)| mark <= *pos)
         {
-            self.distinct = new.partition_point(|(m, _)| *m <= mark);
+            self.distinct = self.count_marks(found, |m| m <= mark);
             self.generated = before(mark) + 1;
             let trace = vec![self.values(id)];
             let outcome = match result {
@@ -1951,7 +1937,7 @@ impl Search<'_, '_> {
         }
         let (pos, problem) = event.expect("an event");
         let counted = matches!(problem, Problem::Overflow(..));
-        self.distinct = new.partition_point(|(m, _)| *m < *pos) + usize::from(counted);
+        self.distinct = self.count_marks(found, |m| m < *pos) + usize::from(counted);
         self.generated = before(*pos)
             + u64::from(matches!(problem, Problem::Invariant(..) | Problem::Overflow(..)));
         let initial = |fields: &[Value]| {
@@ -1966,6 +1952,30 @@ impl Search<'_, '_> {
             Problem::StepProperty(..) | Problem::Deadlock => unreachable!("init takes no steps"),
         };
         Some((outcome, u32::from(self.distinct > 0)))
+    }
+
+    /// A failed check needs only the count up to its first problem.
+    fn count_marks(&self, found: &[Found], include: impl Fn(u64) -> bool) -> usize {
+        found.iter().flat_map(|f| &f.new).filter(|&&id| include(self.shared.seen.mark(id))).count()
+    }
+
+    /// New states in the order a single worker would have found them.
+    fn ordered_frontier(&self, found: &mut [Found]) -> Arc<[StateId]> {
+        if let [one] = found
+            && !self.shared.compiled.keyed()
+        {
+            // One unkeyed worker inserts in strictly increasing mark order.
+            return std::mem::take(&mut one.new).into();
+        }
+        let total: usize = found.iter().map(|f| f.new.len()).sum();
+        let mut new = Vec::with_capacity(total);
+        for f in found {
+            for &id in &f.new {
+                new.push((self.shared.seen.mark(id), id));
+            }
+        }
+        new.sort_unstable();
+        new.into_iter().map(|(_, id)| id).collect()
     }
 
     fn levels(&mut self) -> (Outcome, u32) {
@@ -2070,20 +2080,7 @@ impl Search<'_, '_> {
             for f in &found {
                 self.steps.extend_from_slice(&f.steps);
             }
-            let next_frontier: Arc<[StateId]> = if found.len() == 1 && !shared.compiled.keyed() {
-                // Single worker without symmetry inserts new states in strictly increasing mark order.
-                std::mem::take(&mut found[0].new).into()
-            } else {
-                let total_new: usize = found.iter().map(|f| f.new.len()).sum();
-                let mut new: Vec<(u64, StateId)> = Vec::with_capacity(total_new);
-                for f in &found {
-                    for &id in &f.new {
-                        new.push((shared.seen.mark(id), id));
-                    }
-                }
-                new.sort_unstable();
-                new.into_iter().map(|(_, id)| id).collect()
-            };
+            let next_frontier = self.ordered_frontier(&mut found);
             let level_gen: u64 = found.iter().map(|f| f.generated).sum();
             prev_generated = level_gen;
             prev_level_us = level_start.elapsed().as_micros();
@@ -2921,9 +2918,6 @@ impl Search<'_, '_> {
         if violation.is_none() && event.is_none() {
             return None;
         }
-        let mut marks: Vec<u64> =
-            found.iter().flat_map(|f| f.new.iter().map(|id| seen.mark(*id))).collect();
-        marks.sort_unstable();
         let before = |pos: u64| -> u64 {
             let parent = (pos >> SUCC_BITS) as usize;
             level.counts[..parent].iter().map(|c| c.load(Ordering::Relaxed)).sum()
@@ -2935,7 +2929,7 @@ impl Search<'_, '_> {
         if let Some((mark, id, result)) = violation
             && event.is_none_or(|(pos, _)| mark <= *pos)
         {
-            self.distinct += marks.partition_point(|m| *m <= mark);
+            self.distinct += self.count_marks(found, |m| m <= mark);
             self.generated += before(mark) + (mark & SUCC_MASK) + 1;
             let mut trace = self.trace(depth, parent_of(mark));
             // SAFETY: the id came from this set.
@@ -2951,11 +2945,11 @@ impl Search<'_, '_> {
         let (pos, problem) = event.expect("an event");
         let index = pos & SUCC_MASK;
         let found_before = match problem {
-            Problem::StepProperty(..) => marks.partition_point(|m| *m <= *pos),
+            Problem::StepProperty(..) => self.count_marks(found, |m| m <= *pos),
             // A state outside its types counts as found, as a new state that breaks an
             // invariant does.
-            Problem::Overflow(..) => marks.partition_point(|m| *m < *pos) + 1,
-            _ => marks.partition_point(|m| *m < *pos),
+            Problem::Overflow(..) => self.count_marks(found, |m| m < *pos) + 1,
+            _ => self.count_marks(found, |m| m < *pos),
         };
         self.distinct += found_before;
         self.generated += before(*pos)
