@@ -510,7 +510,7 @@ model m { init = State::init; next = State::next; invariants = [State::fits]; de
             assert_eq!(sym_json["outcome"]["kind"], "invariant", "{sym_text}");
             assert_eq!(sym_json["trace"].as_array().unwrap().len(), prefix);
             let reason = sym_json["trace_decode_error"].as_str().unwrap();
-            assert!(reason.contains(&format!("state {prefix}: field `q`")), "{reason}");
+            assert!(reason.contains(&format!("state at depth {prefix}: field `q`")), "{reason}");
             assert!(reason.contains("1/9223372036854775808"), "{reason}");
             assert!(sym_text.contains(reason), "{sym_text}");
             assert!(!sym_text.contains("a shortest behavior"), "{sym_text}");

@@ -2286,7 +2286,10 @@ fn decode_trace_partial(
         match res {
             Ok(state) => states.push(state),
             Err(err) => {
-                return DecodedTrace { states, error: Some(format!("state {step}: {err}")) };
+                return DecodedTrace {
+                    states,
+                    error: Some(format!("state at depth {step}: {err}")),
+                };
             }
         }
     }

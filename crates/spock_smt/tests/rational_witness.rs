@@ -61,7 +61,7 @@ model m { init = State::init; next = State::next; invariants = [State::at_half_m
 fn unrepresentable_rational_witness_preserves_prefix_and_reports_decode_error() {
     // 63 halvings from 1 produces q = 1 / 2^63, whose reduced denominator 9223372036854775808
     // exceeds i64::MAX. Symbolic check must preserve the 63 representable states (0..=62) and
-    // record the exact witness that failed to decode at state 63.
+    // record the exact witness that failed to decode at depth 63.
     let sym_src = r#"
 struct State { step: Int, q: Rational }
 impl State {
@@ -87,8 +87,8 @@ model m { init = State::init; next = State::next; invariants = [State::before_63
         assert_eq!(trace.len(), 63, "{solver:?}: expected representable prefix of states 0..=62");
         assert_eq!(trace[62].fields[1], q_62, "{solver:?}: last decoded state should be 1/2^62");
         let err =
-            sym.trace_decode_error.as_deref().expect("expected trace_decode_error for state 63");
-        assert!(err.contains("state 63"), "{solver:?}: {err}");
+            sym.trace_decode_error.as_deref().expect("expected trace_decode_error at depth 63");
+        assert!(err.contains("state at depth 63"), "{solver:?}: {err}");
         assert!(err.contains("field `q`"), "{solver:?}: {err}");
         assert!(err.contains("1/9223372036854775808"), "{solver:?}: {err}");
     }
