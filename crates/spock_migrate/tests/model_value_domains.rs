@@ -239,3 +239,42 @@ Demanded == (value # Nil) => value # leader[CHOOSE s \in Servers: FALSE]
         );
     }
 }
+
+#[test]
+fn fixed_model_values_compared_to_a_domain_do_not_expand_it() {
+    let source = r"---- MODULE PoolTest ----
+EXTENDS FiniteSets
+CONSTANTS Pool, First, Twin
+ASSUME First \notin Pool /\ First = Twin
+VARIABLE x
+Init == x = First
+Next == x' \in Pool
+Exact == Cardinality(Pool) = 2 /\ ((x \in Pool) <=> (x # Twin))
+Bad == x = First
+====";
+    for optimize in [true, false] {
+        let run = |tla: &str, invariant| {
+            let cfg = format!(
+                "CONSTANTS Pool = {{s1,s2}} First = p1 Twin = p1\n\
+                 INIT Init\nNEXT Next\nINVARIANT {invariant}\n"
+            );
+            let m =
+                migrate_str(tla, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+            let p = spock_types::load("pool.spock", &m.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            r
+        };
+        let good = run(source, "Exact");
+        assert_eq!(good.outcome, Outcome::Ok);
+        assert_eq!(good.distinct, 3);
+        assert!(
+            matches!(run(source, "Bad").outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 2)
+        );
+        let impossible = source.replace(r"First \notin Pool", r"First \in Pool");
+        assert!(matches!(run(&impossible, "Exact").outcome, Outcome::AssumptionViolated { .. }));
+    }
+}

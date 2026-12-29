@@ -5622,6 +5622,46 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
         walk_mv(&a.expr, &bare_mvs, env, &mut mv_sets, &mut atom_attachments);
     }
 
+    // A fixed model value compared with a configured domain may also
+    // flow through the same state variable without ever occurring in a
+    // literal set. Share storage but keep the declared set exact. Restrict
+    // this evidence to global conjuncts with no intervening binders.
+    fn domain_tests<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a str)>) {
+        match &expr.kind {
+            ExprKind::ConjList(xs) => {
+                for x in xs {
+                    domain_tests(x, out);
+                }
+            }
+            ExprKind::Infix(InfixOp::And, a, b) => {
+                domain_tests(a, out);
+                domain_tests(b, out);
+            }
+            ExprKind::Infix(InfixOp::In | InfixOp::NotIn, a, b) => {
+                if let (ExprKind::Ident(value), ExprKind::Ident(domain)) = (&a.kind, &b.kind) {
+                    out.push((value, domain));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut tests = Vec::new();
+    for a in &module.assumes {
+        domain_tests(&a.expr, &mut tests);
+    }
+    for (value, domain) in tests {
+        if let Some(atom) = bare_mvs.get(value)
+            && env.atom_types.contains_key(domain)
+            && !env.sentinels.contains_key(value)
+        {
+            for (alias, other) in &bare_mvs {
+                if other == atom && !atom_attachments.values().any(|names| names.contains(alias)) {
+                    atom_attachments.entry(domain.to_string()).or_default().insert(alias.clone());
+                }
+            }
+        }
+    }
+
     // Names like None are only a hint. In a literal such as {Main, Stopper, None}
     // each configured model value denotes an atom of the same domain. Keep the
     // Option encoding for a standalone sentinel, e.g. (1..N) \cup {None}.
