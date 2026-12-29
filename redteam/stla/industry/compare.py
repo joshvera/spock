@@ -61,6 +61,23 @@ FAILURE = re.compile(
     r"Error: The behavior up to this point is:\n",
     re.MULTILINE,
 )
+STEP_FAILURE = re.compile(
+    r"^Error: Action property ([A-Za-z_]\w*) is violated\.\n"
+    r"Error: The behavior up to this point is:\n",
+    re.MULTILINE,
+)
+TEMPORAL_FAILURE = re.compile(
+    r"^Error: Temporal property ([A-Za-z_]\w*) was violated\.\n\n"
+    r"Error: The following behavior constitutes a counter-example:\n\n",
+    re.MULTILINE,
+)
+CLOSURE = re.compile(
+    r"^(?:State (\d+): Stuttering\n"
+    r"|Back to state (\d+): <([A-Za-z_]\w*) line \d+, col \d+ to line \d+, "
+    r"col \d+ of module \w+>\n\n)"
+    r"Finished checking temporal properties in [^\n]+ at [^\n]+\n\Z",
+    re.MULTILINE,
+)
 STATE = re.compile(
     r"^State (\d+): <(Initial predicate|[^\n]+ line \d+, col \d+ to line \d+, "
     r"col \d+ of module \w+)>$", re.MULTILINE
@@ -90,7 +107,7 @@ def _field_name(name):
     return FIELD_KEYWORDS.get(key, key)
 
 
-def _configured(target, config: str, code: str, source: str, labels) -> bool:
+def _configured(target, config: str, code: str, source: str, labels, kind) -> bool:
     """Exclude projections, overrides, symmetry and ambiguous target names."""
     # Some projects ship a standalone license header. Strip only a closed
     # leading block with no nesting, never span directives or treat an inline
@@ -117,19 +134,23 @@ def _configured(target, config: str, code: str, source: str, labels) -> bool:
     names = re.findall(r"\b[A-Za-z_]\w*\b", cfg)
     if [n for n in names if _snake(n) == name] != [target]:
         return False
+    directive, other = r"INVARIANTS?", r"PROPERT(?:Y|IES)"
+    if kind in ("property", "step_property"):
+        directive, other = other, directive
     declarations = re.split(
-        r"\b(?:INIT|NEXT|SPECIFICATION|CONSTANTS?|PROPERT(?:Y|IES)|"
+        rf"\b(?:INIT|NEXT|SPECIFICATION|CONSTANTS?|{other}|"
         r"CHECK_DEADLOCK|(?:ACTION_)?CONSTRAINTS?)\b", cfg
     )
     if not any(
-        re.search(r"\bINVARIANTS?\s+(?:\w+\s+)*" + target + r"\b", d)
+        re.search(rf"\b{directive}\s+(?:\w+\s+)*{target}\b", d)
         for d in declarations
     ):
         return False
-    invariants = re.findall(r"\binvariants\s*=\s*\[([^\]]*)\]", code)
-    if len(invariants) != 1:
+    section = {"property": "properties", "step_property": "step_properties"}.get(kind, "invariants")
+    sections = re.findall(rf"\b{section}\s*=\s*\[([^\]]*)\]", code)
+    if len(sections) != 1:
         return False
-    entries = [i.strip() for i in invariants[0].split(",")]
+    entries = [i.strip() for i in sections[0].split(",")]
     return entries.count("State::" + name) == 1
 
 
@@ -174,20 +195,38 @@ def _compare_states(body, headers, trace, code, labels, config) -> str | None:
     return None
 
 
-def _finite_witness(result, report, reference, migration, code, config, source) -> str | None:
-    """Return a reason for manual review, or None for an identical finite trace."""
+def _same_loop(report, closing):
+    """TLC state numbers start at one, Spock's loop index starts at zero."""
+    index = report.get("back_to")
+    if closing is None or type(index) is not int or not 0 <= index < len(report["trace"]):
+        return False
+    if closing[1] is not None:
+        return (
+            index == len(report["trace"]) - 1
+            and closing[1] == str(index + 2)
+            and "back_step" not in report
+        )
+    return closing[2] == str(index + 1) and report.get("back_step") == {
+        "action": "State::" + _snake(closing[3]), "args": [],
+    }
+
+
+def _witness(result, report, reference, migration, code, config, source) -> str | None:
+    """Return a reason for manual review, or None for an identical trace or lasso."""
     trace = report["trace"]
     result["trace_length"] = len(trace)
-    if result["kind"] not in ("deadlock", "invariant"):
+    kind = result["kind"]
+    pattern = {"step_property": STEP_FAILURE, "property": TEMPORAL_FAILURE}.get(kind, FAILURE)
+    header = pattern.search(reference)
+    if header is None and kind in ("property", "step_property"):
         return "temporal"
-    header = FAILURE.search(reference)
     if header is None or len(re.findall(r"^Error:", reference, re.MULTILINE)) != 2:
         return "failure-header"
     target = header[1]
     result["ref_target"] = target
     expected = {"kind": "deadlock"}
     if target:
-        expected = {"kind": "invariant", "name": "State::" + _snake(target)}
+        expected = {"kind": "invariant" if pattern is FAILURE else kind, "name": "State::" + _snake(target)}
     result["target_match"] = report["outcome"] == expected
     if not result["target_match"]:
         return "target"
@@ -204,15 +243,23 @@ def _finite_witness(result, report, reference, migration, code, config, source) 
         labels = enum_labels(migration, code, _unique)
     except (ValueError, RecursionError):
         return "diagnostics"
-    if not _configured(target, config, code, source, labels):
+    if not _configured(target, config, code, source, labels, kind):
         return "configuration"
     if (
         report.get("passed") is not False
         or report.get("expectation_matched") is not False
         or report.get("expected") != "ok"
-        or "back_to" in report
-        or "back_step" in report
+        or (kind != "property" and ("back_to" in report or "back_step" in report))
+        or (kind == "step_property" and len(trace) < 2)
         or "ref_depth" not in result
+    ):
+        return "incomplete"
+    # A lasso can be longer than the search depth. Require the same
+    # completed finite graph summary and verify the closing edge separately.
+    if kind == "property" and (
+        result["ref_queue"] != 0
+        or result["depth"] < 1
+        or any(result[k] != result["ref_" + k] for k in ("depth", "generated", "distinct"))
     ):
         return "incomplete"
     # In BFS an invariant fails on discovery. A deadlock fails on expansion,
@@ -220,7 +267,7 @@ def _finite_witness(result, report, reference, migration, code, config, source) 
     max_depth = len(trace) + (result["kind"] == "deadlock")
     for prefix in ("", "ref_"):
         level = result[prefix + "depth"]
-        if not len(trace) <= level <= max_depth:
+        if kind != "property" and not len(trace) <= level <= max_depth:
             return "incomplete"
         if not level <= result[prefix + "distinct"] <= result[prefix + "generated"]:
             return "incomplete"
@@ -232,6 +279,11 @@ def _finite_witness(result, report, reference, migration, code, config, source) 
     ):
         return "incomplete"
     body = reference[header.end():summary.start()]
+    if kind == "property":
+        closing = CLOSURE.search(body)
+        if not _same_loop(report, closing):
+            return "closure"
+        body = body[:closing.start()]
     headers = list(STATE.finditer(body))
     result["ref_trace_length"] = len(headers)
     if len(headers) != len(trace) or headers[0].start() != 0:
@@ -305,7 +357,7 @@ def classify(
             return verdict("different-failure")
         if not isinstance(report.get("trace"), list) or not report["trace"]:
             return verdict("missing-witness")
-        reason = _finite_witness(result, report, reference, migration, code, config, source)
+        reason = _witness(result, report, reference, migration, code, config, source)
         if reason is None:
             return verdict("witness-match")
         result["witness_review"] = reason
