@@ -46,3 +46,28 @@ Spec == Init /\ [][Next]_inbox
     );
     assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
 }
+
+#[test]
+fn an_empty_tuple_constant_is_a_sequence_not_unit() {
+    let tla = r#"
+---- MODULE EmptyTup ----
+EXTENDS Naturals
+CONSTANT SETS
+c_SETS == {<<<<>>, 1>>}
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCONSTANT SETS <- c_SETS\n";
+    let out = spock_migrate::migrate_str(tla, Some(cfg), &spock_migrate::MigrateOptions::default())
+        .expect("migrate");
+    assert!(
+        !out.code.contains("(())") && !out.code.contains("((),"),
+        "emitted a unit type:\n{}",
+        out.code
+    );
+    assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+    assert!(out.code.contains("Seq<Int>"), "{}", out.code);
+}

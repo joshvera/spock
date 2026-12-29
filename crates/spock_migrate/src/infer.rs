@@ -78,6 +78,10 @@ impl Ty {
             Ty::Seq(t) => format!("Seq<{}>", t.render()),
             Ty::Map(k, v) => format!("Map<{}, {}>", k.render(), v.render()),
             Ty::Option(t) => format!("Option<{}>", t.render()),
+            // `<<>>` is the empty sequence. Spock has no `()` type, so an
+            // empty product is `Seq<Int>` (the same default an unsolved
+            // element variable would print as).
+            Ty::Tuple(ts) if ts.is_empty() => "Seq<Int>".into(),
             Ty::Tuple(ts) => {
                 let inner: Vec<_> = ts.iter().map(Ty::render).collect();
                 format!("({})", inner.join(", "))
@@ -2175,6 +2179,9 @@ fn infer_const_expr_ty(
             Ty::Struct(sname)
         }
         ExprKind::TupleLit(items) => {
+            if items.is_empty() {
+                return Ty::Seq(Box::new(Ty::Int));
+            }
             if items.len() == 1 {
                 return Ty::Seq(Box::new(infer_const_expr_ty(&items[0], defs, env, solver)));
             }
