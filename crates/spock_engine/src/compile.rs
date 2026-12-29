@@ -4064,12 +4064,30 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 _ => !has_call(e, f),
             }
         }
-        if args.iter().any(|a| self.state_of(a, scope).is_some()) {
+        // In a subroutine, a receiver passed in a register was eligible for
+        // this loop before specializing calls on the current state. Keep that
+        // lowering when every tail call forwards the receiver unchanged.
+        let current =
+            self.in_fn && args.first().and_then(|a| self.state_of(a, scope)) == Some(Src::Cur);
+        if args[usize::from(current)..].iter().any(|a| self.state_of(a, scope).is_some()) {
             return Ok(None);
         }
         let func = &self.p.fns[f.index()];
         if !has_call(&func.body, f) || !only_tail_calls(&func.body, f, args.len()) {
             return Ok(None);
+        }
+        if current {
+            let mut forwarded = true;
+            func.body.visit(&mut |e| {
+                if let ExprKind::Call(callee, actual) = &e.kind
+                    && *callee == f
+                {
+                    forwarded &= matches!(actual[0].kind, ExprKind::Local(LocalId(0)));
+                }
+            });
+            if !forwarded {
+                return Ok(None);
+            }
         }
         let seq_acc_idx = args.iter().enumerate().find_map(|(i, a)| {
             if matches!(&a.kind, ExprKind::Seq(xs) if xs.is_empty())
@@ -4084,17 +4102,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let mut param_regs = Vec::with_capacity(args.len());
         let mut sub = Scope::new(func.locals.len());
         for (i, a) in args.iter().enumerate() {
+            if i == 0 && current {
+                sub.set(LocalId(0), Bind::State(Src::Cur));
+                param_regs.push(None);
+                continue;
+            }
             if let Some((acc_idx, b)) = seq_acc
                 && i == acc_idx
             {
                 self.emit(Inst::BuildStart { b });
-                param_regs.push(0);
+                param_regs.push(None);
                 continue;
             }
             let init_r = self.expr(a, scope)?;
             let p_reg = self.reg();
             self.emit(Inst::Move { dst: p_reg, src: init_r });
-            param_regs.push(p_reg);
+            param_regs.push(Some(p_reg));
             sub.set(LocalId(i as u32), Bind::Reg(p_reg));
         }
         let dst = self.reg();
@@ -4154,7 +4177,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         &mut self,
         e: &Expr,
         f: FnId,
-        param_regs: &[Reg],
+        param_regs: &[Option<Reg>],
         seq_acc: Option<(usize, u32)>,
         top: Label,
         done: Label,
@@ -4172,8 +4195,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         self.emit_seq_acc_update(ca, b, scope)?;
                         continue;
                     }
+                    let Some(dst) = param_regs[i] else { continue };
                     let mut src = self.expr(ca, scope)?;
-                    let dst = param_regs[i];
                     if dst == src {
                         continue;
                     }

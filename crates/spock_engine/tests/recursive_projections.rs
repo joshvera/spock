@@ -150,3 +150,34 @@ model test {
         assert_eq!(trace.len(), 2);
     }
 }
+
+#[test]
+fn a_tail_loop_keeps_the_receiver_only_when_every_arm_forwards_it() {
+    assert_outcome(
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 4 } }
+    action next(self) -> State { self }
+    fn swap(self, a: Int, b: Int, left: Int) -> Int {
+        if left == 0 { self.x + a } else { self.swap(b, a, left - 1) }
+    }
+    fn switch(self, left: Int) -> Int {
+        if left == 0 { self.x } else if left == 1 {
+            let other = State { x: self.x + 1 };
+            other.switch(0)
+        } else {
+            self.switch(left - 1)
+        }
+    }
+    fn ok(self) -> Bool { self.swap(1, 2, self.x) == 5 && self.switch(self.x) == 5 }
+}
+model test {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+}
+"#,
+        Outcome::Ok,
+    );
+}
