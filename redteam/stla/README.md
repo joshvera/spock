@@ -22,6 +22,12 @@ To test a different upstream revision, add `--upstream /path/to/stlaplus` with a
 
 The default importer is the checker binary. Pass `--migrator /path/to/other/spock` to isolate importer changes while keeping the checker fixed. Each manifest includes both binary digests, the sTLA+ digest and upstream revision. The runner caps Spock exploration at 200,000 distinct states, address space at 2 GiB per Spock process, the sTLA+ heap at 256 MiB and individual output files at 4 MiB. A timeout or resource limit never certifies a match.
 
+To verify that the snapshot still matches a local sTLA+ commit, run the following from the Spock root. The command compares every test module, configuration and comparison text file with the Git objects at the specified ref. It reports new paths even outside the known fixture directories. Omitting the ref compares with the checkout's committed `HEAD`.
+
+```sh
+(cd redteam/stla && python3 -m upstream /path/to/stlaplus origin/main)
+```
+
 ## Coverage
 
 At the pinned revision, `files` runs **790 configurations** across **787 root modules**. Two alternate configurations use `M.tla` and one uses `CrewMC.tla`. The other 11 of the 798 bundled modules are five imported modules, five command-line inputs without configurations and a duplicate of `M.tla` under `d/`. The 428 invocations in `tests/compare/lines/lines.txt` exercise tool options. The archive preserves them as data.

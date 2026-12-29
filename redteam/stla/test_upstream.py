@@ -1,6 +1,7 @@
 """Offline coverage and provenance checks for the pinned sTLA+ corpus."""
 
 import io
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import upstream
 from cases import materialize
 from run import discover
+from upstream.__main__ import differences
 
 
 class UpstreamTests(unittest.TestCase):
@@ -94,6 +96,36 @@ class UpstreamTests(unittest.TestCase):
                     "Java override": 6,
                     "missing M.tla or M.cfg": 2,
                 },
+            )
+
+    def test_git_inventory_detects_renames_and_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, root = Path(tmp) / "upstream", Path(tmp) / "snapshot"
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+            repo.mkdir()
+            git("init", "-q")
+            for base in (repo, root):
+                inputs = base / "tests/new suite"
+                inputs.mkdir(parents=True)
+                (inputs / "M.tla").write_bytes(b"module")
+                (inputs / "M.cfg").write_bytes(b"config")
+            git("add", "-f", "tests")
+            tree = git("write-tree")
+            self.assertEqual(list(differences(repo, tree, root)), [])
+
+            inputs = root / "tests/new suite"
+            (inputs / "M.tla").write_bytes(b"edited")
+            (inputs / "M.cfg").rename(inputs / "X.cfg")
+            self.assertEqual(
+                list(differences(repo, tree, root)),
+                [
+                    "missing from snapshot: tests/new suite/M.cfg",
+                    "content differs: tests/new suite/M.tla",
+                    "absent upstream: tests/new suite/X.cfg",
+                ],
             )
 
     def test_bad_digest_stops_before_unpacking(self):
