@@ -1,0 +1,56 @@
+use spock_migrate::{MigrateOptions, migrate_str};
+
+#[test]
+fn imported_labels_record_the_original_spelling_and_type() {
+    let source = r#"
+---- MODULE Labels ----
+Colors == {"red", "blue"}
+Modes == {"Red", "amber"}
+VARIABLE color, mode
+Init == /\ color \in Colors
+        /\ mode \in Modes
+Next == UNCHANGED <<color, mode>>
+====
+"#;
+    let out =
+        migrate_str(source, Some("INIT Init\nNEXT Next\n"), &MigrateOptions::default()).unwrap();
+    assert!(out.typecheck_errors.is_empty(), "{:?}", out.typecheck_errors);
+    let json = out
+        .optimizations_applied
+        .iter()
+        .find_map(|s| s.strip_prefix("string-set labels: "))
+        .unwrap();
+    let labels: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        serde_json::from_str(json).unwrap();
+    assert!(labels["Colors"].contains(&("red".into(), "Red".into())));
+    assert!(labels["Modes"].contains(&("Red".into(), "Red".into())));
+}
+
+#[test]
+fn enum_metadata_keeps_dangerous_text_in_one_log_line() {
+    use spock_migrate::{
+        cfg::parse_cfg, emit::emit_spock, infer::EnumDef, infer::infer_module, parse::parse_tla,
+    };
+    let module =
+        parse_tla("---- MODULE Toy ----\nVARIABLE x\nInit == x = 1\nNext == UNCHANGED x\n====")
+            .unwrap();
+    let raw = "\"\n  - diagnostics:\r\u{1b}[31m\u{0085}\u{2028}\u{2029}";
+    let cfg = parse_cfg("INIT Init\nNEXT Next\n").unwrap();
+    let mut env = infer_module(&module, &cfg);
+    env.enums.insert(
+        "Text".into(),
+        EnumDef {
+            name: "Text".into(),
+            variants: vec![(raw.into(), "Red".into()), ("green".into(), "Green".into())],
+        },
+    );
+    let out = emit_spock(&module, &cfg, &env, &Default::default());
+    let json = out
+        .optimizations_applied
+        .iter()
+        .find_map(|s| s.strip_prefix("string-set labels: "))
+        .unwrap();
+    assert!(!json.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+    let values: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(values["Text"], serde_json::json!([[raw, "Red"], ["green", "Green"]]));
+}

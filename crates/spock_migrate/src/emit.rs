@@ -228,6 +228,16 @@ pub fn emit_spock(
             "string-set enums: synthesized {} compact unit enum(s)",
             env.enums.len()
         ));
+        // Constructor capitalization is lossy. Preserve the original literals for
+        // trace comparison, grouped by type since variants may be reused. Keep the
+        // pairs as arrays so duplicate entries remain detectable by consumers.
+        let labels: BTreeMap<_, _> = env.enums.values().map(|e| (&e.name, &e.variants)).collect();
+        let json = serde_json::to_string(&labels)
+            .expect("enum labels contain only strings")
+            .replace('\u{0085}', "\\u0085")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        opts_applied.push(format!("string-set labels: {json}"));
     }
     if !env.sentinels.is_empty() {
         opts_applied.push("sentinel collapse: lowered None sentinel to Option<T>".into());
