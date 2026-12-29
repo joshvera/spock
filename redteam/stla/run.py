@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 
 from compare import summarize
+from upstream import source
 
 
 def discover(root):
@@ -146,7 +147,12 @@ def probe(job):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ["upstream", "spock", "stla", "output"]:
+    parser.add_argument(
+        "--upstream",
+        type=lambda s: Path(s).resolve(),
+        help="Use a local sTLA+ Git checkout instead of the bundled fixtures",
+    )
+    for key in ["spock", "stla", "output"]:
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
     parser.add_argument(
         "--migrator",
@@ -161,6 +167,12 @@ def main():
         parser.error("jobs and seconds must be positive")
     if not shutil.which("prlimit"):
         parser.error("Linux prlimit is required")
+    with source(options.upstream) as (root, revision):
+        options.upstream = root
+        run_suite(options, revision)
+
+
+def run_suite(options, revision):
     options.output.mkdir(parents=True)
     if options.suite == "files":
         items = list(discover(options.upstream))
@@ -180,9 +192,7 @@ def main():
         "seconds": options.seconds,
         "jobs": options.jobs,
         "suite": options.suite,
-        "upstream_revision": subprocess.check_output(
-            ["git", "-C", options.upstream, "rev-parse", "HEAD"], text=True
-        ).strip(),
+        "upstream_revision": revision,
     }
     for label, path in [
         ("spock", options.spock),

@@ -29,10 +29,17 @@ pub struct DaemonArgs {
 enum DaemonCmd {
     /// Start the background daemon (idempotent if already running).
     Start {
+        /// Prewarm the resident CUDA worker before returning.
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        #[arg(long)]
+        gpu: bool,
         /// Directories or `.spock` files to watch and pre-warm immediately.
         #[arg(long = "watch", value_name = "PATH")]
         watch: Vec<PathBuf>,
     },
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    #[command(hide = true)]
+    CudaWorker,
     /// Stop the running daemon gracefully.
     Stop,
     /// Show daemon status, memory usage, warm JIT cache, watched paths, and recent violations.
@@ -53,6 +60,8 @@ enum DaemonCmd {
         /// Disable the built-in P2P gossip mesh HTTP listener.
         #[arg(long, hide = true)]
         no_mesh: bool,
+        #[arg(long, hide = true)]
+        no_cloud: bool,
         /// Bind address for the built-in P2P gossip mesh HTTP listener (default `127.0.0.1:7420`;
         /// pass `--mesh-bind 0.0.0.0:7420` to opt into LAN/WAN listening).
         #[arg(long, hide = true, value_name = "ADDR")]
@@ -73,7 +82,16 @@ enum DaemonCmd {
 pub fn run(args: DaemonArgs) -> ExitCode {
     let socket = args.socket.unwrap_or_else(default_socket_path);
     match args.cmd {
-        DaemonCmd::Start { watch } => {
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        DaemonCmd::CudaWorker => match spock_cli::daemon::cuda::worker() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        },
+        DaemonCmd::Start {
+            watch,
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            gpu,
+        } => {
             let mut client = match Client::connect_or_start(Some(&socket)) {
                 Ok(c) => c,
                 Err(err) => {
@@ -88,6 +106,20 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            let worker = if gpu {
+                match spock_cli::daemon::cuda::prewarm(&mut client) {
+                    Ok(pid) => Some(pid),
+                    Err(e) => {
+                        eprintln!("spock daemon start: cannot prewarm CUDA: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(not(all(target_os = "linux", not(target_env = "musl"))))]
+            let worker: Option<u32> = None;
             let mut watched = Vec::new();
             for p in watch {
                 let res: Result<WatchResult, String> =
@@ -98,16 +130,17 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                 }
             }
             if args.json {
-                println!(
-                    "{}",
-                    json!({
-                        "status": "running",
-                        "version": ping.version,
-                        "pid": ping.pid,
-                        "socket": socket.display().to_string(),
-                        "watched": watched,
-                    })
-                );
+                let mut info = json!({
+                    "status": "running",
+                    "version": ping.version,
+                    "pid": ping.pid,
+                    "socket": socket.display().to_string(),
+                    "watched": watched,
+                });
+                if let Some(pid) = worker {
+                    info["cuda_worker_pid"] = json!(pid);
+                }
+                println!("{info}");
             } else {
                 let term = crate::ui::Term::stdout();
                 term.check_line(&format!(
@@ -117,6 +150,9 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                     term.dim(&format!("(pid {})", ping.pid)),
                 ));
                 term.kv("socket", &socket.display().to_string());
+                if let Some(pid) = worker {
+                    term.kv("CUDA worker", &pid.to_string());
+                }
                 for w in watched {
                     term.kv("watching", &format!("{} ({} pre-warmed)", w.path, w.prewarmed));
                 }
@@ -241,7 +277,16 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        DaemonCmd::Serve { stdio, mesh, no_mesh, mesh_bind, idle_secs, watch, max_memory } => {
+        DaemonCmd::Serve {
+            stdio,
+            mesh,
+            no_mesh,
+            no_cloud,
+            mesh_bind,
+            idle_secs,
+            watch,
+            max_memory,
+        } => {
             let max_memory_bytes = match max_memory.as_deref() {
                 Some(raw) => match spock_engine::memory::parse_size(raw) {
                     Ok(bytes) => Some(bytes),
@@ -287,7 +332,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             } else {
                 None
             };
-            let cloud_node_handle = if !stdio {
+            let cloud_node_handle = if !stdio && !no_cloud {
                 crate::cloud_cmd::load_saved_node_options().and_then(|node_opts| {
                     let (shutdown_tx, shutdown_rx) = crate::cloud_node::node_shutdown_channel();
                     std::thread::Builder::new()

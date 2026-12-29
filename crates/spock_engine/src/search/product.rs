@@ -90,7 +90,7 @@ impl Search<'_, '_> {
             || shared.record
             || !c.constraints.is_empty()
             || !c.step_constraints.is_empty()
-            || !c.step_properties.is_empty()
+            || c.step_properties.is_some()
             || c.terminal.is_some()
             || !c.por_candidates.is_empty()
             || !c.code.wants_native

@@ -22,6 +22,8 @@ pub mod metal_rt;
 pub mod compact;
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 pub mod cuda_rt;
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+pub use cuda_rt::CudaSession;
 
 use std::time::Instant;
 
@@ -56,6 +58,40 @@ pub struct GpuStats {
     pub max_tg_expand: usize,
 }
 
+impl GpuStats {
+    /// Charge discarded layouts to the check, but report depth and capacity
+    /// for the final layout only. A restart revisits earlier levels.
+    fn include_retries(&mut self, prior: &Self) {
+        self.compile_ms += prior.compile_ms;
+        self.bfs_ms += prior.bfs_ms;
+        self.expand_ms += prior.expand_ms;
+        self.claim_ms += prior.claim_ms;
+        self.commit_ms += prior.commit_ms;
+        self.rehash_ms += prior.rehash_ms;
+        self.grow_ms += prior.grow_ms;
+        self.rehashes = self.rehashes.saturating_add(prior.rehashes);
+    }
+}
+
+#[test]
+fn retries_accumulate_work_without_double_counting_levels() {
+    let attempt = GpuStats {
+        compile_ms: 2.,
+        bfs_ms: 10.,
+        expand_ms: 3.,
+        rehashes: 1,
+        levels: 5,
+        state_words: 1,
+        ..GpuStats::default()
+    };
+    let mut retry = attempt.clone();
+    retry.include_retries(&attempt);
+    let mut last = GpuStats { levels: 13, state_words: 3, ..attempt };
+    last.include_retries(&retry);
+    assert_eq!((last.compile_ms, last.bfs_ms, last.expand_ms), (6., 30., 9.));
+    assert_eq!((last.rehashes, last.levels, last.state_words), (3, 13, 3));
+}
+
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 const CUDA_GLIBC_HINT: &str = "CUDA requires a Linux glibc build. On glibc, use SPOCK_CUDA=1 with install.sh for releases with CUDA support, or run `cargo install spock-cli`.";
 
@@ -86,6 +122,8 @@ pub fn run_native_gpu(
         init_generated,
         max_distinct,
         None,
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        &mut cuda_rt::CheckContext::default(),
     )
 }
 
@@ -95,6 +133,7 @@ fn run_native_gpu_with_memory(
     init_generated: u64,
     max_distinct: Option<u64>,
     max_memory_bytes: Option<u64>,
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))] cuda: &mut cuda_rt::CheckContext,
 ) -> Result<(PackedOutcome, GpuStats), String> {
     #[cfg(target_os = "macos")]
     {
@@ -103,7 +142,7 @@ fn run_native_gpu_with_memory(
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     {
         let _ = max_memory_bytes;
-        cuda_rt::run_cuda_init(prog, init_packed, init_generated, max_distinct)
+        cuda.run(prog, init_packed, init_generated, max_distinct)
     }
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     {
@@ -309,6 +348,23 @@ pub fn check_with_options(
     gpu_options: GpuOptions,
     backend: Backend,
 ) -> Result<GpuCheckResult, String> {
+    check_with_context(
+        program,
+        options,
+        gpu_options,
+        backend,
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        &mut cuda_rt::CheckContext::default(),
+    )
+}
+
+fn check_with_context(
+    program: &Program,
+    options: &Options,
+    gpu_options: GpuOptions,
+    backend: Backend,
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))] cuda: &mut cuda_rt::CheckContext,
+) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
     if program.has_contracts() {
         return Ok(GpuCheckResult::Ineligible(Ineligible::new(
@@ -440,7 +496,18 @@ pub fn check_with_options(
         loop {
             let int_bits = int_widths[int_idx];
             let seq_cap = seq_caps[seq_idx];
-            let prog = match early.take() {
+            let lower = |bits| {
+                lower_on_stack(
+                    lower_program,
+                    &consts,
+                    total_maps.clone(),
+                    bits,
+                    seq_cap,
+                    gpu_options.skip_liveness,
+                    gpu_live_plan,
+                )
+            };
+            let mut prog = match early.take() {
                 Some((literal, packed))
                     if literal == consts
                         && int_bits == 6
@@ -449,16 +516,19 @@ pub fn check_with_options(
                 {
                     packed
                 }
-                _ => lower_on_stack(
-                    lower_program,
-                    &consts,
-                    total_maps.clone(),
-                    int_bits,
-                    seq_cap,
-                    gpu_options.skip_liveness,
-                    gpu_live_plan,
-                )?,
+                _ => lower(int_bits)?,
             };
+            // Avoid compiling and running a short-lived temporal layout. A
+            // wider pack can exceed a GPU layout limit, so keep the narrow
+            // one if lowering fails. Overflow checks stay enabled either way.
+            if int_bits == 3
+                && gpu_live_plan.is_some()
+                && lower::has_scaling_write(&prog)
+                && let Ok(wider) = lower(int_widths[int_idx + 1])
+            {
+                prog = wider;
+                int_idx += 1;
+            }
             match initial::pack(&prog, &raw) {
                 Ok(init_packed) => {
                     return Ok((
@@ -516,6 +586,7 @@ pub fn check_with_options(
     };
     #[cfg(target_os = "macos")]
     let _compile_budget = metal_rt::CompileBudget::enter();
+    let mut prior = GpuStats::default();
     let mut first_iter = true;
     loop {
         let int_bits = int_widths[int_idx];
@@ -564,7 +635,7 @@ pub fn check_with_options(
             );
         }
 
-        let (outcome, stats) = match backend {
+        let (outcome, mut stats) = match backend {
             Backend::PackedCpu => {
                 let t = Instant::now();
                 let out = run_packed_cpu(
@@ -588,6 +659,8 @@ pub fn check_with_options(
                     init_generated,
                     options.max_distinct,
                     options.max_memory_bytes,
+                    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+                    cuda,
                 ) {
                     Ok(res) => res,
                     Err(reason) if reason == spock_engine::memory::OUT_OF_MEMORY => {
@@ -667,12 +740,7 @@ pub fn check_with_options(
             Backend::Cuda => {
                 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
                 {
-                    match cuda_rt::run_cuda_init(
-                        &prog,
-                        &init_packed,
-                        init_generated,
-                        options.max_distinct,
-                    ) {
+                    match cuda.run(&prog, &init_packed, init_generated, options.max_distinct) {
                         Ok(res) => res,
                         Err(reason) => {
                             return Ok(GpuCheckResult::Ineligible(Ineligible::new(format!(
@@ -715,9 +783,12 @@ pub fn check_with_options(
             );
         }
 
+        // The debug line above describes this attempt alone.
+        stats.include_retries(&prior);
         match outcome {
             PackedOutcome::IntOverflow => {
                 if int_idx + 1 < int_widths.len() {
+                    prior = stats;
                     int_idx += 1;
                     continue;
                 }
@@ -727,6 +798,7 @@ pub fn check_with_options(
             }
             PackedOutcome::SeqOverflow => {
                 if seq_idx + 1 < seq_caps.len() {
+                    prior = stats;
                     seq_idx += 1;
                     continue;
                 }

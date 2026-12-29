@@ -2169,10 +2169,8 @@ impl<'v> Product<'v> {
         let mut candidates = Vec::new();
         for &root in roots {
             if marks.get(root).is_none() {
-                self.tarjan(root, None, &mut marks, &mut |this, component| {
-                    if this.accepting(&component) {
-                        candidates.push(component);
-                    }
+                self.tarjan(root, None, &mut marks, &mut |_, component| {
+                    candidates.push(component);
                     false
                 });
             }
@@ -2221,7 +2219,7 @@ impl<'v> Product<'v> {
     }
 
     /// Tarjan's algorithm from `root`, within the sorted `within` if given, calling `emit` on
-    /// each component, sorted, until it returns true.
+    /// each accepting component, sorted, until it returns true.
     fn tarjan(
         &mut self,
         root: u32,
@@ -2265,6 +2263,16 @@ impl<'v> Product<'v> {
                         marks.lower(parent, mark.low);
                     }
                     if mark.low == mark.index {
+                        // Acyclic regions yield one singleton per node. Test its
+                        // stutter and acceptance before allocating a component.
+                        if stack.last() == Some(&n) {
+                            stack.pop();
+                            marks.leave(n);
+                            if self.accepting(&[n]) && emit(self, vec![n]) {
+                                return true;
+                            }
+                            continue;
+                        }
                         let mut component = Vec::new();
                         loop {
                             let m = stack.pop().expect("on the stack");
@@ -2275,7 +2283,7 @@ impl<'v> Product<'v> {
                             }
                         }
                         component.sort_unstable();
-                        if emit(self, component) {
+                        if self.accepting(&component) && emit(self, component) {
                             return true;
                         }
                     }
@@ -2299,12 +2307,21 @@ impl<'v> Product<'v> {
     /// Visit fair subcomponents of an accepting SCC until the caller stops.
     /// Every recursive SCC must still contain a cycle meeting all acceptance sets.
     fn visit_fair(&mut self, component: Vec<u32>, emit: &mut dyn FnMut(FairCycle) -> bool) -> bool {
+        if let [n] = component.as_slice() {
+            // Only stutters stay at this node. They take no action, so weak
+            // and strong fairness both require every action to be disabled.
+            let s = self.state(*n);
+            if self.fair.iter().any(|f| self.values.state(f.enabled, s) == f.enabled_positive) {
+                return false;
+            }
+            return emit(FairCycle { component });
+        }
         // Scan the component once. An internal step settles every clause
         // it takes. Only clauses still missing a witness need enabledness
         // checks or strong-fairness pruning, in their original order.
         let values = self.values;
         let mut pending: Vec<_> = self.fair.iter().collect();
-        if !pending.is_empty() && component.len() > 1 {
+        if !pending.is_empty() {
             for (n, _, e) in self.inside(&component) {
                 if e == STUTTER {
                     continue;
@@ -2335,7 +2352,7 @@ impl<'v> Product<'v> {
             for &root in &rest {
                 if marks.get(root).is_none()
                     && self.tarjan(root, Some(&rest), &mut marks, &mut |this, inner| {
-                        this.accepting(&inner) && this.visit_fair(inner, emit)
+                        this.visit_fair(inner, emit)
                     })
                 {
                     return true;
