@@ -168,3 +168,29 @@ Bad == item.child = None \/ item.child \in Allowed
         );
     }
 }
+
+#[test]
+fn configured_retry_keeps_properties_and_their_fairness() {
+    let src = r#"---- MODULE Temporal ----
+CONSTANT Feature
+VARIABLE item
+Idle == IF Feature THEN [n |-> 0, detail |-> 0] ELSE [n |-> 0]
+Init == item = Idle
+Simple == item' = [n |-> 1]
+Rich == item' = [item EXCEPT !.detail = 1]
+Advance == IF Feature THEN Rich ELSE Simple
+Next == Advance \/ UNCHANGED item
+Spec == Init /\ [][Next]_item /\ WF_item(Advance)
+Done == <>(item.detail = 1)
+===="#;
+    let cfg = "CONSTANT Feature = TRUE\nSPECIFICATION Spec\nPROPERTY Done";
+    let unfair = src.replace(r" /\ WF_item(Advance)", "");
+    for optimize in [false, true] {
+        assert!(matches!(check_model(src, cfg, optimize), Outcome::Ok));
+        let outcome = check_model(&unfair, cfg, optimize);
+        assert!(
+            matches!(&outcome, Outcome::TemporalViolated { name, .. } if name.ends_with("done")),
+            "{outcome:?}"
+        );
+    }
+}

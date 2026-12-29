@@ -130,7 +130,6 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
     }
     if cfg.view.is_some()
         || cfg.alias.is_some()
-        || !cfg.properties.is_empty()
         || !module.instances.is_empty()
         || !module.defs.iter().any(|d| alternate_records(&d.body))
     {
@@ -217,6 +216,7 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
             .iter()
             .chain(&cfg.next)
             .chain(&cfg.invariants)
+            .chain(&cfg.properties)
             .chain(&cfg.action_constraints)
             .chain(&cfg.constraints)
             .cloned(),
