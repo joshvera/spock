@@ -327,6 +327,11 @@ fn fold(
                 boolean(true)
             }
         }
+        // IF demands a single Boolean condition. Here, unlike a positive
+        // action guard, a true left operand makes the rest unreachable.
+        If { cond, then_br, .. } if matches!(&cond.kind, Infix(InfixOp::Or, lhs, _) if b(lhs) == Some(true)) => {
+            *then_br.clone()
+        }
         If { cond, then_br, else_br } if b(cond).is_some() => {
             if b(cond) == Some(true) {
                 *then_br.clone()
@@ -380,6 +385,7 @@ Make(i) == [value |-> i]
 Idle == IF On THEN [n |-> 0] ELSE [n |-> 0, detail |-> Make(1)]
 Init == item = Idle
 Step == item' = [item EXCEPT !.n = 1]
+Guard == IF On \/ Off THEN TRUE ELSE FALSE
 Next == {next}
 Spec == Init /\ [][Next]_item
 ===="#
@@ -389,6 +395,12 @@ Spec == Init /\ [][Next]_item
                 crate::cfg::parse_cfg("CONSTANTS On = TRUE Off = FALSE\nSPECIFICATION Spec\n")
                     .unwrap();
             let selected = slice(&module, &cfg).unwrap();
+            let condition = module.defs.iter().find(|d| d.name == "Guard").unwrap();
+            let flags = HashMap::from([("On".to_string(), CfgVal::Bool(true))]);
+            assert!(matches!(
+                fold(&condition.body, &flags, &HashMap::new()).unwrap().kind,
+                ExprKind::Bool(true)
+            ));
             let action = selected.defs.iter().find(|d| d.name == "Next").unwrap();
             let mut refs = HashSet::new();
             free_idents(&action.body, &mut refs);
