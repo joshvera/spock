@@ -1261,9 +1261,10 @@ pub fn is_action_expr(expr: &Expr, env: &TypeEnv) -> bool {
         ExprKind::DisjList(xs) | ExprKind::ConjList(xs) => {
             xs.iter().any(|x| is_action_expr(x, env))
         }
-        ExprKind::Infix(InfixOp::Or | InfixOp::And, a, b) => {
+        ExprKind::Infix(InfixOp::Or | InfixOp::And | InfixOp::Implies, a, b) => {
             is_action_expr(a, env) || is_action_expr(b, env)
         }
+        ExprKind::Prefix(PrefixOp::Unchanged, _) => true,
         ExprKind::Let { body, .. } => is_action_expr(body, env),
         ExprKind::If { then_br, else_br, .. } => {
             is_action_expr(then_br, env) || is_action_expr(else_br, env)

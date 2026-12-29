@@ -15,8 +15,8 @@ use crate::ast::*;
 use crate::cfg::TlcConfig;
 use crate::infer::{
     Diagnostic, Ty, TypeEnv, eval_const_int_str, extract_string_set, flatten_cup,
-    is_type_invariant_name, split_conjuncts, split_disjuncts, to_snake, try_range_extend_cup,
-    try_range_type,
+    is_type_invariant_name, split_conjuncts, split_disjuncts, to_pascal, to_snake,
+    try_range_extend_cup, try_range_type,
 };
 
 #[derive(Clone, Debug)]
@@ -463,6 +463,12 @@ impl<'a> Emitter<'a> {
             let variants: Vec<String> = ed.variants.iter().map(|(_, v)| format!("| {v}")).collect();
             out.push_str(&format!("type {} = {}\n\n", ed.name, variants.join(" ")));
         }
+        // A merged string-set enum keeps one declaration, while a tuple override
+        // can still name the constant (`Set<KeyEntries>`). Alias that name to
+        // the element type already given to the constant.
+        for (name, target) in self.missing_const_element_aliases() {
+            out.push_str(&format!("type {name} = {target};\n\n"));
+        }
 
         // 5. Tagged enums (skip those completely replaced by tag-set splitting UNLESS still
         //    referenced by any emitted operator signature, struct field, or non-split state var!).
@@ -830,6 +836,18 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.emit_fn(def, sig, true, None, &mut out);
                 }
+            } else if sig.is_action
+                && !sig.is_temporal
+                && !sig.is_step_prop
+                && self.cfg.invariants.iter().any(|name| name == &def.name)
+            {
+                // `B(d) == ENABLED d` classifies `B(Next)` as an action, so the
+                // invariant is neither emitted as a function nor as a reachable
+                // action, while the model still names it. Inline the wrapper
+                // and emit the state predicate.
+                let mut exposed = def.clone();
+                exposed.body = self.inline_enabled_wrappers(&def.body, 0);
+                self.emit_fn(&exposed, sig, sig.uses_state, None, &mut out);
             }
         }
 
@@ -5485,6 +5503,29 @@ impl<'a> Emitter<'a> {
             return stmts.join("\n        ");
         }
 
+        // `P => Action` is `IF P THEN Action ELSE TRUE`. The vacuous side
+        // adds no assignments; sibling conjuncts still have to determine the
+        // successor, as they do for an ordinary IF.
+        if let Some(imp_idx) = flat.iter().position(|e| {
+            matches!(
+                &e.kind,
+                ExprKind::Infix(InfixOp::Implies, premise, consequent)
+                    if !is_action_expr(premise, self.env) && is_action_expr(consequent, self.env)
+            )
+        }) {
+            let imp = flat.remove(imp_idx);
+            let ExprKind::Infix(_, premise, consequent) = imp.kind else { unreachable!() };
+            let rewritten = Expr::new(
+                ExprKind::If {
+                    cond: premise,
+                    then_br: consequent,
+                    else_br: Box::new(Expr::new(ExprKind::Bool(true), imp.span)),
+                },
+                imp.span,
+            );
+            flat.insert(imp_idx, rewritten);
+        }
+
         // If one of the conjuncts is an action-carrying `IF cond THEN Act1 ELSE Act2`, emit pure
         // guards first and push remaining conjuncts into both branches!
         if let Some(if_idx) = flat.iter().position(|e| {
@@ -8158,7 +8199,163 @@ impl<'a> Emitter<'a> {
         if name == "Trace" {
             return "[]".into();
         }
+        // Parameterized `Alias(n-1)!Op` stores the argument as raw text, so
+        // the identifier is `n-1` rather than an infix expression.
+        if let Some(recovered) = recover_raw_instance_arg(name) {
+            return self.emit_expr(&recovered, scope, None);
+        }
         to_snake(name)
+    }
+
+    // A constant `KeyEntries = {"k1","k2"}` is typed `Set<EnumVal>` after
+    // string-set merging, while a tuple override still says `Set<KeyEntries>`.
+    fn missing_const_element_aliases(&self) -> Vec<(String, String)> {
+        let mut referenced = HashSet::new();
+        for ci in self.env.consts.values() {
+            collect_type_names(&ci.ty, &mut referenced);
+        }
+        for ty in self.env.vars.values() {
+            collect_type_names(ty, &mut referenced);
+        }
+        for sig in self.env.ops.values() {
+            collect_type_names(&sig.ret, &mut referenced);
+            for (_, ty) in &sig.params {
+                collect_type_names(ty, &mut referenced);
+            }
+        }
+        for sd in self.env.structs.values() {
+            for (_, ty) in &sd.fields {
+                collect_type_names(ty, &mut referenced);
+            }
+        }
+        let mut declared = HashSet::new();
+        declared.extend(self.env.aliases.keys().cloned());
+        declared.extend(self.env.enums.keys().cloned());
+        declared.extend(self.env.structs.keys().cloned());
+        declared.extend(self.env.sums.keys().cloned());
+        declared.extend(self.env.tagged_enums.keys().cloned());
+        declared.extend(self.env.atom_types.values().map(|at| at.spock_name.clone()));
+        let mut out = Vec::new();
+        for name in referenced {
+            if declared.contains(&name) {
+                continue;
+            }
+            let Some(target) = self.const_element_type_named(&name) else { continue };
+            if declared.contains(&target) {
+                out.push((name, target));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn const_element_type_named(&self, name: &str) -> Option<String> {
+        let ci = self.env.consts.values().find(|ci| {
+            ci.tla_name == name || to_pascal(&ci.tla_name) == name || ci.spock_name == name
+        })?;
+        let Ty::Set(elem) = &ci.ty else { return None };
+        match elem.as_ref() {
+            Ty::Enum(n) | Ty::Alias(n) | Ty::Atom(n) | Ty::Sum(n) | Ty::TaggedEnum(n) => {
+                Some(n.clone())
+            }
+            _ => None,
+        }
+    }
+
+    // `I!B(Next)` where `B(d) == ENABLED d` is an action only because the
+    // argument is. Inline those wrappers so ENABLED sees the action.
+    fn inline_enabled_wrappers(&self, expr: &Expr, depth: usize) -> Expr {
+        if depth > 12 {
+            return expr.clone();
+        }
+        let expr = match &expr.kind {
+            ExprKind::Apply { callee, args } => {
+                if let ExprKind::Ident(name) = &callee.kind
+                    && let Some(def) = self.defs.get(name.as_str())
+                    && !def.is_recursive
+                    && def.params.len() == args.len()
+                    && def.params.iter().all(|p| p.arity == 0)
+                    && self.hides_enabled(name, &mut HashSet::new())
+                {
+                    let args: Vec<Expr> = args
+                        .iter()
+                        .map(|arg| self.inline_enabled_wrappers(arg, depth + 1))
+                        .collect();
+                    let bindings = def
+                        .params
+                        .iter()
+                        .zip(args)
+                        .map(|(p, arg)| (p.name.clone(), arg))
+                        .collect();
+                    self.inline_enabled_wrappers(&subst_expr(&def.body, &bindings), depth + 1)
+                } else {
+                    expr.clone()
+                }
+            }
+            ExprKind::Ident(name)
+                if self.defs.get(name.as_str()).is_some_and(|d| {
+                    d.params.is_empty() && !d.is_recursive && self.hides_enabled(name, &mut HashSet::new())
+                }) =>
+            {
+                self.inline_enabled_wrappers(&self.defs[name.as_str()].body, depth + 1)
+            }
+            _ => expr.clone(),
+        };
+        match &expr.kind {
+            ExprKind::Prefix(op, inner) => Expr::new(
+                ExprKind::Prefix(*op, Box::new(self.inline_enabled_wrappers(inner, depth))),
+                expr.span,
+            ),
+            ExprKind::Infix(op, lhs, rhs) => Expr::new(
+                ExprKind::Infix(
+                    op.clone(),
+                    Box::new(self.inline_enabled_wrappers(lhs, depth)),
+                    Box::new(self.inline_enabled_wrappers(rhs, depth)),
+                ),
+                expr.span,
+            ),
+            ExprKind::Apply { callee, args } => Expr::new(
+                ExprKind::Apply {
+                    callee: Box::new(self.inline_enabled_wrappers(callee, depth)),
+                    args: args.iter().map(|arg| self.inline_enabled_wrappers(arg, depth)).collect(),
+                },
+                expr.span,
+            ),
+            ExprKind::ConjList(xs) => Expr::new(
+                ExprKind::ConjList(
+                    xs.iter().map(|x| self.inline_enabled_wrappers(x, depth)).collect(),
+                ),
+                expr.span,
+            ),
+            ExprKind::DisjList(xs) => Expr::new(
+                ExprKind::DisjList(
+                    xs.iter().map(|x| self.inline_enabled_wrappers(x, depth)).collect(),
+                ),
+                expr.span,
+            ),
+            _ => expr,
+        }
+    }
+
+    fn hides_enabled(&self, name: &str, seen: &mut HashSet<String>) -> bool {
+        if !seen.insert(name.to_string()) {
+            return false;
+        }
+        let Some(def) = self.defs.get(name) else { return false };
+        fn walk(expr: &Expr, emitter: &Emitter<'_>, seen: &mut HashSet<String>) -> bool {
+            match &expr.kind {
+                ExprKind::Prefix(PrefixOp::Enabled, _) => true,
+                ExprKind::Ident(n) => emitter.defs.contains_key(n.as_str()) && emitter.hides_enabled(n, seen),
+                ExprKind::Apply { callee, args } => {
+                    walk(callee, emitter, seen) || args.iter().any(|arg| walk(arg, emitter, seen))
+                }
+                ExprKind::Prefix(_, inner) | ExprKind::Postfix(_, inner) => walk(inner, emitter, seen),
+                ExprKind::Infix(_, lhs, rhs) => walk(lhs, emitter, seen) || walk(rhs, emitter, seen),
+                ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => xs.iter().any(|x| walk(x, emitter, seen)),
+                _ => false,
+            }
+        }
+        walk(&def.body, self, seen)
     }
 
     /// Render a Spock set expression for a TLA+ domain/set expression (converting type names
@@ -10417,6 +10614,32 @@ impl<'a> Emitter<'a> {
                     if !self.defs.contains_key(fname.as_str()) =>
                 {
                     return self.unresolved_expr(format!("no exact translation for {fname}"));
+                }
+                // TLCExt's pure definition. The Java override prompts; without a
+                // console the CHOOSE is the operator TLC actually defines.
+                "PickSuccessor" if args.len() == 1 && !self.defs.contains_key("PickSuccessor") => {
+                    let exp = self.emit_expr(&args[0], scope, Some(&Ty::Bool));
+                    return format!(
+                        "(if {exp} {{ true }} else {{ choose _pick_successor in {{true, false}} {{ true }} }})"
+                    );
+                }
+                // Print discards the rendered text. Evaluate the value so a
+                // demanded error still fires, and yield a String for `\o`.
+                "ToString" if args.len() == 1 && !self.defs.contains_key("ToString") => {
+                    let value = self.emit_expr(&args[0], scope, None);
+                    let pair = fresh_local_name("_shown", scope);
+                    return format!("{{ let {pair} = ({value}, \"\"); {pair}.1 }}");
+                }
+                // Randomization's pure definition is one subset of that size.
+                // A later RandomElement draw stays unresolved: one CHOOSE would
+                // make independent draws equal.
+                "RandomSubset" if args.len() == 2 && !self.defs.contains_key("RandomSubset") => {
+                    let k = self.emit_expr(&args[0], scope, Some(&Ty::Int));
+                    let set = self.emit_set_value(&args[1], scope);
+                    let subset = fresh_local_name("_subset", scope);
+                    return format!(
+                        "(choose {subset} in ({set}).subsets() {{ {subset}.len() == ({k}) }})"
+                    );
                 }
                 "PrintT" | "Print"
                     if !self.defs.contains_key(fname.as_str())
@@ -13552,6 +13775,114 @@ fn flatten_cart_prod<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     } else {
         out.push(expr);
     }
+}
+
+fn collect_type_names(ty: &Ty, out: &mut HashSet<String>) {
+    match ty {
+        Ty::Atom(n) | Ty::Alias(n) | Ty::Enum(n) | Ty::TaggedEnum(n) | Ty::Sum(n) | Ty::Struct(n) => {
+            out.insert(n.clone());
+        }
+        Ty::Set(inner) | Ty::Seq(inner) | Ty::Option(inner) => collect_type_names(inner, out),
+        Ty::Map(key, value) => {
+            collect_type_names(key, out);
+            collect_type_names(value, out);
+        }
+        Ty::Tuple(items) => {
+            for item in items {
+                collect_type_names(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+// `foo(n-1)!h` is parsed as an identifier `n-1`. Recover a small arithmetic
+// expression so the call is `foo_h(n - 1)`, not a free `n_1`.
+fn recover_raw_instance_arg(name: &str) -> Option<Expr> {
+    let text = name.trim();
+    if !text.contains(['+', '-', '*', '/', '%', '(', ')']) {
+        return None;
+    }
+    let (rest, expr) = parse_raw_arith(text)?;
+    rest.trim().is_empty().then_some(expr)
+}
+
+fn parse_raw_arith(input: &str) -> Option<(&str, Expr)> {
+    let (rest, mut expr) = parse_raw_term(input)?;
+    let mut rest = rest;
+    while let Some(op) = rest.trim_start().chars().next() {
+        if op != '+' && op != '-' {
+            break;
+        }
+        let after_op = rest.trim_start()[1..].trim_start();
+        let (next, rhs) = parse_raw_term(after_op)?;
+        let infix = if op == '+' { InfixOp::Add } else { InfixOp::Sub };
+        expr = Expr::new(
+            ExprKind::Infix(infix, Box::new(expr), Box::new(rhs)),
+            raw_span(),
+        );
+        rest = next;
+    }
+    Some((rest, expr))
+}
+
+fn parse_raw_term(input: &str) -> Option<(&str, Expr)> {
+    let (rest, mut expr) = parse_raw_atom(input)?;
+    let mut rest = rest;
+    while let Some(op) = rest.trim_start().chars().next() {
+        if op != '*' && op != '/' && op != '%' {
+            break;
+        }
+        let after_op = rest.trim_start()[1..].trim_start();
+        let (next, rhs) = parse_raw_atom(after_op)?;
+        let infix = match op {
+            '*' => InfixOp::Mul,
+            '/' => InfixOp::Div,
+            _ => InfixOp::Mod,
+        };
+        expr = Expr::new(
+            ExprKind::Infix(infix, Box::new(expr), Box::new(rhs)),
+            raw_span(),
+        );
+        rest = next;
+    }
+    Some((rest, expr))
+}
+
+fn parse_raw_atom(input: &str) -> Option<(&str, Expr)> {
+    let input = input.trim_start();
+    if let Some(rest) = input.strip_prefix('(') {
+        let (rest, expr) = parse_raw_arith(rest)?;
+        let rest = rest.trim_start().strip_prefix(')')?;
+        return Some((rest, expr));
+    }
+    let (neg, input) = if let Some(rest) = input.strip_prefix('-') {
+        (true, rest.trim_start())
+    } else {
+        (false, input)
+    };
+    if input.starts_with(|c: char| c.is_ascii_digit()) {
+        let end = input.find(|c: char| !c.is_ascii_digit()).unwrap_or(input.len());
+        let mut n: i64 = input[..end].parse().ok()?;
+        if neg {
+            n = n.checked_neg()?;
+        }
+        return Some((&input[end..], Expr::new(ExprKind::Int(n), raw_span())));
+    }
+    if neg {
+        return None;
+    }
+    let end = input
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(input.len());
+    if end == 0 {
+        return None;
+    }
+    Some((&input[end..], Expr::new(ExprKind::Ident(input[..end].to_string()), raw_span())))
+}
+
+fn raw_span() -> Span {
+    Span { line: 1, col: 1, start: 0, end: 0 }
 }
 
 fn collect_referenced_ops(expr: &Expr, defs: &HashMap<String, &OpDef>, out: &mut HashSet<String>) {
