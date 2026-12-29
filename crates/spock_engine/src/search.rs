@@ -28,6 +28,7 @@ use std::{
 use spock_ir::{ActionId, Program};
 
 mod probability_check;
+mod repeats;
 
 use crate::{
     Backend, branch,
@@ -2004,6 +2005,7 @@ impl Search<'_, '_> {
                     &mut self.walk,
                     &mut inline_checks,
                     &mut inline_keys,
+                    &mut repeats::Repeats::default(),
                     &mut one,
                 );
                 shared.leave();
@@ -2965,6 +2967,7 @@ struct Worker<'c, 's> {
     walk: Vm<'c, 's>,
     checks: Vm<'c, 's>,
     keys: Keys,
+    repeats: repeats::Repeats,
 }
 
 impl<'c, 's> Worker<'c, 's> {
@@ -2975,6 +2978,7 @@ impl<'c, 's> Worker<'c, 's> {
             walk: Vm::new(&shared.compiled.code, shared.compiled.vars),
             checks: Vm::new(&shared.compiled.code, shared.compiled.vars),
             keys: Keys::default(),
+            repeats: repeats::Repeats::default(),
         }
     }
 
@@ -2982,11 +2986,12 @@ impl<'c, 's> Worker<'c, 's> {
     /// the others, and its panic is the task's first problem.
     fn perform(&mut self, shared: &'c Shared<'s>, task: &Task) -> Found {
         let mut found = Found::default();
-        let Worker { heap, writer, walk, checks, keys } = self;
+        let Worker { heap, writer, walk, checks, keys, repeats } = self;
         let done = std::panic::catch_unwind(AssertUnwindSafe(|| match task {
             Task::Init => find_initial(shared, heap, writer, walk, checks, keys, &mut found),
             Task::Level(level) => {
-                expand_level(shared, level, heap, writer, walk, checks, keys, &mut found)
+                repeats.prepare(shared, level);
+                expand_level(shared, level, heap, writer, walk, checks, keys, repeats, &mut found)
             }
             Task::Live(task) => evaluate_live(shared, task, heap, checks),
         }));
@@ -3595,6 +3600,7 @@ fn expand_level<'s>(
     walk: &mut Vm<'_, 's>,
     checks: &mut Vm<'_, 's>,
     keys: &mut Keys,
+    repeats: &mut repeats::Repeats,
     found: &mut Found,
 ) {
     let (compiled, seen) = (shared.compiled, shared.seen);
@@ -3720,9 +3726,13 @@ fn expand_level<'s>(
                         stop = Some(Stop { event: Some((at, problem)) });
                         return Ok(false);
                     }
-                    // Its slot starts loading now, and the batch looks it up after more
-                    // successors are found.
-                    if let Some(packer) = &shared.packer {
+                    // Still count repeated emissions and flush on the original
+                    // boundaries, preserving the order of errors and checks.
+                    if repeats.repeated(succ) {
+                        if !k.is_multiple_of(BATCH as u64) {
+                            return Ok(true);
+                        }
+                    } else if let Some(packer) = &shared.packer {
                         let hash = batch.push_packed(at, packer, succ);
                         seen.prefetch(hash);
                     } else {
@@ -3739,7 +3749,7 @@ fn expand_level<'s>(
                         seen.prefetch(hash);
                         batch.push(at, entry, hash);
                     }
-                    if batch.is_full() {
+                    if k.is_multiple_of(BATCH as u64) {
                         stop = look.flush(heap, batch);
                         if stop.is_none() && (k & 0xfff) == 0 {
                             // P1-T: a single state can emit > 2^20 successors; check & park between
