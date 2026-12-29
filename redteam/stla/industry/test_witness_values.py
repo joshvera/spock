@@ -403,6 +403,23 @@ Statuses == {Idle, Busy}
                        migration=self.log if log is None else log)
         self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
 
+    def test_omitted_scalars_must_be_declared_and_used_only_in_the_domain(self):
+        code = self.code.replace("const IDLE: Statuses;\n", "").replace("    const IDLE = Idle;\n", "")
+        module = """---- MODULE Pending ----
+CONSTANTS Idle, Busy
+Statuses == {Idle, Busy}
+VARIABLES x, y
+====
+"""
+        self.check(code=code, module=module, valid=True)
+        self.check(code=code, module=module.replace("CONSTANTS Idle, Busy", "CONSTANT Busy"))
+        self.check(code=code, module=module.replace("====", "First == Idle\n===="))
+        self.check(code=code, module=module.replace("VARIABLES x", "\\cup {Extra}\nVARIABLES x"))
+        self.check(code=code, module=module, config=self.config.replace("Idle = Idle", "Idle = Busy"))
+        self.check(code=code.replace("type Statuses = {Idle, Busy}", "type Statuses = {Busy}"),
+                   module=module)
+        self.check(code="const IDLE: Statuses;\n" + code, module=module)
+
     def test_sentinel_and_all_atoms_require_exact_bindings(self):
         self.check(valid=True)
         for bad in (None, "Nil", {"Some": "Nil"}, {"Some": "Idle"}, {"None": "Nil"}):

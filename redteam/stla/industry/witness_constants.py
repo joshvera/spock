@@ -64,7 +64,7 @@ def _literal(source, target):
         return None
     start = definitions[0].end()
     body, _, rest = source[start:].partition("\n")
-    if not re.match(r"^(?:----|====|[A-Za-z_]\w*(?:\([^()\n]*\))?\s*==)", rest.lstrip("\n")):
+    if not re.match(r"^(?:----|====|VARIABLES?\s+[A-Za-z_]|[A-Za-z_]\w*(?:\([^()\n]*\))?\s*==)", rest.lstrip("\n")):
         return None
     return body.strip()
 
@@ -197,6 +197,19 @@ def conditional_fields(source):
                 continue
         fields[key] = (guard, helper, len(items) if items else 0)
     return fields
+
+
+def domain_only_member(source, atom):
+    """The sole use of this declared constant is the verified domain literal."""
+    src = _module_body(source)
+    if not src or len(re.findall(rf"\b{atom}\b", src)) != 2:
+        return False
+    declarations = re.findall(r"^CONSTANTS?[ \t]+([^\n]+)$", src, re.MULTILINE)
+    return any(
+        atom in [item.strip() for item in line.split(",")]
+        and re.fullmatch(r"[A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*[ \t]*", line)
+        for line in declarations
+    )
 
 
 def named_literal(source, name):

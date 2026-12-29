@@ -8,9 +8,9 @@ import json
 import re
 
 if __package__:
-    from .witness_constants import atom_unions, conditional_fields, configuration_text, message_shapes, named_literal
+    from .witness_constants import atom_unions, conditional_fields, configuration_text, domain_only_member, message_shapes, named_literal
 else:
-    from witness_constants import atom_unions, conditional_fields, configuration_text, message_shapes, named_literal
+    from witness_constants import atom_unions, conditional_fields, configuration_text, domain_only_member, message_shapes, named_literal
 
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -229,6 +229,12 @@ class Schema:
             for atom in atoms:
                 self.require_identity(atom)
                 const = self.snake(atom).upper()
+                # Scalar bindings can be elided when the domain literal is
+                # the atom's only source use. The full type binding and the
+                # atom's config identity must still agree on both sides.
+                if (not re.search(rf"\b{const}\b", self.code)
+                        and domain_only_member(self.source, atom)):
+                    continue
                 if re.findall(rf"^const {const}: ({IDENT});$", self.code, re.MULTILINE) != [name]:
                     raise Unsupported
                 if re.findall(rf"^[ \t]+const {const} = ([^;]+);$", models[0], re.MULTILINE) != [atom]:
