@@ -9747,7 +9747,7 @@ impl<'a> Emitter<'a> {
                         .clone();
                     return format!("{helper}({s}, {pred})");
                 }
-                "IsStrictPrefix" if args.len() == 2 => {
+                "IsStrictPrefix" if args.len() == 2 && !self.defs.contains_key(fname.as_str()) => {
                     let b_ty = self.guess_expr_ty(&args[1], scope);
                     let a = self.emit_expr(&args[0], scope, b_ty.as_ref());
                     let b = self.emit_expr(&args[1], scope, None);
@@ -9757,7 +9757,7 @@ impl<'a> Emitter<'a> {
                         "({ar}.len() < {br}.len() && {br}.slice(0, {ar}.len()) == {a})"
                     );
                 }
-                "IsPrefix" if args.len() == 2 => {
+                "IsPrefix" if args.len() == 2 && !self.defs.contains_key(fname.as_str()) => {
                     let b_ty = self.guess_expr_ty(&args[1], scope);
                     let a = self.emit_expr(&args[0], scope, b_ty.as_ref());
                     let b = self.emit_expr(&args[1], scope, None);

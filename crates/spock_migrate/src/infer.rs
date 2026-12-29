@@ -3685,7 +3685,9 @@ fn infer_expr(
                         solver.unify(&arg_tys[1], &Ty::Int);
                         return Ty::Int;
                     }
-                    "IsStrictPrefix" | "IsPrefix" if arg_tys.len() == 2 => {
+                    "IsStrictPrefix" | "IsPrefix"
+                        if arg_tys.len() == 2 && !defs.contains_key(fname) =>
+                    {
                         let e = solver.fresh();
                         let s0 = solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
                         solver.unify(&arg_tys[1], &s0);
