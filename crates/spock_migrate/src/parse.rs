@@ -1465,19 +1465,49 @@ pub fn inline_higher_order_ops(module: &mut TlaModule) {
     for def in ho_defs.values_mut() {
         def.is_recursive |= expr_mentions_ident(&def.body, &def.name);
     }
+    // Rewrite higher-order definition bodies to a fixpoint so calls from one
+    // HO operator to another inline cleanly and mutual recursion is detected.
+    let max_passes = ho_defs.len().min(16);
+    for _ in 0..max_passes {
+        let snapshot = ho_defs.clone();
+        let mut changed = false;
+        for (name, def) in &mut ho_defs {
+            let mut expanding = vec![name.clone()];
+            let rewritten = rewrite_ho_calls(&def.body, &snapshot, 0, &mut expanding);
+            if format!("{rewritten:?}") != format!("{:?}", def.body) {
+                def.body = rewritten;
+                changed = true;
+            }
+            def.is_recursive |= expr_mentions_ident(&def.body, &def.name);
+        }
+        if !changed {
+            break;
+        }
+    }
     for d in &mut module.defs {
         if ho_defs.contains_key(&d.name) {
             continue;
         }
-        d.body = rewrite_ho_calls(&d.body, &ho_defs, 0);
+        let mut expanding = Vec::new();
+        d.body = rewrite_ho_calls(&d.body, &ho_defs, 0, &mut expanding);
     }
     for a in &mut module.assumes {
-        a.expr = rewrite_ho_calls(&a.expr, &ho_defs, 0);
+        let mut expanding = Vec::new();
+        a.expr = rewrite_ho_calls(&a.expr, &ho_defs, 0, &mut expanding);
     }
+    // Drop all higher-order definitions: Spock has no function-typed parameters,
+    // non-recursive HO operators are already inlined, and recursive ones (such as
+    // `FoldSet`, `ApaFoldSeqLeft`, `ApaFoldSet`) stay as `Apply` nodes for the
+    // emitter to lower by name (which checks `!self.defs.contains_key(...)`).
     module.defs.retain(|d| !ho_defs.contains_key(&d.name));
 }
 
-fn rewrite_ho_calls(expr: &Expr, ho_defs: &HashMap<String, OpDef>, depth: usize) -> Expr {
+fn rewrite_ho_calls(
+    expr: &Expr,
+    ho_defs: &HashMap<String, OpDef>,
+    depth: usize,
+    expanding: &mut Vec<String>,
+) -> Expr {
     if depth > 8 {
         return expr.clone();
     }
@@ -1486,20 +1516,19 @@ fn rewrite_ho_calls(expr: &Expr, ho_defs: &HashMap<String, OpDef>, depth: usize)
         && let Some(def) = ho_defs.get(name)
         && def.params.len() == args.len()
     {
-        // Inlining cannot implement a recursive higher-order operator. Even
-        // a bounded unroll can duplicate arguments exponentially. Keep the
-        // call with its arguments rewritten so emit can lower operators it
-        // knows by name, such as `FoldSet`; the definition is still dropped.
-        if def.is_recursive {
-            let rew_args: Vec<Expr> =
-                args.iter().map(|a| rewrite_ho_calls(a, ho_defs, depth + 1)).collect();
+        // Inlining cannot implement a recursive (or mutually recursive)
+        // higher-order operator. Even a bounded unroll can duplicate arguments
+        // exponentially. Keep the call with its arguments rewritten so emit can
+        // lower operators it knows by name, such as `FoldSet`; the definition
+        // is still dropped.
+        let rew_args: Vec<Expr> =
+            args.iter().map(|a| rewrite_ho_calls(a, ho_defs, depth + 1, expanding)).collect();
+        if def.is_recursive || expanding.iter().any(|n| n == name) {
             return Expr::new(
                 ExprKind::Apply { callee: callee.clone(), args: rew_args },
                 expr.span,
             );
         }
-        let rew_args: Vec<Expr> =
-            args.iter().map(|a| rewrite_ho_calls(a, ho_defs, depth + 1)).collect();
         let mut val_map: HashMap<String, Expr> = HashMap::new();
         let mut fn_map: HashMap<String, Expr> = HashMap::new();
         for (p, a) in def.params.iter().zip(rew_args) {
@@ -1510,9 +1539,12 @@ fn rewrite_ho_calls(expr: &Expr, ho_defs: &HashMap<String, OpDef>, depth: usize)
             }
         }
         let body = subst_ho_expr(&def.body, &val_map, &fn_map, depth + 1);
-        return rewrite_ho_calls(&body, ho_defs, depth + 1);
+        expanding.push(name.clone());
+        let result = rewrite_ho_calls(&body, ho_defs, depth + 1, expanding);
+        expanding.pop();
+        return result;
     }
-    map_expr_children(expr, &|c| rewrite_ho_calls(c, ho_defs, depth))
+    map_expr_children_mut(expr, &mut |c| rewrite_ho_calls(c, ho_defs, depth, expanding))
 }
 
 fn subst_ho_expr(
@@ -1725,6 +1757,21 @@ fn subst_ho_expr(
             Expr::new(
                 ExprKind::Let {
                     defs: new_defs,
+                    body: Box::new(subst_ho_expr(body, &inner_vals, &inner_fns, depth)),
+                },
+                sp,
+            )
+        }
+        ExprKind::Lambda { params, body } => {
+            let mut inner_vals = val_map.clone();
+            let mut inner_fns = fn_map.clone();
+            for p in params {
+                inner_vals.remove(p);
+                inner_fns.remove(p);
+            }
+            Expr::new(
+                ExprKind::Lambda {
+                    params: params.clone(),
                     body: Box::new(subst_ho_expr(body, &inner_vals, &inner_fns, depth)),
                 },
                 sp,

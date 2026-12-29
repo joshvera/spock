@@ -187,3 +187,100 @@ ASSUME LET G == INSTANCE Test204 IN G!-(4, 6) = <<1, 4, 6>> /\ G!+(1, 2) = <<2, 
     assert!(res.code.contains("f_op_plus(4, 6)"), "{}", res.code);
     check_clean(&res.code, "test205.spock");
 }
+
+#[test]
+fn chained_higher_order_defs_inline_to_fixpoint_and_keep_recursive_calls() {
+    use spock_migrate::ast::ExprKind;
+
+    // Deep chain (> 8) of HO-to-HO definitions plus an Apalache-style non-recursive
+    // MkSeq wrapper and a non-recursive wrapper over recursive FoldSet.
+    let tla = r#"
+---- MODULE ChainedHo ----
+EXTENDS Integers, FiniteSets
+RECURSIVE FoldSet(_, _, _)
+FoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET x == CHOOSE y \in S : TRUE
+         IN FoldSet(Op, Op(v, x), S \ {x})
+H0(F(_), x) == F(x)
+H1(F(_), x) == H0(F, x + 1)
+H2(F(_), x) == H1(F, x + 1)
+H3(F(_), x) == H2(F, x + 1)
+H4(F(_), x) == H3(F, x + 1)
+H5(F(_), x) == H4(F, x + 1)
+H6(F(_), x) == H5(F, x + 1)
+H7(F(_), x) == H6(F, x + 1)
+H8(F(_), x) == H7(F, x + 1)
+H9(F(_), x) == H8(F, x + 1)
+H10(F(_), x) == H9(F, x + 1)
+MkSeq(n, F(_)) == [i \in 1..n |-> F(i)]
+MkSeqPlus1(n, F(_)) == MkSeq(n, LAMBDA i : F(i) + 1)
+WrapFold(Op(_, _), base, S) == FoldSet(Op, base, S)
+VARIABLE s
+Init == s = 0
+Next == s' = s
+Inv == /\ H10(LAMBDA k : k * 2, 0) = 20
+       /\ MkSeqPlus1(3, LAMBDA k : k * 2)[1] = 3
+       /\ MkSeqPlus1(3, LAMBDA k : k * 2)[2] = 5
+       /\ MkSeqPlus1(3, LAMBDA k : k * 2)[3] = 7
+       /\ WrapFold(LAMBDA a, b : a + b, 0, {1, 2, 3}) = 6
+====
+"#;
+    let res = migrate_str(
+        tla,
+        Some("INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+        &MigrateOptions::default(),
+    )
+    .unwrap();
+    assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
+    assert!(!res.code.contains("_unresolved_tla_expression"), "{}", res.code);
+    check_clean(&res.code, "chained_ho.spock");
+
+    // Pin the exact AST shape left for recursive Apalache-style HO operators
+    // (and mutually recursive HO defs) so emit.rs can lower them by name.
+    let apa_tla = r#"
+---- MODULE ApaHoAst ----
+EXTENDS Integers, Sequences
+RECURSIVE ApaFoldSeqLeft(_, _, _)
+ApaFoldSeqLeft(Op(_, _), base, seq) ==
+    IF seq = <<>> THEN base
+    ELSE ApaFoldSeqLeft(Op, Op(base, Head(seq)), Tail(seq))
+WrapApa(F(_, _), b, s) == ApaFoldSeqLeft(F, b, s)
+MutA(F(_), x) == MutB(F, x)
+MutB(F(_), x) == MutA(F, x)
+SumLambda(s) == WrapApa(LAMBDA a, b : a + b, 0, s)
+SumOp(s) == WrapApa(+, 0, s)
+Loop(x) == MutA(LAMBDA k : k + 1, x)
+====
+"#;
+    let mut m = spock_migrate::parse::parse_tla(apa_tla).unwrap();
+    spock_migrate::parse::inline_higher_order_ops(&mut m);
+    assert!(!m.defs.iter().any(|d| matches!(
+        d.name.as_str(),
+        "ApaFoldSeqLeft" | "WrapApa" | "MutA" | "MutB"
+    )));
+    let sum_lambda = m.defs.iter().find(|d| d.name == "SumLambda").unwrap();
+    match &sum_lambda.body.kind {
+        ExprKind::Apply { callee, args } => {
+            assert!(matches!(&callee.kind, ExprKind::Ident(n) if n == "ApaFoldSeqLeft"));
+            assert_eq!(args.len(), 3);
+            assert!(matches!(&args[0].kind, ExprKind::Lambda { params, .. } if params.len() == 2));
+        }
+        other => panic!("expected Apply(ApaFoldSeqLeft, [Lambda, base, seq]), got {other:?}"),
+    }
+    let sum_op = m.defs.iter().find(|d| d.name == "SumOp").unwrap();
+    match &sum_op.body.kind {
+        ExprKind::Apply { callee, args } => {
+            assert!(matches!(&callee.kind, ExprKind::Ident(n) if n == "ApaFoldSeqLeft"));
+            assert_eq!(args.len(), 3);
+            assert!(matches!(&args[0].kind, ExprKind::Lambda { params, .. } if params.len() == 2));
+        }
+        other => panic!("expected Apply(ApaFoldSeqLeft, [Lambda, base, seq]), got {other:?}"),
+    }
+    let loop_def = m.defs.iter().find(|d| d.name == "Loop").unwrap();
+    assert!(
+        matches!(&loop_def.body.kind, ExprKind::Apply { callee, .. } if matches!(&callee.kind, ExprKind::Ident(n) if n == "MutA")),
+        "mutually recursive HO def should stay Apply without Unsupported: {:?}",
+        loop_def.body.kind
+    );
+}
