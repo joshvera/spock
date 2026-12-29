@@ -1286,7 +1286,15 @@ fn seed_here<R: Send>(
     }
     let (program, initial) = (&*lowered.program, &lowered.initial[..]);
     let unchecked = &lowered.unchecked;
-    let workers = threads::workers(options.workers);
+    let requested = threads::workers(options.workers);
+    // A direct yield has just one path. Run it on the coordinator instead of
+    // starting a crew for a single state. Keep the caller's packing budget.
+    let workers =
+        if matches!(program.actions[program.model.init.index()].body, spock_ir::Step::Yield(_)) {
+            1
+        } else {
+            requested
+        };
     let store = Arc::new(Store::new(FIRST_LOG2, workers + 1));
     store.set_single_threaded(threads::inline(workers));
     let mut heap = Heap::new(store.writer(0));
@@ -1430,7 +1438,7 @@ fn seed_here<R: Send>(
                     init_ids,
                     consts: &consts,
                     init_generated: search.generated,
-                    workers,
+                    workers: requested,
                     live: live_plan,
                 };
                 f(RawSeedResult::Ready(raw))
