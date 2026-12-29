@@ -672,26 +672,27 @@ impl Drop for LoadedModule {
 
 // Resolve the executable itself: metadata("clang++") inspects the working
 // directory, not the PATH entry that actually compiled a cached module.
+fn clang_candidate(accept: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(["/home/linuxbrew/.linuxbrew/bin", "/usr/bin", "/usr/local/bin"].map(PathBuf::from))
+        .filter_map(|dir| std::path::absolute(dir.join("clang++")).ok())
+        .find(|cand| cand.is_file() && accept(cand))
+}
+
+static CLANG: OnceLock<Option<PathBuf>> = OnceLock::new();
+
 fn find_clang() -> Option<&'static Path> {
-    static CLANG: OnceLock<Option<PathBuf>> = OnceLock::new();
     CLANG
         .get_or_init(|| {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            std::env::split_paths(&path)
-                .chain(
-                    ["/home/linuxbrew/.linuxbrew/bin", "/usr/bin", "/usr/local/bin"]
-                        .map(PathBuf::from),
-                )
-                .filter_map(|dir| std::path::absolute(dir.join("clang++")).ok())
-                .find(|cand| {
-                    cand.is_file()
-                        && Command::new(cand)
-                            .arg("--version")
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()
-                            .is_ok_and(|s| s.success())
-                })
+            clang_candidate(|cand| {
+                Command::new(cand)
+                    .arg("--version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
         })
         .as_deref()
 }
@@ -904,6 +905,67 @@ fn ptx_cache_binds_entries_to_keys_and_prunes_only_owned_files() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn ptx_cache_path(dir: &Path, clang: &Path, arch: &str, opt: &str, src: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(clang).ok()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    let mt = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let clang_meta = format!("{}:{mt}", meta.len());
+    let key = sha256_hex(&[
+        b"spock-ptx-v2\0",
+        clang.as_os_str().as_encoded_bytes(),
+        b"\0",
+        arch.as_bytes(),
+        b"\0",
+        opt.as_bytes(),
+        b"\0",
+        clang_meta.as_bytes(),
+        b"\0",
+        src.as_bytes(),
+    ]);
+    Some(dir.join(format!("spock-{key}.ptx")))
+}
+
+#[test]
+fn cached_ptx_skips_compiler_probe() {
+    use std::os::unix::fs::PermissionsExt;
+    // The compiler selection is process-wide. Give the test its own PATH and
+    // a fresh OnceLock even if other tests have already compiled a kernel.
+    const CHILD: &str = "SPOCK_TEST_PTX_PROBE";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = std::env::temp_dir().join(format!("spock-probe-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let clang = dir.join("clang++");
+        std::fs::write(&clang, "#!/bin/sh\necho ran >> probes\n").unwrap();
+        std::fs::set_permissions(&clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cuda_rt::cached_ptx_skips_compiler_probe"])
+            .env(CHILD, "1")
+            .env("PATH", &dir)
+            .env("SPOCK_CUDA_OPT", "-O2")
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        let probes = std::fs::read_to_string(dir.join("probes")).ok();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(status.success());
+        assert_eq!(probes.as_deref(), Some("ran\n"));
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("PATH").unwrap());
+    let clang = dir.join("clang++");
+    let path = ptx_cache_path(&dir, &clang, "sm_75", "-O2", "test").unwrap();
+    write_cached_ptx(&path, "cached image");
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let hit = compile_cuda_to_ptx("test", 7, 5, deadline, Some(dir.clone()), true).unwrap();
+    assert_eq!(hit, ("cached image".to_owned(), Some(path), true));
+    assert!(CLANG.get().is_none());
+    assert!(!dir.join("probes").exists());
+    assert_eq!(find_clang(), Some(clang.as_path()));
+}
+
 type PtxImage = (String, Option<PathBuf>, bool);
 
 fn compile_cuda_to_ptx(
@@ -921,44 +983,38 @@ fn compile_cuda_to_ptx(
             crate::msl::MAX_SOURCE_BYTES
         ));
     }
-    let Some(clang) = find_clang() else {
-        return Err("clang++ not found for CUDA->PTX compilation".to_owned());
-    };
     let arch = format!("sm_{sm_major}{sm_minor}");
     let opt_flag = std::env::var("SPOCK_CUDA_OPT").unwrap_or_else(|_| "-O2".to_owned());
 
-    // Content-addressed PTX cache on disk (atomic tmp+rename) so warm Linux CUDA runs skip
-    // spawning `clang++` and hit NVIDIA's ComputeCache directly (~40-100x faster warm JIT!).
-    let cache_path = cache_dir.map(|dir| {
-        let clang_meta = std::fs::metadata(clang)
-            .ok()
-            .map(|m| {
-                let mt = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                format!("{}:{mt}", m.len())
-            })
-            .unwrap_or_default();
-        let key = sha256_hex(&[
-            b"spock-ptx-v2\0",
-            clang.as_os_str().as_encoded_bytes(),
-            b"\0",
-            arch.as_bytes(),
-            b"\0",
-            opt_flag.as_bytes(),
-            b"\0",
-            clang_meta.as_bytes(),
-            b"\0",
-            src.as_bytes(),
-        ]);
-        dir.join(format!("spock-{key}.ptx"))
-    });
-    if allow_cache
-        && let Some(ref path) = cache_path
+    // Opening clang and its libraries just to ask for --version can exhaust a
+    // cold worker's entire JIT budget. A hit proves only that we have this
+    // image. Keep CLANG unset until a real probe selects a compiler on a miss.
+    static FIRST: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let first = if allow_cache && cache_dir.is_some() && CLANG.get().is_none() {
+        FIRST.get_or_init(|| clang_candidate(|_| true)).as_deref()
+    } else {
+        None
+    };
+    let key = |path: &Path| {
+        let dir = cache_dir.as_deref()?;
+        ptx_cache_path(dir, path, &arch, &opt_flag, src)
+    };
+    let first_path = first.and_then(key);
+    if let Some(path) = &first_path
         && let Some(cached) = read_cached_ptx(path)
+    {
+        return Ok((cached, first_path, true));
+    }
+
+    let Some(clang) = find_clang() else {
+        return Err("clang++ not found for CUDA->PTX compilation".to_owned());
+    };
+    // The probe can select another compiler, or the executable can change
+    // while it runs. Bind a new image to the post-probe metadata.
+    let cache_path = key(clang);
+    if allow_cache
+        && cache_path != first_path
+        && let Some(cached) = cache_path.as_deref().and_then(read_cached_ptx)
     {
         return Ok((cached, cache_path, true));
     }
