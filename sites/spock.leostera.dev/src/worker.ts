@@ -1,7 +1,7 @@
 /**
- * The spock website at spock.leostera.dev: the page, the playground at /try, the guide at
- * /install.md, and the mark, logos, install script, styles and spock's wasm build from static
- * assets.
+ * The spock website at spock.leostera.dev: the page, the playground at /try, the Markdown guides
+ * at /install.md and sibling /*.md routes, and the mark, logos, install script, styles and
+ * spock's wasm build from static assets.
  */
 import { benchmarksPage, isKnownBenchmarkSlug } from './benchmarks.ts';
 import { resolveBook } from './book/index.ts';
@@ -13,9 +13,10 @@ import {
   compareTlaPage,
 } from './compare.ts';
 import { featuresPage } from './features.ts';
+import { GUIDES } from './guides.ts';
 import { landing } from './landing.ts';
 import { learnPage } from './learn.ts';
-import { INSTALL_GUIDE_PATH, onboarding } from './onboarding.ts';
+import { INSTALL_GUIDE_PATH } from './onboarding.ts';
 import { researchPage } from './research.ts';
 import { playground } from './try/page.ts';
 
@@ -44,6 +45,9 @@ const MARKDOWN = {
   'x-content-type-options': 'nosniff',
 };
 
+const GUIDE_PAGES: Record<string, { body: () => string; headers: Record<string, string> }> =
+  Object.fromEntries(GUIDES.map((guide) => [guide.path, { body: () => guide.body, headers: MARKDOWN }]));
+
 /** The pages; null for what the static assets serve. */
 export function handle(request: Request): Response | null {
   const { pathname } = new URL(request.url);
@@ -57,7 +61,7 @@ export function handle(request: Request): Response | null {
     '/learn': { body: learnPage, headers: HTML },
     '/features': { body: featuresPage, headers: HTML },
     '/research': { body: researchPage, headers: HTML },
-    [INSTALL_GUIDE_PATH]: { body: () => onboarding, headers: MARKDOWN },
+    ...GUIDE_PAGES,
     '/try': { body: playground, headers: TRY },
   };
   if (pathname === '/compare/tlaplus' || pathname === '/compare/tlc') {
