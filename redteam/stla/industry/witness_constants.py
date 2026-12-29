@@ -126,6 +126,35 @@ def _module_body(source):
     return src[modules[0].end():ends[0].end()]
 
 
+def conditional_fields(source):
+    """Recognize direct record fields guarded by a simple Boolean operator.
+
+    The absent branch is only provenance. This does not assign an encoding to
+    None, or interpret an arbitrary sentinel as an empty tuple.
+    """
+    body = _module_body(source)
+    if not body:
+        return {}
+    body = re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', body)
+    ident = r"[A-Za-z_][A-Za-z_0-9]*"
+    fields = {}
+    for match in re.finditer(
+        rf"\b({ident})\s*\|->\s*IF\s+({ident})\s+THEN\s+"
+        rf"(?:({ident})\([^;\n]*?\)\s+ELSE\s+FALSE|"
+        rf"<<([^<>\n]+)>>\s+ELSE\s+<<\s*>>)\s*(?=,|\])", body
+    ):
+        key, guard, helper, items = match.groups()
+        if key in fields or len(re.findall(rf"\b{key}\s*\|->", body)) != 1:
+            fields[key] = None
+            continue
+        if items is not None:
+            items = items.split(",")
+            if not all(re.fullmatch(rf"\s*{ident}(?:\.{ident})*\s*", x) for x in items):
+                continue
+        fields[key] = (guard, helper, len(items) if items else 0)
+    return fields
+
+
 def named_literal(source, name):
     """Read a simple domain from the body of exactly one top-level module."""
     src = _module_body(source)

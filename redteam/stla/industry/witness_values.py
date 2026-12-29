@@ -8,9 +8,9 @@ import json
 import re
 
 if __package__:
-    from .witness_constants import configuration_text, named_literal
+    from .witness_constants import conditional_fields, configuration_text, named_literal
 else:
-    from witness_constants import configuration_text, named_literal
+    from witness_constants import conditional_fields, configuration_text, named_literal
 
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -126,6 +126,7 @@ class Schema:
         self.records = {}
         self.active = set()
         self.actions = {}
+        self.conditions = None
 
     def valid_transition(self, action, args):
         # Multiple source branches can lower to one action. Verify its name,
@@ -177,7 +178,7 @@ class Schema:
             if key in fields:
                 raise Unsupported
             src.require(":")
-            fields[key] = self.type(src)
+            fields[key] = self.type(src, key)
             if not src.take(","):
                 break
         src.done()
@@ -263,7 +264,45 @@ class Schema:
         self.require_identity(label[1])
         return ("optional", inner, label[1])
 
-    def record_sum(self, name):
+    def conditional(self, field):
+        if field is None or not self.snake:
+            raise Unsupported
+        if self.conditions is None:
+            self.conditions = conditional_fields(self.source)
+        evidence = self.conditions.get(field)
+        if not evidence:
+            raise Unsupported
+        guard, helper, arity = evidence
+        start = rf"^ +{field}:\s*if {self.snake(guard)}\(\) \{{\s*"
+        branch = (
+            rf"{self.snake(helper)}\([^\n]*\)\s*\}} else \{{\s*\(VBool \{{ val: false \}}\)\s*\}}"
+            if helper else r"Some\(\s*\("
+        )
+        if len(re.findall(start + branch, self.code, re.MULTILINE)) != 1:
+            raise Unsupported
+        return helper, arity
+
+    def conditional_record(self, name, field, arms):
+        # Only decode the record branch of a disjoint record/Boolean sum.
+        # The helper must construct the same payload as the source branch.
+        helper, _ = self.conditional(field)
+        if not helper:
+            raise Unsupported
+        arm = re.fullmatch(
+            r"    \| V(Rec[0-9]*) \{ val: \1 \}\n    \| VBool \{ val: Bool \}\n", arms
+        )
+        if not arm:
+            raise Unsupported
+        record = arm[1]
+        helper = self.snake(helper)
+        signature = rf"^fn {helper}\([^()\n]*\) -> {name} \{{\s*\(V{record} \{{\s*val:\s*{record} \{{"
+        if len(re.findall(signature, self.code, re.MULTILINE)) != 1:
+            raise Unsupported
+        payload = ("record", record, self.fields(record))
+        return ("wrapped", payload, frozenset({"V" + record}))
+
+    def record_sum(self, name, field):
+
         # Erase only the importer's VRecord { val: Record } wrapper, with
         # the same source record keys and generated field types on every arm.
         if name in self.active or len(re.findall(
@@ -276,6 +315,10 @@ class Schema:
         )
         if len(definitions) != 1:
             raise Unsupported
+        if re.fullmatch(r"ConditionalVal[0-9]*", name):
+            result = self.conditional_record(name, field, definitions[0])
+            self.active.remove(name)
+            return result
         constructors = set()
         fields = None
         for line in definitions[0].splitlines():
@@ -301,7 +344,7 @@ class Schema:
         self.active.remove(name)
         return ("wrapped", ("record", name, fields), frozenset("V" + c for c in constructors))
 
-    def type(self, src):
+    def type(self, src, field=None):
         if src.take("("):
             types = src.items(")", lambda: self.type(src))
             if len(types) < 2:
@@ -317,6 +360,11 @@ class Schema:
             src.require("<")
             inner = self.type(src)
             src.require(">")
+            if inner[0] == "tuple":
+                helper, arity = self.conditional(field)
+                if helper or arity != len(inner) - 1:
+                    raise Unsupported
+                return ("present", inner)
             return self.optional_atom(inner)
         if name in ("Set", "Seq", "Map"):
             src.require("<")
@@ -338,7 +386,7 @@ class Schema:
         if re.search(rf"^type {name};$", self.code, re.MULTILINE):
             return ("atom", self.atoms(name))
         if re.search(rf"^type {name} =\n", self.code, re.MULTILINE):
-            return self.record_sum(name)
+            return self.record_sum(name, field)
         return ("record", name, self.fields(name))
 
 
@@ -356,8 +404,8 @@ def mapping(pairs):
 
 def from_json(value, ty):
     kind = ty[0]
-    if kind == "optional":
-        if value == "None":
+    if kind in ("optional", "present"):
+        if kind == "optional" and value == "None":
             return ty[2]
         if isinstance(value, dict) and value.keys() == {"Some"}:
             return from_json(value["Some"], ty[1])
@@ -409,6 +457,8 @@ class PrintedValue(Reader):
         kind = ty[0]
         if kind == "Bool":
             return self.read("TRUE|FALSE")
+        if kind == "present":
+            return self.parse(ty[1])
         if kind == "wrapped":
             # The source declarations established these exact labels.
             self.names.setdefault(ty[1][1], {key: key for key in ty[1][2]})

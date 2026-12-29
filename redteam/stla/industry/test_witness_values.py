@@ -302,3 +302,75 @@ Statuses == {Idle, Busy}
         self.check(config="(* Statuses = {Idle, Busy} *)\n" + CONFIG + "CONSTANT Nil = Nil")
         self.check(module=self.module.replace("Statuses", r"\* Statuses"))
         self.check(module=self.module.replace("====", "\\cup {Other}\n===="))
+
+
+class ConditionalPayloadTests(unittest.TestCase):
+    source = """---- MODULE Conditional ----
+FreshContext(n) == [draw |-> n]
+Value == [ext |-> IF Extended THEN FreshContext(7) ELSE FALSE,
+          det |-> IF Extended THEN <<v.ext.ids, v.ext.armed>> ELSE <<>>]
+====
+"""
+    code = """type ConditionalVal =
+    | VRec5 { val: Rec5 }
+    | VBool { val: Bool }
+
+struct Rec5 { draw: Int }
+struct Snapshot { ext: ConditionalVal, det: Option<(String, Set<Int>)> }
+
+fn fresh_context(n: Int) -> ConditionalVal {
+    (VRec5 { val: Rec5 { draw: n } })
+}
+fn snapshot() -> Snapshot {
+    Snapshot {
+        ext:
+            if extended() {
+                fresh_context(7)
+            } else {
+                (VBool { val: false })
+            },
+        det: if extended() { Some(("A", {2, 3})) } else { None },
+    }
+}
+""" + SOURCE.replace("phase: String", "phase: Snapshot")
+    value = {"ext": {"VRec5": {"val": {"draw": 7}}}, "det": {"Some": ["A", [3, 2]]}}
+    printed = '[ext |-> [draw |-> 7], det |-> <<"A", {2, 3}>>]'
+
+    def check(self, *, code=None, source=None, value=None, printed=None, valid=False):
+        ref = TRACE
+        frames = json.loads(failure())["trace"]
+        for frame in frames:
+            ref = ref.replace('phase = "' + frame["state"]["phase"] + '"',
+                              "phase = " + (printed or self.printed))
+            frame["state"]["phase"] = self.value
+        frames[1]["state"]["phase"] = value or self.value
+        row = classify(12, ref, 12, failure(trace=frames), config=CONFIG,
+                       code=code or self.code, source=self.source if source is None else source)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_prove_record_and_tuple_wrappers_before_reading_the_payload(self):
+        self.check(valid=True)
+        for bad in (
+            {"ext": {"VBool": {"val": False}}}, {"ext": {"VRec6": {"val": {"draw": 7}}}},
+            {"ext": {"VRec5": {"val": {"draw": 8}}}}, {"ext": {"VRec5": {"draw": 7}}},
+            {"ext": self.value["ext"] | {"VBool": {"val": True}}},
+            {"det": "None"}, {"det": {"Some": ["A", [3, 3]]}}, {"det": {"Some": ["B", [2, 3]]}},
+            {"det": {"Some": ["A", [2, 3], 1]}}, {"det": self.value["det"] | {"extra": 0}},
+        ):
+            self.check(value=self.value | bad)
+        for old, new in (("draw", "Draw"), ("7", "8"), ("2, 3", "2")):
+            self.check(printed=self.printed.replace(old, new))
+        self.check(source="")
+        for old, new in (
+            ("ELSE FALSE", "ELSE TRUE"), ("ELSE <<>>", "ELSE <<0>>"),
+            ("FreshContext(7)", "Other(7)"), ("v.ext.ids, ", ""),
+            ("IF Extended", "IF Wrong"), ("det |->", r"\* det |->"),
+            ("====", "Duplicate == [ext |-> FALSE]\n===="),
+        ):
+            self.check(source=self.source.replace(old, new))
+        for old, new in (
+            ("VBool { val: Bool", "VOther { val: Bool"), ("val: false", "val: true"),
+            ("fn fresh_context", "fn other"), ("Some((", "Other(("),
+            ("| VRec5", "| VRec6"), ("fresh_context(7)", "other(7)"),
+        ):
+            self.check(code=self.code.replace(old, new))
