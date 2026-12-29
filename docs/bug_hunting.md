@@ -14,7 +14,7 @@ After installing `spock` (see [install.md](install.md)) and reading `spock skill
   2. The documented contracts to check against
   3. The permitted local test environment
   4. The time and resource budget
-- Opting into a bug hunt does **not** authorize production access, publishing, upstream issue filing, destructive operations, or unbounded work. Ask separately whenever any of those are needed.
+- Opt-in does not authorize production access, publishing, upstream issue filing, destructive operations, or unbounded work. Ask separately whenever any of those are needed.
 
 ## The 7-step bug-hunt loop
 
