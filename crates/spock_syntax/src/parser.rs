@@ -59,7 +59,13 @@ const COST_PATTERN: usize = 1;
 
 /// Parses a whole file.
 pub fn parse(source: &str) -> Result<File> {
-    let mut parser = Parser::new(lex(source)?);
+    parse_tokens(&lex(source)?)
+}
+
+/// Parse a complete lexer output, including its final EOF. Formatting also
+/// needs these tokens to preserve the original spelling and comments.
+pub(crate) fn parse_tokens(tokens: &[Token]) -> Result<File> {
+    let mut parser = Parser::new(tokens);
     let res = (|| {
         let mut items = Vec::new();
         while !parser.at_eof() {
@@ -72,7 +78,8 @@ pub fn parse(source: &str) -> Result<File> {
 
 /// Parses one expression, for tests and tools.
 pub fn parse_expr(source: &str) -> Result<Expr> {
-    let mut parser = Parser::new(lex(source)?);
+    let tokens = lex(source)?;
+    let mut parser = Parser::new(&tokens);
     let res = (|| {
         let expr = parser.expr()?;
         if !parser.at_eof() {
@@ -86,7 +93,8 @@ pub fn parse_expr(source: &str) -> Result<Expr> {
 /// Parses a trace's changes of a state, `x = 1, pc[a] = Write`, as `spock check` prints
 /// them, one or more with a `,` between them (RFD0008).
 pub fn parse_changes(source: &str) -> Result<Vec<Change>> {
-    let mut parser = Parser::new(lex(source)?);
+    let tokens = lex(source)?;
+    let mut parser = Parser::new(&tokens);
     let res = (|| {
         let mut changes = vec![parser.change()?];
         while parser.eat(Punct::Comma) && !parser.at_eof() {
@@ -102,7 +110,8 @@ pub fn parse_changes(source: &str) -> Result<Vec<Change>> {
 
 /// Parses a path into a state, `x` or `pc[a].pc`, as a trace's JSON names a part of one.
 pub fn parse_path(source: &str) -> Result<Vec<PathStep>> {
-    let mut parser = Parser::new(lex(source)?);
+    let tokens = lex(source)?;
+    let mut parser = Parser::new(&tokens);
     let res = (|| {
         let path = parser.path_steps()?;
         if !parser.at_eof() {
@@ -128,16 +137,16 @@ fn too_deep_message(what: &str) -> String {
     }
 }
 
-struct Parser {
-    tokens: Vec<Token>,
+struct Parser<'t> {
+    tokens: &'t [Token],
     pos: usize,
     depth: usize,
     no_paren_range_before: usize,
     too_deep: Option<(Span, &'static str)>,
 }
 
-impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
+impl<'t> Parser<'t> {
+    fn new(tokens: &'t [Token]) -> Self {
         Parser { tokens, pos: 0, depth: 0, no_paren_range_before: 0, too_deep: None }
     }
 
@@ -248,7 +257,7 @@ struct Restrict {
 const FREE: Restrict = Restrict { no_struct: false };
 const NO_STRUCT: Restrict = Restrict { no_struct: true };
 
-impl Parser {
+impl Parser<'_> {
     // Tokens.
 
     fn peek(&self) -> &Tok {
@@ -271,8 +280,8 @@ impl Parser {
         *self.peek() == Tok::Eof
     }
 
-    fn bump(&mut self) -> Token {
-        let token = self.tokens[self.pos].clone();
+    fn bump(&mut self) -> &Token {
+        let token = &self.tokens[self.pos];
         if self.pos < self.tokens.len() - 1 {
             self.pos += 1;
         }
@@ -1685,10 +1694,10 @@ impl Parser {
                 self.bump();
                 match self.bump() {
                     Token { tok: Tok::BitVec(raw), span } => {
-                        Ok(expr(ExprKind::BitVec(format!("-{raw}")), span))
+                        Ok(expr(ExprKind::BitVec(format!("-{raw}")), *span))
                     }
                     Token { tok: Tok::Float(raw), span } => {
-                        Ok(expr(ExprKind::Float(format!("-{raw}")), span))
+                        Ok(expr(ExprKind::Float(format!("-{raw}")), *span))
                     }
                     _ => unreachable!("a fixed-width or float literal follows the minus"),
                 }
