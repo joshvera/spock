@@ -278,3 +278,42 @@ Bad == x = First
         assert!(matches!(run(&impossible, "Exact").outcome, Outcome::AssumptionViolated { .. }));
     }
 }
+
+#[test]
+fn standalone_scalar_assignments_keep_model_value_identity() {
+    let source = r"---- MODULE Configured ----
+CONSTANTS A, Alias, Other, Separate
+VARIABLE x
+Init == x = A
+Next == x' = Other
+Good == /\ Alias = A
+        /\ Other # Alias
+        /\ Separate # A
+        /\ x = A \/ x = Other
+Bad == x = Alias
+====";
+    for optimize in [true, false] {
+        for invariant in ["Good", "Bad"] {
+            let cfg = format!(
+                "CONSTANTS A = A Alias = A Other = Model2 Separate = a_atom\n\
+                 INIT Init NEXT Next INVARIANT {invariant}"
+            );
+            let m =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+            let p = spock_types::load("scalar.spock", &m.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            if invariant == "Good" {
+                assert_eq!(r.outcome, Outcome::Ok);
+                assert_eq!(r.distinct, 2);
+            } else {
+                assert!(
+                    matches!(r.outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 2)
+                );
+            }
+        }
+    }
+}

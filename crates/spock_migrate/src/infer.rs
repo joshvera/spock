@@ -5973,9 +5973,34 @@ fn collect_bare_model_value_atoms(
         }
     }
 
+    // A scalar model value needs a carrier even when no set literal
+    // mentions it. Preserve existing domains, including named sets whose
+    // cardinality matters. A standalone sentinel still lowers to Option.
     if shared_atoms {
         mv_sets
             .push(bare_mvs.keys().filter(|k| !env.sentinels.contains_key(*k)).cloned().collect());
+    } else {
+        let grouped: HashSet<_> = mv_sets.iter().flatten().collect();
+        let mut standalone = BTreeSet::new();
+        let mut first_name = HashMap::new();
+        let mut aliases = Vec::new();
+        for a in &cfg.constants {
+            if let AssignKind::Value(CfgVal::ModelValue(value)) = &a.kind
+                && a.module.is_none()
+                && bare_mvs.contains_key(&a.name)
+                && !env.sentinels.contains_key(&a.name)
+                && !attached_mvs.contains(&a.name)
+            {
+                if !grouped.contains(&a.name) {
+                    standalone.insert(a.name.clone());
+                }
+                if let Some(prev) = first_name.insert(value, a.name.clone()) {
+                    aliases.push(BTreeSet::from([prev, a.name.clone()]));
+                }
+            }
+        }
+        mv_sets.push(standalone);
+        mv_sets.extend(aliases);
     }
     // 2. Union-find overlapping bare-MV sets (excluding already attached MVs).
     let mut groups: Vec<BTreeSet<String>> = Vec::new();
@@ -6033,19 +6058,29 @@ fn collect_bare_model_value_atoms(
             type_name.push_str("Val");
         }
         let mut model_atoms = Vec::new();
+        let mut atom_idents = HashMap::new();
+        let constants: HashSet<_> = group.iter().map(|k| to_const_name(k)).collect();
         for k in &group {
             if let Some(mv) = bare_mvs.get(k) {
                 let spock_const = to_const_name(k);
-                // Spock specs cannot name model atoms directly; always declare a `const` and
-                // ensure the atom identifier in `model { type T = {..}; }` differs from the const!
-                let atom_ident = if spock_const == *mv {
-                    format!("{}_atom", mv.to_lowercase())
-                } else {
-                    mv.clone()
-                };
-                if !model_atoms.contains(&atom_ident) {
-                    model_atoms.push(atom_ident.clone());
-                }
+                // Rename once per value, not per constant: A = A and Alias = A
+                // must still denote the same atom after avoiding the name A.
+                let atom_ident = atom_idents
+                    .entry(mv)
+                    .or_insert_with(|| {
+                        let mut id = mv.clone();
+                        if constants.contains(mv) {
+                            id = format!("{}_atom", mv.to_lowercase());
+                            while env.atom_members.contains_key(&id)
+                                || bare_mvs.values().any(|v| v == &id)
+                            {
+                                id.push('_');
+                            }
+                        }
+                        model_atoms.push(id.clone());
+                        id
+                    })
+                    .clone();
                 env.atom_members.insert(atom_ident.clone(), type_name.clone());
                 env.consts.insert(
                     k.clone(),
