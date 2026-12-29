@@ -1820,33 +1820,6 @@ fn rewrite_alias_refs(
     map_expr_children(expr, &|c| rewrite_alias_refs(c, renames, param_renames))
 }
 
-fn sanitize_custom_op_name(raw: &str) -> String {
-    if raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return raw.to_string();
-    }
-    let stripped = raw.trim_start_matches('\\');
-    if !stripped.is_empty() && stripped.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return format!("op_{stripped}");
-    }
-    match raw {
-        "<<" => "op_ll".into(),
-        ">>" => "op_gg".into(),
-        "++" => "op_plusplus".into(),
-        "--" => "op_minusminus".into(),
-        "**" => "op_starstar".into(),
-        "//" => "op_slashslash".into(),
-        "%%" => "op_modmod".into(),
-        "^^" => "op_powpow".into(),
-        "&&" => "op_ampamp".into(),
-        "||" => "op_barbar".into(),
-        "$$" => "op_doldol".into(),
-        "##" => "op_hashhash".into(),
-        "??" => "op_qq".into(),
-        "!!" => "op_bangbang".into(),
-        _ => "op_custom".into(),
-    }
-}
-
 fn span_of(node: Node<'_>) -> Span {
     let pos = node.start_position();
     Span { line: pos.row + 1, col: pos.column + 1, start: node.start_byte(), end: node.end_byte() }
@@ -1868,7 +1841,58 @@ fn is_comment_or_line(kind: &str) -> bool {
     )
 }
 
+/// TLA+ operator spellings such as (+) and \oplus share a symbol in the
+/// concrete grammar. Use that identity for declarations and uses in this scope,
+/// before selecting any built-in arithmetic or sequence semantics.
+#[derive(Clone)]
+struct Lowering<'a> {
+    source: &'a str,
+    symbols: HashMap<&'static str, String>,
+}
+
+impl std::ops::Deref for Lowering<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.source
+    }
+}
+
+impl Lowering<'_> {
+    fn declare(&mut self, node: Node<'_>) {
+        if node.kind() == "local_definition" {
+            for child in node.named_children(&mut node.walk()) {
+                self.declare(child);
+            }
+        } else if node.kind() == "operator_definition"
+            && let Some(name) = node.child_by_field_name("name")
+            && name.kind().ends_with("_op_symbol")
+            && let Some(symbol) = name.named_child(0)
+        {
+            let mut id = format!("op_{}", symbol.kind());
+            while self.source.contains(&id) {
+                id.push('_');
+            }
+            self.symbols.insert(symbol.kind(), id);
+        }
+    }
+
+    fn call(name: &str, args: Vec<Expr>, span: Span) -> Expr {
+        Expr::new(
+            ExprKind::Apply {
+                callee: Box::new(Expr::new(ExprKind::Ident(name.into()), span)),
+                args,
+            },
+            span,
+        )
+    }
+}
+
 fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
+    let mut scope = Lowering { source: src, symbols: HashMap::new() };
+    for child in node.named_children(&mut node.walk()) {
+        scope.declare(child);
+    }
+    let src = &scope;
     let name = node
         .child_by_field_name("name")
         .map(|n| text_of(n, src).to_string())
@@ -2087,10 +2111,16 @@ fn lower_op_params(node: Node<'_>, src: &str) -> Vec<OpParam> {
     params
 }
 
-fn lower_op_def(node: Node<'_>, src: &str, is_local: bool) -> OpDef {
-    let raw_name =
-        node.child_by_field_name("name").map(|n| text_of(n, src).to_string()).unwrap_or_default();
-    let name = sanitize_custom_op_name(&raw_name);
+fn lower_op_def(node: Node<'_>, src: &Lowering<'_>, is_local: bool) -> OpDef {
+    let name = node
+        .child_by_field_name("name")
+        .map(|n| {
+            n.named_child(0)
+                .and_then(|symbol| src.symbols.get(symbol.kind()))
+                .cloned()
+                .unwrap_or_else(|| text_of(n, src).to_owned())
+        })
+        .unwrap_or_default();
     let params = lower_op_params(node, src);
     let body = node
         .child_by_field_name("definition")
@@ -2100,7 +2130,7 @@ fn lower_op_def(node: Node<'_>, src: &str, is_local: bool) -> OpDef {
 }
 
 /// `f[x \in S] == body` is equivalent to `f == [x \in S |-> body]`.
-fn lower_func_def(node: Node<'_>, src: &str, is_local: bool) -> OpDef {
+fn lower_func_def(node: Node<'_>, src: &Lowering<'_>, is_local: bool) -> OpDef {
     let name =
         node.child_by_field_name("name").map(|n| text_of(n, src).to_string()).unwrap_or_default();
     let mut bounds = Vec::new();
@@ -2118,7 +2148,7 @@ fn lower_func_def(node: Node<'_>, src: &str, is_local: bool) -> OpDef {
     OpDef { name, params: vec![], body, is_local, is_recursive: false, span: span_of(node) }
 }
 
-fn lower_module_def(node: Node<'_>, src: &str, is_local: bool) -> Option<InstanceDef> {
+fn lower_module_def(node: Node<'_>, src: &Lowering<'_>, is_local: bool) -> Option<InstanceDef> {
     let alias = node.child_by_field_name("name").map(|n| text_of(n, src).to_string());
     let params = lower_op_params(node, src);
     let def = node.child_by_field_name("definition")?;
@@ -2130,7 +2160,7 @@ fn lower_instance(
     alias: Option<String>,
     params: Vec<OpParam>,
     is_local: bool,
-    src: &str,
+    src: &Lowering<'_>,
 ) -> InstanceDef {
     let mut module = String::new();
     let mut substitutions = Vec::new();
@@ -2169,7 +2199,7 @@ fn find_last_expr_child<'a>(node: Node<'a>) -> Option<Node<'a>> {
     last
 }
 
-fn lower_quant_bound(node: Node<'_>, src: &str) -> QuantBound {
+fn lower_quant_bound(node: Node<'_>, src: &Lowering<'_>) -> QuantBound {
     let mut pats = Vec::new();
     let mut c = node.walk();
     for ch in node.children_by_field_name("intro", &mut c) {
@@ -2217,7 +2247,7 @@ fn expr_children<'a>(node: Node<'a>) -> Vec<Node<'a>> {
         .collect()
 }
 
-fn lower_expr(node: Node<'_>, src: &str) -> Expr {
+fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
     let sp = span_of(node);
     match node.kind() {
         "parentheses" => {
@@ -2315,6 +2345,9 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 .child_by_field_name("rhs")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing rhs".into()), sp));
+            if let Some(name) = src.symbols.get(sym) {
+                return Lowering::call(name, vec![rhs], sp);
+            }
             let op = match sym {
                 "lnot" => PrefixOp::Not,
                 "negative" => PrefixOp::Neg,
@@ -2344,6 +2377,9 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 .child_by_field_name("lhs")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing lhs".into()), sp));
+            if let Some(name) = src.symbols.get(sym) {
+                return Lowering::call(name, vec![lhs], sp);
+            }
             match sym {
                 "prime" => Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(lhs)), sp),
                 _ => Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp),
@@ -2361,6 +2397,9 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 .child_by_field_name("rhs")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing rhs".into()), sp));
+            if let Some(name) = src.symbols.get(sym) {
+                return Lowering::call(name, vec![lhs, rhs], sp);
+            }
             let op = match sym {
                 "land" => InfixOp::And,
                 "lor" => InfixOp::Or,
@@ -2393,15 +2432,8 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 "compose" => InfixOp::FuncOverride,
                 "cdot" => InfixOp::Compose,
                 _ => {
-                    let raw = sym_node.map(|n| text_of(n, src)).unwrap_or(sym);
-                    let fname = sanitize_custom_op_name(raw);
-                    return Expr::new(
-                        ExprKind::Apply {
-                            callee: Box::new(Expr::new(ExprKind::Ident(fname), sp)),
-                            args: vec![lhs, rhs],
-                        },
-                        sp,
-                    );
+                    // A symbolic operator can also arrive from EXTENDS.
+                    return Lowering::call(&format!("op_{sym}"), vec![lhs, rhs], sp);
                 }
             };
             Expr::new(ExprKind::Infix(op, Box::new(lhs), Box::new(rhs)), sp)
@@ -2582,6 +2614,11 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
         }
 
         "let_in" => {
+            let mut scope = src.clone();
+            for child in node.children_by_field_name("definitions", &mut node.walk()) {
+                scope.declare(child);
+            }
+            let src = &scope;
             let mut defs = Vec::new();
             let mut c = node.walk();
             for ch in node.children_by_field_name("definitions", &mut c) {
