@@ -9733,7 +9733,7 @@ impl<'a> Emitter<'a> {
                     let s = self.emit_expr(&args[0], scope, exp);
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
-                "Head" if args.len() == 1 => {
+                "Head" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                     let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
                     let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
                     let s = self.emit_expr(&args[0], scope, exp);
@@ -10983,11 +10983,15 @@ impl<'a> Emitter<'a> {
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
                     match fname.as_str() {
-                        "Head" if args.len() == 1 => match self.guess_expr_ty(&args[0], scope) {
-                            Some(Ty::Seq(inner)) => return Some(*inner),
-                            Some(Ty::Tuple(ts)) if !ts.is_empty() => return Some(ts[0].clone()),
-                            _ => {}
-                        },
+                        "Head" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                            match self.guess_expr_ty(&args[0], scope) {
+                                Some(Ty::Seq(inner)) => return Some(*inner),
+                                Some(Ty::Tuple(ts)) if !ts.is_empty() => {
+                                    return Some(ts[0].clone());
+                                }
+                                _ => {}
+                            }
+                        }
                         "Tail" | "Append" | "SelectSeq" | "SubSeq" if !args.is_empty() => {
                             return match self.guess_expr_ty(&args[0], scope) {
                                 Some(Ty::Seq(t)) => Some(Ty::Seq(t)),
@@ -11684,21 +11688,25 @@ impl<'a> Emitter<'a> {
         // A projection of an empty sequence has no possible result. Supply
         // the inferred view type, but leave the operation itself in place:
         // if the action needs the view, evaluating it must still fail.
-        fn projects_empty(expr: &Expr) -> bool {
+        fn projects_empty(expr: &Expr, builtin_head: bool) -> bool {
             match &expr.kind {
-                ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if n == "Head") =>
+                ExprKind::Apply { callee, args }
+                    if builtin_head
+                        && matches!(&callee.kind, ExprKind::Ident(n) if n == "Head") =>
                 {
                     matches!(args.as_slice(), [arg] if matches!(&arg.kind, ExprKind::TupleLit(xs) if xs.is_empty()))
                 }
                 ExprKind::FuncApply { base, .. } => {
                     matches!(&base.kind, ExprKind::TupleLit(xs) if xs.is_empty())
                 }
-                ExprKind::TupleLit(items) => items.iter().any(projects_empty),
+                ExprKind::TupleLit(items) => {
+                    items.iter().any(|item| projects_empty(item, builtin_head))
+                }
                 _ => false,
             }
         }
         let value = self.emit_expr(view, scope, None);
-        if projects_empty(view)
+        if projects_empty(view, !self.defs.contains_key("Head"))
             && let Some(ty) = self.guess_expr_ty(view, scope)
         {
             let name = fresh_local_name("_view", scope);
