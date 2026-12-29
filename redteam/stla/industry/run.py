@@ -53,7 +53,7 @@ def run_one(case, root, opts, folder, reverse):
             result["reference"], logs["reference"], result["check"], logs["check"], **model,
         ))
         if opts.replay_witnesses:
-            predicate = projection(result, logs["check"], logs["reference"])
+            predicate = projection(result, logs["check"], logs["reference"], **model)
             if predicate is not None:
                 rerun = replay(case, root, opts.stla, opts.seconds, predicate, folder)
                 if rerun is not None:

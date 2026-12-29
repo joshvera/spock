@@ -10,10 +10,12 @@ import re
 import tempfile
 
 if __package__:
-    from .compare import _field_name, classify
+    from .compare import _field_name, _snake, _unique, classify
+    from .witness_values import Schema, enum_labels, from_json
     from .runner import invoke, populate
 else:
-    from compare import _field_name, classify
+    from compare import _field_name, _snake, _unique, classify
+    from witness_values import Schema, enum_labels, from_json
     from runner import invoke, populate
 
 MODULE = "SpockWitnessReplay"
@@ -46,12 +48,67 @@ def _literal(value, labels):
     return None
 
 
-def projection(result, check, reference):
+def _typed_literal(value, ty, labels):
+    kind = ty[0]
+    if kind in ("Bool", "Int", "Nat", "String"):
+        return _literal(value, {})
+    if kind == "enum":
+        # Constructor names need not have the spelling of the original strings.
+        return _literal(json.loads(ty[1][value]), {})
+    if kind in ("Set", "Seq", "tuple"):
+        parts = []
+        for i, item in enumerate(value):
+            literal = _typed_literal(item, ty[i + 1 if kind == "tuple" else 1], labels)
+            if literal is None:
+                return None
+            parts.append(literal)
+        entries = ", ".join(parts)
+        return "{" + entries + "}" if kind == "Set" else "<<" + entries + ">>"
+    if kind == "record" and value and value.keys() <= labels.keys():
+        fields = []
+        for key, item in value.items():
+            literal = _typed_literal(item, ty[2][key], labels)
+            if literal is None:
+                return None
+            fields.append(f"{labels[key]} |-> {literal}")
+        return "[" + ", ".join(fields) + "]"
+    return None
+
+
+def _project(name, value, ty, labels):
+    from_json(value, ty)  # Validate the exact JSON shape before rendering it.
+    if ty[0] != "Map":
+        text = _typed_literal(value, ty, labels)
+        return f"({name} = {text})" if text is not None else None
+    # Map values can have string, integer or tuple keys. Guard lookups by
+    # exact domain equality so that unrelated states cannot cause errors.
+    keys, checks = [], []
+    for key, item in value:
+        k = _typed_literal(key, ty[1], labels)
+        v = _typed_literal(item, ty[2], labels)
+        if k is None or v is None:
+            return None
+        keys.append(k)
+        checks.append(f"({name}[{k}] = {v})")
+    domain = f"(DOMAIN {name} = {{" + ", ".join(keys) + "})"
+    return "(" + " /\\ ".join([domain, *checks]) + ")"
+
+
+def projection(result, check, reference, *, code="", migration="", config="", source=""):
     if (result.get("status") != "same-failure-class-review"
             or result.get("kind") != "invariant" or not result.get("target_match")
             or result.get("witness_review") not in ("state-value", "length")):
         return None
-    report = json.loads(check)
+    fields = None
+    try:
+        report = json.loads(check, object_pairs_hook=_unique)
+        if code:
+            enums = enum_labels(migration, code, _unique)
+            fields = Schema(code, enums, config, source, migration, _snake).fields("State")
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(report, dict) or not isinstance(report.get("trace"), list):
+        return None
     if not 1 <= len(report["trace"]) <= 64:
         return None
     names = _names(re.findall(rf"^(?:/\\ )?({IDENT}) = ", reference, re.MULTILINE))
@@ -63,9 +120,17 @@ def projection(result, check, reference):
         state = frame["state"]
         parts = []
         for v in sorted(names.keys() & state.keys()):
-            literal = _literal(state[v], labels)
-            if literal is not None:
-                parts.append(f"({names[v]} = {literal})")
+            if fields is not None:
+                try:
+                    clause = _project(names[v], state[v], fields[v], labels)
+                except (ValueError, KeyError, RecursionError):
+                    return None
+                if clause is not None:
+                    parts.append(clause)
+            else:
+                literal = _literal(state[v], labels)
+                if literal is not None:
+                    parts.append(f"({names[v]} = {literal})")
         if not parts:
             return None
         states.append("(" + " /\\ ".join(parts) + ")")

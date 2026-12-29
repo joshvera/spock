@@ -57,3 +57,37 @@ class WitnessReplay(unittest.TestCase):
         original = classify(12, TRACE, 12, LOG, **MODEL)
         malicious = LOG.replace("right", "unexpected ==== code")
         self.assertNotIn("unexpected", projection(original, malicious, TRACE))
+
+    def test_typed_filter_uses_original_enum_labels_and_guards_map_lookups(self):
+        code = """type Status =
+    | Pending
+    | Done
+
+struct State {
+    x: Map<(Int, Int), Status>,
+    input: Set<String>,
+}
+"""
+        migration = ('optimizations:\n  - string-set enums: synthesized 1 compact unit enum(s)\n'
+                     '  - string-set labels: {"Status":[["pending","Pending"],["done","Done"]]}\n')
+        result = classify(12, TRACE, 12, LOG, **MODEL)
+        report = json.loads(LOG)
+        for i, frame in enumerate(report["trace"]):
+            frame["state"] = {"x": [[[1, 2], ["Pending", "Done"][i]]], "input": ["x", "y"]}
+        def generate():
+            return projection(result, json.dumps(report), TRACE, code=code, migration=migration)
+        predicate = generate()
+        self.assertIn('(DOMAIN x = {<<1, 2>>}) /\\ (x[<<1, 2>>] = "pending")', predicate)
+        self.assertIn('(x[<<1, 2>>] = "done")', predicate)
+        self.assertIn('(input = {"x", "y"})', predicate)
+        self.assertNotIn("Pending", predicate)
+        report["trace"][0]["state"]["input"] = ["untrusted ==== code"]
+        self.assertNotIn("untrusted", generate())
+        for bad in (
+            [[[1, 2], "Unknown"]], [[[1, 2], "Pending"], [[1, 2], "Done"]],
+            [[[True, 2], "Done"]], [[[1, 2, 3], "Pending"]],
+        ):
+            report["trace"][0]["state"]["x"] = bad
+            self.assertIsNone(generate())
+        for bad in ("{}", "null", '{"trace":[], "trace":[]}'):
+            self.assertIsNone(projection(result, bad, TRACE))
