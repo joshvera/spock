@@ -10,7 +10,7 @@ use std::{
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
-        Mutex,
+        LazyLock, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -135,23 +135,28 @@ pub(crate) struct SuiteRun {
 
 /// Runs every case, `observer` hearing of each, and gives their results in discovery order.
 pub(crate) fn run(cases: &[Case], config: &RunConfig, observer: &dyn Observer) -> SuiteRun {
-    let cache = config
-        .cache
-        .enabled
-        .then(|| config.cache.dir.clone().or_else(Cache::default_path))
-        .flatten()
-        .and_then(|path| Cache::open(&path));
-    let cache_session = cache.as_ref().map(Cache::session);
+    // GPU checks use their own compiler cache. Only hash the CLI and read
+    // CPU reports if a case needs the CPU, including a GPU fallback.
+    let cache = LazyLock::new(|| {
+        config
+            .cache
+            .enabled
+            .then(|| config.cache.dir.clone().or_else(Cache::default_path))
+            .flatten()
+            .and_then(|path| Cache::open(&path))
+    });
+    let cache_session = OnceLock::new();
+    let cpu_cache = || cache_session.get_or_init(|| cache.as_ref().map(Cache::session)).as_ref();
     let work = |index, share| {
         let case = &cases[index];
         observer.started(index, case, share);
         let context = Context { index, case, observer };
-        let run = run_case(&context, share, config, cache_session.as_ref());
+        let run = run_case(&context, share, config, cpu_cache);
         observer.finished(index, case, &run);
         run
     };
     let scheduled = schedule(cases.len(), config.budget, &work);
-    if let Some(session) = cache_session {
+    if let Some(Some(session)) = cache_session.into_inner() {
         session.commit();
     }
     let runs = scheduled
@@ -232,11 +237,11 @@ struct Context<'a> {
     observer: &'a dyn Observer,
 }
 
-fn run_case(
+fn run_case<'a>(
     context: &Context<'_>,
     workers: NonZeroUsize,
     config: &RunConfig,
-    cache: Option<&spock_check::Session<'_>>,
+    cache: impl FnOnce() -> Option<&'a spock_check::Session<'a>>,
 ) -> CaseRun {
     let case = context.case;
     let model = match &case.subject {
@@ -309,10 +314,10 @@ fn unbound_problem(case: &Case) -> FileProblem {
     FileProblem { detail: format!("{}: {message}\n", case.spec), message, location: None }
 }
 
-fn explicit(
+fn explicit<'a>(
     loaded: Loaded,
     options: &Options,
-    cache: Option<&spock_check::Session<'_>>,
+    cache: impl FnOnce() -> Option<&'a spock_check::Session<'a>>,
     gpu: Option<&CacheSettings>,
 ) -> CaseRun {
     let mut notes = Vec::new();
@@ -321,7 +326,7 @@ fn explicit(
     let (report, cached) = match gpu_report {
         Some(report) => (report, false),
         None => {
-            let checked = spock_check::check_in(&loaded.program, options, cache);
+            let checked = spock_check::check_in(&loaded.program, options, cache());
             notes.extend(checked.source.note().map(|note| format!("spock: {note}")));
             (checked.report, matches!(checked.source, Source::Cache { .. }))
         }

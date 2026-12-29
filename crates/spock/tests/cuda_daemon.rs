@@ -176,3 +176,37 @@ fn checks_reuse_one_worker_across_edits_and_recover_after_worker_exit() {
     assert_ne!(replacement, worker);
     assert_eq!(recovered, local);
 }
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn gpu_only_runs_skip_the_cpu_cache_and_fallback_still_populates_it() {
+    let f = Fixture::new();
+    f.counter(3);
+    let run = |hide_gpu: bool| {
+        let mut cmd = f.spock();
+        cmd.args([
+            "check",
+            "--local",
+            "counter.spock",
+            "--gpu",
+            "--exact",
+            "--workers",
+            "1",
+            "--no-config",
+            "--json",
+        ]);
+        if hide_gpu {
+            cmd.env("CUDA_VISIBLE_DEVICES", "");
+        }
+        check(&mut cmd, 4)
+    };
+    let (gpu, notes) = run(false);
+    assert!(notes.contains("resident worker"), "{notes}");
+    assert!(!f.0.path().join("cache/v1/builds").exists());
+    let (cpu, notes) = run(true);
+    assert!(notes.contains("falling back to CPU"), "{notes}");
+    assert_eq!(cpu, gpu);
+    let (cached, notes) = run(true);
+    assert!(notes.contains("answered from the cache"), "{notes}");
+    assert_eq!(cached, cpu);
+}
