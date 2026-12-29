@@ -194,3 +194,17 @@ TypeOK == sockets \subseteq [generation : {1,2}, active : BOOLEAN]
     run(tla, "INVARIANT Good\n", 2, false);
     run(tla, "INVARIANT TypeOK\n", 0, true);
 }
+
+#[test]
+fn empty_maps_need_no_enumeration_of_their_sequence_payload() {
+    let tla = r#"---- MODULE EmptyLog ----
+EXTENDS Integers, Sequences
+VARIABLE entries
+Init == entries = <<>>
+Next == entries' = [k \in {"a"} |-> <<[term |-> 3]>>]
+Good == DOMAIN entries = {} \/ entries["a"][1].term = 3
+Bad == DOMAIN entries = {}
+===="#;
+    run(tla, "INVARIANT Good\n", 2, false);
+    run(tla, "INVARIANT Bad\n", 0, true);
+}

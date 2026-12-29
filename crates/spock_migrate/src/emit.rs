@@ -7360,7 +7360,9 @@ impl<'a> Emitter<'a> {
                             Ty::Bool => "false".to_string(),
                             Ty::Str => "\"\"".to_string(),
                             Ty::Option(_) => "None".to_string(),
-                            _ => format!("choose _dv: {} {{ false }}", vt.render()),
+                            // The body of a map over no keys is unreachable.
+                            // Its value type need not be enumerable.
+                            _ => missing_field_value(vt),
                         };
                         return format!(
                             "{{ let _ek: Set<{}> = {{}}; {{ _k -> {default_v} for _k in _ek }} }}",
