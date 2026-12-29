@@ -4064,11 +4064,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 _ => !has_call(e, f),
             }
         }
-        // In a subroutine, a receiver passed in a register was eligible for
-        // this loop before specializing calls on the current state. Keep that
-        // lowering when every tail call forwards the receiver unchanged.
-        let current =
-            self.in_fn && args.first().and_then(|a| self.state_of(a, scope)) == Some(Src::Cur);
+        // A tail loop may read the current state directly, including on its
+        // first invocation from an entry. Avoid a frame just to reach the loop.
+        let current = args.first().and_then(|a| self.state_of(a, scope)) == Some(Src::Cur);
         if args[usize::from(current)..].iter().any(|a| self.state_of(a, scope).is_some()) {
             return Ok(None);
         }
@@ -4079,10 +4077,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         if current {
             let mut forwarded = true;
             func.body.visit(&mut |e| {
-                if let ExprKind::Call(callee, actual) = &e.kind
-                    && *callee == f
-                {
-                    forwarded &= matches!(actual[0].kind, ExprKind::Local(LocalId(0)));
+                if let ExprKind::Call(callee, actual) = &e.kind {
+                    if *callee == f {
+                        forwarded &= matches!(actual[0].kind, ExprKind::Local(LocalId(0)));
+                    } else if !self.in_fn && self.reaches_recursive(*callee) {
+                        // Keep the original frame around nested recursion so
+                        // its call-depth limit and demanded errors are unchanged.
+                        forwarded = false;
+                    }
                 }
             });
             if !forwarded {
@@ -5109,6 +5111,34 @@ mod tests {
                 Inst::BuildFinish { .. } | Inst::Op2 { op: Op2::Range | Op2::RangeExcl, .. }
             )
         })
+    }
+
+    #[test]
+    fn a_tail_loop_on_the_current_state_needs_no_initial_call_frame() {
+        let source = r#"
+            struct State { steps: Int, target: Int }
+            impl State {
+                action init() -> State { State { steps: 3, target: 1 } }
+                action next(self) -> State { self }
+                fn follow(self, p: Int, n: Int) -> Int {
+                    if n == 0 { p } else { self.follow(self.target - p, n - 1) }
+                }
+                fn ok(self) -> Bool {
+                    all p in 0..=1 { self.follow(p, self.steps) == self.target - p }
+                }
+            }
+            model m { init = State::init; next = State::next; invariants = [State::ok]; }
+        "#;
+        let program = spock_types::load("loop.spock", source, None).unwrap();
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm).unwrap();
+        assert!(!compiled.code.insts.iter().any(|i| matches!(i, Inst::CallFn { .. })));
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let options = crate::Options { workers: 1, ..crate::Options::exact() };
+            let report = crate::check_on(&program, &options, backend);
+            assert_eq!(report.outcome, crate::Outcome::Ok);
+        }
     }
 
     #[test]
