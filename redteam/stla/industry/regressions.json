@@ -6861,6 +6861,254 @@
       "status": "replayed-deadlock",
       "reference": 11,
       "extended": true
+    },
+    "e2df0349164be77d8135": {
+      "project": "cloudflare/agents",
+      "module": "design/models/ChildEvents.tla",
+      "config": "design/models/ChildEvents.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "81bc6d156bad0ebd8ff1": {
+      "project": "cloudflare/agents",
+      "module": "design/models/ChildEvents.tla",
+      "config": "design/models/ChildEventsBeforeReattachFix.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "83b4d65115772ab4e060": {
+      "project": "cloudflare/mcp",
+      "module": ".agents/skills/verify-mcp-app-lifecycle/model/AppLifecycle.tla",
+      "config": ".agents/skills/verify-mcp-app-lifecycle/model/Gated.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "af10fc996c429ac1de00": {
+      "project": "cloudflare/mcp",
+      "module": ".agents/skills/verify-mcp-app-lifecycle/model/AppLifecycle.tla",
+      "config": ".agents/skills/verify-mcp-app-lifecycle/model/NoCancelRetry.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "fd406c8e6d8d0219f0b0": {
+      "project": "cloudflare/mcp",
+      "module": ".agents/skills/verify-mcp-app-lifecycle/model/AppLifecycle.tla",
+      "config": ".agents/skills/verify-mcp-app-lifecycle/model/NoInput-Gated.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "ebcad8d154e389a57400": {
+      "project": "cloudflare/mcp",
+      "module": ".agents/skills/verify-mcp-app-lifecycle/model/AppLifecycle.tla",
+      "config": ".agents/skills/verify-mcp-app-lifecycle/model/NoInput.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "ed181da00ccf56952298": {
+      "project": "cloudflare/mcp",
+      "module": ".agents/skills/verify-mcp-app-lifecycle/model/AppLifecycle.tla",
+      "config": ".agents/skills/verify-mcp-app-lifecycle/model/Spec.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "42d5aa350bfa7c15dc4a": {
+      "project": "github/gh-aw",
+      "module": "specs/daily-aic/DailyAICGuardrail.tla",
+      "config": "specs/daily-aic/DailyAICGuardrail.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "e62310e55c740ffab660": {
+      "project": "github/gh-aw",
+      "module": "specs/workflow-security/CompiledWorkflow.tla",
+      "config": "specs/workflow-security/CompiledWorkflow.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "8390eb1a5efbb2f5f5bc": {
+      "project": "intel/dokimi",
+      "module": "dokimi/formal/repo_batch/RepoBatch.tla",
+      "config": "dokimi/formal/repo_batch/cfg/fixed_ci.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "0df7b1ff7710f07d947b": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/WITNESS-W1.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "1769e893c32f6c636add": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/WITNESS-W12.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "b7fa6d4051332c334f10": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/WITNESS-W3.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "3f0e1f783757df8c62ba": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/CopyEngineGate.tla",
+      "config": "verification/helios-lifecycle/CopyEngineGate.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "fd31b4f4917b06288776": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/DispatchRing.tla",
+      "config": "verification/helios-lifecycle/DispatchRing.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "6c9ae2eb99f9247c809a": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/ParallelProtocol.tla",
+      "config": "verification/helios-lifecycle/ParallelProtocol.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "d4f6bbf58ac0ecd7c016": {
+      "project": "oceanbase/formal-verification",
+      "module": "protocols/arbitration/tla/Arbitration.tla",
+      "config": "protocols/arbitration/tla/Coverage.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "6d5ecdc3f99e1db742ef": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/FrozenDetachBudget.tla",
+      "config": "seaweed-block/docs/spec/cfg/FrozenDetachBudget.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "19b3444a97821f5a241c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/PrecopyFixedAdmission.tla",
+      "config": "seaweed-block/docs/spec/cfg/PrecopyFixedAdmission.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "0e8efebd6814c500f12d": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "groupprotocol/consumergroup/consumer_group_protocol.tla",
+      "config": "groupprotocol/consumergroup/cg_issue1a_retriable_hb_double_assign.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "3cf7627a93f60603a22a": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "groupprotocol/consumergroup/consumer_group_protocol.tla",
+      "config": "groupprotocol/consumergroup/cg_issue1b_metadata_lag_double_assign.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "527505c0dedfd8141a2a": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "groupprotocol/consumergroup/consumer_group_protocol.tla",
+      "config": "groupprotocol/consumergroup/cg_issue2_stale_fenced_crash.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "ac00c7366eca32126793": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_issue1_4_nondisruption.cfg",
+      "status": "early-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "dc362fa1b8d7fdeb477e": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_issue1_write_liveness.cfg",
+      "status": "early-witness",
+      "reference": 11,
+      "extended": true
+    },
+    "dda3e30ba29c027a84b0": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_issue4_isolated_follower_heal.cfg",
+      "status": "early-witness",
+      "reference": 11,
+      "extended": true
+    },
+    "19aff431a1f010659ea0": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_asymmetric_p2_liveness.cfg",
+      "status": "early-witness",
+      "reference": 11,
+      "extended": true
+    },
+    "636a220270e6195c8221": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_issue1_4_nondisruption.cfg",
+      "status": "early-witness",
+      "reference": 11,
+      "extended": true
+    },
+    "ede7efe1a021d6bb89e8": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_issue3_asymmetric_prospective.cfg",
+      "status": "early-witness",
+      "reference": 11,
+      "extended": true
+    },
+    "09e0826c74d87024b60b": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_reconfig_bfs.cfg",
+      "status": "early-witness",
+      "reference": 11,
+      "extended": true
+    },
+    "54b7cd5b15a6fc0d5b8d": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_symmetric.cfg",
+      "status": "early-witness",
+      "reference": 11,
+      "extended": true
+    },
+    "0c3b137601da030d225a": {
+      "project": "vanlightly/vsr-tlaplus",
+      "module": "vsr-revisited/paper/v2/VSR.tla",
+      "config": "vsr-revisited/paper/v2/configs/03_checkpoint_liveness_fixed.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
     }
   }
 }
