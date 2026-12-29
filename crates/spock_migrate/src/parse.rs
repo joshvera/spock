@@ -701,6 +701,10 @@ fn expand_primed_arg_calls(
     {
         let resolved = overrides.get(fname).unwrap_or(fname);
         if let Some((def, primes_formal)) = op_defs.get(resolved)
+            // Recursion must keep its call boundary. Substituting an actual
+            // containing a prime can duplicate the entire argument tree on
+            // every self-call. The emitter resolves primes at the call site.
+            && !def.is_recursive
             && (*primes_formal || args.iter().any(crate::action::expr_has_prime))
             && def.params.len() == args.len()
             && def.params.iter().all(|p| p.arity == 0)

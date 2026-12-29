@@ -29,3 +29,31 @@ Good == ~CanChange(x) /\ CanChange(y) /\ (LET A == x IN ~CanChange(A))
         }
     }
 }
+
+#[test]
+fn recursive_calls_consume_the_next_value_without_unrolling() {
+    let src = r"---- MODULE Walk ----
+EXTENDS Naturals
+VARIABLES x, y
+RECURSIVE Sum(_)
+Sum(n) == IF n = 0 THEN 0 ELSE n + Sum(n - 1)
+Init == x = 0 /\ y = 0
+Next == x' \in 1..3 /\ y' = Sum(x')
+Good == y = (x * (x + 1)) \div 2
+====";
+    for optimize in [true, false] {
+        let out = migrate_str(
+            src,
+            Some("INIT Init NEXT Next INVARIANT Good"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let p = spock_types::load("walk.spock", &out.code, None).unwrap();
+        let r = check(&p, &Options::exact());
+        assert_eq!(r.outcome, Outcome::Ok, "{}", out.code);
+        assert_eq!(r.distinct, 4, "{}", out.code);
+        assert!(r.unchecked.is_empty());
+    }
+}
