@@ -100,9 +100,8 @@ const ID_BITS: u32 = 48;
 const ID_MASK: u64 = (1 << ID_BITS) - 1;
 /// An entry's header holds its length in these bits, under its kind.
 pub(crate) const LEN_MASK: u64 = (1 << 32) - 1;
-/// Per-writer direct-mapped L1 cache for small (len <= 6) compound values (records, messages,
-/// tuples, short sets/seqs/maps): 256 * 64B = 16 KiB (one cache line per entry), avoiding
-/// global `Store` table probes, atomics, and `Store::entry` pointer chasing on hits.
+/// Per-writer direct-mapped cache, 512 cache lines. Short entries keep
+/// the words inline. Larger entries point back to immutable store words.
 const SMALL_L1_SIZE: usize = 512;
 const SMALL_L1_MASK: usize = SMALL_L1_SIZE - 1;
 const SMALL_L1_HASH_MASK: u64 = (1u64 << 56) - 1;
@@ -111,7 +110,8 @@ const SMALL_L1_MAX_LEN: usize = 6;
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct SmallL1 {
-    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..64: `len + 1` (2..=7).
+    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..64: size code.
+    /// Codes 2..=7 are inline lengths plus one, 8 marks longer entries.
     /// Zero means empty (valid entries are always non-zero).
     meta: u64,
     word: Word,
@@ -551,7 +551,7 @@ pub struct StoreWriter<'s> {
     single_thread: bool,
     /// Per-writer cache of empty compound values (`words.is_empty()`), indexed by `Kind`.
     empty_words: [Word; 10],
-    /// Per-writer 32 KiB cache-line-aligned L1 cache for `1 <= words.len() <= 6` values.
+    /// Per-writer 32 KiB cache for nonempty compound values.
     small_l1: Box<[SmallL1; SMALL_L1_SIZE]>,
 }
 
@@ -666,11 +666,23 @@ impl<'s> StoreWriter<'s> {
             slot.w[..len].copy_from_slice(words);
             return word;
         }
-        if self.single_thread {
+        // Longer values use a distinct size code. A matching tag is
+        // only a hint: verify the full length and contents before reuse.
+        let idx = (hash as usize) & SMALL_L1_MASK;
+        let meta = small_l1_meta(kind, SMALL_L1_MAX_LEN + 1, hash);
+        let cached = &self.small_l1[idx];
+        if cached.meta == meta && words_eq(self.store.words(cached.word), words) {
+            return cached.word;
+        }
+        let word = if self.single_thread {
             self.intern_single(kind, words, hash)
         } else {
             self.intern_shared(kind, words, hash)
-        }
+        };
+        let slot = &mut self.small_l1[idx];
+        slot.meta = meta;
+        slot.word = word;
+        word
     }
 
     /// Single-threaded path: zero `SeqCst` barriers and zero atomic CAS contention.
@@ -943,6 +955,32 @@ pub(crate) mod tests {
         READ.set(0);
         drop(store);
         assert_eq!(READ.get(), 1, "one chunk made, of {CHUNKS} in each of two arenas");
+    }
+
+    #[test]
+    fn long_cache_hits_check_the_entire_value() {
+        for single in [false, true] {
+            let store = Store::new(8, 1);
+            store.set_single_threaded(single);
+            let mut writer = store.writer(0);
+            let words = [Word::int(7); 9];
+            let a = writer.intern(Kind::Seq, &words);
+            assert_eq!(a, writer.intern(Kind::Seq, &words));
+            let shorter = writer.intern(Kind::Seq, &words[..8]);
+            let mut other = words;
+            other[8] = Word::int(8);
+            let b = writer.intern(Kind::Seq, &other);
+            assert_ne!(a, shorter);
+            assert_ne!(a, b);
+            // Simulate tag collisions with a different length or a different last word.
+            let index = entry_hash(Kind::Seq, &words) as usize & SMALL_L1_MASK;
+            for wrong in [shorter, b] {
+                assert_eq!(writer.intern(Kind::Seq, &words), a);
+                writer.small_l1[index].word = wrong;
+                assert_eq!(writer.intern(Kind::Seq, &words), a);
+            }
+            assert_ne!(writer.intern(Kind::Tuple, &words), a);
+        }
     }
 
     #[test]
