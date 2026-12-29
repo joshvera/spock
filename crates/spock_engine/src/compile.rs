@@ -457,6 +457,45 @@ pub(crate) fn compile_with_options(
         .map(|(compiled, _)| compiled)
 }
 
+/// A large initial Cartesian product can finish most of the search before
+/// the first frontier prompts tier-up. Count only consecutive, unconditional
+/// split loops at the start of init. A guard, branch, or dependent domain
+/// ends the estimate. Never evaluate an expression to choose a backend.
+fn large_initial_product(code: &Code, init: &[Inst], store: &crate::store::Store) -> bool {
+    const THRESHOLD: u64 = 65_536;
+    let constant = |r| code.consts.iter().find_map(|&(reg, w)| (reg == r).then_some(w));
+    let mut product = 1u64;
+    for chunk in init.as_chunks::<3>().0 {
+        let [source, Inst::IterNext { it, .. }, Inst::Split { it: split, .. }] = chunk else {
+            break;
+        };
+        if it != split {
+            break;
+        }
+        let size = match *source {
+            Inst::IterStart { it: id, src } if id == *it => {
+                let Some(word) = constant(src) else { break };
+                if let Some((mask, _, _)) = word.small_set_parts() {
+                    u64::from(mask.count_ones())
+                } else {
+                    store.words(word).len() as u64
+                }
+            }
+            Inst::IterRange { it: id, lo, hi, inclusive } if id == *it => {
+                let Some(low) = constant(lo).and_then(Word::as_small) else { break };
+                let Some(high) = constant(hi).and_then(Word::as_small) else { break };
+                (high - low + i64::from(inclusive)).max(0) as u64
+            }
+            _ => break,
+        };
+        product = product.saturating_mul(size);
+        if product >= THRESHOLD {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_with_options_extra(
     program: &Program,
@@ -585,8 +624,10 @@ fn compile_with_options_extra(
         && c.code.insts.len() <= MAX_NATIVE_INSTS
         && c.code.regs <= MAX_NATIVE_REGS
         && c.code.functions.len() <= MAX_NATIVE_FNS;
+    let init_code = &c.code.insts[init_start..init_end];
     c.code.init_heavy = c.code.insts.len() <= 2_500
-        && c.code.insts[init_start..init_end].iter().any(|i| matches!(i, Inst::IterMaps { .. }));
+        && (init_code.iter().any(|i| matches!(i, Inst::IterMaps { .. }))
+            || large_initial_product(&c.code, init_code, c.heap.store));
     c.code.native_entries = entries;
     if c.code.wants_native && !tiered {
         c.code.promote_native(c.heap.store)?;
@@ -4956,6 +4997,38 @@ mod tests {
                 Inst::BuildFinish { .. } | Inst::Op2 { op: Op2::Range | Op2::RangeExcl, .. }
             )
         })
+    }
+
+    #[test]
+    fn eager_init_needs_large_unconditional_constant_choices() {
+        fn eager(init: &str) -> bool {
+            let source = format!(
+                r#"
+                type A = 0..=15;
+                type B = A;
+                fn options() -> Set<Int> {{ {{0, 1, 2, 3, 4, 5, 6, 7}} }}
+                struct State {{ x: Int }}
+                impl State {{
+                    action init() -> State {{ {init} }}
+                    action next(self) -> State {{ self }}
+                }}
+                model m {{ init = State::init; next = State::next; }}
+            "#
+            );
+            let p = spock_types::load("startup.spock", &source, None)
+                .unwrap_or_else(|e| panic!("{}", e.render("startup.spock", &source)));
+            let store = Store::new(12, 1);
+            let mut heap = Heap::new(store.writer(0));
+            compile(&p, &[], &[], &mut heap, Backend::Vm).unwrap().code.init_heavy
+        }
+
+        assert!(eager("any a: A, b: B, c: A, d: B { State { x: a + b + c + d } }"));
+        assert!(eager("any a in 0..8192 { let b = one_of(options()); State { x: a + b } }"));
+        assert!(!eager("any a in 0..8191 { let b = one_of(options()); State { x: a + b } }"));
+        assert!(!eager("any a: A, b: B { State { x: a + b } }"));
+        assert!(!eager("any a in 0..1024 { require a == 3; any b in 0..1024 { State { x: b } } }"));
+        assert!(!eager("any a in 0..1024 { any b in 0..a { State { x: b } } }"));
+        assert!(!eager("any a in 5..1 { any b in 0..100000 { State { x: b } } }"));
     }
 
     #[test]
