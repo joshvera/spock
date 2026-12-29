@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::daemon::default_socket_path;
 
@@ -111,14 +111,16 @@ impl Client {
         {
             let id = self.next_id;
             self.next_id += 1;
-            let params_val =
-                serde_json::to_value(params).map_err(|e| format!("serialize params: {e}"))?;
-            let req = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params_val,
-            });
+            // Keep the opaque CUDA frame borrowed until the one wire encoding.
+            // Building an intermediate JSON tree copies the entire program.
+            #[derive(Serialize)]
+            struct Request<'a, P> {
+                id: u64,
+                jsonrpc: &'static str,
+                method: &'a str,
+                params: &'a P,
+            }
+            let req = Request { id, jsonrpc: "2.0", method, params };
             let mut line =
                 serde_json::to_string(&req).map_err(|e| format!("serialize req: {e}"))?;
             line.push('\n');
@@ -141,6 +143,8 @@ impl Client {
                 stream.flush().map_err(|e| format!("flush to spock daemon: {e}"))?;
             }
 
+            // A long check no longer needs its serialized request while it waits.
+            drop(line);
             let mut buf = Vec::new();
             let n = (&mut self.reader)
                 .take(MAX_RPC_LINE_BYTES + 1)
@@ -156,7 +160,7 @@ impl Client {
             }
             let resp_line = String::from_utf8(buf)
                 .map_err(|e| format!("invalid UTF-8 in spock daemon response: {e}"))?;
-            let resp: Value = serde_json::from_str(&resp_line)
+            let mut resp: Value = serde_json::from_str(&resp_line)
                 .map_err(|e| format!("invalid JSON-RPC response from spock daemon: {e}"))?;
             if resp.get("id").and_then(Value::as_u64) != Some(id) {
                 return Err(format!(
@@ -169,7 +173,7 @@ impl Client {
                     err.get("message").and_then(Value::as_str).unwrap_or("unknown daemon error");
                 return Err(msg.to_owned());
             }
-            let result = resp.get("result").cloned().unwrap_or(Value::Null);
+            let result = resp.get_mut("result").map(Value::take).unwrap_or(Value::Null);
             serde_json::from_value(result)
                 .map_err(|e| format!("decode spock daemon result for `{method}`: {e}"))
         }
