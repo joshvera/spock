@@ -3443,7 +3443,7 @@ impl<'a> Emitter<'a> {
                         let mut inner = scope.clone();
                         let sp = fresh_local_name(&ld.name, &inner);
                         let val = em.emit_expr(&ld.body, &inner, None).replace("self.", "st.");
-                        if let Some(lt) = em.guess_expr_ty(&ld.body, &inner) {
+                        if let Some(lt) = em.guess_let_ty(&ld.body, &inner) {
                             inner.local_tys.insert(ld.name.clone(), lt);
                         }
                         inner.bind_let(ld, sp.clone());
@@ -4485,7 +4485,7 @@ impl<'a> Emitter<'a> {
                 pending_guards = still_pending;
                 let sp = fresh_local_name(&ld.name, &inner);
                 let val = self.emit_expr(&ld.body, &inner, None);
-                if let Some(lt) = self.guess_expr_ty(&ld.body, &inner) {
+                if let Some(lt) = self.guess_let_ty(&ld.body, &inner) {
                     inner.local_tys.insert(ld.name.clone(), lt);
                 }
                 inner.bind_let(ld, sp.clone());
@@ -5329,7 +5329,7 @@ impl<'a> Emitter<'a> {
                             for ld in ldefs {
                                 let sp_n = fresh_local_name(&to_snake(&ld.name), &if_scope);
                                 let lval = self.emit_expr(&ld.body, &if_scope, None);
-                                if let Some(lt) = self.guess_expr_ty(&ld.body, &if_scope) {
+                                if let Some(lt) = self.guess_let_ty(&ld.body, &if_scope) {
                                     if_scope.local_tys.insert(ld.name.clone(), lt);
                                 }
                                 if_scope.bind_let(ld, sp_n.clone());
@@ -5566,7 +5566,7 @@ impl<'a> Emitter<'a> {
                 pending_guards = still_pending;
                 let sp = fresh_local_name(&ld.name, &inner);
                 let val = self.emit_expr(&ld.body, &inner, None);
-                if let Some(lt) = self.guess_expr_ty(&ld.body, &inner) {
+                if let Some(lt) = self.guess_let_ty(&ld.body, &inner) {
                     inner.local_tys.insert(ld.name.clone(), lt);
                 }
                 inner.bind_let(ld, sp.clone());
@@ -6891,7 +6891,7 @@ impl<'a> Emitter<'a> {
                         let sp = fresh_local_name(&ld.name, &inner);
                         let val = self.emit_expr(&ld.body, &inner, None);
                         // Track local set type if SetFilter over split tag-set!
-                        if let Some(lt) = self.guess_expr_ty(&ld.body, &inner) {
+                        if let Some(lt) = self.guess_let_ty(&ld.body, &inner) {
                             inner.local_tys.insert(ld.name.clone(), lt);
                         }
                         inner.bind_let(ld, sp.clone());
@@ -11739,6 +11739,13 @@ impl<'a> Emitter<'a> {
     fn optional_branch(ty: &Ty) -> bool {
         matches!(ty, Ty::Option(_))
             || matches!(ty, Ty::Set(element) if matches!(element.as_ref(), Ty::Option(_)))
+    }
+
+    // Binding an arithmetic result must preserve its injection into a
+    // heterogeneous record field, just as emitting the inline expression does.
+    fn guess_let_ty(&self, body: &Expr, scope: &Scope) -> Option<Ty> {
+        self.guess_expr_ty(body, scope)
+            .or_else(|| scalar_syntax(body).filter(|t| matches!(t, Ty::Int)))
     }
 
     fn guess_expr_ty(&self, expr: &Expr, scope: &Scope) -> Option<Ty> {
