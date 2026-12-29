@@ -2,9 +2,11 @@
 //! Both arms have already gone through parsing and root validation. Only
 //! discard an arm consisting of well-scoped, first-order data values.
 
-use crate::ast::{AssumeDecl, Expr, ExprKind, InfixOp, TlaModule};
+use crate::action::free_idents;
+use crate::ast::{AssumeDecl, Expr, ExprKind, InfixOp, PrefixOp, QuantBound, TlaModule};
 use crate::cfg::{AssignKind, CfgVal, TlcConfig};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::parse::map_expr_children_mut;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(super) fn specialize(module: &mut TlaModule, cfg: &TlcConfig) {
     let mut flags = BTreeMap::new();
@@ -87,4 +89,282 @@ pub(super) fn specialize(module: &mut TlaModule, cfg: &TlcConfig) {
         }
         def.body = (**live).clone();
     }
+}
+
+// A shared carrier includes fixed atoms, so this fallback cannot apply
+// type-wide symmetry reduction. Only recognize permutations of configured
+// model-value sets, possibly filtered, or unions of those groups.
+fn permutations(expr: &Expr, cfg: &TlcConfig) -> bool {
+    use ExprKind::*;
+    match &expr.kind {
+        Apply { callee, args } if matches!(&callee.kind, Ident(n) if n == "Permutations") => {
+            let [Expr { kind: Ident(set), .. }] = args.as_slice() else { return false };
+            cfg.constants.iter().any(|c| {
+                let AssignKind::Value(CfgVal::Set(xs)) = &c.kind else { return false };
+                &c.name == set && xs.iter().all(|x| matches!(x, CfgVal::ModelValue(_)))
+            })
+        }
+        Infix(InfixOp::Cup, a, b) => permutations(a, cfg) && permutations(b, cfg),
+        SetFilter { bound, .. } => permutations(&bound.domain, cfg),
+        _ => false,
+    }
+}
+
+fn alternate_records(expr: &Expr) -> bool {
+    let ExprKind::If { then_br, else_br, .. } = &expr.kind else { return false };
+    matches!((&then_br.kind, &else_br.kind), (ExprKind::RecordLit(l), ExprKind::RecordLit(r)) if l.len() != r.len())
+}
+
+/// Retry inference for a single configured specification whose alternative
+/// record layouts pull in mutually incompatible helper operators.
+pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
+    let spec = cfg.specification.as_ref()?;
+    if let Some(sym) = &cfg.symmetry {
+        let def = module.defs.iter().find(|d| d.name == *sym)?;
+        if !permutations(&def.body, cfg) {
+            return None;
+        }
+    }
+    if cfg.view.is_some()
+        || cfg.alias.is_some()
+        || !cfg.properties.is_empty()
+        || !module.instances.is_empty()
+        || !module.defs.iter().any(|d| alternate_records(&d.body))
+    {
+        return None;
+    }
+    let mut flags = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut modified = module.clone();
+    for a in &cfg.constants {
+        let AssignKind::Value(v) = &a.kind else { return None };
+        if a.module.is_some() || !seen.insert(&a.name) {
+            return None;
+        }
+        let c = module.constants.iter().find(|c| c.name == a.name && c.arity == 0)?;
+        let value = match v {
+            CfgVal::Bool(b) => ExprKind::Bool(*b),
+            CfgVal::Str(s) => ExprKind::Str(s.clone()),
+            _ => continue,
+        };
+        flags.insert(a.name.clone(), v.clone());
+        let span = c.span;
+        let expr = Expr::new(
+            ExprKind::Infix(
+                InfixOp::Eq,
+                Box::new(Expr::new(ExprKind::Ident(a.name.clone()), span)),
+                Box::new(Expr::new(value, span)),
+            ),
+            span,
+        );
+        modified.assumes.push(AssumeDecl { name: None, expr, span });
+    }
+    if flags.is_empty() {
+        return None;
+    }
+    let mut globals = HashMap::new();
+    for name in module.variables.iter().chain(module.constants.iter().map(|c| &c.name)) {
+        if globals.insert(name.clone(), 0).is_some() {
+            return None;
+        }
+    }
+    for d in &module.defs {
+        if globals.insert(d.name.clone(), d.params.len()).is_some() {
+            return None;
+        }
+    }
+    if module.extends.iter().any(|m| m == "TLC") {
+        globals.insert("Permutations".into(), 1);
+    }
+    if module.extends.iter().any(|m| m == "FiniteSets") {
+        globals.insert("Cardinality".into(), 1);
+        globals.insert("IsFiniteSet".into(), 1);
+    }
+    let mut selected_layout = false;
+    for d in &mut modified.defs {
+        let mut names = HashSet::new();
+        free_idents(&d.body, &mut names);
+        for p in &d.params {
+            if globals.contains_key(&p.name) || p.arity != 0 {
+                return None;
+            }
+            names.remove(&p.name);
+        }
+        if names.iter().any(|name| !globals.contains_key(name)) {
+            return None;
+        }
+        let folded = fold(&d.body, &flags, &globals)?;
+        selected_layout |=
+            alternate_records(&d.body) && matches!(&folded.kind, ExprKind::RecordLit(_));
+        d.body = folded;
+        if d.params.is_empty()
+            && let ExprKind::Bool(v) = &d.body.kind
+        {
+            flags.insert(d.name.clone(), CfgVal::Bool(*v));
+        }
+    }
+    if !selected_layout {
+        return None;
+    }
+    // Only unreferenced helpers may be discarded. ASSUME and every active
+    // cfg root survive; compute transitive references before filtering.
+    let mut live = HashSet::from([spec.clone()]);
+    live.extend(
+        cfg.init
+            .iter()
+            .chain(&cfg.next)
+            .chain(&cfg.invariants)
+            .chain(&cfg.action_constraints)
+            .chain(&cfg.constraints)
+            .cloned(),
+    );
+    for a in &modified.assumes {
+        free_idents(&a.expr, &mut live);
+    }
+    loop {
+        let old = live.len();
+        for def in &modified.defs {
+            if live.contains(&def.name) {
+                free_idents(&def.body, &mut live);
+            }
+        }
+        if old == live.len() {
+            break;
+        }
+    }
+    modified.defs.retain(|d| live.contains(&d.name));
+    Some(modified)
+}
+
+fn fold(
+    e: &Expr,
+    flags: &HashMap<String, CfgVal>,
+    globals: &HashMap<String, usize>,
+) -> Option<Expr> {
+    use ExprKind::*;
+    // Refuse shadowing, unknown calls and unsupported syntax before folding,
+    // even in a branch the selected configuration cannot evaluate.
+    let bound =
+        |b: &QuantBound| b.pats.iter().flat_map(|p| p.names()).any(|n| globals.contains_key(n));
+    if let Apply { callee, args } = &e.kind {
+        let Ident(n) = &callee.kind else { return None };
+        if globals.get(n) != Some(&args.len()) {
+            return None;
+        }
+        let args = args.iter().map(|a| fold(a, flags, globals)).collect::<Option<_>>()?;
+        return Some(Expr::new(Apply { callee: callee.clone(), args }, e.span));
+    }
+    if match &e.kind {
+        Ident(n) => globals.get(n).is_some_and(|arity| *arity != 0),
+        RecordLit(fields) | RecordSet(fields) => {
+            let mut names = HashSet::new();
+            fields.iter().any(|(name, _)| !names.insert(name))
+        }
+        Let { defs, .. } => {
+            defs.iter().any(|d| globals.contains_key(&d.name) || !d.params.is_empty())
+        }
+        Quant { bounds, .. } | FuncLit { bounds, .. } | SetMap { bounds, .. } => {
+            bounds.iter().any(bound)
+        }
+        SetFilter { bound: b, .. } => bound(b),
+        Choose { pat, .. } => pat.names().iter().any(|n| globals.contains_key(*n)),
+        Unsupported(_)
+        | ModuleRef { .. }
+        | Lambda { .. }
+        | UnboundedQuant { .. }
+        | TemporalQuant { .. }
+        | Infix(InfixOp::Other(_), ..) => true,
+        _ => false,
+    } {
+        return None;
+    }
+    let mut valid = true;
+    let e = map_expr_children_mut(e, &mut |x| {
+        fold(x, flags, globals).unwrap_or_else(|| {
+            valid = false;
+            x.clone()
+        })
+    });
+    if !valid {
+        return None;
+    }
+    let constant = |x: &Expr| match &x.kind {
+        Ident(n) => flags.get(n).cloned(),
+        Str(s) => Some(CfgVal::Str(s.clone())),
+        Bool(b) => Some(CfgVal::Bool(*b)),
+        _ => None,
+    };
+    let b = |x: &Expr| match constant(x) {
+        Some(CfgVal::Bool(v)) => Some(v),
+        _ => None,
+    };
+    let boolean = |v| Expr::new(Bool(v), e.span);
+    Some(match &e.kind {
+        Prefix(PrefixOp::Not, x) if b(x).is_some() => boolean(b(x) == Some(false)),
+        Infix(op @ (InfixOp::Eq | InfixOp::Neq), a, c)
+            if matches!(
+                (constant(a), constant(c)),
+                (Some(CfgVal::Str(_)), Some(CfgVal::Str(_)))
+                    | (Some(CfgVal::Bool(_)), Some(CfgVal::Bool(_)))
+            ) =>
+        {
+            boolean((constant(a) == constant(c)) == matches!(op, InfixOp::Eq))
+        }
+        Infix(InfixOp::And, a, c) if b(a).is_some() => {
+            if b(a) == Some(true) {
+                *c.clone()
+            } else {
+                boolean(false)
+            }
+        }
+        Infix(InfixOp::Or, a, c) if b(a).is_some() => {
+            if b(a) == Some(false) {
+                *c.clone()
+            } else {
+                boolean(true)
+            }
+        }
+        Infix(InfixOp::Implies, a, c) if b(a).is_some() => {
+            if b(a) == Some(true) {
+                *c.clone()
+            } else {
+                boolean(true)
+            }
+        }
+        If { cond, then_br, else_br } if b(cond).is_some() => {
+            if b(cond) == Some(true) {
+                *then_br.clone()
+            } else {
+                *else_br.clone()
+            }
+        }
+        Case { arms, other } => {
+            let keep =
+                arms.iter().filter(|(g, _)| b(g) != Some(false)).cloned().collect::<Vec<_>>();
+            if keep.is_empty() {
+                if let Some(other) = other { *other.clone() } else { e }
+            } else {
+                Expr::new(Case { arms: keep, other: other.clone() }, e.span)
+            }
+        }
+        ConjList(xs) | DisjList(xs) => {
+            let all = matches!(e.kind, ConjList(_));
+            let mut keep = Vec::new();
+            for x in xs {
+                if b(x) == Some(all) {
+                    continue;
+                }
+                keep.push(x.clone());
+                if b(x) == Some(!all) {
+                    break;
+                }
+            }
+            match keep.len() {
+                0 => boolean(all),
+                1 => keep.pop().unwrap(),
+                _ => Expr::new(if all { ConjList(keep) } else { DisjList(keep) }, e.span),
+            }
+        }
+        _ => e,
+    })
 }

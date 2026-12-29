@@ -1502,7 +1502,7 @@ fn map_expr_children<F: Fn(&Expr) -> Expr>(expr: &Expr, f: &F) -> Expr {
     map_expr_children_mut(expr, &mut |c| f(c))
 }
 
-fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mut F) -> Expr {
+pub(super) fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mut F) -> Expr {
     let sp = expr.span;
     let kind = match &expr.kind {
         ExprKind::Ident(_)

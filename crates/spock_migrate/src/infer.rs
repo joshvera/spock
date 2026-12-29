@@ -814,6 +814,22 @@ pub(super) fn infer_with_string_enums(
     cfg: &TlcConfig,
     string_enums: bool,
 ) -> TypeEnv {
+    infer_layout(module, cfg, string_enums, false)
+}
+
+// After specializing configured branches, the dead code that revealed a
+// shared domain may be gone. Give model values one carrier, preserving the
+// explicitly configured subsets and leaving sentinels to Option lowering.
+pub(super) fn infer_specialized(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
+    infer_layout(module, cfg, false, true)
+}
+
+fn infer_layout(
+    module: &TlaModule,
+    cfg: &TlcConfig,
+    string_enums: bool,
+    shared_atoms: bool,
+) -> TypeEnv {
     let mut env = TypeEnv::default();
     let mut solver = Solver::new(string_enums);
 
@@ -955,11 +971,11 @@ pub(super) fn infer_with_string_enums(
 
     // 3a. Group bare `.cfg` model-value constants (`A = A`, `yes = yes`, `Other = other`)
     //     that appear in set literals or atom unions into proper `AtomType`s!
-    collect_bare_model_value_atoms(module, cfg, &mut env);
+    collect_bare_model_value_atoms(module, cfg, &mut env, shared_atoms);
 
     // 3b. Merge disjoint atom sets that are unioned in the spec (e.g., `Cannibals \cup Missionaries`
     //     -> unified `type Person;` + `const CANNIBALS: Set<Person>`, `const MISSIONARIES: Set<Person>`).
-    merge_unioned_atom_types(module, cfg, &mut env);
+    merge_unioned_atom_types(module, cfg, &mut env, shared_atoms);
 
     // 3b2. Collect string literals unioned into an AtomType set (e.g. PlusCal single-process
     //      `{"ClientRequest"}` in `ProcSet == SlushQueryProcess \cup SlushLoopProcess \cup {"ClientRequest"}`).
@@ -5381,7 +5397,12 @@ pub fn resolve_subexpr_ref<'a>(
 /// Group bare `.cfg` model-value constants (e.g. `A = A, B = B, C = C` in `MCMajority`,
 /// `yes = yes, no = no, commit = commit, ...` in `ACP_*`, or `Other = other` in `NODE \cup {Other}`
 /// in `MCGermanCMPWithMutex`) into typed Spock `AtomType`s.
-fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut TypeEnv) {
+fn collect_bare_model_value_atoms(
+    module: &TlaModule,
+    cfg: &TlcConfig,
+    env: &mut TypeEnv,
+    shared_atoms: bool,
+) {
     // 0. If a `.cfg` constant is `Leader = Leader` (or `Leader = L`) and its model value is ALREADY
     //    a member of an existing `AtomType` (e.g. `Procs <- MCProcs` where `MCProcs == {Leader, P1, P2, P3}`),
     //    always declare a spec-visible `const LEADER: Procs = leader_atom;` (since Spock specs cannot
@@ -5842,6 +5863,10 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
         }
     }
 
+    if shared_atoms {
+        mv_sets
+            .push(bare_mvs.keys().filter(|k| !env.sentinels.contains_key(*k)).cloned().collect());
+    }
     // 2. Union-find overlapping bare-MV sets (excluding already attached MVs).
     let mut groups: Vec<BTreeSet<String>> = Vec::new();
     for s in mv_sets {
@@ -5938,11 +5963,22 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
     }
 }
 
-fn merge_unioned_atom_types(module: &TlaModule, cfg: &TlcConfig, env: &mut TypeEnv) {
+fn merge_unioned_atom_types(
+    module: &TlaModule,
+    cfg: &TlcConfig,
+    env: &mut TypeEnv,
+    shared_atoms: bool,
+) {
     if env.atom_types.len() < 2 {
         return;
     }
     let mut pairs: Vec<(String, String)> = Vec::new();
+    if shared_atoms {
+        let mut names = env.atom_types.keys();
+        if let Some(first) = names.next() {
+            pairs.extend(names.map(|name| (first.clone(), name.clone())));
+        }
+    }
     // A model value has a single identity across all configured sets.
     // atom_members keeps only its last owner, so discover overlaps directly
     // from the complete domains, including equal sets with different names.

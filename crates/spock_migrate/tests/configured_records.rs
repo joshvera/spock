@@ -51,3 +51,73 @@ fn an_undeclared_name_in_the_inactive_layout_still_fails_import() {
     let result = migrate_str(&source, Some(cfg), &MigrateOptions::default());
     assert!(result.is_err() || !result.unwrap().typecheck_errors.is_empty());
 }
+
+const HELPERS: &str = r#"---- MODULE Configured ----
+CONSTANT Mode, Enabled
+VARIABLE item
+Extended == Mode = "extended"
+Plan(i) == [n |-> i]
+Idle == IF Extended THEN [on |-> FALSE, plan |-> Plan(1)] ELSE [on |-> FALSE]
+Init == item = Idle
+Step == item' = [item EXCEPT !.on = TRUE]
+Advance == item' = [item EXCEPT !.plan = Plan(2)]
+Next == IF Extended THEN Advance ELSE (Enabled /\ Step)
+Spec == Init /\ [][Next]_item
+Bad == ~item.on
+===="#;
+const CFG: &str = "CONSTANTS Mode = \"basic\" Enabled = TRUE\nSPECIFICATION Spec\nINVARIANT Bad\n";
+
+#[test]
+fn helpers_for_alternative_record_layouts_are_specialized_together() {
+    for optimize in [true, false] {
+        let result =
+            migrate_str(HELPERS, Some(CFG), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(
+            result.typecheck_errors.is_empty(),
+            "{:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let run = |src: &str| {
+            let p = spock_types::load("model.spock", src, None).unwrap();
+            check(&p, &Options { workers: 1, ..Options::exact() })
+        };
+        let r = run(&result.code);
+        assert!(matches!(r.outcome,Outcome::InvariantViolated{trace,..} if trace.len()==2));
+        let changed = result.code.replace("const MODE = \"basic\"", "const MODE = \"extended\"");
+        assert!(
+            matches!(run(&changed).outcome, Outcome::AssumptionViolated { .. }),
+            "{}",
+            result.code
+        );
+    }
+}
+
+#[test]
+fn helpers_with_unknown_names_still_fail_in_the_inactive_branch() {
+    for src in [
+        HELPERS.replace("plan |-> Plan(1)", "plan |-> Missing(1)"),
+        HELPERS.replace("Plan(1)", "Plan(1,2)"),
+    ] {
+        let result = migrate_str(&src, Some(CFG), &MigrateOptions::default());
+        assert!(result.is_err() || !result.unwrap().typecheck_errors.is_empty());
+    }
+}
+
+#[test]
+fn shared_atom_carrier_never_permutes_fixed_sentinels() {
+    let src=HELPERS.replace("CONSTANT Mode, Enabled","EXTENDS TLC\nCONSTANT Mode, Enabled, Worker, Node, Nobody\nSym == Permutations(Worker)").replace("Bad == ~item.on",r#"Preserved == Nobody \notin Worker /\ Nobody \notin Node /\ Worker \cap Node = {}
+Bad == ~item.on"#);
+    let cfg=CFG.replace("INVARIANT Bad","CONSTANTS Worker = {w1, w2} Node = {n1} Nobody = Nobody\nSYMMETRY Sym\nINVARIANTS Preserved Bad");
+    let result = migrate_str(&src, Some(&cfg), &MigrateOptions::default()).unwrap();
+    assert!(result.typecheck_errors.is_empty(), "{:?}\n{}", result.typecheck_errors, result.code);
+    assert!(result.diagnostics.iter().any(|d| d.message.contains("SYMMETRY Sym disabled")));
+    assert!(!result.code.contains("symmetry ="));
+    let p = spock_types::load("model.spock", &result.code, None).unwrap();
+    let r = check(&p, &Options { workers: 1, ..Options::exact() });
+    assert!(
+        matches!(r.outcome,Outcome::InvariantViolated{name,trace,..} if name.ends_with("bad") && trace.len()==2)
+    );
+}

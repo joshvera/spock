@@ -167,6 +167,16 @@ pub fn emit_spock(
     env: &TypeEnv,
     opts: &EmitOptions,
 ) -> EmitOutput {
+    emit_layout(module, cfg, env, opts, true)
+}
+
+fn emit_layout(
+    module: &TlaModule,
+    cfg: &TlcConfig,
+    env: &TypeEnv,
+    opts: &EmitOptions,
+    allow_specialization: bool,
+) -> EmitOutput {
     let defs: HashMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
     let var_set: HashSet<&str> = module.variables.iter().map(String::as_str).collect();
     let spec = unpack_spec(module, cfg);
@@ -297,7 +307,7 @@ pub fn emit_spock(
         && em.unsupported_errors.is_empty()
         && let Some(sequences) = env.integer_sequence_layout()
     {
-        let retry = emit_spock(module, cfg, &sequences, opts);
+        let retry = emit_layout(module, cfg, &sequences, opts, false);
         if retry.typecheck_errors.is_empty() {
             return retry;
         }
@@ -308,10 +318,32 @@ pub fn emit_spock(
     if !typecheck_errors.is_empty() && em.unsupported_errors.is_empty() && !env.enums.is_empty() {
         let plain = crate::infer::infer_with_string_enums(module, cfg, false);
         if plain.enums.is_empty() {
-            let retry = emit_spock(module, cfg, &plain, opts);
+            let retry = emit_layout(module, cfg, &plain, opts, false);
             if retry.typecheck_errors.is_empty() {
                 return retry;
             }
+        }
+    }
+    // Keep the original diagnostics unless the configured slice checks
+    // without any warnings. Unsupported syntax is never a layout failure.
+    if allow_specialization
+        && !typecheck_errors.is_empty()
+        && em.unsupported_errors.is_empty()
+        && let Some(slice) = crate::configured_records::slice(module, cfg)
+    {
+        // Explore the full state space. A type-wide permutation on a
+        // shared carrier would also permute fixed sentinels.
+        let full = TlcConfig { symmetry: None, ..cfg.clone() };
+        let env = crate::infer::infer_specialized(&slice, &full);
+        let mut retry = emit_layout(&slice, &full, &env, opts, false);
+        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+            if let Some(sym) = &cfg.symmetry {
+                retry.diagnostics.push(Diagnostic {
+                    message: format!("SYMMETRY {sym} disabled: shared model-value type includes fixed atoms, exploring unreduced states"),
+                    span: None,
+                });
+            }
+            return retry;
         }
     }
     typecheck_errors.extend(em.unsupported_errors);
