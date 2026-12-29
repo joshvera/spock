@@ -5977,6 +5977,31 @@ impl<'a> Emitter<'a> {
         false
     }
 
+    // A field may be present unconditionally in one record shape, while
+    // another shape also permits a sentinel. Both projections need one
+    // representation, independent of constructor order.
+    fn shared_optional_field(&self, sum: &str, field: &str) -> Option<Ty> {
+        let mut plain = None;
+        let mut opt = None;
+        for (_, variant) in &self.env.sums.get(sum)?.variants {
+            let Ty::Struct(record) = variant else { return None };
+            let Some((_, ty)) =
+                self.env.structs.get(record)?.fields.iter().find(|(name, _)| name == field)
+            else {
+                continue;
+            };
+            let (base, slot) = match ty {
+                Ty::Option(inner) => (inner.as_ref(), &mut opt),
+                other => (other, &mut plain),
+            };
+            if slot.replace(base).is_some_and(|old| old != base) {
+                return None;
+            }
+        }
+        let inner = opt?;
+        (plain? == inner).then(|| Ty::Option(Box::new(inner.clone())))
+    }
+
     fn is_option_field(&self, base: &Expr, field: &str, scope: &Scope) -> bool {
         if let ExprKind::Ident(n) = &base.kind
             && let Some(Ty::Struct(sn)) = scope.local_tys.get(n)
@@ -7069,6 +7094,7 @@ impl<'a> Emitter<'a> {
                             matches!(vt, Ty::TaggedEnum(tn) if self.env.tagged_enums.get(tn).is_some_and(|te| field == &te.tag_field))
                         });
                         let mut arms = Vec::new();
+                        let optional = self.shared_optional_field(sn, field);
                         let mut first_field_ty: Option<Ty> = None;
                         for (ctor, vt) in &matching {
                             let fq = self.env.format_ctor(sn, ctor);
@@ -7137,6 +7163,11 @@ impl<'a> Emitter<'a> {
                                             "{fq} {{ val }} => (match val.{sp_f} {{ {} }})",
                                             inner_arms.join(", ")
                                         ));
+                                    } else if let Some(ty) = &optional
+                                        && !matches!(ft, Some(Ty::Option(_)))
+                                    {
+                                        first_field_ty.get_or_insert_with(|| ty.clone());
+                                        arms.push(format!("{fq} {{ val }} => Some(val.{sp_f})"));
                                     } else {
                                         if let Some(t) = ft {
                                             first_field_ty.get_or_insert_with(|| t.clone());
@@ -8530,6 +8561,8 @@ impl<'a> Emitter<'a> {
             let mut operand = |e: &Expr| {
                 if let Some(Ty::Set(el)) = &set_exp
                     && (matches!(e.kind, ExprKind::SetLit(_) | ExprKind::SetMap { .. })
+                        || (matches!(el.as_ref(), Ty::Option(_))
+                            && matches!(e.kind, ExprKind::SetFilter { .. }))
                         || matches!(el.as_ref(), Ty::Sum(_) | Ty::Seq(_)))
                 {
                     self.emit_expr(e, scope, set_exp.as_ref())
@@ -11434,6 +11467,9 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     Some(Ty::Sum(sn)) => {
+                        if let Some(ty) = self.shared_optional_field(&sn, field) {
+                            return Some(ty);
+                        }
                         if let Some(sd) = self.env.sums.get(&sn) {
                             let has_te_tag = sd.variants.iter().any(|(_, vt)| {
                                 matches!(vt, Ty::TaggedEnum(tn) if self.env.tagged_enums.get(tn).is_some_and(|te| field == &te.tag_field))
