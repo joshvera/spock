@@ -1,0 +1,45 @@
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, migrate_str};
+
+fn run(value: &str, next: &str, inv: &str, error: bool) {
+    let source = format!(
+        r"---- MODULE Typed ----
+EXTENDS Integers
+CONSTANTS First, Other, k, A_2
+VARIABLE n, x
+Init == n = 0 /\ x = {value}
+Next == n < 9 /\ n' = n + 1 /\ x' = {next}
+Inv == n < 7 \/ ({inv})
+===="
+    );
+    let config = "CONSTANTS First = A_1 Other = B_1 k = k A_2 = A_2\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv";
+    for optimize in [true, false] {
+        let model =
+            migrate_str(&source, Some(config), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(model.typecheck_errors.is_empty(), "{:?}\n{}", model.typecheck_errors, model.code);
+        let program = spock_types::load("typed.spock", &model.code, None).unwrap();
+        let result = check(&program, &Options::exact());
+        match result.outcome {
+            Outcome::Error { trace, .. } if error => assert_eq!(trace.len(), 8),
+            Outcome::Ok if !error => assert_eq!(result.distinct, 10),
+            other => panic!("{other:?}\n{}", model.code),
+        }
+    }
+}
+
+#[test]
+fn compare_dynamic_types_when_demanded() {
+    run("First", "IF n = 5 THEN Other ELSE x", "x # First", true);
+    run("First", "IF x = First THEN A_2 ELSE First", "x = Other", true);
+    run("First", "x", "x # A_2", false);
+    run("k", "x", "x # First", false);
+    run("First", "x", "TRUE \\/ x = Other", false);
+}
+
+#[test]
+fn unsorted_literal_membership_stops_on_the_first_hit() {
+    run("Other", "x", r"x \notin {First, k}", true);
+    run("Other", "x", r"x \in {Other, First}", false);
+    run("Other", "x", r"x \in {First, Other}", true);
+}

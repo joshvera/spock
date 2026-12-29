@@ -2,6 +2,7 @@
 
 mod enabled;
 mod guard_order;
+mod model_types;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -53,6 +54,7 @@ enum SetTest {
 }
 
 struct Emitter<'a> {
+    model_types: model_types::ModelTypes,
     module: &'a TlaModule,
     cfg: &'a TlcConfig,
     env: &'a TypeEnv,
@@ -278,6 +280,7 @@ fn emit_layout(
     }
 
     let mut em = Emitter {
+        model_types: model_types::ModelTypes::default(),
         module,
         cfg,
         env,
@@ -387,6 +390,7 @@ impl<'a> Emitter<'a> {
         // 2. Constants (`const N: Int;`), skipping unreferenced bare model-value constants
         // like `Other = other` in GermanControl.cfg.
         let used_consts = self.collect_referenced_consts();
+        self.model_types = model_types::ModelTypes::collect(self, &used_consts);
         for ci in self.env.consts.values() {
             if self.is_unused_bare_mv_const(ci, &used_consts) {
                 continue;
@@ -8276,6 +8280,9 @@ impl<'a> Emitter<'a> {
         scope: &Scope,
         expected: Option<&Ty>,
     ) -> String {
+        if let Some(comparison) = self.model_comparison(op, lhs, rhs, scope) {
+            return comparison;
+        }
         // Seq(S) = Seq(T) iff S = T. A differing element gives a
         // singleton sequence witness. Compare the domains themselves so
         // that errors in either operand are still demanded.
