@@ -1314,8 +1314,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
         let args = params.iter().copied().map(Bind::Reg).collect();
         self.actions.push(Frame { action: id, args, names: true });
-        let body = self.body(id);
-        self.step(&body, &mut scope, Yield::Emit)?;
+        self.action_body(id, &mut scope, Yield::Emit)?;
         self.actions.pop();
         self.emit(Inst::Ret);
         self.end_cur_memo(memo)?;
@@ -1522,7 +1521,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             // Pre-commit `enabled()` slicing: under `Yield::Flag` (enabledness / fairness /
             // guard coverage), once we reach a step proved total (cannot stop) and error-free,
             // it is guaranteed to yield a successor without executing its post-commit body.
+            // Arm coverage still needs to observe decisions in that suffix.
             if let Yield::Flag { reg, mark, done, test: None } = y
+                && self.arms.is_none()
                 && self.p.step_is_total(s)
                 && !self.hoist.step_can_fail(s)
             {
@@ -1600,7 +1601,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 })
             }
             Step::OneOf { local, domain, then } => {
-                if !self.splits
+                if self.arms.is_none()
+                    && !self.splits
                     && let Domain::Set(set_expr) = domain
                     && let ExprKind::Builtin(Builtin::Subsets, sub_args) = &set_expr.kind
                     && let Some(compiled) = self.try_bounded_subsets_step(
@@ -1793,14 +1795,16 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(Some(()))
     }
 
-    /// The body of action `id`, with what can leave its loops moved out of them.
-    fn body(&mut self, id: ActionId) -> Rc<Step> {
-        if let Some(body) = self.bodies.0.get(&id) {
-            return body.clone();
+    /// Keep the original body for arm coverage. Hoisting a decision out of an
+    /// empty loop would count a hit for a branch that never ran.
+    fn action_body(&mut self, id: ActionId, scope: &mut Scope, y: Yield) -> R<()> {
+        let original = &self.p.actions[id.index()].body;
+        if self.arms.is_some() {
+            return self.step(original, scope, y);
         }
-        let body = Rc::new(self.hoist.step(&self.p.actions[id.index()].body));
-        self.bodies.0.insert(id, body.clone());
-        body
+        let body =
+            self.bodies.0.entry(id).or_insert_with(|| Rc::new(self.hoist.step(original))).clone();
+        self.step(&body, scope, y)
     }
 
     /// The loop that `e`, of depth `depth`, is computed once in each time it starts, if it is
@@ -1899,8 +1903,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             // state. Projections refer to registers, independent of local IDs.
             inner.projections.clone_from(&scope.projections);
             self.actions.push(frame);
-            let body = self.body(action);
-            self.step(&body, &mut inner, y)?;
+            self.action_body(action, &mut inner, y)?;
             self.actions.pop();
             return Ok(());
         }
@@ -1913,8 +1916,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::Ret);
         self.place(over);
         self.actions.push(frame);
-        let body = self.body(action);
-        self.step(&body, &mut inner, Yield::Cont { reg, at: rest })?;
+        self.action_body(action, &mut inner, Yield::Cont { reg, at: rest })?;
         self.actions.pop();
         Ok(())
     }
@@ -4519,8 +4521,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let done = self.label();
         self.emit(Inst::StackMark { dst: mark });
         self.actions.push(Frame { action, args: Vec::new(), names: false });
-        let body = self.body(action);
-        self.step(&body, &mut inner, Yield::Flag { reg, mark, done, test: None })?;
+        self.action_body(action, &mut inner, Yield::Flag { reg, mark, done, test: None })?;
         self.actions.pop();
         self.place(done);
         Ok(reg)
