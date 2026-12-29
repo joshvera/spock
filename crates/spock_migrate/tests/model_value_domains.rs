@@ -108,3 +108,51 @@ TypeOK == value \in (1..2) \cup {None}
     assert_eq!(r.distinct, 3);
     assert!(r.unchecked.is_empty());
 }
+
+#[test]
+fn singleton_processes_at_both_ends_of_a_union_keep_their_identity() {
+    let source = r"---- MODULE ProcessUnion ----
+EXTENDS FiniteSets
+CONSTANTS Main, Workers, Extras, Scheduler, Nobody
+VARIABLES owner, running, who
+Joiners == {Main} \cup Extras
+Processes == {Main} \cup Workers \cup Extras \cup {Scheduler}
+ASSUME Cardinality(Workers \cup Joiners \cup {Scheduler, Nobody}) = 5
+Init == /\ owner = Nobody
+        /\ who = [p \in Workers |-> Nobody]
+        /\ running = [p \in Processes |-> p = Main]
+Next == /\ owner' \in Processes
+        /\ who' = [p \in Workers |-> Main]
+        /\ UNCHANGED running
+Good == /\ Cardinality(Processes) = 4 /\ Nobody \notin Processes
+        /\ Cardinality(Workers) = 1 /\ Cardinality(Extras) = 1
+        /\ ~running[Scheduler] /\ running[Main]
+        /\ Scheduler \notin Joiners /\ Main \notin Workers
+        /\ (\A p \in Workers: who[p] \in {Nobody, Main})
+Bad == owner # Scheduler
+====";
+    for optimize in [true, false] {
+        for invariant in ["Good", "Bad"] {
+            let cfg = format!(
+                "CONSTANTS Main = Main Workers = {{w1}} Extras = {{e1}} Scheduler = Scheduler Nobody = Nobody\n\
+                 INIT Init\nNEXT Next\nINVARIANT {invariant}\n"
+            );
+            let m =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+            let p = spock_types::load("union.spock", &m.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            if invariant == "Good" {
+                assert_eq!(r.outcome, Outcome::Ok);
+                assert_eq!(r.distinct, 5);
+            } else {
+                assert!(
+                    matches!(r.outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 2)
+                );
+            }
+        }
+    }
+}

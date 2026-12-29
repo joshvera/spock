@@ -6135,12 +6135,41 @@ fn find_atom_unions(expr: &Expr, env: &TypeEnv, out: &mut Vec<(String, String)>)
             // Handle n-way chained unions `A \cup B \cup C`!
             let parts = flatten_cup(expr);
             let mut atom_names: Vec<String> = Vec::new();
+            // A singleton may be the only reference to a configured
+            // process in a chain such as {Main} \cup Workers \cup {Scheduler}.
+            // Group by the owning atom domain, keeping the original sets as
+            // explicit constants when several domains share storage.
+            let mut include = |name: &str, member: bool| {
+                let owner = if !member && env.atom_types.contains_key(name) {
+                    name
+                } else {
+                    let Some(info) = env.consts.get(name) else { return };
+                    let ty = match (&info.ty, member) {
+                        (Ty::Atom(t), true) => t,
+                        (Ty::Set(elem), false) if let Ty::Atom(t) = elem.as_ref() => t,
+                        _ => return,
+                    };
+                    let Some((key, _)) = env.atom_types.iter().find(|(_, v)| &v.spock_name == ty)
+                    else {
+                        return;
+                    };
+                    key
+                };
+                if !atom_names.iter().any(|s| s == owner) {
+                    atom_names.push(owner.to_owned());
+                }
+            };
             for p in &parts {
-                if let ExprKind::Ident(n) = &p.kind
-                    && env.atom_types.contains_key(n)
-                    && !atom_names.contains(n)
-                {
-                    atom_names.push(n.clone());
+                match &p.kind {
+                    ExprKind::Ident(n) => include(n, false),
+                    ExprKind::SetLit(items) => {
+                        for item in items {
+                            if let ExprKind::Ident(n) = &item.kind {
+                                include(n, true);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             for w in atom_names.windows(2) {
