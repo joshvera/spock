@@ -2,7 +2,7 @@
 
 The [sTLA+ industry table](https://github.com/vjeux/stlaplus/blob/a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6/BENCHMARKS.md) reports 1,336 results across 60 projects. The [methodology](https://github.com/vjeux/stlaplus/releases/tag/v1.0.0) describes selection and exclusions. At this revision neither source specifies the exact configuration list or all source revisions. This is a pinned reconstruction. A candidate is a module paired with a configuration, including fault injections, intentional errors, timeouts and inputs that may not work in sTLA+. Do not divide a Spock result by 1,336.
 
-See the [initial coverage and timing results](RESULTS.md) for the verified cases and remaining gaps.
+See the [current coverage and performance results](ROUND2.md) for verified cases, remaining gaps and timing methodology. The [first pass](RESULTS.md) is preserved for comparison.
 
 ## Run from the Spock root
 
