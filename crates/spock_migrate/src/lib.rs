@@ -29,6 +29,7 @@ pub fn migrate_str(
     opts: &MigrateOptions,
 ) -> Result<MigrateResult, String> {
     let mut module = parse::parse_tla(tla_src)?;
+    parse::inline_higher_order_ops(&mut module);
     let cfg = match cfg_src {
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),

@@ -134,7 +134,13 @@ fn check_arithmetic_imports(module: Node<'_>, src: &str) -> Result<(), String> {
             // Match by kind so that spellings like <= and \leq agree.
             "infix_op_symbol" | "prefix_op_symbol" => {
                 if let Some(op) = node.named_child(0) {
-                    declared.insert(op.kind());
+                    if node.parent().is_some_and(|parent| {
+                        matches!(parent.kind(), "operator_declaration" | "operator_definition")
+                    }) {
+                        declared.insert(op.kind());
+                    } else if ARITHMETIC.contains(&op.kind()) {
+                        used.entry(op.kind()).or_insert(op);
+                    }
                 }
             }
             "bound_infix_op" | "bound_prefix_op" => {
@@ -1894,6 +1900,49 @@ impl Lowering<'_> {
         }
     }
 
+    fn infix(&self, sym: &str, lhs: Expr, rhs: Expr, sp: Span) -> Expr {
+        if let Some(name) = self.symbols.get(sym) {
+            return Lowering::call(name, vec![lhs, rhs], sp);
+        }
+        let op = match sym {
+            "land" => InfixOp::And,
+            "lor" => InfixOp::Or,
+            "implies" => InfixOp::Implies,
+            "iff" | "equiv" => InfixOp::Iff,
+            "eq" => InfixOp::Eq,
+            "neq" => InfixOp::Neq,
+            "lt" => InfixOp::Lt,
+            "leq" => InfixOp::Le,
+            "gt" => InfixOp::Gt,
+            "geq" => InfixOp::Ge,
+            "in" => InfixOp::In,
+            "notin" => InfixOp::NotIn,
+            "subseteq" => InfixOp::SubsetEq,
+            "cup" => InfixOp::Cup,
+            "cap" => InfixOp::Cap,
+            "setminus" => InfixOp::SetMinus,
+            "dots_2" => InfixOp::Range,
+            "plus" => InfixOp::Add,
+            "minus" => InfixOp::Sub,
+            "mul" => InfixOp::Mul,
+            "div" => InfixOp::Div,
+            "mod" => InfixOp::Mod,
+            "pow" => InfixOp::Pow,
+            "circ" => InfixOp::Concat,
+            "times" => InfixOp::CartProd,
+            "leads_to" => InfixOp::LeadsTo,
+            "plus_arrow" => InfixOp::Guarantees,
+            "map_to" => InfixOp::MapTo,
+            "compose" => InfixOp::FuncOverride,
+            "cdot" => InfixOp::Compose,
+            _ => {
+                // A symbolic operator can also arrive from EXTENDS.
+                return Lowering::call(&format!("op_{sym}"), vec![lhs, rhs], sp);
+            }
+        };
+        Expr::new(ExprKind::Infix(op, Box::new(lhs), Box::new(rhs)), sp)
+    }
+
     fn call(name: &str, args: Vec<Expr>, span: Span) -> Expr {
         Expr::new(
             ExprKind::Apply {
@@ -2101,14 +2150,9 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
 }
 
 fn count_op_decl_params(node: Node<'_>) -> usize {
-    let mut count = 0;
-    let mut c = node.walk();
-    for ch in node.children_by_field_name("parameter", &mut c) {
-        if ch.is_named() {
-            count += 1;
-        }
-    }
-    count
+    // The grammar marks the underscores of Op(_, _) as parameters,
+    // but the same placeholders in _+_ have no field name.
+    node.named_children(&mut node.walk()).filter(|n| n.kind() == "placeholder").count()
 }
 
 fn lower_op_params(node: Node<'_>, src: &str) -> Vec<OpParam> {
@@ -2142,6 +2186,20 @@ fn lower_op_def(node: Node<'_>, src: &Lowering<'_>, is_local: bool) -> OpDef {
         })
         .unwrap_or_default();
     let params = lower_op_params(node, src);
+    // Symbolic formals belong to this body only. Resolve them before
+    // selecting built-in arithmetic or a module-level operator.
+    let mut local = None;
+    for ch in node.children_by_field_name("parameter", &mut node.walk()) {
+        if ch.kind() == "operator_declaration"
+            && let Some(name) = ch.child_by_field_name("name")
+            && name.kind().ends_with("_op_symbol")
+            && let Some(symbol) = name.named_child(0)
+        {
+            let scope = local.get_or_insert_with(|| src.clone());
+            scope.symbols.insert(symbol.kind(), text_of(name, src).to_owned());
+        }
+    }
+    let src = local.as_ref().unwrap_or(src);
     let body = node
         .child_by_field_name("definition")
         .map(|n| lower_expr(n, src))
@@ -2433,46 +2491,54 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
                 .child_by_field_name("rhs")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing rhs".into()), sp));
-            if let Some(name) = src.symbols.get(sym) {
-                return Lowering::call(name, vec![lhs, rhs], sp);
-            }
-            let op = match sym {
-                "land" => InfixOp::And,
-                "lor" => InfixOp::Or,
-                "implies" => InfixOp::Implies,
-                "iff" | "equiv" => InfixOp::Iff,
-                "eq" => InfixOp::Eq,
-                "neq" => InfixOp::Neq,
-                "lt" => InfixOp::Lt,
-                "leq" => InfixOp::Le,
-                "gt" => InfixOp::Gt,
-                "geq" => InfixOp::Ge,
-                "in" => InfixOp::In,
-                "notin" => InfixOp::NotIn,
-                "subseteq" => InfixOp::SubsetEq,
-                "cup" => InfixOp::Cup,
-                "cap" => InfixOp::Cap,
-                "setminus" => InfixOp::SetMinus,
-                "dots_2" => InfixOp::Range,
-                "plus" => InfixOp::Add,
-                "minus" => InfixOp::Sub,
-                "mul" => InfixOp::Mul,
-                "div" => InfixOp::Div,
-                "mod" => InfixOp::Mod,
-                "pow" => InfixOp::Pow,
-                "circ" => InfixOp::Concat,
-                "times" => InfixOp::CartProd,
-                "leads_to" => InfixOp::LeadsTo,
-                "plus_arrow" => InfixOp::Guarantees,
-                "map_to" => InfixOp::MapTo,
-                "compose" => InfixOp::FuncOverride,
-                "cdot" => InfixOp::Compose,
-                _ => {
-                    // A symbolic operator can also arrive from EXTENDS.
-                    return Lowering::call(&format!("op_{sym}"), vec![lhs, rhs], sp);
+            src.infix(sym, lhs, rhs, sp)
+        }
+
+        // TLA+ also permits binary symbols in prefix position, e.g. +(x, y).
+        "bound_nonfix_op" => {
+            if let Some(name) = node.child_by_field_name("symbol")
+                && let Some(symbol) = name.named_child(0)
+            {
+                let args: Vec<_> = expr_children(node).into_iter().filter(|&n| n != name).collect();
+                if name.kind() == "infix_op_symbol"
+                    && let [lhs, rhs] = args.as_slice()
+                {
+                    return src.infix(
+                        symbol.kind(),
+                        lower_expr(*lhs, src),
+                        lower_expr(*rhs, src),
+                        sp,
+                    );
                 }
+                if let Some(id) = src.symbols.get(symbol.kind()) {
+                    return Lowering::call(
+                        id,
+                        args.into_iter().map(|n| lower_expr(n, src)).collect(),
+                        sp,
+                    );
+                }
+            }
+            Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp)
+        }
+
+        // Higher-order operators may accept a symbol as an actual parameter.
+        // Wrap an infix operation in a lambda for the ordinary beta reducer.
+        "infix_op_symbol" => {
+            let Some(symbol) = node.named_child(0) else {
+                return Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp);
             };
-            Expr::new(ExprKind::Infix(op, Box::new(lhs), Box::new(rhs)), sp)
+            if let Some(name) = src.symbols.get(symbol.kind()) {
+                return Expr::new(ExprKind::Ident(name.clone()), sp);
+            }
+            let arg = |s: &str| Expr::new(ExprKind::Ident(s.to_owned()), sp);
+            let body = src.infix(symbol.kind(), arg("_lhs"), arg("_rhs"), sp);
+            Expr::new(
+                ExprKind::Lambda {
+                    params: vec!["_lhs".into(), "_rhs".into()],
+                    body: Box::new(body),
+                },
+                sp,
+            )
         }
 
         "bound_op" => {

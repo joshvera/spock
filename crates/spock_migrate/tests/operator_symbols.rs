@@ -37,3 +37,49 @@ Good == /\ x (-) 4 = 4
         assert_eq!(report.distinct, 1);
     }
 }
+
+#[test]
+fn passing_an_infix_operator_respects_the_formals_scope_and_arity() {
+    let source = r"---- MODULE HigherOrder ----
+EXTENDS Naturals
+VARIABLE x
+a ++ b == a * b
+Foo(a, _--_) == a -- 3
+Bar(a, Op(_,_)) == Op(a, 3)
+Init == x = 2
+Next == x' = x
+Good == /\ Foo(x, *) = 6
+        /\ Bar(x, +) = 5
+        /\ Foo(x, ++) = 6
+        /\ +(x, 3) = 5
+        /\ ++(x, 3) = 6
+Bad == Foo(x, *) = 5
+====";
+    for optimize in [false, true] {
+        for invariant in ["Good", "Bad"] {
+            let cfg = format!("INIT Init NEXT Next INVARIANT {invariant}");
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let m = migrate_str(source, Some(&cfg), &opts).unwrap();
+            assert!(m.diagnostics.is_empty(), "{:?}\n{}", m.diagnostics, m.code);
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let p = spock_types::load("symbols.spock", &m.code, None).unwrap();
+            let report = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(report.unchecked.is_empty());
+            if invariant == "Good" {
+                assert_eq!(report.outcome, Outcome::Ok);
+                assert_eq!((report.distinct, report.generated), (1, 2));
+            } else {
+                assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_symbol_in_argument_or_prefix_position_does_not_declare_it() {
+    for body in ["F(a, Op(_,_)) == Op(a, 1)\nX == F(7, +)", "X == +(1, 2)"] {
+        let source = format!("---- MODULE Symbols ----\n{body}\n====");
+        let err = spock_migrate::parse::parse_tla(&source).unwrap_err();
+        assert!(err.contains("undeclared operator '+'"), "{err}");
+    }
+}
