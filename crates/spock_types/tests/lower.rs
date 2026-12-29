@@ -1637,3 +1637,12 @@ fn compare(x: Bool) -> Bool {
     assert!(error("fn f() -> Bool { [][false] }", "").contains("expected `Int`"));
     assert!(error("fn f() -> Seq<Bool> { [].push(1) }", "").contains("expected `Bool`"));
 }
+
+#[test]
+fn a_tuple_len_is_its_component_count() {
+    ok("impl State { fn n(self, t: (Int, String, Bool)) -> Int { t.len() } }", "");
+    assert!(
+        error("impl State { fn n(self, t: Int) -> Int { t.len() } }", "")
+            .contains("has no method len")
+    );
+}

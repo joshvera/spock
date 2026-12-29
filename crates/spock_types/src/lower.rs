@@ -4505,6 +4505,18 @@ impl<'a> Lowerer<'a> {
             (Type::Set(_) | Type::Map(..) | Type::Seq(_), "len") => {
                 builtin(self, b, B::Len, &[], int, recv)
             }
+            // A TLA+ tuple is a sequence. `Len(<<a, b>>)` is its arity, not a
+            // method the engine has to run: the length is the component count.
+            (Type::Tuple(items), "len") => {
+                let n = i64::try_from(items.len()).unwrap_or(i64::MAX);
+                let value = self.mk(K::Int(n), int, span);
+                let local = b.fresh("_tup", recv.ty, span);
+                Ok(self.mk(
+                    K::Let { local, value: Box::new(recv), body: Box::new(value) },
+                    int,
+                    span,
+                ))
+            }
             (Type::String, "len") => builtin(self, b, B::Text(ir::TextOp::StrLen), &[], int, recv),
             (Type::Set(_) | Type::Map(..) | Type::Seq(_), "is_empty") => {
                 let len = builtin(self, b, B::Len, &[], int, recv)?;
