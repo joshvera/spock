@@ -8307,26 +8307,22 @@ impl<'a> Emitter<'a> {
                     .or_else(|| self.guess_expr_ty(lhs, scope).filter(|t| matches!(t, Ty::Set(_))))
                     .or_else(|| self.guess_expr_ty(rhs, scope).filter(|t| matches!(t, Ty::Set(_))))
             };
-            let is_sum_set = matches!(
-                set_exp.as_ref(),
-                Some(Ty::Set(el)) if matches!(el.as_ref(), Ty::Sum(_))
-            );
-            let l = if (matches!(lhs.kind, ExprKind::SetLit(_) | ExprKind::SetMap { .. })
-                || is_sum_set)
-                && set_exp.is_some()
-            {
-                self.emit_expr(lhs, scope, set_exp.as_ref())
-            } else {
-                self.emit_set_value(lhs, scope)
+            // A branch returning <<x, y>> must use the same sequence
+            // representation as the singleton <<x>> in the other operand.
+            let mut operand = |e: &Expr| {
+                if let Some(Ty::Set(el)) = &set_exp
+                    && (matches!(e.kind, ExprKind::SetLit(_) | ExprKind::SetMap { .. })
+                        || matches!(el.as_ref(), Ty::Sum(_))
+                        || (matches!(el.as_ref(), Ty::Seq(_))
+                            && matches!(e.kind, ExprKind::If { .. } | ExprKind::Case { .. })))
+                {
+                    self.emit_expr(e, scope, set_exp.as_ref())
+                } else {
+                    self.emit_set_value(e, scope)
+                }
             };
-            let r = if (matches!(rhs.kind, ExprKind::SetLit(_) | ExprKind::SetMap { .. })
-                || is_sum_set)
-                && set_exp.is_some()
-            {
-                self.emit_expr(rhs, scope, set_exp.as_ref())
-            } else {
-                self.emit_set_value(rhs, scope)
-            };
+            let l = operand(lhs);
+            let r = operand(rhs);
             let sym = match op {
                 InfixOp::Cup => "|",
                 InfixOp::Cap => "&",
