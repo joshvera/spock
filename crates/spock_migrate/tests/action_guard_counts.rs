@@ -7,6 +7,7 @@ fn guard(expr: &str, expected: Option<u64>) {
 EXTENDS Integers
 VARIABLE x
 P == x >= 0 \/ x <= 1
+Local(z) == LET b == 1 IN IF x < b THEN (z = 0 \/ z <= b) ELSE z = 0
 Witness(z) == \E i \in {{1,2}} : i >= z
 Init == x = 0
 Next == /\ {expr}
@@ -100,4 +101,10 @@ fn a_guarded_disjunct_demands_only_the_selected_witness_domain() {
     guard(r"(TRUE \/ (TRUE /\ (\E i \in {1,2}: i > 0)))", Some(7));
     guard(r"(TRUE \/ (FALSE /\ (\E i \in {1 \div 0}: i = 1)))", Some(3));
     guard(r"(TRUE \/ (TRUE /\ (\E i \in {1 \div 0}: i = 1)))", None);
+}
+
+#[test]
+fn named_guards_keep_local_bindings_in_each_selected_path() {
+    guard("Local(0)", Some(4));
+    guard("Local(0) = TRUE", Some(3));
 }

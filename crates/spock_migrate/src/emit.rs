@@ -4778,6 +4778,26 @@ impl<'a> Emitter<'a> {
                 let body = self.guard_body(expr, scope)?;
                 self.guard_conjuncts(&body, scope, depth - 1)
             }
+            // A named action guard can bind a local value before branching.
+            // Keep that value local to each path so a conditional still
+            // demands only the selected branch, and no binder is captured.
+            ExprKind::Let { defs, body }
+                if defs.iter().all(|d| d.params.is_empty() && !d.is_recursive) =>
+            {
+                let mut inner = scope.clone();
+                for d in defs {
+                    inner.locals.insert(d.name.clone(), to_snake(&d.name));
+                }
+                let paths = self.guard_paths(body, &inner, depth - 1)?;
+                let arms = paths
+                    .into_iter()
+                    .map(|path| {
+                        let kind = ExprKind::Let { defs: defs.clone(), body: Box::new(path) };
+                        Expr::new(kind, expr.span)
+                    })
+                    .collect();
+                Some(vec![Expr::new(ExprKind::DisjList(arms), expr.span)])
+            }
             ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, ..) => {
                 let mut parts = Vec::new();
                 let mut branches = false;
