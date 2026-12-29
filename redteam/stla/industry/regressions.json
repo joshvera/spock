@@ -7109,6 +7109,318 @@
       "status": "clean-match",
       "reference": 0,
       "extended": true
+    },
+    "e2a2311c7a44e07e0a60": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolBadRefusal.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "1d1a32f334f4ff3b9bad": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolCancel.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "b44d0934620a14e6926c": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolCancelWait.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "ff286ff64ffc61a1636c": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolCarry.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "71ee20270105bf6d7be0": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolCarryTrace.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "045450920c64f036a2cb": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolCleanup.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "9363255e6f2caaeaeced": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolCrash.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "3dc96a624fbe3f461d6f": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolCrashTrace.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "102733f80fd3f2b59720": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolDropTrace.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "7ea633acd0bd12ebf2ce": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolEarlyCancel.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "323cd007ffc424123804": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolEarlyStart.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "f80ff4dcbe0b01c05f36": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolEcho.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "4a71dd2e011cda6f9ba3": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolEmpty.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "294a4b873d86a1693046": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolEmptyTrace.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "fb58843f6273c027db1b": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolIgnoreSeed.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "4f5838b5ef44709f89ba": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolLateAccepted.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "0b30ada57b03dcbd9561": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolLateCrash.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "4dd9e67ef5dbaa0bb7c6": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolLateTrace.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "01d4add783f7eb40aafc": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolLive.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "9e59aba59254495158f2": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolLiveDetach.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "14de29b014895ffd2496": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolLiveReply.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "b2f6f4eb9da86141c4d8": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolLoseStart.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "ce2f90eeece2b8a3a6b2": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolLostFence.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "6d2b462fb4da77aaadfd": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolMissCleanup.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "25cc70489f472a8e8711": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolMixed.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "c38f02929f9d7e68f183": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolOrder.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "79b11381d316ec3cad9c": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolOrderTrace.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "7addee80ba5aed4299d4": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolOrdinary.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "b0ad50b8abb90e2af043": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolRecreate.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "2b701d2fbb13d5208a96": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolRecreatedTrace.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "7e302c86f2da3a752293": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolRedraw.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "03ad3b2400f015c16b2e": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolRefusal.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "d309c0893045d777423f": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolRestart.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "a002004b04aae127a8b7": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolReuseSeed.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "bb6341cbd7d750f41afc": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolSamePos.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "060b2841f359da88e152": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolSameTrace.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "65ec92071bd95f924f0c": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolSlotKey.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "37ac5120a3e67e2b5a62": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolTakeover.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "bc2cb2ef0a411924cd9e": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/ProtocolTakeoverTrace.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
     }
   }
 }
