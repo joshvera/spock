@@ -152,6 +152,18 @@ fn validate_cfg(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> 
     if let Some(post) = &cfg.postcondition {
         return Err(format!("unsupported TLC POSTCONDITION `{post}`"));
     }
+    // A private builtin and a root declaration share this spelling.
+    // A global replacement after flattening would also change the helper.
+    for def in &module.defs {
+        if let Some(name) = def.name.strip_prefix("Scoped-")
+            && cfg.constants.iter().any(|c| {
+                c.name == name
+                    || matches!(&c.kind,cfg::AssignKind::Override(target) if target == name)
+            })
+        {
+            return Err(format!("ambiguous configuration for scoped operator {name}"));
+        }
+    }
     let defined = |name: &str| module.defs.iter().any(|d| d.name == name && d.params.is_empty());
     let mut configured = false;
     let mut require = |kind: &str, name: &str| {

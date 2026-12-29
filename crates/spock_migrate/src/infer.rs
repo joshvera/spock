@@ -4284,6 +4284,15 @@ fn infer_expr(
                 .map(|a| infer_expr(a, locals, defs, op_sigs, var_set, env, solver))
                 .collect();
             if let ExprKind::Ident(fname) = &callee.kind {
+                let fname = env
+                    .cfg_overrides
+                    .get(fname)
+                    .filter(|target| {
+                        crate::parse::collection_owner(target).is_some()
+                            && !defs.contains_key(*target)
+                            && !env.cfg_overrides.contains_key(*target)
+                    })
+                    .unwrap_or(fname);
                 let builtin = !defs.contains_key(fname) && !env.cfg_overrides.contains_key(fname);
                 match fname.as_str() {
                     "Len" | "Cardinality" if builtin => {

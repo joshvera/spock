@@ -174,6 +174,10 @@ fn length_names_can_return_sequences() {
 fn imported_names_are_reserved_only_when_visible() {
     for (import, def, name) in [
         ("INSTANCE Sequences", "Tail(s) == s", "Tail"),
+        ("EXTENDS BagsExt", "BagAdd(b,e) == b", "BagAdd"),
+        ("EXTENDS BagsExt", "BagRemove(b,e) == b", "BagRemove"),
+        ("EXTENDS BagsExt", "F == BagIn(1,2)", "BagIn"),
+        ("EXTENDS Sequences", r"F == \A Tail \in {1,2} : Tail > 0", "Tail"),
         ("EXTENDS Bags", "BagIn(e,b) == FALSE", "BagIn"),
         ("EXTENDS SequencesExt", "ToSet(s) == {}", "ToSet"),
         ("EXTENDS SequencesExt", "Tail(s) == s", "Tail"),
@@ -185,4 +189,86 @@ fn imported_names_are_reserved_only_when_visible() {
         assert!(err.contains(name), "{err}");
     }
     assert_eq!(run(", TLC", "Tail(s) == <<99>>", "Tail(<<1,2>>) = <<99>>", CFG, true), Outcome::Ok);
+}
+
+#[test]
+fn type_ok_uses_recursive_operators_even_when_they_cannot_be_unfolded() {
+    for (op, module, base, init, next, predicate, valid) in [
+        (
+            "Seq",
+            "Sequences",
+            "{<<99>>}",
+            "= <<>>",
+            "IF x = <<>> THEN <<1>> ELSE x",
+            r"x \in Seq({1})",
+            false,
+        ),
+        ("Cardinality", "FiniteSets", "0", r"\in 1..2", "x", r"x \in 1..Cardinality({1,2})", false),
+        ("Cardinality", "FiniteSets", "5", "= 3", "x", r"x \in 1..Cardinality({1,2})", true),
+    ] {
+        for configured in [true, false] {
+            let (name, imports, extra) = if configured {
+                ("Custom", format!(", {module}"), format!("CONSTANT {op} <- Custom\n"))
+            } else {
+                (op, String::new(), String::new())
+            };
+            let src = format!(
+                r"---- MODULE M ----
+EXTENDS Integers{imports}
+VARIABLE x
+RECURSIVE {name}(_)
+{name}(S) == IF S = {{}} THEN {base} ELSE {name}({{}})
+Init == x {init}
+Next == x' = {next}
+TypeOK == {predicate}
+===="
+            );
+            let cfg =
+                format!("INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n{extra}");
+            for optimize in [true, false] {
+                let result = migrate_str(
+                    &src,
+                    Some(&cfg),
+                    &MigrateOptions { optimize, ..Default::default() },
+                )
+                .unwrap();
+                let p = spock_types::load("typeok.spock", &result.code, None).unwrap();
+                let report = check(
+                    &p,
+                    &Options { workers: 1, max_memory_bytes: Some(200000000), ..Options::exact() },
+                );
+                assert!(report.unchecked.is_empty());
+                assert!(
+                    matches!(
+                        (valid, report.outcome),
+                        (true, Outcome::Ok) | (false, Outcome::InvariantViolated { .. })
+                    ),
+                    "{op} optimize={optimize}\n{}",
+                    result.code
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_builtin_can_replace_head() {
+    let cfg = format!("{CFG}CONSTANT Head <- Tail\n");
+    for optimize in [true, false] {
+        assert_eq!(run(", Sequences", "", "Head(<<1,2>>) = <<2>>", &cfg, optimize), Outcome::Ok);
+    }
+}
+
+#[test]
+fn bags_ext_keeps_its_bags_instance_private() {
+    for optimize in [true, false] {
+        assert!(matches!(
+            run(", BagsExt", "BagIn(e,b) == FALSE", "BagIn(1,2)", CFG, optimize),
+            Outcome::InvariantViolated { .. }
+        ));
+        assert_eq!(
+            run(", Bags, BagsExt", "", "BagIn(1, BagAdd(SetToBag({2}),1))", CFG, optimize),
+            Outcome::Ok
+        );
+    }
 }

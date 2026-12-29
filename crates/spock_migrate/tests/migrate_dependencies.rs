@@ -249,3 +249,70 @@ fn conflicting_public_exports_cannot_silently_replace_the_builtin() {
     );
     files.rejects("ambiguous import of Tail");
 }
+
+#[test]
+fn instance_boundaries_keep_both_tail_bindings() {
+    for (tag, imports, instance, helper, value) in [
+        (
+            "with",
+            ", Sequences",
+            "INSTANCE Helper WITH c <- 99",
+            "\nCONSTANT c\nLOCAL Tail(s) == <<c>>",
+            "HelperVal",
+        ),
+        ("local", ", Sequences, Helper", "", "\nLOCAL INSTANCE Sub", "HelperVal"),
+        ("builtin", ", Helper", "Tail(s) == <<99>>", "\nLOCAL INSTANCE Sequences", "HelperVal"),
+        ("alias", "", "H == INSTANCE Helper\nTail(s) == <<99>>", ", Sequences", "H!HelperVal"),
+    ] {
+        let files = Modules::new(tag);
+        files.write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nTail(s) == <<99>>\n====");
+        files.write("Helper",&format!("---- MODULE Helper ----\nEXTENDS Integers{helper}\nHelperVal == Tail(<<1,2>>)\n===="));
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let reverse = matches!(tag, "builtin" | "alias");
+        let (inner, outer) = if reverse { (2, 99) } else { (99, 2) };
+        for good in [true, false] {
+            let expected = if good { inner } else { outer };
+            files.write(
+                "Wrapper",
+                &format!(
+                    r"---- MODULE Wrapper ----
+EXTENDS Integers{imports}
+VARIABLE x
+{instance}
+Init == x = 0
+Next == x' = x
+Inv == {value} = <<{expected}>> /\ Tail(<<1,2>>) = <<{outer}>>
+===="
+                ),
+            );
+            fs::write(files.0.join("Wrapper.cfg"), cfg).unwrap();
+            for optimize in [true, false] {
+                let result = migrate_file(
+                    &files.0.join("Wrapper.tla"),
+                    None,
+                    &MigrateOptions { optimize, ..Default::default() },
+                )
+                .unwrap();
+                let p = spock_types::load("wrapper.spock", &result.code, None).unwrap();
+                let report = check(
+                    &p,
+                    &Options { workers: 1, max_memory_bytes: Some(200000000), ..Options::exact() },
+                );
+                assert!(report.unchecked.is_empty());
+                assert!(
+                    matches!(
+                        (good, report.outcome),
+                        (true, Outcome::Ok) | (false, Outcome::InvariantViolated { .. })
+                    ),
+                    "{tag} optimize={optimize}\n{}",
+                    result.code
+                );
+            }
+        }
+        if reverse {
+            fs::write(files.0.join("Wrapper.cfg"), format!("{cfg}CONSTANT Tail <- Head\n"))
+                .unwrap();
+            files.rejects("Tail");
+        }
+    }
+}

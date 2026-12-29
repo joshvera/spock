@@ -1,6 +1,6 @@
 //! Lowering `tree-sitter-tlaplus` CST into our clean TLA+ AST, plus local module resolution.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use tree_sitter::{Node, Parser};
@@ -15,6 +15,7 @@ pub const STDLIB_MODULES: &[&str] = &[
     "Sequences",
     "FiniteSets",
     "Bags",
+    "BagsExt",
     "TLC",
     "TLCExt",
     "DyadicRationals",
@@ -96,7 +97,7 @@ pub(crate) fn resolve_source(source: &str) -> Result<TlaModule, String> {
 // Only the collection operators dispatched specially by the importer. An
 // unqualified declaration must not replace one already in scope through EXTENDS
 // or an unaliased INSTANCE. In particular TLC does not re-export Sequences.
-fn collection_owner(name: &str) -> Option<&'static str> {
+pub(crate) fn collection_owner(name: &str) -> Option<&'static str> {
     Some(match name {
         "Tail" | "Append" | "SubSeq" | "Head" | "Len" | "SelectSeq" | "Seq" => "Sequences",
         "SetToBag" | "BagToSet" | "BagIn" | "CopiesIn" => "Bags",
@@ -134,6 +135,35 @@ fn check_collection_bindings(module: &TlaModule, imports: &HashSet<&str>) -> Res
             }
             return check_expr(body, imports);
         }
+        match &expr.kind {
+            ExprKind::Quant { bounds, .. }
+            | ExprKind::SetMap { bounds, .. }
+            | ExprKind::FuncLit { bounds, .. } => {
+                for pat in bounds.iter().flat_map(|b| &b.pats) {
+                    for name in pat.names() {
+                        check_name(name, imports)?;
+                    }
+                }
+            }
+            ExprKind::SetFilter { bound, .. } => {
+                for pat in &bound.pats {
+                    for name in pat.names() {
+                        check_name(name, imports)?;
+                    }
+                }
+            }
+            ExprKind::Choose { pat, .. } => {
+                for name in pat.names() {
+                    check_name(name, imports)?;
+                }
+            }
+            ExprKind::UnboundedQuant { vars, .. } | ExprKind::TemporalQuant { vars, .. } => {
+                for name in vars {
+                    check_name(name, imports)?;
+                }
+            }
+            _ => {}
+        }
         let mut result = Ok(());
         crate::emit::visit_expr_children(expr, &mut |child| {
             if result.is_ok() {
@@ -151,29 +181,33 @@ fn check_collection_bindings(module: &TlaModule, imports: &HashSet<&str>) -> Res
     Ok(())
 }
 
-// LOCAL definitions still supply values to public helpers. Give them private
-// names and rewrite their uses before flattening, never in the importing module.
-fn qualify_private_collections(module: &mut TlaModule, index: usize) {
-    let mut bindings = HashMap::new();
-    for def in &mut module.defs {
-        if def.is_local && collection_owner(&def.name).is_some() {
-            let name = format!("Local-{index}-{}", def.name);
-            let old = std::mem::replace(&mut def.name, name.clone());
-            bindings.insert(old, Expr::new(ExprKind::Ident(name), def.span));
-        }
-    }
+struct CollectionScope {
+    visible: BTreeSet<String>,
+    builtins: HashSet<String>,
+}
+
+// A hyphen cannot occur in a TLA+ identifier. Use the qualified module ID,
+// not a graph-local index that restarts for every WITH expansion.
+fn qualify_collections(module: &mut TlaModule, bindings: &HashMap<String, Expr>) {
     if bindings.is_empty() {
         return;
     }
     for def in &mut module.defs {
-        def.body = crate::action::subst_expr(&def.body, &bindings);
+        if let Some(Expr { kind: ExprKind::Ident(name), .. }) = bindings.get(&def.name) {
+            def.name = name.clone();
+        }
+        let mut local = bindings.clone();
+        for param in &def.params {
+            local.remove(&param.name);
+        }
+        def.body = crate::action::subst_expr(&def.body, &local);
     }
     for assumption in &mut module.assumes {
-        assumption.expr = crate::action::subst_expr(&assumption.expr, &bindings);
+        assumption.expr = crate::action::subst_expr(&assumption.expr, bindings);
     }
     for inst in &mut module.instances {
         for (_, value) in &mut inst.substitutions {
-            *value = crate::action::subst_expr(value, &bindings);
+            *value = crate::action::subst_expr(value, bindings);
         }
     }
 }
@@ -273,13 +307,77 @@ impl ModuleLoader {
                 todo.push(dep);
             }
         }
-        for id in seen {
-            self.check_imports(&id)?;
+        // Resolve each module in its own scope before any graph is flattened.
+        // A LOCAL INSTANCE makes its target's public names visible here only.
+        let scopes: BTreeMap<_, _> = seen
+            .iter()
+            .map(|id| Ok((id.clone(), self.check_imports(id)?)))
+            .collect::<Result<_, String>>()?;
+        self.resolve_collections(root, &scopes)
+    }
+
+    fn resolve_collections(
+        &mut self,
+        root: &str,
+        scopes: &BTreeMap<String, CollectionScope>,
+    ) -> Result<(), String> {
+        // Aliases already namespace their public definitions. Follow only
+        // unqualified edges here, including private ones across multiple hops.
+        let mut flattened = HashSet::new();
+        let mut todo = vec![root];
+        while let Some(id) = todo.pop() {
+            if flattened.insert(id) {
+                todo.extend(scopes[id].visible.iter().map(String::as_str));
+            }
+        }
+        let mut renames = BTreeMap::new();
+        for (id, scope) in scopes {
+            let mut bindings = HashMap::new();
+            for source in &scope.visible {
+                for def in &self.get(source)?.defs {
+                    let Some(owner) = collection_owner(&def.name) else { continue };
+                    if def.is_local && source != id {
+                        continue;
+                    }
+                    if !def.is_local && !flattened.contains(source.as_str()) {
+                        continue;
+                    }
+                    let name = if source != root
+                        && (def.is_local || !scopes[root].visible.contains(source))
+                    {
+                        format!("Local-{source}-{}", def.name)
+                    } else if scopes.values().any(|s| s.builtins.contains(owner)) {
+                        // Another module privately uses the builtin. Keep its
+                        // spelling intact and qualify the outer operator instead.
+                        if source != root {
+                            return Err(format!(
+                                "cannot flatten {} across private {owner} imports",
+                                def.name
+                            ));
+                        }
+                        format!("Scoped-{}", def.name)
+                    } else {
+                        continue;
+                    };
+                    if bindings
+                        .insert(def.name.clone(), Expr::new(ExprKind::Ident(name), def.span))
+                        .is_some()
+                    {
+                        return Err(format!("ambiguous private import of {}", def.name));
+                    }
+                }
+            }
+            renames.insert(id, bindings);
+        }
+        for (id, bindings) in renames {
+            if let Some(module) = self.modules.get_mut(id) {
+                qualify_collections(module, &bindings);
+            }
         }
         Ok(())
     }
 
-    fn check_imports(&self, root: &str) -> Result<(), String> {
+    fn check_imports(&self, root: &str) -> Result<CollectionScope, String> {
         let mut imports = HashSet::new();
         let mut seen = HashSet::new();
         let mut todo = vec![root];
@@ -312,8 +410,10 @@ impl ModuleLoader {
         }
         // SANY can warn and select one of two public exports. Flattening
         // loses this precedence, so refuse rather than picking the user body.
-        for id in seen {
-            if id == root || is_stdlib_module(id) {
+        let visible: BTreeSet<_> =
+            seen.into_iter().filter(|id| !is_stdlib_module(id)).map(str::to_owned).collect();
+        for id in &visible {
+            if id == root {
                 continue;
             }
             for def in &self.get(id)?.defs {
@@ -325,7 +425,42 @@ impl ModuleLoader {
                 }
             }
         }
-        check_collection_bindings(self.get(root)?, &imports)
+        // CommunityModules BagsExt uses LOCAL INSTANCE Bags. Its clients
+        // can declare BagIn themselves but cannot use Bags implicitly.
+        if imports.contains("BagsExt") && !imports.contains("Bags") {
+            let module = self.get(root)?;
+            let mut refs = HashSet::new();
+            for def in &module.defs {
+                let mut names = HashSet::new();
+                crate::action::free_idents(&def.body, &mut names);
+                for param in &def.params {
+                    names.remove(&param.name);
+                }
+                refs.extend(names);
+            }
+            for assumption in &module.assumes {
+                crate::action::free_idents(&assumption.expr, &mut refs);
+            }
+            for id in &visible {
+                let source = self.get(id)?;
+                for def in &source.defs {
+                    if !def.is_local || id == root {
+                        refs.remove(&def.name);
+                    }
+                }
+                for c in &source.constants {
+                    refs.remove(&c.name);
+                }
+                for v in &source.variables {
+                    refs.remove(v);
+                }
+            }
+            if let Some(name) = refs.iter().find(|n| collection_owner(n) == Some("Bags")) {
+                return Err(format!("BagsExt does not export {name} from Bags"));
+            }
+        }
+        check_collection_bindings(self.get(root)?, &imports)?;
+        Ok(CollectionScope { visible, builtins: imports.into_iter().map(str::to_owned).collect() })
     }
 
     fn get(&self, name: &str) -> Result<&TlaModule, String> {
@@ -341,10 +476,6 @@ impl ModuleLoader {
     fn graph(&self, root: &str) -> Result<Vec<TlaModule>, String> {
         let mut ordered = Vec::new();
         self.visit(root, &mut HashSet::new(), &mut HashSet::new(), &mut ordered)?;
-        let dependencies = ordered.len().saturating_sub(1);
-        for (index, module) in ordered.iter_mut().take(dependencies).enumerate() {
-            qualify_private_collections(module, index);
-        }
         Ok(ordered)
     }
 

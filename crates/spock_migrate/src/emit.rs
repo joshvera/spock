@@ -10075,7 +10075,9 @@ impl<'a> Emitter<'a> {
         if let ExprKind::Ident(fname) = &callee.kind {
             // Parameterized `.cfg` operator override (e.g. `Seq <- LimitedSeq`, `Send <- MCSend`)!
             if let Some(target) = self.env.cfg_overrides.get(fname).cloned()
-                && self.defs.get(target.as_str()).is_some_and(|d| !d.params.is_empty())
+                && (self.defs.get(target.as_str()).is_some_and(|d| !d.params.is_empty())
+                    || (crate::parse::collection_owner(&target).is_some()
+                        && self.is_builtin_call(&target)))
             {
                 let target_callee = Expr::new(ExprKind::Ident(target), callee.span);
                 return self.emit_apply(&target_callee, args, scope, expected);
@@ -10695,7 +10697,7 @@ impl<'a> Emitter<'a> {
                     }
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
-                "Head" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                "Head" if args.len() == 1 && builtin => {
                     let s = self.emit_sequence_operand(&args[0], scope);
                     return format!("{}.head()", wrap_recv(&s, &args[0]));
                 }
