@@ -102,6 +102,8 @@ struct Emitter<'a> {
     tree_root_helpers: BTreeMap<String, String>,
     /// General synthesized pure helper functions (`(name, full_source)`).
     extra_helpers: Vec<(String, String)>,
+    /// Synthesized helper methods emitted inside `impl State` (`(name, full_source)`).
+    state_extra_helpers: Vec<(String, String)>,
 }
 
 /// Scope context while emitting expressions inside a function/action.
@@ -362,6 +364,7 @@ fn emit_layout(
         lcp_helpers: BTreeMap::new(),
         tree_root_helpers: BTreeMap::new(),
         extra_helpers: Vec::new(),
+        state_extra_helpers: Vec::new(),
     };
 
     let raw = em.render_file();
@@ -855,6 +858,10 @@ impl<'a> Emitter<'a> {
             out.push_str(method);
         }
         let step_constraints = self.emit_action_constraints(&mut out);
+        for (_, code) in &self.state_extra_helpers {
+            out.push_str(code);
+            out.push_str("\n\n");
+        }
         out.push_str("}\n\n");
 
         if self.uses_pow {
@@ -8477,18 +8484,63 @@ impl<'a> Emitter<'a> {
             Some(Ty::Set(elem)) => *elem,
             _ => Ty::Int,
         };
+        let mut needs_state = false;
+        // Captured outer locals: (param_name, outer_spock_expr, param_ty)
+        let mut captures: Vec<(String, String, Ty)> = Vec::new();
         let step = match &op.kind {
             ExprKind::Lambda { params, body } if params.len() == 2 => {
-                let mut inner = Scope::new(false);
+                let mut refs = HashSet::new();
+                free_idents(body, &mut refs);
+                refs.remove(&params[0]);
+                refs.remove(&params[1]);
+                let mut sorted_refs: Vec<String> = refs.into_iter().collect();
+                sorted_refs.sort();
+                let mut cap_tla_names: Vec<(String, String, Ty)> = Vec::new();
+                for name in &sorted_refs {
+                    if let Some(outer_sp) =
+                        scope.locals.get(name).or_else(|| scope.temporal_vars.get(name))
+                    {
+                        let cap_ty = scope
+                            .local_tys
+                            .get(name)
+                            .cloned()
+                            .or_else(|| self.env.vars.get(name).cloned())
+                            .unwrap_or(Ty::Int);
+                        let pname = format!("_cap_{}", cap_tla_names.len());
+                        cap_tla_names.push((name.clone(), pname.clone(), cap_ty.clone()));
+                        captures.push((pname, outer_sp.clone(), cap_ty));
+                    } else if scope.in_state_method {
+                        let eff = self.env.cfg_overrides.get(name).unwrap_or(name);
+                        if self.var_set.contains(name.as_str())
+                            || self.split_vars.contains_key(name.as_str())
+                            || self.env.ops.get(eff).is_some_and(|sig| sig.uses_state)
+                        {
+                            needs_state = true;
+                        }
+                    }
+                }
+                let mut inner = Scope::new(needs_state);
                 inner.locals.insert(params[0].clone(), "_acc".into());
                 inner.local_tys.insert(params[0].clone(), acc_ty.clone());
                 inner.locals.insert(params[1].clone(), "_elem".into());
                 inner.local_tys.insert(params[1].clone(), elem_ty.clone());
+                for (tla_name, pname, cap_ty) in cap_tla_names {
+                    inner.locals.insert(tla_name.clone(), pname);
+                    inner.local_tys.insert(tla_name, cap_ty);
+                }
                 self.emit_expr(body, &inner, Some(&acc_ty))
             }
             ExprKind::Ident(name) => {
-                let sp = self.op_names.get(name).cloned().unwrap_or_else(|| to_snake(name));
-                format!("{sp}(_acc, _elem)")
+                let eff = self.env.cfg_overrides.get(name).unwrap_or(name);
+                let sp = self.op_names.get(eff).cloned().unwrap_or_else(|| to_snake(eff));
+                if scope.in_state_method
+                    && self.env.ops.get(eff).is_some_and(|sig| sig.uses_state)
+                {
+                    needs_state = true;
+                    format!("self.{sp}(_acc, _elem)")
+                } else {
+                    format!("{sp}(_acc, _elem)")
+                }
             }
             _ => {
                 return self.unresolved_expr(
@@ -8498,14 +8550,40 @@ impl<'a> Emitter<'a> {
         };
         let base_s = self.emit_expr(base, scope, Some(&acc_ty));
         let set_s = self.emit_set_value(set, scope);
-        let hname = format!("_fold_set_{}", self.extra_helpers.len());
+        let hname = format!(
+            "_fold_set_{}",
+            self.extra_helpers.len() + self.state_extra_helpers.len()
+        );
         let acc = acc_ty.render();
         let elem = elem_ty.render();
+        let mut param_list = Vec::new();
+        if needs_state {
+            param_list.push("self".to_string());
+        }
+        for (pname, _, pty) in &captures {
+            param_list.push(format!("{pname}: {}", pty.render()));
+        }
+        param_list.push(format!("_s: Set<{elem}>"));
+        param_list.push(format!("_acc: {acc}"));
+        let mut rec_args: Vec<String> = captures.iter().map(|(p, _, _)| p.clone()).collect();
+        rec_args.push("_s - {_elem}".to_string());
+        rec_args.push(step);
+        let mut call_args: Vec<String> = captures.iter().map(|(_, outer, _)| outer.clone()).collect();
+        call_args.push(set_s);
+        call_args.push(base_s);
+        let (indent, rec_prefix, call_prefix) =
+            if needs_state { ("    ", "self.", "self.") } else { ("", "", "") };
         let code = format!(
-            "fn {hname}(_s: Set<{elem}>, _acc: {acc}) -> {acc} {{\n    if _s.is_empty() {{ _acc }} else {{\n        let _elem = choose _x in _s {{ true }};\n        {hname}(_s - {{_elem}}, {step})\n    }}\n}}"
+            "{indent}fn {hname}({}) -> {acc} {{\n{indent}    if _s.is_empty() {{ _acc }} else {{\n{indent}        let _elem = choose _x in _s {{ true }};\n{indent}        {rec_prefix}{hname}({})\n{indent}    }}\n{indent}}}",
+            param_list.join(", "),
+            rec_args.join(", "),
         );
-        self.extra_helpers.push((hname.clone(), code));
-        format!("{hname}({set_s}, {base_s})")
+        if needs_state {
+            self.state_extra_helpers.push((hname.clone(), code));
+        } else {
+            self.extra_helpers.push((hname.clone(), code));
+        }
+        format!("{call_prefix}{hname}({})", call_args.join(", "))
     }
 
     // A constant `KeyEntries = {"k1","k2"}` is typed `Set<EnumVal>` after

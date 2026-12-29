@@ -266,3 +266,40 @@ ASSUME FoldSet(LAMBDA x, y : x + y, 0, {1, 2, 3}) = 6
     assert!(code.contains("_fold_set_"), "{code}");
     assert!(!code.contains("_unresolved_tla_expression"), "{code}");
 }
+
+#[test]
+fn fold_set_threads_state_and_captured_locals() {
+    let code = typechecks(
+        r#"
+---- MODULE FoldState ----
+EXTENDS Integers, FiniteSets
+VARIABLES flag, items
+
+RECURSIVE FoldSet(_,_,_)
+FoldSet(Op(_,_), v, S) ==
+    IF S = {} THEN v
+    ELSE LET w == CHOOSE x \in S : TRUE
+         IN FoldSet(Op, Op(v, w), S \ {w})
+
+Allowed == flag /\ 1 \in items
+
+AddIfAllowed(acc, x) == IF Allowed THEN acc + x ELSE acc
+
+SumAllowed(bonus) ==
+    FoldSet(LAMBDA acc, x : IF Allowed /\ x > 0 THEN acc + x + bonus ELSE acc, 0, items)
+
+Init == flag = TRUE /\ items = {1, 2}
+Next == flag' = ~flag /\ UNCHANGED items
+Inv ==
+    /\ SumAllowed(10) = IF flag THEN 23 ELSE 0
+    /\ FoldSet(AddIfAllowed, 0, items) = IF flag THEN 3 ELSE 0
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    assert!(code.contains("self._fold_set_"), "{code}");
+    let program = spock_types::load("fold_state.spock", &code, None).unwrap();
+    let report = spock_engine::check(&program, &spock_engine::Options::exact());
+    assert_eq!(report.outcome, spock_engine::Outcome::Ok);
+    assert_eq!(report.distinct, 2);
+}
