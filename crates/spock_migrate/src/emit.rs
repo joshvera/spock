@@ -3742,6 +3742,55 @@ impl<'a> Emitter<'a> {
                     }
                     guards.push(c);
                 }
+                ExprKind::If { cond, then_br, else_br } => {
+                    // Both arms bind the same new variable. Choose from the
+                    // selected domain only. A later IF about an already bound
+                    // variable is a predicate on that value, never a rebinding.
+                    let binding = |arm: &Expr| {
+                        let ExprKind::Infix(op, lhs, rhs) = &arm.kind else { return None };
+                        let ExprKind::Ident(name) = &lhs.kind else { return None };
+                        let domain = match op {
+                            InfixOp::Eq => {
+                                Expr::new(ExprKind::SetLit(vec![(**rhs).clone()]), rhs.span)
+                            }
+                            InfixOp::In => (**rhs).clone(),
+                            _ => return None,
+                        };
+                        Some((name.clone(), domain))
+                    };
+                    if let Some((name, yes)) = binding(then_br)
+                        && let Some((other, no)) = binding(else_br)
+                        && name == other
+                        && self.var_set.contains(name.as_str())
+                        && !assigns.contains_key(&name)
+                        && !choices.iter().any(|(v, _)| *v == name)
+                    {
+                        let mut domain = Expr::new(
+                            ExprKind::If {
+                                cond: cond.clone(),
+                                then_br: Box::new(yes),
+                                else_br: Box::new(no),
+                            },
+                            c.span,
+                        );
+                        // Do not demand a partial expression after a failed guard.
+                        if !guards.is_empty() {
+                            let test =
+                                Expr::new(ExprKind::ConjList(std::mem::take(&mut guards)), c.span);
+                            domain = Expr::new(
+                                ExprKind::If {
+                                    cond: Box::new(test),
+                                    then_br: Box::new(domain),
+                                    else_br: Box::new(Expr::new(ExprKind::SetLit(vec![]), c.span)),
+                                },
+                                c.span,
+                            );
+                        }
+                        choices.push((name, domain));
+                    } else {
+                        guards.push(c);
+                    }
+                }
                 ExprKind::Bool(true) if self.opts.optimize => {}
                 _ => guards.push(c),
             }
