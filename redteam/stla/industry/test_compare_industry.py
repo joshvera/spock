@@ -281,6 +281,37 @@ class WitnessTests(unittest.TestCase):
         row = self.compare(deadlock, check, 11, config=CONFIG + "CHECK_DEADLOCK FALSE")
         self.assertEqual(row["status"], "same-failure-class-review")
 
+    def test_literal_print_repeated_after_the_trace(self):
+        source = """---- MODULE Toy ----
+EXTENDS TLC
+Init == Print("starting", TRUE)
+====
+"""
+        code = SOURCE.replace("impl State {", """impl State {
+    action init() -> State {
+        require {
+            let _print_args = ("starting", true);
+            _print_args.1
+        };
+    }""")
+        output = '"starting"  TRUE\n' * 2
+        prefix = "Computing initial states...\n" + output + "Finished computing initial states: 2\n"
+        ref = prefix + TRACE.replace("7 states generated", output + "7 states generated")
+        args = dict(ref=ref, source=source, code=code)
+        self.assertEqual(self.compare(**args)["status"], "witness-match")
+        for changes in (
+            dict(source=""), dict(source=source.replace("Print", "\\* Print")),
+            dict(code=SOURCE), dict(code=code.replace("true", "false")),
+            dict(ref=ref.replace("starting", "other", 1)),
+            dict(ref=ref.replace(output, "", 1)),
+            dict(ref=ref.replace("7 states generated", '"another"  TRUE\n7 states generated')),
+            dict(ref=ref.replace("7 states generated", "/\\ hidden = FALSE\n7 states generated")),
+            dict(ref=ref.replace("7 states generated", "Warning: diagnostic\n7 states generated")),
+            dict(ref=ref.replace("delta = 1", "delta = 2")),
+        ):
+            row = self.compare(**(args | changes))
+            self.assertEqual(row["status"], "same-failure-class-review", changes)
+
     def test_all_values_names_and_types_must_match_even_in_middle_states(self):
         for old, new in (
             ("NoLateCAS", "Other"),

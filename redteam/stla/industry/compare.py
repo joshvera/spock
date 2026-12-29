@@ -5,10 +5,10 @@ import math
 import re
 
 if __package__:
-    from .witness_constants import configuration_text, finite_binding, literal_overrides
+    from .witness_constants import _module_body, configuration_text, finite_binding, literal_overrides
     from .witness_values import Schema, enum_labels, same_value
 else:
-    from witness_constants import configuration_text, finite_binding, literal_overrides
+    from witness_constants import _module_body, configuration_text, finite_binding, literal_overrides
     from witness_values import Schema, enum_labels, same_value
 
 EXIT = {"ok": 0, "deadlock": 11, "invariant": 12, "property": 13, "step_property": 13}
@@ -225,6 +225,30 @@ def _same_loop(report, closing):
     }
 
 
+def _separate_print_output(body, prefix, source, code):
+    # TLC may re-evaluate Init while reconstructing the trace. Recognize
+    # only an exact repetition of its literal Print output after the last
+    # state. Never skip arbitrary text or lines within an assignment.
+    states, sep, suffix = body.partition('\n\n"')
+    if not sep:
+        return body
+    output = '"' + suffix
+    line = re.match(r'("[^"\\\x00-\x1f]*")  (TRUE|FALSE)\n', output)
+    if (not line or output != line[0] * (len(output) // len(line[0]))
+            or prefix.count("Computing initial states...\n" + output + "Finished computing initial states: ") != 1):
+        return body
+    module = _module_body(source) or ""
+    literal, value = re.escape(line[1]), line[2]
+    if (not re.search(r"^EXTENDS[ \t]+TLC[ \t]*$", module, re.MULTILINE)
+            or len(re.findall(r"\bPrint\b", module)) != 1
+            or not re.search(rf"\bPrint\(\s*{literal}\s*,\s*{value}\s*\)", module)):
+        return body
+    lowered = rf"^ +let _print_args = \({literal}, {value.lower()}\);\n +_print_args\.1$"
+    if len(re.findall(lowered, code, re.MULTILINE)) != 1:
+        return body
+    return states + "\n\n"
+
+
 def _witness(result, report, reference, migration, code, config, source, extension) -> str | None:
     """Return a reason for manual review, or None for an identical trace or lasso."""
     trace = report["trace"]
@@ -311,6 +335,8 @@ def _witness(result, report, reference, migration, code, config, source, extensi
     ):
         return "incomplete"
     body = reference[header.end():summary.start()]
+    if kind in ("deadlock", "invariant"):
+        body = _separate_print_output(body, reference[:header.start()], source, code)
     if kind == "property":
         closing = CLOSURE.search(body)
         if not _same_loop(report, closing):
