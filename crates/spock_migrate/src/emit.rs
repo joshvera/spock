@@ -3704,9 +3704,21 @@ impl<'a> Emitter<'a> {
         // Unwrap any existential conjuncts (`\E Nbrs \in SUBSET Edges : ...` in `YoYoAllGraphs`)
         // into `any` wrappers and flatten their bodies into `conjs`!
         let mut flat_conjs = Vec::new();
+        let mut bound_fields = HashSet::new();
         let mut stack: Vec<Expr> = conjs.into_iter().rev().collect();
         while let Some(c) = stack.pop() {
-            if let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = c.kind {
+            if let ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _) = &c.kind
+                && let ExprKind::Ident(name) = &lhs.kind
+                && self.var_set.contains(name.as_str())
+            {
+                bound_fields.insert(name.clone());
+            }
+            // Once the initial state is complete TLC evaluates a remaining
+            // existential as a predicate. Its domain can read the bindings
+            // and a successful witness short-circuits later witnesses.
+            if bound_fields.len() < self.var_set.len()
+                && let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = c.kind
+            {
                 let b_str = self.emit_binders_into(&bounds, &scope.clone(), &mut scope);
                 any_wrappers.push(b_str);
                 let mut sub = Vec::new();
