@@ -13,7 +13,7 @@ else:
 
 EXIT = {"ok": 0, "deadlock": 11, "invariant": 12, "property": 13, "step_property": 13}
 REPLAYED = {"replayed-witness": 12, "replayed-deadlock": 11, "replayed-early-witness": 11}
-CONFIRMED = ("clean-match", "witness-match", "early-witness", *REPLAYED)
+CONFIRMED = ("clean-match", "witness-match", "early-witness", "controlled-invariant", *REPLAYED)
 SUCCESS = "Model checking completed. No error has been found."
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 # Ignore TLC's periodic progress lines. Only the final summary measures the graph.

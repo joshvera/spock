@@ -7,6 +7,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from compare import CONFIRMED, REPLAYED
+from controls import CONTROLS
 from corpus import BASE, cases, read_manifest, verify
 from run import summarize
 from runner import execute, key, populate, relative
@@ -37,6 +38,8 @@ class IndustryInputs(unittest.TestCase):
             expected = [k + ".log" for k in regressions]
             expected += [k + ".replay.log" for k, r in regressions.items()
                          if r["status"] in REPLAYED]
+            expected += [f"{k}.{control}.log" for k, r in regressions.items()
+                         if r["status"] == "controlled-invariant" for control in CONTROLS]
             self.assertEqual(sorted(archive.namelist()), sorted(expected))
             self.assertIsNone(archive.testzip())
         for ident, row in regressions.items():

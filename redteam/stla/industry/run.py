@@ -11,6 +11,7 @@ import tempfile
 
 from compare import CONFIRMED, classify
 from witness_constants import constant_extension
+from controls import check_advisory
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
 from replay import confirmed, projection, replay, replay_status
@@ -54,6 +55,13 @@ def run_one(case, root, opts, folder, reverse):
         result.update(classify(
             result["reference"], logs["reference"], result["check"], logs["check"], **model,
         ))
+        if opts.check_advisories and result["status"] == "warnings-review":
+            target = check_advisory(
+                case, root, opts.spock, opts.seconds, result, logs["reference"], model,
+                stla=opts.stla, dest=folder, spock_gib=opts.spock_gib,
+            )
+            if target:
+                result.update(status="controlled-invariant", advisory=target, eligible=False)
         if opts.replay_witnesses:
             predicate = projection(result, logs["check"], logs["reference"], **model)
             if predicate is not None:
@@ -94,6 +102,8 @@ def main():
     p.add_argument("--spock-gib", type=int, default=4,
                    help="Spock virtual address-space limit in GiB (default 4)")
     p.add_argument("--all", action="store_true", help="include projects without archived bytes")
+    p.add_argument("--check-advisories", action="store_true",
+                   help="run positive and negative controls for constant-invariant advisories")
     p.add_argument("--replay-witnesses", action="store_true",
                    help="ask sTLA+ to reproduce alternate invariant and deadlock counterexamples")
     p.add_argument("--project", action="append", default=[])
@@ -122,7 +132,8 @@ def main():
         spock=digest(opts.spock), stla=digest(opts.stla), corpus=digest(BASE / "models.json"),
         system=platform.platform(), cpus=sorted(os.sched_getaffinity(0)),
         repeats=opts.repeats, seconds=opts.seconds, count=len(selected), workers=opts.workers,
-        replay_witnesses=opts.replay_witnesses, spock_gib=opts.spock_gib,
+        replay_witnesses=opts.replay_witnesses, check_advisories=opts.check_advisories,
+        spock_gib=opts.spock_gib,
     ), indent=2))
     counts = collections.Counter()
     passed = 0

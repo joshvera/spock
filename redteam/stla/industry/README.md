@@ -53,6 +53,12 @@ Spock migrates the original inputs and checks the result with one worker, no cac
 
 Use `--workers 8` to give both tools eight workers. With `--repeats 3`, each eligible pair has one untimed warm-up and three timed samples. The runner alternates which tool starts first. Wall times include launch, isolation and shutdown. Compare sTLA+ to both checking an already imported model and the sum of Spock migration and checking. Summaries use the median and range, with no timing credit for differing graphs, warnings, negative cases, resource limits or an unstable result. A run with no repetitions is for correctness only.
 
+### Constant invariant advisories
+
+sTLA+ warns when a configured invariant contains no state variables and evaluates to true. The default comparison keeps that case under review. Pass `--check-advisories` to run two further checks on temporary copies. The original warning must be the only one, the model must complete a nonempty search with identical counts and depth, and the importer must have no diagnostics.
+
+The positive control conjoins the original invariant with equality of a state variable to itself. Both tools must finish the same search without warnings. The negative control conjoins it with the opposite comparison. Both tools must fail the new invariant at the same typed initial state. The `controlled-invariant` result retains the original advisory and both control logs. It certifies that the original verdicts agree and both tools detect the injected failure. A constant true invariant imposes no restriction on reachable states. These runs cannot earn timing credit.
+
 ### Alternate invariant witnesses
 
 Pass `--replay-witnesses` to ask sTLA+ to reproduce a different counterexample for the same configured invariant. The runner first preserves the unrestricted result. It then extends the unchanged module and adds a state constraint over the proposed trace. The filter can restrict which states sTLA+ explores. It cannot add an initial state or transition. A filter may omit fields that cannot be rendered safely. The verifier still requires every typed field of every state and the same invariant to match the new reference log.
