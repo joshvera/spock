@@ -9027,6 +9027,18 @@ impl<'a> Emitter<'a> {
                 let target_callee = Expr::new(ExprKind::Ident(target), callee.span);
                 return self.emit_apply(&target_callee, args, scope, expected);
             }
+            // TLA+ substitutes operator arguments on demand. A projection
+            // such as a <: b == a must never evaluate b (often {STRING}).
+            if args.len() > 1
+                && let Some(&def) = self.defs.get(fname.as_str())
+                && def.params.len() == args.len()
+                && def.params.iter().all(|p| p.arity == 0)
+                && let ExprKind::Ident(result) = &def.body.kind
+                && let Some(i) = def.params.iter().position(|p| p.name == *result)
+            {
+                let value = self.emit_expr(&args[i], scope, expected);
+                return format!("({value})");
+            }
             // Inline polymorphic `Print(_, res)` wrapper operators like `PrintVal(id, exp) == Print(<<id, exp>>, TRUE)`!
             if let Some(&d) = self.defs.get(fname.as_str())
                 && d.params.len() == args.len()
