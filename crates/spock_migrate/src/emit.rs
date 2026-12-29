@@ -882,7 +882,7 @@ impl<'a> Emitter<'a> {
 
         for (node_ty, fn_name) in &self.graph_conn_helpers {
             out.push_str(&format!(
-                "fn {fn_name}_step(reached: Set<{node_ty}>, edges: Set<Set<{node_ty}>>, steps: Int) -> Set<{node_ty}> {{\n    if steps <= 0 {{\n        reached\n    }} else {{\n        let next_r = reached | {{v for e in edges, u in reached, v in e if u in e}};\n        if next_r == reached {{ reached }} else {{ {fn_name}_step(next_r, edges, steps - 1) }}\n    }}\n}}\n\nfn {fn_name}(nodes: Set<{node_ty}>, edges: Set<Set<{node_ty}>>) -> Bool {{\n    nodes.is_empty() || {fn_name}_step({{choose _r in nodes {{ true }}}}, edges, nodes.len()) == nodes\n}}\n\n"
+                "fn {fn_name}_step(reached: Set<{node_ty}>, edges: Set<Set<{node_ty}>>, steps: Int) -> Set<{node_ty}> {{\n    if steps <= 0 {{\n        reached\n    }} else {{\n        let next_r = reached | {{v for e in edges, u in reached, v in e if e.len() == 2 && u in e}};\n        if next_r == reached {{ reached }} else {{ {fn_name}_step(next_r, edges, steps - 1) }}\n    }}\n}}\n\nfn {fn_name}(nodes: Set<{node_ty}>, edges: Set<Set<{node_ty}>>) -> Bool {{\n    !nodes.is_empty() && {fn_name}_step({{choose _r in nodes {{ true }}}}, {{e for e in edges if e <= nodes}}, nodes.len()) == nodes\n}}\n\n"
             ));
         }
 
@@ -10542,12 +10542,30 @@ impl<'a> Emitter<'a> {
                         "{{ let {pair} = ({cond}, {msg}); choose _ok in {{true}} {{ {pair}.0 }} }}"
                     );
                 }
-                "IsUndirectedGraph" if args.len() == 1 => {
-                    let g = self.emit_expr(&args[0], scope, None);
-                    let r = wrap_recv(&g, &args[0]);
-                    return format!("(all _e in {r}.edge {{ _e <= {r}.node && _e.len() == 2 }})");
+                "IsUndirectedGraph" | "IsLoopFreeUndirectedGraph"
+                    if args.len() == 1 && !self.defs.contains_key(fname.as_str()) =>
+                {
+                    // {a,b} may be a singleton exactly when a = b.
+                    let graph = self.emit_expr(&args[0], scope, None);
+                    let g = fresh_local_name("_graph", scope);
+                    let extra_fields = matches!(self.guess_expr_ty(&args[0], scope),
+                        Some(Ty::Struct(name)) if self.env.structs.get(&name)
+                            .is_some_and(|s| s.fields.len() != 2));
+                    if extra_fields {
+                        return format!("{{ let {g} = {graph}; false }}");
+                    }
+                    let size = if fname == "IsUndirectedGraph" {
+                        "_e.len() >= 1 && _e.len() <= 2"
+                    } else {
+                        "_e.len() == 2"
+                    };
+                    return format!(
+                        "{{ let {g} = {graph}; all _e in {g}.edge {{ _e <= {g}.node && {size} }} }}"
+                    );
                 }
-                "IsStronglyConnected" if args.len() == 1 => {
+                "IsStronglyConnected"
+                    if args.len() == 1 && !self.defs.contains_key(fname.as_str()) =>
+                {
                     let g = self.emit_expr(&args[0], scope, None);
                     let r = wrap_recv(&g, &args[0]);
                     let node_ty = match self.guess_expr_ty(&args[0], scope) {

@@ -29,6 +29,7 @@ pub const STDLIB_MODULES: &[&str] = &[
     "Folds",
     "Relation",
     "Graphs",
+    "UndirectedGraphs",
     "Bitwise",
     "Apalache",
 ];

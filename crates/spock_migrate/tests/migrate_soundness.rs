@@ -1386,3 +1386,36 @@ Inv == PRED
         }
     }
 }
+
+#[test]
+fn undirected_paths_use_only_edges_between_two_nodes() {
+    for (nodes, edges, ok, loop_free, connected) in [
+        ("1..2", "{{1}, {1,2}}", true, false, true),
+        ("1..3", "{{1,2}, {2,3}}", true, true, true),
+        ("1..3", "{{1,2}}", true, true, false),
+        ("1..3", "{{1,2,3}}", false, false, false),
+        ("1..1", "{{1}}", true, false, true),
+        ("1..0", "{{1}}", false, false, false),
+    ] {
+        let src = format!(
+            r"---- MODULE Reach ----
+EXTENDS Integers, UndirectedGraphs
+VARIABLE n
+Init == n = 0
+Next == n' = 1 - n
+G == [node |-> {nodes}, edge |-> {edges}]
+Inv == n = 0 \/ (/\ IsUndirectedGraph(G) = {ok}
+                  /\ IsLoopFreeUndirectedGraph(G) = {loop_free}
+                  /\ IsStronglyConnected(G) = {connected})
+====",
+            ok = if ok { "TRUE" } else { "FALSE" },
+            loop_free = if loop_free { "TRUE" } else { "FALSE" },
+            connected = if connected { "TRUE" } else { "FALSE" }
+        );
+        let m = migrate_str(&src, Some("INIT Init NEXT Next INVARIANT Inv"), &Default::default())
+            .unwrap();
+        assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+        let report = check_migrated("reach.spock", &m.code);
+        assert_eq!(report.outcome, Outcome::Ok, "{}", m.code);
+    }
+}
