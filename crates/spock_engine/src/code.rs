@@ -707,6 +707,14 @@ pub(crate) struct Predicate {
     pub reads: Fields,
 }
 
+/// Step properties always run together. The entry stops at the first false value or error.
+pub(crate) struct StepProperties {
+    pub entry: Entry,
+    pub names: Vec<String>,
+    /// Register holding the current property number, unnecessary for a single check.
+    pub index: Option<Reg>,
+}
+
 /// A compiled static ample-set candidate for BFS Partial-Order Reduction.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PorCandidate {
@@ -731,7 +739,7 @@ pub(crate) struct Compiled {
     /// about the first state (TLC's implied inits).
     pub initial: Vec<Predicate>,
     /// Checked on every step that changes the state.
-    pub step_properties: Vec<Predicate>,
+    pub step_properties: Option<StepProperties>,
     /// A successor that fails one isn't reached.
     pub constraints: Vec<Predicate>,
     /// A step that fails one isn't taken.

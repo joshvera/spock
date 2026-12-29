@@ -32,7 +32,7 @@ mod probability_check;
 use crate::{
     Backend, branch,
     clock::Instant,
-    code::{Arg, Compiled, Fields, Predicate, Src},
+    code::{Arg, Compiled, Fields, Predicate, Src, StepProperties},
     compile::{compile, compile_with_options},
     hash, live,
     pack::StatePacker,
@@ -425,6 +425,26 @@ fn failing_among<'s>(
         }
     }
     Ok(None)
+}
+
+/// Run the step properties in declaration order, preserving the first failure's name.
+pub(crate) fn failing_step<'s>(
+    vm: &mut Vm<'_, 's>,
+    heap: &mut Heap<'s>,
+    properties: &StepProperties,
+    cur: &[Word],
+    next: &[Word],
+) -> Result<Option<String>, Error> {
+    let held = vm.holds(heap, &properties.entry, cur, Some(next));
+    if let Ok(true) = held {
+        return Ok(None);
+    }
+    let index = properties
+        .index
+        .map_or(0, |r| vm.regs[r as usize].as_small().expect("step property index") as usize);
+    let name = &properties.names[index];
+    held.map_err(|e| e.context(name))?;
+    Ok(Some(name.clone()))
 }
 
 /// A check a state fails.
@@ -3333,7 +3353,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         // Fast path: no constraints, no step constraints, no step properties (common safety BFS).
         if compiled.constraints.is_empty()
             && compiled.step_constraints.is_empty()
-            && compiled.step_properties.is_empty()
+            && compiled.step_properties.is_none()
         {
             let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
             let mut exceeded_max_distinct = false;
@@ -3433,10 +3453,9 @@ impl<'s> Look<'_, '_, '_, 's> {
                 }
             }
         }
-        if !compiled.step_properties.is_empty()
+        if let Some(properties) = &compiled.step_properties
             && succ != cur
-            && let Some(name) =
-                failing(checks, heap, &compiled.step_properties, cur, Some(succ), Fields::ALL)?
+            && let Some(name) = failing_step(checks, heap, properties, cur, succ)?
         {
             return Ok(Flow::Problem(Problem::StepProperty(name, succ.to_vec())));
         }
@@ -3545,10 +3564,9 @@ impl<'s> Look<'_, '_, '_, 's> {
         }
         // A state that violates a step property still counts as found, and a step that
         // doesn't change the state satisfies every step property (RFD0001).
-        if !compiled.step_properties.is_empty()
+        if let Some(properties) = &compiled.step_properties
             && succ != cur
-            && let Some(name) =
-                failing(checks, heap, &compiled.step_properties, cur, Some(succ), Fields::ALL)?
+            && let Some(name) = failing_step(checks, heap, properties, cur, succ)?
         {
             return Ok(Flow::Problem(Problem::StepProperty(name, succ.to_vec())));
         }

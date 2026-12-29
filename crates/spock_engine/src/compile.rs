@@ -541,10 +541,10 @@ fn compile_with_options_extra(
     }
     let invariants = checks(&inv_ids, &[Src::Cur])?;
     let initial = checks(initial, &[Src::Cur])?;
-    let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next])?;
     let constraints = checks(&model.constraints, &[Src::Cur])?;
     let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next])?;
     let extra = checks(extra_fns, &[Src::Cur])?;
+    let step_properties = c.step_properties(&model.step_properties)?;
     let terminal = model
         .terminal
         .map(|f| {
@@ -567,21 +567,14 @@ fn compile_with_options_extra(
     c.functions()?;
     c.code.resolve();
     // Every entry the search, the checks and the liveness check run.
-    let predicates = [
-        &assumptions,
-        &invariants,
-        &initial,
-        &step_properties,
-        &constraints,
-        &step_constraints,
-        &extra,
-    ];
+    let predicates = [&assumptions, &invariants, &initial, &constraints, &step_constraints, &extra];
     let entries = [init, next]
         .into_iter()
         .chain(
             por_candidates.iter().flat_map(|pc| std::iter::once(pc.ample).chain(pc.guard_disabled)),
         )
         .chain(predicates.into_iter().flatten().map(|p| p.entry))
+        .chain(step_properties.iter().map(|p| p.entry))
         .chain(terminal.iter().map(|p| p.entry))
         .chain(view.iter().map(|p| p.entry))
         .chain(params.values().map(|p| p.entry))
@@ -1253,6 +1246,46 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.end_cur_memo(memo)?;
         self.check_size()?;
         Ok(Entry { at, result: 0 })
+    }
+
+    /// Compile a short-circuiting conjunction so each changing edge needs only one copy
+    /// of the successor, one VM entry and one set of lazy current-state memo registers.
+    fn step_properties(&mut self, fns: &[FnId]) -> R<Option<StepProperties>> {
+        if fns.is_empty() {
+            return Ok(None);
+        }
+        let p = self.p;
+        let names = fns.iter().map(|f| p.fns[f.index()].name.clone()).collect();
+        if let [f] = fns {
+            let (entry, _) = self.predicate(*f, &[Src::Cur, Src::Next])?;
+            return Ok(Some(StepProperties { entry, names, index: None }));
+        }
+        let at = self.label();
+        self.place(at);
+        let memo = self.begin_cur_memo();
+        let done = self.label();
+        let index = self.reg();
+        let result = self.reg();
+        for (i, f) in fns.iter().enumerate() {
+            let func = &p.fns[f.index()];
+            self.span = func.span;
+            // Set before evaluation so a runtime error also names the right property.
+            self.emit(Inst::Const { dst: index, w: Word::int(i as i32) });
+            let mut scope = Scope::new(func.locals.len());
+            scope.set(LocalId(0), Bind::State(Src::Cur));
+            scope.set(LocalId(1), Bind::State(Src::Next));
+            let src = self.expr(&func.body, &mut scope)?;
+            self.emit(Inst::Move { dst: result, src });
+            if i + 1 < fns.len() {
+                self.emit(Inst::Test { cond: result, when: false, to: done });
+            }
+            self.check_size()?;
+        }
+        self.place(done);
+        self.emit(Inst::Ret);
+        self.end_cur_memo(memo)?;
+        self.check_size()?;
+        Ok(Some(StepProperties { entry: Entry { at, result }, names, index: Some(index) }))
     }
 
     /// A check on the state, or on a step: `self`, and `next`, read the fields of `srcs`.

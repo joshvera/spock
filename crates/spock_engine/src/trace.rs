@@ -36,7 +36,7 @@ use crate::{
     properties,
     report::{State, Value, decode, decode_fields},
     rt::{Error, Heap},
-    search::{failing, panic_message},
+    search::{failing, failing_step, panic_message},
     store::{SESSION_FIRST_CHUNK, SESSION_LOG2, Store},
     threads::{self, NoStack},
     vm::Vm,
@@ -3188,15 +3188,10 @@ impl<'s> Check<'_, 's> {
                     }
                 }
                 // A step that doesn't change the state satisfies every step property (RFD0001).
-                if !m.compiled.step_properties.is_empty() && succ != &cur[..] {
-                    match failing(
-                        checks,
-                        heap,
-                        &m.compiled.step_properties,
-                        &cur,
-                        Some(succ),
-                        Fields::ALL,
-                    ) {
+                if let Some(properties) = &m.compiled.step_properties
+                    && succ != &cur[..]
+                {
+                    match failing_step(checks, heap, properties, &cur, succ) {
                         Ok(Some(name)) => {
                             let id = nodes.push(succ, from, violating_step, &args);
                             stop = Some(Stop::Property { name, at: id });
