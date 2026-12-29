@@ -3331,10 +3331,40 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
                     prefix.push(text_of(ch, src).trim_end_matches('!').to_string());
                 }
             }
-            let op =
-                node.child_by_field_name("op").map(|n| lower_expr(n, src)).unwrap_or_else(|| {
-                    Expr::new(ExprKind::Unsupported("missing prefixed op".into()), sp)
-                });
+            let op = match node.child_by_field_name("op") {
+                Some(n) if n.kind() == "bound_nonfix_op" => {
+                    if let Some(name) = n.child_by_field_name("symbol")
+                        && let Some(symbol) = name.named_child(0)
+                    {
+                        let args: Vec<Expr> = expr_children(n)
+                            .into_iter()
+                            .filter(|&c| c != name)
+                            .map(|c| lower_expr(c, src))
+                            .collect();
+                        Expr::new(
+                            ExprKind::Apply {
+                                callee: Box::new(Expr::new(
+                                    ExprKind::Ident(format!("op_{}", symbol.kind())),
+                                    span_of(name),
+                                )),
+                                args,
+                            },
+                            span_of(n),
+                        )
+                    } else {
+                        lower_expr(n, src)
+                    }
+                }
+                Some(n) if n.kind().ends_with("_op_symbol") => {
+                    if let Some(symbol) = n.named_child(0) {
+                        Expr::new(ExprKind::Ident(format!("op_{}", symbol.kind())), span_of(n))
+                    } else {
+                        lower_expr(n, src)
+                    }
+                }
+                Some(n) => lower_expr(n, src),
+                None => Expr::new(ExprKind::Unsupported("missing prefixed op".into()), sp),
+            };
             Expr::new(ExprKind::ModuleRef { prefix, op: Box::new(op) }, sp)
         }
 

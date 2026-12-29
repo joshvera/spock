@@ -117,3 +117,73 @@ Inv == LET M == INSTANCE MissingMod IN M!xplus1 = 1
     );
     assert!(!res.code.contains("!instance!"), "{}", res.code);
 }
+
+#[test]
+fn prefixed_operator_symbols_resolve_instance_definitions() {
+    let dir = temp_spec_dir("prefixed-ops");
+    std::fs::write(
+        dir.join("Test204.tla"),
+        r#"
+---- MODULE Test204 ----
+z - y == <<1, z, y>>
+z + y == <<2, z, y>>
+z * y == <<3, z, y>>
+z / y == <<4, z, y>>
+z ^ y == <<5, z, y>>
+z < y == <<6, z, y>>
+z > y == <<7, z, y>>
+z .. y == <<8, z, y>>
+z ... y == <<9, z, y>>
+z | y == <<10, z, y>>
+z || y == <<11, z, y>>
+z & y == <<12, z, y>>
+z && y == <<13, z, y>>
+z $ y == <<14, z, y>>
+z $$ y == <<15, z, y>>
+z ?? y == <<16, z, y>>
+-. z == <<17, z>>
+z ^+ == <<18, z>>
+====
+"#,
+    )
+    .unwrap();
+    let main_path = dir.join("Test205.tla");
+    std::fs::write(
+        &main_path,
+        r#"
+---- MODULE Test205 ----
+F == INSTANCE Test204
+ASSUME F!-(4, 6) = <<1, 4, 6>>
+ASSUME F!+(4, 6) = <<2, 4, 6>>
+ASSUME F!*(4, 6) = <<3, 4, 6>>
+ASSUME F!/(4, 6) = <<4, 4, 6>>
+ASSUME F!^(4, 6) = <<5, 4, 6>>
+ASSUME F!<(4, 6) = <<6, 4, 6>>
+ASSUME F!>(4, 6) = <<7, 4, 6>>
+ASSUME F!..(4, 6) = <<8, 4, 6>>
+ASSUME F!...(4, 6) = <<9, 4, 6>>
+ASSUME F!|(4, 6) = <<10, 4, 6>>
+ASSUME F!||(4, 6) = <<11, 4, 6>>
+ASSUME F!&(4, 6) = <<12, 4, 6>>
+ASSUME F!&&(4, 6) = <<13, 4, 6>>
+ASSUME F!$(4, 6) = <<14, 4, 6>>
+ASSUME F!$$(4, 6) = <<15, 4, 6>>
+ASSUME F!??(4, 6) = <<16, 4, 6>>
+ASSUME F!-.(4) = <<17, 4>>
+ASSUME F!^+(4) = <<18, 4>>
+ASSUME LET G == INSTANCE Test204 IN G!-(4, 6) = <<1, 4, 6>> /\ G!+(1, 2) = <<2, 1, 2>>
+====
+"#,
+    )
+    .unwrap();
+
+    let res = migrate_file(&main_path, None, &MigrateOptions::default())
+        .unwrap_or_else(|e| panic!("migrate_file failed: {e}"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
+    assert!(!res.code.contains("unresolved module reference"), "{}", res.code);
+    assert!(res.code.contains("f_op_minus(4, 6)"), "{}", res.code);
+    assert!(res.code.contains("f_op_plus(4, 6)"), "{}", res.code);
+    check_clean(&res.code, "test205.spock");
+}
