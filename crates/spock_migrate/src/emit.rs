@@ -6660,7 +6660,13 @@ impl<'a> Emitter<'a> {
                         let mut refs = HashSet::new();
                         free_idents(&ld.body, &mut refs);
                         let depends_on_lazy = refs.iter().any(|r| lazy_map.contains_key(r));
-                        if body_has_if && (depends_on_lazy || self.expr_may_choose(&ld.body, 0)) {
+                        // Binding a state alias to its current value would lose
+                        // the identity needed by primes, including under ENABLED.
+                        let state_alias = matches!(&ld.body.kind, ExprKind::Ident(n) if self.var_set.contains(n.as_str()));
+                        if state_alias
+                            || depends_on_lazy
+                            || (body_has_if && self.expr_may_choose(&ld.body, 0))
+                        {
                             let subst_rhs = if lazy_map.is_empty() {
                                 ld.body.clone()
                             } else {

@@ -555,8 +555,24 @@ pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConf
             overrides.insert(assign.name.clone(), target.clone());
         }
     }
-    let op_defs: HashMap<String, OpDef> =
-        module.defs.iter().map(|d| (d.name.clone(), d.clone())).collect();
+    // A formal used under prime needs the caller's expression, not its
+    // current value. ENABLED binds a successor but still primes the formal.
+    let op_defs = module
+        .defs
+        .iter()
+        .map(|d| {
+            let mut refs = HashSet::new();
+            if !d.params.is_empty() && !d.is_recursive {
+                let body = match &d.body.kind {
+                    ExprKind::Prefix(PrefixOp::Enabled, inner) => inner,
+                    _ => &d.body,
+                };
+                crate::action::primed_refs(body, &mut refs);
+            }
+            let primes_formal = d.params.iter().any(|p| refs.contains(&p.name));
+            (d.name.clone(), (d.clone(), primes_formal))
+        })
+        .collect();
     for d in &mut module.defs {
         d.body = expand_primed_arg_calls(&d.body, &op_defs, &overrides, 0);
     }
@@ -661,7 +677,7 @@ fn separate_witnesses(
 
 fn expand_primed_arg_calls(
     expr: &Expr,
-    op_defs: &HashMap<String, OpDef>,
+    op_defs: &HashMap<String, (OpDef, bool)>,
     overrides: &HashMap<String, String>,
     depth: usize,
 ) -> Expr {
@@ -676,22 +692,21 @@ fn expand_primed_arg_calls(
     }
     if let ExprKind::Apply { callee, args } = &expr.kind
         && let ExprKind::Ident(fname) = &callee.kind
-        && args.iter().any(crate::action::expr_has_prime)
     {
         let resolved = overrides.get(fname).unwrap_or(fname);
-        if let Some(def) = op_defs.get(resolved)
+        if let Some((def, primes_formal)) = op_defs.get(resolved)
+            && (*primes_formal || args.iter().any(crate::action::expr_has_prime))
             && def.params.len() == args.len()
             && def.params.iter().all(|p| p.arity == 0)
         {
             let mut val_map: HashMap<String, Expr> = HashMap::new();
-            let fn_map: HashMap<String, Expr> = HashMap::new();
             for (p, a) in def.params.iter().zip(args.iter()) {
                 val_map.insert(
                     p.name.clone(),
                     expand_primed_arg_calls(a, op_defs, overrides, depth + 1),
                 );
             }
-            let subst = subst_ho_expr(&def.body, &val_map, &fn_map, depth + 1);
+            let subst = crate::action::subst_expr(&def.body, &val_map);
             return expand_primed_arg_calls(&subst, op_defs, overrides, depth + 1);
         }
     }
