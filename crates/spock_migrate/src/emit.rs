@@ -4594,6 +4594,134 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn guard_body(&self, expr: &Expr, scope: &Scope) -> Option<Expr> {
+        let (n, args) = match &expr.kind {
+            ExprKind::Ident(n) => (n, &[][..]),
+            ExprKind::Apply { callee, args } => {
+                let ExprKind::Ident(n) = &callee.kind else {
+                    return None;
+                };
+                (n, args.as_slice())
+            }
+            _ => return None,
+        };
+        let def = self.defs.get(n.as_str())?;
+        let sig = self.env.ops.get(n)?;
+        if scope.locals.contains_key(n)
+            || def.is_recursive
+            || def.params.len() != args.len()
+            || def.params.iter().any(|p| p.arity != 0)
+            || sig.is_action
+            || sig.ret != Ty::Bool
+            || self.env.cfg_overrides.contains_key(n)
+        {
+            return None;
+        }
+        // A caller's local with the same spelling as a free name in
+        // the helper must not capture it during expansion.
+        let mut refs = HashSet::new();
+        free_idents(&def.body, &mut refs);
+        for p in &def.params {
+            refs.remove(&p.name);
+        }
+        if refs.iter().any(|id| scope.locals.contains_key(id)) {
+            return None;
+        }
+        let bindings =
+            def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
+        Some(subst_expr(&def.body, &bindings))
+    }
+
+    // Find the alternative paths through a single nested guard. The
+    // condition of IF (or the premise of implication) is a value test,
+    // never itself a choice. Only expand small products, to avoid turning
+    // a linear sequence of tests into an exponential generated program.
+    fn guard_paths(&self, expr: &Expr, scope: &Scope, depth: usize) -> Option<Vec<Expr>> {
+        if depth == 0 {
+            return None;
+        }
+        let paths = |term: &Expr| self.guard_paths(term, scope, depth - 1);
+        let and = |l: Expr, r: Expr| {
+            Expr::new(ExprKind::Infix(InfixOp::And, Box::new(l), Box::new(r)), expr.span)
+        };
+        let mut result = Vec::new();
+        match &expr.kind {
+            ExprKind::Ident(_) | ExprKind::Apply { .. } => {
+                return paths(&self.guard_body(expr, scope)?);
+            }
+            ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, ..) => {
+                for term in split_disjuncts(expr) {
+                    if let Some(p) = paths(term) {
+                        result.extend(p);
+                    } else {
+                        result.push(term.clone());
+                    }
+                    if result.len() > 32 {
+                        return None;
+                    }
+                }
+            }
+            ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, ..) => {
+                for term in split_conjuncts(expr) {
+                    let part = paths(term).unwrap_or_else(|| vec![term.clone()]);
+                    if result.is_empty() {
+                        result = part;
+                        continue;
+                    }
+                    if result.len() * part.len() > 32 {
+                        return None;
+                    }
+                    result = result
+                        .into_iter()
+                        .flat_map(|x| part.iter().map(move |y| and(x.clone(), y.clone())))
+                        .collect();
+                }
+            }
+            ExprKind::If { cond, then_br, .. }
+            | ExprKind::Infix(InfixOp::Implies, cond, then_br) => {
+                let yes = paths(then_br);
+                let other = if let ExprKind::If { else_br, .. } = &expr.kind {
+                    Some(else_br.as_ref())
+                } else {
+                    None
+                };
+                let no = other.and_then(paths);
+                if yes.is_none() && no.is_none() {
+                    return None;
+                }
+                let neg = Expr::new(ExprKind::Prefix(PrefixOp::Not, cond.clone()), cond.span);
+                for branch in yes.unwrap_or_else(|| vec![(**then_br).clone()]) {
+                    // Keep the condition in value position even if an outer
+                    // disjunction inspects the generated alternative again.
+                    result.push(Expr::new(
+                        ExprKind::If {
+                            cond: cond.clone(),
+                            then_br: Box::new(branch),
+                            else_br: Box::new(Expr::new(ExprKind::Bool(false), expr.span)),
+                        },
+                        expr.span,
+                    ));
+                }
+                if let Some(term) = other {
+                    for branch in no.unwrap_or_else(|| vec![term.clone()]) {
+                        result.push(Expr::new(
+                            ExprKind::If {
+                                cond: cond.clone(),
+                                then_br: Box::new(Expr::new(ExprKind::Bool(false), expr.span)),
+                                else_br: Box::new(branch),
+                            },
+                            expr.span,
+                        ));
+                    }
+                } else {
+                    result.push(neg);
+                }
+            }
+            _ => return None,
+        }
+        (2..=32).contains(&result.len()).then_some(result)
+    }
+
     // In action position a predicate call may enumerate several successors
     // with the same value. Only expand the positive conjunction spine.
     // Inside negation, equality, or an assignment it is a Boolean value.
@@ -4603,42 +4731,7 @@ impl<'a> Emitter<'a> {
         }
         match &expr.kind {
             ExprKind::Ident(_) | ExprKind::Apply { .. } => {
-                let (n, args) = match &expr.kind {
-                    ExprKind::Ident(n) => (n, &[][..]),
-                    ExprKind::Apply { callee, args } => {
-                        let ExprKind::Ident(n) = &callee.kind else { return None };
-                        (n, args.as_slice())
-                    }
-                    _ => unreachable!(),
-                };
-                let def = self.defs.get(n.as_str())?;
-                let sig = self.env.ops.get(n)?;
-                if scope.locals.contains_key(n)
-                    || def.is_recursive
-                    || def.params.len() != args.len()
-                    || def.params.iter().any(|p| p.arity != 0)
-                    || sig.is_action
-                    || sig.ret != Ty::Bool
-                    || self.env.cfg_overrides.contains_key(n)
-                {
-                    return None;
-                }
-                // A caller's local with the same spelling as a free name in
-                // the helper must not capture it during expansion.
-                let mut refs = HashSet::new();
-                free_idents(&def.body, &mut refs);
-                for p in &def.params {
-                    refs.remove(&p.name);
-                }
-                if refs.iter().any(|id| scope.locals.contains_key(id)) {
-                    return None;
-                }
-                if args.is_empty() {
-                    return self.guard_conjuncts(&def.body, scope, depth - 1);
-                }
-                let bindings =
-                    def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
-                let body = subst_expr(&def.body, &bindings);
+                let body = self.guard_body(expr, scope)?;
                 self.guard_conjuncts(&body, scope, depth - 1)
             }
             ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, ..) => {
@@ -4657,6 +4750,9 @@ impl<'a> Emitter<'a> {
             ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, ..) => {
                 (split_disjuncts(expr).len() > 1).then(|| vec![expr.clone()])
             }
+            ExprKind::If { .. } | ExprKind::Infix(InfixOp::Implies, ..) => self
+                .guard_paths(expr, scope, depth)
+                .map(|paths| vec![Expr::new(ExprKind::DisjList(paths), expr.span)]),
             ExprKind::Quant { kind: QuantKind::Exists, .. } => Some(vec![expr.clone()]),
             _ => None,
         }
@@ -4670,10 +4766,16 @@ impl<'a> Emitter<'a> {
         let ExprKind::Quant { kind: QuantKind::Forall, bounds, body } = &expr.kind else {
             return None;
         };
-        let [bound] = bounds.as_slice() else { return None };
-        let [BoundPat::Ident(name)] = bound.pats.as_slice() else { return None };
+        let [bound] = bounds.as_slice() else {
+            return None;
+        };
+        let [BoundPat::Ident(name)] = bound.pats.as_slice() else {
+            return None;
+        };
         let branches = split_disjuncts(body);
-        let [a, b] = branches.as_slice() else { return None };
+        let [a, b] = branches.as_slice() else {
+            return None;
+        };
         if self.empty_binder(bounds)
             || matches!(&bound.domain.kind, ExprKind::Ident(n) if self.split_vars.contains_key(n))
         {
@@ -4697,8 +4799,13 @@ impl<'a> Emitter<'a> {
     /// so we preserve both evaluation errors and duplicate successors without
     /// duplicating the rest of the action for each arm.
     fn emit_action_guard(&mut self, guard: &Expr, scope: &Scope) -> String {
-        if matches!(guard.kind, ExprKind::Ident(_) | ExprKind::Apply { .. })
-            && let Some(terms) = self.guard_conjuncts(guard, scope, 8)
+        if matches!(
+            guard.kind,
+            ExprKind::Ident(_)
+                | ExprKind::Apply { .. }
+                | ExprKind::If { .. }
+                | ExprKind::Infix(InfixOp::Implies, ..)
+        ) && let Some(terms) = self.guard_conjuncts(guard, scope, 8)
         {
             return terms
                 .iter()
@@ -4744,10 +4851,8 @@ impl<'a> Emitter<'a> {
         let (arms, domain) = match &guard.kind {
             ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, ..) => {
                 for arm in split_disjuncts(guard) {
-                    if let Some(terms) = self.guard_conjuncts(arm, scope, 8)
-                        && terms.len() == 1
-                    {
-                        expanded.extend(split_disjuncts(&terms[0]).into_iter().cloned());
+                    if let Some(paths) = self.guard_paths(arm, scope, 8) {
+                        expanded.extend(paths);
                     } else {
                         expanded.push(arm.clone());
                     }

@@ -73,3 +73,16 @@ fn universal_guards_demand_alternatives_only_on_reachable_paths() {
     guard(r"(IF x >= 0 THEN TRUE ELSE (\A i \in {1,2}: TRUE \/ 1 \div 0 = i))", Some(3));
     guard(r"(TRUE \/ (\A i \in 1..2: FALSE \/ 1 \div (i-2) = 5))", Some(3));
 }
+
+#[test]
+fn nested_action_choices_preserve_boolean_contexts_and_multiplicity() {
+    guard(r"(TRUE \/ (P /\ P))", Some(11));
+    guard(r"((P /\ P) \/ FALSE)", Some(9));
+    guard(r"(x = 1 => P)", Some(4));
+    guard(r"(P => TRUE)", Some(3));
+    guard(r"(IF P THEN TRUE ELSE (TRUE \/ TRUE))", Some(3));
+    guard(r"(IF P THEN P ELSE FALSE)", Some(5));
+    guard(r"(IF x=0 THEN P ELSE (P /\ P))", Some(7));
+    guard(r"(IF x>=0 THEN P ELSE (1 \div 0 = x \/ TRUE))", Some(5));
+    guard(r"((x=1 => P) = TRUE)", Some(3));
+}
