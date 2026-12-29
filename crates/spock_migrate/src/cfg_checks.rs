@@ -19,6 +19,25 @@ fn scalar(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_))
 }
 
+// TLC rejects a false constant before generating initial states. Only
+// evaluate direct scalar operands here. For example x # x is a legal
+// state constraint even when it excludes every reachable state.
+fn false_constant(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Bool(value) => !value,
+        ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::Neq), left, right) => {
+            let equal = match (&left.kind, &right.kind) {
+                (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+                (ExprKind::Bool(a), ExprKind::Bool(b)) => a == b,
+                (ExprKind::Str(a), ExprKind::Str(b)) => a == b,
+                _ => return false,
+            };
+            equal == matches!(op, InfixOp::Neq)
+        }
+        _ => false,
+    }
+}
+
 /// Return whether a property operand is action-level. A prime inside ENABLED,
 /// fairness or another modality does not make the surrounding formula an action.
 /// The RFD0027 extensions use explicit step predicates in their own scopes.
@@ -152,7 +171,7 @@ pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), 
                     "{kind} {name} is a theorem. TLC requires a PROPERTY of the form Spec => P under SPECIFICATION Spec"
                 ));
             }
-            if matches!(resolve(module, &def.body).kind, ExprKind::Bool(false)) {
+            if false_constant(resolve(module, &def.body)) {
                 return Err(format!("{kind} operator `{name}` in .cfg is equal to FALSE"));
             }
         }
