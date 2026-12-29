@@ -1402,7 +1402,8 @@ pub(super) fn infer_with_string_enums(
         if cfg.properties.contains(&def.name) && !class.is_step_prop {
             class.is_temporal = true;
         }
-        if cfg.invariants.contains(&def.name) {
+        // Both model hooks are predicates on State, even when the body is constant.
+        if cfg.invariants.contains(&def.name) || cfg.constraints.contains(&def.name) {
             class.uses_state = true;
         }
         let is_meta_op = is_type_invariant_name(&def.name)
