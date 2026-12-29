@@ -88,3 +88,22 @@ fn an_invalid_scope_cannot_become_a_global_assignment() {
         assert!(parse_cfg(&cfg).is_err(), "{assignment}");
     }
 }
+
+#[test]
+fn false_constant_hooks_are_configuration_errors_even_when_aliased() {
+    let src =
+        MODEL.replace("Post == FALSE", "Post == FALSE\nAlias == Post\nOk == TRUE\nBad == x /\\ ~x");
+    for kind in ["INVARIANT", "PROPERTY", "CONSTRAINT", "ACTION_CONSTRAINT"] {
+        for hook in ["Post", "Alias"] {
+            let cfg = format!("INIT Init NEXT Next {kind} {hook}");
+            let err = migrate_str(&src, Some(&cfg), &Default::default()).unwrap_err();
+            assert!(err.contains(kind) && err.contains(hook) && err.contains("FALSE"), "{err}");
+        }
+        // True constants and state predicates that happen to be false are
+        // legal. Their meaning belongs to the configured check.
+        for hook in ["Ok", "Bad"] {
+            let cfg = format!("INIT Init NEXT Next {kind} {hook}");
+            migrate_str(&src, Some(&cfg), &Default::default()).unwrap();
+        }
+    }
+}

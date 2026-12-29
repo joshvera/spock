@@ -127,6 +127,23 @@ pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), 
             return Err(format!("{kind} operator `{name}` in .cfg cannot be a constant"));
         }
     }
+    // TLC resolves constant hooks before it creates the initial queue. In
+    // particular a false constraint is an invalid configuration, not a
+    // successful search over an empty state space. Do not fold predicates
+    // involving variables or evaluate the unused arms of arbitrary formulas.
+    for (kind, roots) in [
+        ("INVARIANT", &cfg.invariants),
+        ("PROPERTY", &cfg.properties),
+        ("CONSTRAINT", &cfg.constraints),
+        ("ACTION_CONSTRAINT", &cfg.action_constraints),
+    ] {
+        for name in roots {
+            let Some(def) = module.defs.iter().find(|d| &d.name == name) else { continue };
+            if matches!(resolve(module, &def.body).kind, ExprKind::Bool(false)) {
+                return Err(format!("{kind} operator `{name}` in .cfg is equal to FALSE"));
+            }
+        }
+    }
     let mut levels = PropertyLevels { module, cache: HashMap::new() };
     for name in &cfg.properties {
         levels
