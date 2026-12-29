@@ -103,3 +103,24 @@ fn guards_do_not_jump_over_partial_expressions() {
     evaluate(init, &format!(r"{expr} /\ x > 0"), true);
     evaluate(init, &format!(r"x > 0 /\ {expr}"), false);
 }
+
+#[test]
+fn primed_disjunctions_switch_to_predicates_only_after_the_last_binding() {
+    evaluate(INIT, r"x' = 0 /\ y' = 0 /\ (x' = 0 \/ 1 \div 0 = 0)", false);
+    evaluate(INIT, r"x' = 0 /\ (x' = 0 \/ 1 \div 0 = 0) /\ y' = 0", true);
+    for (step, generated) in
+        [(r"x' = 0 /\ y' = 0 /\ (x' = 0 \/ TRUE)", 2), (r"x' = 0 /\ (x' = 0 \/ TRUE) /\ y' = 0", 3)]
+    {
+        let src =
+            format!("---- MODULE Count ----\nVARIABLES x,y\nInit == {INIT}\nNext == {step}\n====");
+        for optimize in [false, true] {
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let r = migrate_str(&src, Some("INIT Init NEXT Next"), &opts).unwrap();
+            assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+            let p = spock_types::load("count.spock", &r.code, None).unwrap();
+            let result = check(&p, &Options::exact());
+            assert_eq!(result.outcome, Outcome::Ok, "{}", r.code);
+            assert_eq!(result.generated, generated, "{}", r.code);
+        }
+    }
+}

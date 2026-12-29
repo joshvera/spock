@@ -5107,6 +5107,50 @@ impl<'a> Emitter<'a> {
         out
     }
 
+    // Once all successor fields are bound, a comparison involving a
+    // prime tests a value. Keep the disjunction intact for predicate_from
+    // below so it short-circuits and overlapping arms produce one state.
+    fn bound_comparisons(&self, prefix: &[Expr], disjunction: &Expr) -> bool {
+        if prefix.is_empty() || self.var_set.is_empty() {
+            return false;
+        }
+        let mut bound = HashSet::new();
+        for term in prefix {
+            match &term.kind {
+                ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _) => {
+                    if let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
+                        && let ExprKind::Ident(name) = &inner.kind
+                        && self.var_set.contains(name.as_str())
+                    {
+                        bound.insert(name.clone());
+                    }
+                }
+                ExprKind::Prefix(PrefixOp::Unchanged, inner) => {
+                    collect_unchanged_vars(inner, &self.var_set, &mut bound);
+                }
+                _ => {}
+            }
+        }
+        bound.len() == self.var_set.len()
+            && split_disjuncts(disjunction).iter().all(|arm| {
+                matches!(
+                    &arm.kind,
+                    ExprKind::Infix(
+                        InfixOp::Eq
+                            | InfixOp::Neq
+                            | InfixOp::Lt
+                            | InfixOp::Le
+                            | InfixOp::Gt
+                            | InfixOp::Ge
+                            | InfixOp::In
+                            | InfixOp::NotIn,
+                        _,
+                        _
+                    )
+                ) || !is_action_expr(arm, self.env)
+            })
+    }
+
     fn emit_action_conjunction(&mut self, expr: &Expr, scope: &Scope) -> String {
         // Expand inline sub-actions (like `Send(m)`) and flatten conjuncts.
         let mut flat = Vec::new();
@@ -5244,7 +5288,10 @@ impl<'a> Emitter<'a> {
             let disj_indices: Vec<usize> = flat
                 .iter()
                 .enumerate()
-                .filter_map(|(i, e)| is_action_disjunction(e, self.env).then_some(i))
+                .filter_map(|(i, e)| {
+                    (is_action_disjunction(e, self.env) && !self.bound_comparisons(&flat[..i], e))
+                        .then_some(i)
+                })
                 .collect();
             if disj_indices.len() <= 1 {
                 disj_indices.into_iter().next()
