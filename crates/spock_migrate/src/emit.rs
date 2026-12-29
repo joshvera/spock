@@ -5605,7 +5605,11 @@ impl<'a> Emitter<'a> {
         let raw = self.emit_expr_inner(expr, scope, expected);
         // 1. Disjoint Sum wrapping/unwrapping (`expected = Ty::Sum(sn)` vs concrete variant type `T`,
         //    Sum-subset coercion `DictVal -> RetVal`, or `expected = T` vs `Ty::Sum(sn)`).
-        if let Some(Ty::Sum(sn)) = expected {
+        // Branches already receive the expected sum type. Wrapping the
+        // whole conditional again would put a sum in its own payload.
+        if let Some(Ty::Sum(sn)) = expected
+            && !matches!(expr.kind, ExprKind::If { .. } | ExprKind::Case { .. })
+        {
             let gty = self.guess_expr_ty(expr, scope);
             if let Some(Ty::Sum(s2)) = &gty
                 && s2 != sn
@@ -7027,7 +7031,10 @@ impl<'a> Emitter<'a> {
                             && let Some((_, fty)) = st.fields.iter().find(|(k, _)| k == field)
                         {
                             let sp_f = to_snake(field);
-                            let def_s = self.emit_default_val(fty);
+                            let def_s = format!(
+                                "{{ let _absent: Set<{}> = {{}}; choose _missing in _absent {{ true }} }}",
+                                fty.render()
+                            );
                             return format!(
                                 "(match {b} {{ {fq} {{ val }} => val.{sp_f}, _ => ({def_s}) }})"
                             );

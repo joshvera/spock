@@ -83,3 +83,26 @@ Missing == Len(Items[IF key = "QuickTest" THEN key ELSE "quick_test"]) > 0
     );
     verify(source, "Missing", |o| matches!(o, Outcome::Error { .. }), 2);
 }
+
+#[test]
+fn conditional_records_preserve_false_and_demanded_field_errors() {
+    let source = r#"---- MODULE ConditionalRecord ----
+EXTENDS Naturals
+VARIABLE state
+Fresh == [ids |-> {}]
+Context(yes) == [ext |-> IF yes THEN Fresh ELSE FALSE]
+Init == state = [Context(TRUE) EXCEPT !.ext.ids = @ \cup {1}]
+Next == state' = IF state.ext # FALSE THEN Context(FALSE) ELSE state
+Good == IF state.ext # FALSE THEN state.ext.ids = {1} ELSE TRUE
+Bad == state.ext # FALSE
+Missing == state.ext.ids = {1}
+===="#;
+    verify(source, "Good", |o| matches!(o, Outcome::Ok), 2);
+    verify(
+        source,
+        "Bad",
+        |o| matches!(o,Outcome::InvariantViolated{trace,..} if trace.len()==2),
+        2,
+    );
+    verify(source, "Missing", |o| matches!(o, Outcome::Error { .. }), 2);
+}

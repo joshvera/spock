@@ -3884,6 +3884,9 @@ fn infer_expr(
             let et = infer_expr(else_br, locals, defs, op_sigs, var_set, env, solver);
             let r1 = solver.resolve(&tt);
             let r2 = solver.resolve(&et);
+            if matches!((&r1, &r2), (Ty::Struct(_), Ty::Bool) | (Ty::Bool, Ty::Struct(_))) {
+                return find_or_create_sum_type(&r1, &r2, "conditional", env);
+            }
             // `IF r > 0 THEN <<Leader(r), r>> ELSE <<>>` -> `Option<(N, Int)>`!
             let has_empty_tuple_sentinel = env.sentinels.keys().any(|s| {
                 defs.get(s).is_some_and(
@@ -4321,6 +4324,27 @@ fn infer_expr(
                             }
                         }
                         ExceptStep::Field(f) => {
+                            if let Ty::Sum(name) = &cur
+                                && let Some(sum) = env.sums.get(name)
+                            {
+                                let mut records = sum.variants.iter().filter_map(|(_, ty)| {
+                                    if let Ty::Struct(record) = ty
+                                        && env
+                                            .structs
+                                            .get(record)
+                                            .is_some_and(|sd| sd.fields.iter().any(|(k, _)| k == f))
+                                    {
+                                        Some(ty)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some(owner) = records.next()
+                                    && records.next().is_none()
+                                {
+                                    cur = owner.clone();
+                                }
+                            }
                             if let Ty::Struct(sn) = &cur
                                 && let Some(sd) = env.structs.get(sn)
                                 && let Some((_, ft)) = sd.fields.iter().find(|(k, _)| k == f)
