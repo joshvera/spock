@@ -51,6 +51,8 @@ pub struct EmitOutput {
 enum SetTest {
     Finite,
     Empty,
+    /// (finite, empty) for a single Cartesian factor.
+    Factor,
 }
 
 struct Emitter<'a> {
@@ -9996,8 +9998,32 @@ impl<'a> Emitter<'a> {
         if depth > 32 {
             return None;
         }
-        let finite = matches!(test, SetTest::Finite);
+        let answer = |is_finite: &str, empty: &str| match test {
+            SetTest::Finite => is_finite.to_owned(),
+            SetTest::Empty => empty.to_owned(),
+            SetTest::Factor => format!("({is_finite}, {empty})"),
+        };
         match &set.kind {
+            ExprKind::Infix(InfixOp::CartProd, _, _) => {
+                // A single empty factor suffices even if another is
+                // infinite. Construct all operands before inspecting any
+                // flag so an empty prefix cannot hide a demanded error.
+                let mut factors = Vec::new();
+                flatten_cart_prod(set, &mut factors);
+                let parts = fresh_local_name("_factors", scope);
+                let mut inputs = Vec::new();
+                let mut empty = Vec::new();
+                let mut bounded = Vec::new();
+                for (i, factor) in factors.iter().enumerate() {
+                    inputs.push(self.emit_set_test(factor, scope, SetTest::Factor, depth + 1)?);
+                    empty.push(format!("{parts}.{i}.1"));
+                    bounded.push(format!("{parts}.{i}.0"));
+                }
+                let any = empty.join(" || ");
+                let all = bounded.join(" && ");
+                let result = answer(&format!("({any}) || ({all})"), &any);
+                Some(format!("{{ let {parts} = ({}); {result} }}", inputs.join(", ")))
+            }
             ExprKind::NatSet | ExprKind::IntSet | ExprKind::StrSet => {
                 let name = match set.kind {
                     ExprKind::NatSet => "Nat",
@@ -10005,11 +10031,11 @@ impl<'a> Emitter<'a> {
                     _ => "STRING",
                 };
                 let Some(binding) = self.cfg.constants.iter().find(|c| c.name == name) else {
-                    return self.builtin_domain(name).then(|| "false".into());
+                    return self.builtin_domain(name).then(|| answer("false", "false"));
                 };
                 match &binding.kind {
                     crate::cfg::AssignKind::Value(crate::cfg::CfgVal::Set(xs)) => {
-                        Some((finite || xs.is_empty()).to_string())
+                        Some(answer("true", &xs.is_empty().to_string()))
                     }
                     crate::cfg::AssignKind::Override(target) => {
                         let def = *self.defs.get(target.as_str())?;
@@ -10018,8 +10044,9 @@ impl<'a> Emitter<'a> {
                     _ => None,
                 }
             }
-            ExprKind::Prefix(PrefixOp::Powerset, inner) if finite => {
-                self.emit_set_test(inner, scope, test, depth + 1)
+            ExprKind::Prefix(PrefixOp::Powerset, inner) if !matches!(test, SetTest::Empty) => {
+                let is_finite = self.emit_set_test(inner, scope, SetTest::Finite, depth + 1)?;
+                Some(answer(&is_finite, "false"))
             }
             ExprKind::Ident(name)
                 if !scope.locals.contains_key(name) && self.defs.contains_key(name.as_str()) =>
@@ -10034,11 +10061,12 @@ impl<'a> Emitter<'a> {
                 // element there is a sequence of every length.
                 if self.env.cfg_overrides.contains_key("Seq")
                     || self.defs.contains_key("Seq")
-                    || !finite
+                    || matches!(test, SetTest::Empty)
                 {
                     return None;
                 }
-                self.emit_set_test(&args[0], scope, SetTest::Empty, depth + 1)
+                let is_finite = self.emit_set_test(&args[0], scope, SetTest::Empty, depth + 1)?;
+                Some(answer(&is_finite, "false"))
             }
             ExprKind::If { cond, then_br, else_br } => {
                 let condition = self.emit_expr(cond, scope, Some(&Ty::Bool));
@@ -10046,8 +10074,8 @@ impl<'a> Emitter<'a> {
                 let no = self.emit_set_test(else_br, scope, test, depth + 1)?;
                 Some(format!("(if {condition} {{ {yes} }} else {{ {no} }})"))
             }
-            ExprKind::BoolSet => Some(finite.to_string()),
-            ExprKind::SetLit(xs) if xs.is_empty() => Some("true".into()),
+            ExprKind::BoolSet => Some(answer("true", "false")),
+            ExprKind::SetLit(xs) if xs.is_empty() => Some(answer("true", "true")),
             // TLC can keep a function unevaluated. IsFiniteSet then raises
             // an error even when the materialized map would have a length.
             ExprKind::Ident(_) if !matches!(self.guess_expr_ty(set, scope), Some(Ty::Set(_))) => {
@@ -10060,6 +10088,7 @@ impl<'a> Emitter<'a> {
                 Some(match test {
                     SetTest::Finite => format!("(({value}).len() >= 0)"),
                     SetTest::Empty => format!("({value}).is_empty()"),
+                    SetTest::Factor => format!("(true, ({value}).is_empty())"),
                 })
             }
             _ => None,

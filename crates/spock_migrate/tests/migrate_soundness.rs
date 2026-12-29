@@ -65,7 +65,15 @@ Inv == x = 0 \/ IsFiniteSet(ARG)
             assert!(migrated.typecheck_errors.is_empty(), "{arg}: {:?}", migrated.typecheck_errors);
             check_migrated("finite_probe.spock", &migrated.code).outcome
         };
-        for infinite in ["Nat", "Int", "STRING", "SUBSET Nat", "Seq({1})"] {
+        for infinite in [
+            "Nat",
+            "Int",
+            "STRING",
+            "SUBSET Nat",
+            "Seq({1})",
+            r"Nat \X {x}",
+            r"BOOLEAN \X Nat \X (1..2)",
+        ] {
             assert!(
                 matches!(
                     check(infinite),
@@ -75,7 +83,17 @@ Inv == x = 0 \/ IsFiniteSet(ARG)
             );
         }
         assert!(matches!(check(r"{1 \div (1 - x)}"), Outcome::Error { .. }));
-        for finite in ["1..3", "SUBSET BOOLEAN", "Seq({})", "Seq(2..1)"] {
+        assert!(matches!(check(r"{} \X {1 \div (1 - x)}"), Outcome::Error { .. }));
+        for finite in [
+            "1..3",
+            "SUBSET BOOLEAN",
+            "Seq({})",
+            "Seq(2..1)",
+            r"Nat \X {}",
+            r"{} \X Nat",
+            r"Nat \X (2..x)",
+            r"{x} \X BOOLEAN",
+        ] {
             assert_eq!(check(finite), Outcome::Ok, "{finite}");
         }
     }
