@@ -1,4 +1,4 @@
-//! Tuple length: TLA+ `Len` of a fixed tuple is its arity.
+//! Member lookup: tuple length, and `Cardinality` as a set.
 
 use spock_migrate::{MigrateOptions, migrate_str};
 
@@ -20,6 +20,30 @@ Spec == Init /\ [][Next]_x
     let out = migrate_str(tla, Some(cfg), &MigrateOptions::default()).expect("migrate");
     assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
     assert!(out.code.contains(".len()"), "{}", out.code);
+}
+
+#[test]
+fn cardinality_types_its_argument_as_a_set() {
+    let tla = r#"
+---- MODULE Card ----
+EXTENDS Naturals, FiniteSets
+Seqs(N) == UNION {{s \in [1..n -> N] : TRUE} : n \in 0..Cardinality(N)}
+CONSTANT Server
+VARIABLE x
+Init == x = Cardinality(Seqs(Server))
+Next == x' = x
+Spec == Init /\ [][Next]_x
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCONSTANT Server = {a, b}\n";
+    let out = migrate_str(tla, Some(cfg), &MigrateOptions::default()).expect("migrate");
+    assert!(out.code.contains("fn seqs(n: Set<"), "parameter stayed a non-set:\n{}", out.code);
+    assert!(
+        !out.typecheck_errors.iter().any(|e| e.contains("has no method len")),
+        "{:?}\n{}",
+        out.typecheck_errors,
+        out.code
+    );
 }
 
 #[test]

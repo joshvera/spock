@@ -3881,6 +3881,15 @@ fn infer_expr(
                         if fname == "Len" && arg_tys.len() == 1 {
                             let e = solver.fresh();
                             solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
+                        } else if fname == "Cardinality"
+                            && arg_tys.len() == 1
+                            && !defs.contains_key(fname.as_str())
+                        {
+                            // `0..Cardinality(N)` is a set. Without this, `N`
+                            // stays unbound, defaults to Int, and emit writes
+                            // `n.len()`.
+                            let elem = solver.fresh();
+                            solver.unify(&arg_tys[0], &Ty::Set(Box::new(elem)));
                         }
                         return Ty::Int;
                     }
