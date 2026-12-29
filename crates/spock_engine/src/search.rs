@@ -3266,17 +3266,30 @@ impl Batch {
     /// Packs `succ` directly into the next batch entry slot, computes its hash, and returns it
     /// (zero intermediate buffer copy, and `entries` stores only `packed_words` words).
     #[inline]
-    fn push_packed(&mut self, at: u32, packer: &StatePacker, succ: &[Word]) -> u64 {
+    fn push_packed(
+        &mut self,
+        at: u32,
+        packer: &StatePacker,
+        succ: &[Word],
+        adjacent: bool,
+    ) -> Option<u64> {
         let len = self.width;
         debug_assert_eq!(len, packer.packed_words);
         let cur = self.entries.len();
         debug_assert!(cur + len <= self.entries.capacity());
         self.entries.resize(cur + len, Word::FALSE);
-        let dst = &mut self.entries[cur..cur + len];
+        let (prior, dst) = self.entries.split_at_mut(cur);
         packer.pack(succ, dst);
+        // Only a complete packed word is a key. Equal adjacent emissions
+        // already have an earlier position in this parent's current batch.
+        // Keep the emission count and the original flush boundaries.
+        if adjacent && len == 1 && prior.last() == dst.first() {
+            self.entries.truncate(cur);
+            return None;
+        }
         let hash = hash::state_words(dst);
         self.found.push((at, hash));
-        hash
+        Some(hash)
     }
 
     fn is_full(&self) -> bool {
@@ -3693,8 +3706,9 @@ fn expand_level<'s>(
                     let at = k as u32;
                     k += 1;
                     if let Some(packer) = &shared.packer {
-                        let hash = batch.push_packed(at, packer, succ);
-                        seen.prefetch(hash);
+                        if let Some(hash) = batch.push_packed(at, packer, succ, repeats.adjacent) {
+                            seen.prefetch(hash);
+                        }
                     } else {
                         let entry = match look.keys.entry(compiled, look.checks, heap, succ) {
                             Ok(e) => e,
@@ -3756,8 +3770,9 @@ fn expand_level<'s>(
                             return Ok(true);
                         }
                     } else if let Some(packer) = &shared.packer {
-                        let hash = batch.push_packed(at, packer, succ);
-                        seen.prefetch(hash);
+                        if let Some(hash) = batch.push_packed(at, packer, succ, repeats.adjacent) {
+                            seen.prefetch(hash);
+                        }
                     } else {
                         let entry = match look.keys.entry(compiled, look.checks, heap, succ) {
                             Ok(e) => e,
