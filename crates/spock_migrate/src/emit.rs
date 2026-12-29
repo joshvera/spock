@@ -6589,6 +6589,33 @@ impl<'a> Emitter<'a> {
                 {
                     return format!("{b_str}.{}", to_snake(field));
                 }
+                if let Some(Ty::Struct(name)) = &b_ty
+                    && let [arg] = args.as_slice()
+                    && let Some(sd) = self.env.structs.get(name)
+                    && let Some(ty) = sd.projected_type()
+                {
+                    let rec = fresh_local_name("_record", scope);
+                    let key = fresh_local_name("_field", scope);
+                    let key_expr = self.emit_expr(arg, scope, Some(&Ty::Str));
+                    let mut body = format!(
+                        "{{ let _absent: Set<{}> = {{}}; choose _missing in _absent {{ true }} }}",
+                        ty.render()
+                    );
+                    for (k, t) in sd.fields.iter().rev() {
+                        let access = format!("{rec}.{}", to_snake(k));
+                        let value = if let Ty::Tuple(ts) = t
+                            && matches!(ty, Ty::Seq(_))
+                        {
+                            let entries =
+                                (0..ts.len()).map(|i| format!("{access}.{i}")).collect::<Vec<_>>();
+                            format!("[{}]", entries.join(", "))
+                        } else {
+                            access
+                        };
+                        body = format!("if {key} == {k:?} {{ {value} }} else {{ {body} }}");
+                    }
+                    return format!("{{ let {rec} = {b_raw}; let {key} = {key_expr}; {body} }}");
+                }
                 if matches!(b_ty, Some(Ty::Seq(_))) && args.len() == 1 {
                     // TLA+ sequences are 1-indexed; Spock sequences are 0-indexed!
                     let idx = self.emit_seq_index(&args[0], scope);
@@ -11130,6 +11157,9 @@ impl<'a> Emitter<'a> {
                         && let Some((_, ft)) = sd.fields.iter().find(|(k, _)| k == field)
                     {
                         return Some(ft.clone());
+                    }
+                    if args.len() == 1 {
+                        return self.env.structs.get(&sn)?.projected_type();
                     }
                     None
                 }

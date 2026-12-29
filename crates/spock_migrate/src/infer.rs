@@ -152,6 +152,30 @@ pub struct StructDef {
     pub fields: Vec<(String, Ty)>,
 }
 
+impl StructDef {
+    // Computed field names are safe when every field shares a storage
+    // type. A record of rows of differing lengths can use Seq<T>.
+    pub fn projected_type(&self) -> Option<Ty> {
+        let (_, first) = self.fields.first()?;
+        if self.fields.iter().all(|(_, ty)| ty == first) {
+            return Some(first.clone());
+        }
+        let item = match first {
+            Ty::Seq(item) => item.as_ref(),
+            Ty::Tuple(items) => items.first()?,
+            _ => return None,
+        };
+        self.fields
+            .iter()
+            .all(|(_, ty)| match ty {
+                Ty::Seq(t) => t.as_ref() == item,
+                Ty::Tuple(ts) => ts.iter().all(|t| t == item),
+                _ => false,
+            })
+            .then(|| Ty::Seq(Box::new(item.clone())))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ConstInfo {
     pub tla_name: String,
@@ -4013,6 +4037,15 @@ fn infer_expr(
                         return fty.clone();
                     }
                     solver.fresh()
+                }
+                Ty::Struct(sname) if args.len() == 1 => {
+                    let Some(mut sd) = env.structs.get(&sname).cloned() else {
+                        return solver.fresh();
+                    };
+                    for (_, t) in &mut sd.fields {
+                        *t = solver.resolve(t);
+                    }
+                    sd.projected_type().unwrap_or_else(|| solver.fresh())
                 }
                 Ty::Tuple(ts) => {
                     if args.len() == 1

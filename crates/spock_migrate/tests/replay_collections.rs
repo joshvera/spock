@@ -61,3 +61,25 @@ Bad == \A b \in Batches : Len(b) < 2
         1,
     );
 }
+
+#[test]
+fn computed_record_keys_keep_case_and_fail_on_demanded_absent_fields() {
+    let source = r#"---- MODULE Lookup ----
+EXTENDS Naturals, Sequences
+VARIABLE key
+Items == [QuickTest |-> <<"a","b">>, LongTest |-> <<"m","n","o">>]
+Init == key = "QuickTest"
+Next == key' = "LongTest"
+Good == IF key = "QuickTest" THEN Items[key][2] = "b" ELSE Items[key][3] = "o"
+Bad == Len(Items[key]) = 2
+Missing == Len(Items[IF key = "QuickTest" THEN key ELSE "quick_test"]) > 0
+===="#;
+    verify(source, "Good", |o| matches!(o, Outcome::Ok), 2);
+    verify(
+        source,
+        "Bad",
+        |o| matches!(o,Outcome::InvariantViolated{trace,..} if trace.len()==2),
+        2,
+    );
+    verify(source, "Missing", |o| matches!(o, Outcome::Error { .. }), 2);
+}
