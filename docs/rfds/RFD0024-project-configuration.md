@@ -24,8 +24,9 @@ remove a limit, and a limit must never turn incomplete checking into a proof.
 spock init
 ```
 
-The starter file leaves the state limit commented out and GPU use disabled, so
-initialization does not change existing checking behavior. Edit it to opt in:
+The starter file leaves the state limit commented out and enables GPU use, which
+falls back to the CPU whenever a model or machine is ineligible. It also lists the
+next steps after initialization. Edit it to share your project's preferences:
 
 ```toml
 [check]

@@ -39,9 +39,12 @@ fn init_creates_a_commented_starter_that_preserves_existing_defaults() {
     let dir = project();
     let out = run(dir.path(), &["init"]);
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, b"created spock.toml\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("created spock.toml\n"), "{stdout}");
+    assert!(stdout.contains("next steps:") && stdout.contains("spock skill"), "{stdout}");
     let text = fs::read_to_string(dir.path().join("spock.toml")).unwrap();
     assert!(text.contains("[check]") && text.contains("# max_distinct"));
+    assert!(text.contains("gpu = true") && text.contains("Next steps after `spock init`"));
     let before = run(dir.path(), &["check", "--json", "--no-config", "--no-cache"]);
     let after = run(dir.path(), &["--json", "--no-cache"]);
     assert!(before.status.success() && after.status.success(), "{before:?} {after:?}");
@@ -241,7 +244,10 @@ fn concurrent_initializers_publish_one_complete_file() {
     codes.sort_unstable();
     assert_eq!(codes, [0, 150]);
     let contents = fs::read_to_string(dir.path().join("spock.toml")).unwrap();
-    assert!(contents.starts_with("# Defaults") && contents.ends_with("gpu = false\n"));
+    assert!(
+        contents.starts_with("# Project defaults") && contents.ends_with("gpu = true\n"),
+        "{contents}"
+    );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 

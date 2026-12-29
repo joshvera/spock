@@ -19,7 +19,14 @@ pub(crate) fn run(args: Args) -> ExitCode {
     match create(&args.directory, &path) {
         Ok(()) => {
             let display = path.strip_prefix(".").unwrap_or(&path);
-            match writeln!(io::stdout().lock(), "created {}", display.display()) {
+            let text = format!(
+                "created {}\n\nnext steps:\n  \
+                 write a spec under ./spec, for example spec/counter.spock\n  \
+                 run `spock` to check ./spec, or `spock check spec/counter.spock`\n  \
+                 run `spock skill` for the coding-agent guide, or `spock --help` for all commands\n",
+                display.display()
+            );
+            match io::stdout().lock().write_all(text.as_bytes()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("error: couldn't report the created configuration: {error}");
