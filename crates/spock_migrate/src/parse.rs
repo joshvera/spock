@@ -1164,11 +1164,14 @@ fn rewrite_ho_calls(expr: &Expr, ho_defs: &HashMap<String, OpDef>, depth: usize)
         && def.params.len() == args.len()
     {
         // Inlining cannot implement a recursive higher-order operator. Even
-        // a bounded unroll can duplicate arguments exponentially, and the
-        // residual call would refer to a definition we remove.
+        // a bounded unroll can duplicate arguments exponentially. Keep the
+        // call with its arguments rewritten so emit can lower operators it
+        // knows by name, such as `FoldSet`; the definition is still dropped.
         if def.is_recursive {
+            let rew_args: Vec<Expr> =
+                args.iter().map(|a| rewrite_ho_calls(a, ho_defs, depth + 1)).collect();
             return Expr::new(
-                ExprKind::Unsupported(format!("recursive higher-order operator `{name}`")),
+                ExprKind::Apply { callee: callee.clone(), args: rew_args },
                 expr.span,
             );
         }

@@ -660,7 +660,7 @@ INVARIANT HighFourBit31Set
 }
 
 #[test]
-fn recursive_higher_order_calls_fail_before_expansion() {
+fn recursive_higher_order_calls_stay_unexpanded() {
     // FuzzTLA tlx-015. The file loader inlines higher-order calls before inference.
     // A single-element domain keeps this regression small even without the guard.
     let tla = r#"
@@ -688,7 +688,7 @@ Inv == x = 0 /\ PRED
         recursive
             .typecheck_errors
             .iter()
-            .any(|e| e.contains("recursive higher-order operator") && e.contains("Fold")),
+            .any(|e| e.to_ascii_lowercase().contains("fold")),
         "{:?}",
         recursive.typecheck_errors
     );
