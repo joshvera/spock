@@ -37,3 +37,61 @@ model test {
         Outcome::Ok,
     );
 }
+
+#[test]
+fn repeated_map_reads_respect_the_key_and_each_call_frame() {
+    assert_outcome(
+        r#"
+struct Row { pc: Int, points: Seq<Int> }
+struct State { rows: Map<Int, Row>, start: Int }
+impl State {
+    action init() -> State {
+        State {
+            rows: { 1 -> Row { pc: 2, points: [4] }, 2 -> Row { pc: 1, points: [7] } },
+            start: 1,
+        }
+    }
+    action next(self) -> State { self }
+    fn total(self, p: Int, k: Int) -> Int {
+        if k == 0 { 0 } else if self.rows[p].pc == 1 || self.rows[p].pc == 2 {
+            self.total(self.rows[p].pc, k - 1) + self.rows[p].points[0]
+        } else { 0 }
+    }
+    fn ok(self) -> Bool {
+        self.total(self.start, 3) == 15 && self.rows[2].points[0] == 7
+    }
+}
+model test {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+}
+"#,
+        Outcome::Ok,
+    );
+}
+
+#[test]
+fn a_skipped_read_does_not_initialize_a_later_projection() {
+    let source = r#"
+struct State { values: Seq<Int>, skip: Bool }
+impl State {
+    action init() -> State { State { values: [0], skip: true } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool {
+        if self.skip || self.values[1] == 0 { self.values[1] == 0 } else { false }
+    }
+}
+model test {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+}
+"#;
+    let program = spock_types::load("skipped.spock", source, None)
+        .unwrap_or_else(|e| panic!("{}", e.render("skipped.spock", source)));
+    for backend in [Backend::Vm, Backend::MachineCode] {
+        let report = check_on(&program, &Options { workers: 1, ..Options::exact() }, backend);
+        assert!(matches!(report.outcome, Outcome::Error { .. }), "{:?}", report.outcome);
+    }
+}

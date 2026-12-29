@@ -75,6 +75,16 @@ enum Bind {
     },
 }
 
+/// A projection whose inputs are already in registers. Only reads of immutable
+/// values qualify, never the slots of a successor under construction.
+#[derive(Clone, Copy, PartialEq)]
+enum Projection {
+    Current(u32),
+    Field(Reg, u32),
+    Get(Reg, Reg),
+    Index(Reg, Reg),
+}
+
 /// The locals of the body being compiled, by id.
 #[derive(Clone)]
 struct Scope {
@@ -82,6 +92,8 @@ struct Scope {
     /// The depth of each local: the level of the deepest loop of the action being compiled
     /// whose iterations can change its value, 0 for none, `UNKNOWN` when not worked out.
     depths: Vec<u32>,
+    /// Successful reads dominating this part of a conditional expression.
+    projections: Vec<(Projection, Reg)>,
 }
 
 /// The depth of a local whose value may change anywhere.
@@ -89,7 +101,28 @@ const UNKNOWN: u32 = u32::MAX;
 
 impl Scope {
     fn new(n: usize) -> Scope {
-        Scope { locals: vec![None; n], depths: vec![UNKNOWN; n] }
+        Scope { locals: vec![None; n], depths: vec![UNKNOWN; n], projections: Vec::new() }
+    }
+
+    /// The straight-line prefix of a condition has run on *every* way into
+    /// either arm. Reuse those reads in that arm. Stop at the first unrelated
+    /// instruction, in particular before any jump around a short-circuit RHS.
+    /// Bound both the scan and the lookup cost for long chains of conditions.
+    fn remember_prefix(&mut self, code: &[Inst]) {
+        for &inst in code.iter().take(8 - self.projections.len()) {
+            let (read, dst) = match inst {
+                Inst::LoadCur { dst, var } => (Projection::Current(var), dst),
+                Inst::Field { dst, src, index } => (Projection::Field(src, index), dst),
+                Inst::Op2 { op: Op2::Get, dst, a, b } => (Projection::Get(a, b), dst),
+                Inst::Op2 { op: Op2::Index, dst, a, b } => (Projection::Index(a, b), dst),
+                _ => break,
+            };
+            self.projections.push((read, dst));
+        }
+    }
+
+    fn projected(&self, read: Projection) -> Option<Reg> {
+        self.projections.iter().find(|(r, _)| *r == read).map(|&(_, dst)| dst)
     }
 
     fn set(&mut self, id: LocalId, bind: Bind) {
@@ -2267,6 +2300,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn chain(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
         // Each `if` passed: its register, the label after it, and its span.
         let mut ifs = Vec::new();
+        let outer = scope.projections.len();
         let mut e = e;
         while matches!(e.kind, ExprKind::Let { .. } | ExprKind::If { .. }) {
             // As `expr` sets it for each expression it compiles. Neither is a literal.
@@ -2278,7 +2312,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     e = body;
                 }
                 ExprKind::If { cond, then, otherwise } => {
+                    let start = self.code.insts.len();
                     let c = self.expr(cond, scope)?;
+                    scope.remember_prefix(&self.code.insts[start..]);
                     let dst = self.reg();
                     let (other, end) = (self.label(), self.label());
                     self.emit(Inst::Test { cond: c, when: false, to: other });
@@ -2301,7 +2337,18 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             self.place(end);
             value = dst;
         }
+        scope.projections.truncate(outer);
         Ok(value)
+    }
+
+    fn project_field(&mut self, base: &Expr, index: u32, scope: &mut Scope) -> R<Reg> {
+        let src = self.expr(base, scope)?;
+        if let Some(r) = scope.projected(Projection::Field(src, index)) {
+            return Ok(r);
+        }
+        let dst = self.reg();
+        self.emit(Inst::Field { dst, src, index });
+        Ok(dst)
     }
 
     fn expr_kind(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
@@ -2346,20 +2393,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
             },
             ExprKind::Field(base, i) => match self.state_of(base, scope) {
-                Some(src) => self.load_field(src, *i),
-                None => {
-                    let src = self.expr(base, scope)?;
-                    let dst = self.reg();
-                    self.emit(Inst::Field { dst, src, index: *i });
-                    dst
+                Some(src) => {
+                    if src == Src::Cur
+                        && self.code.layout.fields[*i as usize].keys.is_none()
+                        && let Some(r) = scope.projected(Projection::Current(
+                            self.code.layout.fields[*i as usize].slot,
+                        ))
+                    {
+                        return Ok(r);
+                    }
+                    self.load_field(src, *i)
                 }
+                None => self.project_field(base, *i, scope)?,
             },
-            ExprKind::Component(base, i) => {
-                let src = self.expr(base, scope)?;
-                let dst = self.reg();
-                self.emit(Inst::Field { dst, src, index: *i });
-                dst
-            }
+            ExprKind::Component(base, i) => self.project_field(base, *i, scope)?,
+
             ExprKind::Index(base, key)
                 if let Some((src, field)) = self.map_field_of(base, scope) =>
             {
@@ -2376,7 +2424,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     _ => return Err(self.error("indexing a value that isn't a map or a sequence")),
                 };
                 let (b, k) = (self.expr(base, scope)?, self.expr(key, scope)?);
-                self.op2(op, b, k)
+                let read = match op {
+                    Op2::Get => Projection::Get(b, k),
+                    _ => Projection::Index(b, k),
+                };
+                scope.projected(read).unwrap_or_else(|| self.op2(op, b, k))
             }
             ExprKind::Unary(op, a) => {
                 let a = self.expr(a, scope)?;
@@ -2809,7 +2861,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             left = a;
         }
         let span = self.span;
+        let outer = scope.projections.len();
+        let start = self.code.insts.len();
         let mut x = self.expr(left, scope)?;
+        scope.remember_prefix(&self.code.insts[start..]);
         for (at, then) in levels.into_iter().rev() {
             self.span = at;
             x = match then {
@@ -2840,6 +2895,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
             };
         }
+        scope.projections.truncate(outer);
         self.span = span;
         Ok(x)
     }
