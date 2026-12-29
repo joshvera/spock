@@ -410,7 +410,17 @@ fn tlaplus_examples_corpus_exact_parity() {
             5,
         ),
         ("LoopInvariance/MCBinarySearch.tla", "LoopInvariance/MCBinarySearch.cfg", true, 27953, 6),
-        ("GermanProtocol/MCGermanControl.tla", "GermanProtocol/MCGermanControl.cfg", true, 735, 19),
+        // TLC's 735 states (1,946 generated) use Permutations(NODE).
+        // The importer stores the two nodes and fixed NoNode/Other
+        // sentinels together. A type-wide permutation would be unsound.
+        // Removing only SYMMETRY in sTLA+ gives 1,461 / 3,865 / 19.
+        (
+            "GermanProtocol/MCGermanControl.tla",
+            "GermanProtocol/MCGermanControl.cfg",
+            true,
+            1461,
+            19,
+        ),
         ("allocator/SchedulingAllocator.tla", "allocator/SchedulingAllocator.cfg", true, 1690, 7),
         (
             "allocator/AllocatorImplementation.tla",
@@ -435,6 +445,11 @@ fn tlaplus_examples_corpus_exact_parity() {
             res.code
         );
         let report = check_migrated(&res.code);
+        if tla_rel == "GermanProtocol/MCGermanControl.tla" {
+            assert_eq!(report.generated, 3865);
+            assert!(report.unchecked.is_empty());
+            assert!(res.code.contains("State::refinement"));
+        }
         assert_eq!(
             matches!(report.outcome, Outcome::Ok),
             expect_ok,
