@@ -3315,6 +3315,16 @@ impl<'a> Emitter<'a> {
                 },
                 expr.span,
             ),
+            ExprKind::Case { arms, other } => Expr::new(
+                ExprKind::Case {
+                    arms: arms
+                        .iter()
+                        .map(|(g, a)| (g.clone(), self.inline_step_action(a, depth)))
+                        .collect(),
+                    other: other.as_ref().map(|a| Box::new(self.inline_step_action(a, depth))),
+                },
+                expr.span,
+            ),
             ExprKind::If { cond, then_br, else_br } => Expr::new(
                 ExprKind::If {
                     cond: cond.clone(),
@@ -3332,6 +3342,29 @@ impl<'a> Emitter<'a> {
             ),
             _ => expr.clone(),
         }
+    }
+
+    fn enabled_case(
+        &mut self,
+        arms: &[(Expr, Expr)],
+        other: Option<&Expr>,
+        scope: &Scope,
+        mut branch: impl FnMut(&mut Self, &Expr) -> Option<String>,
+    ) -> Option<String> {
+        let mut out = String::new();
+        for (guard, action) in arms {
+            if expr_has_prime(guard) {
+                return None;
+            }
+            let g = self.emit_expr(guard, scope, Some(&Ty::Bool)).replace("self.", "st.");
+            let b = branch(self, action)?;
+            out.push_str(&format!("if {g} {{ {b} }} else "));
+        }
+        let fallback = match other {
+            Some(action) => branch(self, action)?,
+            None => "(choose _case_none: Bool { false })".to_owned(),
+        };
+        Some(format!("({out}{{ {fallback} }})"))
     }
 
     /// Recursively compute the exact unprimed enabledness guard `Enabled(<<A>>_v)` over `st: State`,
@@ -3364,6 +3397,13 @@ impl<'a> Emitter<'a> {
             && def.params.is_empty()
         {
             return self.emit_enabled_body(&def.body, scope, require_change);
+        }
+        if let ExprKind::Case { arms, other } = &expr.kind {
+            return self
+                .enabled_case(arms, other.as_deref(), scope, |em, a| {
+                    Some(em.emit_enabled_body(a, scope, require_change))
+                })
+                .unwrap_or_else(|| self.unresolved_expr("primed CASE guard in ENABLED".into()));
         }
         if !expr_has_prime(expr) {
             return self.emit_expr(expr, scope, Some(&Ty::Bool)).replace("self.", "st.");
@@ -3514,6 +3554,7 @@ impl<'a> Emitter<'a> {
                             | ExprKind::DisjList(_)
                             | ExprKind::Infix(InfixOp::Or, _, _)
                             | ExprKind::Let { .. }
+                            | ExprKind::Case { .. }
                             | ExprKind::If { .. }
                     ) {
                         has_any_prime_action = true;
@@ -4812,6 +4853,9 @@ impl<'a> Emitter<'a> {
             return format!("self.{sp}({})", a_strs.join(", "));
         }
 
+        if matches!(expr.kind, ExprKind::Let { .. }) && contains_action_case(expr, self.env) {
+            return self.emit_case_path(expr, &[], scope);
+        }
         // `LET x == e IN ActionBody`
         if matches!(expr.kind, ExprKind::Let { .. }) {
             // Unwrap nested `LET ... IN LET ... IN body` chains so pure guards in `body`
@@ -4894,30 +4938,139 @@ impl<'a> Emitter<'a> {
             return format!("if {c} {{ {t} }} else {{ {e} }}");
         }
 
-        // `CASE g1 -> Act1 [] g2 -> Act2 [] OTHER -> Act3`
-        if let ExprKind::Case { arms, other } = &expr.kind {
-            let mut out = String::new();
-            for (i, (g, act)) in arms.iter().enumerate() {
-                let gs = self.emit_expr(g, scope, Some(&Ty::Bool));
-                let acts = self.emit_action_expr(act, scope);
-                if i == 0 {
-                    out.push_str(&format!("if {gs} {{ {acts} }}"));
-                } else {
-                    out.push_str(&format!(" else if {gs} {{ {acts} }}"));
-                }
-            }
-            if let Some(o) = other {
-                let os = self.emit_action_expr(o, scope);
-                out.push_str(&format!(" else {{ {os} }}"));
-            } else {
-                out.push_str(NO_CASE_MATCH);
-            }
-            return out;
+        if matches!(expr.kind, ExprKind::Case { .. }) {
+            return self.emit_case_path(expr, &[], scope);
         }
 
         // General conjunction of guards, existential action conjuncts, inline sub-actions,
         // primed assignments, and UNCHANGED.
         self.emit_action_conjunction(expr, scope)
+    }
+
+    // A missing OTHER is observable. Consume the prefix in source order, then
+    // put the suffix inside each selected arm, before normal guard hoisting.
+    fn emit_case_path(&mut self, first: &Expr, rest: &[Expr], scope: &Scope) -> String {
+        let follow = |em: &mut Self, a: &Expr| {
+            if rest.is_empty() {
+                return em.emit_action_expr(a, scope);
+            }
+            let mut path = vec![a.clone()];
+            path.extend_from_slice(rest);
+            em.emit_action_expr(&Expr::new(ExprKind::ConjList(path), a.span), scope)
+        };
+        match &first.kind {
+            ExprKind::Case { arms, other } => {
+                let mut out = String::new();
+                for (g, a) in arms {
+                    let guard = self.emit_expr(g, scope, Some(&Ty::Bool));
+                    let body = follow(self, a);
+                    if !out.is_empty() {
+                        out.push_str(" else ");
+                    }
+                    out.push_str(&format!("if {guard} {{ {body} }}"));
+                }
+                if let Some(o) = other {
+                    let fallback = follow(self, o);
+                    out.push_str(&format!(" else {{ {fallback} }}"));
+                } else {
+                    out.push_str(NO_CASE_MATCH);
+                }
+                out
+            }
+            ExprKind::Let { defs, body } => {
+                let mut values = HashMap::new();
+                for d in defs {
+                    if !d.params.is_empty() || d.is_recursive {
+                        return self.unresolved_expr("operator LET before action CASE".into());
+                    }
+                    let value = subst_expr(&d.body, &values);
+                    values.insert(d.name.clone(), value);
+                }
+                follow(self, &subst_expr(body, &values))
+            }
+            ExprKind::If { cond, then_br, else_br } if is_action_expr(first, self.env) => {
+                let g = self.emit_expr(cond, scope, Some(&Ty::Bool));
+                let t = follow(self, then_br);
+                let f = follow(self, else_br);
+                format!("if {g} {{ {t} }} else {{ {f} }}")
+            }
+            ExprKind::Quant { kind: QuantKind::Exists, bounds, body }
+                if is_action_expr(body, self.env) =>
+            {
+                self.emit_exists_action(bounds, body, rest, scope)
+            }
+            ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, _, _)
+                if is_action_expr(first, self.env) =>
+            {
+                let arms: Vec<_> = split_disjuncts(first)
+                    .into_iter()
+                    .map(|a| format!("{{ {} }}", follow(self, a)))
+                    .collect();
+                format!("any {{ {} }}", arms.join(", "))
+            }
+            ExprKind::Prefix(PrefixOp::Unchanged, value) => {
+                // Keep the constraint even if the chosen branch also writes v.
+                let mut path = Vec::new();
+                for v in match &value.kind {
+                    ExprKind::TupleLit(xs) => xs.as_slice(),
+                    _ => std::slice::from_ref(value.as_ref()),
+                } {
+                    if !matches!(&v.kind,ExprKind::Ident(n) if self.var_set.contains(n.as_str())) {
+                        return self
+                            .unresolved_expr("non-variable UNCHANGED before action CASE".into());
+                    }
+                    let prime =
+                        Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(v.clone())), v.span);
+                    path.push(Expr::new(
+                        ExprKind::Infix(InfixOp::Eq, Box::new(prime), Box::new(v.clone())),
+                        v.span,
+                    ));
+                }
+                path.extend_from_slice(rest);
+                self.emit_action_expr(&Expr::new(ExprKind::ConjList(path), first.span), scope)
+            }
+            ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::In), lhs, rhs)
+                if let ExprKind::Postfix(PostfixOp::Prime, var) = &lhs.kind
+                    && let ExprKind::Ident(v) = &var.kind
+                    && self.var_set.contains(v.as_str())
+                    && !scope.primed_locals.contains_key(v) =>
+            {
+                // Bind once before the CASE (an empty choice stops here). Carry
+                // the value into the ordinary state builder after branching.
+                let mut inner = scope.clone();
+                let temp = fresh_local_name(&format!("case_{v}"), scope);
+                let key = format!("case-{v}");
+                let ty = self.env.vars.get(v);
+                let val = if *op == InfixOp::In {
+                    format!("one_of({})", self.emit_set_value(rhs, scope))
+                } else {
+                    self.emit_expr(rhs, scope, ty)
+                };
+                let annotation = ty
+                    .filter(|t| !matches!(t, Ty::Unknown(_)))
+                    .map(|t| format!(": {}", t.render()))
+                    .unwrap_or_default();
+                inner.primed_locals.insert(v.clone(), temp.clone());
+                inner.locals.insert(key.clone(), temp.clone());
+                let fixed = Expr::new(ExprKind::Ident(key), first.span);
+                let mut path = rest.to_vec();
+                path.push(Expr::new(
+                    ExprKind::Infix(InfixOp::Eq, lhs.clone(), Box::new(fixed)),
+                    first.span,
+                ));
+                let next =
+                    self.emit_action_expr(&Expr::new(ExprKind::ConjList(path), first.span), &inner);
+                format!("let {temp}{annotation} = {val}; {next}")
+            }
+            _ => {
+                let guard = self.emit_expr(first, scope, Some(&Ty::Bool));
+                let next = self.emit_action_expr(
+                    &Expr::new(ExprKind::ConjList(rest.to_vec()), first.span),
+                    scope,
+                );
+                format!("require {guard}; {next}")
+            }
+        }
     }
 
     fn emit_exists_action(
@@ -5070,6 +5223,10 @@ impl<'a> Emitter<'a> {
             if did_inline {
                 flat = expanded;
             }
+        }
+
+        if flat.iter().any(|e| contains_action_case(e, self.env)) {
+            return self.emit_case_path(&flat[0], &flat[1..], scope);
         }
 
         // If one of the conjuncts is an action-carrying `\E x \in S : Body`, hoist all pure
@@ -5348,66 +5505,6 @@ impl<'a> Emitter<'a> {
             let t_str = self.emit_action_expr(&then_comb, &if_scope);
             let e_str = self.emit_action_expr(&else_comb, &if_scope);
             stmts.push(format!("if {c_str} {{ {t_str} }} else {{ {e_str} }}"));
-            return stmts.join("\n        ");
-        }
-
-        // Only guards preceding an action CASE can short-circuit its evaluation.
-        // Keep later guards in the arms so they cannot hide a missing OTHER.
-        if let Some(case_idx) = flat.iter().position(|e| {
-            matches!(&e.kind, ExprKind::Case { arms, other }
-                if arms.iter().any(|(_, a)| is_action_expr(a, self.env))
-                    || other.as_deref().is_some_and(|o| is_action_expr(o, self.env)))
-        }) {
-            let case_e = flat.remove(case_idx);
-            let ExprKind::Case { arms, other } = case_e.kind else { unreachable!() };
-            let mut hoisted = Vec::new();
-            let mut rest = Vec::new();
-            for (idx, c) in flat.into_iter().enumerate() {
-                if idx < case_idx && !is_action_expr(&c, self.env) {
-                    hoisted.push(c);
-                } else {
-                    rest.push(c);
-                }
-            }
-            let mut stmts = Vec::new();
-            for g in &hoisted {
-                if self.opts.optimize && matches!(g.kind, ExprKind::Bool(true)) {
-                    continue;
-                }
-                let gs = self.emit_expr(g, scope, Some(&Ty::Bool));
-                stmts.push(format!("require {gs};"));
-            }
-            let mut out = String::new();
-            for (i, (g, act)) in arms.into_iter().enumerate() {
-                let gs = self.emit_expr(&g, scope, Some(&Ty::Bool));
-                let comb = if rest.is_empty() {
-                    act
-                } else {
-                    let mut xs = vec![act];
-                    xs.extend(rest.iter().cloned());
-                    Expr::new(ExprKind::ConjList(xs), case_e.span)
-                };
-                let acts = self.emit_action_expr(&comb, scope);
-                if i == 0 {
-                    out.push_str(&format!("if {gs} {{ {acts} }}"));
-                } else {
-                    out.push_str(&format!(" else if {gs} {{ {acts} }}"));
-                }
-            }
-            if let Some(o) = other {
-                let comb = if rest.is_empty() {
-                    *o
-                } else {
-                    let mut xs = vec![*o];
-                    xs.extend(rest.iter().cloned());
-                    Expr::new(ExprKind::ConjList(xs), case_e.span)
-                };
-                let os = self.emit_action_expr(&comb, scope);
-                out.push_str(&format!(" else {{ {os} }}"));
-            } else {
-                out.push_str(NO_CASE_MATCH);
-            }
-            stmts.push(out);
             return stmts.join("\n        ");
         }
 
@@ -12861,6 +12958,13 @@ impl<'a> Emitter<'a> {
                 let es = [(**a).clone(), (**b).clone()];
                 self.either(&es, &rest, &said, subscript, scope, budget)
             }
+            ExprKind::Case { arms, other } => {
+                self.enabled_case(arms, other.as_deref(), scope, |em, a| {
+                    let mut path = rest.clone();
+                    path.push(a.clone());
+                    em.exact_enabled(path, said.clone(), subscript, scope, budget)
+                })
+            }
             ExprKind::If { cond, then_br, else_br } if !expr_has_prime(cond) => {
                 let cond = guard(self, cond);
                 let mut other = rest.clone();
@@ -13248,6 +13352,25 @@ fn replace_standalone_self(src: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn contains_action_case(e: &Expr, env: &TypeEnv) -> bool {
+    match &e.kind {
+        ExprKind::Case { .. } => is_action_expr(e, env),
+        ExprKind::If { then_br, else_br, .. } => {
+            contains_action_case(then_br, env) || contains_action_case(else_br, env)
+        }
+        ExprKind::Let { body, .. } | ExprKind::Quant { kind: QuantKind::Exists, body, .. } => {
+            contains_action_case(body, env)
+        }
+        ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => {
+            xs.iter().any(|x| contains_action_case(x, env))
+        }
+        ExprKind::Infix(InfixOp::Or | InfixOp::And, a, b) => {
+            contains_action_case(a, env) || contains_action_case(b, env)
+        }
+        _ => false,
+    }
 }
 
 fn fresh_local_name(raw: &str, scope: &Scope) -> String {
