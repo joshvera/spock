@@ -5489,6 +5489,19 @@ fn merge_unioned_atom_types(module: &TlaModule, cfg: &TlcConfig, env: &mut TypeE
         return;
     }
     let mut pairs: Vec<(String, String)> = Vec::new();
+    // A model value has a single identity across all configured sets.
+    // atom_members keeps only its last owner, so discover overlaps directly
+    // from the complete domains, including equal sets with different names.
+    let mut owner = HashMap::new();
+    for (name, info) in &env.atom_types {
+        for atom in &info.model_atoms {
+            if let Some(prev) = owner.insert(atom, name)
+                && prev != name
+            {
+                pairs.push((prev.clone(), name.clone()));
+            }
+        }
+    }
     for def in &module.defs {
         find_atom_unions(&def.body, env, &mut pairs);
     }
@@ -5552,8 +5565,19 @@ fn merge_unioned_atom_types(module: &TlaModule, cfg: &TlcConfig, env: &mut TypeE
         }
     }
 
-    for (idx, group) in groups.into_iter().enumerate() {
-        let unified_name = if idx == 0 { "Atom".to_string() } else { format!("Atom{}", idx + 1) };
+    let mut next = 1;
+    for group in groups {
+        let unified_name = loop {
+            let ty = if next == 1 { "Atom".to_string() } else { format!("Atom{next}") };
+            next += 1;
+            if !env.atom_types.values().any(|at| at.spock_name == ty)
+                && !env.enums.contains_key(&ty)
+                && !env.consts.contains_key(&ty)
+                && !env.set_def_types.contains_key(&ty)
+            {
+                break ty;
+            }
+        };
         let mut all_atoms = Vec::new();
         let mut old_spock_names: HashSet<String> = HashSet::new();
         for name in &group {
