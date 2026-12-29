@@ -2243,9 +2243,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.emit(Inst::Call { to: at });
             }
             Yield::Flag { reg, mark, done } => {
-                // The successor must exist, so it is computed: an error in it is an error. It
-                // is built as a value, since `enabled` can run while a state is being built.
-                self.expr(e, scope)?;
+                // enabled discards the successor. Copying an unbuilt state would
+                // mark every field as read. Direct field replacements cannot fail,
+                // but their values can, so evaluate them all in order. Indexed paths
+                // still need the full update for bounds checks.
+                if self.rewrites
+                    && let ExprKind::Update { base, updates } = &e.kind
+                    && self.state_of(base, scope).is_some()
+                    && updates.iter().all(|(p, _)| matches!(p.as_slice(), [PathStep::Field(_)]))
+                {
+                    for (_, value) in updates {
+                        self.expr(value, scope)?;
+                    }
+                } else {
+                    self.expr(e, scope)?;
+                }
                 self.emit(Inst::Const { dst: reg, w: Word::TRUE });
                 self.emit(Inst::StackReset { src: mark });
                 self.emit(Inst::Jump { to: done });
