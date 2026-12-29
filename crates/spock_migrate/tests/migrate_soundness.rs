@@ -1542,7 +1542,8 @@ fn assert_ends_as_tlc(name: &str, tla: &str, cfg: &str, tlc: Tlc) -> String {
             result.typecheck_errors,
             result.code
         );
-        let report = check_migrated("migrated.spock", &result.code);
+        let program = spock_types::load("migrated.spock", &result.code, None).unwrap();
+        let report = check(&program, &Options { workers: 1, ..Options::exact() });
         assert!(report.unchecked.is_empty(), "{name}: {:?}", report.unchecked);
         let agrees = match tlc {
             Tlc::Ok(distinct) => report.outcome == Outcome::Ok && report.distinct == distinct,
@@ -1660,4 +1661,76 @@ fn an_instance_takes_its_variables_for_independent_in_its_own_fairness() {
         "L!Fair",
     );
     assert_ends_as_tlc("both flip", &both, LIVE_CFG, Tlc::Ok(2));
+}
+
+#[test]
+fn record_built_in_place_is_tested_field_by_field() {
+    let model = r#"
+---- MODULE T ----
+EXTENDS Integers
+Workers == {"w1", "w2"}
+Mk(w) == [type |-> "a", o |-> w]
+Locks == [type : {"a"}, o : Workers]
+Msg == Locks \cup [type : {"b"}, n : {0, 1}]
+VARIABLE owner
+Init == owner = {init}
+Next == owner' = owner
+Inv == {inv}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let values = [
+        r#"[type |-> "a", o |-> owner]"#,
+        r#"[[type |-> "a", o |-> "w1"] EXCEPT !.o = owner]"#,
+        r#"Mk(owner)"#,
+        r#"(IF owner = "zz" THEN [type |-> "b", n |-> 0] ELSE [type |-> "a", o |-> owner])"#,
+        r#"(CASE owner = "zz" -> [type |-> "b", n |-> 0] [] OTHER -> Mk(owner))"#,
+        r#"(LET m == Mk(owner) IN m)"#,
+        // A definition may use the ones before it.
+        r#"(LET a == owner b == Mk(a) IN b)"#,
+    ];
+    let sets = ["Msg", "Locks", r#"UNION {Locks, [type : {"b"}, n : {0, 1}]}"#];
+    for value in values {
+        for set in sets {
+            for (init, member) in [(r#""w1""#, true), (r#""none""#, false)] {
+                for (op, holds) in [(r"\in", member), (r"\notin", !member)] {
+                    let inv = format!("{value} {op} {set}");
+                    let tla = model.replace("{init}", init).replace("{inv}", &inv);
+                    let tlc = if holds { Tlc::Ok(1) } else { Tlc::Invariant };
+                    assert_ends_as_tlc(&format!("{inv} with {init}"), &tla, cfg, tlc);
+                }
+            }
+        }
+    }
+    // Field names must be the set's, and a set-valued field is a subset.
+    for (inv, holds) in [
+        (r#"[o |-> owner, n |-> 0] \in Locks"#, false),
+        (r#"[held |-> {owner}] \in [held : SUBSET Workers]"#, false),
+        (r#"[by |-> [o |-> owner]] \in [by : [o : Workers]]"#, false),
+        (r#"[o |-> owner] \in {m \in [o : {"none", "w1"}] : m.o \in Workers}"#, false),
+    ] {
+        let tla = model.replace("{init}", r#""none""#).replace("{inv}", inv);
+        let tlc = if holds { Tlc::Ok(1) } else { Tlc::Invariant };
+        assert_ends_as_tlc(inv, &tla, cfg, tlc);
+    }
+}
+
+#[test]
+fn record_domains_keep_multi_tag_arms_with_exact_nested_fields() {
+    let model = r#"---- MODULE BoundDomain ----
+EXTENDS Integers
+CONSTANT Pool
+VARIABLE owner
+Init == owner = "w1"
+Next == owner' = "w2"
+Inner == [o : Pool]
+AliasInner == Inner
+Arm == [type : {"a", "c"}, x : AliasInner]
+Msg == Arm \cup [type : {"b"}, n : {0, 1}]
+Inv == LET M == Msg IN [type |-> "c", x |-> [o |-> owner]] \in M
+===="#;
+    let cfg = "CONSTANT Pool = {\"w1\", \"w2\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    assert_ends_as_tlc("nested field", model, cfg, Tlc::Ok(2));
+    let bad = model.replace(r#"owner' = "w2""#, r#"owner' = "none""#);
+    assert_ends_as_tlc("nested field outside Pool", &bad, cfg, Tlc::Invariant);
 }

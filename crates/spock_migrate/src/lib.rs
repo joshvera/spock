@@ -9,6 +9,7 @@ mod configured_records;
 pub mod emit;
 pub mod export;
 pub mod infer;
+mod membership;
 pub mod parse;
 pub mod quint;
 
@@ -36,6 +37,7 @@ pub fn migrate_str(
     cfg_checks::apply_overrides(&mut module, &mut cfg)?;
     validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
+    membership::expand_record_membership(&mut module, &cfg);
     action::prepare_spec(&mut module, &cfg)?;
     Ok(emit::emit_configured(&module, &cfg, opts))
 }
@@ -66,6 +68,7 @@ pub fn migrate_file(
     cfg_checks::apply_overrides(&mut merged, &mut cfg)?;
     validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
+    membership::expand_record_membership(&mut merged, &cfg);
     action::prepare_spec(&mut merged, &cfg)?;
 
     let mut effective_opts = opts.clone();
