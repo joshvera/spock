@@ -4907,10 +4907,19 @@ impl<'a> Emitter<'a> {
                         kept_rest.push(r);
                     }
                 }
+                let mut bound_here = HashSet::new();
                 for (v, rhs, sp) in hoisted_assigns {
                     let expected = self.env.vars.get(&v);
                     let val = self.emit_expr(&rhs, &if_scope, expected);
-                    let next_local = format!("{}_next", self.var_names[&v]);
+                    // Later equalities constrain the same successor. Check them
+                    // before the IF so a contradiction disables both branches.
+                    if !bound_here.insert(v.clone()) {
+                        let prev = &if_scope.primed_locals[&v];
+                        stmts.push(format!("require {prev} == ({val});"));
+                        continue;
+                    }
+                    let next_local =
+                        fresh_local_name(&format!("{}_next", self.var_names[&v]), &if_scope);
                     stmts.push(format!("let {next_local} = {val};"));
                     if_scope.primed_locals.insert(v.clone(), next_local.clone());
                     // Still carry `v' = v_next` into both branches so `Self { ..self, v: v_next }` is emitted!

@@ -106,3 +106,37 @@ Good == /\ low = x
         5,
     );
 }
+
+#[test]
+fn repeated_primed_equalities_before_an_action_if_are_constraints() {
+    // Only x = 1 can meet both constraints. Rebinding x' to 2 lets the
+    // second step reach (2, 2) even though its first equality is false.
+    verify(
+        r"---- MODULE RepeatedPrime ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 1 /\ y = 0
+Next == /\ x' = x + 1
+        /\ x' = 2
+        /\ IF x' = 2 THEN y' = x ELSE y' = 0
+Good == y <= 1
+====",
+        2,
+    );
+}
+
+#[test]
+fn primed_if_binding_keeps_outer_quantifier_visible() {
+    verify(
+        r"---- MODULE PrimedName ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 1 /\ y = 0
+Next == \E x_next \in {3} :
+            /\ x' = 2
+            /\ IF x' = 2 THEN y' = x_next ELSE y' = 0
+Good == y = 0 \/ y = 3
+====",
+        2,
+    );
+}
