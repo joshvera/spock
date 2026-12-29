@@ -4828,22 +4828,51 @@ impl<'a> Emitter<'a> {
         self.emit_guard_term(guard, scope)
     }
 
+    fn guard_witness(
+        &mut self,
+        bounds: &[QuantBound],
+        scope: &Scope,
+    ) -> Option<(String, String, Scope)> {
+        let [bound] = bounds else { return None };
+        let [BoundPat::Ident(var)] = bound.pats.as_slice() else { return None };
+        if self.empty_binder(bounds)
+            || matches!(&bound.domain.kind, ExprKind::Ident(n) if self.split_vars.contains_key(n) || self.builtin_domain(n))
+        {
+            return None;
+        }
+        let Ty::Set(elem) = self.guess_expr_ty(&bound.domain, scope)? else { return None };
+        let domain = self.emit_set_value(&bound.domain, scope);
+        let item = fresh_local_name("guard_witness", scope);
+        let mut inner = scope.clone();
+        inner.locals.insert(var.clone(), item.clone());
+        inner.local_tys.insert(var.clone(), *elem);
+        Some((item, domain, inner))
+    }
+
     fn emit_guard_term(&mut self, guard: &Expr, scope: &Scope) -> String {
+        // LET preserves action context. Inline nonrecursive value bindings
+        // lazily when the body branches, so partial domains stay guarded.
+        if let ExprKind::Let { defs, body } = &guard.kind
+            && defs.iter().all(|d| d.params.is_empty() && !d.is_recursive)
+            && self.guard_conjuncts(body, scope, 8).is_some()
+        {
+            let mut expanded = (**body).clone();
+            for def in defs.iter().rev() {
+                expanded =
+                    subst_expr(&expanded, &HashMap::from([(def.name.clone(), def.body.clone())]));
+            }
+            return split_conjuncts(&expanded)
+                .into_iter()
+                .map(|term| self.emit_guard_term(term, scope))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
         // A positive existential in an action is a choice of witness.
         // Keep it at the guard's position so an earlier failing guard
         // prevents demand, and later witnesses can still report errors.
         if let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = &guard.kind
-            && let [bound] = bounds.as_slice()
-            && let [BoundPat::Ident(name)] = bound.pats.as_slice()
-            && !self.empty_binder(bounds)
-            && !matches!(&bound.domain.kind, ExprKind::Ident(n) if self.split_vars.contains_key(n) || self.builtin_domain(n))
-            && let Some(Ty::Set(elem)) = self.guess_expr_ty(&bound.domain, scope)
+            && let Some((item, domain, inner)) = self.guard_witness(bounds, scope)
         {
-            let domain = self.emit_set_value(&bound.domain, scope);
-            let item = fresh_local_name("guard_witness", scope);
-            let mut inner = scope.clone();
-            inner.locals.insert(name.clone(), item.clone());
-            inner.local_tys.insert(name.clone(), *elem);
             let test = split_conjuncts(body)
                 .into_iter()
                 .map(|term| self.emit_guard_term(term, &inner))
@@ -4902,6 +4931,16 @@ impl<'a> Emitter<'a> {
                     " let {path} = one_of((if {name} == {i} {{ {both} }} else {{ {{}} }}).subsets());"
                 ));
                 valid
+            } else if let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = &arm.kind
+                && let Some((item, domain, inner)) = self.guard_witness(bounds, scope)
+            {
+                // Every successful witness of the chosen disjunct produces
+                // a successor. Unchosen arms must contribute exactly one
+                // neutral choice and must not evaluate their domain.
+                let predicate = self.emit_expr(body, &inner, Some(&Ty::Bool));
+                let path = fresh_local_name("guard_path", scope);
+                choices.push_str(&format!(" let {path} = one_of(if {name} == {i} {{ {{Some({item}) for {item} in {domain} if {predicate}}} }} else {{ {{None}} }});"));
+                "true".into()
             } else {
                 self.emit_expr(arm, scope, Some(&Ty::Bool))
             };
