@@ -1883,7 +1883,17 @@ impl std::ops::Deref for Lowering<'_> {
 
 impl Lowering<'_> {
     fn declare(&mut self, node: Node<'_>) {
-        if matches!(node.kind(), "local_definition" | "constant_declaration") {
+        if node.kind() == "extends"
+            && node
+                .named_children(&mut node.walk())
+                .any(|m| m.kind() == "identifier_ref" && text_of(m, self) == "Bags")
+        {
+            // Use names outside the TLA+ identifier grammar. User definitions
+            // and formal parameters still take precedence in their own scope.
+            self.symbols.insert("oplus", "$bag_sum".into());
+            self.symbols.insert("ominus", "$bag_difference".into());
+            self.symbols.insert("sqsubseteq", "$subbag".into());
+        } else if matches!(node.kind(), "local_definition" | "constant_declaration") {
             for child in node.named_children(&mut node.walk()) {
                 self.declare(child);
             }

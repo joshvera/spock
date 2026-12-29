@@ -9841,6 +9841,58 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn empty_bag(&self, expr: &Expr) -> bool {
+        matches!(&expr.kind, ExprKind::Ident(n) if n == "EmptyBag" && !self.defs.contains_key(n.as_str()))
+    }
+
+    fn emit_bag_binary(
+        &mut self,
+        op: &str,
+        lhs: &Expr,
+        rhs: &Expr,
+        scope: &Scope,
+        expected: Option<&Ty>,
+    ) -> String {
+        // Bind each operand exactly once. In the absence of a count, a key
+        // contributes zero, and subtraction removes nonpositive counts.
+        let ty = expected
+            .filter(|t| matches!(t, Ty::Map(..)))
+            .cloned()
+            .or_else(|| self.guess_expr_ty(lhs, scope))
+            .or_else(|| self.guess_expr_ty(rhs, scope));
+        let mut operand = |e: &Expr| {
+            if self.empty_bag(e) {
+                let map = ty.as_ref().map(Ty::render).unwrap_or_else(|| "Map<Int, Int>".into());
+                format!("{{ let _empty: {map} = {{}}; _empty }}")
+            } else {
+                self.emit_expr(e, scope, ty.as_ref())
+            }
+        };
+        let left = operand(lhs);
+        let right = operand(rhs);
+        let a = fresh_local_name("_left_bag", scope);
+        let b = fresh_local_name("_right_bag", scope);
+        let k = fresh_local_name("_key", scope);
+        let n = fresh_local_name("_candidate", scope);
+        let count = |bag: &str, key: &str| {
+            format!("(if {key} in {bag}.keys() {{ {bag}[{key}] }} else {{ 0 }})")
+        };
+        let body = match op {
+            "$bag_sum" => format!(
+                "{{{k} -> {} + {} for {k} in {a}.keys() | {b}.keys()}}",
+                count(&a, &k),
+                count(&b, &k)
+            ),
+            "$bag_difference" => format!(
+                "{{{k} -> {a}[{k}] - {} for {k} in {{{n} for {n} in {a}.keys() if {a}[{n}] > {}}}}}",
+                count(&b, &k),
+                count(&b, &n)
+            ),
+            _ => format!("all {k} in {a}.keys() {{ {k} in {b}.keys() && {a}[{k}] <= {b}[{k}] }}"),
+        };
+        format!("{{ let {a} = {left}; let {b} = {right}; {body} }}")
+    }
+
     fn emit_apply(
         &mut self,
         callee: &Expr,
@@ -10396,12 +10448,33 @@ impl<'a> Emitter<'a> {
                     };
                     return format!("{helper}({g_recv}.node, {edges_expr}, {r})");
                 }
+                "$bag_sum" | "$bag_difference" | "$subbag" if args.len() == 2 => {
+                    return self.emit_bag_binary(fname, &args[0], &args[1], scope, expected);
+                }
+                "IsABag" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                    if self.empty_bag(&args[0]) {
+                        return "true".into();
+                    }
+                    let value = self.emit_expr(&args[0], scope, None);
+                    let b = fresh_local_name("_bag", scope);
+                    let k = fresh_local_name("_key", scope);
+                    return format!(
+                        "{{ let {b} = {value}; all {k} in {b}.keys() {{ {b}[{k}] > 0 }} }}"
+                    );
+                }
                 "SetToBag" if args.len() == 1 => {
                     let s = self.emit_expr(&args[0], scope, None);
                     let x = fresh_local_name("_x", scope);
                     return format!("{{{x} -> 1 for {x} in {s}}}");
                 }
                 "BagToSet" if args.len() == 1 => {
+                    if self.empty_bag(&args[0]) {
+                        let ty = expected
+                            .filter(|t| matches!(t, Ty::Set(_)))
+                            .map(Ty::render)
+                            .unwrap_or_else(|| "Set<Int>".into());
+                        return format!("{{ let _empty: {ty} = {{}}; _empty }}");
+                    }
                     let b = self.emit_expr(&args[0], scope, None);
                     let br = wrap_recv(&b, &args[0]);
                     let k = fresh_local_name("_k", scope);
@@ -11799,6 +11872,18 @@ impl<'a> Emitter<'a> {
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
                     match fname.as_str() {
+                        "SetToBag"
+                            if args.len() == 1 && !self.defs.contains_key(fname.as_str()) =>
+                        {
+                            if let Some(Ty::Set(item)) = self.guess_expr_ty(&args[0], scope) {
+                                return Some(Ty::Map(item, Box::new(Ty::Int)));
+                            }
+                        }
+                        "$bag_sum" | "$bag_difference" if args.len() == 2 => {
+                            return self
+                                .guess_expr_ty(&args[0], scope)
+                                .or_else(|| self.guess_expr_ty(&args[1], scope));
+                        }
                         "Head" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                             match self.guess_expr_ty(&args[0], scope) {
                                 Some(Ty::Seq(inner)) => return Some(*inner),

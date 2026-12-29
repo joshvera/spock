@@ -3878,6 +3878,15 @@ fn infer_expr(
                     "IsTreeWithRoot" if arg_tys.len() == 2 => {
                         return Ty::Bool;
                     }
+                    "$bag_sum" | "$bag_difference" | "$subbag" if arg_tys.len() == 2 => {
+                        let bag = Ty::Map(Box::new(solver.fresh()), Box::new(Ty::Int));
+                        let left = solver.unify(&arg_tys[0], &bag);
+                        let both = solver.unify(&arg_tys[1], &left);
+                        return if fname == "$subbag" { Ty::Bool } else { both };
+                    }
+                    "IsABag" if arg_tys.len() == 1 && !defs.contains_key(fname.as_str()) => {
+                        return Ty::Bool;
+                    }
                     "SetToBag" if arg_tys.len() == 1 => {
                         let e = solver.fresh();
                         let s = solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
