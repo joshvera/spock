@@ -506,3 +506,56 @@ Other == <<2, 1>>
                 constant_extension(case, root)
             del case["files"]["Parent.tla"]
             self.assertFalse(constant_extension(case, root))
+
+
+class AnonymousMessageTests(unittest.TestCase):
+    source = r"""---- MODULE Takeover ----
+Send == messages' = messages \cup {[t |-> "renew", h |-> h, e |-> host[h].epoch, s |-> Clock(h)]}
+Reply(ok) == [t |-> "lease", h |-> m.h, s |-> m.s, ok |-> ok]
+====
+"""
+    code = """type DataMsgVal =
+    | VRec10 { val: Rec10 }
+    | VRec11 { val: Rec11 }
+
+struct Rec10 { t: String, h: String, e: Int, s: Int }
+struct Rec11 { t: String, h: String, s: Int, ok: Bool }
+
+fn messages() -> Set<DataMsgVal> {
+    {VRec10 { val: _v } for _v in {Rec10 { t: "renew", h: "A", e: 2, s: 1 }}}
+    | {VRec11 { val: _v } for _v in {Rec11 { t: "lease", h: "A", s: 1, ok: true }}}
+}
+""" + SOURCE.replace("history: Seq<Int>", "history: Set<DataMsgVal>")
+    renew = {"VRec10": {"val": {"t": "renew", "h": "A", "e": 2, "s": 1}}}
+    lease = {"VRec11": {"val": {"t": "lease", "h": "A", "s": 1, "ok": True}}}
+    first = '[h |-> "A", s |-> 1, e |-> 2, t |-> "renew"]'
+    second = '[t |-> "lease", h |-> "A", s |-> 1, ok |-> TRUE]'
+
+    def check(self, *, code=None, source=None, printed=None, item=None, valid=False):
+        frames = json.loads(failure())["trace"]
+        frames[1]["state"]["history"] = [item or self.renew]
+        frames[2]["state"]["history"] = [self.lease, self.renew]
+        ref = TRACE.replace("<<>>", "{}").replace("<<1, 2>>", "{" + (printed or self.first) + "}")
+        ref = ref.replace("<<1, 2, 2>>", "{" + self.first + ", " + self.second + "}")
+        row = classify(12, ref, 12, failure(trace=frames), code=code or self.code, config=CONFIG,
+                       source=self.source if source is None else source)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_each_constructor_requires_matching_source_tag_shape_and_typed_payload(self):
+        self.check(valid=True)
+        self.check(source="")
+        self.check(item={"VRec11": self.renew["VRec10"]})
+        self.check(item=self.renew | self.lease)
+        for change in ({"t": "lease"}, {"s": True}, {"extra": 1}, {"h": "B"}):
+            self.check(item={"VRec10": {"val": self.renew["VRec10"]["val"] | change}})
+        for old, new in (("renew", "lease"), ("h |", "H |"), ("e |-> 2", "e |-> 3"),
+                         ("e |-> 2, ", ""), ("e |-> 2", "e |-> 2, e |-> 2")):
+            self.check(printed=self.first.replace(old, new))
+        for old, new in (("renew", "lease"), ("h |-> h", "h |-> h, h |-> h"),
+                         ("Send ==", r"\* Send =="), ("e |->", "other |->"),
+                         ('"renew"', "dynamic"), ("ok |->", "dynamic |->")):
+            self.check(source=self.source.replace(old, new))
+        for old, new in (("renew", "lease"), ("VRec11 { val: Rec11", "VRec10 { val: Rec10"),
+                         ("| VRec11", "| VOther"), ("ok: Bool", "ok: Int"),
+                         ("Rec10 { t:", "Rec11 { t:"), ("VRec10 { val: _v", "VRec11 { val: _v")):
+            self.check(code=self.code.replace(old, new))

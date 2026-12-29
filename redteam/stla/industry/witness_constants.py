@@ -128,6 +128,30 @@ def _module_body(source):
     return src[modules[0].end():ends[0].end()]
 
 
+def message_shapes(source):
+    """Read simple [t |-> "tag", ...] literals, retaining original field names."""
+    body = _module_body(source)
+    if not body:
+        return {}
+    # Support simple values, calls and indexing, never nested records or
+    # expressions with commas. Every occurrence must be unambiguous.
+    start = r'\[\s*t\s*\|->\s*'
+    identifier = r"[A-Za-z_][A-Za-z_0-9]*"
+    value = rf'(?:{identifier}|\d+|"[A-Za-z0-9_]+")'
+    postfix = rf'(?:\.{identifier}|\[{value}\]|\({identifier}\))'
+    field = rf'\s*({identifier})\s*\|->\s*{value}{postfix}*(?:\s*\+\s*\d+)?\s*'
+    shapes = {}
+    for match in re.finditer(start, body):
+        record = re.compile(r'"([A-Za-z0-9_]+)"\s*((?:,' + field + r')+)\]').match(body, match.end())
+        if not record or record[1] in shapes:
+            return {}
+        fields = ["t", *re.findall(field, record[2])]
+        if len(set(fields)) != len(fields):
+            return {}
+        shapes[record[1]] = frozenset(fields)
+    return shapes
+
+
 def atom_unions(source):
     """Recognize V \\cup {"s"} map values with a matching literal initializer."""
     body = _module_body(source)

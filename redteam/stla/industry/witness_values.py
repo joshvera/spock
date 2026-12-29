@@ -8,9 +8,9 @@ import json
 import re
 
 if __package__:
-    from .witness_constants import atom_unions, conditional_fields, configuration_text, named_literal
+    from .witness_constants import atom_unions, conditional_fields, configuration_text, message_shapes, named_literal
 else:
-    from witness_constants import atom_unions, conditional_fields, configuration_text, named_literal
+    from witness_constants import atom_unions, conditional_fields, configuration_text, message_shapes, named_literal
 
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -350,6 +350,40 @@ class Schema:
         payload = ("record", record, self.fields(record))
         return ("wrapped", payload, frozenset({"V" + record}))
 
+    def message_sum(self, name, arms):
+        # Anonymous structs have no matching named domain in the module.
+        # Tie each one to a unique original literal via the retained tag.
+        shapes = message_shapes(self.source)
+        variants = {}
+        fields = {}
+        if len(shapes) < 2 or len(set(shapes.values())) != len(shapes):
+            raise Unsupported
+        for arm in arms.splitlines():
+            decl = re.fullmatch(r"    \| V(Rec[0-9]+) \{ val: \1 \}", arm)
+            if not decl or "V" + decl[1] in variants:
+                raise Unsupported
+            record = decl[1]
+            ctor = "V" + record
+            payload = self.fields(record)
+            prefix = rf"\b{ctor} \{{ val: (_v_*) \}} for \1 in \{{\s*{record} \{{\s*t: "
+            tags = re.findall(prefix + r'"([A-Za-z0-9_]+)",', self.code)
+            # One payload declaration plus one literal per construction.
+            occurrences = re.findall(rf"\b{ctor}\s*\{{\s*val:", self.code)
+            if not tags or len(tags) + 1 != len(occurrences):
+                raise Unsupported
+            tag = tags[0][1]
+            if any(label != tag for _, label in tags) or shapes.get(tag) != payload.keys():
+                raise Unsupported
+            if payload.get("t") != ("String",):
+                raise Unsupported
+            for key, ty in payload.items():
+                if ty[0] not in ("String", "Int", "Bool") or fields.setdefault(key, ty) != ty:
+                    raise Unsupported
+            variants[ctor] = (tag, ("record", record, payload))
+        if unique([tag for tag, _ in variants.values()]) != shapes.keys():
+            raise Unsupported
+        return ("messages", variants, ("record", name, fields), shapes)
+
     def record_sum(self, name, field):
 
         # Erase only the importer's VRecord { val: Record } wrapper, with
@@ -366,6 +400,12 @@ class Schema:
             raise Unsupported
         if re.fullmatch(r"ConditionalVal[0-9]*", name):
             result = self.conditional_record(name, field, definitions[0])
+            self.active.remove(name)
+            return result
+        record = re.search(r"\| V(Rec[0-9]+) ", definitions[0])
+        if (record and re.fullmatch(r"DataMsgVal[0-9]*", name)
+                and named_literal(self.source, record[1]) is None):
+            result = self.message_sum(name, definitions[0])
             self.active.remove(name)
             return result
         constructors = set()
@@ -460,11 +500,21 @@ def from_json(value, ty):
         if isinstance(value, dict) and value.keys() == {"Some"}:
             return from_json(value["Some"], ty[1])
         raise Unsupported
-    if kind == "wrapped":
+    if kind in ("wrapped", "messages"):
         if not isinstance(value, dict) or len(value) != 1:
             raise Unsupported
         name, payload = next(iter(value.items()))
-        if name not in ty[2] or not isinstance(payload, dict) or payload.keys() != {"val"}:
+        if not isinstance(payload, dict) or payload.keys() != {"val"}:
+            raise Unsupported
+        if kind == "messages":
+            if name not in ty[1]:
+                raise Unsupported
+            tag, record = ty[1][name]
+            result = from_json(payload["val"], record)
+            if payload["val"]["t"] != tag:
+                raise Unsupported
+            return result
+        if name not in ty[2]:
             raise Unsupported
         return from_json(payload["val"], ty[1])
     if kind == "atom" and isinstance(value, str) and value in ty[1]:
@@ -507,6 +557,13 @@ class PrintedValue(Reader):
         kind = ty[0]
         if kind == "Bool":
             return self.read("TRUE|FALSE")
+        if kind == "messages":
+            self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
+            record = self.parse(ty[2])
+            fields = dict(record)
+            if "t" not in fields or ty[3].get(fields["t"][1:-1]) != fields.keys():
+                raise Unsupported
+            return record
         if kind == "present":
             return self.parse(ty[1])
         if kind == "wrapped":
