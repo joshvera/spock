@@ -432,6 +432,10 @@ impl TypeEnv {
 
 /// Union-find type solver.
 struct Solver {
+    /// Only widen heterogeneous record slots on the configured-layout retry.
+    join_fields: bool,
+    /// Exact payload inclusions discovered while joining field producers.
+    field_supersets: HashMap<String, HashSet<String>>,
     string_enums: bool,
     next_var: usize,
     subst: HashMap<usize, Ty>,
@@ -453,6 +457,8 @@ struct Solver {
 impl Solver {
     fn new(string_enums: bool) -> Self {
         Self {
+            join_fields: false,
+            field_supersets: HashMap::new(),
             string_enums,
             next_var: 0,
             subst: HashMap::new(),
@@ -543,6 +549,103 @@ impl Solver {
         self.head(ty).clone()
     }
 
+    fn unify_field(&mut self, slot: &Ty, value: &Ty, env: &mut TypeEnv) -> Ty {
+        self.field_join(slot, value, env).unwrap_or_else(|| self.unify(slot, value))
+    }
+
+    // A record field can hold an ordinary model value or a nested
+    // record. Preserve their disjoint shapes across constructors and
+    // EXCEPT updates. Never widen a declared record domain here.
+    fn field_join(&mut self, field: &Ty, value: &Ty, env: &mut TypeEnv) -> Option<Ty> {
+        if !self.join_fields || self.pass == 0 {
+            return None;
+        }
+        let Ty::Var(id) = field else { return None };
+        let old = self.resolve_head(field);
+        let next = self.resolve_head(value);
+        if old == next
+            || !matches!(old, Ty::Struct(_) | Ty::Sum(_))
+            || !matches!(next, Ty::Struct(_) | Ty::Sum(_))
+        {
+            return None;
+        }
+
+        // Variant tags must be recoverable from the TLA+ value. In
+        // particular two values with identical field names can coincide.
+        let parts = sum_parts(&old, &next, env);
+        let mut keys = BTreeSet::new();
+        let mut atom_seen = false;
+        for ty in &parts {
+            match ty {
+                Ty::Int => (),
+                Ty::Atom(_) if !atom_seen => atom_seen = true,
+                Ty::Struct(n) => {
+                    let fields = &env.structs.get(n)?.fields;
+                    if !keys.insert(fields.iter().map(|(k, _)| k).collect::<BTreeSet<_>>()) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if keys.is_empty() || !self.nonrecursive_payload(field, &parts, env) {
+            return None;
+        }
+        let result = find_or_create_sum_from_parts(parts, "field", env);
+        if let Ty::Sum(wider) = &result {
+            for t in [&old, &next] {
+                if let Ty::Sum(n) = t
+                    && n != wider
+                {
+                    self.field_supersets.entry(n.clone()).or_default().insert(wider.clone());
+                }
+            }
+        }
+        self.bind(*id, result.clone());
+        Some(result)
+    }
+
+    // A Var can occur indirectly through a named record or sum, which
+    // the ordinary substitution check treats as a leaf. Reject a field
+    // widening that would require an infinitely sized payload.
+    fn nonrecursive_payload<'a>(&'a self, field: &Ty, parts: &'a [Ty], env: &'a TypeEnv) -> bool {
+        let mut pending = parts.iter().collect::<Vec<_>>();
+        let mut visited = HashSet::new();
+        while let Some(ty) = pending.pop() {
+            match ty {
+                Ty::Var(id) if ty != field => {
+                    let Some(bound) = self.subst.get(id) else { return false };
+                    pending.push(bound);
+                }
+                Ty::Struct(n) => {
+                    if visited.insert(n) {
+                        let Some(sd) = env.structs.get(n) else { return false };
+                        pending.extend(sd.fields.iter().map(|(_, t)| t));
+                    }
+                }
+                Ty::Sum(n) => {
+                    if visited.insert(n) {
+                        let Some(sd) = env.sums.get(n) else { return false };
+                        pending.extend(sd.variants.iter().map(|(_, t)| t));
+                    }
+                }
+                Ty::Bool
+                | Ty::Str
+                | Ty::Atom(_)
+                | Ty::Int
+                | Ty::Nat
+                | Ty::Alias(_)
+                | Ty::Range { .. } => (),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn field_widens(&self, from: &str, to: &str) -> bool {
+        self.field_supersets.get(from).is_some_and(|s| s.contains(to))
+    }
+
     fn unify(&mut self, a_in: &Ty, b_in: &Ty) -> Ty {
         let a_var = match a_in {
             Ty::Var(id) => Some(*id),
@@ -612,6 +715,7 @@ impl Solver {
                 v
             }
             (Ty::Struct(_), Ty::TaggedEnum(_)) => b.clone(),
+            (Ty::Sum(x), Ty::Sum(y)) if self.field_widens(x, y) => b.clone(),
             (Ty::Sum(_), _) => a.clone(),
             (_, Ty::Sum(_)) => b.clone(),
             (Ty::Set(x), Ty::Set(y)) => Ty::Set(Box::new(self.unify(x, y))),
@@ -748,9 +852,9 @@ impl Solver {
             (_, Ty::Unknown(_)) => a.clone(),
             _ => a.clone(),
         };
-        // Only rebind an already-resolved Ty::Var when upgrading `Map<1..=N, T>` or `Tuple(..)` -> `Seq<T>`
-        // (or `Set<...>` -> `Set<Seq<T>>`) so TLA+ sequences unify cleanly without over-narrowing `Int`/`Set`.
-        fn is_type_upgrade(old: &Ty, new: &Ty) -> bool {
+        // Only propagate known representation upgrades through a previously resolved Var.
+        // In particular, joining sums must preserve every original payload.
+        fn is_type_upgrade(solver: &Solver, old: &Ty, new: &Ty) -> bool {
             match (old, new) {
                 (Ty::Unknown(_), other) if !matches!(other, Ty::Unknown(_) | Ty::Var(_)) => true,
                 (Ty::Map(..) | Ty::Tuple(..), Ty::Seq(..)) => true,
@@ -761,16 +865,17 @@ impl Solver {
                 }
                 (Ty::Seq(..), Ty::Map(..)) => true,
                 (Ty::Struct(_), Ty::TaggedEnum(_)) => true,
+                (Ty::Sum(x), Ty::Sum(y)) => solver.field_widens(x, y),
                 (o, Ty::Sum(_)) if !matches!(o, Ty::Sum(_)) => true,
                 (o, Ty::Option(_)) if !matches!(o, Ty::Option(_)) => true,
                 (Ty::Option(o), Ty::Option(n))
                 | (Ty::Set(o), Ty::Set(n))
-                | (Ty::Seq(o), Ty::Seq(n)) => is_type_upgrade(o, n),
+                | (Ty::Seq(o), Ty::Seq(n)) => is_type_upgrade(solver, o, n),
                 (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
-                    is_type_upgrade(k1, k2) || is_type_upgrade(v1, v2)
+                    is_type_upgrade(solver, k1, k2) || is_type_upgrade(solver, v1, v2)
                 }
                 (Ty::Tuple(ts1), Ty::Tuple(ts2)) if ts1.len() == ts2.len() => {
-                    ts1.iter().zip(ts2).any(|(a, b)| is_type_upgrade(a, b))
+                    ts1.iter().zip(ts2).any(|(a, b)| is_type_upgrade(solver, a, b))
                 }
                 _ => false,
             }
@@ -780,23 +885,23 @@ impl Solver {
                 (self.resolve(&a), self.resolve(&res)),
                 (Ty::Seq(o), Ty::Seq(n))
                     if matches!((o.as_ref(), n.as_ref()), (Ty::Tuple(_), Ty::Tuple(_)))
-                        && is_type_upgrade(&o, &n)
+                        && is_type_upgrade(self, &o, &n)
             );
         let b_seq_up = b_var.is_some()
             && matches!(
                 (self.resolve(&b), self.resolve(&res)),
                 (Ty::Seq(o), Ty::Seq(n))
                     if matches!((o.as_ref(), n.as_ref()), (Ty::Tuple(_), Ty::Tuple(_)))
-                        && is_type_upgrade(&o, &n)
+                        && is_type_upgrade(self, &o, &n)
             );
         if let Some(id) = a_var
-            && (is_type_upgrade(&a, &res) || a_seq_up)
+            && (is_type_upgrade(self, &a, &res) || a_seq_up)
         {
             let target = if a_seq_up { self.resolve(&res) } else { res.clone() };
             self.bind(id, target);
         }
         if let Some(id) = b_var
-            && (is_type_upgrade(&b, &res) || b_seq_up)
+            && (is_type_upgrade(self, &b, &res) || b_seq_up)
         {
             let target = if b_seq_up { self.resolve(&res) } else { res.clone() };
             self.bind(id, target);
@@ -832,6 +937,7 @@ fn infer_layout(
 ) -> TypeEnv {
     let mut env = TypeEnv::default();
     let mut solver = Solver::new(string_enums);
+    solver.join_fields = shared_atoms;
 
     let defs_by_name: HashMap<String, &OpDef> =
         module.defs.iter().map(|d| (d.name.clone(), d)).collect();
@@ -4365,7 +4471,7 @@ fn infer_expr(
                 let sfields = sd.fields.clone();
                 for (fk, ft) in &sfields {
                     if let Some((_, et)) = field_tys.iter().find(|(k, _)| k == fk) {
-                        solver.unify(ft, et);
+                        solver.unify_field(ft, et, env);
                     }
                 }
                 return Ty::Struct(sname);
@@ -4589,7 +4695,11 @@ fn infer_expr(
                     }
                 }
                 let vt = infer_expr(&upd.value, locals, defs, op_sigs, var_set, env, solver);
-                let unified_v = solver.unify(&cur, &vt);
+                let unified_v = if matches!(upd.path.last(), Some(ExceptStep::Field(_))) {
+                    solver.unify_field(&cur, &vt, env)
+                } else {
+                    solver.unify(&cur, &vt)
+                };
                 if upd.path.len() == 1
                     && matches!(upd.path[0], ExceptStep::Index(_))
                     && let Ty::Map(mk, _) = solver.resolve(&bt)
@@ -6571,7 +6681,7 @@ fn sum_variant_name(ty: &Ty) -> String {
     }
 }
 
-fn find_or_create_sum_type(a: &Ty, b: &Ty, hint_name: &str, env: &mut TypeEnv) -> Ty {
+fn sum_parts(a: &Ty, b: &Ty, env: &TypeEnv) -> Vec<Ty> {
     let mut parts: Vec<Ty> = Vec::new();
     for t in [a, b] {
         if let Ty::Sum(sn) = t
@@ -6586,7 +6696,11 @@ fn find_or_create_sum_type(a: &Ty, b: &Ty, hint_name: &str, env: &mut TypeEnv) -
             parts.push(t.clone());
         }
     }
-    find_or_create_sum_from_parts(parts, hint_name, env)
+    parts
+}
+
+fn find_or_create_sum_type(a: &Ty, b: &Ty, hint_name: &str, env: &mut TypeEnv) -> Ty {
+    find_or_create_sum_from_parts(sum_parts(a, b, env), hint_name, env)
 }
 
 fn find_or_create_sum_from_parts(parts: Vec<Ty>, hint_name: &str, env: &mut TypeEnv) -> Ty {
@@ -7756,7 +7870,32 @@ fn collect_temporal_var_domains(
 
 #[cfg(test)]
 mod solver_tests {
-    use super::{Solver, Ty};
+    use super::{Solver, StructDef, Ty, TypeEnv};
+
+    #[test]
+    fn field_joins_reject_recursive_and_overlapping_record_payloads() {
+        let mut env = TypeEnv::default();
+        let mut solver = Solver::new(false);
+        solver.join_fields = true;
+        solver.pass = 1;
+        let slot = solver.fresh();
+        solver.unify(&slot, &Ty::Struct("Empty".into()));
+        for (name, key, ty) in [
+            ("Empty", "flag", Ty::Bool),
+            ("Overlap", "flag", Ty::Bool),
+            ("Loop", "child", slot.clone()),
+        ] {
+            env.structs.insert(
+                name.into(),
+                StructDef { name: name.into(), fields: vec![(key.into(), ty)] },
+            );
+        }
+        for name in ["Overlap", "Loop"] {
+            assert!(solver.field_join(&slot, &Ty::Struct(name.into()), &mut env).is_none());
+            assert_eq!(solver.resolve(&slot), Ty::Struct("Empty".into()));
+        }
+        assert!(env.sums.is_empty());
+    }
 
     #[test]
     fn long_alias_chains_resolve_without_creating_recursive_option_types() {

@@ -7,7 +7,9 @@ fn check_model(source: &str, cfg: &str, optimize: bool) -> Outcome {
     assert!(import.typecheck_errors.is_empty(), "{:?}\n{}", import.typecheck_errors, import.code);
     assert!(import.diagnostics.is_empty(), "{:?}", import.diagnostics);
     let p = spock_types::load("model.spock", &import.code, None).unwrap();
-    check(&p, &Options { workers: 1, ..Options::exact() }).outcome
+    let result = check(&p, &Options { workers: 1, ..Options::exact() });
+    assert!(result.unchecked.is_empty());
+    result.outcome
 }
 
 #[test]
@@ -52,4 +54,62 @@ Bad == item.detail = 0
     let invalid = src.replace("n |-> 1", "n |-> Unbound");
     let imp = migrate_str(&invalid, Some(cfg), &MigrateOptions::default());
     assert!(imp.is_err() || !imp.unwrap().typecheck_errors.is_empty());
+}
+
+#[test]
+fn wire_payloads_keep_distinct_model_values_ordinals_and_records() {
+    let src = r#"---- MODULE Transfer ----
+EXTENDS Naturals
+CONSTANT Slots, Packed
+VARIABLE item
+Make(s,p) == [s |-> IF p = 0 THEN s ELSE p]
+High == [e : 1..2, n : 1..2]
+Wire(id) == IF id.s = 1 THEN [pid |-> [e |-> 2, n |-> id.s]] ELSE [pid |-> id.s]
+Send(id) == IF Packed THEN [payload |-> Wire(id), seq |-> 0] ELSE [payload |-> id]
+Read(m) == IF m.pid \in High THEN m.pid.e ELSE 0
+Init == \E s \in Slots: item = Make(s,0)
+Next == \E s \in Slots: item' = Make(s,1)
+Spec == Init /\ [][Next]_item
+Good == Read(Send(item).payload) = (IF item.s = 1 THEN 2 ELSE 0)
+Bad == Read(Send(item).payload) = 0
+===="#;
+    let cfg = "CONSTANTS Slots = {s1} Packed = TRUE\nSPECIFICATION Spec\nINVARIANTS Good Bad";
+    for optimize in [false, true] {
+        let outcome = check_model(src, cfg, optimize);
+        assert!(
+            matches!(&outcome, Outcome::InvariantViolated { name, trace, .. }
+                  if name.ends_with("bad") && trace.len() == 2),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn a_guarded_projection_distinguishes_the_record_before_and_after_except() {
+    let src = r#"---- MODULE EchoQ ----
+EXTENDS Naturals
+CONSTANT Packed
+VARIABLE kid
+None == [label |-> "none", empty |-> TRUE]
+Link(i) == [pe |-> i, pid |-> 1]
+Pack(i) == IF Packed THEN [echo |-> Link(i), seq |-> i] ELSE [seq |-> i]
+Init == kid = [pending |-> TRUE, echo |-> None]
+Next == LET m == Pack(2)
+        IN kid' = [kid EXCEPT !.pending = FALSE, !.echo = m.echo]
+Spec == Init /\ [][Next]_kid
+Good == kid.pending \/ kid.echo.pe = 2
+Bad == kid.pending
+===="#;
+    let cfg = "CONSTANT Packed = TRUE\nSPECIFICATION Spec\nINVARIANTS Good Bad";
+    for optimize in [false, true] {
+        let outcome = check_model(src, cfg, optimize);
+        assert!(
+            matches!(&outcome, Outcome::InvariantViolated { name, trace, .. }
+                  if name.ends_with("bad") && trace.len() == 2),
+            "{outcome:?}"
+        );
+        let demanded = src.replace(r"kid.pending \/ kid.echo.pe", "kid.echo.pe");
+        let outcome = check_model(&demanded, cfg, optimize);
+        assert!(matches!(outcome, Outcome::Error { message, .. } if message.contains("initial")));
+    }
 }
