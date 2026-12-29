@@ -125,6 +125,22 @@ impl Found {
     }
 }
 
+/// A single cheap transition on a narrow chain can take less time than
+/// reading the host's memory statistics. Bound the gap between samples in
+/// both transitions and wall time. Explicit budgets never use this shortcut.
+fn sample_chain(depth: u32, since: Duration) -> bool {
+    depth == 1 || depth.is_multiple_of(32) || since >= Duration::from_micros(250)
+}
+
+#[test]
+fn chain_probes_are_bounded_by_depth_and_time() {
+    let short = Duration::from_micros(249);
+    assert!(sample_chain(1, short));
+    assert!(!sample_chain(31, short));
+    assert!(sample_chain(32, short));
+    assert!(sample_chain(33, Duration::from_micros(250)));
+}
+
 #[test]
 fn memory_sampling_counts_successors_across_parents() {
     let mut found = Found::default();
@@ -1984,6 +2000,7 @@ impl Search<'_, '_> {
         const INLINE_LEVEL_US_MAX: u128 = 200;
         let shared = self.shared;
         let mut depth = u32::from(!self.frontiers[0].is_empty());
+        let mut last_host_check = Instant::now();
         let mut prev_generated: u64 = 0;
         let mut prev_level_us: u128 = 0;
         // Coordinator-owned writer & scratch for small, low-fanout frontiers: avoids waking
@@ -2057,15 +2074,26 @@ impl Search<'_, '_> {
                 unsafe { shared.grow_tables() };
             }
             shared.grow.requested.store(false, Ordering::Release);
-            if !shared.check_memory(0) {
-                return (
-                    Outcome::Error {
-                        message: crate::memory::OUT_OF_MEMORY.to_owned(),
-                        span: None,
-                        trace: Vec::new(),
-                    },
-                    depth,
-                );
+            let chain = frontier.len() == 1
+                && matches!(found.as_slice(), [one] if one.generated == 1 && one.new.len() == 1
+                    && one.violations.is_empty() && one.event.is_none());
+            if !chain
+                || shared.budget.max_bytes.is_some()
+                || sample_chain(depth, last_host_check.elapsed())
+                || shared.oom.load(Ordering::Acquire)
+                || crate::memory::is_oom_tripped()
+            {
+                if !shared.check_memory(0) {
+                    return (
+                        Outcome::Error {
+                            message: crate::memory::OUT_OF_MEMORY.to_owned(),
+                            span: None,
+                            trace: Vec::new(),
+                        },
+                        depth,
+                    );
+                }
+                last_host_check = Instant::now();
             }
             if let Some(limit) = shared.expired() {
                 let new = found.iter().map(|f| f.new.len()).sum::<usize>();
@@ -3668,7 +3696,7 @@ fn expand_level<'s>(
             level.cut.store(0, Ordering::Release);
             return;
         }
-        // Initial enumeration and each completed level already sample the host
+        // Initial enumeration and the level coordinator already sample the host
         // reserve. Don't make every worker (even an idle one) sample it again
         // on its first claim. Keep the first probe for explicit memory limits.
         let probe =
