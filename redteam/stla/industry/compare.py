@@ -4,9 +4,9 @@ import json
 import re
 
 if __package__:
-    from .witness_values import Schema, same_value
+    from .witness_values import Schema, enum_labels, same_value
 else:
-    from witness_values import Schema, same_value
+    from witness_values import Schema, enum_labels, same_value
 
 EXIT = {"ok": 0, "deadlock": 11, "invariant": 12, "property": 13, "step_property": 13}
 SUCCESS = "Model checking completed. No error has been found."
@@ -70,6 +70,24 @@ def _snake(name: str) -> str:
     return re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
 
 
+# Keep in sync with spock_migrate::infer::escape_spock_keyword.
+FIELD_KEYWORDS = {
+    "in": "input", "self": "p", "type": "kind", "match": "matched", "let": "let_v",
+    "fn": "fn_v", "action": "act", "model": "mdl", "spec": "spc", "struct": "strct",
+    "impl": "imp", "trait": "trt", "const": "cst", "use": "used", "any": "any_v",
+    "all": "all_v", "exists": "exists_v", "choose": "chosen", "require": "req",
+    "if": "if_v", "else": "else_v", "for": "for_v", "true": "true_v", "false": "false_v",
+    "init": "init_v",
+}
+
+
+def _field_name(name):
+    # TLA+ permits identifiers that are keywords in Spock. Mirror the
+    # importer's escaping and still require a one-to-one match in every state.
+    key = _snake(name)
+    return FIELD_KEYWORDS.get(key, key)
+
+
 def _configured(target, config: str, code: str) -> bool:
     """Exclude projections, overrides, symmetry and ambiguous target names."""
     cfg = re.sub(r"\\\*.*", "", config)
@@ -102,9 +120,9 @@ def _configured(target, config: str, code: str) -> bool:
     return entries.count("State::" + name) == 1
 
 
-def _compare_states(body, headers, trace, code) -> str | None:
+def _compare_states(body, headers, trace, code, labels) -> str | None:
     try:
-        fields = Schema(code).fields("State")
+        fields = Schema(code, labels).fields("State")
     except (ValueError, RecursionError):
         return "state-schema"
     record_names = {}
@@ -130,12 +148,12 @@ def _compare_states(body, headers, trace, code) -> str | None:
             entry = re.fullmatch(r"(?:/\\ )?([A-Za-z_]\w*) = (.+)", line, re.DOTALL)
             if not entry:
                 return "state-format"
-            field = _snake(entry[1])
+            field = _field_name(entry[1])
             if field in seen or field not in fields:
                 return "state-schema"
             seen[field] = entry[1]
             value, ty = frame["state"][field], fields[field]
-            if not same_value(entry[2], value, ty, record_names, _snake):
+            if not same_value(entry[2], value, ty, record_names, _field_name):
                 return "state-value"
         if seen.keys() != fields.keys() or (raw_names is not None and raw_names != seen):
             return "state-schema"
@@ -166,9 +184,12 @@ def _finite_witness(result, report, reference, migration, code, config) -> str |
         or "TODO" in code
         or SUCCESS in reference
         or "Exception " in reference
-        or "string-set enums:" in migration
         or "\ufffd" in reference
     ):
+        return "diagnostics"
+    try:
+        labels = enum_labels(migration, code, _unique)
+    except (ValueError, RecursionError):
         return "diagnostics"
     if not _configured(target, config, code):
         return "configuration"
@@ -202,7 +223,7 @@ def _finite_witness(result, report, reference, migration, code, config) -> str |
     result["ref_trace_length"] = len(headers)
     if len(headers) != len(trace) or headers[0].start() != 0:
         return "length"
-    return _compare_states(body, headers, trace, code)
+    return _compare_states(body, headers, trace, code, labels)
 
 
 def classify(

@@ -67,3 +67,63 @@ class StructuredWitnessTests(unittest.TestCase):
                          ("Set<Bad>", "struct Bad { items: Set<Bad> }\n"),
                          ("Set<Thing>", "struct Thing { x: Int }\ntype Thing = 0..5;\n")):
             self.check(ty, [], "{}", declarations=decl, expected=False)
+
+
+class EnumWitnessTests(unittest.TestCase):
+    labels = {"Phase": [["idle", "Idle"], ["busy", "Busy"], ["done", "Done"]]}
+    code = "type Phase =\n    | Idle\n    | Busy\n    | Done\n\n" + SOURCE.replace("phase: String", "phase: Phase")
+
+    def check(self, *, labels=None, code=None, ref=TRACE, value="Busy", expected=False):
+        frames = json.loads(failure())["trace"]
+        for frame, label in zip(frames, ("Idle", value, "Done")):
+            frame["state"]["phase"] = label
+        if not isinstance(labels, str):
+            labels = json.dumps(self.labels if labels is None else labels)
+        log = ("optimizations:\n  - string-set enums: synthesized 1 compact unit enum(s)\n"
+               "  - string-set labels: " + labels + "\n")
+        row = classify(12, ref, 12, failure(trace=frames), code=code or self.code, config=CONFIG,
+                       migration=log)
+        self.assertFalse(row["eligible"])
+        status = "witness-match" if expected else "same-failure-class-review"
+        self.assertEqual(row["status"], status, row)
+
+    def test_only_proven_constructor_pairs_preserve_the_original_string(self):
+        self.check(expected=True)
+        self.check(value="busy")
+        self.check(value="Done")
+        self.check(value={"Busy": None})
+        self.check(ref=TRACE.replace('"busy"', '"Busy"'))
+        self.check(ref=TRACE.replace('"busy"', "Busy"))
+        self.check(code=self.code.replace("    | Busy", "    | Other"))
+        self.check(code=self.code.replace("    | Done", "    | Done\n    | Extra"))
+        self.check(code=self.code + "type Phase = | Another\n")
+        self.check(code=self.code.replace("    | Busy", "    | Busy { n: Int }"))
+
+    def test_incomplete_or_ambiguous_label_maps_cannot_certify_a_trace(self):
+        entries = self.labels["Phase"]
+        for labels in (
+            {}, {"Phase": []}, {"Other": entries}, {"Phase": entries[:-1]},
+            {"Phase": entries[::-1]}, {"Phase": entries + [["Busy", "Busy"]]},
+            {"Phase": entries + [["busy", "Other"]]}, {"Phase": entries + [["x", "X"]]},
+            {"Phase": [entries[0], ["busy", "Done"], entries[2]]},
+            {"Phase": [entries[0], ["busy", []], entries[2]]},
+            "{}", '{"Phase":[],' + json.dumps(self.labels)[1:],
+            json.dumps(self.labels) + "\n  - string-set labels: {}",
+            json.dumps(self.labels) + " trailing",
+        ):
+            with self.subTest(labels=labels):
+                self.check(labels=labels)
+
+    def test_field_renaming_is_consistent_and_collision_free(self):
+        ref = TRACE.replace("phase =", "exists =")
+        code = SOURCE.replace("phase: String", "exists_v: String")
+        frames = json.loads(failure())["trace"]
+        for frame in frames:
+            frame["state"]["exists_v"] = frame["state"].pop("phase")
+        for text, expected in (
+            (ref, "witness-match"),
+            (ref.replace("exists =", "exists_v =", 1), "same-failure-class-review"),
+            (ref.replace("delta =", "exists_v ="), "same-failure-class-review"),
+        ):
+            row = classify(12, text, 12, failure(trace=frames), code=code, config=CONFIG)
+            self.assertEqual(row["status"], expected)

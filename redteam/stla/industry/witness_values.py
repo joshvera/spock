@@ -4,6 +4,7 @@ TLC prints a function as a tuple or record when its domain permits it.
 Spock reports maps as lists of pairs and sets, sequences and tuples as lists.
 Only the field type tells us where order matters and where keys must be unique.
 """
+import json
 import re
 
 
@@ -59,8 +60,59 @@ class Reader:
         return result
 
 
+def _constructor(raw):
+    # Independent check against the importer's ASCII to_variant_name.
+    chunks = re.findall(r"[A-Za-z0-9]+", raw)
+    name = "".join(part[0].upper() + part[1:] for part in chunks) or "Empty"
+    return "M" + name if name[0].isdigit() else name
+
+
+def enum_labels(migration, code, unique_object):
+    """Only accept one complete, bijective mapping per generated unit enum."""
+    if "string-set enums:" not in migration and "string-set labels:" not in migration:
+        return {}
+    if migration.count("string-set enums:") != 1 or migration.count("string-set labels:") != 1:
+        raise Unsupported
+    pair = re.search(
+        r"^  - string-set enums: synthesized ([1-9]\d*) compact unit enum\(s\)\n"
+        r"  - string-set labels: (.+)$", migration, re.MULTILINE
+    )
+    if pair is None:
+        raise Unsupported
+    data = json.loads(pair[2], object_pairs_hook=unique_object)
+    if not isinstance(data, dict) or len(data) != int(pair[1]):
+        raise Unsupported
+    labels = {}
+    for name, entries in data.items():
+        if not re.fullmatch(IDENT, name) or not isinstance(entries, list) or not entries:
+            raise Unsupported
+        if len(re.findall(rf"^(?:type|struct) {name}\b", code, re.MULTILINE)) != 1:
+            raise Unsupported
+        forward = {}
+        for entry in entries:
+            if not isinstance(entry, list) or len(entry) != 2:
+                raise Unsupported
+            raw, ctor = entry
+            if (
+                not isinstance(raw, str)
+                or not re.fullmatch(STRING, '"' + raw + '"')
+                or _constructor(raw) != ctor
+                or ctor in forward
+            ):
+                raise Unsupported
+            forward[ctor] = '"' + raw + '"'
+        # The importer prints the same sequence of constructors in both outputs.
+        declaration = rf"^type {name}\s*=" + "".join(rf"\s*\|\s*{ctor}" for ctor in forward)
+        if not re.search(declaration + r"(?=\n\n|\n?\Z)", code, re.MULTILINE):
+            raise Unsupported
+        labels[name] = forward
+    return labels
+
+
+
 class Schema:
-    def __init__(self, code):
+    def __init__(self, code, labels):
+        self.labels = labels
         self.code = code
         self.records = {}
         self.active = set()
@@ -109,6 +161,8 @@ class Schema:
             if len(args) != (2 if name == "Map" else 1):
                 raise Unsupported
             return (name, *args)
+        if name in self.labels:
+            return ("enum", self.labels[name])
         # Named integer ranges retain their underlying numeric representation.
         aliases = re.findall(rf"^type {name}\s*=\s*([^;\n]+);", self.code, re.MULTILINE)
         if aliases:
@@ -135,6 +189,8 @@ def mapping(pairs):
 
 def from_json(value, ty):
     kind = ty[0]
+    if kind == "enum" and isinstance(value, str) and value in ty[1]:
+        return ty[1][value]
     if kind == "Bool" and type(value) is bool:
         return "TRUE" if value else "FALSE"
     if kind == "String" and isinstance(value, str) and re.fullmatch(STRING, '"' + value + '"'):
@@ -171,7 +227,7 @@ class PrintedValue(Reader):
         kind = ty[0]
         if kind == "Bool":
             return self.read("TRUE|FALSE")
-        if kind == "String":
+        if kind in ("String", "enum"):
             return self.read(STRING)
         if kind in ("Int", "Nat"):
             return self.read(INTEGER)
@@ -226,7 +282,9 @@ class PrintedValue(Reader):
             return frozenset((str(i), v) for i, v in enumerate(elems, start=1))
         if self.take("["):
             def field():
-                k = from_json(self.read(IDENT), key)
+                if key[0] not in ("String", "enum"):
+                    raise Unsupported
+                k = '"' + self.read(IDENT) + '"'
                 self.require("|->")
                 return k, self.parse(value)
             entries = self.items("]", field)
