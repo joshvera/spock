@@ -3673,7 +3673,12 @@ fn expand_level<'s>(
             level.cut.store(0, Ordering::Release);
             return;
         }
-        if shared.expired().is_some() || ((claims_done & 0x3f) == 0 && !shared.check_memory(0)) {
+        // Initial enumeration and each completed level already sample the host
+        // reserve. Don't make every worker (even an idle one) sample it again
+        // on its first claim. Keep the first probe for explicit memory limits.
+        let probe =
+            claims_done & 0x3f == 0 && (claims_done != 0 || shared.budget.max_bytes.is_some());
+        if shared.expired().is_some() || (probe && !shared.check_memory(0)) {
             level.cut.store(0, Ordering::Release);
             return;
         }
