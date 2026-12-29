@@ -2504,6 +2504,7 @@ pub struct LivePred {
     /// Only predicates exclusive to model fairness can wait for candidate cycles.
     pub formula: bool,
     pub f: FnId,
+    /// Positional arguments. Out-of-scope binder slots retain their false padding.
     pub args: Vec<crate::report::Value>,
     pub label: String,
 }
@@ -2561,10 +2562,17 @@ impl Plan {
                 let args = pred
                     .args
                     .iter()
-                    .enumerate()
-                    .map(|(i, &w)| {
-                        let ty = f.locals[state_params + i].ty;
-                        crate::report::decode(program, store, w, ty)
+                    // The optimized next-action predicate only takes the two states.
+                    .zip(&f.locals[state_params..f.params as usize])
+                    .map(|(&w, local)| {
+                        // Sibling quantifiers share local numbering. An unbound
+                        // slot contains FALSE, even when its declared type is
+                        // e.g. an integer. Keep its position for later binders.
+                        if w == Word::FALSE {
+                            crate::report::Value::Bool(false)
+                        } else {
+                            crate::report::decode(program, store, w, local.ty)
+                        }
                     })
                     .collect();
                 LivePred { formula, f: pred.f, args, label: label.clone() }

@@ -890,3 +890,59 @@ fn direct_labels_distinguish_step_ends_and_never_hide_partial_entries() {
     assert!(matches!(report.outcome, Outcome::Error { ref message, .. }
         if message == "evaluating partial: division by zero"));
 }
+
+#[test]
+fn exported_liveness_preserves_sibling_binder_slots() {
+    use spock_engine::{Options, RawSeedResult, seed_with};
+
+    let readers = load(include_str!("../../../specs/readers_writers.spock"), "three");
+    let opts = Options { workers: 1, ..Options::exact() };
+    seed_with(&readers, &opts, |seed| {
+        let RawSeedResult::Ready(raw) = seed else { panic!("expected an initial state") };
+        let plan = raw.live_plan().unwrap();
+        for predicates in [&plan.states, &plan.steps] {
+            for actor in 1..=3 {
+                assert!(
+                    predicates.iter().any(|p| p.args == [Value::Bool(false), Value::Int(actor)])
+                );
+            }
+        }
+    });
+
+    let source = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action put(self, i: Int) -> State { Self { x: i } }
+            action next(self) -> State { any i: 0..=1 { self.put(i) } }
+            fn fair() -> Fairness {
+                [all i in 0..=1 { weakly_fair(fn(s: State) { s.put(i) }) },
+                 weakly_fair(State::next)]
+            }
+            fn visits() -> Temporal {
+                (all i in 0..=1 { always(eventually(fn(s: State) { s.x == i })) })
+                && (all j in 0..=1 { always(eventually(fn(s: State) { s.x == j })) })
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            properties = [State::visits];
+            fairness = State::fair;
+        }
+    "#;
+    let p = load(source, "m");
+    seed_with(&p, &opts, |seed| {
+        let RawSeedResult::Ready(raw) = seed else { panic!("expected an initial state") };
+        let plan = raw.live_plan().unwrap();
+        assert!(plan.steps.iter().any(|p| p.args.is_empty()));
+        assert!(plan.states.iter().any(|p| p.args == [Value::Int(0), Value::Bool(false)]));
+        for (pred, states) in
+            plan.states.iter().map(|p| (p, 1)).chain(plan.steps.iter().map(|p| (p, 2)))
+        {
+            let f = &raw.lowered_program().fns[pred.f.index()];
+            assert_eq!(pred.args.len() + states, f.params as usize);
+        }
+    });
+    assert_eq!(check_both(&p).outcome, Outcome::Ok);
+}
