@@ -443,7 +443,18 @@ pub fn check_with_options(
         loop {
             let int_bits = int_widths[int_idx];
             let seq_cap = seq_caps[seq_idx];
-            let prog = match early.take() {
+            let lower = |bits| {
+                lower_on_stack(
+                    lower_program,
+                    &consts,
+                    total_maps.clone(),
+                    bits,
+                    seq_cap,
+                    gpu_options.skip_liveness,
+                    gpu_live_plan,
+                )
+            };
+            let mut prog = match early.take() {
                 Some((literal, packed))
                     if literal == consts
                         && int_bits == 6
@@ -452,16 +463,19 @@ pub fn check_with_options(
                 {
                     packed
                 }
-                _ => lower_on_stack(
-                    lower_program,
-                    &consts,
-                    total_maps.clone(),
-                    int_bits,
-                    seq_cap,
-                    gpu_options.skip_liveness,
-                    gpu_live_plan,
-                )?,
+                _ => lower(int_bits)?,
             };
+            // Avoid compiling and running a short-lived temporal layout. A
+            // wider pack can exceed a GPU layout limit, so keep the narrow
+            // one if lowering fails. Overflow checks stay enabled either way.
+            if int_bits == 3
+                && gpu_live_plan.is_some()
+                && lower::has_scaling_write(&prog)
+                && let Ok(wider) = lower(int_widths[int_idx + 1])
+            {
+                prog = wider;
+                int_idx += 1;
+            }
             match initial::pack(&prog, &raw) {
                 Ok(init_packed) => {
                     return Ok((
