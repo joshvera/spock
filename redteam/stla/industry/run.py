@@ -65,11 +65,20 @@ def run_one(case, root, opts, folder, reverse):
         if opts.replay_witnesses:
             predicate = projection(result, logs["check"], logs["reference"], **model)
             if predicate is not None:
-                rerun = replay(case, root, opts.stla, opts.seconds, predicate, folder)
-                if rerun is not None:
+                # TLC can report an invariant violation on a generated
+                # successor even when a state constraint excludes it from
+                # the BFS queue. If that hides our path, restrict the
+                # original action itself and check the entire trace again.
+                attempts = (False, True) if result.get("kind") == "invariant" else (False,)
+                for restrict in attempts:
+                    rerun = replay(case, root, opts.stla, opts.seconds, predicate, folder,
+                                   filter_steps=restrict)
+                    if rerun is None:
+                        break
                     result["replay_exit"] = rerun[0]
                     if confirmed(result, *rerun, result["check"], logs["check"], **model):
                         result.update(status=replay_status(result), eligible=False)
+                        break
     if "check_ns" in result:
         result["end_to_end_ns"] = result["migrate_ns"] + result["check_ns"]
     return result

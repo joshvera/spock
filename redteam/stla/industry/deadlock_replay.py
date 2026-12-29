@@ -23,16 +23,21 @@ SPEC = re.compile(
 )
 CONFIG = re.compile(r"^([ \t]*SPECIFICATION[ \t]+)Spec[ \t]*$", re.MULTILINE)
 RESERVED = re.compile(
-    r"\b(?:SpockWitness\w*|CHOOSE|TLCGet|TLCSet|RandomElement|RandomSubset|"
+    r"\b(?:SpockWitness\w*|TLCGet|TLCSet|RandomElement|RandomSubset|"
     r"INSTANCE|LOCAL|VIEW|SYMMETRY|ALIAS|(?:ACTION_)?CONSTRAINTS?)\b"
 )
 
 
-def parse_spec(source, config):
+def parse_spec(source, config, *, invariant=False):
     """Only the direct, single-module Init /\\ [][Next]_vars form."""
     src = _module_without_comments(source)
     cfg = configuration_text(config)
     if not src or not cfg or "<-" in cfg or RESERVED.search(src) or RESERVED.search(cfg):
+        return None
+    # Only finite invariant replays may retain a CHOOSE inside the
+    # original definitions. They restrict existing edges and recheck the
+    # full path. Keep the stricter deadlock policy for terminal enabledness.
+    if not invariant and re.search(r"\bCHOOSE\b", src + "\n" + cfg):
         return None
     if (len(CONFIG.findall(cfg)) != 1 or len(CONFIG.findall(config)) != 1
             or len(re.findall(r"\b(?:SPECIFICATION|INIT|NEXT)\b", cfg)) != 1

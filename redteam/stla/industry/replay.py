@@ -10,12 +10,12 @@ import re
 import tempfile
 
 if __package__:
-    from .deadlock_replay import DeadlockPath, parse_spec, wrapper
+    from .deadlock_replay import CONFIG, DeadlockPath, parse_spec, wrapper
     from .compare import _field_name, _snake, _unique, classify
     from .witness_values import Schema, enum_labels, from_json
     from .runner import invoke, populate
 else:
-    from deadlock_replay import DeadlockPath, parse_spec, wrapper
+    from deadlock_replay import CONFIG, DeadlockPath, parse_spec, wrapper
     from compare import _field_name, _snake, _unique, classify
     from witness_values import Schema, enum_labels, from_json
     from runner import invoke, populate
@@ -54,6 +54,9 @@ def _typed_literal(value, ty, labels):
     kind = ty[0]
     if kind in ("Bool", "Int", "Nat", "String"):
         return _literal(value, {})
+    if kind in ("mixed", "shapes"):
+        constructor, payload = next(iter(value.items()))
+        return _typed_literal(payload["val"], ty[1][constructor], labels)
     if kind == "enum":
         # Constructor names need not have the spelling of the original strings.
         return _literal(json.loads(ty[1][value]), {})
@@ -93,7 +96,17 @@ def _project(name, value, ty, labels, schema):
             try:
                 schema.require_identity(key)
             except ValueError:
-                return None
+                # Anonymous model values cannot appear as identifiers.
+                # Project the set of record payloads, then require the
+                # complete key/value association in the replayed trace.
+                if ty[2][0] != "record" or name == "SpockReplayKey":
+                    return None
+                parts = [_typed_literal(v, ty[2], labels) for _, v in value]
+                if not all(parts):
+                    return None
+                payloads = ", ".join(dict.fromkeys(parts))
+                return (rf"({{{name}[SpockReplayKey] : SpockReplayKey \in DOMAIN {name}}}"
+                        f" = {{{payloads}}})")
             k = key
         v = _typed_literal(item, ty[2], labels)
         if k is None or v is None:
@@ -164,7 +177,22 @@ def projection(result, check, reference, *, code="", migration="", config="", so
     return DeadlockPath(path, states[-1]) if deadlock else path
 
 
-def replay(case, root, stla, seconds, predicate, dest):
+def invariant_wrapper(source, config, predicate):
+    """Conjoin a filter to original actions without introducing any edge."""
+    parsed = parse_spec(source, config, invariant=True)
+    if parsed is None or not isinstance(predicate, str):
+        return None
+    actions, fairness = parsed
+    body = (
+        f"SpockWitnessFilter ==\n  \\/ {predicate}\n"
+        "SpockWitnessInit == Init /\\ SpockWitnessFilter\n"
+        f"SpockWitnessStep == ({actions}) /\\ SpockWitnessFilter'\n"
+        f"SpockWitnessSpec == SpockWitnessInit /\\ [][SpockWitnessStep]_vars{fairness}\n"
+    )
+    return body, CONFIG.sub(r"\1SpockWitnessSpec", config)
+
+
+def replay(case, root, stla, seconds, predicate, dest, *, filter_steps=False):
     """Create the wrapper in a fresh directory with the pinned original inputs."""
     name = Path(case["module"]).stem
     if not re.fullmatch(IDENT, name):
@@ -179,9 +207,10 @@ def replay(case, root, stla, seconds, predicate, dest):
                          f.read_text(errors="replace")) for f in work.iterdir()):
             return None
         module = f"---- MODULE {MODULE} ----\nEXTENDS {name}\n"
-        if isinstance(predicate, DeadlockPath):
+        if isinstance(predicate, DeadlockPath) or filter_steps:
             source = (work / Path(case["module"]).name).read_text()
-            wrapped = wrapper(source, config, predicate)
+            wrap = invariant_wrapper if filter_steps else wrapper
+            wrapped = wrap(source, config, predicate)
             if wrapped is None:
                 return None
             body, cfg = wrapped

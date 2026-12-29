@@ -4,6 +4,7 @@ TLC prints a function as a tuple or record when its domain permits it.
 Spock reports maps as lists of pairs and sets, sequences and tuples as lists.
 Only the field type tells us where order matters and where keys must be unique.
 """
+from collections import Counter
 import json
 import re
 
@@ -325,6 +326,8 @@ class Schema:
                 raise Unsupported
             sources[symbol] = item
         members = set()
+        set_uses = Counter()
+        shared = set()
         constants = re.findall(
             rf"^const ({IDENT}): ({name}|Set<{name}>);$", self.code, re.MULTILINE
         )
@@ -374,11 +377,19 @@ class Schema:
                 atoms = domain(value[1:-1])
                 if atoms != domain(generated[1]):
                     raise Unsupported
-            # A member shared by independently verified subsets must have
-            # the same bare identity in the configuration and the model.
-            for atom in atoms & members:
-                self.require_identity(atom)
+                set_uses.update(atoms)
+            shared.update(atoms & members)
             members.update(atoms)
+        # A fresh model value may be shared solely by verified set
+        # assignments. It cannot be used as an identifier in a replay.
+        # Any other occurrence still needs its own identity binding.
+        body = _module_body(self.source) if shared and name == "Atom" else None
+        for atom in shared:
+            token = rf"\b{atom}\b"
+            if (body and not re.search(token, body)
+                    and len(re.findall(token, self.config)) == set_uses[atom]):
+                continue
+            self.require_identity(atom)
         if len(constants) < 2 or members != declared:
             raise Unsupported
         return declared
@@ -554,6 +565,76 @@ class Schema:
                 del self.mixed[name]
         return ("mixed", variants)
 
+    def field_records(self, name, arms):
+        # Anonymous records in a field can have disjoint shapes. Require
+        # each complete shape to occur in the source, and never disambiguate
+        # two variants by their constructor order or a partial field match.
+        body = _module_body(self.source)
+        if not body or not self.snake:
+            raise Unsupported
+        scalar = rf'(?:{IDENT}(?:\.{IDENT})*|\d+|"[A-Za-z0-9_]+")'
+        entry = rf'{IDENT}\s*\|->\s*{scalar}'
+        nested = rf'\[\s*{entry}(?:\s*,\s*{entry})*\s*\]'
+        member = rf'({IDENT})\s*\|->\s*(?:{scalar}|{nested})'
+        shapes = set()
+        for literal in re.finditer(rf'\[\s*{member}(?:\s*,\s*{member})*\s*\]', body):
+            keys = re.findall(member, literal[0])
+            if len(keys) == len(set(keys)):
+                shapes.add(frozenset(keys))
+        variants, fields, allowed = {}, {}, set()
+        for arm in arms.splitlines():
+            decl = re.fullmatch(r"    \| V(Rec[0-9]+) \{ val: \1 \}", arm)
+            if not decl:
+                raise Unsupported
+            record = decl[1]
+            payload = self.fields(record)
+            keys = frozenset(payload)
+            if keys not in shapes or keys in allowed or fields.keys() & keys:
+                raise Unsupported
+            if any(self.snake(key) != key for key in keys):
+                raise Unsupported
+            allowed.add(keys)
+            fields.update(payload)
+            variants["V" + record] = ("record", record, payload)
+        if len(variants) < 2:
+            raise Unsupported
+        return ("shapes", variants, ("record", name, fields), allowed)
+
+    def disjoint_values(self, arms):
+        """Recover a single record, integer and model-value union.
+
+        Each alternative has a distinct printed token. Check the record
+        domain in the module and the finite atoms in the configuration
+        before erasing any generated wrapper.
+        """
+        record = re.fullmatch(
+            rf"    \| V({IDENT}) \{{ val: \1 \}}\n"
+            r"    \| VInt \{ val: Int \}\n    \| VAtom \{ val: Atom \}\n", arms
+        )
+        if not record or record[1] in ("Int", "Atom"):
+            raise Unsupported
+        name = record[1]
+        literal = named_literal(self.source, name)
+        if not literal or not re.fullmatch(r"\[[^\[\]]+\]", literal):
+            raise Unsupported
+        fields = self.fields(name)
+        keys = []
+        for member in literal[1:-1].split(","):
+            entry = re.fullmatch(rf"\s*({IDENT})\s*:\s*(?:{IDENT}|\d+\.\.(?:{IDENT}|\d+))\s*", member)
+            if not entry:
+                raise Unsupported
+            keys.append(entry[1])
+        if unique(keys) != fields.keys():
+            raise Unsupported
+        atoms = self.atoms("Atom")
+        if not isinstance(atoms, frozenset):
+            raise Unsupported
+        return ("mixed", {
+            "V" + name: ("record", name, fields),
+            "VInt": ("Int",),
+            "VAtom": ("atom", atoms),
+        })
+
     def atom_or_zero(self, name, arms):
         # Require the same disjoint domain on both sides. In particular,
         # an Int payload in the generated sum is only evidence for zero.
@@ -628,9 +709,24 @@ class Schema:
         )
         if len(definitions) != 1:
             raise Unsupported
+        if (re.fullmatch(r"ConditionalVal[0-9]*", name)
+                and definitions[0] == "    | VInt { val: Int }\n    | VAtom { val: Atom }\n"):
+            atoms = self.atoms("Atom")
+            if not isinstance(atoms, frozenset):
+                raise Unsupported
+            self.active.remove(name)
+            return ("mixed", {"VInt": ("Int",), "VAtom": ("atom", atoms)})
         if (re.fullmatch(r"(?:Conditional|Product)Val[0-9]*", name)
                 and "| VInt " in definitions[0]):
             result = self.mixed_value(name, definitions[0])
+            self.active.remove(name)
+            return result
+        if re.fullmatch(r"FieldVal[0-9]*", name):
+            result = self.field_records(name, definitions[0])
+            self.active.remove(name)
+            return result
+        if re.fullmatch(r"UnionVal[0-9]*", name) and "| VAtom " in definitions[0]:
+            result = self.disjoint_values(definitions[0])
             self.active.remove(name)
             return result
         if self.finite and self.extension:
@@ -792,13 +888,13 @@ def from_json(value, ty):
             raise Unsupported
         tag, record = ty[1][ctor]
         return from_json(payload, record) | {("kind", '"' + tag + '"')}
-    if kind in ("wrapped", "messages", "mixed", "atom_or_zero", "queue"):
+    if kind in ("wrapped", "messages", "mixed", "atom_or_zero", "queue", "shapes"):
         if not isinstance(value, dict) or len(value) != 1:
             raise Unsupported
         name, payload = next(iter(value.items()))
         if not isinstance(payload, dict) or payload.keys() != {"val"}:
             raise Unsupported
-        if kind == "mixed":
+        if kind in ("mixed", "shapes"):
             if name not in ty[1]:
                 raise Unsupported
             return from_json(payload["val"], ty[1][name])
@@ -871,6 +967,8 @@ class PrintedValue(Reader):
             self.skip()
             token = self.text[self.at:self.at + 1]
             expected = {'"': "String", "[": "record"}.get(token, "Int")
+            if "VAtom" in ty[1] and re.fullmatch(r"[A-Za-z_]", token):
+                expected = "atom"
             for variant in ty[1].values():
                 if variant[0] == expected:
                     return self.parse(variant)
@@ -878,6 +976,12 @@ class PrintedValue(Reader):
         if kind == "tagged":
             self.names.setdefault(ty[2][1], {k: "type" if k == "kind" else k for k in ty[2][2]})
             return self.parse(ty[2])
+        if kind == "shapes":
+            self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
+            record = self.parse(ty[2])
+            if frozenset(dict(record)) not in ty[3]:
+                raise Unsupported
+            return record
         if kind == "queue":
             self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
             record = self.parse(ty[2])

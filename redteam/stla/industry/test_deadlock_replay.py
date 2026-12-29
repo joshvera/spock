@@ -5,7 +5,7 @@ import unittest
 
 from compare import classify
 from deadlock_replay import DeadlockPath, wrapper
-from replay import confirmed, projection, replay_status
+from replay import confirmed, invariant_wrapper, projection, replay_status
 from test_replay import TRACE, LOG, MODEL
 
 
@@ -21,6 +21,19 @@ PATH = DeadlockPath("(x = 0)", "(x = 1)")
 
 
 class DeadlockReplayTests(unittest.TestCase):
+    def test_invariant_filter_is_a_strict_restriction_of_the_original_steps(self):
+        src = MODULE.replace("Spec ==", "Pick == CHOOSE i \\in {1}: TRUE\nSpec ==")
+        text, cfg = invariant_wrapper(src, CONFIG, PATH.allowed)
+        self.assertIn("SpockWitnessStep == (Advance \\/ Retreat) /\\ SpockWitnessFilter'", text)
+        self.assertIn("[SpockWitnessStep]_vars /\\ Fairness", text)
+        self.assertIn("SpockWitnessInit == Init /\\ SpockWitnessFilter", text)
+        self.assertIn("INVARIANT Safe", cfg)
+        self.assertNotIn("UNCHANGED", text)
+        self.assertIsNone(wrapper(src, CONFIG, PATH))
+        self.assertIsNone(invariant_wrapper(src, CONFIG, PATH))
+        self.assertIsNone(invariant_wrapper(src, CONFIG + "VIEW Project", PATH.allowed))
+        self.assertIsNone(invariant_wrapper(src.replace("Init /", "X /"), CONFIG, PATH.allowed))
+
     def test_keep_terminal_successors_and_stutter_elsewhere(self):
         text, cfg = wrapper(MODULE, CONFIG, PATH)
         self.assertEqual(cfg, CONFIG.replace("SPECIFICATION Spec", "SPECIFICATION SpockWitnessSpec"))
