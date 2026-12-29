@@ -374,7 +374,16 @@ pub fn serve_unix(opts: ServeOptions) -> Result<(), String> {
                         break;
                     }
                 }
-                thread::sleep(Duration::from_millis(15));
+                // Wake on the next connection. Keep the timeout so idle and
+                // shutdown checks still run even when no client connects.
+                let mut ready =
+                    libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: ready is one writable pollfd and the listener
+                // owns its descriptor throughout this call.
+                let result = unsafe { libc::poll(&mut ready, 1, 15) };
+                if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    thread::sleep(Duration::from_millis(15));
+                }
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(25));
