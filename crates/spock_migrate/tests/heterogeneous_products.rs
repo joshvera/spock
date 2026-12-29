@@ -153,3 +153,37 @@ Absent == \A s \in Slots: High(s,phase).e = 1
         assert!(matches!(run("Absent").outcome, Outcome::Error { .. }));
     }
 }
+
+#[test]
+fn let_bound_arithmetic_is_injected_into_the_integer_variant() {
+    let source = r"---- MODULE Ordinal ----
+EXTENDS Naturals, FiniteSets
+CONSTANT Slots
+VARIABLE item
+Make(s,p) == [s |-> IF p = 0 THEN s ELSE p]
+Init == \E s \in Slots: item = Make(s,0)
+Next == LET n == Cardinality(Slots) + 1
+            id == [s |-> n]
+        IN item' = id
+Good == item.s \in Slots \/ item.s = 2
+Bad == item.s \in Slots
+====";
+    for optimize in [true, false] {
+        let run = |inv| {
+            let cfg = format!("CONSTANT Slots = {{s1}}\nINIT Init\nNEXT Next\nINVARIANT {inv}\n");
+            let m =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+            let p = spock_types::load("ordinal.spock", &m.code, None).unwrap();
+            check(&p, &Options { workers: 1, ..Options::exact() })
+        };
+        let good = run("Good");
+        assert_eq!(good.outcome, Outcome::Ok);
+        assert_eq!(good.distinct, 2);
+        assert!(
+            matches!(run("Bad").outcome,Outcome::InvariantViolated{trace,..} if trace.len()==2)
+        );
+    }
+}
