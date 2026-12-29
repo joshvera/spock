@@ -884,6 +884,502 @@
       "config": "rollcall/tla/Presence5_stable.cfg",
       "status": "clean-match",
       "reference": 0
+    },
+    "bc1c8c52c64310c7debe": {
+      "project": "github/gh-aw",
+      "module": "specs/workflow-security/ActivationAdmission.tla",
+      "config": "specs/workflow-security/ActivationAdmission.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "2e9f989e2ee85f9250ef": {
+      "project": "github/gh-aw",
+      "module": "specs/workflow-security/BotAllowlistAdmission.tla",
+      "config": "specs/workflow-security/BotAllowlistAdmission.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "04cd95fbf83ea6213474": {
+      "project": "github/gh-aw",
+      "module": "specs/workflow-security/CommentTriggeredPRCheckout.tla",
+      "config": "specs/workflow-security/CommentTriggeredPRCheckout.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "c7ea25dc37116c23b0d6": {
+      "project": "github/gh-aw",
+      "module": "specs/workflow-security/MCPCompile.tla",
+      "config": "specs/workflow-security/MCPCompile.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "34db61fb32def6ff07b2": {
+      "project": "github/gh-aw",
+      "module": "specs/workflow-security/PullRequestForkAdmission.tla",
+      "config": "specs/workflow-security/PullRequestForkAdmission.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "8b177d982de5a40d250c": {
+      "project": "golang/proposal",
+      "module": "design/68578/spinbit.tla",
+      "config": "design/68578/spinbit.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "6302dab2ed50a69f9dd5": {
+      "project": "intel/dokimi",
+      "module": "dokimi/formal/ArmsRun.tla",
+      "config": "dokimi/formal/ArmsRun3x3.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "53a9e7e0177729b0b7ab": {
+      "project": "intel/dokimi",
+      "module": "dokimi/formal/RunComparison.tla",
+      "config": "dokimi/formal/RunComparison.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "bea1cb8ce757d48db349": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-child-workflows/formal/ChildWorkflows.tla",
+      "config": "docs/proposals/workflow-child-workflows/formal/ChildWorkflows.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "e3be9654b6686ecea55c": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/MultiRankGrammarDelivery.tla",
+      "config": "verification/helios-lifecycle/MultiRankGrammarDelivery.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "2ecbd351368bb44748c4": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutPipeline.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4b_design_big.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "505865c4ef2197385a28": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RetentionGCTiming.tla",
+      "config": "seaweed-block/docs/spec/cfg/S9_rule_G4.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "3827c125f8f566fc37f9": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RetentionGCTiming.tla",
+      "config": "seaweed-block/docs/spec/cfg/S9_rule_G4_big.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "5593876107cd9a0c576c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RetentionGCTiming.tla",
+      "config": "seaweed-block/docs/spec/cfg/S9_rule_G4_noguard.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "1c2ee80f3047f2baf6b9": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_cli_no_window.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "be14884475bc7fb3767c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_cli_total_timeout.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "13a85a80abd8a5e53fe9": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_fence_renews.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "5cf9c7c9db09b369c777": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_forget_on_send.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "76aba100e782571a8c98": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_global_renews.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "05916b6b0f5538e8c470": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_inherited_as_own.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "4225c98ea98fb5adbedf": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_no_call_deadline.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "6fe1ccf99022c0e50d7c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_overwrite_next.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "d1202ba556436ace109a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_preempt_loses_uploads.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "582c40267716bcb729f2": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_preempt_manual.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "26f83beaa160cb3c83a4": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_queued_no_renew.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "a50452dd5aa08575f9ee": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_queued_stalls.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "bfe319bbbf38111eddb9": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_repost.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "f2ed6b5a541c06ddf5aa": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_restart_as_failed.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a08bb38ee14050b9b794": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_retire_early.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "3340cdf7e6eab5d7c78d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_retry_loses_progress.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "b30074260d325afa06dd": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_settle_as_failed.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "42a0384becc9a5f3960d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_settle_as_failed_nff.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "af2c5d3a40162f300769": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_settle_no_rise.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "f8e8da8acbfd7b24dd79": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_settle_skip.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "affab69e153fee5aac8b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_timeout_renews.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "d33d56971d8417cc1c68": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_total_cap.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "61164e96ce0005ace8f9": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/mut_window_not_reset.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ef0823ef042b35f0f4ec": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/safe_cut.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "b5f77a1d3cba6f0eb3b1": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/safe_cut_deadline.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "0fd9f62ea4c530fbf03c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/safe_cut_late.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "0b83c428e5499ed05f13": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/safe_detach.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "011693fcf1bc8a7a1957": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_busy.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "fb37dd0e11cdc4498214": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_cli_deadline.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "9ee54a6783e2d802484a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_cli_stalled.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "91825e89ab42bffaa14a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_detach_after_queue.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "8101927da0dc4da050aa": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_fenced.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "3455b9240351cba01406": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_inherited_then_own.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "2fe2a71143f99d4d79e4": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_lost_reply_then_ok.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "1345df3395b4710b6789": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_preempt_reuse.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "03189e9ed5ceb5259057": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_restart_unknown.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "02d8a9a968496f856308": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_settle_then_ok.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "cb0ca54f782b82c8fb1c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_settle_unknown.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "c8c2a0e99df8c8f29f7b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_slow_no_fail.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "d374003cd8b6d60c4779": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_stalled_retry_pub.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "1e84fc34ae7ad623da3f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_timed_out_then_pub.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "45959b8167791a2cac38": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cuttime/CutTime.tla",
+      "config": "seaweed-block/docs/spec/cuttime/cfg/wit_unknown_then_pub.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "202a015792df47f08b0d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cutwindow/CutWindow.tla",
+      "config": "seaweed-block/docs/spec/cutwindow/cfg/mut_window_not_reset.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ae1ec1eab891365350f0": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cutwindow/CutWindow.tla",
+      "config": "seaweed-block/docs/spec/cutwindow/cfg/safe_cut.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "886831ca276b3aaa3074": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cutwindow/CutWindow.tla",
+      "config": "seaweed-block/docs/spec/cutwindow/cfg/wit_fail_retry_pub.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "0303ed82611cc454904b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cutwindow/CutWindow.tla",
+      "config": "seaweed-block/docs/spec/cutwindow/cfg/wit_slow_no_fail.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "8cddc5f0a6dc780247e6": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/cutwindow/CutWindow.tla",
+      "config": "seaweed-block/docs/spec/cutwindow/cfg/wit_timed_out_then_pub.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "5377bd2432edc5242f6f": {
+      "project": "tursodatabase/turso",
+      "module": "tlaplus/sqlite-tx/SqliteTx.tla",
+      "config": "tlaplus/sqlite-tx/SqliteTx.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
     }
   }
 }

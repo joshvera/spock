@@ -15,14 +15,16 @@ from runner import execute, key
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--spock", type=Path, required=True)
+    p.add_argument("--extended", action="store_true", help="include larger and repeated model variants")
     opts = p.parse_args()
+    timeout = 90 if opts.extended else 20
     exe = opts.spock.resolve(strict=True)
     manifest = read_manifest()
     index = {key(c): c for c in cases(manifest)}
     metadata = json.loads((BASE / "regressions.json").read_text())
     if sha256((BASE / "models.json").read_bytes()).hexdigest() != metadata["corpus_sha256"]:
         raise ValueError("regression oracle belongs to another corpus")
-    expected = metadata["cases"]
+    expected = {k: row for k, row in metadata["cases"].items() if opts.extended or not row.get("extended")}
     if not expected:
         raise ValueError("empty regression list")
     counts = Counter()
@@ -31,12 +33,12 @@ def main():
         stage(manifest, [index[k] for k in expected], root)
         for k, oracle in expected.items():
             case = index[k]
-            if case["config"] != oracle["config"] or case["module"] != oracle["module"]:
+            if any(case[f] != oracle[f] for f in ("project", "config", "module")):
                 raise ValueError(f"wrong regression input {k}")
-            m, _, output, code = execute(case, root, exe, "migrate", 20, sandbox=False)
+            m, _, output, code = execute(case, root, exe, "migrate", timeout, sandbox=False)
             status = "import-failed"
             if m == 0 and code:
-                rc, _, log, _ = execute(case, root, exe, "check", 20, code, sandbox=False)
+                rc, _, log, _ = execute(case, root, exe, "check", timeout, code, sandbox=False)
                 config = (root / case["project"] / case["config"]).read_text(errors="replace")
                 result = classify(
                     oracle["reference"], oracles.read(k + ".log").decode(),

@@ -10,6 +10,8 @@ Use Linux and Python 3.11+. Build the release CLI with `cargo gc build --release
 dir=redteam/stla/industry
 python3 -m unittest discover -s "$dir"
 python3 "$dir/smoke.py" --spock target/release/spock
+# Include every confirmed case with bundled inputs.
+python3 "$dir/smoke.py" --spock target/release/spock --extended
 ```
 
 The differential runner also needs bubblewrap, unprivileged user namespaces, and the [sTLA+ 1.12.0 executable](https://github.com/vjeux/stlaplus/releases/tag/v1.12.0) at `$STLA`. It takes a fresh output directory. It exits nonzero for an unresolved comparison and preserves raw logs, including failures.
@@ -17,6 +19,10 @@ The differential runner also needs bubblewrap, unprivileged user namespaces, and
 ```sh
 # Run the vendored subset, including negative controls.
 python3 "$dir/run.py" --spock target/release/spock --stla "$STLA" --output /tmp/industry
+
+# Replay the 1,295 pairs that produced a reference verdict in the original scan.
+python3 "$dir/run.py" --spock target/release/spock --stla "$STLA" --all --fetch \
+  --keys "$dir/reference-keys.txt" --seconds 600 --output /tmp/industry-reference
 
 # Include projects pinned by digest only. Use --sources /path/to/root for local files instead of --fetch.
 python3 "$dir/run.py" --spock target/release/spock --stla "$STLA" --all --fetch \
@@ -39,6 +45,8 @@ python3 "$dir/run.py" --spock target/release/spock --stla "$STLA" \
 
 Spock migrates the original inputs and checks the result with one worker, no cache, no project defaults, ignored model expectations and exact exploration. sTLA+ runs the original inputs with one worker, seed 1 and fingerprint polynomial 1. Use `--workers 8` to give both tools eight workers instead. Compare only within the same worker budget. Successful checks require matching generated and distinct states and depth, a complete queue, no unchecked obligations, placeholders or diagnostics. This is a regression signal. Matching counts alone cannot prove graph equivalence. A witness needs the same failure class, target where applicable and a supported exact state-by-state comparison. Unsupported traces stay under review.
 
-`regressions.json` selects small verified cases by ID. `oracles.zip` stores the matching sTLA+ outputs so CI can compare new Spock results offline. To expand the set, first run the live comparison, inspect both logs and the exact model pair, and add the reference log and corresponding entry. Never update the oracle from Spock's own output.
+`reference-keys.txt` selects every pair that returned a success, deadlock, invariant violation or temporal violation from sTLA+ 1.12.0 in the screening run. It includes empty searches and failures in the initial state. The full live runner keeps all 419 other candidates available for further testing. A timeout or dependency error leaves support unknown.
 
-With `--repeats 3`, each eligible pair has one untimed warm-up and three timed samples. The runner alternates which tool starts first. Wall times include launch, isolation and shutdown. Compare sTLA+ to both checking an already imported model and the sum of Spock migration and checking. Summaries use the median and range, with no timing credit for differing graphs, warnings, negative cases, resource limits or an unstable result. A run with no repetitions is for correctness only.
+`regressions.json` selects verified offline cases by ID. CI runs a small subset, and `--extended` includes the larger models and additional configuration variants. `oracles.zip` stores the matching sTLA+ outputs so CI can compare new Spock results offline. To expand the set, first run the live comparison, inspect both logs and the exact model pair, and add the reference log and corresponding entry. Never update the oracle from Spock's own output.
+
+Use `--workers 8` to give both tools eight workers. With `--repeats 3`, each eligible pair has one untimed warm-up and three timed samples. The runner alternates which tool starts first. Wall times include launch, isolation and shutdown. Compare sTLA+ to both checking an already imported model and the sum of Spock migration and checking. Summaries use the median and range, with no timing credit for differing graphs, warnings, negative cases, resource limits or an unstable result. A run with no repetitions is for correctness only.

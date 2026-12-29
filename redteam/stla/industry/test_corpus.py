@@ -1,9 +1,12 @@
+import json
 import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from corpus import cases, read_manifest, verify
+from zipfile import ZipFile
+
+from corpus import BASE, cases, read_manifest, verify
 from run import summarize
 from runner import execute, key, populate, relative
 
@@ -18,6 +21,26 @@ class IndustryInputs(unittest.TestCase):
         self.assertEqual(len({key(c) for c in rows}), len(rows))
         self.assertEqual({c["project"] for c in rows}, manifest.keys())
         self.assertEqual(sum(manifest[c["project"]]["vendored"] for c in rows), 1230)
+
+    def test_reference_selection_and_offline_oracles(self):
+        manifest = read_manifest()
+        index = {key(c): c for c in cases(manifest)}
+        selected = (BASE / "reference-keys.txt").read_text().splitlines()
+        self.assertEqual(len(selected), 1295)
+        self.assertEqual(len(set(selected)), len(selected))
+        self.assertLessEqual(set(selected), index.keys())
+        regressions = json.loads((BASE / "regressions.json").read_text())["cases"]
+        self.assertLessEqual(regressions.keys(), set(selected))
+        self.assertTrue(any(row.get("extended") for row in regressions.values()))
+        with ZipFile(BASE / "oracles.zip") as archive:
+            self.assertEqual(sorted(archive.namelist()), sorted(k + ".log" for k in regressions))
+            self.assertIsNone(archive.testzip())
+        for ident, row in regressions.items():
+            case = index[ident]
+            self.assertTrue(manifest[case["project"]]["vendored"])
+            self.assertIn(row["status"], ("clean-match", "witness-match"))
+            for field in ("project", "config", "module"):
+                self.assertEqual(row[field], case[field])
 
     def test_unsafe_paths(self):
         for name in ("", ".", "../x", "/y", "a/../c", "a//b", "a\\b", "a/-arg"):
