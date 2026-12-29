@@ -7984,6 +7984,28 @@ impl<'a> Emitter<'a> {
         {
             return if matches!(op, InfixOp::NotIn) { format!("!({check})") } else { check };
         }
+        // TLC reports equality across distinct scalar families only if the
+        // comparison is evaluated. Limit this to literals and concrete state
+        // fields, never a guessed function return or a model value.
+        if matches!(op, InfixOp::Eq | InfixOp::Neq) {
+            let scalar = |expr: &Expr| match &expr.kind {
+                ExprKind::Int(_) => Some(Ty::Int),
+                ExprKind::Bool(_) => Some(Ty::Bool),
+                ExprKind::Str(_) => Some(Ty::Str),
+                ExprKind::Ident(n) if !scope.locals.contains_key(n) => match self.env.vars.get(n) {
+                    Some(Ty::Int | Ty::Nat) => Some(Ty::Int),
+                    Some(Ty::Bool) => Some(Ty::Bool),
+                    Some(Ty::Str) => Some(Ty::Str),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(a), Some(b)) = (scalar(lhs), scalar(rhs))
+                && a != b
+            {
+                return "(choose _incomparable in {false} { false })".to_owned();
+            }
+        }
         // Spock orders strings, while the imported integer operators only
         // accept numbers. Keep the error under the original demand guard.
         if matches!(op, InfixOp::Lt | InfixOp::Le | InfixOp::Gt | InfixOp::Ge)
