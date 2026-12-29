@@ -159,6 +159,52 @@ class EnumWitnessTests(unittest.TestCase):
 
 
 class ModelValueTests(unittest.TestCase):
+    def test_atom_union_with_zero_is_typed_and_closed(self):
+        source = """---- MODULE Sample ----
+AbsentOrNode ==
+    Nodes \\union { 0 }
+====
+"""
+        declarations = """type Nodes;
+
+type AbsentOrNodeVal =
+    | VNodes { val: Nodes }
+    | VInt { val: Int }
+
+fn absent_or_node() -> Set<AbsentOrNodeVal> {
+    ({VNodes { val: _v } for _v in {x for x: Nodes}} | {VInt { val: _v } for _v in {0}})
+}
+
+"""
+        code = declarations + SOURCE.replace("phase: String", "phase: AbsentOrNodeVal")
+        code = code.replace("model probe { ", "model probe {\n    type Nodes = {a, b};\n    ")
+        code = code.replace("; }", ";\n}")
+        config = CONFIG + "CONSTANT Nodes = {a, b}\n"
+        ref = TRACE.replace('"idle"', '0').replace('"busy"', 'a').replace('"done"', 'b')
+
+        def verdict(orig=source, program=code, cfg=config, initial=None, first="a"):
+            frames = json.loads(failure())["trace"]
+            frames[0]["state"]["phase"] = {"VInt": {"val": 0}} if initial is None else initial
+            frames[1]["state"]["phase"] = {"VNodes": {"val": first}}
+            frames[2]["state"]["phase"] = {"VNodes": {"val": "b"}}
+            return classify(12, ref, 12, failure(trace=frames), code=program,
+                            config=cfg, source=orig)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for change in (
+            dict(orig=source.replace("0", "1")),
+            dict(orig=source.replace("Nodes", "Other")),
+            dict(program=code.replace("in {0}", "in {1}")),
+            dict(program=code.replace("| VInt", "| VMaybe")),
+            dict(cfg=CONFIG + "CONSTANT Nodes = {a, c}\n"),
+            dict(first="b"),
+            dict(initial={"VNodes": {"val": "0"}}),
+            dict(initial={"VInt": {"val": False}}),
+            dict(initial={"VInt": {"val": 1}}),
+            dict(initial={"VInt": {"val": 0, "extra": True}}),
+        ):
+            self.assertEqual(verdict(**change), "same-failure-class-review", change)
+
     def test_pooled_bare_scalars_and_sets_need_exact_independent_bindings(self):
         definitions = """type OpsAtom;
 const OWNER: OpsAtom;

@@ -204,9 +204,10 @@ def named_literal(source, name):
     src = _module_body(source)
     if not src:
         return None
-    # A record set may start immediately below the definition line.
+    # Record sets and unions may start immediately below the definition line.
     src = re.sub(r"^[ \t]+$", "", src, flags=re.MULTILINE)
-    src = re.sub(rf"^({name}[ \t]*==)[ \t]*\n[ \t]+(?=\[)", r"\1 ", src, flags=re.MULTILINE)
+    start = r"\[|[A-Za-z_]\w*[ \t]+\\(?:union|cup)\b"
+    src = re.sub(rf"^({name}[ \t]*==)[ \t]*\n[ \t]+(?={start})", r"\1 ", src, flags=re.MULTILINE)
     return _literal(src, name)
 
 

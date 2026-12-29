@@ -465,6 +465,32 @@ class Schema:
                 del self.mixed[name]
         return ("mixed", variants)
 
+    def atom_or_zero(self, name, arms):
+        # Require the same disjoint domain on both sides. In particular,
+        # an Int payload in the generated sum is only evidence for zero.
+        if not self.snake or not name.endswith("Val") or "<-" in self.config:
+            raise Unsupported
+        origin = name.removesuffix("Val")
+        source = named_literal(self.source, origin)
+        match = re.fullmatch(rf"({IDENT})\s+\\(?:union|cup)\s+\{{\s*0\s*\}}", source or "")
+        if not match:
+            raise Unsupported
+        atom = match[1]
+        ctor = "V" + atom
+        if ctor == "VInt" or arms != (
+            f"    | {ctor} {{ val: {atom} }}\n    | VInt {{ val: Int }}\n"
+        ):
+            raise Unsupported
+        helper = (
+            f"fn {self.snake(origin)}() -> Set<{name}> {{\n"
+            f"    ({{{ctor} {{ val: _v }} for _v in {{x for x: {atom}}}}}"
+            " | {VInt { val: _v } for _v in {0}})\n}"
+        )
+        atoms = self.atoms(atom)
+        if not isinstance(atoms, frozenset) or self.code.count(helper) != 1:
+            raise Unsupported
+        return ("atom_or_zero", ("atom", atoms), ctor)
+
     def record_sum(self, name, field):
 
         # Erase only the importer's VRecord { val: Record } wrapper, with
@@ -482,6 +508,10 @@ class Schema:
         if (re.fullmatch(r"(?:Conditional|Product)Val[0-9]*", name)
                 and "| VInt " in definitions[0]):
             result = self.mixed_value(name, definitions[0])
+            self.active.remove(name)
+            return result
+        if "| VInt { val: Int }" in definitions[0]:
+            result = self.atom_or_zero(name, definitions[0])
             self.active.remove(name)
             return result
         if re.fullmatch(r"ConditionalVal[0-9]*", name):
@@ -588,7 +618,7 @@ def from_json(value, ty):
         if isinstance(value, dict) and value.keys() == {"Some"}:
             return from_json(value["Some"], ty[1])
         raise Unsupported
-    if kind in ("wrapped", "messages", "mixed"):
+    if kind in ("wrapped", "messages", "mixed", "atom_or_zero"):
         if not isinstance(value, dict) or len(value) != 1:
             raise Unsupported
         name, payload = next(iter(value.items()))
@@ -598,6 +628,12 @@ def from_json(value, ty):
             if name not in ty[1]:
                 raise Unsupported
             return from_json(payload["val"], ty[1][name])
+        if kind == "atom_or_zero":
+            if name == ty[2]:
+                return from_json(payload["val"], ty[1])
+            if name == "VInt" and type(payload["val"]) is int and payload["val"] == 0:
+                return "0"
+            raise Unsupported
         if kind == "messages":
             if name not in ty[1]:
                 raise Unsupported
@@ -672,6 +708,8 @@ class PrintedValue(Reader):
             return self.parse(ty[1])
         if kind == "pooled":
             return self.read(STRING + "|" + IDENT)
+        if kind == "atom_or_zero":
+            return "0" if self.take("0") else self.parse(ty[1])
         if kind in ("atom", "optional"):
             return self.read(IDENT)
         if kind in ("String", "enum"):
