@@ -73,3 +73,26 @@ fn dependent_domain_errors_are_demanded_only_for_existing_outer_values() {
         assert!(matches!(run(&empty, "Done", opt), Outcome::TemporalViolated { .. }));
     }
 }
+
+#[test]
+fn fairness_of_an_inlined_conditional_requires_a_changing_step() {
+    let source = r"---- MODULE Queue ----
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\ y = 0
+Advance == /\ x = 0
+           /\ IF y = 1 THEN UNCHANGED vars ELSE x' = 1 /\ UNCHANGED y
+SystemNext == Advance \/ UNCHANGED vars
+Next == SystemNext \/ (x = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Advance)
+Done == <>(x = 1)
+====";
+    for opt in [true, false] {
+        for strength in ["WF", "SF"] {
+            let src = source.replace("WF", strength);
+            assert_eq!(run(&src, "Done", opt), Outcome::Ok);
+            let stutter = src.replace("y = 1 THEN", "y = 0 THEN");
+            assert!(matches!(run(&stutter, "Done", opt), Outcome::TemporalViolated { .. }));
+        }
+    }
+}

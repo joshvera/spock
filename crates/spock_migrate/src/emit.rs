@@ -12008,6 +12008,18 @@ impl<'a> Emitter<'a> {
             && let ExprKind::Ident(n) = &f.action.kind
             && let Some(sp) = self.op_names.get(n)
         {
+            // Conditional actions can be inlined into Next without a named
+            // method. Only construct a fairness successor if every arm binds
+            // every field. A missing assignment is not an implicit UNCHANGED.
+            if self.inline_subactions.contains(n) {
+                let expanded = self.inline_step_action(&f.action, 8);
+                if self.complete_fair_action(&expanded) {
+                    return self.inline_fairness(kw, &expanded, &f.vars, &scope);
+                }
+                return self.unresolved_expr(format!(
+                    "inlined fairness action {n} needs explicit successor bindings"
+                ));
+            }
             let sp = sp.clone();
             let changes = self.fairness_changes(&f.vars, &scope);
             return format!("{kw}(State::{sp}{changes})");
