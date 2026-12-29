@@ -146,6 +146,9 @@ fn direct_disjunctive_guards_enumerate_but_boolean_values_short_circuit() {
     for optimize in [true, false] {
         for (guard, generated, error) in [
             (r"x = 1 \/ x > 0", 3, false),
+            (r"IF x = 1 THEN x = 1 \/ x > 0 ELSE 1 \div 0 = 5", 3, false),
+            (r"IF x = 2 THEN 1 \div 0 = 5 ELSE x = 1 \/ x > 0", 3, false),
+            (r"IF x = 1 THEN x = 1 \/ 1 \div 0 = 5 ELSE TRUE", 0, true),
             (r"x = 1 \/ x > 0 \/ x < 2", 4, false),
             (r"x = 1 \/ 1 \div 0 = 5", 0, true),
             (r"(x = 1 \/ 1 \div 0 = 5) = TRUE", 2, false),

@@ -4605,25 +4605,46 @@ impl<'a> Emitter<'a> {
     /// so we preserve both evaluation errors and duplicate successors without
     /// duplicating the rest of the action for each arm.
     fn emit_action_guard(&mut self, guard: &Expr, scope: &Scope) -> String {
-        if matches!(guard.kind, ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, ..)) {
-            let arms = split_disjuncts(guard);
-            if arms.len() > 1 {
-                let name = fresh_local_name("guard_arm", scope);
-                let indices = (0..arms.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-                let mut out = format!("let {name} = one_of({{{indices}}}); require ");
-                for (i, arm) in arms.iter().enumerate() {
-                    let value = self.emit_expr(arm, scope, Some(&Ty::Bool));
-                    if i + 1 == arms.len() {
-                        out.push_str(&format!("{{ {value} }};"));
-                    } else {
-                        out.push_str(&format!("if {name} == {i} {{ {value} }} else "));
-                    }
+        let indices = |start, end| {
+            let ids = (start..end).map(|i: usize| i.to_string()).collect::<Vec<_>>().join(", ");
+            format!("{{{ids}}}")
+        };
+        let (arms, domain) = match &guard.kind {
+            ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, ..) => {
+                let arms = split_disjuncts(guard);
+                let domain = indices(0, arms.len());
+                (arms, domain)
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                let mut arms = split_disjuncts(then_br);
+                let middle = arms.len();
+                arms.extend(split_disjuncts(else_br));
+                if middle <= 1 && arms.len() - middle <= 1 {
+                    return format!("require {};", self.emit_expr(guard, scope, Some(&Ty::Bool)));
                 }
-                return out;
+                // Choose only among the selected branch's disjuncts. The
+                // condition is evaluated once and the other branch stays lazy.
+                let condition = group_condition(self.emit_expr(cond, scope, Some(&Ty::Bool)));
+                let yes = indices(0, middle);
+                let no = indices(middle, arms.len());
+                (arms, format!("if {condition} {{ {yes} }} else {{ {no} }}"))
+            }
+            _ => return format!("require {};", self.emit_expr(guard, scope, Some(&Ty::Bool))),
+        };
+        if arms.len() < 2 {
+            return format!("require {};", self.emit_expr(guard, scope, Some(&Ty::Bool)));
+        }
+        let name = fresh_local_name("guard_arm", scope);
+        let mut out = format!("let {name} = one_of({domain}); require ");
+        for (i, arm) in arms.iter().enumerate() {
+            let value = self.emit_expr(arm, scope, Some(&Ty::Bool));
+            if i + 1 == arms.len() {
+                out.push_str(&format!("{{ {value} }};"));
+            } else {
+                out.push_str(&format!("if {name} == {i} {{ {value} }} else "));
             }
         }
-        let value = self.emit_expr(guard, scope, Some(&Ty::Bool));
-        format!("require {value};")
+        out
     }
 
     fn emit_action_conjunction(&mut self, expr: &Expr, scope: &Scope) -> String {
