@@ -38,9 +38,9 @@ impl Solver {
         }
     }
 
-    /// Worker count for an automatically sized proof, within the suite's
-    /// lane budget (zero delegates to Rayon's default). Explicit worker
-    /// requests bypass this policy.
+    /// Size a proof within its lane's budget (zero delegates to Rayon's default).
+    /// A CLI suite always applies this policy, including with an explicit ceiling.
+    /// Library callers can set a nonzero `ProveOptions::workers` directly.
     pub fn default_proof_workers(self, program: &spock_ir::Program, budget: usize) -> usize {
         // #92. Native floating-point proofs build large bit-level circuits
         // per solver session. Reuse a warm session instead of duplicating it

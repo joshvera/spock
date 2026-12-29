@@ -60,6 +60,25 @@ pub(crate) struct ProofSettings {
     pub(crate) triage_depth: usize,
 }
 
+impl ProofSettings {
+    fn options(
+        &self,
+        program: &Program,
+        lane: NonZeroUsize,
+        cache: &CacheSettings,
+    ) -> ProveOptions {
+        ProveOptions {
+            solver: self.solver,
+            timeout: self.timeout,
+            workers: self.solver.default_proof_workers(program, lane.get()),
+            check_vacuity: self.check_vacuity,
+            dump_smt: self.dump_smt,
+            no_cache: !cache.enabled,
+            cache_dir: cache.dir.clone(),
+        }
+    }
+}
+
 impl Default for ProofSettings {
     /// What `spock check` proves abstract models with.
     fn default() -> Self {
@@ -481,15 +500,7 @@ fn prove(
     config: &RunConfig,
     context: &Context<'_>,
 ) -> CaseRun {
-    let options = ProveOptions {
-        solver: settings.solver,
-        timeout: settings.timeout,
-        workers: config.budget.proof_workers(workers, settings.solver, &loaded.program),
-        check_vacuity: settings.check_vacuity,
-        dump_smt: settings.dump_smt,
-        no_cache: !config.cache.enabled,
-        cache_dir: config.cache.dir.clone(),
-    };
+    let options = settings.options(&loaded.program, workers, &config.cache);
     let progress = |event| context.observer.prove_event(context.index, context.case, event);
     let report = spock_smt::prove_with_progress(&loaded.program, &options, &progress);
     let triage = triage(&loaded.program, &report, settings, context);
@@ -542,6 +553,28 @@ mod tests {
             );
             let p = spock_types::load("test.spock", &source, None).unwrap();
             assert_eq!(tiny_state_space(&p), tiny, "{ty}");
+        }
+    }
+
+    #[test]
+    fn capping_a_suite_keeps_one_native_float_session_per_model() {
+        let cache = CacheSettings { enabled: false, dir: None };
+        let mut program = Program::default();
+        program.tys.push(spock_ir::Type::Int);
+        let native = ProofSettings { solver: Solver::Native, ..ProofSettings::default() };
+        let budget = WorkerBudget::from_flag(Some(8)).unwrap();
+        let lanes = budget.lanes(3);
+        assert_eq!(lanes.len(), 3);
+        for &lane in &lanes {
+            assert_eq!(native.options(&program, lane, &cache).workers, lane.get());
+        }
+        program.tys.push(spock_ir::Type::Float(spock_ir::float::FloatType::F64));
+        for lane in lanes.into_iter().chain(budget.lanes(1)) {
+            assert_eq!(native.options(&program, lane, &cache).workers, 1);
+            for solver in [Solver::Z3, Solver::Cvc5] {
+                let external = ProofSettings { solver, ..native.clone() };
+                assert_eq!(external.options(&program, lane, &cache).workers, lane.get());
+            }
         }
     }
 
