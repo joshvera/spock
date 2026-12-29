@@ -86,3 +86,11 @@ fn nested_action_choices_preserve_boolean_contexts_and_multiplicity() {
     guard(r"(IF x>=0 THEN P ELSE (1 \div 0 = x \/ TRUE))", Some(5));
     guard(r"((x=1 => P) = TRUE)", Some(3));
 }
+
+#[test]
+fn universal_alternatives_only_branch_when_the_premise_holds() {
+    guard(r"(TRUE => \A i \in {1,2}: i = 1 => TRUE \/ TRUE)", Some(5));
+    guard(r"(FALSE => \A i \in {1 \div 0}: TRUE \/ TRUE)", Some(3));
+    guard(r"(\A i \in {1,2}: i = 2 => TRUE \/ 1 \div (i-1) = 1)", Some(5));
+    guard(r"(\A i \in {1,2}: i = 1 => TRUE \/ 1 \div (i-1) = 1)", None);
+}

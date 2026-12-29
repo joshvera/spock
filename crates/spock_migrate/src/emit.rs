@@ -4775,6 +4775,16 @@ impl<'a> Emitter<'a> {
     // For the remaining values, each subset gives one way to take the right
     // side. Stream those subsets instead of building all Boolean maps.
     fn universal_choices(&mut self, expr: &Expr, scope: &Scope) -> Option<(String, String)> {
+        // A false premise contributes exactly one success. Neither a
+        // quantified domain nor a branch below it is demanded in that case.
+        if let ExprKind::Infix(InfixOp::Implies, premise, consequent) = &expr.kind {
+            let (valid, both) = self.universal_choices(consequent, scope)?;
+            let cond = group_condition(self.emit_expr(premise, scope, Some(&Ty::Bool)));
+            return Some((
+                format!("if {cond} {{ {valid} }} else {{ true }}"),
+                format!("if {cond} {{ {both} }} else {{ {{}} }}"),
+            ));
+        }
         let ExprKind::Quant { kind: QuantKind::Forall, bounds, body } = &expr.kind else {
             return None;
         };
@@ -4784,7 +4794,11 @@ impl<'a> Emitter<'a> {
         let [BoundPat::Ident(name)] = bound.pats.as_slice() else {
             return None;
         };
-        let branches = split_disjuncts(body);
+        let (premise, alternatives) = match &body.kind {
+            ExprKind::Infix(InfixOp::Implies, p, alts) => (Some(p), alts.as_ref()),
+            _ => (None, body.as_ref()),
+        };
+        let branches = split_disjuncts(alternatives);
         let [a, b] = branches.as_slice() else {
             return None;
         };
@@ -4798,6 +4812,13 @@ impl<'a> Emitter<'a> {
         let item = inner.locals.get(name)?.clone();
         let left = self.emit_expr(a, &inner, Some(&Ty::Bool));
         let right = self.emit_expr(b, &inner, Some(&Ty::Bool));
+        let (left, right) = if let Some(p) = premise {
+            let cond = self.emit_expr(p, &inner, Some(&Ty::Bool));
+            // Encode a skipped element as just the left arm matching.
+            (format!("({cond}) ==> ({left})"), format!("({cond}) && ({right})"))
+        } else {
+            (left, right)
+        };
         // Both alternatives must be evaluated at each reached element.
         // 'all' stops before the next element if neither is possible.
         let valid = format!("all {binder} {{ ({left}, {right}) != (false, false) }}");
