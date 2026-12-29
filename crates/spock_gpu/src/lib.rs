@@ -22,6 +22,8 @@ pub mod metal_rt;
 pub mod compact;
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 pub mod cuda_rt;
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+pub use cuda_rt::CudaSession;
 
 use std::time::Instant;
 
@@ -121,7 +123,7 @@ pub fn run_native_gpu(
         max_distinct,
         None,
         #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-        &mut cuda_rt::RetryContext::default(),
+        &mut cuda_rt::CheckContext::default(),
     )
 }
 
@@ -131,7 +133,7 @@ fn run_native_gpu_with_memory(
     init_generated: u64,
     max_distinct: Option<u64>,
     max_memory_bytes: Option<u64>,
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))] cuda: &mut cuda_rt::RetryContext,
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))] cuda: &mut cuda_rt::CheckContext,
 ) -> Result<(PackedOutcome, GpuStats), String> {
     #[cfg(target_os = "macos")]
     {
@@ -345,6 +347,23 @@ pub fn check_with_options(
     options: &Options,
     gpu_options: GpuOptions,
     backend: Backend,
+) -> Result<GpuCheckResult, String> {
+    check_with_context(
+        program,
+        options,
+        gpu_options,
+        backend,
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        &mut cuda_rt::CheckContext::default(),
+    )
+}
+
+fn check_with_context(
+    program: &Program,
+    options: &Options,
+    gpu_options: GpuOptions,
+    backend: Backend,
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))] cuda: &mut cuda_rt::CheckContext,
 ) -> Result<GpuCheckResult, String> {
     let t_total = Instant::now();
     if program.has_contracts() {
@@ -567,8 +586,6 @@ pub fn check_with_options(
     };
     #[cfg(target_os = "macos")]
     let _compile_budget = metal_rt::CompileBudget::enter();
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    let mut cuda = cuda_rt::RetryContext::default();
     let mut prior = GpuStats::default();
     let mut first_iter = true;
     loop {
@@ -643,7 +660,7 @@ pub fn check_with_options(
                     options.max_distinct,
                     options.max_memory_bytes,
                     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-                    &mut cuda,
+                    cuda,
                 ) {
                     Ok(res) => res,
                     Err(reason) if reason == spock_engine::memory::OUT_OF_MEMORY => {

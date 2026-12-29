@@ -52,8 +52,8 @@ type CuDevicePtr = u64;
 
 // CUDA Driver API, CUresult: these faults require restarting the process.
 // A destroyed context (709), assertion (710), OOM or failed JIT does not.
-// Each check owns a private context. Never reset the device or another
-// worker's context, and do not retry a process fault on every model.
+// Each check or resident worker owns a private context. Never reset the
+// device or another worker's context, or retry a process fault on each model.
 #[derive(Default)]
 struct ProcessFault(OnceLock<CuResult>);
 
@@ -175,6 +175,7 @@ struct CudaApi {
     cuDeviceTotalMem_v2: unsafe extern "C" fn(*mut usize, CuDevice) -> CuResult,
     cuCtxCreate_v2: unsafe extern "C" fn(*mut CuContext, u32, CuDevice) -> CuResult,
     cuCtxDestroy_v2: unsafe extern "C" fn(CuContext) -> CuResult,
+    cuCtxGetCurrent: unsafe extern "C" fn(*mut CuContext) -> CuResult,
     cuMemAlloc_v2: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult,
     cuMemFree_v2: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
     cuMemGetInfo_v2: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
@@ -250,6 +251,7 @@ impl CudaApi {
             cuDeviceTotalMem_v2: sym!("cuDeviceTotalMem_v2"),
             cuCtxCreate_v2: sym!("cuCtxCreate_v2"),
             cuCtxDestroy_v2: sym!("cuCtxDestroy_v2"),
+            cuCtxGetCurrent: sym!("cuCtxGetCurrent"),
             cuMemAlloc_v2: sym!("cuMemAlloc_v2"),
             cuMemFree_v2: sym!("cuMemFree_v2"),
             cuMemGetInfo_v2: sym!("cuMemGetInfo_v2"),
@@ -1234,13 +1236,58 @@ pub fn run_cuda(
     )
 }
 
-// Only the checking thread owns this context. A layout overflow is a
-// successful kernel completion, so widening can reuse the driver context.
-// Modules and device allocations stay local to each run_cuda_init call.
-#[derive(Default)]
-pub(super) struct RetryContext(Option<CudaCtx>);
+/// A prewarmed, private CUDA context for one dedicated worker thread.
+/// Create, use and drop it on that thread. The raw context handle keeps
+/// the session from being sent to or shared with other threads.
+pub struct CudaSession {
+    context: CheckContext,
+}
 
-impl RetryContext {
+impl CudaSession {
+    /// Initialize the driver and make the worker's context current.
+    pub fn new() -> Result<Self, String> {
+        let ctx = CudaCtx::new()?;
+        check_process()?;
+        Ok(Self { context: CheckContext { ctx: Some(ctx), resident: true } })
+    }
+
+    /// Run a complete check with fresh modules, buffers and search state.
+    /// Passing None disables Spock's on-disk PTX cache for this request.
+    pub fn check(
+        &mut self,
+        program: &spock_ir::Program,
+        options: &spock_engine::Options,
+        cache_root: Option<&Path>,
+    ) -> Result<crate::GpuCheckResult, String> {
+        if !self.healthy() {
+            return Err("CUDA session is no longer usable".into());
+        }
+        let _cache = crate::CacheScope::enter(cache_root);
+        crate::check_with_context(
+            program,
+            options,
+            crate::GpuOptions::default(),
+            crate::Backend::Auto,
+            &mut self.context,
+        )
+    }
+
+    /// Retire this worker after a failed dispatch or a process-wide fault.
+    /// An ineligible model can return before dispatch and leave it healthy.
+    pub fn healthy(&self) -> bool {
+        self.context.ctx.is_some() && check_process().is_ok()
+    }
+}
+
+// Ordinary checks acquire a context lazily and keep it only for layout
+// retries. A resident worker also keeps it between completed checks.
+#[derive(Default)]
+pub(super) struct CheckContext {
+    ctx: Option<CudaCtx>,
+    resident: bool,
+}
+
+impl CheckContext {
     pub(super) fn run(
         &mut self,
         prog: &PackedProgram,
@@ -1255,16 +1302,35 @@ impl RetryContext {
         &mut self,
         run: impl FnOnce(&CudaCtx) -> Result<(PackedOutcome, GpuStats), String>,
     ) -> Result<(PackedOutcome, GpuStats), String> {
-        let ctx = match self.0.take() {
+        // Take ownership until the attempt completes. An error or panic
+        // drops the context instead of handing it to the next request.
+        let ctx = match self.ctx.take() {
             Some(ctx) => {
                 check_process()?;
                 ctx
             }
+            None if self.resident => return Err("CUDA session is no longer usable".into()),
             None => CudaCtx::new()?,
         };
+        if self.resident {
+            let mut current = ptr::null_mut();
+            // SAFETY: current is a valid out-pointer on the owning thread.
+            ctx.api.check(unsafe { (ctx.api.cuCtxGetCurrent)(&mut current) }, "cuCtxGetCurrent")?;
+            if current != ctx.ctx {
+                return Err("CUDA worker's private context is no longer current".into());
+            }
+        }
         let result = run(&ctx)?;
-        if matches!(result.0, PackedOutcome::IntOverflow | PackedOutcome::SeqOverflow) {
-            self.0 = Some(ctx);
+        if self.resident {
+            // All request-local modules and buffers have now been dropped.
+            // Surface asynchronous failures before permitting another check.
+            check_process()?;
+            ctx.sync()?;
+        }
+        if self.resident
+            || matches!(result.0, PackedOutcome::IntOverflow | PackedOutcome::SeqOverflow)
+        {
+            self.ctx = Some(ctx);
         }
         Ok(result)
     }
@@ -1273,7 +1339,7 @@ impl RetryContext {
 #[test]
 #[ignore = "requires an NVIDIA GPU"]
 fn only_layout_retries_keep_the_cuda_context() {
-    let mut retry = RetryContext::default();
+    let mut retry = CheckContext::default();
     let mut original = ptr::null_mut();
     retry
         .attempt(|ctx| {
@@ -1294,9 +1360,64 @@ fn only_layout_retries_keep_the_cuda_context() {
             Ok((PackedOutcome::EvalError, GpuStats::default()))
         })
         .unwrap();
-    assert!(retry.0.is_none());
+    assert!(retry.ctx.is_none());
     assert!(retry.attempt(|_| Err("driver failure".to_owned())).is_err());
-    assert!(retry.0.is_none());
+    assert!(retry.ctx.is_none());
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn resident_checks_keep_only_the_context() {
+    use crate::GpuCheckResult;
+    use spock_engine::{Options, Outcome};
+
+    let source = "struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State {
+                require self.x < 9;
+                Self { ..self, x: self.x + 1 }
+            }
+            fn small(self) -> Bool { self.x < 3 }
+        }
+        model pass { init = State::init; next = State::next; deadlock = false; }
+        model fail { init = State::init; next = State::next; invariants = [State::small]; }";
+    let load = |name| {
+        spock_types::load("session.spock", source, Some(name))
+            .unwrap_or_else(|d| panic!("{}", d.render("session.spock", source)))
+    };
+    let pass = load("pass");
+    let fail = load("fail");
+    let options = Options { workers: 1, coi: false, por: false, ..Options::default() };
+    let mut session = CudaSession::new().unwrap();
+    let original = session.context.ctx.as_ref().unwrap().ctx;
+    let limited = Options { max_generated: Some(1), ..options };
+    assert!(matches!(session.check(&pass, &limited, None).unwrap(), GpuCheckResult::Ineligible(_)));
+    for (model, replay) in [(&pass, false), (&fail, true), (&pass, false)] {
+        let result = session.check(model, &options, None).unwrap();
+        let GpuCheckResult::Checked { report, replayed_on_cpu, .. } = result else {
+            panic!("expected a CUDA check: {result:?}")
+        };
+        assert_eq!(replayed_on_cpu, replay);
+        assert!(report.unchecked.is_empty());
+        if replay {
+            assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
+        } else {
+            assert!(matches!(report.outcome, Outcome::Ok));
+            assert_eq!((report.distinct, report.generated, report.depth), (10, 10, 10));
+        }
+        assert!(session.healthy());
+        assert_eq!(session.context.ctx.as_ref().unwrap().ctx, original);
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn failed_resident_dispatch_retires_the_session() {
+    let mut session = CudaSession::new().unwrap();
+    assert!(session.context.attempt(|_| Err("driver failure".into())).is_err());
+    assert!(!session.healthy());
+    assert!(session.context.attempt(|_| panic!("must not recreate the context")).is_err());
 }
 
 fn run_cuda_init(
