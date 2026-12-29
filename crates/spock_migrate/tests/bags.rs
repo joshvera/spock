@@ -74,3 +74,41 @@ Bad == BagCardinality(b) = 2
 ====",
     );
 }
+
+#[test]
+fn invalid_counts_fail_only_when_the_operation_demands_a_bag() {
+    for optimize in [false, true] {
+        for (expr, invalid) in [
+            ("IsABag((1 :> 0) (+) (1 :> 1))", true),
+            ("IsABag((1 :> 1) (+) (1 :> -1))", true),
+            ("BagCardinality(1 :> 0) = 0", true),
+            ("BagCardinality(1 :> -1) = -1", true),
+            ("TRUE \\/ IsABag((1 :> 0) (+) (1 :> 1))", false),
+            (r"~IsABag(1 :> 0) /\ (1 :> 0) \sqsubseteq EmptyBag", false),
+        ] {
+            let src = format!(
+                r"---- MODULE Counts ----
+EXTENDS Integers, Bags, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == x = 0 \/ ({expr})
+===="
+            );
+            let m = migrate_str(
+                &src,
+                Some("INIT Init NEXT Next INVARIANT Inv"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let p = spock_types::load("counts.spock", &m.code, None).unwrap();
+            let result = check(&p, &Options::exact());
+            match result.outcome {
+                Outcome::Error { trace, .. } if invalid => assert_eq!(trace.len(), 2),
+                Outcome::Ok if !invalid => assert_eq!(result.distinct, 2),
+                other => panic!("{expr}: {other:?}\n{}", m.code),
+            }
+        }
+    }
+}

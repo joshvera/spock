@@ -10103,8 +10103,14 @@ impl<'a> Emitter<'a> {
             format!("(if {key} in {bag}.keys() {{ {bag}[{key}] }} else {{ 0 }})")
         };
         let body = match op {
+            // TLC validates both inputs to (+) before combining keys.
+            // A stored zero differs from an absent key, even if the
+            // other argument would bring the result above zero.
             "$bag_sum" => format!(
-                "{{{k} -> {} + {} for {k} in {a}.keys() | {b}.keys()}}",
+                "if (all {k} in {a}.keys() {{ {a}[{k}] > 0 }}) && \
+                 (all {k} in {b}.keys() {{ {b}[{k}] > 0 }}) {{ \
+                 {{{k} -> {} + {} for {k} in {a}.keys() | {b}.keys()}} \
+                 }} else {{ choose _invalid_bag in {{{a}}} {{ false }} }}",
                 count(&a, &k),
                 count(&b, &k)
             ),
@@ -10113,7 +10119,7 @@ impl<'a> Emitter<'a> {
                 count(&b, &k),
                 count(&b, &n)
             ),
-            _ => format!("all {k} in {a}.keys() {{ {k} in {b}.keys() && {a}[{k}] <= {b}[{k}] }}"),
+            _ => format!("all {k} in {a}.keys() {{ {a}[{k}] <= {} }}", count(&b, &k)),
         };
         format!("{{ let {a} = {left}; let {b} = {right}; {body} }}")
     }
@@ -10139,7 +10145,12 @@ impl<'a> Emitter<'a> {
 
     fn emit_bag_aggregate(&mut self, op: &str, args: &[Expr], scope: &Scope) -> Option<String> {
         let input = args.last()?;
-        let ty = self.guess_expr_ty(input, scope)?;
+        let ty = match &input.kind {
+            ExprKind::Infix(InfixOp::MapTo, key, _) => {
+                Ty::Map(Box::new(self.guess_expr_ty(key, scope)?), Box::new(Ty::Int))
+            }
+            _ => self.guess_expr_ty(input, scope)?,
+        };
         let value = self.emit_expr(input, scope, None);
         let b = fresh_local_name("_bags", scope);
         let k = fresh_local_name("_key", scope);
@@ -10148,7 +10159,11 @@ impl<'a> Emitter<'a> {
         Some(match (op, ty) {
             ("BagCardinality", Ty::Map(item, _)) => {
                 let sum = self.bag_sum_helper(&item);
-                format!("{{ let {b} = {value}; {sum}({b}, {b}.keys(), 0) }}")
+                format!(
+                    "{{ let {b} = {value}; if all {k} in {b}.keys() {{ {b}[{k}] > 0 }} \
+                     {{ {sum}({b}, {b}.keys(), 0) }} \
+                     else {{ choose _invalid_bag in {{0}} {{ false }} }} }}"
+                )
             }
             ("BagUnion", Ty::Set(bag)) if matches!(*bag, Ty::Map(..)) => {
                 let sum = self.bag_sum_helper(&bag);
