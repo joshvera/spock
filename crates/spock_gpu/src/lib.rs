@@ -56,6 +56,40 @@ pub struct GpuStats {
     pub max_tg_expand: usize,
 }
 
+impl GpuStats {
+    /// Charge discarded layouts to the check, but report depth and capacity
+    /// for the final layout only. A restart revisits earlier levels.
+    fn include_retries(&mut self, prior: &Self) {
+        self.compile_ms += prior.compile_ms;
+        self.bfs_ms += prior.bfs_ms;
+        self.expand_ms += prior.expand_ms;
+        self.claim_ms += prior.claim_ms;
+        self.commit_ms += prior.commit_ms;
+        self.rehash_ms += prior.rehash_ms;
+        self.grow_ms += prior.grow_ms;
+        self.rehashes = self.rehashes.saturating_add(prior.rehashes);
+    }
+}
+
+#[test]
+fn retries_accumulate_work_without_double_counting_levels() {
+    let attempt = GpuStats {
+        compile_ms: 2.,
+        bfs_ms: 10.,
+        expand_ms: 3.,
+        rehashes: 1,
+        levels: 5,
+        state_words: 1,
+        ..GpuStats::default()
+    };
+    let mut retry = attempt.clone();
+    retry.include_retries(&attempt);
+    let mut last = GpuStats { levels: 13, state_words: 3, ..attempt };
+    last.include_retries(&retry);
+    assert_eq!((last.compile_ms, last.bfs_ms, last.expand_ms), (6., 30., 9.));
+    assert_eq!((last.rehashes, last.levels, last.state_words), (3, 13, 3));
+}
+
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 const CUDA_GLIBC_HINT: &str = "CUDA requires a Linux glibc build. On glibc, use SPOCK_CUDA=1 with install.sh for releases with CUDA support, or run `cargo install spock-cli`.";
 
@@ -535,6 +569,7 @@ pub fn check_with_options(
     let _compile_budget = metal_rt::CompileBudget::enter();
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     let mut cuda = cuda_rt::RetryContext::default();
+    let mut prior = GpuStats::default();
     let mut first_iter = true;
     loop {
         let int_bits = int_widths[int_idx];
@@ -583,7 +618,7 @@ pub fn check_with_options(
             );
         }
 
-        let (outcome, stats) = match backend {
+        let (outcome, mut stats) = match backend {
             Backend::PackedCpu => {
                 let t = Instant::now();
                 let out = run_packed_cpu(
@@ -731,9 +766,12 @@ pub fn check_with_options(
             );
         }
 
+        // The debug line above describes this attempt alone.
+        stats.include_retries(&prior);
         match outcome {
             PackedOutcome::IntOverflow => {
                 if int_idx + 1 < int_widths.len() {
+                    prior = stats;
                     int_idx += 1;
                     continue;
                 }
@@ -743,6 +781,7 @@ pub fn check_with_options(
             }
             PackedOutcome::SeqOverflow => {
                 if seq_idx + 1 < seq_caps.len() {
+                    prior = stats;
                     seq_idx += 1;
                     continue;
                 }
