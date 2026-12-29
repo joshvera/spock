@@ -43,6 +43,7 @@ def main():
                 result = classify(
                     oracle["reference"], oracles.read(k + ".log").decode(),
                     rc, log, migration=output, code=code, config=config,
+                    source=(root / case["project"] / case["module"]).read_text(errors="replace"),
                 )
                 status = result["status"]
                 output = log

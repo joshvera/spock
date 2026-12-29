@@ -1,0 +1,110 @@
+"""Check a narrow class of constant overrides against the original module."""
+import json
+import re
+
+
+def _module_without_comments(source):
+    # Blanking comments keeps separate tokens separate, including across lines.
+    # Preserve string literals so comment syntax inside one cannot end the line.
+    fragments = []
+    depth = 0
+    at = 0
+    while at < len(source):
+        if source.startswith("(*", at):
+            depth += 1
+            fragments.append(" ")
+            at += 2
+        elif depth and source.startswith("*)", at):
+            depth -= 1
+            at += 2
+        elif depth:
+            if source[at] == "\n":
+                fragments.append("\n")
+            at += 1
+        elif source.startswith("\\*", at):
+            end = source.find("\n", at)
+            at = len(source) if end < 0 else end
+        elif source[at] == '"':
+            quoted = re.compile(r'"(?:[^"\\\n]|\\[^\n])*"').match(source, at)
+            if not quoted:
+                return ""
+            fragments.append(quoted[0])
+            at = quoted.end()
+        else:
+            fragments.append(source[at])
+            at += 1
+    return "" if depth else "".join(fragments)
+
+
+def _literal(source, target):
+    # Only top-level, single-line, nullary definitions. Guard against both
+    # shadowing and a value continuing into the next line.
+    definitions = list(re.finditer(rf"^\s*{target}\s*==", source, re.MULTILINE))
+    if len(definitions) != 1:
+        return None
+    start = definitions[0].end()
+    body, _, rest = source[start:].partition("\n")
+    if not re.match(r"^(?:----|====|[A-Za-z_]\w*(?:\([^()\n]*\))?\s*==)", rest.lstrip()):
+        return None
+    return body.strip()
+
+
+def _matches(name, literal, code, model, labels):
+    # Verify the exact optimized enum or the exact typed constant, including
+    # the sequence order and duplicates when a tuple is stored as a sequence.
+    try:
+        if literal.startswith("{") and literal.endswith("}"):
+            values = json.loads("[" + literal[1:-1] + "]")
+            enum = name[0].upper() + name[1:]
+            return (
+                enum in labels and all(isinstance(v, str) for v in values)
+                and len(values) == len(labels[enum])
+                and set(values) == {json.loads(s) for s in labels[enum].values()}
+            )
+        if literal.startswith("<<") and literal.endswith(">>"):
+            values = json.loads("[" + literal[2:-2] + "]")
+            if not values:
+                return False
+            if all(type(v) is int for v in values):
+                ty = "Seq<Int>"
+            elif all(type(v) is str for v in values):
+                ty = "Seq<String>"
+            else:
+                return False
+            expected = json.dumps(values)
+        elif re.fullmatch(r"-?(0|[1-9]\d*)", literal):
+            ty, expected = "Int", literal
+        else:
+            return False
+    except (ValueError, RecursionError):
+        return False
+    const = name.upper()
+    return (
+        re.findall(rf"^const {const}: ([^;\n]+);$", code, re.MULTILINE) == [ty]
+        and re.findall(rf"^[ \t]+const {const} = ([^;\n]+);$", model, re.MULTILINE) == [expected]
+    )
+
+
+def literal_overrides(cfg, source, code, labels):
+    """Refuse operator overrides, module-qualified aliases and computed values."""
+    if not source or "\ufffd" in source:
+        return False
+    src = _module_without_comments(source)
+    modules = re.findall(r"^-{4,}\s*MODULE\s+\w+\s*-{4,}", src, re.MULTILINE)
+    models = re.findall(r"^model probe \{\n(.*?)^\}", code, re.MULTILINE | re.DOTALL)
+    if len(modules) != 1 or len(models) != 1:
+        return False
+    overrides = re.findall(r"^[ \t]*([A-Za-z]\w*)[ \t]*<-[ \t]*([A-Za-z]\w*)[ \t]*$", cfg, re.MULTILINE)
+    if len(overrides) != cfg.count("<-"):
+        return False
+    for name, target in overrides:
+        if len(re.findall(rf"\b{name}\s*(?:<-|=)", cfg)) != 1:
+            return False
+        if re.search(rf"\b{target}\s*(?:<-|=)", cfg):
+            return False
+        if re.search(rf"^\s*{name}\s*==", src, re.MULTILINE):
+            return False
+        literal = _literal(src, target)
+        if literal is None or not _matches(name, literal, code, models[0], labels):
+            return False
+    return True

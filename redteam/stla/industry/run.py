@@ -44,6 +44,7 @@ def run_one(case, root, opts, folder, reverse):
             result["reference"], logs["reference"], result["check"], logs["check"],
             migration=logs["migrate"], code=code,
             config=(root / case["project"] / case["config"]).read_text(errors="replace"),
+            source=(root / case["project"] / case["module"]).read_text(errors="replace"),
         ))
     if "check_ns" in result:
         result["end_to_end_ns"] = result["migrate_ns"] + result["check_ns"]

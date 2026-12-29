@@ -4,8 +4,10 @@ import json
 import re
 
 if __package__:
+    from .witness_constants import literal_overrides
     from .witness_values import Schema, enum_labels, same_value
 else:
+    from witness_constants import literal_overrides
     from witness_values import Schema, enum_labels, same_value
 
 EXIT = {"ok": 0, "deadlock": 11, "invariant": 12, "property": 13, "step_property": 13}
@@ -88,7 +90,7 @@ def _field_name(name):
     return FIELD_KEYWORDS.get(key, key)
 
 
-def _configured(target, config: str, code: str) -> bool:
+def _configured(target, config: str, code: str, source: str, labels) -> bool:
     """Exclude projections, overrides, symmetry and ambiguous target names."""
     # Some projects ship a standalone license header. Strip only a closed
     # leading block with no nesting, never span directives or treat an inline
@@ -100,7 +102,9 @@ def _configured(target, config: str, code: str) -> bool:
             return False
         cfg = rest
     cfg = re.sub(r"\\\*.*", "", cfg)
-    if not cfg.strip() or re.search(r"\b(?:SYMMETRY|VIEW|ALIAS)\b|<-|\(\*", cfg):
+    if not cfg.strip() or re.search(r"\b(?:SYMMETRY|VIEW|ALIAS)\b|\(\*", cfg):
+        return False
+    if "<-" in cfg and not literal_overrides(cfg, source, code, labels):
         return False
     if re.search(r"\bsymmetry\b", code):
         return False
@@ -170,7 +174,7 @@ def _compare_states(body, headers, trace, code, labels, config) -> str | None:
     return None
 
 
-def _finite_witness(result, report, reference, migration, code, config) -> str | None:
+def _finite_witness(result, report, reference, migration, code, config, source) -> str | None:
     """Return a reason for manual review, or None for an identical finite trace."""
     trace = report["trace"]
     result["trace_length"] = len(trace)
@@ -200,7 +204,7 @@ def _finite_witness(result, report, reference, migration, code, config) -> str |
         labels = enum_labels(migration, code, _unique)
     except (ValueError, RecursionError):
         return "diagnostics"
-    if not _configured(target, config, code):
+    if not _configured(target, config, code, source, labels):
         return "configuration"
     if (
         report.get("passed") is not False
@@ -244,13 +248,15 @@ def classify(
     migration: str = "",
     code: str = "",
     config: str = "",
+    source: str = "",
 ) -> dict:
     """Return a verdict and graph counts for one model named probe.
 
     Call after successful import. Pass the importer log and generated source to
     quarantine diagnostics and placeholders. Both streams must be from the same
     configuration. Supply the original TLC config for finite trace checks.
-    Only complete matching searches can enter timings.
+    Provide the original module for literal constant overrides. Only complete
+    matching searches can enter timings.
     """
     reference = reference.replace("\r\n", "\n")
     result = _summary(reference)
@@ -299,7 +305,7 @@ def classify(
             return verdict("different-failure")
         if not isinstance(report.get("trace"), list) or not report["trace"]:
             return verdict("missing-witness")
-        reason = _finite_witness(result, report, reference, migration, code, config)
+        reason = _finite_witness(result, report, reference, migration, code, config, source)
         if reason is None:
             return verdict("witness-match")
         result["witness_review"] = reason

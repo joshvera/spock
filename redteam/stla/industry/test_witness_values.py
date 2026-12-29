@@ -153,3 +153,48 @@ class ModelValueTests(unittest.TestCase):
         self.check(cfg="n1,n1")
         self.check(cfg='"n1","n2"')
         self.check(cfg="n1,n2}\nCONSTANT Nodes={n1,n2")
+
+
+class ConstantWitnessTests(unittest.TestCase):
+    source = """---- MODULE Toy ----
+EXTENDS Base
+Small == 2
+----
+MC_Inputs == <<"a", "b", "b">>
+====
+"""
+    config = "CONSTANTS\nN <- Small\nInputs <- MC_Inputs\n" + CONFIG
+    code = ("const N: Int;\nconst INPUTS: Seq<String>;\n" + SOURCE.replace(
+        "probe { ", 'probe {\n    const N = 2;\n    const INPUTS = ["a", "b", "b"];\n    '
+    ).replace("; }", ";\n}"))
+
+    def check(self, source=None, code=None, config=None, expected=False):
+        row = classify(12, TRACE, 12, failure(), code=code or self.code, config=config or self.config,
+                       source=self.source if source is None else source)
+        self.assertEqual(row["status"], "witness-match" if expected else "same-failure-class-review", row)
+
+    def test_only_complete_literal_overrides_with_matching_bindings(self):
+        self.check(expected=True)
+        self.check(source="")
+        for replacement in ("Small == 3", "Small == 2\n+ 1", "Small == 2+0", "(* Small == 2\n----\n*)",
+                            "Small == 2\nSmall == 2", "N == 7\nSmall == 2", "Small(x) == 2"):
+            self.check(self.source.replace("Small == 2", replacement))
+        self.check(code=self.code.replace("N: Int", "N: Bool"))
+        self.check(code=self.code.replace('"a", "b"', '"b", "a"'))
+        self.check(code=self.code.replace('"b", "b"', '"b"'))
+        for cfg in ("N <- Wrong", "Small <- Another", "N = 2", "Unverified <- Small"):
+            self.check(config=self.config + cfg + "\n")
+
+    def test_string_set_override_requires_bijective_label_provenance(self):
+        code = EnumWitnessTests.code.replace("probe { ", "probe {\n    ").replace("; }", ";\n}")
+        frames = json.loads(failure())["trace"]
+        for frame in frames:
+            frame["state"]["phase"] = frame["state"]["phase"].title()
+        log = ("optimizations:\n  - string-set enums: synthesized 1 compact unit enum(s)\n"
+               "  - string-set labels: " + json.dumps(EnumWitnessTests.labels) + "\n")
+        for raw, ok in (('{"done", "idle", "busy"}', True), ('{"idle","idle","done"}', False),
+                        ('{"done","busy","Idle"}', False), ('{"busy","idle"}', False)):
+            row = classify(12, TRACE, 12, failure(trace=frames), code=code, migration=log,
+                           config="CONSTANT\nphase <- Small\n" + CONFIG,
+                           source="---- MODULE Toy ----\nSmall == " + raw + "\n====")
+            self.assertEqual(row["status"], "witness-match" if ok else "same-failure-class-review", row)
