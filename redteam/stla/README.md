@@ -43,7 +43,7 @@ Java runtime tests, random generators, JUnit, parser message text, distributed w
 `runs.jsonl` stores command exits. `results.jsonl` adds classifications. Each row's `logs` directory contains the tool outputs and any successfully generated model. The run command finishes after recording all inputs. Run `python3 redteam/stla/compare.py /tmp/results-files` to recompute the summary and exit nonzero if any case still needs review.
 
 - A `clean-match` requires successful checks, complete reports, equal distinct and generated counts and equal depth, without unchecked properties, reference warnings, migration diagnostics or translation placeholders.
-- Equal failure codes alone cannot establish agreement on the violated obligation or the validity of a witness. These cases remain under review, as do inputs rejected by both tools.
+- A `witness-match` requires the same configured obligation and a typed comparison of every trace state. Temporal failures also require matching graph counts and loop closure. An `early-witness` verifies the reported safety failure while remaining properties are unchecked. Both codes and matching trace lengths alone are insufficient. The runner saves the original module and configuration beside the logs. Inputs rejected by both tools remain under review.
 - Investigate `unexpected-success` first. It can indicate an omitted obligation or a dropped evaluation error. Distinguish reference tool failures and counterexamples by reading the original log.
 - Count differences warrant an independent check. A view, symmetry reduction or fingerprint collision can affect the reference graph. Never make the Spock result less exact to force agreement.
 

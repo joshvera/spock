@@ -73,6 +73,10 @@ def probe(job):
     folder = options.output / key
     folder.mkdir()
     row["logs"] = key
+    # A verdict alone does not identify the configured obligation or
+    # establish how to decode model values in a counterexample.
+    shutil.copyfile(module, folder / "input.tla")
+    shutil.copyfile(config, folder / "input.cfg")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         if options.suite == "cases":
