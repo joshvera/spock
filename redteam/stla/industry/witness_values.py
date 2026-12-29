@@ -8,9 +8,9 @@ import json
 import re
 
 if __package__:
-    from .witness_constants import named_literal
+    from .witness_constants import configuration_text, named_literal
 else:
-    from witness_constants import named_literal
+    from witness_constants import configuration_text, named_literal
 
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -121,10 +121,43 @@ class Schema:
         self.source = source
         self.migration = migration
         self.labels = labels
-        self.config = config
+        self.config = configuration_text(config)
         self.code = code
         self.records = {}
         self.active = set()
+        self.actions = {}
+
+    def valid_transition(self, action, args):
+        # Multiple source branches can lower to one action. Verify its name,
+        # arity and arguments against the generated Spock signature.
+        if not isinstance(action, str) or not re.fullmatch(r"State::[A-Za-z_]\w*", action):
+            return False
+        try:
+            if action not in self.actions:
+                name = action.removeprefix("State::")
+                signatures = re.findall(
+                    rf"^    action {name}\s*\(([^{{}};]*)\)\s*->\s*State\b",
+                    self.code, re.MULTILINE
+                )
+                if len(signatures) != 1:
+                    return False
+                src = Reader(signatures[0].strip().removesuffix(","))
+                src.require("self")
+                types = []
+                while src.take(","):
+                    src.read(IDENT)
+                    src.require(":")
+                    types.append(self.type(src))
+                src.done()
+                self.actions[action] = types
+            types = self.actions[action]
+            if len(types) != len(args):
+                return False
+            for value, ty in zip(args, types):
+                from_json(value, ty)
+            return True
+        except (ValueError, RecursionError):
+            return False
 
     def fields(self, name):
         if name in self.active:
@@ -163,9 +196,8 @@ class Schema:
         models = re.findall(r"^model probe \{\n(.*?)^\}", self.code, re.MULTILINE | re.DOTALL)
         if len(models) != 1:
             raise Unsupported
-        config = re.sub(r"\\\*.*", "", self.config)
-        config = re.sub(r'"(?:[^"\\\n]|\\.)*"', "?", config)
-        if '"' in config:
+        config = self.config
+        if not config:
             raise Unsupported
         binding = rf"{name}\s*=\s*\{{([^{{}}]*)\}}"
         declared = re.findall(rf"^[ \t]+type {binding};$", models[0], re.MULTILINE)
@@ -202,8 +234,8 @@ class Schema:
         return atoms
 
     def require_identity(self, atom):
-        cfg = re.sub(r"\\\*.*", "", self.config)
-        if re.search(r'\(\*|"|<-', cfg) or atom in ("TRUE", "FALSE"):
+        cfg = self.config
+        if "<-" in cfg or atom in ("TRUE", "FALSE"):
             raise Unsupported
         binding = re.search(
             rf"^[ \t]*(?:CONSTANTS?[ \t]+)?({atom})[ \t]*=[ \t]*{atom}[ \t]*$", cfg, re.MULTILINE
@@ -299,7 +331,7 @@ class Schema:
         if aliases:
             if (
                 len(aliases) != 1 or not re.fullmatch(RANGE, aliases[0])
-                or re.search(rf"^struct {name}\b", self.code, re.MULTILINE)
+                or len(re.findall(rf"^(?:type|struct) {name}\b", self.code, re.MULTILINE)) != 1
             ):
                 raise Unsupported
             return ("Int",)
@@ -378,6 +410,8 @@ class PrintedValue(Reader):
         if kind == "Bool":
             return self.read("TRUE|FALSE")
         if kind == "wrapped":
+            # The source declarations established these exact labels.
+            self.names.setdefault(ty[1][1], {key: key for key in ty[1][2]})
             return self.parse(ty[1])
         if kind in ("atom", "optional"):
             return self.read(IDENT)

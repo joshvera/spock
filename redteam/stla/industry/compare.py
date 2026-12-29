@@ -1,13 +1,14 @@
 """Compare exhaustive sTLA+ and Spock runs before including them in timings."""
 
 import json
+import math
 import re
 
 if __package__:
-    from .witness_constants import literal_overrides
+    from .witness_constants import configuration_text, literal_overrides
     from .witness_values import Schema, enum_labels, same_value
 else:
-    from witness_constants import literal_overrides
+    from witness_constants import configuration_text, literal_overrides
     from witness_values import Schema, enum_labels, same_value
 
 EXIT = {"ok": 0, "deadlock": 11, "invariant": 12, "property": 13, "step_property": 13}
@@ -112,24 +113,23 @@ def _field_name(name):
 
 def _configured(target, config: str, code: str, source: str, labels, kind) -> bool:
     """Exclude projections, overrides, symmetry and ambiguous target names."""
-    # Some projects ship a standalone license header. Strip only a closed
-    # leading block with no nesting, never span directives or treat an inline
-    # comment as a separator when looking for the configured invariant.
-    cfg = config.lstrip()
-    if cfg.startswith("(*"):
-        header, end, rest = cfg[2:].partition("*)")
-        if not end or "(*" in header or not rest.startswith(("\n", "\r\n")):
-            return False
-        cfg = rest
-    cfg = re.sub(r"\\\*.*", "", cfg)
-    if not cfg.strip() or re.search(r"\b(?:SYMMETRY|VIEW|ALIAS)\b|\(\*", cfg):
+    cfg = configuration_text(config)
+    if not cfg.strip() or re.search(r"\b(?:SYMMETRY|VIEW|ALIAS)\b", cfg):
         return False
     if "<-" in cfg and not literal_overrides(cfg, source, code, labels):
         return False
     if re.search(r"\bsymmetry\b", code):
         return False
+    if len(re.findall(r"^model\s+\w+\s*\{", code, re.MULTILINE)) != 1:
+        return False
+    model = re.search(r"^model probe \{(.*)\}\s*\Z", code, re.MULTILINE | re.DOTALL)
+    if not model or re.search(r"\b(?:symmetry|view)\s*=", model[1]):
+        return False
     if target is None:
-        return not re.search(r"\bCHECK_DEADLOCK\s+FALSE\b", cfg)
+        return not (
+            re.search(r"\bCHECK_DEADLOCK\s+FALSE\b", cfg)
+            or re.search(r"\bdeadlock\s*=\s*false\b", model[1])
+        )
 
     # Only accept the ordinary ASCII case conversion, with a unique inverse
     # among the configured names. Do not guess at prefixed or renamed targets.
@@ -150,18 +150,22 @@ def _configured(target, config: str, code: str, source: str, labels, kind) -> bo
     ):
         return False
     section = {"property": "properties", "step_property": "step_properties"}.get(kind, "invariants")
-    sections = re.findall(rf"\b{section}\s*=\s*\[([^\]]*)\]", code)
+    sections = re.findall(rf"\b{section}\s*=\s*\[([^\]]*)\]", model[1])
     if len(sections) != 1:
         return False
     entries = [i.strip() for i in sections[0].split(",")]
     return entries.count("State::" + name) == 1
 
 
-def _compare_states(body, headers, trace, code, labels, config, source, migration) -> str | None:
+def _compare_states(body, headers, report, code, labels, config, source, migration) -> str | None:
+    trace = report["trace"]
     try:
-        fields = Schema(code, labels, config, source, migration, _snake).fields("State")
+        schema = Schema(code, labels, config, source, migration, _snake)
+        fields = schema.fields("State")
     except (ValueError, RecursionError):
         return "state-schema"
+    if "back_step" in report and not schema.valid_transition(**report["back_step"]):
+        return "closure"
     record_names = {}
     raw_names = None
     for i, (ref, frame) in enumerate(zip(headers, trace)):
@@ -172,7 +176,7 @@ def _compare_states(body, headers, trace, code, labels, config, source, migratio
             or set(frame) != {"state", "action", "args"}
             or not isinstance(frame["args"], list)
             or (i == 0 and (frame["action"] is not None or frame["args"]))
-            or (i and (not isinstance(frame["action"], str) or not frame["action"]))
+            or (i and not schema.valid_transition(frame["action"], frame["args"]))
             or not isinstance(frame["state"], dict)
             or frame["state"].keys() != fields.keys()
         ):
@@ -255,6 +259,7 @@ def _witness(result, report, reference, migration, code, config, source) -> str 
         or (kind != "property" and ("back_to" in report or "back_step" in report))
         or (kind == "step_property" and len(trace) < 2)
         or "ref_depth" not in result
+        or result["ref_queue"] > result["ref_distinct"]
     ):
         return "incomplete"
     # A lasso can be longer than the search depth. Require the same
@@ -291,7 +296,7 @@ def _witness(result, report, reference, migration, code, config, source) -> str 
     result["ref_trace_length"] = len(headers)
     if len(headers) != len(trace) or headers[0].start() != 0:
         return "length"
-    return _compare_states(body, headers, trace, code, labels, config, source, migration)
+    return _compare_states(body, headers, report, code, labels, config, source, migration)
 
 
 def classify(
@@ -333,6 +338,9 @@ def classify(
         or type(report.get("version")) is not int
         or report["version"] != 1
         or report.get("model") != "probe"
+        or report.get("spec", "probe.spock") != "probe.spock"
+        or type(report.get("seconds", 0)) not in (int, float)
+        or not 0 <= report.get("seconds", 0) < math.inf
         or not isinstance(report.get("outcome"), dict)
     ):
         return verdict("invalid-report")
@@ -370,6 +378,11 @@ def classify(
         reference.splitlines().count(SUCCESS) != 1
         or re.search(r"^Error:|^Exception ", reference, re.MULTILINE)
         or result.get("ref_queue") != 0
+        or not re.search(
+            r"\nFinished in \d+s at \(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\)\n?\Z", reference
+        )
+        or not (reference.index(SUCCESS) < COUNTS.search(reference).start()
+                < DEPTH.search(reference).start())
     ):
         return verdict("reference-incomplete")
     if kind != "ok":
@@ -378,7 +391,9 @@ def classify(
         if result[field] != result["ref_" + field]:
             return verdict(field + "-difference")
     if (
-        report.get("passed") is not True
+        outcome != {"kind": "ok"}
+        or "back_to" in report or "back_step" in report
+        or report.get("passed") is not True
         or report.get("expectation_matched") is not True
         or report.get("expected") != "ok"
         or report.get("trace") != []

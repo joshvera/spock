@@ -49,6 +49,7 @@ class StructuredWitnessTests(unittest.TestCase):
             self.check(ty, bad, printed, declarations=decl, expected=False)
         self.check(ty, value, printed + " suffix", declarations=decl, expected=False)
         self.check(ty, value, printed, declarations=decl * 2, expected=False)
+        self.check(ty, value, printed, declarations=decl + "type Pages;\n", expected=False)
         self.check("Seq<Seq<(Bool, Int)>>", value, printed, expected=False)
 
     def test_function_with_tuple_keys_and_nested_set_intervals(self):
@@ -298,5 +299,6 @@ Statuses == {Idle, Busy}
         self.check(code=self.code.replace("IDLE =", "X =").replace("BUSY =", "IDLE =").replace("X =", "BUSY ="))
         self.check(module=self.module.replace("Idle, Busy", "Busy, Idle, Idle"))
         self.check(module=self.module.replace("Idle, Busy", "Busy, Other"))
+        self.check(config="(* Statuses = {Idle, Busy} *)\n" + CONFIG + "CONSTANT Nil = Nil")
         self.check(module=self.module.replace("Statuses", r"\* Statuses"))
         self.check(module=self.module.replace("====", "\\cup {Other}\n===="))

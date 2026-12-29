@@ -77,6 +77,16 @@ class IndustryClassificationTests(unittest.TestCase):
         for change in ({"passed": False}, {"expected": "deadlock"}, {"trace": [{}]}):
             self.assert_status("incomplete", 0, REFERENCE, 0, report(**change))
 
+    def test_inconsistent_or_truncated_success_never_earns_timing_credit(self):
+        for log in (REFERENCE.partition("Finished in")[0], REFERENCE + "truncated",
+                    REFERENCE.replace("Finished in 00s", "Finished in NaN")):
+            self.assert_status("reference-incomplete", 0, log, 0, report())
+        for change in (dict(back_to=0), dict(back_step=None), dict(outcome={"kind": "ok", "name": "bad"})):
+            self.assert_status("incomplete", 0, REFERENCE, 0, report(**change))
+        for log in (report(spec="wrong.spock"), report(seconds=True), report(seconds=-1),
+                    report(seconds=1.5).replace("1.5", "1e999")):
+            self.assert_status("invalid-report", 0, REFERENCE, 0, log)
+
     def test_empty_graph_does_not_confirm_anything(self):
         empty = REFERENCE.replace("3,000", "0").replace("2,000", "0").replace("1,000", "0")
         self.assert_status("incomplete", 0, empty, 0, report(depth=0, generated=0, distinct=0))
@@ -148,6 +158,10 @@ Finished in 00s at (2026-12-28 10:00:00)
 """
 SOURCE = """struct State {
     wrote_once: Bool, delta: -1..=1, phase: String, ids: Set<Int>, history: Seq<Int>,
+}
+impl State {
+    action next(self) -> State { self }
+    action tick(self) -> State { self }
 }
 model probe { invariants = [State::no_late_cas]; }
 """
@@ -233,6 +247,27 @@ class WitnessTests(unittest.TestCase):
         frames[1]["state"]["wrote_once"] = 1
         row = self.compare(check=failure(trace=frames))
         self.assertEqual(row["witness_review"], "state-value")
+
+    def test_missing_properties_and_malformed_transitions_are_not_evidence(self):
+        for opts in (
+            dict(config='SPECIFICATION Spec\nCONSTANT S = "INVARIANT NoLateCAS"\n'),
+            dict(config='SPECIFICATION Spec\nCONSTANT S = "oops\nINVARIANT NoLateCAS\n'),
+            dict(code=SOURCE.replace("model probe", "model hidden")),
+            dict(code=SOURCE.replace("action next", "action absent")),
+            dict(code=SOURCE.replace("action next(self)", "action next(self, n: Int)")),
+            dict(ref=TRACE.replace("1 states left", "6 states left")),
+        ):
+            self.assertEqual(self.compare(**opts)["status"], "same-failure-class-review")
+        code = SOURCE.replace("action next(self)", "action next(self, n: Int)")
+        frames = json.loads(failure())["trace"]
+        for frame in frames[1:]:
+            frame["args"] = [7]
+        self.assertEqual(self.compare(check=failure(trace=frames), code=code)["status"], "witness-match")
+        for change in (dict(args=[True]), dict(args=[7, 7]), dict(args=[None]),
+                       dict(action="State::bogus"), dict(action="State::next\nbad")):
+            bad = [frames[0], frames[1] | change, frames[2]]
+            row = self.compare(check=failure(trace=bad), code=code)
+            self.assertEqual(row["status"], "same-failure-class-review")
 
     def test_flat_records_use_every_declared_field_in_every_state(self):
         decl = "struct View { display_name: String, done: Bool, delta: Int, }\n"

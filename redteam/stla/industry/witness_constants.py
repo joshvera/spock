@@ -3,6 +3,24 @@ import json
 import re
 
 
+def configuration_text(config):
+    """A license banner, comment or quoted string cannot supply bindings."""
+    cfg = config.lstrip()
+    if cfg.startswith("(*"):
+        header, end, rest = cfg[2:].partition("*)")
+        if not end or "(*" in header or not rest.startswith(("\n", "\r\n")):
+            return ""
+        cfg = rest
+    cfg = re.sub(
+        r'"(?:[^"\\\n]|\\[^\n])*"|\\\*[^\n]*',
+        lambda m: "?" if m[0].startswith('"') else "",
+        cfg,
+    )
+    if '"' in cfg or "(*" in cfg or "*)" in cfg:
+        return ""
+    return cfg
+
+
 def _module_without_comments(source):
     # Blanking comments keeps separate tokens separate, including across lines.
     # Preserve string literals so comment syntax inside one cannot end the line.

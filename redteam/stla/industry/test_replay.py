@@ -21,12 +21,15 @@ Finished in 00s at (2026-12-28 10:00:00)
 MODEL = dict(config="INIT Init\nNEXT Next\nINVARIANT Safe\n", code="""
 struct State { x: Int, input: Input, }
 struct Input { mdl: String, enabled: Bool, }
+impl State {
+    action advance(self) -> State { self }
+}
 model probe { invariants = [State::safe]; }
 """)
 LOG = json.dumps(dict(
     version=1, model="probe", unchecked=[], passed=False, expected="ok", expectation_matched=False,
     outcome=dict(kind="invariant", name="State::safe"), generated=2, distinct=2, depth=2,
-    trace=[dict(action="advance" if n else None, args=[],
+    trace=[dict(action="State::advance" if n else None, args=[],
                 state=dict(x=n, input=dict(mdl="right", enabled=True))) for n in (0, 1)],
 ))
 
