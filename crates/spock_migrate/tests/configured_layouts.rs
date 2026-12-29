@@ -30,3 +30,26 @@ Bad == item.s \in Slots
             Outcome::InvariantViolated { name, trace, .. } if name.ends_with("bad") && trace.len() == 2));
     }
 }
+
+#[test]
+fn a_selected_constructor_keeps_the_original_module_for_helper_slicing() {
+    let src = r#"---- MODULE Pick ----
+CONSTANT Feature
+VARIABLE item
+Idle == IF Feature THEN [n |-> 0, detail |-> 0] ELSE [n |-> 0]
+Init == item = Idle
+Simple == item' = [n |-> 1]
+Rich == item' = [item EXCEPT !.detail = 1]
+Next == IF Feature THEN Rich ELSE Simple
+Spec == Init /\ [][Next]_item
+Bad == item.detail = 0
+===="#;
+    let cfg = "CONSTANT Feature = TRUE\nSPECIFICATION Spec\nINVARIANT Bad";
+    for optimize in [false, true] {
+        assert!(matches!(check_model(src,cfg,optimize),
+           Outcome::InvariantViolated { name,trace,.. } if name.ends_with("bad") && trace.len()==2));
+    }
+    let invalid = src.replace("n |-> 1", "n |-> Unbound");
+    let imp = migrate_str(&invalid, Some(cfg), &MigrateOptions::default());
+    assert!(imp.is_err() || !imp.unwrap().typecheck_errors.is_empty());
+}

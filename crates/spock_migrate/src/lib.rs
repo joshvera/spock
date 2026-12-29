@@ -36,10 +36,8 @@ pub fn migrate_str(
     cfg_checks::apply_overrides(&mut module, &cfg)?;
     validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
-    configured_records::specialize(&mut module, &cfg);
     action::name_inline_init(&mut module, &cfg);
-    let env = infer::infer_module(&module, &cfg);
-    Ok(emit::emit_spock(&module, &cfg, &env, opts))
+    Ok(emit::emit_configured(&module, &cfg, opts))
 }
 
 /// Migrate a `.tla` file on disk (resolving local `EXTENDS` modules in the same directory)
@@ -72,7 +70,6 @@ pub fn migrate_file(
     cfg_checks::apply_overrides(&mut merged, &cfg)?;
     validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
-    configured_records::specialize(&mut merged, &cfg);
     action::name_inline_init(&mut merged, &cfg);
 
     let mut effective_opts = opts.clone();
@@ -81,8 +78,7 @@ pub fn migrate_file(
             tla_path.file_name().and_then(|n| n.to_str()).map(String::from);
     }
 
-    let env = infer::infer_module(&merged, &cfg);
-    Ok(emit::emit_spock(&merged, &cfg, &env, &effective_opts))
+    Ok(emit::emit_configured(&merged, &cfg, &effective_opts))
 }
 
 /// Verify explicit roots before inference can substitute default actions or omit

@@ -167,7 +167,19 @@ pub fn emit_spock(
     env: &TypeEnv,
     opts: &EmitOptions,
 ) -> EmitOutput {
-    emit_layout(module, cfg, env, opts, true)
+    emit_layout(module, cfg, env, opts, Some(module))
+}
+
+// Keep the original branch structure available if the chosen layout
+// alone leaves incompatible helpers and inference needs a complete slice.
+pub(super) fn emit_configured(
+    module: &TlaModule,
+    cfg: &TlcConfig,
+    opts: &EmitOptions,
+) -> EmitOutput {
+    let selected = crate::configured_records::specialize(module, cfg);
+    let env = crate::infer::infer_module(&selected, cfg);
+    emit_layout(&selected, cfg, &env, opts, Some(module))
 }
 
 fn emit_layout(
@@ -175,7 +187,7 @@ fn emit_layout(
     cfg: &TlcConfig,
     env: &TypeEnv,
     opts: &EmitOptions,
-    allow_specialization: bool,
+    original: Option<&TlaModule>,
 ) -> EmitOutput {
     let defs: HashMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
     let var_set: HashSet<&str> = module.variables.iter().map(String::as_str).collect();
@@ -307,7 +319,7 @@ fn emit_layout(
         && em.unsupported_errors.is_empty()
         && let Some(sequences) = env.integer_sequence_layout()
     {
-        let retry = emit_layout(module, cfg, &sequences, opts, false);
+        let retry = emit_layout(module, cfg, &sequences, opts, None);
         if retry.typecheck_errors.is_empty() {
             return retry;
         }
@@ -318,7 +330,7 @@ fn emit_layout(
     if !typecheck_errors.is_empty() && em.unsupported_errors.is_empty() && !env.enums.is_empty() {
         let plain = crate::infer::infer_with_string_enums(module, cfg, false);
         if plain.enums.is_empty() {
-            let retry = emit_layout(module, cfg, &plain, opts, false);
+            let retry = emit_layout(module, cfg, &plain, opts, None);
             if retry.typecheck_errors.is_empty() {
                 return retry;
             }
@@ -326,16 +338,16 @@ fn emit_layout(
     }
     // Keep the original diagnostics unless the configured slice checks
     // without any warnings. Unsupported syntax is never a layout failure.
-    if allow_specialization
+    if let Some(original) = original
         && !typecheck_errors.is_empty()
         && em.unsupported_errors.is_empty()
-        && let Some(slice) = crate::configured_records::slice(module, cfg)
+        && let Some(slice) = crate::configured_records::slice(original, cfg)
     {
         // Explore the full state space. A type-wide permutation on a
         // shared carrier would also permute fixed sentinels.
         let full = TlcConfig { symmetry: None, ..cfg.clone() };
         let env = crate::infer::infer_specialized(&slice, &full);
-        let mut retry = emit_layout(&slice, &full, &env, opts, false);
+        let mut retry = emit_layout(&slice, &full, &env, opts, None);
         if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
             if let Some(sym) = &cfg.symmetry {
                 retry.diagnostics.push(Diagnostic {

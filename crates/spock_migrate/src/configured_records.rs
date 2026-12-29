@@ -6,9 +6,11 @@ use crate::action::free_idents;
 use crate::ast::{AssumeDecl, Expr, ExprKind, InfixOp, PrefixOp, QuantBound, TlaModule};
 use crate::cfg::{AssignKind, CfgVal, TlcConfig};
 use crate::parse::map_expr_children_mut;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-pub(super) fn specialize(module: &mut TlaModule, cfg: &TlcConfig) {
+pub(super) fn specialize<'a>(module: &'a TlaModule, cfg: &TlcConfig) -> Cow<'a, TlaModule> {
+    let mut result = Cow::Borrowed(module);
     let mut flags = BTreeMap::new();
     for c in &module.constants {
         if c.arity != 0 {
@@ -36,13 +38,13 @@ pub(super) fn specialize(module: &mut TlaModule, cfg: &TlcConfig) {
         }
     }
     if flags.is_empty() {
-        return;
+        return result;
     }
 
     let mut pinned = BTreeSet::new();
     let globals: BTreeSet<_> =
         module.constants.iter().filter(|c| c.arity == 0).map(|c| &c.name).collect();
-    for def in &mut module.defs {
+    for (index, def) in module.defs.iter().enumerate() {
         let ExprKind::If { cond, then_br, else_br } = &def.body.kind else { continue };
         let ExprKind::Ident(name) = &cond.kind else { continue };
         let Some(&enabled) = flags.get(name) else { continue };
@@ -85,10 +87,11 @@ pub(super) fn specialize(module: &mut TlaModule, cfg: &TlcConfig) {
                 ),
                 span,
             );
-            module.assumes.push(AssumeDecl { name: None, expr, span });
+            result.to_mut().assumes.push(AssumeDecl { name: None, expr, span });
         }
-        def.body = (**live).clone();
+        result.to_mut().defs[index].body = (**live).clone();
     }
+    result
 }
 
 // A shared carrier includes fixed atoms, so this fallback cannot apply
