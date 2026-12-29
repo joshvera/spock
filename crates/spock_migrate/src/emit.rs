@@ -4920,44 +4920,48 @@ impl<'a> Emitter<'a> {
         let mut flat = Vec::new();
         self.flatten_action_conjuncts(expr, &mut flat);
 
-        // If a multi-conjunct action contains calls to another action (like `CounterAction(p) /\ has_visited' = ...`
-        // in `Prisoner` or `MoveCat /\ ...` in `Cat`), inline those called actions so their updates merge cleanly!
+        // Conjoined actions share a single successor. Expand through wrappers
+        // too: leaving a nested action in the guard list would use it as a Bool.
+        // Standalone calls remain calls. Bound the work for cyclic definitions
+        // and for small definitions whose expansion would grow exponentially.
         if flat.len() >= 2 {
-            let mut expanded = Vec::new();
-            let mut did_inline = false;
-            for c in &flat {
-                if let ExprKind::Ident(n) = &c.kind
-                    && self.env.ops.get(n).is_some_and(|s| s.is_action)
-                    && let Some(&def) = self.defs.get(n.as_str())
-                    && !def.is_recursive
-                    && def.params.is_empty()
-                {
-                    self.flatten_action_conjuncts(&def.body, &mut expanded);
-                    did_inline = true;
-                    continue;
-                }
-                if let ExprKind::Apply { callee, args } = &c.kind
-                    && let ExprKind::Ident(n) = &callee.kind
+            let mut pending = std::mem::take(&mut flat);
+            pending.reverse();
+            let mut expansions = 0;
+            while let Some(c) = pending.pop() {
+                let (callee, args) = match &c.kind {
+                    ExprKind::Apply { callee, args } => (callee.as_ref(), args.as_slice()),
+                    _ => (&c, &[][..]),
+                };
+                if let ExprKind::Ident(n) = &callee.kind
                     && self.env.ops.get(n).is_some_and(|s| s.is_action)
                     && let Some(&def) = self.defs.get(n.as_str())
                     && !def.is_recursive
                     && def.params.len() == args.len()
                 {
-                    let bindings: HashMap<String, Expr> = def
-                        .params
-                        .iter()
-                        .zip(args.iter())
-                        .map(|(p, a)| (p.name.clone(), a.clone()))
-                        .collect();
-                    let inlined = subst_expr(&def.body, &bindings);
-                    self.flatten_action_conjuncts(&inlined, &mut expanded);
-                    did_inline = true;
-                    continue;
+                    expansions += 1;
+                    if expansions > 1024 {
+                        return self.unresolved_expr(format!(
+                            "too many nested action expansions in conjunction at {n}"
+                        ));
+                    }
+                    let start = pending.len();
+                    if args.is_empty() {
+                        self.flatten_action_conjuncts(&def.body, &mut pending);
+                    } else {
+                        let bindings = def
+                            .params
+                            .iter()
+                            .zip(args)
+                            .map(|(p, a)| (p.name.clone(), a.clone()))
+                            .collect();
+                        let inlined = subst_expr(&def.body, &bindings);
+                        self.flatten_action_conjuncts(&inlined, &mut pending);
+                    }
+                    pending[start..].reverse();
+                } else {
+                    flat.push(c);
                 }
-                expanded.push(c.clone());
-            }
-            if did_inline {
-                flat = expanded;
             }
         }
 
