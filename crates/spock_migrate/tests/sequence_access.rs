@@ -90,3 +90,26 @@ Bad == \A item \in ToEntries(Entries) : item.n < 2
         |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
     );
 }
+
+#[test]
+fn literal_arguments_use_sequence_context_and_keep_evaluation_errors() {
+    let source = r#"---- MODULE LiteralSequences ----
+EXTENDS Integers, Sequences
+VARIABLE i
+Init == i = 0
+Next == UNCHANGED i
+Good == /\ <<1,2,3>> \in Seq(Nat)
+        /\ <<1,-2,3>> \notin Seq(Nat)
+        /\ <<>> \in Seq(Nat)
+        /\ <<>> \o <<>> = <<>>
+        /\ <<>> \o <<2,3>> = <<2,3>>
+        /\ Append(<<>>, "a") = <<"a">>
+        /\ SelectSeq(<<-1,2,-3,4>>, LAMBDA v : v \in Nat) = <<2,4>>
+        /\ SelectSeq(<<TRUE,FALSE>>, LAMBDA v : v) = <<TRUE>>
+Bad == <<1,-2,3>> \in Seq(Nat)
+Partial == <<-1, 1 \div i>> \in Seq(Nat)
+===="#;
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }));
+    run(source, "Partial", |o| matches!(o, Outcome::Error { .. }));
+}

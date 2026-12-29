@@ -8133,6 +8133,9 @@ impl<'a> Emitter<'a> {
         let empty_fn = |e: &Expr| match &e.kind {
             ExprKind::TupleLit(xs) => xs.is_empty(),
             ExprKind::FuncLit { bounds, .. } => self.empty_binder(bounds),
+            ExprKind::Infix(InfixOp::Concat, a, b) => {
+                [a, b].iter().all(|t| matches!(&t.kind, ExprKind::TupleLit(xs) if xs.is_empty()))
+            }
             _ => false,
         };
         let singleton_fn = |e: &Expr| match &e.kind {
@@ -8167,6 +8170,26 @@ impl<'a> Emitter<'a> {
             && let ExprKind::RecordLit(fields) = &lhs.kind
             && let Some(check) = self.literal_record_membership(fields, rhs, scope)
         {
+            return if matches!(op, InfixOp::NotIn) { format!("!({check})") } else { check };
+        }
+        // A tuple literal in Seq(S) has sequence context. Test its elements
+        // structurally, without trying to enumerate an infinite S such as Nat.
+        if matches!(op, InfixOp::In | InfixOp::NotIn)
+            && let ExprKind::TupleLit(items) = &lhs.kind
+            && let ExprKind::Apply { callee, args } = &rhs.kind
+            && matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
+            && args.len() == 1
+            && !self.env.cfg_overrides.contains_key("Seq")
+            && !self.defs.contains_key("Seq")
+            && self.known_empty_set(&args[0]).is_some()
+        {
+            let Some(first) = items.first() else {
+                return matches!(op, InfixOp::In).to_string();
+            };
+            let elem = self.guess_expr_ty(first, scope);
+            let seq = Ty::Seq(Box::new(elem.unwrap_or_else(|| Ty::Unknown("elem".into()))));
+            let l = self.emit_expr(lhs, scope, Some(&seq));
+            let check = self.emit_typed_membership_with_recv(&l, &l, Some(&seq), rhs, scope, 0);
             return if matches!(op, InfixOp::NotIn) { format!("!({check})") } else { check };
         }
         // TLC reports equality across distinct scalar families only if the
@@ -9594,6 +9617,11 @@ impl<'a> Emitter<'a> {
                     .unwrap_or_else(|| Ty::Seq(Box::new(Ty::Unknown("elem".into()))));
                 let ls = self.emit_expr(lhs, scope, Some(&seq_exp));
                 let rs = self.emit_expr(rhs, scope, Some(&seq_exp));
+                if matches!(&lhs.kind, ExprKind::TupleLit(xs) if xs.is_empty())
+                    && matches!(&rhs.kind, ExprKind::TupleLit(_))
+                {
+                    return rs;
+                }
                 return format!("({ls} ++ {rs})");
             }
             InfixOp::LeadsTo => {
@@ -10218,11 +10246,15 @@ impl<'a> Emitter<'a> {
                     return format!("_bitxor({a}, {b})");
                 }
                 "SelectSeq" if args.len() == 2 => {
-                    let s = self.emit_expr(&args[0], scope, None);
                     let elem_ty = match self.guess_expr_ty(&args[0], scope) {
                         Some(Ty::Seq(et)) => *et,
+                        Some(Ty::Tuple(ts)) if !ts.is_empty() && ts.iter().all(|t| t == &ts[0]) => {
+                            ts[0].clone()
+                        }
                         _ => Ty::Int,
                     };
+                    let seq = Ty::Seq(Box::new(elem_ty.clone()));
+                    let s = self.emit_expr(&args[0], scope, Some(&seq));
                     let elem_r = elem_ty.render();
                     let pred = match &args[1].kind {
                         ExprKind::Lambda { params, body } if params.len() == 1 => {
@@ -10418,6 +10450,10 @@ impl<'a> Emitter<'a> {
                     return format!("{}.tail()", wrap_recv(&s, &args[0]));
                 }
                 "Append" if args.len() == 2 => {
+                    if matches!(&args[0].kind, ExprKind::TupleLit(items) if items.is_empty()) {
+                        let value = self.emit_expr(&args[1], scope, None);
+                        return format!("[{value}]");
+                    }
                     let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
                     let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
                     let s = self.emit_expr(&args[0], scope, exp);
