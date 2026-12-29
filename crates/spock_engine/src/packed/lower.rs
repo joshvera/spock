@@ -9535,6 +9535,70 @@ pub fn program_prefers_unsigned3_raw(program: &Program, raw: &crate::RawSeed<'_>
         && raw.all_ints_in_range(0, 7)
 }
 
+/// A self-multiplying Int (for example a backoff delay) can exhaust the
+/// optimistic 0..=7 slot in just a few levels. Look at actual scalar writes,
+/// after flattening, so guards, bounded fields and modulo arithmetic don't
+/// trigger a wider layout. This is a cost hint, never a proof of fit.
+pub fn has_scaling_write(program: &PackedProgram) -> bool {
+    fn scales(expr: &PExpr, offset: u32) -> bool {
+        match expr {
+            PExpr::If { then, otherwise, .. } => scales(then, offset) || scales(otherwise, offset),
+            PExpr::Bin { op: PBinOp::Mul, lhs, rhs } => match (&**lhs, &**rhs) {
+                (PExpr::Int(2..), x) | (x, PExpr::Int(2..)) => {
+                    matches!(x, PExpr::Read { which: StateRef::Cur, bit_offset, .. } if *bit_offset == offset)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    fn growing(write: &FieldWrite) -> bool {
+        match write {
+            FieldWrite::Scalar {
+                kind: ScalarKind::UnsignedInt { bits: 3 },
+                bit_offset,
+                value,
+                ..
+            } => scales(value, *bit_offset),
+            FieldWrite::Cond { then, otherwise, .. } => then.iter().chain(otherwise).any(growing),
+            _ => false,
+        }
+    }
+    program.actions.iter().any(|a| a.writes.iter().any(growing))
+}
+
+#[test]
+fn scaling_hint_is_for_growth_of_the_written_int() {
+    let hint = |ty: &str, update: &str| {
+        let source = format!(
+            "struct State {{ x: {ty}, y: Int }}
+             impl State {{
+                 action init() -> State {{ State {{ x: 1, y: 2 }} }}
+                 action next(self) -> State {{
+                     require 2 * self.x < 20;
+                     Self {{ ..self, x: {update} }}
+                 }}
+             }}
+             model m {{ init = State::init; next = State::next; deadlock = false; }}"
+        );
+        let program = spock_types::load("scale.spock", &source, Some("m"))
+            .unwrap_or_else(|d| panic!("{}", d.render("scale.spock", &source)));
+        let crate::Seed::Ready { consts, init_states, .. } =
+            crate::seed(&program, &crate::Options::default())
+        else {
+            panic!("expected a seed")
+        };
+        let packed = lower(&program, &consts, &init_states, 3, 3, false).unwrap();
+        has_scaling_write(&packed)
+    };
+    assert!(hint("Int", "if self.x == 0 { 1 } else { 2 * self.x }"));
+    assert!(hint("Int", "self.x * 3"));
+    assert!(!hint("Int", "self.x + 1"));
+    assert!(!hint("Int", "2 * self.y"));
+    assert!(!hint("Int", "(2 * self.x) % 7"));
+    assert!(!hint("0..=7", "2 * self.x"));
+}
+
 fn dense_variant_tag_cond(
     raw: &PExpr,
     base: u32,

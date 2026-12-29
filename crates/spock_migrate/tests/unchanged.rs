@@ -41,3 +41,41 @@ Next == {update} /\ UNCHANGED <<x, y>>
         }
     }
 }
+
+#[test]
+fn universal_guard_binds_an_independent_frame_only_for_nonempty_domains() {
+    // Presence1's final UNCHANGED is inside the quantifier. An empty domain
+    // therefore cannot supply the missing successor fields.
+    for optimize in [true, false] {
+        let run = |domain: &str, guard: &str, update: &str| {
+            let src = format!(
+                r#"
+---- MODULE Stop ----
+CONSTANT Nodes
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = TRUE /\ y = FALSE
+Next == {update} \A n \in {domain} : {guard} /\ UNCHANGED vars
+====
+"#
+            );
+            let cfg = "CONSTANT Nodes = {n1, n2}\nINIT Init\nNEXT Next\n";
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let result = migrate_str(&src, Some(cfg), &opts).unwrap();
+            assert!(
+                result.typecheck_errors.is_empty(),
+                "{:?}\n{}",
+                result.typecheck_errors,
+                result.code
+            );
+            let p = spock_types::load("stop.spock", &result.code, None).unwrap();
+            check(&p, &Options::exact())
+        };
+        let report = run("Nodes", "n = n", "");
+        assert_eq!(report.outcome, Outcome::Ok);
+        assert_eq!((report.distinct, report.generated), (1, 2));
+        assert!(matches!(run("{1, 2}", "n = 1", "").outcome, Outcome::Deadlock { .. }));
+        assert!(matches!(run("Nodes", "x", r"x' = FALSE /\").outcome, Outcome::Deadlock { .. }));
+        assert!(matches!(run("{}", "FALSE", "").outcome, Outcome::Error { .. }));
+    }
+}

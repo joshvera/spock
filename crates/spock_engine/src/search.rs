@@ -38,6 +38,7 @@ mod block;
 mod probability_check;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod product;
+mod repeats;
 mod sleep;
 #[cfg(test)]
 mod sleep_tests;
@@ -49,7 +50,7 @@ pub(crate) use sleep::{Fault, Probe};
 use crate::{
     Backend, branch,
     clock::Instant,
-    code::{Arg, Compiled, Fields, Predicate, SleepSets, Src},
+    code::{Arg, Compiled, Fields, Predicate, SleepSets, Src, StepProperties},
     compile::{CompileOptions, compile_with_options, sleep_sets},
     hash, live,
     pack::StatePacker,
@@ -517,9 +518,12 @@ impl<'s> Shared<'s> {
             if !self.check_memory(next_bytes) {
                 return;
             }
+            // A refusal while holding the grow lock must still wake parked
+            // workers. The coordinator reports the OOM after the barrier.
             // SAFETY: the caller guarantees no one else uses the tables.
-            if let Err(err) = unsafe { self.seen.try_grow(self.workers) } {
-                panic!("{err}");
+            if unsafe { self.seen.try_grow(self.workers) }.is_err() {
+                self.oom.store(true, Ordering::Release);
+                return;
             }
         }
         while self.store.len() * 2 > self.store.capacity() {
@@ -529,8 +533,9 @@ impl<'s> Shared<'s> {
                 return;
             }
             // SAFETY: as above.
-            if let Err(err) = unsafe { self.store.try_grow(log2, self.workers) } {
-                panic!("{err}");
+            if unsafe { self.store.try_grow(log2, self.workers) }.is_err() {
+                self.oom.store(true, Ordering::Release);
+                return;
             }
         }
         // If we are growing a table during a large `init()` (e.g. MCBakery with 655K initial
@@ -689,6 +694,26 @@ fn failing_among<'s>(
         }
     }
     Ok(None)
+}
+
+/// Run the step properties in declaration order, preserving the first failure's name.
+pub(crate) fn failing_step<'s>(
+    vm: &mut Vm<'_, 's>,
+    heap: &mut Heap<'s>,
+    properties: &StepProperties,
+    cur: &[Word],
+    next: &[Word],
+) -> Result<Option<String>, Error> {
+    let held = vm.holds(heap, &properties.entry, cur, Some(next));
+    if let Ok(true) = held {
+        return Ok(None);
+    }
+    let index = properties
+        .index
+        .map_or(0, |r| vm.regs[r as usize].as_small().expect("step property index") as usize);
+    let name = &properties.names[index];
+    held.map_err(|e| e.context(name))?;
+    Ok(Some(name.clone()))
 }
 
 /// A check a state fails.
@@ -2799,6 +2824,7 @@ impl<'a> Search<'a, '_> {
                     &mut inline_sleeper,
                     &mut inline_checks,
                     &mut inline_keys,
+                    &mut repeats::Repeats::default(),
                     &mut one,
                 );
                 shared.leave();
@@ -4123,15 +4149,10 @@ impl<'a> Search<'a, '_> {
                     .map_err(|err| err.message)?;
             if let Some(v) = broken {
                 violation = Some(v.outcome(trace.clone()));
-            } else if let Some(name) = failing(
-                &mut self.walk,
-                &mut self.heap,
-                &compiled.step_properties,
-                &cur,
-                Some(&next),
-                Fields::ALL,
-            )
-            .map_err(|err| err.message)?
+            } else if let Some(properties) = &compiled.step_properties
+                && let Some(name) =
+                    failing_step(&mut self.walk, &mut self.heap, properties, &cur, &next)
+                        .map_err(|err| err.message)?
             {
                 violation = Some(Outcome::PropertyViolated { name, trace: trace.clone() });
             }
@@ -4392,6 +4413,7 @@ struct Worker<'c, 's> {
     sleeper: Option<Vm<'c, 's>>,
     checks: Vm<'c, 's>,
     keys: Keys,
+    repeats: repeats::Repeats,
 }
 
 impl<'c, 's> Worker<'c, 's> {
@@ -4404,6 +4426,7 @@ impl<'c, 's> Worker<'c, 's> {
             sleeper: None,
             checks: Vm::new(&shared.compiled.code, shared.compiled.vars),
             keys: Keys::default(),
+            repeats: repeats::Repeats::default(),
         }
     }
 
@@ -4411,7 +4434,7 @@ impl<'c, 's> Worker<'c, 's> {
     /// the others, and its panic is the task's first problem.
     fn perform(&mut self, shared: &'c Shared<'s>, task: &Task) -> Found {
         let mut found = Found::default();
-        let Worker { id, heap, writer, walk, sleeper, checks, keys } = self;
+        let Worker { id, heap, writer, walk, sleeper, checks, keys, repeats } = self;
         let done = std::panic::catch_unwind(AssertUnwindSafe(|| match task {
             Task::Init => {
                 // Early state-budget cutoffs in `init` race across workers on the shared
@@ -4424,7 +4447,10 @@ impl<'c, 's> Worker<'c, 's> {
                 find_initial(shared, heap, writer, walk, checks, keys, &mut found);
             }
             Task::Level(level) => {
-                expand_level(shared, level, heap, writer, walk, sleeper, checks, keys, &mut found)
+                repeats.prepare(shared, level);
+                expand_level(
+                    shared, level, heap, writer, walk, sleeper, checks, keys, repeats, &mut found,
+                )
             }
             Task::Live(task) => evaluate_live(shared, task, heap, checks),
         }));
@@ -4515,6 +4541,10 @@ fn find_initial<'c, 's>(
         }
         if shared.grow.requested.load(Ordering::Acquire) {
             shared.park();
+            if shared.oom.load(Ordering::Acquire) {
+                cut.store(0, Ordering::Release);
+                return Ok(false);
+            }
         }
         if let Some(overflow) = emit.overflow {
             let in_model = checks
@@ -4617,6 +4647,9 @@ fn run_live<'c, 's>(
     }
     shared.grow.requested.store(false, Ordering::Release);
     let found = std::mem::take(&mut *shared.found.lock().expect("found"));
+    if shared.oom.load(Ordering::Acquire) {
+        return Some(Error::new(crate::memory::OUT_OF_MEMORY));
+    }
     // A worker that panicked.
     if let Some((_, Problem::Error(err))) = found.into_iter().find_map(|f| f.event) {
         return Some(err);
@@ -4638,6 +4671,10 @@ fn evaluate_live<'s>(
         for i in units {
             if shared.grow.requested.load(Ordering::Acquire) {
                 shared.park();
+                if shared.oom.load(Ordering::Acquire) {
+                    task.job.stop();
+                    return;
+                }
             }
             // SAFETY: every id here came from this set, and no one grows it until this worker
             // parks, after the unit.
@@ -4823,7 +4860,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         // Fast path: no constraints, no step constraints, no step properties (common safety BFS).
         if compiled.constraints.is_empty()
             && compiled.step_constraints.is_empty()
-            && compiled.step_properties.is_empty()
+            && compiled.step_properties.is_none()
         {
             let pos = ((p as u64) << SUCC_BITS) | u64::from(at);
             match self.writer.insert(as_u32(packed_entry), hash, pos) {
@@ -4864,7 +4901,7 @@ impl<'s> Look<'_, '_, '_, 's> {
         // no check reads the step, `succ` isn't read either, and is left as it was.
         if known.is_none()
             || !compiled.step_constraints.is_empty()
-            || !compiled.step_properties.is_empty()
+            || compiled.step_properties.is_some()
         {
             packer.unpack(heap.store, packed_entry, self.unpack_buf);
         }
@@ -4918,10 +4955,9 @@ impl<'s> Look<'_, '_, '_, 's> {
                 }
             }
         }
-        if !compiled.step_properties.is_empty()
+        if let Some(properties) = &compiled.step_properties
             && succ != cur
-            && let Some(name) =
-                failing(checks, heap, &compiled.step_properties, cur, Some(succ), Fields::ALL)?
+            && let Some(name) = failing_step(checks, heap, properties, cur, succ)?
         {
             return Ok(Flow::Problem(Problem::StepProperty(name, succ.to_vec())));
         }
@@ -5014,8 +5050,9 @@ impl<'s> Look<'_, '_, '_, 's> {
                             found.kept.push((id, pos, succ.to_vec()));
                         }
                     }
-                    // A stutter isn't a step of the graph.
-                    if shared.record && level.frontier[p] != id {
+                    // The graph supplies an implicit stutter at every state.
+                    // Don't buffer explicit copies of that same edge.
+                    if shared.record && id != level.frontier[p] {
                         found.steps.push((level.frontier[p], id));
                     }
                 }
@@ -5023,10 +5060,9 @@ impl<'s> Look<'_, '_, '_, 's> {
         }
         // A state that violates a step property still counts as found, and a step that
         // doesn't change the state satisfies every step property (RFD0001).
-        if !compiled.step_properties.is_empty()
+        if let Some(properties) = &compiled.step_properties
             && succ != cur
-            && let Some(name) =
-                failing(checks, heap, &compiled.step_properties, cur, Some(succ), Fields::ALL)?
+            && let Some(name) = failing_step(checks, heap, properties, cur, succ)?
         {
             return Ok(Flow::Problem(Problem::StepProperty(name, succ.to_vec())));
         }
@@ -5050,6 +5086,7 @@ fn expand_level<'c, 's>(
     sleeper: &mut Option<Vm<'c, 's>>,
     checks: &mut Vm<'_, 's>,
     keys: &mut Keys,
+    repeats: &mut repeats::Repeats,
     found: &mut Found,
 ) {
     let (compiled, seen) = (shared.compiled, shared.seen);
@@ -5101,6 +5138,10 @@ fn expand_level<'c, 's>(
             }
             if shared.grow.requested.load(Ordering::Relaxed) {
                 shared.park();
+                if shared.oom.load(Ordering::Acquire) {
+                    level.cut.store(0, Ordering::Release);
+                    return;
+                }
             }
             // SAFETY: frontier ids came from this set.
             let cur = unsafe { shared.read_state(level.frontier[p], &mut cur_buf) };
@@ -5213,16 +5254,18 @@ fn expand_level<'c, 's>(
                     // its count is kept. A step constraint that excludes it only re-checks the
                     // parent (RFD0001). Without this, `--cover guards`' goal steps, which are all
                     // stutters, would each hash and probe the seen set.
-                    if !shared.record
-                        && sleep.is_none()
-                        && shared.max_generated.is_none()
-                        && succ == cur
-                    {
-                        return Ok(true);
-                    }
-                    // Its slot starts loading now, and the batch looks it up after more
-                    // successors are found.
-                    if let Some(packer) = &shared.packer {
+                    // Still count repeated emissions and flush on the original
+                    // boundaries, preserving the order of errors and checks.
+                    // Keep every arrival when sleep sets are active so `found.arrived`
+                    // sees every parent that reaches a next-frontier state.
+                    let skip_lookup = sleep.is_none()
+                        && ((!shared.record && shared.max_generated.is_none() && succ == cur)
+                            || repeats.repeated(succ));
+                    if skip_lookup {
+                        if !k.is_multiple_of(BATCH as u64) {
+                            return Ok(true);
+                        }
+                    } else if let Some(packer) = &shared.packer {
                         let hash = batch.push_packed(heap, at, packer, succ);
                         seen.prefetch(hash);
                     } else {
@@ -5239,7 +5282,7 @@ fn expand_level<'c, 's>(
                         seen.prefetch(hash);
                         batch.push(at, entry, hash);
                     }
-                    if batch.is_full() {
+                    if k.is_multiple_of(BATCH as u64) {
                         stop = look.flush(heap, batch);
                         if stop.is_none() && (k & 0xfff) == 0 {
                             // P1-T: a single state can emit > 2^20 successors; check & park between

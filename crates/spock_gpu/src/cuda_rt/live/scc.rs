@@ -60,7 +60,7 @@ impl Search<'_> {
         self.ctrl.download_pod()
     }
 
-    /// Run monotone updates in batches on the same stream. A batch with no
+    /// Run monotone updates in batches on the same stream. A last sweep with no
     /// writes certifies a fixed point, including cross-automaton stutters.
     fn propagate(
         &mut self,
@@ -73,8 +73,12 @@ impl Search<'_> {
             return Ok(());
         }
         loop {
-            self.ctrl.zero_all()?;
-            for _ in 0..batch {
+            for pass in 0..batch {
+                // Earlier changes have already reached this sweep on the same
+                // stream. Count only its edge and stutter writes together.
+                if pass + 1 == batch {
+                    self.ctrl.zero_all()?;
+                }
                 self.launch(edges, edge_count)?;
                 if self.cross_stutter {
                     self.launch(stutter, self.params.n_states)?;

@@ -1926,6 +1926,42 @@ fn fairness_over_a_nested_choice_asks_for_one_change_not_one_at_each_level() {
 }
 
 #[test]
+fn inlined_existentials_cannot_capture_action_or_fairness_parameters() {
+    // The inner t selects a notification, independently of the worker
+    // taking the step. Capturing the fairness parameter can even rule out
+    // *all* fair behaviors and make Impossible hold vacuously.
+    let tla = r#"
+---- MODULE Capture ----
+EXTENDS Naturals
+VARIABLES owner, notified
+vars == <<owner, notified>>
+Init == owner = 0 /\ notified = 0
+Notify == \E t \in {3,4}: notified' = t
+Step(p) == owner' = p /\ Notify
+Next == \E t \in {1,2}: Step(t)
+Spec == Init /\ [][Next]_vars /\ \A t \in {1,2}: WF_vars(Step(t))
+Safe == owner \in 0..2
+Progress == \A p \in {1,2}: []<>(owner = p)
+Impossible == []<>(owner = 0)
+====
+"#;
+    for optimize in [true, false] {
+        let check = |property: &str| {
+            let cfg = format!("SPECIFICATION Spec\nINVARIANT Safe\nPROPERTY {property}\n");
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let m = migrate_str(tla, Some(&cfg), &opts).unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let r = check_migrated("capture.spock", &m.code);
+            assert!(r.unchecked.is_empty(), "{}", m.code);
+            assert_eq!((r.distinct, r.generated, r.depth), (5, 21, 2), "{}", m.code);
+            r.outcome
+        };
+        assert_eq!(check("Progress"), Outcome::Ok);
+        assert!(matches!(check("Impossible"), Outcome::TemporalViolated { .. }));
+    }
+}
+
+#[test]
 fn fairness_subscript_alias_to_vars_does_not_emit_dead_vars_helper() {
     // Regression for PR #148 review finding 1: an alias `al == vars` used as a
     // full-state fairness subscript must not mark `al` (and thus a nonexistent
@@ -2432,5 +2468,59 @@ Next == \E m \in ByzMsgs : rcvd' = rcvd \cup {m}
         let report = check_migrated("bcast_shape.spock", &m.code);
         assert_eq!(report.outcome, Outcome::Ok, "bcastByz shape (optimize={optimize})");
         assert_eq!(report.distinct, 2, "bcastByz shape (optimize={optimize})");
+    }
+}
+
+#[test]
+fn recursive_helpers_are_not_unfolded_indefinitely_during_migration() {
+    let partial_update = r#"
+---- MODULE Partial ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+RECURSIVE Store(_)
+Store(n) == IF n = 0 THEN x' = 1 ELSE Store(n-1)
+Next == Store(1) /\ UNCHANGED y
+====
+"#;
+    let state_read = r#"
+---- MODULE Read ----
+EXTENDS Naturals
+VARIABLES x, y
+RECURSIVE Load(_)
+Load(n) == IF n = 0 THEN x ELSE Load(n-1)
+Init == x = 0 /\ y = Load(1)
+Next == UNCHANGED <<x,y>>
+====
+"#;
+    let pure = r#"
+---- MODULE Pure ----
+EXTENDS Naturals
+VARIABLE x
+RECURSIVE Sum(_)
+Sum(n) == IF n = 0 THEN 0 ELSE n + Sum(n-1)
+Init == x = Sum(3)
+Next == UNCHANGED x
+Good == x = 6
+====
+"#;
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let cfg = "INIT Init\nNEXT Next\n";
+        for (source, name) in [(partial_update, "Store"), (state_read, "Load")] {
+            let m = migrate_str(source, Some(cfg), &opts).unwrap();
+            assert!(
+                m.typecheck_errors
+                    .iter()
+                    .any(|error| error.contains("cannot inline recursive") && error.contains(name)),
+                "{:?}\n{}",
+                m.typecheck_errors,
+                m.code
+            );
+            assert!(m.code.contains("_unresolved_tla_expression"));
+        }
+        let m = migrate_str(pure, Some(&format!("{cfg}INVARIANT Good\n")), &opts).unwrap();
+        assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+        assert_eq!(check_migrated("pure.spock", &m.code).outcome, Outcome::Ok);
     }
 }

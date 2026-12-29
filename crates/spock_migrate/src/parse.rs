@@ -37,6 +37,141 @@ pub fn is_stdlib_module(name: &str) -> bool {
     STDLIB_MODULES.contains(&name)
 }
 
+// Check the concrete tree before lowering erases parentheses and parser recovery.
+// A repaired tree is useful to an editor but must not become a different model.
+fn check_syntax(root: Node<'_>, src: &str) -> Result<(), String> {
+    fn symbol(node: Node<'_>) -> Option<&'static str> {
+        node.child_by_field_name("symbol").map(|sym| sym.kind())
+    }
+    fn at(node: Node<'_>, message: &str) -> String {
+        let pos = span_of(node);
+        format!("TLA+ line {}, column {}: {message}", pos.line, pos.col)
+    }
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.is_missing() {
+            return Err(at(node, &format!("missing {}", node.kind())));
+        }
+        if node.is_error() {
+            return Err(at(node, "syntax error"));
+        }
+        match node.kind() {
+            "bound_infix_op" => {
+                let op = symbol(node);
+                if matches!(op, Some("mul" | "div" | "pow"))
+                    && let Some(rhs) = node.child_by_field_name("rhs")
+                    && rhs.kind() == "bound_prefix_op"
+                    && symbol(rhs) == Some("negative")
+                {
+                    return Err(at(rhs, "parenthesize the negative operand"));
+                }
+                if matches!(op, Some("land" | "lor")) {
+                    for field in ["lhs", "rhs"] {
+                        if let Some(inner) = node.child_by_field_name(field)
+                            && inner.kind() == "bound_infix_op"
+                            && matches!(symbol(inner), Some("land" | "lor"))
+                            && symbol(inner) != op
+                        {
+                            return Err(at(
+                                node,
+                                "mixed conjunction and disjunction need explicit grouping",
+                            ));
+                        }
+                    }
+                }
+            }
+            "tuple_of_identifiers" => {
+                let mut names = HashSet::new();
+                for var in
+                    node.named_children(&mut node.walk()).filter(|c| c.kind() == "identifier")
+                {
+                    let name = text_of(var, src);
+                    if !names.insert(name) {
+                        return Err(at(var, &format!("duplicate tuple binding '{name}'")));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !is_comment_or_line(node.kind()) && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+// TLA+ gets arithmetic from library modules. Check only top-level modules whose
+// imports are known not to export arithmetic. Instances and unfamiliar EXTENDS
+// can bring in operators, and inner modules can capture the outer scope.
+fn check_arithmetic_imports(module: Node<'_>, src: &str) -> Result<(), String> {
+    const WITHOUT_ARITHMETIC: &[&str] =
+        &["TLC", "Sequences", "FiniteSets", "Bags", "TLCExt", "Randomization"];
+    const ARITHMETIC: &[&str] = &[
+        "plus", "minus", "mul", "div", "mod", "pow", "dots_2", "lt", "leq", "gt", "geq", "negative",
+    ];
+    let mut declared = HashSet::new();
+    let mut used = HashMap::new();
+    let mut cursor = module.walk();
+    'walk: loop {
+        let node = cursor.node();
+        match node.kind() {
+            "extends" => {
+                for name in node.named_children(&mut node.walk()) {
+                    if name.kind() == "identifier_ref"
+                        && !WITHOUT_ARITHMETIC.contains(&text_of(name, src))
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            "instance" => return Ok(()),
+            // Include CONSTANT declarations, operator arguments and LET bindings.
+            // Match by kind so that spellings like <= and \leq agree.
+            "infix_op_symbol" | "prefix_op_symbol" => {
+                if let Some(op) = node.named_child(0) {
+                    declared.insert(op.kind());
+                }
+            }
+            "bound_infix_op" | "bound_prefix_op" => {
+                if let Some(op) = node.child_by_field_name("symbol")
+                    && ARITHMETIC.contains(&op.kind())
+                {
+                    used.entry(op.kind()).or_insert(op);
+                }
+            }
+            _ => {}
+        }
+        if !is_comment_or_line(node.kind())
+            && (node == module || node.kind() != "module")
+            && cursor.goto_first_child()
+        {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    if let Some(op) =
+        used.into_values().filter(|op| !declared.contains(op.kind())).min_by_key(Node::start_byte)
+    {
+        let pos = span_of(op);
+        return Err(format!(
+            "TLA+ line {}, column {}: undeclared operator '{}'. Import or define it before use",
+            pos.line,
+            pos.col,
+            text_of(op, src)
+        ));
+    }
+    Ok(())
+}
+
 /// Parse all TLA+ modules contained in a single `.tla` file (supporting multi-module files
 /// such as `BufferedRandomAccessFile.tla` which embeds `RandomAccessFile` and `Common`).
 pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
@@ -46,6 +181,10 @@ pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
         .map_err(|e| format!("failed to load tree-sitter-tlaplus: {e}"))?;
     let tree = parser.parse(source, None).ok_or_else(|| "tree-sitter parse failed".to_string())?;
     let root = tree.root_node();
+    check_syntax(root, source)?;
+    for module in root.named_children(&mut root.walk()).filter(|n| n.kind() == "module") {
+        check_arithmetic_imports(module, source)?;
+    }
 
     fn collect_modules(node: Node, src: &str, out: &mut Vec<TlaModule>) {
         let mut cursor = node.walk();
@@ -442,6 +581,17 @@ fn expand_aliased_instances_rec(
             }
         }
 
+        // The current values of two formals may coincide without their
+        // existentially bound successors being the same variable.
+        let mut targets = HashSet::new();
+        let shared_target = sub.variables.iter().any(|v| {
+            let target = match sub_map.get(v).map(|e| &e.kind) {
+                Some(ExprKind::Ident(name)) => name,
+                None => v,
+                _ => return false,
+            };
+            !targets.insert(target)
+        });
         for (prefixed, mut d) in to_emit {
             let mut local_map = sub_map.clone();
             for p in &d.params {
@@ -451,6 +601,9 @@ fn expand_aliased_instances_rec(
             if !inst.params.is_empty() && !internal_param_ops.is_empty() {
                 let pnames: Vec<String> = inst.params.iter().map(|p| p.name.clone()).collect();
                 d.body = rewrite_param_inst_internal(&d.body, &internal_param_ops, &pnames);
+            }
+            if shared_target {
+                d.body = separate_witnesses(&d.body, &sub, false, &mut 4096, 0)?;
             }
             d.body = written_in(&d.body, &sub.variables);
             d.body = crate::action::subst_expr(&d.body, &local_map);
@@ -515,6 +668,103 @@ pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConf
     }
 }
 
+// '!' cannot occur inside a source identifier. These names are confined to
+// primed occurrences bound by ENABLED and never become fields of State.
+pub(crate) const INSTANCE_WITNESS: &str = "!witness!";
+
+fn separate_witnesses(
+    e: &Expr,
+    module: &TlaModule,
+    active: bool,
+    remaining: &mut usize,
+    depth: usize,
+) -> Result<Expr, String> {
+    if active {
+        if *remaining == 0 || depth > 64 {
+            return Err("recursive or oversized ENABLED in a non-injective INSTANCE".into());
+        }
+        *remaining -= 1;
+        let witness =
+            |name: &str| Expr::new(ExprKind::Ident(format!("{INSTANCE_WITNESS}{name}")), e.span);
+        match &e.kind {
+            ExprKind::Postfix(PostfixOp::Prime, a)
+                if let ExprKind::Ident(n) = &a.kind
+                    && module.variables.contains(n) =>
+            {
+                return Ok(Expr::new(
+                    ExprKind::Postfix(PostfixOp::Prime, Box::new(witness(n))),
+                    e.span,
+                ));
+            }
+            ExprKind::Prefix(PrefixOp::Unchanged, a)
+                if let ExprKind::Ident(n) = &a.kind
+                    && module.variables.contains(n) =>
+            {
+                let prime =
+                    Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(witness(n))), e.span);
+                return Ok(Expr::new(
+                    ExprKind::Infix(InfixOp::Eq, Box::new(prime), a.clone()),
+                    e.span,
+                ));
+            }
+            ExprKind::Prefix(PrefixOp::Unchanged, a) if let ExprKind::TupleLit(items) = &a.kind => {
+                let parts = items
+                    .iter()
+                    .map(|item| {
+                        Expr::new(
+                            ExprKind::Prefix(PrefixOp::Unchanged, Box::new(item.clone())),
+                            item.span,
+                        )
+                    })
+                    .collect();
+                return separate_witnesses(
+                    &Expr::new(ExprKind::ConjList(parts), e.span),
+                    module,
+                    true,
+                    remaining,
+                    depth + 1,
+                );
+            }
+            ExprKind::Apply { callee, args }
+                if let ExprKind::Ident(n) = &callee.kind
+                    && let Some(def) = module.defs.iter().find(|d| {
+                        d.name == *n
+                            && d.params.len() == args.len()
+                            && d.params.iter().all(|p| p.arity == 0)
+                    }) =>
+            {
+                let bindings =
+                    def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
+                let expanded = crate::action::subst_expr(&def.body, &bindings);
+                return separate_witnesses(&expanded, module, true, remaining, depth + 1);
+            }
+            ExprKind::Ident(n)
+                if let Some(def) =
+                    module.defs.iter().find(|d| d.name == *n && d.params.is_empty()) =>
+            {
+                return separate_witnesses(&def.body, module, true, remaining, depth + 1);
+            }
+            _ => {}
+        }
+    }
+    let child_active = active || matches!(&e.kind, ExprKind::Prefix(PrefixOp::Enabled, _));
+    let mut error = None;
+    let result = map_expr_children_mut(e, &mut |child| match separate_witnesses(
+        child,
+        module,
+        child_active,
+        remaining,
+        depth + 1,
+    ) {
+        Ok(mapped) => mapped,
+        Err(err) => {
+            error = Some(err);
+            child.clone()
+        }
+    });
+    error.map_or(Ok(result), Err)
+}
+
 fn expand_primed_arg_calls(
     expr: &Expr,
     op_defs: &HashMap<String, OpDef>,
@@ -523,6 +773,12 @@ fn expand_primed_arg_calls(
 ) -> Expr {
     if depth > 8 {
         return expr.clone();
+    }
+    // Scope-only wrappers no longer affect any remaining lowering passes.
+    if let ExprKind::Let { defs, body } = &expr.kind
+        && defs.is_empty()
+    {
+        return expand_primed_arg_calls(body, op_defs, overrides, depth);
     }
     if let ExprKind::Apply { callee, args } = &expr.kind
         && let ExprKind::Ident(fname) = &callee.kind
@@ -600,9 +856,7 @@ fn inline_let_ops_in_expr(expr: &Expr, depth: usize) -> Expr {
         if !local_ops.is_empty() {
             new_body = expand_local_op_calls(&new_body, &local_ops, depth + 1);
         }
-        if remaining.is_empty() {
-            return new_body;
-        }
+        // Retain the LET boundary until configured property levels are checked.
         return Expr::new(ExprKind::Let { defs: remaining, body: Box::new(new_body) }, sp);
     }
     map_expr_children(expr, &|c| inline_let_ops_in_expr(c, depth))
@@ -1136,9 +1390,7 @@ fn hoist_rec_let_in_expr(
         for (old_o, new_o, cap) in &op_rewrites {
             new_body = rewrite_op_apply_to_call(&new_body, old_o, new_o, cap);
         }
-        if remaining_defs.is_empty() {
-            return new_body;
-        }
+        // Retain the LET boundary until configured property levels are checked.
         return Expr::new(ExprKind::Let { defs: remaining_defs, body: Box::new(new_body) }, sp);
     }
     if let ExprKind::Quant { kind, bounds, body } = &expr.kind {
@@ -2070,7 +2322,10 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
         }
         "label" => {
             if let Some(inner) = node.child_by_field_name("expression") {
-                lower_expr(inner, src)
+                // Like LET, a label introduces a scope rather than a direct
+                // operator application for the temporal operand check.
+                let body = Box::new(lower_expr(inner, src));
+                Expr::new(ExprKind::Let { defs: Vec::new(), body }, sp)
             } else {
                 Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp)
             }

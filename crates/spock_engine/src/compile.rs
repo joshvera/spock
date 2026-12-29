@@ -787,6 +787,45 @@ pub(crate) fn invariant_ids(model: &spock_ir::Model) -> Vec<FnId> {
     inv_ids
 }
 
+/// A large initial Cartesian product can finish most of the search before
+/// the first frontier prompts tier-up. Count only consecutive, unconditional
+/// split loops at the start of init. A guard, branch, or dependent domain
+/// ends the estimate. Never evaluate an expression to choose a backend.
+fn large_initial_product(code: &Code, init: &[Inst], store: &crate::store::Store) -> bool {
+    const THRESHOLD: u64 = 65_536;
+    let constant = |r| code.consts.iter().find_map(|&(reg, w)| (reg == r).then_some(w));
+    let mut product = 1u64;
+    for chunk in init.as_chunks::<3>().0 {
+        let [source, Inst::IterNext { it, .. }, Inst::Split { it: split, .. }] = chunk else {
+            break;
+        };
+        if it != split {
+            break;
+        }
+        let size = match *source {
+            Inst::IterStart { it: id, src } if id == *it => {
+                let Some(word) = constant(src) else { break };
+                if let Some((mask, _, _)) = word.small_set_parts() {
+                    u64::from(mask.count_ones())
+                } else {
+                    store.words(word).len() as u64
+                }
+            }
+            Inst::IterRange { it: id, lo, hi, inclusive } if id == *it => {
+                let Some(low) = constant(lo).and_then(Word::as_small) else { break };
+                let Some(high) = constant(hi).and_then(Word::as_small) else { break };
+                (high - low + i64::from(inclusive)).max(0) as u64
+            }
+            _ => break,
+        };
+        product = product.saturating_mul(size);
+        if product >= THRESHOLD {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_with_options_extra(
     program: &Program,
@@ -886,10 +925,10 @@ fn compile_with_options_extra(
     let inv_ids = invariant_ids(model);
     let invariants = checks(&inv_ids, &[Src::Cur], split)?;
     let initial = checks(initial, &[Src::Cur], false)?;
-    let step_properties = checks(&model.step_properties, &[Src::Cur, Src::Next], false)?;
     let constraints = checks(&model.constraints, &[Src::Cur], false)?;
     let step_constraints = checks(&model.step_constraints, &[Src::Cur, Src::Next], false)?;
     let extra = checks(extra_fns, &[Src::Cur], false)?;
+    let step_properties = c.step_properties(&model.step_properties)?;
     let terminal = model
         .terminal
         .map(|f| {
@@ -913,15 +952,7 @@ fn compile_with_options_extra(
     c.functions()?;
     c.code.resolve();
     // Every entry the search, the checks and the liveness check run.
-    let predicates = [
-        &assumptions,
-        &invariants,
-        &initial,
-        &step_properties,
-        &constraints,
-        &step_constraints,
-        &extra,
-    ];
+    let predicates = [&assumptions, &invariants, &initial, &constraints, &step_constraints, &extra];
     let entries = [init, next]
         .into_iter()
         .chain(log.iter().map(|p| p.entry))
@@ -929,6 +960,7 @@ fn compile_with_options_extra(
             por_candidates.iter().flat_map(|pc| std::iter::once(pc.ample).chain(pc.guard_disabled)),
         )
         .chain(predicates.into_iter().flatten().map(|p| p.entry))
+        .chain(step_properties.iter().map(|p| p.entry))
         .chain(terminal.iter().map(|p| p.entry))
         .chain(view.iter().map(|p| p.entry))
         .chain(params.values().map(|p| p.entry))
@@ -936,8 +968,10 @@ fn compile_with_options_extra(
         .map(|e| c.code.pos(e.at))
         .collect::<Vec<_>>();
     c.code.wants_native = c.backend == Backend::MachineCode && c.fits_native();
+    let init_code = &c.code.insts[init_start..init_end];
     c.code.init_heavy = c.code.insts.len() <= 2_500
-        && c.code.insts[init_start..init_end].iter().any(|i| matches!(i, Inst::IterMaps { .. }));
+        && (init_code.iter().any(|i| matches!(i, Inst::IterMaps { .. }))
+            || large_initial_product(&c.code, init_code, c.heap.store));
     c.code.native_entries = entries;
     if c.code.wants_native && !tiered {
         c.code.promote_native(c.heap.store)?;
@@ -1800,6 +1834,47 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(Param { entry: Entry { at, result: 0 }, params: vec![line] })
     }
 
+    /// Compile a short-circuiting conjunction so each changing edge needs only one copy
+    /// of the successor, one VM entry and one set of lazy current-state memo registers.
+    fn step_properties(&mut self, fns: &[FnId]) -> R<Option<StepProperties>> {
+        if fns.is_empty() {
+            return Ok(None);
+        }
+        let p = self.p;
+        let names = fns.iter().map(|f| p.fns[f.index()].name.clone()).collect();
+        if let [f] = fns {
+            let (entry, _) = self.predicate(*f, &[Src::Cur, Src::Next])?;
+            return Ok(Some(StepProperties { entry, names, index: None }));
+        }
+        self.start_unrolling();
+        let at = self.label();
+        self.place(at);
+        let memo = self.begin_cur_memo(true);
+        let done = self.label();
+        let index = self.reg();
+        let result = self.reg();
+        for (i, f) in fns.iter().enumerate() {
+            let func = &p.fns[f.index()];
+            self.span = func.span;
+            // Set before evaluation so a runtime error also names the right property.
+            self.emit(Inst::Const { dst: index, w: Word::int(i as i32) });
+            let mut scope = Scope::new(func.locals.len());
+            scope.set(LocalId(0), Bind::State(Src::Cur));
+            scope.set(LocalId(1), Bind::State(Src::Next));
+            let src = self.expr(&func.body, &mut scope)?;
+            self.emit(Inst::Move { dst: result, src });
+            if i + 1 < fns.len() {
+                self.emit(Inst::Test { cond: result, when: false, to: done });
+            }
+            self.check_size()?;
+        }
+        self.place(done);
+        self.emit(Inst::Ret);
+        self.end_cur_memo(memo)?;
+        self.check_size()?;
+        Ok(Some(StepProperties { entry: Entry { at, result }, names, index: Some(index) }))
+    }
+
     /// A check on the state, or on a step: `self`, and `next`, read the fields of `srcs`.
     /// A predicate's code, and the fields of the state it reads: all of them for one on a
     /// step.
@@ -2470,7 +2545,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 // The current state exists already: an action that yields its `self`
                 // unchanged, as `--cover guards`' goal steps do, would otherwise store a copy
                 // of every state it's enabled in.
-                if self.state_of(e, scope) != Some(Src::Cur) {
+                // Otherwise, enabled discards the successor: copying an unbuilt state would
+                // mark every field as read. Direct field replacements cannot fail,
+                // but their values can, so evaluate them all in order. Indexed paths
+                // still need the full update for bounds checks.
+                if self.state_of(e, scope) == Some(Src::Cur) {
+                    // Already valid; avoid storing a copy of `self`.
+                } else if self.rewrites
+                    && let ExprKind::Update { base, updates } = &e.kind
+                    && self.state_of(base, scope).is_some()
+                    && updates.iter().all(|(p, _)| matches!(p.as_slice(), [PathStep::Field(_)]))
+                {
+                    for (_, value) in updates {
+                        self.expr(value, scope)?;
+                    }
+                } else {
                     self.expr(e, scope)?;
                 }
                 self.emit(Inst::Const { dst: reg, w: Word::TRUE });
@@ -3429,6 +3518,34 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         Ok(dst)
     }
 
+    /// In `x || (FLAG == "mode" && ...)`, the entire right operand is
+    /// false when its first guard is false. Dually, a leading true guard
+    /// decides a disjunction under `&&`. Never skip a demanded prefix.
+    fn short_identity(&mut self, mut right: &Expr, identity: bool) -> bool {
+        let chain = if identity { BinOp::Or } else { BinOp::And };
+        while let ExprKind::Binary(op, first, _) = &right.kind
+            && *op == chain
+        {
+            right = first;
+        }
+        let known = match &right.kind {
+            ExprKind::Bool(v) => Some(*v),
+            ExprKind::Const(id) => self.consts.get(id.index()).and_then(|w| w.as_bool()),
+            ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) => {
+                let (id, literal) = match (&a.kind, &b.kind) {
+                    (ExprKind::Const(id), ExprKind::Str(s))
+                    | (ExprKind::Str(s), ExprKind::Const(id)) => (id, s),
+                    _ => return false,
+                };
+                self.consts
+                    .get(id.index())
+                    .map(|w| (*w == self.heap.string(literal)) == (*op == BinOp::Eq))
+            }
+            _ => None,
+        };
+        known == Some(identity)
+    }
+
     fn binary(&mut self, op: BinOp, a: &Expr, b: &Expr, scope: &mut Scope) -> R<Reg> {
         // Fast path 1: tuple/struct literal equality `(a1..ak) == (b1..bk)` (e.g. TLA+'s
         // `UNCHANGED <<...>>`) or `e == (b1..bk)`: compare fields directly without building
@@ -3513,6 +3630,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     }
                 }
                 AfterLeft::Short { when, value, right } => {
+                    // Keep x, including its evaluation errors, in x || false and x && true.
+                    if when == value && self.short_identity(right, !when) {
+                        continue;
+                    }
                     // `x` decides it when `x == when`, and then the result is `value`.
                     let dst = self.fresh(Word::bool(value));
                     let end = self.label();
@@ -6469,6 +6590,38 @@ mod tests {
                 Inst::BuildFinish { .. } | Inst::Op2 { op: Op2::Range | Op2::RangeExcl, .. }
             )
         })
+    }
+
+    #[test]
+    fn eager_init_needs_large_unconditional_constant_choices() {
+        fn eager(init: &str) -> bool {
+            let source = format!(
+                r#"
+                type A = 0..=15;
+                type B = A;
+                fn options() -> Set<Int> {{ {{0, 1, 2, 3, 4, 5, 6, 7}} }}
+                struct State {{ x: Int }}
+                impl State {{
+                    action init() -> State {{ {init} }}
+                    action next(self) -> State {{ self }}
+                }}
+                model m {{ init = State::init; next = State::next; }}
+            "#
+            );
+            let p = spock_types::load("startup.spock", &source, None)
+                .unwrap_or_else(|e| panic!("{}", e.render("startup.spock", &source)));
+            let store = Store::new(12, 1);
+            let mut heap = Heap::new(store.writer(0));
+            compile(&p, &[], &[], &mut heap, Backend::Vm, false, None).unwrap().code.init_heavy
+        }
+
+        assert!(eager("any a: A, b: B, c: A, d: B { State { x: a + b + c + d } }"));
+        assert!(eager("any a in 0..8192 { let b = one_of(options()); State { x: a + b } }"));
+        assert!(!eager("any a in 0..8191 { let b = one_of(options()); State { x: a + b } }"));
+        assert!(!eager("any a: A, b: B { State { x: a + b } }"));
+        assert!(!eager("any a in 0..1024 { require a == 3; any b in 0..1024 { State { x: b } } }"));
+        assert!(!eager("any a in 0..1024 { any b in 0..a { State { x: b } } }"));
+        assert!(!eager("any a in 5..1 { any b in 0..100000 { State { x: b } } }"));
     }
 
     #[test]

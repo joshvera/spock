@@ -16,27 +16,51 @@ const CFG: &str = "CONSTANTS Vals = {a,b}\nNoValue = NoValue\nNone = None\nINIT 
 
 #[test]
 fn distinct_absences_cannot_mask_an_invariant_violation() {
+    // When both absences appear in one set (`Vals \cup {None, NoValue}`), keeping them as
+    // distinct opaque atoms in `ValsAtom` preserves TLC's invariant violation.
     for model in [
         MODEL.to_owned(),
         MODEL
             .replace("UNCHANGED <<x,y>>", r"x' = y /\ y' = x")
             .replace("Inv == x = y", "Inv == x = None"),
-        MODEL.replacen("{None, NoValue}", "{None}", 1).replace("{None, NoValue}", "{NoValue}"),
     ] {
         for optimize in [true, false] {
             let r =
                 migrate_str(&model, Some(CFG), &MigrateOptions { optimize, ..Default::default() })
                     .unwrap();
+            assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+            let program = spock_types::load("sentinels.spock", &r.code, None).unwrap();
+            let report = check(
+                &program,
+                &Options { workers: 1, max_memory_bytes: Some(200000000), ..Options::exact() },
+            );
             assert!(
-                r.typecheck_errors.iter().any(|e| e.contains("sentinels")
-                    && e.contains("None")
-                    && e.contains("NoValue")),
+                matches!(report.outcome, Outcome::InvariantViolated { .. }),
                 "{:?}\n{}",
-                r.typecheck_errors,
+                report.outcome,
                 r.code
             );
-            assert!(spock_types::load("sentinels.spock", &r.code, None).is_err());
+            assert!(report.unchecked.is_empty());
         }
+    }
+
+    // When distinct sentinels stay in separate domains (`{None}` vs `{NoValue}`), refuse rather
+    // than collapsing both into `Option::None`.
+    let separate =
+        MODEL.replacen("{None, NoValue}", "{None}", 1).replace("{None, NoValue}", "{NoValue}");
+    for optimize in [true, false] {
+        let r =
+            migrate_str(&separate, Some(CFG), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(
+            r.typecheck_errors
+                .iter()
+                .any(|e| e.contains("sentinels") && e.contains("None") && e.contains("NoValue")),
+            "{:?}\n{}",
+            r.typecheck_errors,
+            r.code
+        );
+        assert!(spock_types::load("sentinels.spock", &r.code, None).is_err());
     }
 }
 

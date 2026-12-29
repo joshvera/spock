@@ -1,0 +1,105 @@
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, migrate_str};
+
+fn evaluate(init: &str, next: &str, expected_error: bool) {
+    for optimize in [false, true] {
+        let src = format!(
+            r#"
+---- MODULE Action ----
+EXTENDS Integers
+VARIABLES x, y
+vars == <<x, y>>
+Init == {init}
+Next == {next}
+====
+"#
+        );
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let r =
+            migrate_str(&src, Some("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE"), &opts).unwrap();
+        assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+        let p = spock_types::load("action.spock", &r.code, None).unwrap();
+        let result = check(&p, &Options::exact());
+        if expected_error {
+            assert!(
+                matches!(result.outcome, Outcome::Error { .. }),
+                "{:?}\n{}",
+                result.outcome,
+                r.code
+            );
+        } else {
+            assert_eq!(result.outcome, Outcome::Ok, "{}", r.code);
+        }
+        assert!(result.unchecked.is_empty());
+    }
+}
+
+const INIT: &str = r"x = 0 /\ y = 0";
+
+#[test]
+fn case_needs_a_matching_arm_only_when_evaluated() {
+    for next in [r"CASE x = 1 -> UNCHANGED vars", r"y' = y /\ CASE x = 1 -> x' = 1"] {
+        evaluate(INIT, next, true);
+    }
+    for next in [
+        r"CASE x = 0 -> UNCHANGED vars",
+        r"CASE x = 1 -> x' = x /\ y' = y [] OTHER -> UNCHANGED vars",
+        r"x = 1 /\ CASE y = 1 -> UNCHANGED vars",
+    ] {
+        evaluate(INIT, next, false);
+    }
+}
+
+#[test]
+fn only_generated_successors_must_assign_every_variable() {
+    for next in [
+        r"x' = 1",
+        r"x = 0",
+        r"x' = x \/ UNCHANGED vars",
+        r"x' \in {0, 1}",
+        r"IF x = 0 THEN x' = 1 ELSE UNCHANGED vars",
+    ] {
+        evaluate(INIT, next, true);
+    }
+    for next in [
+        r"UNCHANGED vars",
+        r"x' = 1 /\ UNCHANGED y",
+        r"x = 1 /\ x' = 1",
+        r"x' \in 1..0 /\ y = 0",
+        r"IF x = 1 THEN x' = 1 ELSE UNCHANGED vars",
+    ] {
+        evaluate(INIT, next, false);
+    }
+}
+
+#[test]
+fn binding_order_in_init_and_next_is_observable() {
+    evaluate(r"x = y /\ y = 1", r"UNCHANGED vars", true);
+    evaluate(r"y = 1 /\ x = y", r"UNCHANGED vars", false);
+    evaluate(INIT, r"x' = y' /\ y' = 1", true);
+    evaluate(INIT, r"y' = 1 /\ x' = y'", false);
+    evaluate(INIT, r"UNCHANGED y /\ x' = y'", false);
+    evaluate(INIT, r"x = 1 /\ x' = y' /\ y' = 1", false);
+}
+
+#[test]
+fn init_guards_see_previous_bindings() {
+    evaluate(r"x = 0 /\ ENABLED (x' = x) /\ y = 0", r"UNCHANGED vars", false);
+    evaluate(r"x \in {0,1} /\ x = 1 /\ y = x", r"IF x = 0 THEN x' = 42 ELSE UNCHANGED vars", false);
+}
+
+#[test]
+fn guards_do_not_jump_over_partial_expressions() {
+    for prefix in [
+        r"x' = 1 \div x /\ UNCHANGED y",
+        r"UNCHANGED <<x, <<7,8>>[x], y>>",
+        r"x' = x + 1 /\ UNCHANGED y /\ <<1,2>>[x' - 1] = 0",
+    ] {
+        evaluate(INIT, &format!(r"{prefix} /\ x > 0"), true);
+        evaluate(INIT, &format!(r"x > 0 /\ {prefix}"), false);
+    }
+    let init = r"x = 0 /\ y = [i \in 1..2 |-> 0]";
+    let expr = r"y' = [i \in 1..2 |-> 1 \div (i - 2)] /\ x' = 1";
+    evaluate(init, &format!(r"{expr} /\ x > 0"), true);
+    evaluate(init, &format!(r"x > 0 /\ {expr}"), false);
+}

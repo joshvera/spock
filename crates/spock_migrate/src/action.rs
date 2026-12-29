@@ -116,42 +116,34 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                     out.next_expr = Some((**action).clone());
                 }
             }
-            ExprKind::Fairness { strong, vars, action, .. } => {
-                out.fairness.push(FairnessSpec {
-                    strong: *strong,
-                    action: (**action).clone(),
-                    vars: (**vars).clone(),
-                    binders: vec![],
-                });
-            }
-            ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
-                collect_quantified_fairness(body, bounds.clone(), out);
+            ExprKind::Fairness { .. } | ExprKind::Quant { kind: QuantKind::Forall, .. } => {
+                collect_fairness(c, &mut Vec::new(), &mut out.fairness);
             }
             _ => {}
         }
     }
 }
 
-/// Records fairness constraints below universal quantifiers. A fairness definition often names
-/// several constraints and can nest its quantifiers, such as `\A s \in Nodes: \A d \in Peers(s):
-/// SF_vars(DeliverOn(s, d))`. Every surrounding binder belongs to the emitted fairness clause.
-fn collect_quantified_fairness(expr: &Expr, binders: Vec<QuantBound>, out: &mut SpecStructure) {
+/// A nested universal adds a binder to every fairness clause below it.
+/// Conjuncts share the enclosing binders, but not each other's inner binders.
+fn collect_fairness(expr: &Expr, binders: &mut Vec<QuantBound>, out: &mut Vec<FairnessSpec>) {
     // Nothing is in `{}`, so this asks for nothing, and `{}` alone has no element type to emit.
     if binders.iter().any(|b| matches!(&b.domain.kind, ExprKind::SetLit(xs) if xs.is_empty())) {
         return;
     }
-    for conjunct in split_conjuncts(expr) {
-        match &conjunct.kind {
-            ExprKind::Fairness { strong, vars, action, .. } => out.fairness.push(FairnessSpec {
+    for clause in split_conjuncts(expr) {
+        match &clause.kind {
+            ExprKind::Fairness { strong, vars, action, .. } => out.push(FairnessSpec {
                 strong: *strong,
-                action: (**action).clone(),
                 vars: (**vars).clone(),
+                action: (**action).clone(),
                 binders: binders.clone(),
             }),
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
-                let mut nested = binders.clone();
-                nested.extend(bounds.clone());
-                collect_quantified_fairness(body, nested, out);
+                let outer = binders.len();
+                binders.extend_from_slice(bounds);
+                collect_fairness(body, binders, out);
+                binders.truncate(outer);
             }
             _ => {}
         }
@@ -347,6 +339,8 @@ fn has_disj_or_exists_action(expr: &Expr) -> bool {
 
 pub fn expr_has_prime(expr: &Expr) -> bool {
     match &expr.kind {
+        // ENABLED binds its own successor and exposes a state predicate.
+        ExprKind::Prefix(PrefixOp::Enabled, _) => false,
         ExprKind::Postfix(PostfixOp::Prime, _) | ExprKind::Prefix(PrefixOp::Unchanged, _) => true,
         ExprKind::Prefix(_, e) | ExprKind::FieldAccess(e, _) => expr_has_prime(e),
         ExprKind::Infix(_, a, b) => expr_has_prime(a) || expr_has_prime(b),
@@ -419,6 +413,13 @@ const CANONICAL: &str = "bound'";
 pub fn canonical_binders(expr: &Expr) -> Expr {
     let marker = Expr::new(ExprKind::Ident(CANONICAL.to_string()), expr.span);
     subst_expr(expr, &HashMap::from([(CANONICAL.to_string(), marker)]))
+}
+
+/// Rename binders before moving sibling action conjuncts under them.
+/// Fresh names must also avoid free references in the original expression.
+pub(crate) fn avoid_action_capture(expr: &Expr, mut reserved: HashSet<String>) -> Expr {
+    free_idents(expr, &mut reserved);
+    subst_expr_inner(expr, &HashMap::new(), &reserved)
 }
 
 fn alpha_rename_pat(
@@ -1060,6 +1061,8 @@ pub fn free_idents(expr: &Expr, out: &mut HashSet<String>) {
 /// Collect primed state variable names referenced in an expression (`x'`).
 pub fn primed_refs(expr: &Expr, out: &mut HashSet<String>) {
     match &expr.kind {
+        // ENABLED binds its own successor and exposes a state predicate.
+        ExprKind::Prefix(PrefixOp::Enabled, _) => {}
         ExprKind::Postfix(PostfixOp::Prime, inner) => match &inner.kind {
             ExprKind::Ident(n) => {
                 out.insert(n.clone());
