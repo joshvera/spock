@@ -11038,6 +11038,11 @@ impl<'a> Emitter<'a> {
                     {
                         return Some(ts[(idx - 1) as usize].clone());
                     }
+                    // A dynamic index into a homogeneous tuple is lowered to a
+                    // sequence lookup. Preserve its type through a second access.
+                    if args.len() == 1 && ts.iter().all(|t| t == &ts[0]) {
+                        return ts.first().cloned();
+                    }
                     None
                 }
                 _ => None,
@@ -11079,6 +11084,22 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 self.guess_expr_ty(e, &inner).map(|t| Ty::Set(Box::new(t)))
+            }
+            ExprKind::Infix(InfixOp::Concat, a, b) => {
+                // SelectSeq needs the element type even when its input is a
+                // LET-bound concatenation. An empty literal contributes no type.
+                [a, b].into_iter().find_map(|part| {
+                    if matches!(&part.kind, ExprKind::TupleLit(xs) if xs.is_empty()) {
+                        return None;
+                    }
+                    match self.guess_expr_ty(part, scope)? {
+                        ty @ Ty::Seq(_) => Some(ty),
+                        Ty::Tuple(ts) if ts.iter().all(|t| t == &ts[0]) => {
+                            ts.into_iter().next().map(|t| Ty::Seq(Box::new(t)))
+                        }
+                        _ => None,
+                    }
+                })
             }
             ExprKind::Infix(InfixOp::Cup, a, b) => {
                 let is_sent = |e: &Expr| -> bool {

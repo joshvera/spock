@@ -3905,6 +3905,9 @@ fn infer_expr(
                     {
                         return ts[(idx - 1) as usize].clone();
                     }
+                    if args.len() == 1 && !ts.is_empty() && ts.iter().all(|t| t == &ts[0]) {
+                        return ts[0].clone();
+                    }
                     solver.fresh()
                 }
                 Ty::Option(inner) => match inner.as_ref() {
@@ -4637,6 +4640,11 @@ fn scan_expr_class(
         }
     }
     match &expr.kind {
+        ExprKind::Lambda { params, body } => {
+            let mut inner = bound.clone();
+            inner.extend(params.iter().cloned());
+            scan_expr_class(body, vars, &mut inner, c);
+        }
         ExprKind::Ident(n) => {
             if vars.contains(n) && !bound.contains(n) {
                 c.uses_state = true;
@@ -4817,6 +4825,19 @@ fn scan_expr_class(
 
 fn propagate_calls(expr: &Expr, known: &HashMap<String, OpClass>, c: &mut OpClass) {
     match &expr.kind {
+        ExprKind::Lambda { params, body } => {
+            // The predicate can call a state-dependent operator through its
+            // closure. Lambda parameters shadow names from the outer scope.
+            if params.iter().any(|p| known.contains_key(p)) {
+                let mut inner = known.clone();
+                for p in params {
+                    inner.remove(p);
+                }
+                propagate_calls(body, &inner, c);
+            } else {
+                propagate_calls(body, known, c);
+            }
+        }
         ExprKind::Ident(n) => {
             if let Some(kc) = known.get(n) {
                 c.is_action |= kc.is_action;
