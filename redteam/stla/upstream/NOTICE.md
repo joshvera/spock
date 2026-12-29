@@ -3,7 +3,7 @@
 The [sTLA+ repository at `a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6`](https://github.com/vjeux/stlaplus/tree/a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6/tests) supplies these inputs under its [MIT license](LICENSE). The archive contains unmodified upstream files. The pinned tree has no separate notice for these paths.
 
 - `tests/spec/` contributes 786 configurations and 790 TLA+ modules.
-- `tests/compare/lines/` contributes three configurations and seven modules.
+- `tests/compare/lines/` contributes three configurations, seven modules and the 428 tool invocations in `lines.txt`. The invocations are test data and are never executed by this runner.
 - `tests/lang/deep/` contributes one configuration and one module.
 - The six text files under `tests/compare/cases/` define 1,889 inline fixtures, including negative tests.
 
@@ -17,10 +17,10 @@ Set `UPSTREAM` to a local clone of `https://github.com/vjeux/stlaplus` containin
 set -eo pipefail
 REV=a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6
 git -C "$UPSTREAM" -c tar.umask=0022 archive --format=tar "$REV" -- \
-  'tests/*.tla' 'tests/*.cfg' 'tests/compare/cases/*.txt' | \
+  'tests/*.tla' 'tests/*.cfg' 'tests/compare/cases/*.txt' 'tests/compare/lines/lines.txt' | \
   xz -6 --threads=1 > fixtures.tar.xz
 git -C "$UPSTREAM" show "$REV:LICENSE" | sed '${/^$/d;}' > LICENSE
 sha256sum fixtures.tar.xz
 ```
 
-The expected SHA-256 is `1b5ea4028e8c09190fa936bacd06927b30d8af1cacc364df02bc2f8436b503b6`. For a new revision, review the selected paths and licenses, refresh this notice, update the revision and digest in [the loader](__init__.py), then rerun the inventory tests.
+The expected SHA-256 is `5faf7bc59a5240a9490dbebee7984a3ea0d0d4a6519bdd7d2c0f561ad18293c4`. For a new revision, review the selected paths and licenses, refresh this notice, update the revision and digest in [the loader](__init__.py), then rerun the inventory tests.

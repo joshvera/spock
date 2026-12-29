@@ -24,7 +24,11 @@ The default importer is the checker binary. Pass `--migrator /path/to/other/spoc
 
 ## Coverage
 
-At the pinned revision, `files` includes all 790 configurations under `tests/`, including the alternate configurations for `M` and `CrewMC`. The `cases` suite reconstructs all 1,889 inline fixtures in `tests/compare/cases` using the format of [Compare.java](https://github.com/vjeux/stlaplus/blob/a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6/tests/compare/Compare.java). Of these, 1,682 specify a single exhaustive check. Other tools, fixture edits, special execution modes, Java overrides and missing configurations have explicit exclusion reasons. Java runtime tests, arbitrary random generators, JUnit, parser message text, distributed workers and the external TLC and Examples repositories are outside these two manifests.
+At the pinned revision, `files` runs **790 configurations** across **787 root modules**. Two alternate configurations use `M.tla` and one uses `CrewMC.tla`. The other 11 of the 798 bundled modules are five imported modules, five command-line inputs without configurations and a duplicate of `M.tla` under `d/`. The 428 invocations in `tests/compare/lines/lines.txt` exercise tool options. The archive preserves them as data.
+
+The `cases` suite reconstructs all **1,889 inline fixtures** in `tests/compare/cases` using the format of [Compare.java](https://github.com/vjeux/stlaplus/blob/a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6/tests/compare/Compare.java). Of these, 1,682 specify a single exhaustive check. The runner records why it excludes each of the other 207. These include 129 cases with other tools or JVM options, 54 with multiple commands or fixture edits, 16 with special TLC modes, six with Java overrides and two missing a module or configuration.
+
+Java runtime tests, random generators, JUnit, parser message text, distributed workers and the external TLC and Examples repositories are outside these two manifests.
 
 ## Inspect results
 
