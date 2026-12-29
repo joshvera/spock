@@ -4083,24 +4083,33 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     ) -> R<()> {
         match &e.kind {
             ExprKind::Call(cf, cargs) if *cf == f => {
-                let mut next_vals = Vec::with_capacity(cargs.len());
+                let mut moves = Vec::with_capacity(cargs.len());
+                let mut overwritten = std::collections::HashSet::new();
                 for (i, ca) in cargs.iter().enumerate() {
                     if let Some((acc_idx, b)) = seq_acc
                         && i == acc_idx
                     {
                         self.emit_seq_acc_update(ca, b, scope)?;
-                        next_vals.push(0);
-                    } else {
-                        next_vals.push(self.expr(ca, scope)?);
-                    }
-                }
-                for (i, (&p, v)) in param_regs.iter().zip(next_vals).enumerate() {
-                    if seq_acc.is_some_and(|(acc_idx, _)| i == acc_idx) {
                         continue;
                     }
-                    if p != v {
-                        self.emit(Inst::Move { dst: p, src: v });
+                    let mut src = self.expr(ca, scope)?;
+                    let dst = param_regs[i];
+                    if dst == src {
+                        continue;
                     }
+                    // Parameters change simultaneously. The value of a bare parameter
+                    // can still live in its own register, as in f(b, a). Save it
+                    // before the preceding move to that register takes effect.
+                    if overwritten.contains(&src) {
+                        let saved = self.reg();
+                        self.emit(Inst::Move { dst: saved, src });
+                        src = saved;
+                    }
+                    moves.push((dst, src));
+                    overwritten.insert(dst);
+                }
+                for (dst, src) in moves {
+                    self.emit(Inst::Move { dst, src });
                 }
                 self.emit(Inst::Jump { to: top });
                 Ok(())
