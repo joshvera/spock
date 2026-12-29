@@ -107,6 +107,7 @@ impl std::error::Error for CoverageError {}
 
 /// Accumulates action coverage, field observations, and stutter counts across multiple
 /// [`Matched`] traces (for example, across an entire `cargo test` module).
+/// Leaf actions and state fields are counted by name, in first-seen order across traces.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoverageSuite {
     pub traces: usize,
@@ -129,13 +130,9 @@ impl CoverageSuite {
         self.lines += matched.lines;
         self.stutters += matched.stutters;
         self.actions.extend(matched.actions.iter().cloned());
-        if self.leaf_actions.is_empty() {
-            self.leaf_actions = matched.leaf_actions.clone();
-        }
         self.observed_fields.extend(matched.observed_fields.iter().cloned());
-        if self.spec_fields.is_empty() {
-            self.spec_fields = matched.spec_fields.clone();
-        }
+        extend_unique(&mut self.leaf_actions, &matched.leaf_actions);
+        extend_unique(&mut self.spec_fields, &matched.spec_fields);
     }
 
     /// Leaf actions declared by the spec that have not yet been exercised.
@@ -875,6 +872,18 @@ fn field_is_observed(observed: &BTreeSet<String>, spec_fields: &[String], wanted
     let prefix = format!("{wanted}.");
     let matching: Vec<&String> = spec_fields.iter().filter(|f| f.starts_with(&prefix)).collect();
     !matching.is_empty() && matching.iter().all(|leaf| observed.contains(*leaf))
+}
+
+fn extend_unique<T: Clone + PartialEq>(existing: &mut Vec<T>, incoming: &[T]) {
+    // Repeated runs of the same model normally have identical declarations.
+    if existing.as_slice() == incoming {
+        return;
+    }
+    for item in incoming {
+        if !existing.contains(item) {
+            existing.push(item.clone());
+        }
+    }
 }
 
 fn missing_from(expected: &[String], observed: &BTreeSet<String>) -> Vec<String> {
