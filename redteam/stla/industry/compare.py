@@ -5,10 +5,10 @@ import math
 import re
 
 if __package__:
-    from .witness_constants import configuration_text, literal_overrides
+    from .witness_constants import configuration_text, finite_binding, literal_overrides
     from .witness_values import Schema, enum_labels, same_value
 else:
-    from witness_constants import configuration_text, literal_overrides
+    from witness_constants import configuration_text, finite_binding, literal_overrides
     from witness_values import Schema, enum_labels, same_value
 
 EXIT = {"ok": 0, "deadlock": 11, "invariant": 12, "property": 13, "step_property": 13}
@@ -121,12 +121,12 @@ def _field_name(name):
     return FIELD_KEYWORDS.get(key, key)
 
 
-def _configured(target, config: str, code: str, source: str, labels, kind, extension) -> bool:
+def _configured(target, config: str, code: str, source: str, labels, kind, extension, finite=None) -> bool:
     """Exclude projections, overrides, symmetry and ambiguous target names."""
     cfg = configuration_text(config)
     if not cfg.strip() or re.search(r"\b(?:SYMMETRY|VIEW|ALIAS)\b", cfg):
         return False
-    if "<-" in cfg and not literal_overrides(cfg, source, code, labels, extension):
+    if "<-" in cfg and finite is None and not literal_overrides(cfg, source, code, labels, extension):
         return False
     if re.search(r"\bsymmetry\b", code):
         return False
@@ -167,10 +167,10 @@ def _configured(target, config: str, code: str, source: str, labels, kind, exten
     return entries.count("State::" + name) == 1
 
 
-def _compare_states(states, report, code, labels, config, source, migration) -> str | None:
+def _compare_states(states, report, code, labels, config, source, migration, extension, finite) -> str | None:
     trace = report["trace"]
     try:
-        schema = Schema(code, labels, config, source, migration, _snake)
+        schema = Schema(code, labels, config, source, migration, _snake, extension, finite)
         fields = schema.fields("State")
     except (ValueError, RecursionError):
         return "state-schema"
@@ -260,7 +260,8 @@ def _witness(result, report, reference, migration, code, config, source, extensi
         labels = enum_labels(migration, code, _unique)
     except (ValueError, RecursionError):
         return "diagnostics"
-    if not _configured(target, config, code, source, labels, kind, extension):
+    finite = finite_binding(configuration_text(config), source, code, extension) if extension else None
+    if not _configured(target, config, code, source, labels, kind, extension, finite):
         return "configuration"
     if (
         report.get("passed") is not False
@@ -282,7 +283,7 @@ def _witness(result, report, reference, migration, code, config, source, extensi
         ):
             return "incomplete"
         result["ref_trace_length"] = 1
-        return _compare_states([initial[2]], report, code, labels, config, source, migration)
+        return _compare_states([initial[2]], report, code, labels, config, source, migration, extension, finite)
     if "ref_depth" not in result or result["ref_queue"] > result["ref_distinct"]:
         return "incomplete"
     # A lasso can be longer than the search depth. Require the same
@@ -325,7 +326,7 @@ def _witness(result, report, reference, migration, code, config, source, extensi
             return "numbering"
         end = headers[i + 1].start() if i + 1 < len(headers) else len(body)
         states.append(body[ref.end():end])
-    return _compare_states(states, report, code, labels, config, source, migration)
+    return _compare_states(states, report, code, labels, config, source, migration, extension, finite)
 
 
 def _deferred_properties(report, reference, code, config):

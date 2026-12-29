@@ -9,10 +9,10 @@ import re
 
 if __package__:
     from .pluscal_frames import DEFAULT, frames
-    from .witness_constants import atom_unions, conditional_fields, configuration_text, domain_only_member, message_shapes, named_literal
+    from .witness_constants import _module_body, atom_unions, conditional_fields, configuration_text, domain_only_member, message_shapes, named_literal
 else:
     from pluscal_frames import DEFAULT, frames
-    from witness_constants import atom_unions, conditional_fields, configuration_text, domain_only_member, message_shapes, named_literal
+    from witness_constants import _module_body, atom_unions, conditional_fields, configuration_text, domain_only_member, message_shapes, named_literal
 
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -118,9 +118,11 @@ def enum_labels(migration, code, unique_object):
 
 
 class Schema:
-    def __init__(self, code, labels, config, source="", migration="", snake=None):
+    def __init__(self, code, labels, config, source="", migration="", snake=None, extension="", finite=None):
         self.snake = snake
         self.source = source
+        self.extension = extension
+        self.finite = finite
         self.migration = migration
         self.labels = labels
         self.config = configuration_text(config)
@@ -194,6 +196,8 @@ class Schema:
     def atoms(self, name):
         # Each schema belongs to one import and configuration. Reuse only
         # successful proofs of a domain shared across fields or stack locals.
+        if self.finite and name == self.finite.domain:
+            return self.finite.atoms
         if name not in self.domains:
             self.domains[name] = self._atoms(name)
         return self.domains[name]
@@ -521,8 +525,42 @@ class Schema:
             raise Unsupported
         return ("atom_or_zero", ("atom", atoms), ctor)
 
-    def record_sum(self, name, field):
+    def tagged_record(self, name, arms):
+        # Only a pinned parent can supply the original discriminant. Require
+        # both record shapes, both literal tags and the precise payload types.
+        field = self.snake(name)
+        shape = (
+            rf"^{name}TypeInv\s*==\s*{field}\s*\\in\s*\[{self.finite.integers}\s*->\s*"
+            r"Seq\((\[[^()\n]+\])\s+\\union\s+(\[[^()\n]+\])\)\s*\]\s*$"
+        )
+        matches = re.findall(shape, _module_body(self.extension) or "", re.MULTILINE)
+        if (len(matches) != 1
+                or self.code.count(f"\n    {field}: Map<Int, Seq<{name}>>,\n") != 1):
+            raise Unsupported
+        expected = ""
+        fields, variants = {"kind": ("String",)}, {}
+        for arm in matches[0]:
+            label, payload = None, {}
+            for entry in arm[1:-1].split(","):
+                tag = re.fullmatch(r'type\s*:\s*\{"([a-z][a-z0-9_]*)"\}', entry.strip())
+                if tag and label is None:
+                    label = tag[1]
+                    continue
+                member = re.fullmatch(r"([a-z][a-z0-9_]*)\s*:\s*(Nat|Int|String|Bool)", entry.strip())
+                if (not member or member[1] in {"kind", "type"} or member[1] in payload
+                        or fields.setdefault(member[1], (member[2],)) != (member[2],)):
+                    raise Unsupported
+                payload[member[1]] = (member[2],)
+            if not label or not payload or _constructor(label) in variants:
+                raise Unsupported
+            ctor = _constructor(label)
+            expected += f"    | {ctor} {{ " + ", ".join(f"{k}: {v[0]}" for k, v in payload.items()) + " }\n"
+            variants[ctor] = (label, ("record", ctor, payload))
+        if arms != expected:
+            raise Unsupported
+        return ("tagged", variants, ("record", name, fields))
 
+    def record_sum(self, name, field):
         # Erase only the importer's VRecord { val: Record } wrapper, with
         # the same source record keys and generated field types on every arm.
         if name in self.active or len(re.findall(
@@ -538,6 +576,10 @@ class Schema:
         if (re.fullmatch(r"(?:Conditional|Product)Val[0-9]*", name)
                 and "| VInt " in definitions[0]):
             result = self.mixed_value(name, definitions[0])
+            self.active.remove(name)
+            return result
+        if self.finite and self.extension:
+            result = self.tagged_record(name, definitions[0])
             self.active.remove(name)
             return result
         if "| VInt { val: Int }" in definitions[0]:
@@ -681,6 +723,14 @@ def from_json(value, ty):
         if isinstance(value, dict) and value.keys() == {"Some"}:
             return from_json(value["Some"], ty[1])
         raise Unsupported
+    if kind == "tagged":
+        if not isinstance(value, dict) or len(value) != 1:
+            raise Unsupported
+        ctor, payload = next(iter(value.items()))
+        if ctor not in ty[1]:
+            raise Unsupported
+        tag, record = ty[1][ctor]
+        return from_json(payload, record) | {("kind", '"' + tag + '"')}
     if kind in ("wrapped", "messages", "mixed", "atom_or_zero"):
         if not isinstance(value, dict) or len(value) != 1:
             raise Unsupported
@@ -756,6 +806,9 @@ class PrintedValue(Reader):
                 if variant[0] == expected:
                     return self.parse(variant)
             raise Unsupported
+        if kind == "tagged":
+            self.names.setdefault(ty[2][1], {k: "type" if k == "kind" else k for k in ty[2][2]})
+            return self.parse(ty[2])
         if kind == "messages":
             self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
             record = self.parse(ty[2])
