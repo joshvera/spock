@@ -266,6 +266,54 @@ pub struct TypeEnv {
 }
 
 impl TypeEnv {
+    /// TLA+ represents both fixed-length products and variable-length
+    /// integer sequences as functions over 1..n. A sentinel of a different
+    /// length can force both representations into a single value flow.
+    /// Retry only when both shapes occur and the original program failed
+    /// its self-check. Preserve ranges, aliases and heterogeneous tuples.
+    pub(crate) fn integer_sequence_layout(&self) -> Option<Self> {
+        #[derive(Default)]
+        struct Layout {
+            tuple: bool,
+            sequence: bool,
+        }
+        impl Layout {
+            fn visit(&mut self, ty: &mut Ty) {
+                match ty {
+                    Ty::Tuple(ts) if ts.len() > 1 && ts.iter().all(|t| t == &Ty::Int) => {
+                        self.tuple = true;
+                        *ty = Ty::Seq(Box::new(Ty::Int));
+                    }
+                    Ty::Seq(t) if **t == Ty::Int => self.sequence = true,
+                    Ty::Option(t) | Ty::Set(t) | Ty::Seq(t) => self.visit(t),
+                    Ty::Map(k, v) => {
+                        self.visit(k);
+                        self.visit(v);
+                    }
+                    Ty::Tuple(ts) => ts.iter_mut().for_each(|t| self.visit(t)),
+                    _ => {}
+                }
+            }
+        }
+        let mut layout = Layout::default();
+        let mut env = self.clone();
+        for ty in env.vars.values_mut() {
+            layout.visit(ty);
+        }
+        for op in env.ops.values_mut() {
+            layout.visit(&mut op.ret);
+            for (_, ty) in &mut op.params {
+                layout.visit(ty);
+            }
+        }
+        for record in env.structs.values_mut() {
+            for (_, ty) in &mut record.fields {
+                layout.visit(ty);
+            }
+        }
+        (layout.tuple && layout.sequence).then_some(env)
+    }
+
     /// Look up enum & variant name for a string literal given an expected type.
     pub fn resolve_enum_lit(&self, s: &str, expected: Option<&Ty>) -> Option<(String, String)> {
         if let Some(Ty::Enum(en)) = expected

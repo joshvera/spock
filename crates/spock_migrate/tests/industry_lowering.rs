@@ -196,12 +196,28 @@ Good == Copy([i \in {1} |-> TRUE])[1] /\ Copy([i \in {1} |-> 3])[1] = 3
     verify(source, 1);
     for optimize in [true, false] {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Good\n";
-        let result = migrate_str(
-            source,
-            Some(cfg),
-            &MigrateOptions { optimize, ..Default::default() },
-        )
-        .unwrap();
+        let result =
+            migrate_str(source, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     }
+}
+
+#[test]
+fn product_keys_remain_length_sensitive_with_a_longer_sequence_sentinel() {
+    let source = r"---- MODULE ProductKeys ----
+EXTENDS Integers, Sequences
+VARIABLES lock, seen
+Keys == {1, 2} \X {1}
+Empty == <<1, 1, 1>>
+Init == lock = Empty /\ seen = {}
+Next == \E key \in Keys :
+    /\ lock' = key
+    /\ seen' = seen \cup {key}
+Good == /\ lock \in Keys \cup {Empty}
+        /\ (Len(lock) = 3) = (lock = Empty)
+        /\ Empty \notin seen
+        /\ seen \subseteq Keys
+====";
+    verify(source, 5);
 }

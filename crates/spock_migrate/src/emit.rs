@@ -293,6 +293,15 @@ pub fn emit_spock(
         Ok(_) => vec![],
         Err(errs) => errs.into_iter().map(|d| d.message).collect(),
     };
+    if !typecheck_errors.is_empty()
+        && em.unsupported_errors.is_empty()
+        && let Some(sequences) = env.integer_sequence_layout()
+    {
+        let retry = emit_spock(module, cfg, &sequences, opts);
+        if retry.typecheck_errors.is_empty() {
+            return retry;
+        }
+    }
     // String enums are a storage optimization. A shared operator or record field
     // can mix several such domains and arbitrary strings. Re-infer the whole module
     // with TLA+ strings so types, constants and membership checks agree.
@@ -8063,6 +8072,9 @@ impl<'a> Emitter<'a> {
                 } else {
                     vars.push(v);
                 }
+            }
+            if matches!(expected, Some(Ty::Set(el)) if matches!(el.as_ref(), Ty::Seq(_))) {
+                return format!("{{ [{}] for {} }}", vars.join(", "), binders.join(", "));
             }
             return format!("{{ ({}) for {} }}", vars.join(", "), binders.join(", "));
         }
