@@ -1141,8 +1141,21 @@ pub fn primed_refs(expr: &Expr, out: &mut HashSet<String>) {
                     primed_refs(a, out);
                 }
             }
+            // `res'[r]` primes `res`, not the index `r`. A parameter used only
+            // as that index must not look like `p'`.
+            ExprKind::FuncApply { base, args } => {
+                match &base.kind {
+                    ExprKind::Ident(n) => {
+                        out.insert(n.clone());
+                    }
+                    _ => primed_refs(base, out),
+                }
+                for a in args {
+                    primed_refs(a, out);
+                }
+            }
             _ => {
-                // Compound primed expr like `weight[p]'` or `r.f'`: collect all free idents
+                // Compound primed expr like `r.f'`: collect all free idents
                 // inside `inner` so any referenced state variable is bound as `let v_next = ...`!
                 free_idents(inner, out);
             }

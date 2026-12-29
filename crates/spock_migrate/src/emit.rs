@@ -6162,6 +6162,11 @@ impl<'a> Emitter<'a> {
                     field_updates.push((bucket_field, val_expr));
                     continue;
                 }
+                if self.split_vars.contains_key(&v) {
+                    // The original field was replaced by per-tag sets. An
+                    // unrecognized update must not write `msgs:` back.
+                    continue;
+                }
                 let expected = self.env.vars.get(&v);
                 let val = self.emit_expr(&rhs, &local_scope, expected);
                 let field_name = self.var_names[&v].clone();
@@ -7396,6 +7401,21 @@ impl<'a> Emitter<'a> {
                 format!("maps({d}, {c})")
             }
             ExprKind::FuncApply { base, args } => {
+                // `st[s + 1][k]` with constant k: the outer index selects a
+                // component, and only some components have element k.
+                if let ExprKind::FuncApply { base: inner, args: inner_args } = &base.kind
+                    && let [karg] = args.as_slice()
+                    && let ExprKind::Int(k) = karg.kind
+                    && k >= 1
+                    && inner_args.len() == 1
+                    && let Some(Ty::Tuple(comps)) = self.guess_expr_ty(inner, scope)
+                    && !comps.is_empty()
+                    && !comps.iter().all(|t| t == &comps[0])
+                {
+                    return self.emit_projected_tuple_index(
+                        inner, &inner_args[0], &comps, k, scope,
+                    );
+                }
                 if let ExprKind::Ident(name) = &base.kind
                     && args.len() == 1
                     && self.is_applied_nat_function(name)
@@ -7463,6 +7483,18 @@ impl<'a> Emitter<'a> {
                             (0..ts.len()).map(|i| format!("{tmp}.{i}")).collect();
                         return format!("{{ let {tmp} = {b_raw}; [{}][{idx}] }}", elems.join(", "));
                     }
+                    if let ExprKind::FuncApply { base: inner, args: inner_args } = &base.kind
+                        && let [karg] = args.as_slice()
+                        && let ExprKind::Int(k) = karg.kind
+                        && k >= 1
+                        && inner_args.len() == 1
+                        && let Some(Ty::Tuple(comps)) = self.guess_expr_ty(inner, scope)
+                    {
+                        return self.emit_projected_tuple_index(
+                            inner, &inner_args[0], &comps, k, scope,
+                        );
+                    }
+                    return self.emit_dynamic_tuple_index(base, &args[0], ts, scope);
                 }
                 if let Some(Ty::Option(inner)) = &b_ty
                     && let Ty::Tuple(ts) = inner.as_ref()
@@ -8169,6 +8201,9 @@ impl<'a> Emitter<'a> {
             return safe_atom_name(name);
         }
         if self.var_set.contains(name) {
+            if let Some(sv) = self.split_vars.get(name).cloned() {
+                return self.emit_split_var_value(&sv, scope);
+            }
             let f = &self.var_names[name];
             return if scope.in_state_method { format!("self.{f}") } else { f.clone() };
         }
@@ -11578,6 +11613,20 @@ impl<'a> Emitter<'a> {
                                 self.emit_expr(a, scope, exp)
                             })
                             .collect();
+                        if self.inline_subactions.contains(fname)
+                            && let Some(def) = self.defs.get(fname.as_str())
+                            && !def.is_recursive
+                            && def.params.len() == args.len()
+                        {
+                            let bindings = def
+                                .params
+                                .iter()
+                                .zip(args.iter())
+                                .map(|(p, a)| (p.name.clone(), a.clone()))
+                                .collect();
+                            let inlined = subst_expr(&def.body, &bindings);
+                            return format!("({})", self.emit_expr(&inlined, scope, expected));
+                        }
                         return if sig.uses_state && scope.in_state_method {
                             format!("self.{sp}({})", a_strs.join(", "))
                         } else {
@@ -13544,6 +13593,110 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn emit_projected_tuple_index(
+        &mut self,
+        base: &Expr,
+        index: &Expr,
+        comps: &[Ty],
+        tla_index: i64,
+        scope: &Scope,
+    ) -> String {
+        let src = fresh_local_name("_tup", scope);
+        let key = fresh_local_name("_idx", scope);
+        let base_s = self.emit_expr(base, scope, None);
+        let key_s = self.emit_expr(index, scope, Some(&Ty::Int));
+        let field = (tla_index - 1) as usize;
+        let mut arms = Vec::new();
+        for (i, ty) in comps.iter().enumerate() {
+            let has = match ty {
+                Ty::Tuple(ts) => field < ts.len(),
+                Ty::Seq(_) => true,
+                _ => false,
+            };
+            if !has {
+                continue;
+            }
+            let access = match ty {
+                Ty::Seq(_) => format!("{src}.{i}[{field}]"),
+                _ => format!("{src}.{i}.{field}"),
+            };
+            arms.push(format!("if {key} == {} {{ {access} }}", i + 1));
+        }
+        let missing = "choose _missing_index in {} { false }";
+        let body = if arms.is_empty() {
+            missing.to_string()
+        } else {
+            format!("{} else {{ {missing} }}", arms.join(" else "))
+        };
+        format!("{{ let {src} = {base_s}; let {key} = {key_s}; {body} }}")
+    }
+
+    fn emit_dynamic_tuple_index(
+        &mut self,
+        base: &Expr,
+        index: &Expr,
+        comps: &[Ty],
+        scope: &Scope,
+    ) -> String {
+        let src = fresh_local_name("_tup", scope);
+        let key = fresh_local_name("_idx", scope);
+        let base_s = self.emit_expr(base, scope, None);
+        let key_s = self.emit_expr(index, scope, Some(&Ty::Int));
+        let mut arms = Vec::new();
+        for (i, _) in comps.iter().enumerate() {
+            arms.push(format!("if {key} == {} {{ {src}.{i} }}", i + 1));
+        }
+        let missing = "choose _missing_index in {} { false }";
+        format!(
+            "{{ let {src} = {base_s}; let {key} = {key_s}; {} else {{ {missing} }} }}",
+            arms.join(" else ")
+        )
+    }
+
+    fn emit_split_var_value(&self, sv: &SplitTagVar, scope: &Scope) -> String {
+        let parts: Vec<String> = sv
+            .tags
+            .values()
+            .filter(|b| b.struct_name.is_some())
+            .map(|b| {
+                if scope.in_state_method {
+                    format!("self.{}", b.field_name)
+                } else {
+                    b.field_name.clone()
+                }
+            })
+            .collect();
+        match parts.as_slice() {
+            [] => "{}".into(),
+            [one] => one.clone(),
+            _ => format!("({}", parts.join(" | ") + ")"),
+        }
+    }
+
+    fn expand_tuple_operators(&self, expr: &Expr, depth: usize) -> Expr {
+        if depth == 0 {
+            return expr.clone();
+        }
+        let expr = if let ExprKind::Ident(name) = &expr.kind
+            && let Some(def) = self.defs.get(name.as_str())
+            && def.params.is_empty()
+            && matches!(def.body.kind, ExprKind::TupleLit(_))
+        {
+            def.body.clone()
+        } else {
+            expr.clone()
+        };
+        match &expr.kind {
+            ExprKind::TupleLit(items) => Expr::new(
+                ExprKind::TupleLit(
+                    items.iter().map(|item| self.expand_tuple_operators(item, depth - 1)).collect(),
+                ),
+                expr.span,
+            ),
+            _ => expr,
+        }
+    }
+
     fn view_expr<'e>(&self, vars: &'e Expr, scope: &Scope) -> &'e Expr
     where
         'a: 'e,
@@ -13602,7 +13755,8 @@ impl<'a> Emitter<'a> {
                 _ => false,
             }
         }
-        let value = self.emit_expr(view, scope, None);
+        let expanded = self.expand_tuple_operators(view, 8);
+        let value = self.emit_expr(&expanded, scope, None);
         if projects_empty(view, !self.defs.contains_key("Head"))
             && let Some(ty) = self.guess_expr_ty(view, scope)
         {
