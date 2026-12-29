@@ -12,6 +12,7 @@ else:
     from witness_values import Schema, enum_labels, same_value
 
 EXIT = {"ok": 0, "deadlock": 11, "invariant": 12, "property": 13, "step_property": 13}
+CONFIRMED = ("clean-match", "witness-match", "replayed-witness", "early-witness")
 SUCCESS = "Model checking completed. No error has been found."
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 # Ignore TLC's periodic progress lines. Only the final summary measures the graph.
@@ -299,6 +300,68 @@ def _witness(result, report, reference, migration, code, config, source, extensi
     return _compare_states(body, headers, report, code, labels, config, source, migration)
 
 
+def _deferred_properties(report, reference, code, config):
+    """Identify the exact set that neither safety counterexample settles."""
+    if report["outcome"]["kind"] not in ("invariant", "deadlock", "step_property"):
+        return False
+    # A temporal *branch* is not necessarily one property. Require the setup
+    # notice before safety exploration, and no temporal checking or verdict.
+    notices = re.findall(
+        r"^Implied-temporal checking--satisfiability problem has [1-9]\d* branches\.$",
+        reference, re.MULTILINE,
+    )
+    if len(notices) != 1 or reference.find(notices[0]) >= reference.find("\nError:"):
+        return False
+    rest = reference.replace(notices[0], "")
+    if re.search(r"\b(?:temporal|liveness)\b", rest, re.IGNORECASE):
+        return False
+
+    # Compare all configured properties, including actions checked during BFS.
+    # Reject name collisions or a partially migrated list. Only the Temporal
+    # functions may appear in unchecked, never the failing action or invariant.
+    cfg = configuration_text(config)
+    sections = re.split(
+        r"\b(PROPERT(?:Y|IES)|INIT|NEXT|SPECIFICATION|CONSTANTS?|INVARIANTS?|"
+        r"CHECK_DEADLOCK|(?:ACTION_)?CONSTRAINTS?)\b", cfg
+    )
+    names = []
+    for heading, body in zip(sections[1::2], sections[2::2]):
+        if heading in ("PROPERTY", "PROPERTIES"):
+            entries = body.split()
+            if not entries or any(not re.fullmatch(r"[A-Za-z_]\w*", n) for n in entries):
+                return False
+            names.extend("State::" + _snake(n) for n in entries)
+    if not names or len(set(names)) != len(names):
+        return False
+    # No other configured identifier may collapse onto a property name.
+    identifiers = ["State::" + _snake(n) for n in re.findall(r"\b[A-Za-z_]\w*\b", cfg)]
+    if any(identifiers.count(n) != 1 for n in names):
+        return False
+    model = re.search(r"^model probe \{(.*)\}\s*\Z", code, re.MULTILINE | re.DOTALL)
+    if not model:
+        return False
+    declared = []
+    for section in ("properties", "step_properties"):
+        matches = re.findall(rf"\b{section}\s*=\s*\[([^\]]*)\];", model[1])
+        if not matches and section == "step_properties":
+            continue
+        if len(matches) != 1:
+            return False
+        entries = [item.strip() for item in matches[0].strip().removesuffix(",").split(",")]
+        if section == "properties":
+            if report["unchecked"] != entries:
+                return False
+            for item in entries:
+                if not re.fullmatch(r"State::[A-Za-z_]\w*", item):
+                    return False
+                name = item.removeprefix("State::")
+                signature = rf"^    fn {name}\(\) -> Temporal \{{"
+                if len(re.findall(signature, code, re.MULTILINE)) != 1:
+                    return False
+        declared.extend(entries)
+    return sorted(declared) == sorted(names)
+
+
 def classify(
     stla_exit: int,
     reference: str,
@@ -358,6 +421,17 @@ def classify(
         result[field] = value
 
     if report.get("unchecked") != []:
+        if (
+            kind in EXIT and EXIT[kind] == spock_exit == stla_exit
+            and isinstance(report.get("unchecked"), list) and report["unchecked"]
+            and isinstance(report.get("trace"), list) and report["trace"]
+            and _deferred_properties(report, reference, code, config)
+        ):
+            result["unchecked"] = report["unchecked"]
+            reason = _witness(result, report, reference, migration, code, config, source, extension)
+            if reason is None:
+                return verdict("early-witness")
+            result["witness_review"] = reason
         return verdict("unchecked")
     if kind == "error":
         return verdict("evaluation-error-review")

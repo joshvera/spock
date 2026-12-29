@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from zipfile import ZipFile
 
+from compare import CONFIRMED
 from corpus import BASE, cases, read_manifest, verify
 from run import summarize
 from runner import execute, key, populate, relative
@@ -41,7 +42,7 @@ class IndustryInputs(unittest.TestCase):
         for ident, row in regressions.items():
             case = index[ident]
             self.assertTrue(manifest[case["project"]]["vendored"])
-            self.assertIn(row["status"], ("clean-match", "witness-match", "replayed-witness"))
+            self.assertIn(row["status"], CONFIRMED)
             for field in ("project", "config", "module"):
                 self.assertEqual(row[field], case[field])
 

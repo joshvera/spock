@@ -200,6 +200,48 @@ class WitnessTests(unittest.TestCase):
         self.assertFalse(row["eligible"], row)
         return row
 
+    def test_early_failure_preserves_every_deferred_temporal_property(self):
+        setup = "Implied-temporal checking--satisfiability problem has 3 branches.\n"
+        cfg = CONFIG + "PROPERTY EventuallyDone\nPROPERTY MustRun\n"
+        code = SOURCE.replace("    action tick", """    fn eventually_done() -> Temporal { always(done) }
+    fn must_run() -> Temporal { eventually(run) }
+    action tick""").replace(
+            "model probe {", "model probe { properties = [State::eventually_done, State::must_run,];"
+        )
+        deferred = ["State::eventually_done", "State::must_run"]
+        check = failure(unchecked=deferred)
+        args = dict(ref=setup + TRACE, config=cfg, code=code, check=check)
+        row = self.compare(**args)
+        self.assertEqual(row["status"], "early-witness", row)
+        self.assertEqual(row["unchecked"], deferred)
+        self.assertEqual(row["ref_target"], "NoLateCAS")
+        deadlock = TRACE.replace("Invariant NoLateCAS is violated", "Deadlock reached")
+        row = self.compare(setup + deadlock, failure(
+            unchecked=deferred, outcome={"kind": "deadlock"}
+        ), 11, code, cfg)
+        self.assertEqual(row["status"], "early-witness", row)
+        for change in (
+            dict(ref=TRACE),
+            dict(ref=setup * 2 + TRACE),
+            dict(ref=setup + "Finished checking temporal properties\n" + TRACE),
+            dict(ref=setup + TRACE.replace('phase = "busy"', 'phase = "idle"')),
+            dict(ref=setup + TRACE.replace("NoLateCAS", "MustRun")),
+            dict(ref=setup + "Warning: incomplete\n" + TRACE),
+            dict(code=code.replace("-> Temporal", "-> Bool")),
+            dict(code=code.replace("properties =", "step_properties =")),
+            dict(code=code.replace("State::must_run,", "")),
+            dict(config=cfg + "PROPERTY More\n"),
+            dict(config=cfg + "PROPERTY MustRun\n"),
+            dict(config=CONFIG + "PROPERTY EventuallyDone\n\\* PROPERTY MustRun\n"),
+            dict(check=failure(unchecked=deferred[:1])),
+            dict(check=failure(unchecked=["State::no_late_cas", *deferred])),
+            dict(check=failure(unchecked=[None, None])),
+            dict(check=failure(unchecked=deferred, passed=True)),
+            dict(check=failure(unchecked=deferred, trace=[])),
+        ):
+            row = self.compare(**(args | change))
+            self.assertEqual(row["status"], "unchecked", change)
+
     def test_full_finite_witnesses_are_separate_from_benchmarks(self):
         row = self.compare()
         self.assertEqual(row["status"], "witness-match", row)

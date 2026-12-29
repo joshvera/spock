@@ -9,7 +9,7 @@ import platform
 import statistics
 import tempfile
 
-from compare import classify
+from compare import CONFIRMED, classify
 from witness_constants import constant_extension
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
@@ -145,7 +145,7 @@ def main():
             print(json.dumps(dict(key=ident, status=status, samples=rows, timings=timings)),
                   file=report, flush=True)
             counts[status] += 1
-            passed += status in ("clean-match", "witness-match", "replayed-witness")
+            passed += status in CONFIRMED
             if (index + 1) % 25 == 0:
                 print(index + 1, dict(counts), flush=True)
     print(dict(counts), flush=True)

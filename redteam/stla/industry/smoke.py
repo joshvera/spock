@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from zipfile import ZipFile
 
-from compare import classify
+from compare import CONFIRMED, classify
 from witness_constants import constant_extension
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
@@ -59,9 +59,7 @@ def main():
                 ):
                     status = "replayed-witness"
                 output = log
-            if status != oracle["status"] or status not in (
-                "clean-match", "witness-match", "replayed-witness",
-            ):
+            if status != oracle["status"] or status not in CONFIRMED:
                 print(case["project"], case["config"], status, output[:450])
                 counts["failed"] += 1
             else:
