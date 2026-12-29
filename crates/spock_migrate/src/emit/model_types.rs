@@ -5,6 +5,7 @@ use super::{Emitter, Expr, ExprKind, HashSet, InfixOp, Scope, Ty, fresh_local_na
 use crate::cfg::{AssignKind, CfgVal};
 use std::collections::{BTreeMap, HashMap};
 
+// An empty list means that the entire carrier has this one tag.
 type Tags = BTreeMap<char, Vec<String>>;
 
 #[derive(Default)]
@@ -30,11 +31,33 @@ impl ModelTypes {
                     .push(info.spock_name.clone());
             }
         }
+        // A set in the configuration can introduce atoms without
+        // declaring individual constants. Use a static tag only for a
+        // carrier that still consists of exactly this configured set.
+        for item in &em.cfg.constants {
+            if let AssignKind::Value(CfgVal::Set(values)) = &item.kind
+                && item.module.is_none()
+                && let Some(info) = em.env.atom_types.get(&item.name)
+                && !values.is_empty()
+                && values.len() == info.model_atoms.len()
+                && values
+                    .iter()
+                    .zip(&info.model_atoms)
+                    .all(|(value, name)| matches!(value, CfgVal::ModelValue(raw) if raw == name))
+            {
+                let kind = |atom: &String| match atom.as_bytes() {
+                    [ch, b'_', _, ..] => *ch as char,
+                    _ => '\0',
+                };
+                let first = kind(&info.model_atoms[0]);
+                if info.model_atoms.iter().all(|atom| kind(atom) == first) {
+                    groups.0.insert(info.spock_name.clone(), BTreeMap::from([(first, vec![])]));
+                }
+            }
+        }
         // Ordinary models have no extra work at comparison sites.
-        let mut tags = groups.0.values().flat_map(|m| m.keys());
-        if let Some(first) = tags.next()
-            && tags.all(|t| t == first)
-        {
+        let mut tags = groups.0.values().flat_map(|m| m.keys()).filter(|&&k| k != '\0');
+        if tags.next().is_none_or(|first| tags.all(|t| t == first)) {
             return Self::default();
         }
         groups
@@ -44,6 +67,9 @@ impl ModelTypes {
 fn tag(value: &str, groups: &Tags) -> String {
     let mut code = String::new();
     for (kind, ids) in groups {
+        if ids.is_empty() {
+            return (*kind as u32).to_string();
+        }
         let test = ids.iter().map(|id| format!("{value} == {id}")).collect::<Vec<_>>().join(" || ");
         code.push_str(&format!("if {test} {{ {} }} else ", *kind as u32));
     }
@@ -80,7 +106,12 @@ impl Emitter<'_> {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
-        if self.model_types.0[carrier].len() == 1 && types.iter().all(|name| name == carrier) {
+        let left_tags = &self.model_types.0[carrier];
+        if !types.iter().any(|name| {
+            left_tags.keys().any(|&a| {
+                a != '\0' && self.model_types.0[name].keys().any(|&b| b != '\0' && a != b)
+            })
+        }) {
             return None;
         }
         let left = fresh_local_name("_model_lhs", scope);

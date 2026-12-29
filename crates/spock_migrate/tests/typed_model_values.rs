@@ -43,3 +43,30 @@ fn unsorted_literal_membership_stops_on_the_first_hit() {
     run("Other", "x", r"x \in {Other, First}", false);
     run("Other", "x", r"x \in {First, Other}", true);
 }
+
+#[test]
+fn typed_model_values_from_configured_sets_and_untyped_literal_members() {
+    for predicate in [r"x # Other", r"x \in {Other, y}"] {
+        let source = format!(
+            r"---- MODULE Sets ----
+CONSTANTS Nodes, Names, Other
+VARIABLES x, y
+Init == x \in Nodes /\ y \in Names
+Next == UNCHANGED <<x, y>>
+Inv == {predicate}
+===="
+        );
+        let cfg =
+            "CONSTANTS Nodes = {A_1} Names = {k} Other = B_1\nINIT Init\nNEXT Next\nINVARIANT Inv";
+        let m = migrate_str(&source, Some(cfg), &MigrateOptions::default()).unwrap();
+        assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+        let program = spock_types::load("sets.spock", &m.code, None).unwrap();
+        let result = check(&program, &Options::exact());
+        assert!(
+            matches!(result.outcome, Outcome::Error { .. }),
+            "{:?}\n{}",
+            result.outcome,
+            m.code
+        );
+    }
+}
