@@ -1376,6 +1376,12 @@ pub(crate) fn infer_with_strings(
     // (e.g. `EXCEPT !.op = "Free"` in MCInnerSequential, `[type |-> "genesis", ...]` in NanoBlockchain)
     // is registered as a variant of that enum!
     expand_enum_variants_from_struct_uses(module, &mut env);
+    // String enums are a storage optimization for TLA+ String sets. Declare
+    // their variants in original TLA+ string order so Set iteration and
+    // CHOOSE order match plain String values.
+    for ed in env.enums.values_mut() {
+        ed.variants.sort_by(|a, b| a.0.cmp(&b.0));
+    }
     restore_widened_sets(&mut env);
 
     // 10c. Detect structurally-polymorphic non-recursive pure operators called with distinct
