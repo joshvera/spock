@@ -1162,6 +1162,12 @@ pub(crate) struct Values<'e> {
 }
 
 impl Eval {
+    /// Resolve the workers' parameter slots in the same order as the bit columns.
+    /// An unused predicate, including undemanded fairness, need never be evaluated.
+    pub fn params<'c>(&self, compiled: &'c Compiled) -> Vec<Option<&'c Param>> {
+        self.states.iter().chain(&self.steps).map(|p| compiled.params.get(&p.f)).collect()
+    }
+
     pub fn new(plan: &Plan, graph: Arc<Graph>) -> Eval {
         Self::build(plan, graph, |_, _, _| None)
     }
@@ -1333,7 +1339,7 @@ impl Job {
         &self,
         i: usize,
         eval: &Eval,
-        params: &HashMap<FnId, Param>,
+        params: &[Option<&Param>],
         vm: &mut Vm<'_, 's>,
         heap: &mut Heap<'s>,
         words: &dyn Fn(u32) -> &'s [Word],
@@ -1372,7 +1378,7 @@ impl Job {
 /// A worker evaluating predicates. An error comes with what it is for.
 struct Run<'r, 'c, 's> {
     eval: &'r Eval,
-    params: &'r HashMap<FnId, Param>,
+    params: &'r [Option<&'r Param>],
     vm: &'r mut Vm<'c, 's>,
     heap: &'r mut Heap<'s>,
     words: &'r dyn Fn(u32) -> &'s [Word],
@@ -1380,8 +1386,8 @@ struct Run<'r, 'c, 's> {
 }
 
 impl Run<'_, '_, '_> {
-    fn value(&mut self, p: &Pred, cur: u32, next: Option<u32>) -> Result<bool, Error> {
-        let param = self.params.get(&p.f).expect("every liveness function is compiled");
+    fn value(&mut self, k: usize, p: &Pred, cur: u32, next: Option<u32>) -> Result<bool, Error> {
+        let param = self.params[k].expect("every liveness function is compiled");
         let (cur, next) = ((self.words)(cur), next.map(|t| (self.words)(t)));
         let value = self.vm.value_with(self.heap, param, &p.args, cur, next)?;
         Ok(self.heap.as_bool(value))
@@ -1390,8 +1396,9 @@ impl Run<'_, '_, '_> {
     fn states(&mut self, s: u32, preds: &[u32]) -> Result<(), (usize, Error)> {
         for &k in preds {
             let eval = self.eval;
-            if self.value(&eval.states[k as usize], s, None).map_err(|e| (k as usize, e))? {
-                self.bits.set(eval, k as usize, s as usize);
+            let k = k as usize;
+            if self.value(k, &eval.states[k], s, None).map_err(|e| (k, e))? {
+                self.bits.set(eval, k, s as usize);
             }
         }
         Ok(())
@@ -1402,7 +1409,7 @@ impl Run<'_, '_, '_> {
         let t = eval.graph.succ[e as usize];
         for &k in preds {
             let what = eval.states.len() + k as usize;
-            if self.value(&eval.steps[k as usize], s, Some(t)).map_err(|e| (what, e))? {
+            if self.value(what, &eval.steps[k as usize], s, Some(t)).map_err(|e| (what, e))? {
                 self.bits.set(eval, what, e as usize);
             }
         }
@@ -1997,7 +2004,7 @@ impl<'v> Product<'v> {
         candidates
     }
 
-    /// Whether `component`, sorted, has a cycle, and a node in every acceptance set. A
+    /// Whether `component` has a cycle and a node in every acceptance set. A
     /// component of two or more nodes has a cycle; one node has one if it steps to itself.
     fn accepting(&self, component: &[u32]) -> bool {
         let cycle = match component {
@@ -2101,9 +2108,11 @@ impl<'v> Product<'v> {
                                 break;
                             }
                         }
-                        component.sort_unstable();
-                        if self.accepting(&component) && emit(self, component) {
-                            return true;
+                        if self.accepting(&component) {
+                            component.sort_unstable();
+                            if emit(self, component) {
+                                return true;
+                            }
                         }
                     }
                 }
