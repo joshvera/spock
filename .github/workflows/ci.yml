@@ -67,6 +67,10 @@ jobs:
         run: |
           python3 -m unittest discover -s redteam/stla
           python3 -m unittest discover -s redteam/stla/industry
+          for suite in files cases; do
+            python3 redteam/stla/run.py --regressions --suite "$suite" --spock target/release/spock \
+              --output "$RUNNER_TEMP/stla-$suite" --seconds 30
+          done
           python3 redteam/stla/industry/smoke.py --spock target/release/spock
       - name: Check temporal verdicts and traces against independent finite models
         run: |

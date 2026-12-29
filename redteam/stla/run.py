@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 from compare import summarize
-from upstream import source
+from upstream import SHA256, source
 
 
 def discover(root):
@@ -123,6 +123,10 @@ def probe(job):
                 options.seconds,
                 True,
             )
+        if "reference" in case:
+            row["stla"], log = case["reference"]
+            (folder / "stla.log").write_bytes(log)
+            return row
         row["stla"] = run(
             [
                 options.stla,
@@ -156,7 +160,13 @@ def main():
         type=lambda s: Path(s).resolve(),
         help="Use a local sTLA+ Git checkout instead of the bundled fixtures",
     )
-    for key in ["spock", "stla", "output"]:
+    reference = parser.add_mutually_exclusive_group(required=True)
+    reference.add_argument("--stla", type=lambda s: Path(s).resolve())
+    reference.add_argument(
+        "--regressions", action="store_true",
+        help="Check previously matched models against the bundled reference logs",
+    )
+    for key in ["spock", "output"]:
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
     parser.add_argument(
         "--migrator",
@@ -171,6 +181,9 @@ def main():
         parser.error("jobs and seconds must be positive")
     if not shutil.which("prlimit"):
         parser.error("Linux prlimit is required")
+    if options.regressions and options.upstream:
+        parser.error("the offline oracles require the bundled fixtures")
+    options.snapshot_sha256 = SHA256 if options.upstream is None else None
     with source(options.upstream) as (root, revision):
         options.upstream = root
         run_suite(options, revision)
@@ -190,6 +203,10 @@ def run_suite(options, revision):
         items = materialize(options.upstream, options.output / "fixtures")
     if not items or len(items) != len({item["id"] for item in items}):
         raise ValueError("empty or ambiguous case selection")
+    if options.regressions:
+        from regressions import select, verify
+
+        items, expected, stla = select(options.suite, items)
     ids = [item["id"] for item in items]
     manifest = {
         "ids": ids,
@@ -197,12 +214,14 @@ def run_suite(options, revision):
         "jobs": options.jobs,
         "suite": options.suite,
         "upstream_revision": revision,
+        "snapshot_sha256": options.snapshot_sha256,
     }
-    for label, path in [
-        ("spock", options.spock),
-        ("migrator", options.migrator or options.spock),
-        ("stla", options.stla),
-    ]:
+    binaries = {"spock": options.spock, "migrator": options.migrator or options.spock}
+    if options.regressions:
+        manifest.update(stla=stla, regressions=True)
+    else:
+        binaries["stla"] = options.stla
+    for label, path in binaries.items():
         with path.open("rb") as binary:
             manifest[label] = hashlib.file_digest(binary, "sha256").hexdigest()
     (options.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -218,6 +237,8 @@ def run_suite(options, revision):
             print(json.dumps(f.result()), file=log, flush=True)
 
     print(summarize(options.output))
+    if options.regressions:
+        verify(options.output, expected)
 
 
 if __name__ == "__main__":
