@@ -5503,7 +5503,26 @@ impl<'a> Emitter<'a> {
         let mut primed_choices: Vec<(String, Expr)> = Vec::new();
         let mut unchanged: HashSet<String> = HashSet::new();
 
+        // TLC switches from constructing successors to checking a predicate
+        // once every state variable has a value. Record that boundary in
+        // source order, before scheduling assignments or hoisting UNCHANGED.
+        // Repeated bindings of the same field do not complete the successor.
+        let mut predicate_from = None;
         for c in flat {
+            if predicate_from.is_none()
+                && unchanged.len()
+                    + primed_assigns.len()
+                    + primed_choices.len()
+                    + scope.primed_locals.len()
+                    >= self.var_set.len()
+                && self.module.variables.iter().all(|v| {
+                    unchanged.contains(v)
+                        || scope.primed_locals.contains_key(v)
+                        || primed_assigns.iter().chain(&primed_choices).any(|(name, _)| name == v)
+                })
+            {
+                predicate_from = Some(guards.len());
+            }
             let c = if let Some((guard, frame)) = self.forall_frame(&c, scope) {
                 guards.push(guard);
                 frame
@@ -5621,7 +5640,8 @@ impl<'a> Emitter<'a> {
             }
             let mut prefs = HashSet::new();
             primed_refs(g, &mut prefs);
-            if post_guards.is_empty() && prefs.is_subset(&ready) {
+            let predicate = predicate_from.is_some_and(|start| index >= start);
+            if !predicate && post_guards.is_empty() && prefs.is_subset(&ready) {
                 if bound == 0 {
                     stmts.push(self.emit_action_guard(g, &local_scope));
                 } else {
@@ -5629,7 +5649,12 @@ impl<'a> Emitter<'a> {
                 }
             } else {
                 needed_as_let.extend(prefs);
-                post_guards.push(g);
+                if predicate && predicate_from == Some(index) {
+                    // A trailing false predicate must not suppress an error in
+                    // an earlier assignment, even when it reads no primed fields.
+                    needed_as_let.extend(primed_assigns.iter().map(|(v, _)| v.clone()));
+                }
+                post_guards.push((g, predicate));
             }
         }
         needed_as_let.extend(primed_assigns.iter().take(bound).map(|(v, _)| v.clone()));
@@ -5794,8 +5819,13 @@ impl<'a> Emitter<'a> {
                 stmts.push(format!("require {next_local} in {dom_s};"));
             }
         }
-        for g in post_guards {
-            stmts.push(self.emit_action_guard(g, &local_scope));
+        for (g, predicate) in post_guards {
+            if predicate {
+                let value = self.emit_expr(g, &local_scope, Some(&Ty::Bool));
+                stmts.push(format!("require {value};"));
+            } else {
+                stmts.push(self.emit_action_guard(g, &local_scope));
+            }
         }
 
         for (f, val) in extra_field_updates {
