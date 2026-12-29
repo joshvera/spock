@@ -11367,14 +11367,17 @@ impl<'a> Emitter<'a> {
                 if items.is_empty() {
                     return Some(Ty::Seq(Box::new(Ty::Int)));
                 }
+                // Unknown components (including context-dependent string
+                // literals) must not become Int: that can make membership
+                // appear statically disjoint from a valid tuple of states.
                 if items.len() == 1 {
-                    let et = self.guess_expr_ty(&items[0], scope).unwrap_or(Ty::Int);
+                    let et = self.guess_expr_ty(&items[0], scope)?;
                     return Some(Ty::Seq(Box::new(et)));
                 }
-                let ts: Vec<Ty> = items
+                let ts = items
                     .iter()
-                    .map(|it| self.guess_expr_ty(it, scope).unwrap_or(Ty::Int))
-                    .collect();
+                    .map(|it| self.guess_expr_ty(it, scope))
+                    .collect::<Option<_>>()?;
                 Some(Ty::Tuple(ts))
             }
             ExprKind::Infix(InfixOp::Range, _, _) => Some(Ty::Set(Box::new(Ty::Int))),
