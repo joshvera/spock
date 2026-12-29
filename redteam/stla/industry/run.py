@@ -10,6 +10,7 @@ import statistics
 import tempfile
 
 from compare import classify
+from witness_constants import constant_extension
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
 from replay import confirmed, projection, replay
@@ -48,6 +49,7 @@ def run_one(case, root, opts, folder, reverse):
             migration=logs["migrate"], code=code,
             config=(root / case["project"] / case["config"]).read_text(errors="replace"),
             source=(root / case["project"] / case["module"]).read_text(errors="replace"),
+            extension=constant_extension(case, root),
         )
         result.update(classify(
             result["reference"], logs["reference"], result["check"], logs["check"], **model,

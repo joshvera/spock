@@ -94,7 +94,7 @@ def _project(name, value, ty, labels):
     return "(" + " /\\ ".join([domain, *checks]) + ")"
 
 
-def projection(result, check, reference, *, code="", migration="", config="", source=""):
+def projection(result, check, reference, *, code="", migration="", config="", source="", extension=""):
     if (result.get("status") != "same-failure-class-review"
             or result.get("kind") != "invariant" or not result.get("target_match")
             or result.get("witness_review") not in ("state-value", "length")):

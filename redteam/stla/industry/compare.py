@@ -111,12 +111,12 @@ def _field_name(name):
     return FIELD_KEYWORDS.get(key, key)
 
 
-def _configured(target, config: str, code: str, source: str, labels, kind) -> bool:
+def _configured(target, config: str, code: str, source: str, labels, kind, extension) -> bool:
     """Exclude projections, overrides, symmetry and ambiguous target names."""
     cfg = configuration_text(config)
     if not cfg.strip() or re.search(r"\b(?:SYMMETRY|VIEW|ALIAS)\b", cfg):
         return False
-    if "<-" in cfg and not literal_overrides(cfg, source, code, labels):
+    if "<-" in cfg and not literal_overrides(cfg, source, code, labels, extension):
         return False
     if re.search(r"\bsymmetry\b", code):
         return False
@@ -218,7 +218,7 @@ def _same_loop(report, closing):
     }
 
 
-def _witness(result, report, reference, migration, code, config, source) -> str | None:
+def _witness(result, report, reference, migration, code, config, source, extension) -> str | None:
     """Return a reason for manual review, or None for an identical trace or lasso."""
     trace = report["trace"]
     result["trace_length"] = len(trace)
@@ -250,7 +250,7 @@ def _witness(result, report, reference, migration, code, config, source) -> str 
         labels = enum_labels(migration, code, _unique)
     except (ValueError, RecursionError):
         return "diagnostics"
-    if not _configured(target, config, code, source, labels, kind):
+    if not _configured(target, config, code, source, labels, kind, extension):
         return "configuration"
     if (
         report.get("passed") is not False
@@ -309,14 +309,16 @@ def classify(
     code: str = "",
     config: str = "",
     source: str = "",
+    extension: str = "",
 ) -> dict:
     """Return a verdict and graph counts for one model named probe.
 
     Call after successful import. Pass the importer log and generated source to
     quarantine diagnostics and placeholders. Both streams must be from the same
     configuration. Supply the original TLC config for finite trace checks.
-    Provide the original module for literal constant overrides. Only complete
-    matching searches can enter timings.
+    Provide the original module for literal constant overrides and
+    constant_extension(case, root) for any pinned direct dependency.
+    Only complete matching searches can enter timings.
     """
     reference = reference.replace("\r\n", "\n")
     result = _summary(reference)
@@ -368,7 +370,7 @@ def classify(
             return verdict("different-failure")
         if not isinstance(report.get("trace"), list) or not report["trace"]:
             return verdict("missing-witness")
-        reason = _witness(result, report, reference, migration, code, config, source)
+        reason = _witness(result, report, reference, migration, code, config, source, extension)
         if reason is None:
             return verdict("witness-match")
         result["witness_review"] = reason

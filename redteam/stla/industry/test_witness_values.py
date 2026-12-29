@@ -439,3 +439,70 @@ const NONE: Atom;
             ("-> NONE", "-> a"), ("none_atom}", "none_atom, none_atom}"),
         ):
             self.check(code=self.code.replace(old, new))
+
+
+class ExtendedLiteralTests(unittest.TestCase):
+    wrapper = """---- MODULE Case ----
+EXTENDS Parent
+Kinds == <<"get", "put">>
+====
+"""
+    parent = """---- MODULE Parent ----
+EXTENDS Integers, TLC
+CONSTANTS Workers, Commands
+Owners == <<1, 1>>
+Other == <<2, 1>>
+====
+"""
+    cfg = CONFIG + "CONSTANTS\n  Commands <- Kinds\n  Workers <- Owners\n"
+    code = ("const WORKERS: (Int, Int);\nconst COMMANDS: (String, String);\n"
+            + SOURCE.replace("probe { ", 'probe {\n    const WORKERS = (1, 1);\n'
+                                         '    const COMMANDS = ("get", "put");\n    ').replace("; }", ";\n}"))
+
+    def check(self, *, extension=None, cfg=None, code=None, source=None, valid=False):
+        row = classify(12, TRACE, 12, failure(), config=cfg or self.cfg, code=code or self.code,
+                       source=source or self.wrapper, extension=self.parent if extension is None else extension)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_only_single_public_direct_literal_can_supply_an_override(self):
+        self.check(valid=True)
+        self.check(extension="")
+        self.check(cfg=self.cfg + "  Owners <- Other\n")
+        self.check(code=self.code.replace("(1, 1)", "(1, 2)"))
+        for old, new in (
+            ("MODULE Parent", "MODULE Other"), ("Integers", "CustomModule"),
+            ("Workers", "OtherConstant"), ("Owners ==", "LOCAL\nOwners =="),
+            ("Owners ==", "LOCAL Owners =="), ("Owners ==", "(*\nOwners =="),
+            ("Owners ==", "INSTANCE Other\nOwners =="), ("Owners ==", "Test == LET\nOwners =="),
+            ("Owners ==", "Owners(a) == a\nOwners =="), ("1, 1", "1, 2"),
+            ("Other ==", "\\cup <<>>\nOther =="), ("Other ==", "Owners =="),
+            ("Owners ==", "RECURSIVE Owners(_)\nOwners =="),
+        ):
+            self.check(extension=self.parent.replace(old, new))
+        for extra in ("EXTENDS Other", "INSTANCE Parent", "Owners == <<1, 1>>", "LOCAL Owners == <<1, 1>>"):
+            self.check(source=self.wrapper.replace("====", extra + "\n===="))
+        self.check(source=self.wrapper.replace("EXTENDS Parent", "EXTENDS Parent, Other"))
+
+    def test_dependency_source_is_restricted_to_the_pinned_group(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        if __package__:
+            from .witness_constants import constant_extension
+        else:
+            from witness_constants import constant_extension
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "project").mkdir()
+            case = dict(project="project", module="Case.tla", config="Case.cfg", files={})
+            for file, text in [("Case.tla", self.wrapper), ("Case.cfg", self.cfg), ("Parent.tla", self.parent)]:
+                (root / "project" / file).write_text(text)
+                case["files"][file] = sha256(text.encode()).hexdigest()
+            self.assertEqual(constant_extension(case, root), self.parent)
+            for extra in ("nested/Parent.tla", "TLC.tla"):
+                self.assertFalse(constant_extension(case | {"files": case["files"] | {extra: "x"}}, root))
+            (root / "project" / "Parent.tla").write_text("different")
+            with self.assertRaises(ValueError):
+                constant_extension(case, root)
+            del case["files"]["Parent.tla"]
+            self.assertFalse(constant_extension(case, root))

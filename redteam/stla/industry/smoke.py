@@ -8,6 +8,7 @@ import tempfile
 from zipfile import ZipFile
 
 from compare import classify
+from witness_constants import constant_extension
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
 from replay import confirmed
@@ -47,6 +48,7 @@ def main():
                 model = dict(
                     migration=output, code=code, config=config,
                     source=(root / case["project"] / case["module"]).read_text(errors="replace"),
+                    extension=constant_extension(case, root),
                 )
                 result = classify(
                     oracle["reference"], oracles.read(k + ".log").decode(), rc, log, **model,

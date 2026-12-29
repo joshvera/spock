@@ -1,5 +1,7 @@
 """Check a narrow class of constant overrides against the original module."""
+from hashlib import sha256
 import json
+from pathlib import Path
 import re
 
 
@@ -184,7 +186,78 @@ def named_literal(source, name):
     return _literal(src, name)
 
 
-def literal_overrides(cfg, source, code, labels):
+_BUILTINS = {"Naturals", "Integers", "Sequences", "FiniteSets", "TLC"}
+
+
+def _wrapper_parent(body):
+    # Only a single EXTENDS followed by simple literal tuple definitions.
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if len(lines) < 2 or not re.fullmatch(r"={4,}", lines[-1]):
+        return None
+    parent = re.fullmatch(r"EXTENDS\s+([A-Za-z]\w*)", lines[0])
+    if not parent or parent[1] in _BUILTINS:
+        return None
+    seen = set()
+    for line in lines[1:-1]:
+        binding = re.fullmatch(r'([A-Za-z]\w*)\s*==\s*<<([a-zA-Z0-9_", ]+)>>', line)
+        if not binding or binding[1] in seen:
+            return None
+        seen.add(binding[1])
+    return parent[1]
+
+
+def constant_extension(case, root):
+    """Read only a direct, unambiguous dependency from the pinned file group."""
+    def read(name):
+        if name not in case["files"]:
+            return ""
+        relative = Path(case["project"]) / name
+        if relative.is_absolute() or ".." in relative.parts:
+            return ""
+        content = (root / relative).read_bytes()
+        if sha256(content).hexdigest() != case["files"][name]:
+            raise ValueError(f"source mismatch for {relative}")
+        return content.decode(errors="replace")
+
+    if "<-" not in read(case["config"]):
+        return ""
+    parent = _wrapper_parent(_module_body(read(case["module"])) or "")
+    if not parent:
+        return ""
+    files = [f for f in case["files"] if f.endswith(".tla")]
+    if any(Path(f).stem in _BUILTINS for f in files):
+        return ""
+    matching = [f for f in files if Path(f).name == parent + ".tla"]
+    return read(matching[0]) if len(matching) == 1 else ""
+
+
+def _inherited_tuple(wrapper, extension, name, target):
+    parent = _wrapper_parent(wrapper)
+    body = _module_body(extension)
+    if not parent or not body or re.search(rf"\b(?:{target}|{name})\b", wrapper):
+        return None
+    clean = _module_without_comments(extension)
+    if not re.search(rf"^-{{4,}}\s*MODULE\s+{parent}\s*-{{4,}}", clean, re.MULTILINE):
+        return None
+    lines = body.strip().splitlines()
+    imports = re.fullmatch(r"EXTENDS[ \t]+([A-Za-z0-9_, \t]+)", lines[0])
+    if not imports or not {x.strip() for x in imports[1].split(",")} <= _BUILTINS:
+        return None
+    # Require the next declaration to be CONSTANTS. This excludes multiline
+    # imports. Only a unique public, top-level operator can supply the value.
+    rest = "\n".join(lines[1:]).lstrip()
+    constants = re.match(r"CONSTANTS?\s+(\w+(?:\s*,\s*\w+)*)", rest)
+    if not constants or name not in re.split(r"\s*,\s*", constants[1]):
+        return None
+    if re.search(r"\b(?:EXTENDS|INSTANCE|LOCAL|LET|THEOREM|ASSUMPTION)\b", rest):
+        return None
+    if len(re.findall(rf"\b{target}\b", rest)) != 1 or re.search(rf"^\s*{name}\s*==", rest, re.MULTILINE):
+        return None
+    value = _literal(body, target)
+    return value if value and value.startswith("<<") and value.endswith(">>") else None
+
+
+def literal_overrides(cfg, source, code, labels, extension=""):
     """Refuse operator overrides, module-qualified aliases and computed values."""
     src = _module_body(source)
     models = re.findall(r"^model probe \{\n(.*?)^\}", code, re.MULTILINE | re.DOTALL)
@@ -210,6 +283,11 @@ def literal_overrides(cfg, source, code, labels):
         if re.search(rf"^\s*{name}\s*==", src, re.MULTILINE):
             return False
         literal = _literal(src, target)
+        if extension:
+            if literal is None:
+                literal = _inherited_tuple(src, extension, name, target)
+            elif re.search(rf"\b{target}\b", _module_body(extension) or ""):
+                return False
         if literal is None or not _matches(name, literal, code, models[0], labels):
             return False
     return True
