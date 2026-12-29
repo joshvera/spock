@@ -704,6 +704,8 @@ pub fn symbolic_report_assessed(
         seconds: f64,
         unchecked: Vec<String>,
         trace: Vec<Step<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trace_decode_error: Option<&'a str>,
         #[serde(flatten, skip_serializing_if = "Option::is_none")]
         assessment: Option<&'a Assessment>,
     }
@@ -742,6 +744,7 @@ pub fn symbolic_report_assessed(
         seconds: report.elapsed.as_secs_f64(),
         unchecked: crate::symbolic_unchecked(program, report),
         trace,
+        trace_decode_error: report.trace_decode_error.as_deref(),
         assessment,
     })
 }
@@ -785,6 +788,8 @@ struct JsonFailure<'a> {
     pre: Option<OwnedStep<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     post: Option<OwnedStep<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode_error: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reachability: Option<JsonReachability<'a>>,
 }
@@ -928,6 +933,7 @@ pub fn prove_report_assessed(
                             .post
                             .as_ref()
                             .map(|s| OwnedStep { program, state: decoded_state(s) }),
+                        decode_error: f.cti.decode_error.as_deref(),
                         reachability,
                     }
                 })

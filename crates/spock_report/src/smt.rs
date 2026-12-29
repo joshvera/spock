@@ -137,10 +137,17 @@ fn write_failure(out: &mut String, sources: &Sources, f: &Failure) {
         }
         (None, Some(post)) => {
             let one = [as_state(post)];
-            *out += "counterexample initial state:\n";
+            *out += if f.cti.decode_error.is_some() {
+                "counterexample post-state:\n"
+            } else {
+                "counterexample initial state:\n"
+            };
             *out += &show::trace_in_color(program, &one, sources.color);
         }
         (None, None) => {}
+    }
+    if let Some(err) = &f.cti.decode_error {
+        let _ = writeln!(out, "  (counterexample could not be decoded completely: {err})");
     }
     if let Some(smt) = &f.smt {
         let _ = writeln!(out, "--- smt-lib2 ---\n{smt}");
@@ -262,14 +269,27 @@ pub fn symbolic(sources: &Sources, report: &SymbolicReport) -> String {
     let model = &program.model.name;
     let behavior = |what: &str, trace: &[DecodedState]| {
         if trace.is_empty() {
-            return "  (counterexample trace could not be decoded completely)\n".to_owned();
+            return match &report.trace_decode_error {
+                Some(err) => format!("  (counterexample trace could not be decoded: {err})\n"),
+                None => "  (counterexample trace could not be decoded completely)\n".to_owned(),
+            };
         }
         let converted: Vec<State> = trace.iter().map(as_state).collect();
-        format!(
+        let what = if report.trace_decode_error.is_some() {
+            "decoded prefix of the counterexample"
+        } else {
+            what
+        };
+        let mut rendered = format!(
             "{what}, {}:\n{}",
             states(converted.len()),
             show::trace_in_color(program, &converted, sources.color)
-        )
+        );
+        if let Some(err) = &report.trace_decode_error {
+            let _ =
+                writeln!(rendered, "  (counterexample trace truncated: could not decode {err})");
+        }
+        rendered
     };
     let mut out = match &report.outcome {
         SymbolicOutcome::Ok => String::new(),
@@ -283,7 +303,7 @@ pub fn symbolic(sources: &Sources, report: &SymbolicReport) -> String {
         SymbolicOutcome::ContractViolated { name, post, span, trace } => {
             let clause = if *post { "ensures" } else { "requires" };
             let mut out = sources.error(format!("{clause} clause failed in {name}"), *span);
-            if !trace.is_empty() {
+            if !trace.is_empty() || report.trace_decode_error.is_some() {
                 out += &behavior("a behavior reaching the failing call", trace);
             }
             out
@@ -297,7 +317,7 @@ pub fn symbolic(sources: &Sources, report: &SymbolicReport) -> String {
         }
         SymbolicOutcome::Error { message, span, trace } => {
             let mut out = sources.error(message.clone(), *span);
-            if !trace.is_empty() {
+            if !trace.is_empty() || report.trace_decode_error.is_some() {
                 out += &behavior("a shortest behavior to a state where this error occurs", trace);
             }
             out
@@ -375,7 +395,7 @@ mod tests {
                     action: None,
                     target: "State::inv".into(),
                     target_span: None,
-                    cti: Cti { pre: None, post: None },
+                    cti: Cti { pre: None, post: None, decode_error: None },
                     smt: None,
                 }],
             },
@@ -405,6 +425,7 @@ mod tests {
             depth_checked: 3,
             elapsed: Duration::from_millis(20),
             outcome: SymbolicOutcome::Unknown { depth: 3, reason: "timeout".into() },
+            trace_decode_error: None,
             smt: None,
         };
         let rendered = symbolic(&sources, &report);
@@ -432,10 +453,95 @@ mod tests {
                 name: "State::big".into(),
                 trace: Vec::new(),
             },
+            trace_decode_error: None,
             smt: None,
         };
         let rendered = symbolic(&sources, &report);
         assert!(rendered.contains("counterexample trace could not be decoded"), "{rendered}");
         assert!(!rendered.contains("0 states"), "{rendered}");
+    }
+
+    #[test]
+    fn partial_witnesses_keep_the_decoded_side_and_explain_the_omission() {
+        let base = r#"
+const LAST: Rational = Rational::new(1,4611686018427387904);
+struct State { q: Rational }
+impl State {
+    action init() -> State { State { q: LAST } }
+    action next(self) -> State { State { q: self.q / Rational::from_int(2) } }
+    fn fits(self) -> Bool { self.q == LAST }
+}
+model m { init = State::init; next = State::next; invariants = [State::fits]; deadlock = false; }
+"#;
+        let large = "LAST / Rational::from_int(2)";
+        let missing_pre = base
+            .replace("q: LAST", &format!("q: {large}"))
+            .replace("self.q == LAST", &format!("self.q == {large}"))
+            .replace("q: self.q / Rational::from_int(2)", "q: LAST");
+        for (source, prefix, side, missing) in
+            [(base, 1, "pre", "post"), (&missing_pre, 0, "post", "pre")]
+        {
+            let program = spock_types::load("witness.spock", source, None).unwrap();
+            let sources = Sources {
+                spec: "witness.spock",
+                source,
+                program: &program,
+                files: &crate::Disk,
+                color: false,
+            };
+            let sym = spock_smt::check_symbolic_with_cache(
+                &program,
+                &spock_smt::SymbolicOptions {
+                    depth: 1,
+                    solver: spock_smt::Solver::Native,
+                    ..Default::default()
+                },
+                true,
+                None,
+            );
+            let sym_text = symbolic(&sources, &sym);
+            let sym_json: serde_json::Value = serde_json::from_str(&crate::json::symbolic_report(
+                "witness.spock",
+                &program,
+                &sym,
+                None,
+            ))
+            .unwrap();
+            assert_eq!(sym_json["outcome"]["kind"], "invariant", "{sym_text}");
+            assert_eq!(sym_json["trace"].as_array().unwrap().len(), prefix);
+            let reason = sym_json["trace_decode_error"].as_str().unwrap();
+            assert!(reason.contains(&format!("state {prefix}: field `q`")), "{reason}");
+            assert!(reason.contains("1/9223372036854775808"), "{reason}");
+            assert!(sym_text.contains(reason), "{sym_text}");
+            assert!(!sym_text.contains("a shortest behavior"), "{sym_text}");
+            assert_eq!(sym_text.contains("decoded prefix"), prefix > 0);
+
+            let prov = spock_smt::prove(
+                &program,
+                &spock_smt::ProveOptions {
+                    solver: spock_smt::Solver::Native,
+                    no_cache: true,
+                    workers: 1,
+                    ..Default::default()
+                },
+            );
+            let prov_text = prove(&sources, &prov);
+            let prov_json: serde_json::Value = serde_json::from_str(&crate::json::prove_report(
+                "witness.spock",
+                &program,
+                &prov,
+                &[],
+                None,
+            ))
+            .unwrap();
+            let f = &prov_json["failures"][0];
+            assert!(f.get(side).is_some() && f.get(missing).is_none(), "{prov_text}");
+            let reason = f["decode_error"].as_str().unwrap();
+            assert!(reason.contains(&format!("{missing}-state: field `q`")), "{reason}");
+            assert!(reason.contains("1/9223372036854775808"), "{reason}");
+            assert!(prov_text.contains(reason), "{prov_text}");
+            assert!(!prov_text.contains("initial state"), "{prov_text}");
+            assert!(prov_text.contains(&format!("{side}-state")), "{prov_text}");
+        }
     }
 }
