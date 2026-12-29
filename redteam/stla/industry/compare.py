@@ -3,6 +3,11 @@
 import json
 import re
 
+if __package__:
+    from .witness_values import Schema, same_value
+else:
+    from witness_values import Schema, same_value
+
 EXIT = {"ok": 0, "deadlock": 11, "invariant": 12, "property": 13, "step_property": 13}
 SUCCESS = "Model checking completed. No error has been found."
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
@@ -65,41 +70,6 @@ def _snake(name: str) -> str:
     return re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
 
 
-def _literal(value, ty: str) -> str | None:
-    """Exact TLC rendering for scalar values with unambiguous types."""
-    if ty == "Bool" and type(value) is bool:
-        return "TRUE" if value else "FALSE"
-    if ty == "String" and type(value) is str and re.fullmatch(r'[^"\\\x00-\x1f]*', value):
-        return '"' + value + '"'
-    if type(value) is int and (
-        ty == "Int"
-        or (ty == "Nat" and value >= 0)
-        or re.fullmatch(r"[-+\w ]+\.\.=?[-+\w ]+", ty)
-    ):
-        return str(value)
-    return None
-
-
-def _same_value(text: str, value, ty: str) -> bool:
-    if type(value) is not list:
-        return text == _literal(value, ty)
-    collection = re.fullmatch(r"(Set|Seq)<(Int|Bool|String|Nat)>", ty)
-    if collection is None:
-        return False
-    items = [_literal(v, collection[2]) for v in value]
-    if None in items:
-        return False
-    if collection[1] == "Seq":
-        return text == "<<" + ", ".join(items) + ">>"
-    if not (text.startswith("{") and text.endswith("}")):
-        return False
-    # Never split through a string element, or silently collapse duplicates.
-    if any("," in item for item in items):
-        return False
-    members = text[1:-1].split(", ") if text != "{}" else []
-    return len(set(items)) == len(items) and sorted(members) == sorted(items)
-
-
 def _configured(target, config: str, code: str) -> bool:
     """Exclude projections, overrides, symmetry and ambiguous target names."""
     cfg = re.sub(r"\\\*.*", "", config)
@@ -132,51 +102,11 @@ def _configured(target, config: str, code: str) -> bool:
     return entries.count("State::" + name) == 1
 
 
-def _fields(code, ty):
-    declarations = re.findall(rf"^struct {re.escape(ty)}\s*\{{([^{{}}]*)\}}", code, re.MULTILINE)
-    if len(declarations) != 1:
-        return None
-    fields = {}
-    for declaration in declarations[0].strip().removesuffix(",").split(","):
-        name, _, ty = declaration.strip().partition(":")
-        if not name or not ty or name in fields:
-            return None
-        fields[name] = ty.strip()
-    return fields
-
-
-def _same_record(text, value, fields, names):
-    """Consume one complete TLC record, including all field names and scalar types."""
-    if not fields or value.keys() != fields.keys() or not text.startswith("["):
-        return False
-    rest = text[1:].lstrip()
-    seen = set()
-    for i in range(len(fields)):
-        label = re.match(r"([A-Za-z_]\w*) \|-> ", rest)
-        if not label:
-            return False
-        field = _snake(label[1])
-        if field not in fields or field in seen or names.setdefault(field, label[1]) != label[1]:
-            return False
-        seen.add(field)
-        # Consume the entire typed literal before looking for separators.
-        literal = _literal(value[field], fields[field])
-        rest = rest[label.end():]
-        if literal is None or not rest.startswith(literal):
-            return False
-        rest = rest[len(literal):].lstrip()
-        if i + 1 < len(fields):
-            if not rest.startswith(","):
-                return False
-            rest = rest[1:].lstrip()
-    return rest == "]"
-
-
 def _compare_states(body, headers, trace, code) -> str | None:
-    fields = _fields(code, "State")
-    if not fields:
+    try:
+        fields = Schema(code).fields("State")
+    except (ValueError, RecursionError):
         return "state-schema"
-    records = {}
     record_names = {}
     raw_names = None
     for i, (ref, frame) in enumerate(zip(headers, trace)):
@@ -205,14 +135,7 @@ def _compare_states(body, headers, trace, code) -> str | None:
                 return "state-schema"
             seen[field] = entry[1]
             value, ty = frame["state"][field], fields[field]
-            if isinstance(value, dict):
-                if not re.fullmatch(r"[A-Za-z_]\w*", ty):
-                    return "state-value"
-                if ty not in records:
-                    records[ty] = _fields(code, ty)
-                if not _same_record(entry[2], value, records[ty], record_names.setdefault(ty, {})):
-                    return "state-value"
-            elif not _same_value(entry[2], value, ty):
+            if not same_value(entry[2], value, ty, record_names, _snake):
                 return "state-value"
         if seen.keys() != fields.keys() or (raw_names is not None and raw_names != seen):
             return "state-schema"
