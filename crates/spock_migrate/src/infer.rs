@@ -634,7 +634,19 @@ impl Solver {
             (Ty::Seq(x), Ty::Tuple(ys)) | (Ty::Tuple(ys), Ty::Seq(x)) => {
                 // Never collapse a heterogeneous tuple like `(N, Int)` into `Seq<N>` when
                 // unified with an empty sequence `<<>>` (`Seq<Var>`): keep `Tuple(ys)`!
-                let is_hetero = ys.len() >= 2 && {
+                // A sequence of sequences may have both fixed-length rows
+                // and empty or variable-length rows. A tuple of T is a valid
+                // row of Seq<T>, even though their Rust variants differ.
+                let nested_rows = if let Ty::Seq(elem) = self.resolve(x) {
+                    ys.iter().all(|row| match self.resolve(row) {
+                        Ty::Seq(t) => t == elem || matches!(*t, Ty::Var(_)),
+                        Ty::Tuple(ts) => ts.iter().all(|t| t == elem.as_ref()),
+                        _ => false,
+                    })
+                } else {
+                    false
+                };
+                let is_hetero = !nested_rows && ys.len() >= 2 && {
                     let r0 = self.resolve(&ys[0]);
                     ys.iter().skip(1).any(|y| {
                         let ry = self.resolve(y);
@@ -4211,6 +4223,9 @@ fn infer_expr(
             for upd in updates {
                 let mut cur = solver.resolve(&bt);
                 for (index, step) in upd.path.iter().enumerate() {
+                    // A record field can itself be a type variable bound
+                    // to a record. Follow that binding on the next path step.
+                    cur = solver.resolve_head(&cur);
                     match step {
                         ExceptStep::Index(args) => {
                             let ats: Vec<_> = args
