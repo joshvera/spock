@@ -86,6 +86,8 @@ pub fn run_native_gpu(
         init_generated,
         max_distinct,
         None,
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        &mut cuda_rt::RetryContext::default(),
     )
 }
 
@@ -95,6 +97,7 @@ fn run_native_gpu_with_memory(
     init_generated: u64,
     max_distinct: Option<u64>,
     max_memory_bytes: Option<u64>,
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))] cuda: &mut cuda_rt::RetryContext,
 ) -> Result<(PackedOutcome, GpuStats), String> {
     #[cfg(target_os = "macos")]
     {
@@ -103,7 +106,7 @@ fn run_native_gpu_with_memory(
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     {
         let _ = max_memory_bytes;
-        cuda_rt::run_cuda_init(prog, init_packed, init_generated, max_distinct)
+        cuda.run(prog, init_packed, init_generated, max_distinct)
     }
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     {
@@ -516,6 +519,8 @@ pub fn check_with_options(
     };
     #[cfg(target_os = "macos")]
     let _compile_budget = metal_rt::CompileBudget::enter();
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    let mut cuda = cuda_rt::RetryContext::default();
     let mut first_iter = true;
     loop {
         let int_bits = int_widths[int_idx];
@@ -588,6 +593,8 @@ pub fn check_with_options(
                     init_generated,
                     options.max_distinct,
                     options.max_memory_bytes,
+                    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+                    &mut cuda,
                 ) {
                     Ok(res) => res,
                     Err(reason) if reason == spock_engine::memory::OUT_OF_MEMORY => {
@@ -667,12 +674,7 @@ pub fn check_with_options(
             Backend::Cuda => {
                 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
                 {
-                    match cuda_rt::run_cuda_init(
-                        &prog,
-                        &init_packed,
-                        init_generated,
-                        options.max_distinct,
-                    ) {
+                    match cuda.run(&prog, &init_packed, init_generated, options.max_distinct) {
                         Ok(res) => res,
                         Err(reason) => {
                             return Ok(GpuCheckResult::Ineligible(Ineligible::new(format!(

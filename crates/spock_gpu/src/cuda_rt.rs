@@ -1225,16 +1225,87 @@ pub fn run_cuda(
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
-    run_cuda_init(prog, &crate::Initial::Rows(init_packed.into()), init_generated, max_distinct)
+    run_cuda_init(
+        &CudaCtx::new()?,
+        prog,
+        &crate::Initial::Rows(init_packed.into()),
+        init_generated,
+        max_distinct,
+    )
 }
 
-pub(crate) fn run_cuda_init(
+// Only the checking thread owns this context. A layout overflow is a
+// successful kernel completion, so widening can reuse the driver context.
+// Modules and device allocations stay local to each run_cuda_init call.
+#[derive(Default)]
+pub(super) struct RetryContext(Option<CudaCtx>);
+
+impl RetryContext {
+    pub(super) fn run(
+        &mut self,
+        prog: &PackedProgram,
+        init_packed: &crate::Initial<'_>,
+        init_generated: u64,
+        max_distinct: Option<u64>,
+    ) -> Result<(PackedOutcome, GpuStats), String> {
+        self.attempt(|ctx| run_cuda_init(ctx, prog, init_packed, init_generated, max_distinct))
+    }
+
+    fn attempt(
+        &mut self,
+        run: impl FnOnce(&CudaCtx) -> Result<(PackedOutcome, GpuStats), String>,
+    ) -> Result<(PackedOutcome, GpuStats), String> {
+        let ctx = match self.0.take() {
+            Some(ctx) => {
+                check_process()?;
+                ctx
+            }
+            None => CudaCtx::new()?,
+        };
+        let result = run(&ctx)?;
+        if matches!(result.0, PackedOutcome::IntOverflow | PackedOutcome::SeqOverflow) {
+            self.0 = Some(ctx);
+        }
+        Ok(result)
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU"]
+fn only_layout_retries_keep_the_cuda_context() {
+    let mut retry = RetryContext::default();
+    let mut original = ptr::null_mut();
+    retry
+        .attempt(|ctx| {
+            original = ctx.ctx;
+            Ok((PackedOutcome::IntOverflow, GpuStats::default()))
+        })
+        .unwrap();
+    retry
+        .attempt(|ctx| {
+            assert_eq!(ctx.ctx, original);
+            ctx.alloc(4)?.upload_pod(&37u32)?;
+            Ok((PackedOutcome::SeqOverflow, GpuStats::default()))
+        })
+        .unwrap();
+    retry
+        .attempt(|ctx| {
+            assert_eq!(ctx.ctx, original);
+            Ok((PackedOutcome::EvalError, GpuStats::default()))
+        })
+        .unwrap();
+    assert!(retry.0.is_none());
+    assert!(retry.attempt(|_| Err("driver failure".to_owned())).is_err());
+    assert!(retry.0.is_none());
+}
+
+fn run_cuda_init(
+    ctx: &CudaCtx,
     prog: &PackedProgram,
     init_packed: &crate::Initial<'_>,
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
-    let ctx = CudaCtx::new()?;
     let t_compile = Instant::now();
     // Cumulative compile-only budget across tiers (never counts BFS wall time: P2-AQ).
     let mut compile_budget = std::time::Duration::from_secs(COMPILE_DEADLINE_SECS);
@@ -1242,11 +1313,11 @@ pub(crate) fn run_cuda_init(
         if max_distinct.is_some() {
             return Err("max_distinct with liveness falls back to CPU".to_owned());
         }
-        return live::run(&ctx, prog, init_packed, init_generated, &mut compile_budget);
+        return live::run(ctx, prog, init_packed, init_generated, &mut compile_budget);
     }
     let init_packed = init_packed.rows()?;
     let src = emit_cuda(prog)?;
-    let (module, clang_ms, ptxas_ms, ptx_len) = compile_and_load(&ctx, &src, &mut compile_budget)?;
+    let (module, clang_ms, ptxas_ms, ptx_len) = compile_and_load(ctx, &src, &mut compile_budget)?;
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
     if std::env::var_os("SPOCK_CUDA_DEBUG").is_some() {
         eprintln!(
@@ -1262,7 +1333,7 @@ pub(crate) fn run_cuda_init(
 
     if prog.layout.total_bits <= 52 {
         if let Some(res) = run_quot32(
-            &ctx,
+            ctx,
             &module,
             prog,
             init_packed,
@@ -1275,10 +1346,10 @@ pub(crate) fn run_cuda_init(
         }
         let t2 = Instant::now();
         let src2 = emit_cuda_inline63(prog)?;
-        let (mod2, _, _, _) = compile_and_load(&ctx, &src2, &mut compile_budget)?;
+        let (mod2, _, _, _) = compile_and_load(ctx, &src2, &mut compile_budget)?;
         let c2 = compile_ms + t2.elapsed().as_secs_f64() * 1000.0;
         if let Some(res) = run_inline63(
-            &ctx,
+            ctx,
             &mod2,
             prog,
             init_packed,
@@ -1291,13 +1362,13 @@ pub(crate) fn run_cuda_init(
         }
         let t3 = Instant::now();
         let src3 = emit_cuda_slab(prog)?;
-        let (mod3, _, _, _) = compile_and_load(&ctx, &src3, &mut compile_budget)?;
+        let (mod3, _, _, _) = compile_and_load(ctx, &src3, &mut compile_budget)?;
         let c3 = c2 + t3.elapsed().as_secs_f64() * 1000.0;
-        return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
+        return run_slab(ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
     }
     if prog.layout.total_bits <= 63 {
         if let Some(res) = run_inline63(
-            &ctx,
+            ctx,
             &module,
             prog,
             init_packed,
@@ -1310,11 +1381,11 @@ pub(crate) fn run_cuda_init(
         }
         let t3 = Instant::now();
         let src3 = emit_cuda_slab(prog)?;
-        let (mod3, _, _, _) = compile_and_load(&ctx, &src3, &mut compile_budget)?;
+        let (mod3, _, _, _) = compile_and_load(ctx, &src3, &mut compile_budget)?;
         let c3 = compile_ms + t3.elapsed().as_secs_f64() * 1000.0;
-        return run_slab(&ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
+        return run_slab(ctx, &mod3, prog, init_packed, init_generated, max_distinct, c3);
     }
-    run_slab(&ctx, &module, prog, init_packed, init_generated, max_distinct, compile_ms)
+    run_slab(ctx, &module, prog, init_packed, init_generated, max_distinct, compile_ms)
 }
 
 #[allow(clippy::too_many_arguments)]
