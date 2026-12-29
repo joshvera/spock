@@ -374,3 +374,68 @@ fn snapshot() -> Snapshot {
             ("| VRec5", "| VRec6"), ("fresh_context(7)", "other(7)"),
         ):
             self.check(code=self.code.replace(old, new))
+
+
+class PooledAtomTests(unittest.TestCase):
+    source = r"""---- MODULE Broker ----
+CONSTANTS Variants, Observations
+Init ==
+    /\ phase = [k \in Keys |-> "none"]
+    /\ reports = [k \in Keys |-> "none"]
+TypeOK ==
+    /\ phase \in [Keys -> Variants \cup {"none"}]
+    /\ reports \in [Keys -> Observations \cup {"none"}]
+====
+"""
+    config = CONFIG + "CONSTANTS\n    Variants = {a, b}\n    Observations = {s, f}\n"
+    code = """type Atom;
+type Keys = 1..=1;
+const VARIANTS: Set<Atom>;
+const OBSERVATIONS: Set<Atom>;
+const NONE: Atom;
+""" + SOURCE.replace("phase: String", "phase: Map<Keys, Atom>, reports: Map<Keys, Atom>").replace(
+        "impl State {", """impl State {
+    action init() -> State {
+        State {
+            phase: {k -> NONE for k: Keys},
+            reports: {k -> NONE for k: Keys},
+        }
+    }"""
+    ).replace("model probe { ", """model probe {
+    type Atom = {s, f, a, b, none_atom};
+    const NONE = none_atom;
+    const VARIANTS = {a, b};
+    const OBSERVATIONS = {s, f};
+    """).replace("; }", ";\n}")
+
+    def check(self, *, first='"none"', second="a", code=None, source=None, config=None, valid=False):
+        ref = TRACE
+        frames = json.loads(failure())["trace"]
+        for frame, literal, value in zip(frames, (first, second, "b"), ("none_atom", "a", "b")):
+            state = frame["state"]
+            ref = ref.replace('phase = "' + state["phase"] + '"',
+                              'phase = <<' + literal + '>>\n/\\ reports = <<"none">>')
+            state.update(phase=[[1, value]], reports=[[1, "none_atom"]])
+        row = classify(12, ref, 12, failure(trace=frames), config=config or self.config,
+                       code=code or self.code, source=self.source if source is None else source)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_quoted_sentinel_cannot_be_confused_with_bare_model_values(self):
+        self.check(valid=True)
+        self.check(first="none_atom")
+        self.check(first="none")
+        self.check(first='"NONE"')
+        self.check(second='"a"')
+        self.check(source="")
+        self.check(source=self.source.replace('"none"', '"missing"', 1))
+        self.check(source=self.source.replace("Variants \\cup", "Other \\cup"))
+        self.check(config=self.config.replace("{s, f}", "{a, f}"))
+        self.check(config=self.config + "    Other = {none_atom}\n")
+        self.check(config=self.config.replace("{a, b}", '{"a", "b"}'))
+        for old, new in (
+            ("const NONE = none_atom", "const NONE = a"),
+            ("const NONE: Atom", "const NONE: String"),
+            ("{a, b}", "{s, f}"), ("s, f, a", "s, f, extra, a"),
+            ("-> NONE", "-> a"), ("none_atom}", "none_atom, none_atom}"),
+        ):
+            self.check(code=self.code.replace(old, new))

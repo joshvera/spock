@@ -126,6 +126,24 @@ def _module_body(source):
     return src[modules[0].end():ends[0].end()]
 
 
+def atom_unions(source):
+    """Recognize V \\cup {"s"} map values with a matching literal initializer."""
+    body = _module_body(source)
+    if not body:
+        return []
+    ident = r"[A-Za-z_][A-Za-z_0-9]*"
+    unions = []
+    for field, keys, domain, label in re.findall(
+        rf'^[ \t]*/\\\s+({ident})\s+\\in\s+\[({ident})\s*->\s*({ident})'
+        rf'\s+\\cup\s+\{{"([a-z][a-z0-9_]*)"\}}\][ \t]*$', body, re.MULTILINE
+    ):
+        initial = rf'^[ \t]*/\\\s+{field}\s*=\s*\[{ident}\s+\\in\s+{keys}\s*\|->\s*"{label}"\][ \t]*$'
+        if len(re.findall(initial, body, re.MULTILINE)) != 1:
+            return []
+        unions.append((field, keys, domain, label))
+    return unions
+
+
 def conditional_fields(source):
     """Recognize direct record fields guarded by a simple Boolean operator.
 

@@ -8,9 +8,9 @@ import json
 import re
 
 if __package__:
-    from .witness_constants import conditional_fields, configuration_text, named_literal
+    from .witness_constants import atom_unions, conditional_fields, configuration_text, named_literal
 else:
-    from witness_constants import conditional_fields, configuration_text, named_literal
+    from witness_constants import atom_unions, conditional_fields, configuration_text, named_literal
 
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -214,6 +214,8 @@ class Schema:
                 raise Unsupported
             return unique(names)
 
+        if not assigned and name == "Atom" and re.search(r"^const \w+: Set<Atom>;", self.code, re.MULTILINE):
+            return self.pooled_atoms(models[0], domain(declared[0]), domain)
         if not assigned:
             # Statuses == {Normal, ViewChange} is also a domain if each
             # identifier is separately configured as its own bare model value.
@@ -233,6 +235,53 @@ class Schema:
         if atoms != domain(declared[0]):
             raise Unsupported
         return atoms
+
+    def pooled_atoms(self, model, declared, domain):
+        # The importer can pool several bare model-value domains together
+        # with a disjoint string. Verify every binding on both sides before
+        # converting the compiler-generated atom back to its quoted value.
+        unions = atom_unions(self.source)
+        if not unions or not self.snake or "<-" in self.config:
+            raise Unsupported
+        members = {}
+        literal = unions[0][3]
+        symbol = literal.upper()
+        encoded = literal + "_atom"
+        if re.search(rf"\b(?:{encoded}|{symbol})\b", self.config, re.IGNORECASE):
+            raise Unsupported
+
+        def binding(const, ty):
+            if re.findall(rf"^const {const}: ([^;]+);$", self.code, re.MULTILINE) != [ty]:
+                raise Unsupported
+            values = re.findall(rf"^[ \t]+const {const} = ([^;]+);$", model, re.MULTILINE)
+            if len(values) != 1:
+                raise Unsupported
+            return values[0]
+
+        if binding(symbol, "Atom") != encoded:
+            raise Unsupported
+        seen = set()
+        for field, keys, origin, label in unions:
+            const = self.snake(origin).upper()
+            if label != literal or const in seen:
+                raise Unsupported
+            seen.add(const)
+            field = self.snake(field)
+            init = rf"^ +{field}: \{{({IDENT}) -> {symbol} for \1: {keys}\}},$"
+            if len(re.findall(init, self.code, re.MULTILINE)) != 1:
+                raise Unsupported
+            assigned = re.findall(rf"^[ \t]+{origin}\s*=\s*\{{([^{{}}]*)\}}[ \t]*$", self.config, re.MULTILINE)
+            if len(assigned) != 1 or len(re.findall(rf"\b{origin}\s*=", self.config)) != 1:
+                raise Unsupported
+            atoms = domain(assigned[0])
+            values = re.fullmatch(r"\{([^{}]*)\}", binding(const, "Set<Atom>"))
+            if not values or domain(values[1]) != atoms or members.keys() & atoms:
+                raise Unsupported
+            members.update({atom: atom for atom in atoms})
+        if encoded in members or members.keys() | {encoded} != declared:
+            raise Unsupported
+        members[encoded] = '"' + literal + '"'
+        return members
 
     def require_identity(self, atom):
         cfg = self.config
@@ -384,7 +433,8 @@ class Schema:
                 raise Unsupported
             return ("Int",)
         if re.search(rf"^type {name};$", self.code, re.MULTILINE):
-            return ("atom", self.atoms(name))
+            atoms = self.atoms(name)
+            return ("pooled" if isinstance(atoms, dict) else "atom", atoms)
         if re.search(rf"^type {name} =\n", self.code, re.MULTILINE):
             return self.record_sum(name, field)
         return ("record", name, self.fields(name))
@@ -419,7 +469,7 @@ def from_json(value, ty):
         return from_json(payload["val"], ty[1])
     if kind == "atom" and isinstance(value, str) and value in ty[1]:
         return value
-    if kind == "enum" and isinstance(value, str) and value in ty[1]:
+    if kind in ("enum", "pooled") and isinstance(value, str) and value in ty[1]:
         return ty[1][value]
     if kind == "Bool" and type(value) is bool:
         return "TRUE" if value else "FALSE"
@@ -463,6 +513,8 @@ class PrintedValue(Reader):
             # The source declarations established these exact labels.
             self.names.setdefault(ty[1][1], {key: key for key in ty[1][2]})
             return self.parse(ty[1])
+        if kind == "pooled":
+            return self.read(STRING + "|" + IDENT)
         if kind in ("atom", "optional"):
             return self.read(IDENT)
         if kind in ("String", "enum"):
