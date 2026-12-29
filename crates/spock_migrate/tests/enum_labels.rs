@@ -54,3 +54,27 @@ fn enum_metadata_keeps_dangerous_text_in_one_log_line() {
     let values: serde_json::Value = serde_json::from_str(json).unwrap();
     assert_eq!(values["Text"], serde_json::json!([[raw, "Red"], ["green", "Green"]]));
 }
+
+#[test]
+fn a_sentinel_name_is_available_only_for_unambiguous_option_traces() {
+    let source = r"---- MODULE Pending ----
+CONSTANTS Vals, Nil, Other
+VARIABLE v
+Init == v = Nil
+Next == v' \in Vals
+TypeOK == v \in Vals \cup {Nil}
+====";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCONSTANTS\n  Vals = {v1}\n  Nil = Nil\n  Other = Other\n";
+    for (other, expected) in [("Other", vec!["sentinel name: Nil"]), ("NoVal", vec![])] {
+        let source = source.replace("Other", other);
+        let cfg = cfg.replace("Other", other);
+        let out = migrate_str(&source, Some(&cfg), &MigrateOptions::default()).unwrap();
+        let labels: Vec<_> = out
+            .optimizations_applied
+            .iter()
+            .filter(|l| l.starts_with("sentinel name:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(labels, expected, "{:?} {}", out.optimizations_applied, out.code);
+    }
+}

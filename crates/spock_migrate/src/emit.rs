@@ -241,6 +241,15 @@ pub fn emit_spock(
     }
     if !env.sentinels.is_empty() {
         opts_applied.push("sentinel collapse: lowered None sentinel to Option<T>".into());
+        // Only a single sentinel can be inverted unambiguously when reading a
+        // counterexample. Keep the optimization log limited to plain identifiers.
+        if env.sentinels.len() == 1
+            && let Some(name) = env.sentinels.keys().next()
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            opts_applied.push(format!("sentinel name: {name}"));
+        }
     }
 
     let mut em = Emitter {
