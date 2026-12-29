@@ -1,0 +1,58 @@
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, migrate_str};
+
+fn guard(expr: &str, expected: Option<u64>) {
+    let source = format!(
+        r"---- MODULE Guard ----
+EXTENDS Integers
+VARIABLE x
+P == x >= 0 \/ x <= 1
+Witness(z) == \E i \in {{1,2}} : i >= z
+Init == x = 0
+Next == /\ {expr}
+        /\ x' = 1
+===="
+    );
+    for optimize in [true, false] {
+        let output = migrate_str(
+            &source,
+            Some("INIT Init\nNEXT Next\n"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(
+            output.typecheck_errors.is_empty(),
+            "{:?}\n{}",
+            output.typecheck_errors,
+            output.code
+        );
+        let program = spock_types::load("case.spock", &output.code, None).unwrap();
+        let result = check(&program, &Options::exact());
+        if let Some(generated) = expected {
+            assert_eq!(result.outcome, Outcome::Ok, "{expr}\n{}", output.code);
+            assert_eq!(result.distinct, 2);
+            assert_eq!(result.generated, generated, "{expr}\n{}", output.code);
+        } else {
+            assert!(
+                matches!(result.outcome, Outcome::Error { ref message, .. } if message.contains("zero")),
+                "{:?}\n{}",
+                result.outcome,
+                output.code
+            );
+        }
+    }
+}
+
+#[test]
+fn existential_action_guards_enumerate_satisfying_witnesses() {
+    guard(r"(\E i \in {1,2}: i >= x)", Some(5));
+    guard(r"Witness(x)", Some(5));
+    guard(r"((\E i \in {1,2}: i >= x) = TRUE)", Some(3));
+    guard(r"(\E i \in {1,2}: TRUE \/ TRUE)", Some(9));
+}
+
+#[test]
+fn a_later_action_witness_can_demand_an_error() {
+    guard(r"(\E i \in {1,2}: i = 1 \/ 1 \div (2-i) = 1)", None);
+    guard(r"((\E i \in {1,2}: i = 1 \/ 1 \div (2-i) = 1) = TRUE)", Some(3));
+}

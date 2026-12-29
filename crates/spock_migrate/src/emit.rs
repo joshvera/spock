@@ -4657,6 +4657,7 @@ impl<'a> Emitter<'a> {
             ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, ..) => {
                 (split_disjuncts(expr).len() > 1).then(|| vec![expr.clone()])
             }
+            ExprKind::Quant { kind: QuantKind::Exists, .. } => Some(vec![expr.clone()]),
             _ => None,
         }
     }
@@ -4680,6 +4681,28 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_guard_term(&mut self, guard: &Expr, scope: &Scope) -> String {
+        // A positive existential in an action is a choice of witness.
+        // Keep it at the guard's position so an earlier failing guard
+        // prevents demand, and later witnesses can still report errors.
+        if let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = &guard.kind
+            && let [bound] = bounds.as_slice()
+            && let [BoundPat::Ident(name)] = bound.pats.as_slice()
+            && !self.empty_binder(bounds)
+            && !matches!(&bound.domain.kind, ExprKind::Ident(n) if self.split_vars.contains_key(n) || self.builtin_domain(n))
+            && let Some(Ty::Set(elem)) = self.guess_expr_ty(&bound.domain, scope)
+        {
+            let domain = self.emit_set_value(&bound.domain, scope);
+            let item = fresh_local_name("guard_witness", scope);
+            let mut inner = scope.clone();
+            inner.locals.insert(name.clone(), item.clone());
+            inner.local_tys.insert(name.clone(), *elem);
+            let test = split_conjuncts(body)
+                .into_iter()
+                .map(|term| self.emit_guard_term(term, &inner))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return format!("let {item} = one_of({domain}); {test}");
+        }
         let indices = |start, end| {
             let ids = (start..end).map(|i: usize| i.to_string()).collect::<Vec<_>>().join(", ");
             format!("{{{ids}}}")
