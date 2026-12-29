@@ -3813,57 +3813,71 @@ impl<'a> Emitter<'a> {
         let mut let_stmts = Vec::new();
         let mut hoisted_assigns: HashSet<String> = HashSet::new();
 
-        // Hoist any deterministic `Init` assignment referenced by nondeterministic `choices`
-        // (including transitively through zero-arg ops like `terminated` in `AsyncTerminationDetection`).
-        let mut choice_refs: HashSet<String> = HashSet::new();
-        for (_, dom) in &choices {
-            free_idents(dom, &mut choice_refs);
-        }
-        let mut expand_q: Vec<String> = choice_refs.iter().cloned().collect();
-        while let Some(name) = expand_q.pop() {
-            if let Some(&d) = self.defs.get(name.as_str())
-                && d.params.is_empty()
-            {
-                let mut sub = HashSet::new();
-                free_idents(&d.body, &mut sub);
-                for s in sub {
-                    if choice_refs.insert(s.clone()) {
-                        expand_q.push(s);
+        // Bind just the dependencies of each choice, after earlier choices
+        // are in scope. For x in S, y = x, z in F(y) the let for y must
+        // come between the two choices. Follow aliases and helper operators.
+        // A final pass binds fields needed by the state and its guards.
+        for choice in choices.iter().map(Some).chain(std::iter::once(None)) {
+            let mut assign_rhs_refs = HashSet::new();
+            if let Some((_, dom)) = choice {
+                free_idents(dom, &mut assign_rhs_refs);
+            } else {
+                for rhs in assigns.values().chain(&guards) {
+                    free_idents(rhs, &mut assign_rhs_refs);
+                }
+            }
+            let mut pending: Vec<_> = assign_rhs_refs.iter().cloned().collect();
+            while let Some(name) = pending.pop() {
+                let expr =
+                    assigns.get(&name).or_else(|| self.defs.get(name.as_str()).map(|d| &d.body));
+                if let Some(expr) = expr {
+                    let mut refs = HashSet::new();
+                    free_idents(expr, &mut refs);
+                    for id in refs {
+                        if assign_rhs_refs.insert(id.clone()) {
+                            pending.push(id);
+                        }
                     }
                 }
             }
-        }
-        let mut assign_keys_hoist: Vec<String> = assigns.keys().cloned().collect();
-        assign_keys_hoist.sort();
-        for v in assign_keys_hoist {
-            if choice_refs.contains(&v)
-                && let Some(rhs) = assigns.get(&v)
-            {
-                let mut rhs_refs = HashSet::new();
-                free_idents(rhs, &mut rhs_refs);
-                if rhs_refs
-                    .iter()
-                    .all(|r| !self.var_set.contains(r.as_str()) || hoisted_assigns.contains(r))
-                {
-                    let sname = self.var_names[&v].clone();
-                    let vty = self.env.vars.get(&v).cloned();
-                    let val_s = self.emit_expr(rhs, &scope, vty.as_ref());
-                    let ty_ann = vty
-                        .as_ref()
-                        .filter(|t| !matches!(t, Ty::Unknown(_)))
-                        .map(|t| format!(": {}", t.render()))
-                        .unwrap_or_default();
-                    let_stmts.push(format!("let {sname}{ty_ann} = {val_s};"));
-                    scope.locals.insert(v.clone(), sname);
-                    if let Some(t) = vty {
-                        scope.local_tys.insert(v.clone(), t);
+            for _ in 0..assigns.len() {
+                let mut progressed = false;
+                for v in &self.module.variables {
+                    if hoisted_assigns.contains(v) || !assign_rhs_refs.contains(v) {
+                        continue;
                     }
-                    hoisted_assigns.insert(v);
+                    if let Some(rhs) = assigns.get(v) {
+                        let mut rhs_refs = HashSet::new();
+                        free_idents(rhs, &mut rhs_refs);
+                        if rhs_refs.iter().all(|r| {
+                            !self.var_set.contains(r.as_str())
+                                || hoisted_assigns.contains(r)
+                                || scope.locals.contains_key(r)
+                        }) {
+                            let sname = self.var_names[v].clone();
+                            let vty = self.env.vars.get(v).cloned();
+                            let val_s = self.emit_expr(rhs, &scope, vty.as_ref());
+                            let ty_ann = vty
+                                .as_ref()
+                                .filter(|t| !matches!(t, Ty::Unknown(_)))
+                                .map(|t| format!(": {}", t.render()))
+                                .unwrap_or_default();
+                            let_stmts.push(format!("let {sname}{ty_ann} = {val_s};"));
+                            scope.locals.insert(v.clone(), sname);
+                            if let Some(t) = vty {
+                                scope.local_tys.insert(v.clone(), t);
+                            }
+                            hoisted_assigns.insert(v.clone());
+                            progressed = true;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
                 }
             }
-        }
 
-        for (v, dom) in &choices {
+            let Some((v, dom)) = choice else { break };
             let sname = self.var_names[v].clone();
             let vty = self.env.vars.get(v).cloned();
             scope.locals.insert(v.clone(), sname.clone());
@@ -3896,64 +3910,6 @@ impl<'a> Emitter<'a> {
                     .map(|t| format!(": {}", t.render()))
                     .unwrap_or_default();
                 let_stmts.push(format!("let {sname}{ty_ann} = one_of({d_str});"));
-            }
-        }
-
-        // Also hoist deterministic `assigns` referenced by other `assigns` (e.g. `n = ZLen(b)`
-        // referenced by `f = [index \in 0..(2*n) |-> Nil]` in LeastCircularSubstring!) after
-        // `choices` are bound so dependent `State { ... }` fields see `n` in scope!
-        let mut assign_rhs_refs: HashSet<String> = HashSet::new();
-        for rhs in assigns.values().chain(&guards) {
-            free_idents(rhs, &mut assign_rhs_refs);
-        }
-        // Transitively expand helper defs (e.g. `ChooseFreeNode` -> `IsFree` -> `isLeaf`, `keysOf` in btree)
-        // so state vars read by init helpers are hoisted into local bindings first!
-        let mut ar_q: Vec<String> = assign_rhs_refs.iter().cloned().collect();
-        while let Some(name) = ar_q.pop() {
-            if let Some(&d) = self.defs.get(name.as_str()) {
-                let mut sub = HashSet::new();
-                free_idents(&d.body, &mut sub);
-                for s in sub {
-                    if assign_rhs_refs.insert(s.clone()) {
-                        ar_q.push(s);
-                    }
-                }
-            }
-        }
-        for _ in 0..assigns.len() {
-            let mut progressed = false;
-            for v in &self.module.variables {
-                if hoisted_assigns.contains(v) || !assign_rhs_refs.contains(v) {
-                    continue;
-                }
-                if let Some(rhs) = assigns.get(v) {
-                    let mut rhs_refs = HashSet::new();
-                    free_idents(rhs, &mut rhs_refs);
-                    if rhs_refs.iter().all(|r| {
-                        !self.var_set.contains(r.as_str())
-                            || hoisted_assigns.contains(r)
-                            || scope.locals.contains_key(r)
-                    }) {
-                        let sname = self.var_names[v].clone();
-                        let vty = self.env.vars.get(v).cloned();
-                        let val_s = self.emit_expr(rhs, &scope, vty.as_ref());
-                        let ty_ann = vty
-                            .as_ref()
-                            .filter(|t| !matches!(t, Ty::Unknown(_)))
-                            .map(|t| format!(": {}", t.render()))
-                            .unwrap_or_default();
-                        let_stmts.push(format!("let {sname}{ty_ann} = {val_s};"));
-                        scope.locals.insert(v.clone(), sname);
-                        if let Some(t) = vty {
-                            scope.local_tys.insert(v.clone(), t);
-                        }
-                        hoisted_assigns.insert(v.clone());
-                        progressed = true;
-                    }
-                }
-            }
-            if !progressed {
-                break;
             }
         }
 
@@ -11374,10 +11330,8 @@ impl<'a> Emitter<'a> {
                     let et = self.guess_expr_ty(&items[0], scope)?;
                     return Some(Ty::Seq(Box::new(et)));
                 }
-                let ts = items
-                    .iter()
-                    .map(|it| self.guess_expr_ty(it, scope))
-                    .collect::<Option<_>>()?;
+                let ts =
+                    items.iter().map(|it| self.guess_expr_ty(it, scope)).collect::<Option<_>>()?;
                 Some(Ty::Tuple(ts))
             }
             ExprKind::Infix(InfixOp::Range, _, _) => Some(Ty::Set(Box::new(Ty::Int))),

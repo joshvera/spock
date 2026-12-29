@@ -87,3 +87,22 @@ Good == x \in B \/ x.items \subseteq {1}
         4,
     );
 }
+
+#[test]
+fn deterministic_aliases_can_depend_on_earlier_initial_choices() {
+    verify(
+        r"---- MODULE Dependent ----
+EXTENDS Integers
+VARIABLES z, high, low, x
+Init == /\ x \in 0..2
+        /\ low = x
+        /\ high = low + 1
+        /\ IF x = 0 THEN z = low ELSE z \in low..high
+Next == UNCHANGED <<x, low, high, z>>
+Good == /\ low = x
+        /\ high = x + 1
+        /\ IF x = 0 THEN z = 0 ELSE z \in x..(x+1)
+====",
+        5,
+    );
+}
