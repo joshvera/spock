@@ -191,7 +191,25 @@ pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
     let root = tree.root_node();
     check_syntax(root, source)?;
     for module in root.named_children(&mut root.walk()).filter(|n| n.kind() == "module") {
-        check_arithmetic_imports(module, source)?;
+        if let Err(arithmetic) = check_arithmetic_imports(module, source) {
+            // A conflicting declaration invalidates its uses. Prefer that
+            // diagnostic to a missing arithmetic import in the same body.
+            let lowered = lower_module(module, source);
+            let direct = lowered
+                .extends
+                .iter()
+                .map(String::as_str)
+                .chain(
+                    lowered
+                        .instances
+                        .iter()
+                        .filter(|i| i.alias.is_none())
+                        .map(|i| i.module.as_str()),
+                )
+                .collect();
+            collections::check_collection_bindings(&lowered, &direct)?;
+            return Err(arithmetic);
+        }
     }
 
     fn collect_modules(node: Node, src: &str, out: &mut Vec<TlaModule>) {
@@ -248,23 +266,8 @@ pub(crate) fn resolve_source(source: &str) -> Result<TlaModule, String> {
     modules.expanded(&root)
 }
 
-// Only the collection operators dispatched specially by the importer. An
-// unqualified declaration must not replace one already in scope through EXTENDS
-// or an unaliased INSTANCE. In particular TLC does not re-export Sequences.
-pub(crate) fn collection_owner(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "Tail" | "Append" | "SubSeq" | "Head" | "Len" | "SelectSeq" | "Seq" => "Sequences",
-        "SetToBag" | "BagToSet" | "BagIn" | "CopiesIn" => "Bags",
-        "BagAdd" | "BagRemove" => "BagsExt",
-        "Cardinality" => "FiniteSets",
-        "ToSet" | "IsPrefix" | "IsStrictPrefix" | "BoundedSeq" | "LongestCommonPrefix" => {
-            "SequencesExt"
-        }
-        "Range" => "Functions",
-        "Transpose" | "IsTreeWithRoot" => "Graphs",
-        _ => return None,
-    })
-}
+mod collections;
+pub(crate) use collections::collection_owner;
 
 impl ModuleLoader {
     fn from_path(entry: &Path) -> Result<(Self, String), String> {
@@ -390,7 +393,7 @@ impl ModuleLoader {
                 todo.push(dep);
             }
         }
-        Ok(())
+        self.resolve_import_scopes(root, seen)
     }
 
     fn get(&self, name: &str) -> Result<&TlaModule, String> {

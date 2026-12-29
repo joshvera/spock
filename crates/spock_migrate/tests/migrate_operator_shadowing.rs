@@ -65,6 +65,28 @@ fn imported_sequences_and_configured_replacements() {
 }
 
 #[test]
+fn extending_sequences_cannot_redeclare_its_operators() {
+    for &(definition, predicate) in CASES {
+        let src = format!(
+            r"---- MODULE M ----
+EXTENDS Integers, Sequences
+VARIABLE x
+{definition}
+Init == x = 0
+Next == x' = x
+Inv == {predicate}
+===="
+        );
+        for optimize in [true, false] {
+            let error =
+                migrate_str(&src, Some(CFG), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap_err();
+            assert!(error.contains("Sequences"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn adjacent_collection_names_accept_user_signatures() {
     for (name, params, args) in [
         ("IsTreeWithRoot", "s,t", "1,2"),
@@ -149,6 +171,27 @@ fn length_names_can_return_sequences() {
 }
 
 #[test]
+fn imported_names_are_reserved_only_when_visible() {
+    for (import, def, name) in [
+        ("INSTANCE Sequences", "Tail(s) == s", "Tail"),
+        ("EXTENDS BagsExt", "BagAdd(b,e) == b", "BagAdd"),
+        ("EXTENDS BagsExt", "BagRemove(b,e) == b", "BagRemove"),
+        ("EXTENDS BagsExt", "F == BagIn(1,2)", "BagIn"),
+        ("EXTENDS Sequences", r"F == \A Tail \in {1,2} : Tail > 0", "Tail"),
+        ("EXTENDS Bags", "BagIn(e,b) == FALSE", "BagIn"),
+        ("EXTENDS SequencesExt", "ToSet(s) == {}", "ToSet"),
+        ("EXTENDS SequencesExt", "Tail(s) == s", "Tail"),
+        ("EXTENDS Sequences", "F(Tail(_)) == Tail(1)", "Tail"),
+        ("EXTENDS Sequences", "F == LET Tail(s) == s IN Tail(1)", "Tail"),
+    ] {
+        let src = format!("---- MODULE M ----\n{import}\n{def}\n====");
+        let err = migrate_str(&src, None, &MigrateOptions::default()).unwrap_err();
+        assert!(err.contains(name), "{err}");
+    }
+    assert_eq!(run(", TLC", "Tail(s) == <<99>>", "Tail(<<1,2>>) = <<99>>", CFG, true), Outcome::Ok);
+}
+
+#[test]
 fn type_ok_uses_recursive_operators_even_when_they_cannot_be_unfolded() {
     for (op, module, base, init, next, predicate, valid) in [
         (
@@ -213,5 +256,19 @@ fn a_builtin_can_replace_head() {
     let cfg = format!("{CFG}CONSTANT Head <- Tail\n");
     for optimize in [true, false] {
         assert_eq!(run(", Sequences", "", "Head(<<1,2>>) = <<2>>", &cfg, optimize), Outcome::Ok);
+    }
+}
+
+#[test]
+fn bags_ext_keeps_its_bags_instance_private() {
+    for optimize in [true, false] {
+        assert!(matches!(
+            run(", BagsExt", "BagIn(e,b) == FALSE", "BagIn(1,2)", CFG, optimize),
+            Outcome::InvariantViolated { .. }
+        ));
+        assert_eq!(
+            run(", Bags, BagsExt", "", "BagIn(1, BagAdd(SetToBag({2}),1))", CFG, optimize),
+            Outcome::Ok
+        );
     }
 }
