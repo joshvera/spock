@@ -1541,6 +1541,20 @@ impl<'a> Emitter<'a> {
         (!out.is_empty()).then_some(out)
     }
 
+    // Membership in a filtered infinite domain only inspects the
+    // candidate. A configured finite replacement must still use its
+    // original bound, including holes in that set.
+    fn integer_filter(&self, bound: &QuantBound) -> bool {
+        let name = match bound.domain.kind {
+            ExprKind::NatSet => "Nat",
+            ExprKind::IntSet => "Int",
+            _ => return false,
+        };
+        matches!(bound.pats.as_slice(), [BoundPat::Ident(_)])
+            && self.builtin_domain(name)
+            && !self.cfg.constants.iter().any(|c| c.name == name)
+    }
+
     fn is_structural_set_rhs(&self, expr: &Expr, lhs_ty: Option<&Ty>, depth: usize) -> bool {
         if depth > 12 {
             return false;
@@ -1551,6 +1565,7 @@ impl<'a> Emitter<'a> {
         });
         match &expr.kind {
             ExprKind::IntSet | ExprKind::NatSet | ExprKind::StrSet | ExprKind::BoolSet => true,
+            ExprKind::SetFilter { bound, .. } if self.integer_filter(bound) => true,
             ExprKind::Prefix(PrefixOp::Powerset, _) | ExprKind::RecordSet(_) => true,
             ExprKind::Prefix(PrefixOp::Union, inner) => {
                 matches!(&inner.kind, ExprKind::SetLit(items) if !items.is_empty())
@@ -1891,6 +1906,26 @@ impl<'a> Emitter<'a> {
             Ty::Alias(a) => self.env.aliases.get(a).unwrap_or(t),
             other => other,
         });
+
+        if let ExprKind::SetFilter { bound, filter } = &rhs.kind
+            && self.integer_filter(bound)
+            && let [BoundPat::Ident(name)] = bound.pats.as_slice()
+            && eff_ty.is_none_or(Ty::is_int_like)
+        {
+            // Bind the candidate once. A negative integer cannot reach
+            // the predicate in a filter over Nat.
+            let local = fresh_local_name("_candidate", scope);
+            let mut inner = scope.clone();
+            inner.locals.insert(name.clone(), local.clone());
+            inner.local_tys.insert(name.clone(), Ty::Int);
+            let predicate = self.emit_expr(filter, &inner, Some(&Ty::Bool));
+            let guard = if matches!(bound.domain.kind, ExprKind::NatSet) {
+                format!("{local} >= 0 && ")
+            } else {
+                String::new()
+            };
+            return format!("({{ let {local}: Int = {lhs_str}; {guard}({predicate}) }})");
+        }
 
         // 1. Primitive infinite / built-in TLA+ sets.
         match &rhs.kind {

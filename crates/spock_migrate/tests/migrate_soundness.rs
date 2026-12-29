@@ -1341,3 +1341,48 @@ Impossible == <>(y = 2)
         }
     }
 }
+
+#[test]
+fn integer_filters_test_the_candidate_without_enumerating_the_codomain() {
+    let source = r"---- MODULE Capacities ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Cap == [i \in {1, 2} |-> i + x]
+Inv == PRED
+====";
+    for (predicate, expected) in [
+        (r"Cap \in [{1, 2} -> {n \in Nat : n > 0}]", "ok"),
+        (r"Cap \in [{1, 2} -> {n \in Nat : n < 3}]", "violation"),
+        (r"x - 1 \in {i \in Int : i <= 0}", "ok"),
+        (r"-1 \notin {n \in Nat : 1 \div (x - x) = 0}", "ok"),
+        (r"x \in {n \in Nat : 1 \div (1 - n) = 1}", "error"),
+        (r"(1 \div (1 - x)) \in {n \in Int : TRUE}", "error"),
+    ] {
+        for optimize in [false, true] {
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let m = migrate_str(
+                &source.replace("PRED", predicate),
+                Some("INIT Init NEXT Next INVARIANT Inv"),
+                &opts,
+            )
+            .unwrap();
+            assert!(
+                m.typecheck_errors.is_empty(),
+                "{predicate}: {:?}\n{}",
+                m.typecheck_errors,
+                m.code
+            );
+            let result = check_migrated("filter.spock", &m.code);
+            match result.outcome {
+                Outcome::Ok if expected == "ok" => assert_eq!(result.distinct, 2),
+                Outcome::Error { trace, .. } if expected == "error" => assert_eq!(trace.len(), 2),
+                Outcome::InvariantViolated { trace, .. } if expected == "violation" => {
+                    assert_eq!(trace.len(), 2)
+                }
+                other => panic!("{predicate}: {other:?}\n{}", m.code),
+            }
+        }
+    }
+}
