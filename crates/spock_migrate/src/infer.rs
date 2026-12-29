@@ -1327,6 +1327,32 @@ pub(super) fn infer_with_string_enums(
                 (n, ft)
             })
             .collect();
+        // A function returning {} has no local evidence for the set element
+        // type. Its configured constant can supply that evidence, e.g.
+        // Blockers <- NoBlockers with Blockers in [Works -> SUBSET Works].
+        // Distinct uses must agree. Never replace a concrete inferred type.
+        let mut ret = solver.resolve(&ret);
+        if let Ty::Map(key, value) = &ret
+            && matches!(&**value, Ty::Set(t) if matches!(&**t, Ty::Var(_)))
+            && let ExprKind::FuncLit { body, .. } = &def.body.kind
+            && matches!(&body.kind, ExprKind::SetLit(es) if es.is_empty())
+            && def.params.is_empty()
+        {
+            let mut hints = cfg.constants.iter().filter_map(|assignment| {
+                if matches!(&assignment.kind, AssignKind::Override(target) if target == &def.name) {
+                    env.consts.get(&assignment.name).map(|c| &c.ty)
+                } else {
+                    None
+                }
+            });
+            if let Some(hint @ Ty::Map(k, v)) = hints.next()
+                && key == k
+                && matches!(&**v, Ty::Set(t) if !matches!(&**t, Ty::Unknown(_) | Ty::Var(_)))
+                && hints.all(|other| other == hint)
+            {
+                ret = hint.clone();
+            }
+        }
         let ret = if class.is_step_prop {
             Ty::Bool
         } else if class.is_temporal {
@@ -1335,7 +1361,7 @@ pub(super) fn infer_with_string_enums(
             Ty::Bool
         } else {
             finalize_ty(
-                unwrap_opt_map_key(solver.resolve(&ret), &env.vars),
+                unwrap_opt_map_key(ret, &env.vars),
                 &format!("return of {}", def.name),
                 diag_sink,
             )
