@@ -3916,7 +3916,19 @@ fn infer_expr(
                                         .or_default()
                                         .insert(i);
                                 }
-                                solver.unify(pt, at);
+                                let unified = solver.unify(pt, at);
+                                // A lookup like m[slot.owner] can infer an
+                                // optional key before a call supplies m. Keep
+                                // the caller's concrete domain and unwrap at
+                                // the lookup, where a missing owner is an error.
+                                if let Ty::Var(id) = pt
+                                    && let Ty::Map(key, value) = solver.resolve_head(pt)
+                                    && let Ty::Option(inner) = key.as_ref()
+                                    && let Ty::Map(actual, _) = &unified
+                                    && inner == actual
+                                {
+                                    solver.bind(*id, Ty::Map(actual.clone(), value));
+                                }
                             }
                             return ret.clone();
                         }

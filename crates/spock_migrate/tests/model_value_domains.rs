@@ -156,3 +156,44 @@ Bad == owner # Scheduler
         }
     }
 }
+
+#[test]
+fn optional_lookups_preserve_the_domain_of_a_map_argument() {
+    let source = r"---- MODULE Consumer ----
+CONSTANTS Clients, Nil
+VARIABLE current
+Slot == [owner: Clients \cup {Nil}]
+TypeOK == current \in Slot
+Owners(m) == IF current.owner = Nil THEN 0 ELSE m[current.owner]
+Active == [c \in Clients |-> 1]
+Init == current = [owner |-> Nil]
+Next == \E c \in Clients: current' = [owner |-> c]
+Good == Owners(Active) = (IF current.owner = Nil THEN 0 ELSE 1)
+Bad == Owners(Active) = 0
+====";
+    for optimize in [true, false] {
+        let run = |spec: &str, invariant| {
+            let cfg = format!(
+                "CONSTANTS Clients = {{c1,c2}} Nil = Nil\n\
+                 INIT Init\nNEXT Next\nINVARIANT {invariant}\n"
+            );
+            let m =
+                migrate_str(spec, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+            let p = spock_types::load("consumer.spock", &m.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            r
+        };
+        let good = run(source, "Good");
+        assert_eq!(good.outcome, Outcome::Ok);
+        assert_eq!(good.distinct, 3);
+        assert!(
+            matches!(run(source, "Bad").outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 2)
+        );
+        let demanded = source.replace("IF current.owner = Nil THEN 0 ELSE m", "m");
+        assert!(matches!(run(&demanded, "Good").outcome, Outcome::Error { .. }));
+    }
+}
