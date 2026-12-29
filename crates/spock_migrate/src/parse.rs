@@ -549,6 +549,47 @@ fn expand_aliased_instances_rec(
     Ok(())
 }
 
+// Equality of two nonempty tuples made entirely from copies of the
+// same formal, before and after a step, is just equality of that formal.
+// Propagate this identity through simple forwarding operators before type
+// inference can build an exponentially large nested tuple type.
+fn simplify_unchanged_wrappers(module: &mut TlaModule, overrides: &HashMap<String, String>) {
+    let mut unchanged = HashSet::new();
+    for def in &mut module.defs {
+        let [param] = def.params.as_slice() else { continue };
+        if def.is_recursive || param.arity != 0 || overrides.contains_key(&def.name) {
+            continue;
+        }
+        let is_param = |e: &Expr| matches!(&e.kind, ExprKind::Ident(n) if n == &param.name);
+        match &def.body.kind {
+            ExprKind::Infix(InfixOp::Eq, lhs, rhs)
+                if matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, inner) if is_param(inner))
+                    && is_param(rhs) => {}
+            ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if unchanged.contains(n)) =>
+            {
+                let [arg] = args.as_slice() else { continue };
+                let ExprKind::TupleLit(items) = &arg.kind else { continue };
+                if items.is_empty() || !items.iter().all(is_param) {
+                    continue;
+                }
+                // Keep the left side non-assignable. A compound prime
+                // reads an existing successor and cannot bind a free x'.
+                let value = Expr::new(ExprKind::TupleLit(vec![items[0].clone()]), arg.span);
+                let prime = Expr::new(
+                    ExprKind::Postfix(PostfixOp::Prime, Box::new(value.clone())),
+                    value.span,
+                );
+                def.body = Expr::new(
+                    ExprKind::Infix(InfixOp::Eq, Box::new(prime), Box::new(value.clone())),
+                    def.body.span,
+                );
+            }
+            _ => continue,
+        }
+        unchanged.insert(def.name.clone());
+    }
+}
+
 /// Inline non-recursive operator calls whose arguments contain primed expressions (e.g.
 /// `Send(p, req, memInt, memInt')` where `.cfg` overrides `Send <- MCSend` and
 /// `MCSend(p, d, oldMemInt, newMemInt) == newMemInt = <<p, d>>`).
@@ -561,6 +602,7 @@ pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConf
             overrides.insert(assign.name.clone(), target.clone());
         }
     }
+    simplify_unchanged_wrappers(module, &overrides);
     // A formal used under prime needs the caller's expression, not its
     // current value. ENABLED binds a successor but still primes the formal.
     let op_defs = module

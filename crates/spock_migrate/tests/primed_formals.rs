@@ -57,3 +57,37 @@ Good == y = (x * (x + 1)) \div 2
         assert!(r.unchecked.is_empty());
     }
 }
+
+#[test]
+fn repeated_tuple_equality_is_checked_without_materializing_the_tuple_type() {
+    let mut src = String::from(
+        r"---- MODULE Repeat ----
+EXTENDS Naturals
+VARIABLE x
+Same0(a) == a' = a
+",
+    );
+    for n in 1..=22 {
+        src.push_str(&format!("Same{n}(a) == Same{}(<<a, a>>)\n", n - 1));
+    }
+    src.push_str(
+        r"Init == x = 2
+Next == x' \in 0..3 /\ (Same22(x) \/ x < 2)
+====",
+    );
+    for optimize in [true, false] {
+        let out = migrate_str(
+            &src,
+            Some("INIT Init NEXT Next"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let p = spock_types::load("repeat.spock", &out.code, None).unwrap();
+        let r = check(&p, &Options::exact());
+        assert_eq!(r.outcome, Outcome::Ok, "{}", out.code);
+        assert_eq!(r.distinct, 1, "{}", out.code);
+        assert!(r.unchecked.is_empty());
+    }
+}
