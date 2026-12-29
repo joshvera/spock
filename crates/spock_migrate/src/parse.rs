@@ -432,6 +432,24 @@ fn expand_aliased_instances_rec(
             return Err(format!("{}: cannot resolve INSTANCE {}", merged.name, inst.module));
         };
 
+        // An unaliased INSTANCE imports the target's instance aliases.
+        // `I!Thm!2` must name the operator expansion already called `I_Thm`.
+        if inst.alias.is_none() {
+            for sub_inst in &sub.instances {
+                let Some(sub_alias) = &sub_inst.alias else { continue };
+                let prefix = format!("{sub_alias}_");
+                for def in &sub.defs {
+                    let Some(rest) = def.name.strip_prefix(&prefix) else { continue };
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    alias_renames
+                        .entry((sub_alias.clone(), rest.to_string()))
+                        .or_insert_with(|| def.name.clone());
+                }
+            }
+        }
+
         let mut sub_map: HashMap<String, Expr> = HashMap::new();
         for (lhs, rhs) in &inst.substitutions {
             sub_map.insert(lhs.clone(), rhs.clone());
@@ -591,10 +609,153 @@ fn simplify_unchanged_wrappers(module: &mut TlaModule, overrides: &HashMap<Strin
     }
 }
 
+/// TLC addresses a definition's operands with `!1`, `!<<`, `!>>` and `!:`.
+/// `!:` is the definition itself; the others are 1-based expression operands.
+/// An operator name after `!` is an INSTANCE reference and stays untouched.
+fn expand_subexpr_selectors(module: &mut TlaModule) {
+    fn selector(expr: &Expr) -> Option<SubexprStep> {
+        match &expr.kind {
+            ExprKind::Int(n) if *n >= 1 => Some(SubexprStep::Index(*n as usize)),
+            ExprKind::Ident(name) => selector_name(name),
+            _ => None,
+        }
+    }
+    fn selector_name(name: &str) -> Option<SubexprStep> {
+        if let Ok(n) = name.parse::<usize>() {
+            return (n >= 1).then_some(SubexprStep::Index(n));
+        }
+        match name {
+            "<<" | "\u{3008}" | "\u{27e8}" => Some(SubexprStep::First),
+            ">>" | "\u{3009}" | "\u{27e9}" => Some(SubexprStep::Second),
+            ":" => Some(SubexprStep::Identity),
+            _ => None,
+        }
+    }
+    fn steps_of(prefix: &[String], op: &Expr) -> Option<(String, Vec<SubexprStep>)> {
+        let (head, rest) = prefix.split_first()?;
+        let mut steps = Vec::with_capacity(rest.len() + 1);
+        for part in rest {
+            steps.push(selector_name(part)?);
+        }
+        steps.push(selector(op)?);
+        Some((head.clone(), steps))
+    }
+    fn operands(expr: &Expr) -> Vec<Expr> {
+        match &expr.kind {
+            ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, _, _) => {
+                crate::infer::split_conjuncts(expr).into_iter().cloned().collect()
+            }
+            ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, _, _) => {
+                crate::infer::split_disjuncts(expr).into_iter().cloned().collect()
+            }
+            ExprKind::Infix(_, left, right)
+            | ExprKind::Stutter { action: left, vars: right, .. }
+            | ExprKind::Fairness { action: left, vars: right, .. } => {
+                vec![(**left).clone(), (**right).clone()]
+            }
+            ExprKind::Prefix(_, arg) | ExprKind::Postfix(_, arg) => vec![(**arg).clone()],
+            ExprKind::If { cond, then_br, else_br } => {
+                vec![(**cond).clone(), (**then_br).clone(), (**else_br).clone()]
+            }
+            _ => Vec::new(),
+        }
+    }
+    fn select(expr: &Expr, step: SubexprStep) -> Option<Expr> {
+        match step {
+            SubexprStep::Identity => Some(expr.clone()),
+            // `P => Q` numbers the operands, not the implication as one conjunct.
+            // A plain `!1` on any other formula keeps the emitter's conjunct numbering,
+            // where a non-conjunction's only conjunct is the formula itself.
+            SubexprStep::Index(n) => {
+                if let ExprKind::Infix(InfixOp::Implies, left, right) = &expr.kind {
+                    return match n {
+                        1 => Some((**left).clone()),
+                        2 => Some((**right).clone()),
+                        _ => None,
+                    };
+                }
+                let conjs = crate::infer::split_conjuncts(expr);
+                if conjs.len() > 1
+                    || matches!(
+                        expr.kind,
+                        ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, _, _)
+                    )
+                {
+                    return conjs.get(n - 1).copied().cloned();
+                }
+                // `(a = b)!1` is `a`, not the whole formula. A name or number has no operand,
+                // so `!1` there is the formula the emitter already accepted.
+                if let Some(child) = operands(expr).get(n - 1) {
+                    return Some(child.clone());
+                }
+                (n == 1).then(|| expr.clone())
+            }
+            SubexprStep::First | SubexprStep::Second => {
+                let n = if matches!(step, SubexprStep::First) { 1 } else { 2 };
+                operands(expr).get(n - 1).cloned()
+            }
+        }
+    }
+    fn rewrite(expr: &Expr, defs: &HashMap<String, Expr>, depth: usize) -> Expr {
+        if depth > 32 {
+            return expr.clone();
+        }
+        let walked = map_expr_children(expr, &|child| rewrite(child, defs, depth + 1));
+        let ExprKind::ModuleRef { prefix, op } = &walked.kind else {
+            return walked;
+        };
+        let Some((head, steps)) = steps_of(prefix, op) else {
+            return walked;
+        };
+        let Some(mut body) = defs.get(&head).cloned() else {
+            return walked;
+        };
+        for step in steps {
+            let Some(next) = select(&body, step) else {
+                return walked;
+            };
+            body = next;
+        }
+        rewrite(&body, defs, depth + 1)
+    }
+
+    for _ in 0..module.defs.len().saturating_add(1) {
+        let defs: HashMap<String, Expr> = module
+            .defs
+            .iter()
+            .filter(|def| def.params.is_empty())
+            .map(|def| (def.name.clone(), def.body.clone()))
+            .collect();
+        let mut changed = false;
+        for def in &mut module.defs {
+            let body = rewrite(&def.body, &defs, 0);
+            changed |= format!("{body:?}") != format!("{:?}", def.body);
+            def.body = body;
+        }
+        for assume in &mut module.assumes {
+            assume.expr = rewrite(&assume.expr, &defs, 0);
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SubexprStep {
+    Index(usize),
+    First,
+    Second,
+    Identity,
+}
+
 /// Inline non-recursive operator calls whose arguments contain primed expressions (e.g.
 /// `Send(p, req, memInt, memInt')` where `.cfg` overrides `Send <- MCSend` and
 /// `MCSend(p, d, oldMemInt, newMemInt) == newMemInt = <<p, d>>`).
 pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConfig) {
+    // `Spec1 == Thm!1` is the theorem's first operand, not a module import.
+    // Action recognition only follows names, so resolve the selector first.
+    expand_subexpr_selectors(module);
     let mut overrides: HashMap<String, String> = HashMap::new();
     for assign in &cfg.constants {
         if assign.module.is_none()
@@ -1880,12 +2041,63 @@ fn rewrite_param_inst_internal(
     }
 }
 
+/// `J!ThmC!1` is a selector into the aliased operator, not an operator named `1`.
+fn rewrite_aliased_selector(
+    prefix: &[String],
+    op: &Expr,
+    renames: &HashMap<(String, String), String>,
+    span: Span,
+) -> Option<Expr> {
+    fn selector_token(name: &str) -> bool {
+        name.parse::<usize>().ok().is_some_and(|n| n >= 1)
+            || matches!(name, "<<" | ">>" | ":" | "\u{3008}" | "\u{3009}" | "\u{27e8}" | "\u{27e9}")
+    }
+    fn selector_expr(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Int(n) if *n >= 1 => true,
+            ExprKind::Ident(name) => selector_token(name),
+            _ => false,
+        }
+    }
+    let (alias, rest) = prefix.split_first()?;
+    let mut name = Vec::new();
+    let mut selectors = Vec::new();
+    for part in rest {
+        if selector_token(part) {
+            if name.is_empty() {
+                return None;
+            }
+            selectors.push(part.clone());
+        } else if !selectors.is_empty() {
+            return None;
+        } else {
+            name.push(part.as_str());
+        }
+    }
+    if !selector_expr(op) {
+        return None;
+    }
+    let renamed = renames.get(&(alias.clone(), name.join("_")))?;
+    let mut new_prefix = vec![renamed.clone()];
+    new_prefix.extend(selectors);
+    Some(Expr::new(
+        ExprKind::ModuleRef { prefix: new_prefix, op: Box::new(op.clone()) },
+        span,
+    ))
+}
+
 fn rewrite_alias_refs(
     expr: &Expr,
     renames: &HashMap<(String, String), String>,
     param_renames: &HashMap<(String, String), String>,
 ) -> Expr {
     let sp = expr.span;
+    if let ExprKind::ModuleRef { prefix, op } = &expr.kind
+        && prefix.len() >= 2
+        && let Some(rewritten) = rewrite_aliased_selector(prefix, op, renames, sp)
+    {
+        return rewrite_alias_refs(&rewritten, renames, param_renames);
+    }
     if let ExprKind::ModuleRef { prefix, op } = &expr.kind
         && prefix.len() >= 2
     {
