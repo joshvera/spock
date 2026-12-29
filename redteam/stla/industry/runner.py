@@ -91,6 +91,9 @@ def execute(case, root, exe, stage, seconds, code=None, *, sandbox=True, workers
         work = Path(tmp)
         if stage == "check":
             (work / "probe.spock").write_text(code)
+            # `--json` writes the report to stdout. A GPU fallback or cache hit
+            # is a separate `kind: note` line on stderr. invoke merges them;
+            # classify reads that JSONL stream and ignores notes.
             args = ["check", "--json", "--no-cache", "--no-config", "--ignore-expect",
                     "--exact", "--workers", str(workers), "probe.spock"]
         else:

@@ -105,6 +105,51 @@ class IndustryClassificationTests(unittest.TestCase):
         ):
             self.assert_status("invalid-report", 0, REFERENCE, 0, text)
 
+    def test_gpu_fallback_note_does_not_hide_the_report(self):
+        # v0.22 defaults GPU on. `spock check --json` then writes a stderr note
+        # before the report. Merged logs must classify, not return invalid-report.
+        note = json.dumps({
+            "version": 1,
+            "kind": "note",
+            "spec": "probe.spock",
+            "model": "probe",
+            "message": (
+                "spock: GPU ineligible (type Int does not have a finite GPU domain); "
+                "falling back to CPU engine"
+            ),
+        })
+        merged = note + "\n" + report() + "\n"
+        row = self.assert_status("clean-match", 0, REFERENCE, 0, merged)
+        self.assertEqual(row["distinct"], 2000)
+        # The same note may follow the report if the two streams flush late.
+        self.assert_status("clean-match", 0, REFERENCE, 0, report() + "\n" + note)
+        self.assert_status("clean-match", 0, REFERENCE, 0, note + "\n" + note + report())
+        # Raft MCCountPV5, the case that first showed the merged note.
+        measured = REFERENCE.replace("3,000", "2,673,121").replace("2,000", "113,968").replace(
+            "1,000", "21"
+        )
+        raft = note + "\n" + report(distinct=113968, generated=2673121, depth=21)
+        row = self.assert_status("clean-match", 0, measured, 0, raft)
+        self.assertEqual((row["distinct"], row["generated"], row["depth"]), (113968, 2673121, 21))
+        bad = report(outcome={"kind": "invariant", "name": "State::safe"}, trace=[{}])
+        self.assert_status("same-failure-class-review", 12, "Error", 12, note + "\n" + bad)
+        diagnostic = json.dumps({
+            "version": 1, "kind": "diagnostic", "spec": "probe.spock", "model": "probe",
+            "message": "nope", "detail": "nope",
+        })
+        for text in (
+            note,
+            diagnostic + "\n" + report(),
+            note + "\n" + report() + "\n" + report(),
+            json.dumps({"version": True, "kind": "note", "spec": "p", "model": None, "message": "x"})
+            + "\n" + report(),
+            json.dumps({
+                "version": 1, "kind": "note", "spec": "probe.spock", "model": "probe",
+                "message": "x", "outcome": {"kind": "ok"},
+            }) + "\n" + report(),
+        ):
+            self.assert_status("invalid-report", 0, REFERENCE, 0, text)
+
     def test_failures_require_separate_witness_review(self):
         bad = report(outcome={"kind": "invariant", "name": "State::safe"}, trace=[{}])
         self.assert_status("unexpected-status", 0, REFERENCE, 0, bad)

@@ -1,8 +1,9 @@
 //! The `spock` command. `check` (also bare `spock`) and `prove` run the same model suite
 //! (RFD0021): recursive `./spec` discovery or explicit paths, selection, one worker budget,
 //! and typed expectation assessment. `--ignore-expect` gives raw actual-outcome exits.
-//! `--json` keeps each engine's actual report as JSON lines. `trace` never grades
-//! conformance by model expectations.
+//! `--json` keeps each engine's actual report as JSON lines on stdout. Notes are
+//! separate JSON lines on stderr (`kind` is `note`) and are not part of the report.
+//! `trace` never grades conformance by model expectations.
 
 mod cloud_cmd;
 mod cloud_node;
@@ -362,6 +363,9 @@ pub(crate) fn json_stderr_error(message: &str) -> String {
     .to_string()
 }
 
+/// One stderr JSON line for a `--json` note. Callers that merge stdout and stderr
+/// must parse JSON lines and ignore `kind: note`. The actual report is the unique
+/// remaining object; it is not concatenated with this line.
 pub(crate) fn json_stderr_note(spec: &str, model: Option<&str>, message: &str) -> String {
     serde_json::json!({
         "version": 1,

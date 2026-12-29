@@ -40,6 +40,11 @@ class WitnessReplay(unittest.TestCase):
         self.assertEqual(original["witness_review"], "state-value")
         predicate = projection(original, LOG, TRACE)
         self.assertIn('model |-> "right"', predicate)
+        noted = json.dumps({
+            "version": 1, "kind": "note", "spec": "probe.spock", "model": "probe",
+            "message": "spock: GPU ineligible (view); falling back to CPU engine",
+        }) + "\n" + LOG
+        self.assertEqual(projection(original, noted, TRACE), predicate)
         alternate = TRACE.replace('"left"', '"right"')
         self.assertTrue(confirmed(original, 12, alternate, 12, LOG, **MODEL))
         for text in [TRACE, alternate.replace("x = 0", "x = 1"),

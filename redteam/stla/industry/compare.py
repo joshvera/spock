@@ -62,6 +62,53 @@ def _invalid_number(value):
     raise ValueError(f"non-finite report number {value}")
 
 
+def _json_documents(text: str):
+    """Every JSON value in `text`, in order. Whitespace between values is ignored."""
+    decoder = json.JSONDecoder(object_pairs_hook=_unique, parse_constant=_invalid_number)
+    index, values, length = 0, [], len(text)
+    while index < length:
+        while index < length and text[index] in " \t\r\n":
+            index += 1
+        if index == length:
+            break
+        value, index = decoder.raw_decode(text, index)
+        values.append(value)
+    return values
+
+
+def _stderr_note(value) -> bool:
+    """A `--json` stderr note, not an actual report.
+
+    `spock check --json` writes notes with exactly these fields. A report has
+    `outcome` and must not be skipped, even if a later field is named `kind`.
+    """
+    if not isinstance(value, dict) or set(value) != {"version", "kind", "spec", "model", "message"}:
+        return False
+    model = value["model"]
+    return (
+        type(value["version"]) is int
+        and value["version"] == 1
+        and value["kind"] == "note"
+        and isinstance(value["spec"], str)
+        and isinstance(value["message"], str)
+        and (model is None or isinstance(model, str))
+    )
+
+
+def load_check(check: str):
+    """The one actual report in a `spock check --json` log.
+
+    Stdout is the report. Stderr notes are separate JSON lines. Runners that
+    merge the streams, including this harness, therefore pass JSON lines, not
+    one JSON document. Notes anywhere in that stream are ignored. Zero reports,
+    two reports, a diagnostic, or any other extra value is rejected.
+    """
+    reports = [doc for doc in _json_documents(check) if not _stderr_note(doc)]
+    if len(reports) != 1:
+        raise ValueError("expected one check report")
+    return reports[0]
+
+
 # Keep this recognizer deliberately narrow. JSON alone cannot distinguish
 # sets, tuples, maps or enum labels, so use the generated State field types.
 # A concrete path proves witness agreement, never exhaustive search parity.
@@ -431,8 +478,11 @@ def classify(
 ) -> dict:
     """Return a verdict and graph counts for one model named probe.
 
-    Call after successful import. Pass the importer log and generated source to
-    quarantine diagnostics and placeholders. Both streams must be from the same
+    `check` may be one JSON report or JSON lines: the report plus stderr notes
+    from `spock check --json` (a GPU fallback or a cache hit). A note is not a
+    second report. Call after successful import. Pass the importer log and
+    generated source to quarantine diagnostics and placeholders. Both streams
+    must be from the same
     configuration. Supply the original TLC config for finite trace checks.
     Provide the original module for literal constant overrides and
     constant_extension(case, root) for any pinned direct dependency.
@@ -450,7 +500,7 @@ def classify(
         return verdict("check-incomplete")
 
     try:
-        report = json.loads(check, object_pairs_hook=_unique, parse_constant=_invalid_number)
+        report = load_check(check)
     except (ValueError, RecursionError):
         return verdict("invalid-report")
     if (

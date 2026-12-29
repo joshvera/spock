@@ -11,12 +11,12 @@ import tempfile
 
 if __package__:
     from .deadlock_replay import CONFIG, DeadlockPath, parse_spec, wrapper
-    from .compare import _field_name, _snake, _unique, classify
+    from .compare import _field_name, _snake, _unique, classify, load_check
     from .witness_values import Schema, enum_labels, from_json
     from .runner import invoke, populate
 else:
     from deadlock_replay import CONFIG, DeadlockPath, parse_spec, wrapper
-    from compare import _field_name, _snake, _unique, classify
+    from compare import _field_name, _snake, _unique, classify, load_check
     from witness_values import Schema, enum_labels, from_json
     from runner import invoke, populate
 
@@ -135,7 +135,7 @@ def projection(result, check, reference, *, code="", migration="", config="", so
     deadlock = result.get("kind") == "deadlock"
     fields = None
     try:
-        report = json.loads(check, object_pairs_hook=_unique)
+        report = load_check(check)
         if code:
             enums = enum_labels(migration, code, _unique)
             schema = Schema(code, enums, config, source, migration, _snake)
