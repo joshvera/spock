@@ -40,3 +40,33 @@ fn conditional_on_a_bound_value_remains_a_filter() {
         3,
     );
 }
+
+#[test]
+fn branches_align_choices_with_different_intervening_guards() {
+    let module = r"---- MODULE Aligned ----
+EXTENDS Integers
+VARIABLES enabled, votes, age
+Init == /\ enabled \in BOOLEAN
+        /\ IF enabled
+           THEN /\ votes \in 0..2
+                /\ votes > 0
+                /\ age \in 0..(2 \div votes)
+           ELSE /\ votes = 0
+                /\ age = 0
+Next == UNCHANGED <<enabled, votes, age>>
+Good == IF enabled THEN votes > 0 /\ age * votes <= 2 ELSE age = 0 /\ votes = 0
+====";
+    for optimize in [true, false] {
+        let out = migrate_str(
+            module,
+            Some("INIT Init\nNEXT Next\nINVARIANT Good\nCHECK_DEADLOCK FALSE\n"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        let program = spock_types::load("aligned.spock", &out.code, None).unwrap();
+        let report = check(&program, &Options::exact());
+        assert_eq!(report.outcome, Outcome::Ok, "{}", out.code);
+        assert_eq!(report.distinct, 6);
+    }
+}

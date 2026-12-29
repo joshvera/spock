@@ -3683,6 +3683,8 @@ impl<'a> Emitter<'a> {
                 for sc in sub.into_iter().rev() {
                     stack.push(sc);
                 }
+            } else if let Some(clauses) = self.conditional_init_clauses(&c) {
+                flat_conjs.extend(clauses);
             } else {
                 flat_conjs.push(c);
             }
@@ -4079,6 +4081,53 @@ impl<'a> Emitter<'a> {
                 out.push(c.clone());
             }
         }
+    }
+
+    /// Distribute a pure, already-bound selector over aligned initialization
+    /// clauses. Keep each arm's guards in front of the next dependent choice.
+    fn conditional_init_clauses(&self, expr: &Expr) -> Option<Vec<Expr>> {
+        let ExprKind::If { cond, then_br, else_br } = &expr.kind else { return None };
+        let ExprKind::Ident(selector) = &cond.kind else { return None };
+        let left = split_conjuncts(then_br);
+        let right = split_conjuncts(else_br);
+        if left.len() < 2 || right.len() < 2 {
+            return None;
+        }
+        let name = |c: &Expr| match &c.kind {
+            ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _)
+                if let ExprKind::Ident(v) = &lhs.kind
+                    && self.var_set.contains(v.as_str()) =>
+            {
+                Some(v.clone())
+            }
+            _ => None,
+        };
+        let names = left.iter().filter_map(|c| name(c)).collect::<Vec<_>>();
+        if names.len() < 2
+            || names.contains(selector)
+            || !names.iter().cloned().eq(right.iter().filter_map(|c| name(c)))
+        {
+            return None;
+        }
+        let mut left = left.into_iter().peekable();
+        let mut right = right.into_iter().peekable();
+        let mut clauses = Vec::new();
+        let skip = Expr::new(ExprKind::Bool(true), expr.span);
+        while left.peek().is_some() || right.peek().is_some() {
+            let l = left.peek().and_then(|c| name(c));
+            let r = right.peek().and_then(|c| name(c));
+            let then_br = if l.is_none() || r.is_some() { left.next() } else { None };
+            let else_br = if r.is_none() || l.is_some() { right.next() } else { None };
+            clauses.push(Expr::new(
+                ExprKind::If {
+                    cond: cond.clone(),
+                    then_br: Box::new(then_br.unwrap_or(&skip).clone()),
+                    else_br: Box::new(else_br.unwrap_or(&skip).clone()),
+                },
+                expr.span,
+            ));
+        }
+        Some(clauses)
     }
 
     fn init_expr_binds_var(&self, expr: &Expr) -> bool {
