@@ -14,6 +14,10 @@ and says why.
 - **Steps you can't log:** list them in the model, `hidden = [State::lose];`, and any number
   of them may come between two lines.
 
+For CLI installation, language syntax, and the end-to-end bug-hunting workflow, see
+[docs/install.md](../../docs/install.md), [docs/syntax.md](../../docs/syntax.md), and
+[docs/bug_hunting.md](../../docs/bug_hunting.md).
+
 ## Collecting from `tracing` in `cargo test`
 
 Add `spock_trace` with the `tracing` feature in `[dev-dependencies]`:

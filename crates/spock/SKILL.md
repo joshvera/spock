@@ -44,6 +44,8 @@ These suite changes, `Nat`, `exists` and rooted imports are new in 0.14.0.
 `spock skill` prints this file. `spock check --help`, `spock prove --help`,
 `spock test --help`, `spock trace --help`, `spock lint --help`, `spock migrate --help`,
 `spock daemon --help`, `spock mcp --help` and `spock fmt --help` list every option.
+For setup instructions and basic commands, see [docs/install.md](../../docs/install.md); for
+the exhaustive syntax reference, see [docs/syntax.md](../../docs/syntax.md).
 [Moving from 0.13.0 to 0.14.0](../../docs/migration.md) explains the syntax, import and
 exit-code migration.
 
@@ -799,6 +801,10 @@ struct TwoPhase { tm: TM, rms: Map<RM, ResourceManager> }
 
 ## Coming from TLA+
 
+For complete migration walkthroughs (including `spock migrate`), see
+[Migrating from TLA+](../../docs/migrate_from_tla.md) and
+[Migrating from Quint](../../docs/migrate_from_quint.md).
+
 | TLA+ | spock |
 |---|---|
 | `VARIABLES x, pc` | `struct State { x: Int, pc: Map<Proc, Pc> }` |
@@ -820,6 +826,16 @@ struct TwoPhase { tm: TM, rms: Map<RM, ResourceManager> }
 
 ## More
 
+- [Install & quick start](../../docs/install.md) covers setup, basic commands, and project
+  configuration.
+- [Syntax reference](../../docs/syntax.md) is the exhaustive language and syntax reference.
+- [Migrating from TLA+](../../docs/migrate_from_tla.md) and
+  [Migrating from Quint](../../docs/migrate_from_quint.md) walk through porting specs and
+  running `spock migrate`.
+- [Daemon upkeep](../../docs/daemon.md) covers running, watching, and troubleshooting
+  `spock daemon`.
+- [Spec-driven bug hunting](../../docs/bug_hunting.md) covers mapping contracts, driving
+  real implementations, minimizing counterexamples, and proving invariants.
 - [The specs](https://github.com/leostera/spock/tree/main/specs) has 125 specs ported from
   the TLA+ examples, among them Paxos, two-phase commit and the bakery algorithm. Read one
   close to your problem before you write a new one.
