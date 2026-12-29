@@ -16,7 +16,8 @@ else:
 
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
-RANGE = r"[-+\w ]+\.\.=?[-+\w ]+"
+BOUND = rf"(?:{IDENT}|\d+)"
+RANGE = rf"[+-]?{BOUND} *\.\.=? *[+-]?{BOUND}(?: *[-+*] *{BOUND})*"
 STRING = r'"[^"\\\x00-\x1f]*"'
 INTEGER = r"-?(?:0|[1-9][0-9]*)"
 
@@ -349,10 +350,13 @@ class Schema:
                 continue
             raw, value = item.groups()
             if ty == name:
-                self.require_identity(raw)
-                if values[0] != raw:
+                # A scalar alias (e.g. InitLeader = s1) is unambiguous
+                # only if the target is independently pinned as a model value.
+                if not re.fullmatch(IDENT, value) or values[0] != value:
                     raise Unsupported
-                atoms = {raw}
+                self.require_constant(raw, item.start(1))
+                self.require_identity(value)
+                atoms = {value}
             else:
                 self.require_constant(raw, item.start(1))
                 generated = re.fullmatch(r"\{([^{}]*)\}", values[0])
@@ -361,8 +365,10 @@ class Schema:
                 atoms = domain(value[1:-1])
                 if atoms != domain(generated[1]):
                     raise Unsupported
-            if atoms & members:
-                raise Unsupported
+            # A member shared by independently verified subsets must have
+            # the same bare identity in the configuration and the model.
+            for atom in atoms & members:
+                self.require_identity(atom)
             members.update(atoms)
         if len(constants) < 2 or members != declared:
             raise Unsupported
@@ -389,16 +395,19 @@ class Schema:
         if not directives or directives[-1] not in ("CONSTANT", "CONSTANTS"):
             raise Unsupported
 
-    def optional_atom(self, inner):
+    def optional_value(self, inner):
         # No decoding of arbitrary None values: demand a single named
-        # sentinel, a bare self-binding and disjoint present-value atoms.
-        if inner[0] != "atom" or self.migration.count("sentinel name:") != 1:
+        # sentinel and a bare self-binding. Records and quoted enum
+        # labels are disjoint from bare atoms by construction.
+        if inner[0] not in ("atom", "record", "enum", "Int") or self.migration.count("sentinel name:") != 1:
             raise Unsupported
         label = re.search(
             rf"^  - sentinel collapse: lowered None sentinel to Option<T>\n"
             rf"  - sentinel name: ({IDENT})$", self.migration, re.MULTILINE
         )
-        if not label or label[1] in inner[1] or self.migration.count("sentinel collapse:") != 1:
+        if not label or self.migration.count("sentinel collapse:") != 1:
+            raise Unsupported
+        if inner[0] == "atom" and label[1] in inner[1]:
             raise Unsupported
         self.require_identity(label[1])
         return ("optional", inner, label[1])
@@ -659,7 +668,7 @@ class Schema:
                 if helper or arity != len(inner) - 1:
                     raise Unsupported
                 return ("present", inner)
-            return self.optional_atom(inner)
+            return self.optional_value(inner)
         if name in ("Set", "Seq", "Map"):
             src.require("<")
             local = field if f"sentinel name: {DEFAULT}" in self.migration else None
@@ -831,7 +840,11 @@ class PrintedValue(Reader):
             return self.read(STRING + "|" + IDENT)
         if kind == "atom_or_zero":
             return "0" if self.take("0") else self.parse(ty[1])
-        if kind in ("atom", "optional"):
+        if kind == "optional":
+            if ty[1][0] == "atom":
+                return self.read(IDENT)
+            return ty[2] if self.take(ty[2]) else self.parse(ty[1])
+        if kind == "atom":
             return self.read(IDENT)
         if kind in ("String", "enum"):
             return self.read(STRING)

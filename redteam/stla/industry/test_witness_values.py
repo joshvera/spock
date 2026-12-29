@@ -249,6 +249,18 @@ const OPS: Set<OpsAtom>;
         ):
             self.assertEqual(verdict(**change), "same-failure-class-review", change)
 
+        # Aliases and overlapping subsets need the exact same spelling on
+        # both sides and an independent identity for every shared atom.
+        shared = "const FIRST: OpsAtom;\nconst EXTRA: Set<OpsAtom>;\n" + code.replace(
+            "    const OWNER =", "    const FIRST = a;\n    const EXTRA = {a, b};\n    const OWNER ="
+        )
+        bound = cfg + "    First = a\n    Extra = {b, a}\n    a = a\n    b = b\n"
+        self.assertEqual(verdict(shared, bound), "witness-match")
+        for bad in ("    a = a\n", "    b = b\n", "    First = a\n", "    Extra = {b, a}\n"):
+            self.assertEqual(verdict(shared, bound.replace(bad, "")), "same-failure-class-review")
+        for old, new in (("FIRST = a", "FIRST = b"), ("EXTRA = {a, b}", "EXTRA = {b}")):
+            self.assertEqual(verdict(shared.replace(old, new), bound), "same-failure-class-review")
+
     def check(self, *, ref=None, values=None, domain="n1, n2", cfg="n2, n1", expected=False):
         code = "type Nodes;\n" + SOURCE.replace("ids: Set<Int>", "ids: Set<Nodes>")
         code = code.replace("model probe { ", "model probe {\n    type Nodes = {" + domain + "};\n    ")
@@ -419,6 +431,46 @@ VARIABLES x, y
         self.check(code=code.replace("type Statuses = {Idle, Busy}", "type Statuses = {Busy}"),
                    module=module)
         self.check(code="const IDLE: Statuses;\n" + code, module=module)
+
+    def test_optional_record_fields_keep_enum_labels_and_numeric_bounds(self):
+        code = """type Status =
+    | Nil
+    | Busy
+
+type Partitions = 1..=NUM_TOPICS * MAX_PER_TOPIC;
+struct Reply {
+    error: Option<Status>, partition: Partitions, epoch: Option<0..=4 + 2 * MAX + EXTRA>,
+}
+""" + SOURCE.replace("phase: String", "phase: Option<Reply>")
+        log = (self.log + '  - string-set enums: synthesized 1 compact unit enum(s)\n'
+               '  - string-set labels: {"Status":[["Nil","Nil"],["Busy","Busy"]]}\n')
+        ref = TRACE.replace('"idle"', 'Nil').replace(
+            '"busy"', '[error |-> "Nil", partition |-> 3, epoch |-> 0]'
+        ).replace('"done"', '[error |-> Nil, partition |-> 1, epoch |-> Nil]')
+        frames = json.loads(failure())["trace"]
+        for frame, value in zip(frames, (
+            "None",
+            {"Some": {"error": {"Some": "Nil"}, "partition": 3, "epoch": {"Some": 0}}},
+            {"Some": {"error": "None", "partition": 1, "epoch": "None"}},
+        )):
+            frame["state"]["phase"] = value
+
+        def verdict(trace=ref, text=code, report=log, config=self.config):
+            return classify(12, trace, 12, failure(trace=frames), code=text, config=config,
+                            migration=report)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for change in (
+            dict(trace=ref.replace('"Nil"', 'Nil')),
+            dict(trace=ref.replace("epoch |-> 0", "epoch |-> Nil")),
+            dict(trace=ref.replace("partition |-> 1", "partition |-> 2")),
+            dict(trace=ref.replace("error |-> Nil", 'error |-> "Nil"')),
+            dict(text=code.replace(" * MAX_PER_TOPIC", " * ")),
+            dict(text=code.replace("0..=4", "0..=4()")),
+            dict(report=log.replace('["Nil","Nil"]', '["nil","Nil"]')),
+            dict(config=self.config.replace("Nil = Nil", "Nil = Busy")),
+        ):
+            self.assertEqual(verdict(**change), "same-failure-class-review", change)
 
     def test_sentinel_and_all_atoms_require_exact_bindings(self):
         self.check(valid=True)
