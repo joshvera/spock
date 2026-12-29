@@ -365,6 +365,430 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
     merged
 }
 
+const LET_INSTANCE_PREFIX: &str = "!instance!";
+
+fn encode_let_instance(inst: InstanceDef) -> OpDef {
+    let alias = inst.alias.unwrap_or_default();
+    let sp = inst.span;
+    OpDef {
+        name: format!("{LET_INSTANCE_PREFIX}{alias}"),
+        params: inst.params,
+        body: Expr::new(
+            ExprKind::ModuleRef {
+                prefix: vec![inst.module],
+                op: Box::new(Expr::new(ExprKind::RecordLit(inst.substitutions), sp)),
+            },
+            sp,
+        ),
+        is_local: true,
+        is_recursive: false,
+        is_theorem: false,
+        span: sp,
+    }
+}
+
+fn decode_let_instance(def: &OpDef) -> Option<InstanceDef> {
+    let suffix = def.name.strip_prefix(LET_INSTANCE_PREFIX)?;
+    let ExprKind::ModuleRef { prefix, op } = &def.body.kind else {
+        return None;
+    };
+    let module = prefix.first()?.clone();
+    let ExprKind::RecordLit(substitutions) = &op.kind else {
+        return None;
+    };
+    Some(InstanceDef {
+        alias: (!suffix.is_empty()).then(|| suffix.to_string()),
+        params: def.params.clone(),
+        module,
+        substitutions: substitutions.clone(),
+        is_local: true,
+        span: def.span,
+    })
+}
+
+fn strip_unexpanded_let_instances_expr(expr: &Expr) -> Expr {
+    if let ExprKind::Let { defs, body } = &expr.kind {
+        let new_defs = defs
+            .iter()
+            .filter(|d| !d.name.starts_with(LET_INSTANCE_PREFIX))
+            .map(|d| {
+                let mut nd = d.clone();
+                nd.body = strip_unexpanded_let_instances_expr(&d.body);
+                nd
+            })
+            .collect();
+        return Expr::new(
+            ExprKind::Let {
+                defs: new_defs,
+                body: Box::new(strip_unexpanded_let_instances_expr(body)),
+            },
+            expr.span,
+        );
+    }
+    map_expr_children(expr, &strip_unexpanded_let_instances_expr)
+}
+
+fn strip_unexpanded_let_instances(module: &mut TlaModule) {
+    for d in &mut module.defs {
+        d.body = strip_unexpanded_let_instances_expr(&d.body);
+    }
+    for a in &mut module.assumes {
+        a.expr = strip_unexpanded_let_instances_expr(&a.expr);
+    }
+}
+
+fn load_instance_module(
+    inst_module: &str,
+    parent_name: &str,
+    dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<TlaModule, String> {
+    if let Some(sub_path) = find_module_file(inst_module, dir) {
+        let sub_canon =
+            sub_path.canonicalize().map_err(|e| format!("{}: {e}", sub_path.display()))?;
+        if !visited.insert(sub_canon.clone()) {
+            return Err(format!("cyclic INSTANCE {inst_module}"));
+        }
+        let sub_graph = load_module_graph(&sub_path)?;
+        if sub_graph.last().is_none_or(|m| m.name != inst_module) {
+            return Err(format!("{} does not declare module {inst_module}", sub_path.display()));
+        }
+        let mut m = merge_extended_modules(sub_graph);
+        expand_aliased_instances_rec(&mut m, sub_path.parent().unwrap_or(dir), visited)?;
+        visited.remove(&sub_canon);
+        Ok(m)
+    } else if let Some((found_mod, mut rest_inline)) = find_inline_module_in_dir(inst_module, dir) {
+        let marker = dir.join(format!("__inline__{inst_module}"));
+        if !visited.insert(marker.clone()) {
+            return Err(format!("cyclic INSTANCE {inst_module}"));
+        }
+        let mut v = HashSet::new();
+        let mut ord = Vec::new();
+        load_module_deps(found_mod, dir, &mut v, &mut ord, &mut rest_inline)?;
+        let mut m = merge_extended_modules(ord);
+        expand_aliased_instances_rec(&mut m, dir, visited)?;
+        visited.remove(&marker);
+        Ok(m)
+    } else {
+        Err(format!("{parent_name}: cannot resolve INSTANCE {inst_module}"))
+    }
+}
+
+struct ExpandedInstance {
+    defs: Vec<OpDef>,
+    alias_renames: HashMap<(String, String), String>,
+    param_inst_renames: HashMap<(String, String), String>,
+    alias_expr_renames: HashMap<(String, String), Expr>,
+}
+
+fn expand_single_instance(
+    inst: &InstanceDef,
+    sub: &TlaModule,
+    parent_consts: &HashSet<String>,
+    parent_vars: &HashSet<String>,
+    parent_defs: &HashSet<String>,
+    is_let_local: bool,
+) -> Result<ExpandedInstance, String> {
+    let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
+    let mut param_inst_renames: HashMap<(String, String), String> = HashMap::new();
+    let mut alias_expr_renames: HashMap<(String, String), Expr> = HashMap::new();
+    let mut added_defs: Vec<OpDef> = Vec::new();
+
+    // An unaliased INSTANCE imports the target's instance aliases.
+    // `I!Thm!2` must name the operator expansion already called `I_Thm`.
+    if inst.alias.is_none() {
+        for sub_inst in &sub.instances {
+            let Some(sub_alias) = &sub_inst.alias else { continue };
+            let prefix = format!("{sub_alias}_");
+            for def in &sub.defs {
+                let Some(rest) = def.name.strip_prefix(&prefix) else { continue };
+                if rest.is_empty() {
+                    continue;
+                }
+                alias_renames
+                    .entry((sub_alias.clone(), rest.to_string()))
+                    .or_insert_with(|| def.name.clone());
+            }
+        }
+    }
+
+    let mut sub_map: HashMap<String, Expr> = HashMap::new();
+    for (lhs, rhs) in &inst.substitutions {
+        sub_map.insert(lhs.clone(), rhs.clone());
+    }
+    // Also resolve aliased references to constants/variables of the instanced module
+    // (e.g. `N!NoBlock` in MCNano where `NoBlock` is a CONSTANT of `Nano.tla`)!
+    if let Some(alias) = &inst.alias {
+        for c in &sub.constants {
+            match sub_map.get(&c.name) {
+                Some(Expr { kind: ExprKind::Ident(n), .. }) => {
+                    alias_renames.insert((alias.clone(), c.name.clone()), n.clone());
+                }
+                Some(expr) if is_let_local => {
+                    alias_expr_renames.insert((alias.clone(), c.name.clone()), expr.clone());
+                }
+                _ => {
+                    alias_renames.insert((alias.clone(), c.name.clone()), c.name.clone());
+                }
+            }
+        }
+        for v in &sub.variables {
+            match sub_map.get(v) {
+                Some(Expr { kind: ExprKind::Ident(n), .. }) => {
+                    alias_renames.insert((alias.clone(), v.clone()), n.clone());
+                }
+                Some(expr) if is_let_local => {
+                    alias_expr_renames.insert((alias.clone(), v.clone()), expr.clone());
+                }
+                _ => {
+                    alias_renames.insert((alias.clone(), v.clone()), v.clone());
+                }
+            }
+        }
+    }
+
+    // Map internal operator definitions of the instanced module to `{alias}_{name}` (or
+    // unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless explicitly substituted
+    // or overridden by a same-named constant/var/type in parent.
+    let mut to_emit = Vec::new();
+    let mut internal_param_ops: HashMap<String, String> = HashMap::new();
+    for d in &sub.defs {
+        if let Some(rep) = sub_map.get(&d.name) {
+            if let Some(alias) = &inst.alias
+                && is_let_local
+            {
+                match &rep.kind {
+                    ExprKind::Ident(n) => {
+                        alias_renames.insert((alias.clone(), d.name.clone()), n.clone());
+                    }
+                    _ => {
+                        alias_expr_renames.insert((alias.clone(), d.name.clone()), rep.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        if d.params.is_empty()
+            && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet)
+            && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
+        {
+            continue;
+        }
+        if (!is_let_local || inst.alias.is_none()) && parent_vars.contains(&d.name) {
+            continue;
+        }
+        if let Some(alias) = &inst.alias {
+            let prefixed = format!("{alias}_{}", d.name);
+            if !inst.params.is_empty() {
+                internal_param_ops.insert(d.name.clone(), prefixed.clone());
+                param_inst_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
+                let mut nd = d.clone();
+                let mut new_params: Vec<OpParam> = inst.params.clone();
+                new_params.extend(nd.params);
+                nd.params = new_params;
+                to_emit.push((prefixed, nd));
+            } else {
+                sub_map.insert(
+                    d.name.clone(),
+                    Expr::new(ExprKind::Ident(prefixed.clone()), d.span),
+                );
+                alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
+                to_emit.push((prefixed, d.clone()));
+            }
+        } else if is_let_local || !parent_defs.contains(&d.name) {
+            to_emit.push((d.name.clone(), d.clone()));
+        }
+    }
+
+    // The current values of two formals may coincide without their
+    // existentially bound successors being the same variable.
+    let mut targets = HashSet::new();
+    let shared_target = sub.variables.iter().any(|v| {
+        let target = match sub_map.get(v).map(|e| &e.kind) {
+            Some(ExprKind::Ident(name)) => name,
+            None => v,
+            _ => return false,
+        };
+        !targets.insert(target)
+    });
+    for (prefixed, mut d) in to_emit {
+        let mut local_map = sub_map.clone();
+        for p in &d.params {
+            local_map.remove(&p.name);
+        }
+        d.name = prefixed;
+        if !inst.params.is_empty() && !internal_param_ops.is_empty() {
+            let pnames: Vec<String> = inst.params.iter().map(|p| p.name.clone()).collect();
+            d.body = rewrite_param_inst_internal(&d.body, &internal_param_ops, &pnames);
+        }
+        if shared_target {
+            d.body = separate_witnesses(&d.body, sub, false, &mut 4096, 0)?;
+        }
+        d.body = crate::action::subst_expr(&d.body, &local_map);
+        added_defs.push(d);
+    }
+
+    Ok(ExpandedInstance {
+        defs: added_defs,
+        alias_renames,
+        param_inst_renames,
+        alias_expr_renames,
+    })
+}
+
+fn collect_all_idents(expr: &Expr, out: &mut HashSet<String>) {
+    if let ExprKind::Ident(n) = &expr.kind {
+        out.insert(n.clone());
+        return;
+    }
+    let _ = map_expr_children_mut(expr, &mut |c| {
+        collect_all_idents(c, out);
+        Expr::new(ExprKind::Bool(false), c.span)
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_let_instances_in_expr(
+    expr: &Expr,
+    parent_name: &str,
+    parent_consts: &HashSet<String>,
+    parent_vars: &HashSet<String>,
+    parent_defs: &HashSet<String>,
+    dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<Expr, String> {
+    if let ExprKind::Let { defs, body } = &expr.kind {
+        let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
+        let mut param_inst_renames: HashMap<(String, String), String> = HashMap::new();
+        let mut alias_expr_renames: HashMap<(String, String), Expr> = HashMap::new();
+        let mut tagged_defs: Vec<(OpDef, bool)> = Vec::new();
+        let mut had_instance = false;
+
+        for ld in defs {
+            let mut rew_body = if !alias_renames.is_empty()
+                || !param_inst_renames.is_empty()
+                || !alias_expr_renames.is_empty()
+            {
+                rewrite_alias_refs(&ld.body, &alias_renames, &param_inst_renames, &alias_expr_renames)
+            } else {
+                ld.body.clone()
+            };
+            rew_body = expand_let_instances_in_expr(
+                &rew_body,
+                parent_name,
+                parent_consts,
+                parent_vars,
+                parent_defs,
+                dir,
+                visited,
+            )?;
+
+            let mut updated_ld = ld.clone();
+            updated_ld.body = rew_body;
+            if let Some(inst) = decode_let_instance(&updated_ld) {
+                had_instance = true;
+                if is_stdlib_module(&inst.module) {
+                    continue;
+                }
+                let sub = load_instance_module(&inst.module, parent_name, dir, visited)?;
+                let expanded = expand_single_instance(
+                    &inst,
+                    &sub,
+                    parent_consts,
+                    parent_vars,
+                    parent_defs,
+                    true,
+                )?;
+                alias_renames.extend(expanded.alias_renames);
+                param_inst_renames.extend(expanded.param_inst_renames);
+                alias_expr_renames.extend(expanded.alias_expr_renames);
+                for mut d in expanded.defs {
+                    d.is_local = true;
+                    tagged_defs.push((d, true));
+                }
+            } else {
+                tagged_defs.push((updated_ld, false));
+            }
+        }
+
+        let mut new_body = if !alias_renames.is_empty()
+            || !param_inst_renames.is_empty()
+            || !alias_expr_renames.is_empty()
+        {
+            rewrite_alias_refs(body, &alias_renames, &param_inst_renames, &alias_expr_renames)
+        } else {
+            (**body).clone()
+        };
+        new_body = expand_let_instances_in_expr(
+            &new_body,
+            parent_name,
+            parent_consts,
+            parent_vars,
+            parent_defs,
+            dir,
+            visited,
+        )?;
+
+        let final_defs = if had_instance {
+            // Keep only user-written LET bindings plus transitively referenced instance defs,
+            // preserving declaration order so unused actions/theorems are not evaluated eagerly.
+            let mut needed: HashSet<String> = HashSet::new();
+            collect_all_idents(&new_body, &mut needed);
+            for (d, from_inst) in &tagged_defs {
+                if !from_inst {
+                    collect_all_idents(&d.body, &mut needed);
+                }
+            }
+            loop {
+                let prev = needed.len();
+                for (d, from_inst) in &tagged_defs {
+                    if *from_inst && needed.contains(&d.name) {
+                        collect_all_idents(&d.body, &mut needed);
+                    }
+                }
+                if needed.len() == prev {
+                    break;
+                }
+            }
+            tagged_defs
+                .into_iter()
+                .filter(|(d, from_inst)| !from_inst || needed.contains(&d.name))
+                .map(|(d, _)| d)
+                .collect()
+        } else {
+            tagged_defs.into_iter().map(|(d, _)| d).collect()
+        };
+
+        return Ok(Expr::new(
+            ExprKind::Let { defs: final_defs, body: Box::new(new_body) },
+            expr.span,
+        ));
+    }
+
+    let mut err = None;
+    let mapped = map_expr_children_mut(expr, &mut |c| {
+        if err.is_some() {
+            return c.clone();
+        }
+        match expand_let_instances_in_expr(
+            c,
+            parent_name,
+            parent_consts,
+            parent_vars,
+            parent_defs,
+            dir,
+            visited,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                err = Some(e);
+                c.clone()
+            }
+        }
+    });
+    err.map_or(Ok(mapped), Err)
+}
+
 /// Expand aliased `INSTANCE` declarations (e.g., `V == INSTANCE Voting`,
 /// `InChan == INSTANCE Channel WITH Data <- Message, chan <- in`) by loading the target module
 /// from `dir` (or sibling subdirectories under `dir.parent()`), substituting `WITH` bindings,
@@ -396,160 +820,30 @@ fn expand_aliased_instances_rec(
         if inst.alias.is_none() && inst.substitutions.is_empty() && inst.params.is_empty() {
             continue;
         }
-        let sub = if let Some(sub_path) = find_module_file(&inst.module, dir) {
-            let sub_canon =
-                sub_path.canonicalize().map_err(|e| format!("{}: {e}", sub_path.display()))?;
-            if !visited.insert(sub_canon.clone()) {
-                return Err(format!("cyclic INSTANCE {}", inst.module));
-            }
-            let sub_graph = load_module_graph(&sub_path)?;
-            if sub_graph.last().is_none_or(|m| m.name != inst.module) {
-                return Err(format!(
-                    "{} does not declare module {}",
-                    sub_path.display(),
-                    inst.module
-                ));
-            }
-            let mut m = merge_extended_modules(sub_graph);
-            expand_aliased_instances_rec(&mut m, sub_path.parent().unwrap_or(dir), visited)?;
-            visited.remove(&sub_canon);
-            m
-        } else if let Some((found_mod, mut rest_inline)) =
-            find_inline_module_in_dir(&inst.module, dir)
-        {
-            let marker = dir.join(format!("__inline__{}", inst.module));
-            if !visited.insert(marker.clone()) {
-                return Err(format!("cyclic INSTANCE {}", inst.module));
-            }
-            let mut v = HashSet::new();
-            let mut ord = Vec::new();
-            load_module_deps(found_mod, dir, &mut v, &mut ord, &mut rest_inline)?;
-            let mut m = merge_extended_modules(ord);
-            expand_aliased_instances_rec(&mut m, dir, visited)?;
-            visited.remove(&marker);
-            m
-        } else {
-            return Err(format!("{}: cannot resolve INSTANCE {}", merged.name, inst.module));
-        };
-
-        // An unaliased INSTANCE imports the target's instance aliases.
-        // `I!Thm!2` must name the operator expansion already called `I_Thm`.
-        if inst.alias.is_none() {
-            for sub_inst in &sub.instances {
-                let Some(sub_alias) = &sub_inst.alias else { continue };
-                let prefix = format!("{sub_alias}_");
-                for def in &sub.defs {
-                    let Some(rest) = def.name.strip_prefix(&prefix) else { continue };
-                    if rest.is_empty() {
-                        continue;
-                    }
-                    alias_renames
-                        .entry((sub_alias.clone(), rest.to_string()))
-                        .or_insert_with(|| def.name.clone());
-                }
-            }
-        }
-
-        let mut sub_map: HashMap<String, Expr> = HashMap::new();
-        for (lhs, rhs) in &inst.substitutions {
-            sub_map.insert(lhs.clone(), rhs.clone());
-        }
-        // Also resolve aliased references to constants/variables of the instanced module
-        // (e.g. `N!NoBlock` in MCNano where `NoBlock` is a CONSTANT of `Nano.tla`)!
-        if let Some(alias) = &inst.alias {
-            for c in &sub.constants {
-                let target = match sub_map.get(&c.name) {
-                    Some(Expr { kind: ExprKind::Ident(n), .. }) => n.clone(),
-                    _ => c.name.clone(),
-                };
-                alias_renames.insert((alias.clone(), c.name.clone()), target);
-            }
-            for v in &sub.variables {
-                let target = match sub_map.get(v) {
-                    Some(Expr { kind: ExprKind::Ident(n), .. }) => n.clone(),
-                    _ => v.clone(),
-                };
-                alias_renames.insert((alias.clone(), v.clone()), target);
-            }
-        }
-
-        // Map internal operator definitions of the instanced module to `{alias}_{name}` (or
-        // unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless explicitly substituted
-        // or overridden by a same-named constant/var/type in parent.
-        let mut to_emit = Vec::new();
-        let mut internal_param_ops: HashMap<String, String> = HashMap::new();
-        for d in &sub.defs {
-            if sub_map.contains_key(&d.name) {
-                continue;
-            }
-            if d.params.is_empty()
-                && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet)
-                && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
-            {
-                continue;
-            }
-            if parent_vars.contains(&d.name) {
-                continue;
-            }
-            if let Some(alias) = &inst.alias {
-                let prefixed = format!("{alias}_{}", d.name);
-                if !inst.params.is_empty() {
-                    internal_param_ops.insert(d.name.clone(), prefixed.clone());
-                    param_inst_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
-                    let mut nd = d.clone();
-                    let mut new_params: Vec<OpParam> = inst.params.clone();
-                    new_params.extend(nd.params);
-                    nd.params = new_params;
-                    to_emit.push((prefixed, nd));
-                } else {
-                    sub_map.insert(
-                        d.name.clone(),
-                        Expr::new(ExprKind::Ident(prefixed.clone()), d.span),
-                    );
-                    alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
-                    to_emit.push((prefixed, d.clone()));
-                }
-            } else if !parent_defs.contains(&d.name) {
-                to_emit.push((d.name.clone(), d.clone()));
-            }
-        }
-
-        // The current values of two formals may coincide without their
-        // existentially bound successors being the same variable.
-        let mut targets = HashSet::new();
-        let shared_target = sub.variables.iter().any(|v| {
-            let target = match sub_map.get(v).map(|e| &e.kind) {
-                Some(ExprKind::Ident(name)) => name,
-                None => v,
-                _ => return false,
-            };
-            !targets.insert(target)
-        });
-        for (prefixed, mut d) in to_emit {
-            let mut local_map = sub_map.clone();
-            for p in &d.params {
-                local_map.remove(&p.name);
-            }
-            d.name = prefixed;
-            if !inst.params.is_empty() && !internal_param_ops.is_empty() {
-                let pnames: Vec<String> = inst.params.iter().map(|p| p.name.clone()).collect();
-                d.body = rewrite_param_inst_internal(&d.body, &internal_param_ops, &pnames);
-            }
-            if shared_target {
-                d.body = separate_witnesses(&d.body, &sub, false, &mut 4096, 0)?;
-            }
-            d.body = crate::action::subst_expr(&d.body, &local_map);
-            added_defs.push(d);
-        }
+        let sub = load_instance_module(&inst.module, &merged.name, dir, visited)?;
+        let expanded = expand_single_instance(
+            inst,
+            &sub,
+            &parent_consts,
+            &parent_vars,
+            &parent_defs,
+            false,
+        )?;
+        alias_renames.extend(expanded.alias_renames);
+        param_inst_renames.extend(expanded.param_inst_renames);
+        added_defs.extend(expanded.defs);
     }
 
+    let empty_expr_renames = HashMap::new();
     if !alias_renames.is_empty() || !param_inst_renames.is_empty() {
         // Rewrite `Alias!Op`, `Alias!Op(args)`, and parameterized `Alias(a)!Op` in existing defs.
         for d in &mut merged.defs {
-            d.body = rewrite_alias_refs(&d.body, &alias_renames, &param_inst_renames);
+            d.body =
+                rewrite_alias_refs(&d.body, &alias_renames, &param_inst_renames, &empty_expr_renames);
         }
         for a in &mut merged.assumes {
-            a.expr = rewrite_alias_refs(&a.expr, &alias_renames, &param_inst_renames);
+            a.expr =
+                rewrite_alias_refs(&a.expr, &alias_renames, &param_inst_renames, &empty_expr_renames);
         }
     }
     if !added_defs.is_empty() {
@@ -557,6 +851,32 @@ fn expand_aliased_instances_rec(
         let mut existing = std::mem::take(&mut merged.defs);
         added_defs.append(&mut existing);
         merged.defs = added_defs;
+    }
+
+    // Expand `LET M == INSTANCE Mod [WITH ...] IN ...` bindings in defs and assumptions.
+    let parent_name = merged.name.clone();
+    let all_parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
+    for d in &mut merged.defs {
+        d.body = expand_let_instances_in_expr(
+            &d.body,
+            &parent_name,
+            &parent_consts,
+            &parent_vars,
+            &all_parent_defs,
+            dir,
+            visited,
+        )?;
+    }
+    for a in &mut merged.assumes {
+        a.expr = expand_let_instances_in_expr(
+            &a.expr,
+            &parent_name,
+            &parent_consts,
+            &parent_vars,
+            &all_parent_defs,
+            dir,
+            visited,
+        )?;
     }
 
     // Lower higher-order operator calls (e.g. `ChooseOne(S, LAMBDA x : ...)`) and hoist recursive
@@ -1128,6 +1448,9 @@ fn expand_local_op_calls(expr: &Expr, local_ops: &HashMap<String, OpDef>, depth:
 /// Inline calls to operators with higher-order parameters (`P(_)`, `Op(_, _)`) and beta-reduce
 /// `LAMBDA` / operator-reference arguments so Spock doesn't need higher-order function values.
 pub fn inline_higher_order_ops(module: &mut TlaModule) {
+    // Strip any unexpanded LET-bound instance sentinels (e.g. in `migrate_str`, which skips
+    // `expand_aliased_instances`) so unresolved `M!Op` references reach the emitter cleanly.
+    strip_unexpanded_let_instances(module);
     let mut ho_defs: HashMap<String, OpDef> = module
         .defs
         .iter()
@@ -2093,13 +2416,36 @@ fn rewrite_alias_refs(
     expr: &Expr,
     renames: &HashMap<(String, String), String>,
     param_renames: &HashMap<(String, String), String>,
+    expr_renames: &HashMap<(String, String), Expr>,
 ) -> Expr {
     let sp = expr.span;
+    if let ExprKind::Let { defs, body } = &expr.kind
+        && defs.iter().any(|d| d.name.starts_with(LET_INSTANCE_PREFIX))
+    {
+        let mut active_renames = renames.clone();
+        let mut active_param = param_renames.clone();
+        let mut active_expr = expr_renames.clone();
+        let mut new_defs = Vec::with_capacity(defs.len());
+        for ld in defs {
+            let mut nd = ld.clone();
+            nd.body = rewrite_alias_refs(&ld.body, &active_renames, &active_param, &active_expr);
+            if let Some(alias) = ld.name.strip_prefix(LET_INSTANCE_PREFIX)
+                && !alias.is_empty()
+            {
+                active_renames.retain(|(a, _), _| a != alias);
+                active_param.retain(|(a, _), _| a != alias);
+                active_expr.retain(|(a, _), _| a != alias);
+            }
+            new_defs.push(nd);
+        }
+        let new_body = rewrite_alias_refs(body, &active_renames, &active_param, &active_expr);
+        return Expr::new(ExprKind::Let { defs: new_defs, body: Box::new(new_body) }, sp);
+    }
     if let ExprKind::ModuleRef { prefix, op } = &expr.kind
         && prefix.len() >= 2
         && let Some(rewritten) = rewrite_aliased_selector(prefix, op, renames, sp)
     {
-        return rewrite_alias_refs(&rewritten, renames, param_renames);
+        return rewrite_alias_refs(&rewritten, renames, param_renames, expr_renames);
     }
     if let ExprKind::ModuleRef { prefix, op } = &expr.kind
         && prefix.len() >= 2
@@ -2119,7 +2465,7 @@ fn rewrite_alias_refs(
                     if let Some(prefixed) = renames.get(&(alias.clone(), key)) {
                         let new_args = args
                             .iter()
-                            .map(|a| rewrite_alias_refs(a, renames, param_renames))
+                            .map(|a| rewrite_alias_refs(a, renames, param_renames, expr_renames))
                             .collect();
                         return Expr::new(
                             ExprKind::Apply {
@@ -2149,7 +2495,20 @@ fn rewrite_alias_refs(
             let args_str = &raw_alias[lparen + 1..raw_alias.len() - 1];
             let inst_args: Vec<Expr> = args_str
                 .split(',')
-                .map(|s| Expr::new(ExprKind::Ident(s.trim().to_string()), sp))
+                .map(|s| {
+                    let t = s.trim();
+                    if let Ok(n) = t.parse::<i64>() {
+                        Expr::new(ExprKind::Int(n), sp)
+                    } else if t == "TRUE" {
+                        Expr::new(ExprKind::Bool(true), sp)
+                    } else if t == "FALSE" {
+                        Expr::new(ExprKind::Bool(false), sp)
+                    } else if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+                        Expr::new(ExprKind::Str(t[1..t.len() - 1].to_string()), sp)
+                    } else {
+                        Expr::new(ExprKind::Ident(t.to_string()), sp)
+                    }
+                })
                 .collect();
             match &op.kind {
                 ExprKind::Ident(name) => {
@@ -2170,7 +2529,8 @@ fn rewrite_alias_refs(
                     {
                         let mut new_args = inst_args;
                         for a in args {
-                            new_args.push(rewrite_alias_refs(a, renames, param_renames));
+                            new_args
+                                .push(rewrite_alias_refs(a, renames, param_renames, expr_renames));
                         }
                         return Expr::new(
                             ExprKind::Apply {
@@ -2193,31 +2553,44 @@ fn rewrite_alias_refs(
                 if let Some(prefixed) = renames.get(&(alias.clone(), name.clone())) {
                     return Expr::new(ExprKind::Ident(prefixed.clone()), sp);
                 }
+                if let Some(rep) = expr_renames.get(&(alias.clone(), name.clone())) {
+                    return rep.clone();
+                }
             }
             ExprKind::Apply { callee, args } => {
-                if let ExprKind::Ident(name) = &callee.kind
-                    && let Some(prefixed) = renames.get(&(alias.clone(), name.clone()))
-                {
-                    let new_args = args
-                        .iter()
-                        .map(|a| rewrite_alias_refs(a, renames, param_renames))
-                        .collect();
-                    return Expr::new(
-                        ExprKind::Apply {
-                            callee: Box::new(Expr::new(
-                                ExprKind::Ident(prefixed.clone()),
-                                callee.span,
-                            )),
-                            args: new_args,
-                        },
-                        sp,
-                    );
+                if let ExprKind::Ident(name) = &callee.kind {
+                    if let Some(prefixed) = renames.get(&(alias.clone(), name.clone())) {
+                        let new_args = args
+                            .iter()
+                            .map(|a| rewrite_alias_refs(a, renames, param_renames, expr_renames))
+                            .collect();
+                        return Expr::new(
+                            ExprKind::Apply {
+                                callee: Box::new(Expr::new(
+                                    ExprKind::Ident(prefixed.clone()),
+                                    callee.span,
+                                )),
+                                args: new_args,
+                            },
+                            sp,
+                        );
+                    }
+                    if let Some(rep) = expr_renames.get(&(alias.clone(), name.clone())) {
+                        let new_args = args
+                            .iter()
+                            .map(|a| rewrite_alias_refs(a, renames, param_renames, expr_renames))
+                            .collect();
+                        return Expr::new(
+                            ExprKind::Apply { callee: Box::new(rep.clone()), args: new_args },
+                            sp,
+                        );
+                    }
                 }
             }
             _ => {}
         }
     }
-    map_expr_children(expr, &|c| rewrite_alias_refs(c, renames, param_renames))
+    map_expr_children(expr, &|c| rewrite_alias_refs(c, renames, param_renames, expr_renames))
 }
 
 fn span_of(node: Node<'_>) -> Span {
@@ -3121,6 +3494,19 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
                 match ch.kind() {
                     "operator_definition" => defs.push(lower_op_def(ch, src, true)),
                     "function_definition" => defs.push(lower_func_def(ch, src, true)),
+                    "module_definition" => {
+                        if let Some(inst) = lower_module_def(ch, src, true)
+                            && !is_stdlib_module(&inst.module)
+                        {
+                            defs.push(encode_let_instance(inst));
+                        }
+                    }
+                    "instance" => {
+                        let inst = lower_instance(ch, None, vec![], true, src);
+                        if !is_stdlib_module(&inst.module) {
+                            defs.push(encode_let_instance(inst));
+                        }
+                    }
                     _ => {}
                 }
             }
