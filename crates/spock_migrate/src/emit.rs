@@ -2122,9 +2122,22 @@ impl<'a> Emitter<'a> {
                 inner_scope.local_tys.insert(sv.clone(), vty.clone());
                 let mut disj = Vec::new();
                 for &sa in &set_arms {
-                    let arm_matches = match self.guess_expr_ty(sa, scope) {
-                        Some(Ty::Set(et)) => self.same_value_family(&et, vty),
-                        _ => false,
+                    // TLA+ record sets are structural. A literal can be assigned a
+                    // different nominal struct with the same fields (e.g. VSR's
+                    // GetState and PrepareOK), but every field still has to satisfy
+                    // the domain of this arm. A RecordSet has no unique guessed type.
+                    let target = match &sa.kind {
+                        ExprKind::Ident(name) if !scope.locals.contains_key(name) => self
+                            .defs
+                            .get(name.as_str())
+                            .filter(|d| d.params.is_empty())
+                            .map_or(sa, |d| &d.body),
+                        _ => sa,
+                    };
+                    let arm_matches = match (&target.kind, vty) {
+                        (ExprKind::RecordSet(_), Ty::Struct(_)) => true,
+                        _ => matches!(self.guess_expr_ty(sa, scope),
+                            Some(Ty::Set(et)) if self.same_value_family(&et, vty)),
                     };
                     if arm_matches {
                         let chk = self.emit_typed_membership_with_recv(
@@ -2170,21 +2183,27 @@ impl<'a> Emitter<'a> {
             && let Some(Ty::Struct(sn)) = eff_ty
             && let Some(sd) = self.env.structs.get(sn).cloned()
         {
+            // A record must have exactly the specified keys. Even when the keys
+            // differ the left operand must still be evaluated.
+            if fields.len() != sd.fields.len() {
+                return format!("{{ let _record = {lhs_str}; false }}");
+            }
             let mut fchecks = Vec::new();
             for (fk, fty) in &sd.fields {
-                if let Some((_, fset)) = fields.iter().find(|(k, _)| k == fk) {
-                    let fstr = format!("{lhs_recv}.{}", to_snake(fk));
-                    let chk = self.emit_typed_membership_with_recv(
-                        &fstr,
-                        &fstr,
-                        Some(fty),
-                        fset,
-                        scope,
-                        depth + 1,
-                    );
-                    if chk != "true" {
-                        fchecks.push(chk);
-                    }
+                let Some((_, fset)) = fields.iter().find(|(k, _)| k == fk) else {
+                    return format!("{{ let _record = {lhs_str}; false }}");
+                };
+                let fstr = format!("{lhs_recv}.{}", to_snake(fk));
+                let chk = self.emit_typed_membership_with_recv(
+                    &fstr,
+                    &fstr,
+                    Some(fty),
+                    fset,
+                    scope,
+                    depth + 1,
+                );
+                if chk != "true" {
+                    fchecks.push(chk);
                 }
             }
             return if fchecks.is_empty() {
