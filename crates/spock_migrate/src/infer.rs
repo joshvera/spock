@@ -1177,7 +1177,13 @@ fn infer_layout(
 
     let saved_vars = env.vars.clone();
     let saved_subst = solver.subst.clone();
-    for pass in 0..5 {
+    // A widened field can reach an enclosing record and its consumers
+    // several passes after the pass-1 reset. Keep the ordinary bound when
+    // there are no widened sums to propagate.
+    for pass in 0..8 {
+        if pass >= 5 && solver.field_supersets.is_empty() {
+            break;
+        }
         solver.pass = pass;
         for def in &module.defs {
             if env.set_def_types.contains_key(&def.name) || env.sentinels.contains_key(&def.name) {
@@ -2388,6 +2394,21 @@ fn discover_named_types(
                 _ => *e,
             })
             .collect();
+        // A membership predicate need not describe every value that can
+        // inhabit the same storage. An initial record with a sentinel tag,
+        // for example, would be lost in a closed enum of the valid tags.
+        // Infer storage from the producers. Check each original arm at use.
+        if solver.join_fields
+            && let Some(fields) = uniform_record_union(&raw_arms)
+            && predicate_domain_only(module, &def.name)
+        {
+            let name = to_pascal(&def.name);
+            let fields = fields.iter().map(|(k, _)| (k.clone(), solver.fresh())).collect();
+            solver.literal_structs.insert(name.clone());
+            env.structs.insert(name.clone(), StructDef { name: name.clone(), fields });
+            env.set_def_types.insert(def.name.clone(), Ty::Struct(name));
+            continue;
+        }
         if resolved_arms.iter().all(|e| matches!(e.kind, ExprKind::RecordSet(_)))
             && let Some(te) =
                 try_build_tagged_enum(&def.name, &resolved_arms, defs_by_name, env, solver)
@@ -2502,6 +2523,52 @@ pub(crate) fn flatten_cup(expr: &Expr) -> Vec<&Expr> {
         }
         _ => vec![expr],
     }
+}
+
+pub(crate) fn uniform_record_union<'a>(arms: &[&'a Expr]) -> Option<&'a [(String, Expr)]> {
+    let [first, _, ..] = arms else { return None };
+    let ExprKind::RecordSet(fields) = &first.kind else { return None };
+    let keys: BTreeSet<_> = fields.iter().map(|(k, _)| k).collect();
+    if keys.is_empty() || keys.len() != fields.len() {
+        return None;
+    }
+    arms[1..]
+        .iter()
+        .all(|a| {
+            let ExprKind::RecordSet(fs) = &a.kind else { return false };
+            fs.len() == fields.len() && fs.iter().map(|(k, _)| k).collect::<BTreeSet<_>>() == keys
+        })
+        .then_some(fields)
+}
+
+// Never substitute a storage type for a domain used as a value or
+// enumeration. Only structural checks can unfold the exact predicate.
+fn predicate_domain_only(module: &TlaModule, name: &str) -> bool {
+    fn valid(e: &Expr, name: &str, domain: bool) -> bool {
+        match &e.kind {
+            ExprKind::Ident(n) => return n != name || domain,
+            ExprKind::Infix(op @ (InfixOp::In | InfixOp::NotIn | InfixOp::SubsetEq), lhs, rhs) => {
+                // A bare variable on the left may be an initial-state choice.
+                let binding = matches!(op, InfixOp::In)
+                    && matches!(lhs.kind, ExprKind::Ident(_))
+                    && matches!(rhs.kind, ExprKind::Ident(_));
+                return valid(lhs, name, false)
+                    && valid(rhs, name, !binding && !crate::action::expr_has_prime(lhs));
+            }
+            ExprKind::RecordSet(fs) if domain => {
+                return fs.iter().all(|(_, value)| valid(value, name, true));
+            }
+            _ => {}
+        }
+        let mut ok = true;
+        crate::parse::map_expr_children_mut(e, &mut |child| {
+            ok = ok && valid(child, name, false);
+            Expr::new(ExprKind::Bool(false), child.span)
+        });
+        ok
+    }
+    module.defs.iter().all(|d| valid(&d.body, name, false))
+        && module.assumes.iter().all(|a| valid(&a.expr, name, false))
 }
 
 fn try_build_tagged_enum(
@@ -3563,6 +3630,16 @@ fn infer_expr(
         }
         ExprKind::Infix(op, lhs, rhs) => {
             let lt = infer_expr(lhs, locals, defs, op_sigs, var_set, env, solver);
+            // Structural membership in a record set validates an existing
+            // value. Inferring a fresh struct for this predicate can displace
+            // the producer's layout. Primed choices still need a domain type.
+            if solver.join_fields
+                && matches!(op, InfixOp::In | InfixOp::NotIn)
+                && matches!(rhs.kind, ExprKind::RecordSet(_))
+                && !crate::action::expr_has_prime(lhs)
+            {
+                return Ty::Bool;
+            }
             let rt = infer_expr(rhs, locals, defs, op_sigs, var_set, env, solver);
             match op {
                 InfixOp::And | InfixOp::Or | InfixOp::Implies | InfixOp::Iff => {
@@ -7943,6 +8020,23 @@ fn collect_temporal_var_domains(
 #[cfg(test)]
 mod solver_tests {
     use super::{Solver, StructDef, Ty, TypeEnv};
+
+    #[test]
+    fn a_record_domain_used_for_choices_must_retain_its_exact_values() {
+        for (body, predicate) in [
+            (r"x.id \in D", true),
+            (r"x \in [id : D]", true),
+            (r"x \subseteq D", true),
+            (r"x \in D", false),
+            (r"x' \in D", false),
+            (r"\E d \in D : x = d", false),
+            (r"D = {}", false),
+        ] {
+            let src = format!("---- MODULE Domains ----\nVARIABLE x\nTest == {body}\n====");
+            let module = crate::parse::parse_tla(&src).unwrap();
+            assert_eq!(super::predicate_domain_only(&module, "D"), predicate, "{body}");
+        }
+    }
 
     #[test]
     fn field_joins_reject_recursive_and_overlapping_record_payloads() {

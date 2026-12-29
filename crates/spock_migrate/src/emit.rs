@@ -1529,6 +1529,11 @@ impl<'a> Emitter<'a> {
                 if matches!(eff_ty, Some(Ty::Option(_) | Ty::Sum(_))) {
                     return true;
                 }
+                if matches!(eff_ty, Some(Ty::Struct(_)))
+                    && crate::infer::uniform_record_union(&flatten_cup(expr)).is_some()
+                {
+                    return true;
+                }
                 if matches!(eff_ty, Some(Ty::TaggedEnum(_)))
                     && self.resolve_record_set_arms(expr).is_some()
                 {
@@ -1857,6 +1862,28 @@ impl<'a> Emitter<'a> {
             );
         }
 
+        // Keep the correlation between fields. A union of record sets
+        // is a disjunction of whole records, not independent field unions.
+        if matches!(eff_ty, Some(Ty::Struct(_)))
+            && matches!(rhs.kind, ExprKind::Infix(InfixOp::Cup, _, _))
+            && let arms = flatten_cup(rhs)
+            && crate::infer::uniform_record_union(&arms).is_some()
+        {
+            let clauses: Vec<_> = arms
+                .iter()
+                .map(|arm| {
+                    self.emit_typed_membership_with_recv(
+                        lhs_str,
+                        lhs_recv,
+                        lhs_ty,
+                        arm,
+                        scope,
+                        depth + 1,
+                    )
+                })
+                .collect();
+            return format!("({})", clauses.join(" || "));
+        }
         // 2b. `UNION { S1, S2, ... }`: `x \in UNION { S1, S2 }` <-> `x \in S1 || x \in S2`.
         if let ExprKind::Prefix(PrefixOp::Union, inner) = &rhs.kind
             && let ExprKind::SetLit(items) = &inner.kind

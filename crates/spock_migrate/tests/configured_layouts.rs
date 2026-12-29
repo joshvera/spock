@@ -139,3 +139,32 @@ Bad == Start(2) \notin q \/ Cancel(2) \notin q
         );
     }
 }
+
+#[test]
+fn record_union_predicate_keeps_sentinel_and_correlated_fields() {
+    let src = r#"---- MODULE Pack ----
+CONSTANT Packed
+VARIABLE item
+Id(k,n) == [k |-> k, n |-> n]
+None == Id("none", 0)
+Allowed == IF Packed THEN [k : {"data"}, n : {1}] \cup [k : {"stop"}, n : {2}] ELSE [k : {"data"}, n : {1}]
+Idle == IF Packed THEN [child |-> None, extra |-> 0] ELSE [child |-> None]
+Init == item = Idle
+Simple == item' = [child |-> None]
+Rich == item' = [item EXCEPT !.child = IF @ = None THEN Id("data", 1)
+          ELSE IF @.k = "data" THEN Id("stop", 2) ELSE Id("data", 2)]
+Next == IF Packed THEN Rich ELSE Simple
+Spec == Init /\ [][Next]_item
+Bad == item.child = None \/ item.child \in Allowed
+===="#;
+    let cfg = "CONSTANT Packed = TRUE\nSPECIFICATION Spec\nINVARIANT Bad";
+    for optimize in [false, true] {
+        let outcome = check_model(src, cfg, optimize);
+        // None -> (data,1) -> (stop,2) are legal, (data,2) is not.
+        assert!(
+            matches!(&outcome, Outcome::InvariantViolated { name, trace, .. }
+                  if name.ends_with("bad") && trace.len() == 4),
+            "{outcome:?}"
+        );
+    }
+}
