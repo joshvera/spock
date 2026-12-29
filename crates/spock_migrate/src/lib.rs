@@ -37,7 +37,7 @@ pub fn migrate_str(
     cfg_checks::apply_overrides(&mut module, &cfg)?;
     validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
-    action::name_inline_init(&mut module, &cfg);
+    action::prepare_spec(&mut module, &cfg)?;
     Ok(emit::emit_configured(&module, &cfg, opts))
 }
 
@@ -71,7 +71,7 @@ pub fn migrate_file(
     cfg_checks::apply_overrides(&mut merged, &cfg)?;
     validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
-    action::name_inline_init(&mut merged, &cfg);
+    action::prepare_spec(&mut merged, &cfg)?;
 
     let mut effective_opts = opts.clone();
     if effective_opts.source_name.is_none() {

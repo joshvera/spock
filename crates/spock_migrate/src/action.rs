@@ -50,9 +50,27 @@ pub struct SplitTagBucket {
     pub fields: Vec<(String, crate::infer::Ty)>,
 }
 
+/// Resolve inline initial bindings before deciding whether the configured
+/// specification supplies a next-state relation. An unrelated Next helper
+/// is not a transition of a specification that selects only an initial set.
+pub(crate) fn prepare_spec(module: &mut TlaModule, cfg: &TlcConfig) -> Result<(), String> {
+    name_inline_init(module, cfg);
+    if !module.variables.is_empty()
+        && let Some(name) = &cfg.specification
+    {
+        let spec = unpack_spec(module, cfg);
+        if spec.next_op.is_none() && spec.next_expr.is_none() {
+            return Err(format!(
+                "SPECIFICATION `{name}` in .cfg has no recognized next-state action"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Give a specification's inline initial bindings the same lowering path as
 /// a named Init. An unrelated operator named Init must not take precedence.
-pub(crate) fn name_inline_init(module: &mut TlaModule, cfg: &TlcConfig) {
+fn name_inline_init(module: &mut TlaModule, cfg: &TlcConfig) {
     let Some(name) = &cfg.specification else { return };
     if cfg.init.is_some() {
         return;
@@ -155,7 +173,12 @@ pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
             .find(|d| d.params.is_empty() && (d.name == "Init" || d.name.ends_with("Init")))
             .map(|d| d.name.clone());
     }
-    if out.next_op.is_none() {
+    // An explicit behavior needs its own transition. A compound action
+    // already supplies one, but the emitter still needs the name of a
+    // conventional Next helper when lowering e.g. [Next \/ Terminate]_v.
+    if out.next_op.is_none()
+        && (cfg.specification.is_none() || out.next_expr.is_some() || module.variables.is_empty())
+    {
         out.next_op = module
             .defs
             .iter()
