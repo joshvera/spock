@@ -200,6 +200,34 @@ class WitnessTests(unittest.TestCase):
         self.assertFalse(row["eligible"], row)
         return row
 
+    def test_violation_in_the_first_initial_state_has_no_graph_summary(self):
+        state = TRACE.split("<Initial predicate>\n")[1].split("\n\nState 2")[0]
+        setup = "Computing initial states...\n"
+        header = "Error: Invariant NoLateCAS is violated by the initial state:\n"
+        final = "\n\nFinished in 00s at (2026-12-28 10:00:00)\n"
+        ref = setup + header + state + final
+        frame = json.loads(failure())["trace"][0]
+        check = failure(trace=[frame], depth=1, distinct=1, generated=1)
+        row = self.compare(ref, check)
+        self.assertEqual(row["status"], "witness-match", row)
+        self.assertEqual(row["ref_trace_length"], 1)
+        self.assertNotIn("ref_generated", row)
+        for text in (
+            ref.replace(setup, ""), setup + ref, header + ref,
+            ref.replace("NoLateCAS", "WrongName"),
+            ref.replace("delta = -1", "delta = 1"),
+            ref.replace("delta = -1", "delta = -1\n/\\ delta = -1"),
+            ref.replace(final, ""), ref + "truncated", "Warning: invalid\n" + ref,
+            "3 states generated, 2 distinct states found, 0 states left on queue.\n" + ref,
+        ):
+            self.assertEqual(self.compare(text, check)["status"], "same-failure-class-review")
+        for override in (
+            dict(depth=2), dict(generated=2), dict(passed=True),
+            dict(trace=[frame, frame]), dict(trace=[frame | dict(action="State::tick")]),
+        ):
+            invalid = json.dumps(json.loads(check) | override)
+            self.assertEqual(self.compare(ref, invalid)["status"], "same-failure-class-review")
+
     def test_early_failure_preserves_every_deferred_temporal_property(self):
         setup = "Implied-temporal checking--satisfiability problem has 3 branches.\n"
         cfg = CONFIG + "PROPERTY EventuallyDone\nPROPERTY MustRun\n"

@@ -67,6 +67,11 @@ FAILURE = re.compile(
     r"Error: The behavior up to this point is:\n",
     re.MULTILINE,
 )
+INITIAL_FAILURE = re.compile(
+    r"^Error: Invariant ([A-Za-z_]\w*) is violated by the initial state:\n"
+    r"(.+)\n\nFinished in \d+s at \(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\)\n?\Z",
+    re.MULTILINE | re.DOTALL,
+)
 STEP_FAILURE = re.compile(
     r"^Error: Action property ([A-Za-z_]\w*) is violated\.\n"
     r"Error: The behavior up to this point is:\n",
@@ -159,7 +164,7 @@ def _configured(target, config: str, code: str, source: str, labels, kind, exten
     return entries.count("State::" + name) == 1
 
 
-def _compare_states(body, headers, report, code, labels, config, source, migration) -> str | None:
+def _compare_states(states, report, code, labels, config, source, migration) -> str | None:
     trace = report["trace"]
     try:
         schema = Schema(code, labels, config, source, migration, _snake)
@@ -170,9 +175,7 @@ def _compare_states(body, headers, report, code, labels, config, source, migrati
         return "closure"
     record_names = {}
     raw_names = None
-    for i, (ref, frame) in enumerate(zip(headers, trace)):
-        if ref[1] != str(i + 1) or (ref[2] == "Initial predicate") != (i == 0):
-            return "numbering"
+    for i, (assignment, frame) in enumerate(zip(states, trace, strict=True)):
         if (
             not isinstance(frame, dict)
             or set(frame) != {"state", "action", "args"}
@@ -183,9 +186,8 @@ def _compare_states(body, headers, report, code, labels, config, source, migrati
             or frame["state"].keys() != fields.keys()
         ):
             return "state-schema"
-        end = headers[i + 1].start() if i + 1 < len(headers) else len(body)
         # TLC indents wrapped record fields. Keep them with the assignment.
-        lines = re.split(r"\n(?![ \t])", body[ref.end():end].strip("\n"))
+        lines = re.split(r"\n(?![ \t])", assignment.strip("\n"))
         seen = {}
         for line in lines:
             entry = re.fullmatch(r"(?:/\\ )?([A-Za-z_]\w*) = (.+)", line, re.DOTALL)
@@ -229,7 +231,10 @@ def _witness(result, report, reference, migration, code, config, source, extensi
     header = pattern.search(reference)
     if header is None and kind in ("property", "step_property"):
         return "temporal"
-    if header is None or len(re.findall(r"^Error:", reference, re.MULTILINE)) != 2:
+    initial = INITIAL_FAILURE.search(reference) if kind == "invariant" else None
+    if initial is not None:
+        header = initial
+    if header is None or len(re.findall(r"^Error:", reference, re.MULTILINE)) != (1 if initial else 2):
         return "failure-header"
     target = header[1]
     result["ref_target"] = target
@@ -260,9 +265,22 @@ def _witness(result, report, reference, migration, code, config, source, extensi
         or report.get("expected") != "ok"
         or (kind != "property" and ("back_to" in report or "back_step" in report))
         or (kind == "step_property" and len(trace) < 2)
-        or "ref_depth" not in result
-        or result["ref_queue"] > result["ref_distinct"]
     ):
+        return "incomplete"
+    if initial:
+        # TLC stops before printing a graph summary. This path certifies one
+        # initial state and supplies no graph metrics or timing baseline.
+        if (
+            reference.splitlines().count("Computing initial states...") != 1
+            or reference.index("Computing initial states...") > initial.start()
+            or COUNTS.search(reference) or DEPTH.search(reference)
+            or len(trace) != 1
+            or any(result[field] != 1 for field in ("depth", "generated", "distinct"))
+        ):
+            return "incomplete"
+        result["ref_trace_length"] = 1
+        return _compare_states([initial[2]], report, code, labels, config, source, migration)
+    if "ref_depth" not in result or result["ref_queue"] > result["ref_distinct"]:
         return "incomplete"
     # A lasso can be longer than the search depth. Require the same
     # completed finite graph summary and verify the closing edge separately.
@@ -298,7 +316,13 @@ def _witness(result, report, reference, migration, code, config, source, extensi
     result["ref_trace_length"] = len(headers)
     if len(headers) != len(trace) or headers[0].start() != 0:
         return "length"
-    return _compare_states(body, headers, report, code, labels, config, source, migration)
+    states = []
+    for i, ref in enumerate(headers):
+        if ref[1] != str(i + 1) or (ref[2] == "Initial predicate") != (i == 0):
+            return "numbering"
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(body)
+        states.append(body[ref.end():end])
+    return _compare_states(states, report, code, labels, config, source, migration)
 
 
 def _deferred_properties(report, reference, code, config):
