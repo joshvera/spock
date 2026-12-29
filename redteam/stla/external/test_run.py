@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from . import inventory, run
 
@@ -84,6 +85,28 @@ class ExternalRunnerTests(unittest.TestCase):
         for cmd in (migrate, check):
             self.assertNotIn(run.CDOT, cmd)
             self.assertIn("--as=2147483648", cmd)
+
+    def test_supply_only_missing_pinned_sources(self):
+        log = "error: Consensus: EXTENDS Sets: Sets.tla: No such file or directory (os error 2)"
+        self.assertEqual(run.missing_module(log), "Sets.tla")
+        self.assertIsNone(run.missing_module(log.replace("Sets.tla", "../Sets.tla")))
+        self.assertIsNone(run.missing_module(log.replace("Sets.tla", "Other.tla")))
+        deps = self.opts.deps
+        (deps / "tlapm/library").mkdir(parents=True)
+        (deps / "tlapm/library/Sets.tla").write_bytes(b"lemma")
+        (deps / "community").mkdir()
+        with ZipFile(deps / "community/modules.jar", "w") as jar:
+            jar.writestr("Graphs.tla", "graph")
+        with tempfile.TemporaryDirectory() as tmp:
+            row = dict(self.row, libraries=["Sets.tla", "Graphs.tla"])
+            run.command(self.opts, row, "migrate", Path(tmp))
+            staged = Path(tmp) / "model/Model"
+            self.assertEqual((staged / "Sets.tla").read_bytes(), b"lemma")
+            self.assertEqual((staged / "Graphs.tla").read_bytes(), b"graph")
+            self.assertFalse((self.root / "Model/Sets.tla").exists())
+            self.assertIsNone(run.library_module(deps, "Missing.tla"))
+            with self.assertRaises(ValueError):
+                run.library_module(deps, "../Missing.tla")
 
     def test_failed_import_never_checks_or_claims_reference_success(self):
         with patch.object(run, "run_stage", side_effect=[

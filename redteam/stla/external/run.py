@@ -16,6 +16,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from zipfile import ZipFile
 
 if __package__:
     from . import inventory
@@ -87,6 +88,27 @@ def verify_inputs(opts):
     return cases
 
 
+def missing_module(log):
+    # Only resolve plain module names from a missing-source diagnostic.
+    match = re.search(
+        r"^error: .*: (?:EXTENDS|INSTANCE) (\w+): \1\.tla: No such file or directory",
+        log, re.MULTILINE | re.ASCII,
+    )
+    return match[1] + ".tla" if match else None
+
+
+def library_module(deps, name):
+    if not re.fullmatch(r"\w+\.tla", name, re.ASCII):
+        raise ValueError("invalid module name")
+    path = deps / "tlapm/library" / name
+    if path.is_file():
+        return path.read_bytes()
+    with ZipFile(deps / "community/modules.jar") as modules:
+        if name in modules.namelist():
+            return modules.read(name)
+    return None
+
+
 def command(opts, row, stage, tmp):
     """Only a fresh scratch tree is writable. No environment or network is inherited."""
     reference = stage == "stla"
@@ -106,6 +128,14 @@ def command(opts, row, stage, tmp):
             binds = ["--ro-bind", opts.deps / "community/modules.jar", "/modules.jar",
                      "--ro-bind", opts.deps / "tlapm/library", "/library"]
         else:
+            # Spock resolves imports beside the module. Only supply
+            # missing library sources from the same pinned inputs as TLC.
+            if row.get("libraries"):
+                source = shutil.copytree(source, tmp / "model")
+                for name in row["libraries"]:
+                    data = library_module(opts.deps, name)
+                    with (source / subdir / name).open("xb") as output:
+                        output.write(data)
             binds = ["--ro-bind", source, "/source"]
             where = Path("/source") / subdir
     if reference:
@@ -182,6 +212,19 @@ def run_one(opts, row):
         if stage == "check" and not code:
             continue
         rc, ns, logs[stage], code = run_stage(opts, row, stage, folder, code)
+        if stage == "migrate":
+            libraries = []
+            while rc == 1 and (name := missing_module(logs[stage])):
+                if name in libraries or library_module(opts.deps, name) is None:
+                    break
+                (folder / "migrate.log").rename(folder / f"missing-{name}.log")
+                libraries.append(name)
+                rc, elapsed, logs[stage], code = run_stage(
+                    opts, dict(row, libraries=libraries), stage, folder
+                )
+                ns += elapsed
+            if libraries:
+                result["libraries"] = libraries
         result[stage] = rc
         result[stage + "_ns"] = ns
         if stage == "migrate" and code:

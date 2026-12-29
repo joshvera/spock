@@ -61,6 +61,8 @@ Each migration and checker invocation has its own filesystem and network namespa
 
 Each process also has a CPU limit two seconds above its wall limit, a 32 MiB stack limit, a 16 MiB per-file cap and no core dumps. Exit 124 indicates a timeout. These limits can leave large models unresolved.
 
+Spock looks for modules beside the current source. When it reports a missing module, the runner retries migration in a private copy with the corresponding TLA+ source from the pinned TLAPM library or Community Modules archive. A local module always takes precedence. Each retry preserves the diagnostic in a separate log, and the result lists the supplied files under `libraries`. Java overrides can behave differently from the TLA+ definitions. Such disagreements still need review.
+
 ### Reading the output
 
 - `run.json` records the selected count, input pins, binary hashes, concurrency and wall limits. Compare the number of lines in `results.jsonl` with `count` to detect interrupted runs. Rows arrive in completion order. Use `id` to join them to the inventory.
