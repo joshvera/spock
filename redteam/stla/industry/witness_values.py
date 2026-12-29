@@ -131,6 +131,7 @@ class Schema:
         self.conditions = None
         self.mixed = {}
         self.frames = None
+        self.domains = {}
 
     def valid_transition(self, action, args):
         # Multiple source branches can lower to one action. Verify its name,
@@ -191,6 +192,13 @@ class Schema:
         return fields
 
     def atoms(self, name):
+        # Each schema belongs to one import and configuration. Reuse only
+        # successful proofs of a domain shared across fields or stack locals.
+        if name not in self.domains:
+            self.domains[name] = self._atoms(name)
+        return self.domains[name]
+
+    def _atoms(self, name):
         # A bare TLA+ model value is not a quoted string. Require both a
         # matching configuration assignment and the emitted probe binding.
         declaration = rf"^type {name};$"
