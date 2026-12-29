@@ -2525,6 +2525,35 @@ fn type_from_set_expr(
                 let et = type_from_set_expr(&args[0], hint_name, defs, env, solver);
                 return Ty::Seq(Box::new(et));
             }
+            // Bounded sequence constructors can occur inside products
+            // and record-set fields, where no operator signature is available.
+            if let ExprKind::Ident(f) = &callee.kind
+                && let Some(d) = defs.get(f)
+                && !d.is_recursive
+                && d.params.len() == args.len()
+                && let ExprKind::Prefix(PrefixOp::Union, sets) = &d.body.kind
+                && let ExprKind::SetMap { expr: body, bounds } = &sets.kind
+                && let [bound] = bounds.as_slice()
+                && let [BoundPat::Ident(n)] = bound.pats.as_slice()
+                && let ExprKind::FuncSet { domain, codomain } = &body.kind
+                && let ExprKind::Infix(InfixOp::Range, lo, hi) = &domain.kind
+                && matches!(lo.kind, ExprKind::Int(1))
+                && matches!(&hi.kind, ExprKind::Ident(name) if name == n)
+            {
+                let mut refs = HashSet::new();
+                crate::action::free_idents(codomain, &mut refs);
+                if !refs.contains(n) {
+                    let args = d
+                        .params
+                        .iter()
+                        .zip(args)
+                        .map(|(p, arg)| (p.name.clone(), arg.clone()))
+                        .collect();
+                    let elems = crate::action::subst_expr(codomain, &args);
+                    let et = type_from_set_expr(&elems, hint_name, defs, env, solver);
+                    return Ty::Seq(Box::new(et));
+                }
+            }
             // Parameterized RecordSet constructors like `Array(SymbolOrArbitrary, BuffSz)`
             // (`Array(T, len) == [elems : [1..len -> T]]`): substitute args into the body so
             // `Rec.elems` immediately unifies with `Seq<SymbolOrArbitraryVal>`!
@@ -2673,6 +2702,19 @@ fn type_from_set_expr(
             }
             // Reuse an existing struct if its field names & types match (or share exact field
             // names where one side still has an unresolved `Ty::Var` or `Map(1..n, T)` vs `Seq(T)`).
+            fn row_matches(a: &Ty, b: &Ty) -> bool {
+                match (a, b) {
+                    (Ty::Var(_), _) | (_, Ty::Var(_)) => true,
+                    (Ty::Seq(x), Ty::Seq(y)) => row_matches(x, y),
+                    (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                        xs.iter().zip(ys).all(|(x, y)| row_matches(x, y))
+                    }
+                    (Ty::Seq(x), Ty::Tuple(ys)) | (Ty::Tuple(ys), Ty::Seq(x)) => {
+                        ys.iter().all(|y| row_matches(x, y))
+                    }
+                    _ => a == b,
+                }
+            }
             let existing_match = env.structs.iter().find_map(|(existing_name, existing_def)| {
                 if existing_def.fields == sfields {
                     return Some((existing_name.clone(), false));
@@ -2682,9 +2724,7 @@ fn type_from_set_expr(
                         let r1 = solver.resolve(t1);
                         let r2 = solver.resolve(t2);
                         k1 == k2
-                            && (r1 == r2
-                                || matches!(r1, Ty::Var(_))
-                                || matches!(r2, Ty::Var(_))
+                            && (row_matches(&r1, &r2)
                                 || matches!(
                                     (&r1, &r2),
                                     (Ty::Seq(_), Ty::Map(_, _))
@@ -4314,8 +4354,9 @@ fn bind_one_bound(
     let rich = type_from_set_expr(&b.domain, "elem", defs, env, solver);
     let elem_ty = if !matches!(rich, Ty::Var(_)) {
         // Still infer domain expression when it calls an operator (e.g. `Seq <- LimitedSeq`
-        // or `Array(SymbolOrArbitrary, len)`) so the callee's parameter types unify!
-        if matches!(&b.domain.kind, ExprKind::Apply { .. }) {
+        // or `Array(SymbolOrArbitrary, len)`) or uses parameters as range endpoints.
+        if matches!(&b.domain.kind, ExprKind::Apply { .. } | ExprKind::Infix(InfixOp::Range, _, _))
+        {
             let _ = infer_expr(&b.domain, locals, defs, op_sigs, var_set, env, solver);
         }
         rich

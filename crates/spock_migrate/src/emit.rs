@@ -8174,6 +8174,15 @@ impl<'a> Emitter<'a> {
                 (_, Some(Ty::Option(_))) => rty.clone(),
                 (Some(Ty::Str), _) if matches!(rhs.kind, ExprKind::Str(_)) => Some(Ty::Str),
                 (_, Some(Ty::Str)) if matches!(lhs.kind, ExprKind::Str(_)) => Some(Ty::Str),
+                // Only a one-based function has the domain of a sequence.
+                // A sparse map of integers cannot be reindexed by its length.
+                (_, Some(Ty::Seq(_)))
+                    if matches!(&lhs.kind, ExprKind::FuncLit { bounds, .. }
+                    if matches!(bounds.as_slice(), [b] if matches!(&b.domain.kind,
+                        ExprKind::Infix(InfixOp::Range, lo, _) if matches!(lo.kind, ExprKind::Int(1))))) =>
+                {
+                    rty.clone()
+                }
                 (Some(Ty::Enum(_)), _) => lty.clone(),
                 (_, Some(Ty::Enum(_))) => rty.clone(),
                 (Some(t), _) => Some(t.clone()),
@@ -8348,14 +8357,12 @@ impl<'a> Emitter<'a> {
                     .or_else(|| self.guess_expr_ty(lhs, scope).filter(|t| matches!(t, Ty::Set(_))))
                     .or_else(|| self.guess_expr_ty(rhs, scope).filter(|t| matches!(t, Ty::Set(_))))
             };
-            // A branch returning <<x, y>> must use the same sequence
-            // representation as the singleton <<x>> in the other operand.
+            // Propagate the sequence context through conditionals and filtered
+            // Cartesian products so all operands use the same representation.
             let mut operand = |e: &Expr| {
                 if let Some(Ty::Set(el)) = &set_exp
                     && (matches!(e.kind, ExprKind::SetLit(_) | ExprKind::SetMap { .. })
-                        || matches!(el.as_ref(), Ty::Sum(_))
-                        || (matches!(el.as_ref(), Ty::Seq(_))
-                            && matches!(e.kind, ExprKind::If { .. } | ExprKind::Case { .. })))
+                        || matches!(el.as_ref(), Ty::Sum(_) | Ty::Seq(_)))
                 {
                     self.emit_expr(e, scope, set_exp.as_ref())
                 } else {
@@ -10081,6 +10088,18 @@ impl<'a> Emitter<'a> {
                 format!("({})", xs.join(", "))
             }
             None => "_".into(),
+        };
+        let pat_str = if let Some(Ty::Set(et)) = expected
+            && matches!(et.as_ref(), Ty::Seq(_))
+            && matches!(bound.domain.kind, ExprKind::Infix(InfixOp::CartProd, _, _))
+            && let [BoundPat::Ident(_)] = bound.pats.as_slice()
+        {
+            let mut factors = Vec::new();
+            flatten_cart_prod(&bound.domain, &mut factors);
+            let elems = (0..factors.len()).map(|i| format!("{pat_str}.{i}")).collect::<Vec<_>>();
+            format!("[{}]", elems.join(", "))
+        } else {
+            pat_str
         };
         let f = self.emit_expr(filter, &inner, Some(&Ty::Bool));
         format!("{{ {pat_str} for {bs} if {f} }}")
