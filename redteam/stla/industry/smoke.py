@@ -7,11 +7,11 @@ from pathlib import Path
 import tempfile
 from zipfile import ZipFile
 
-from compare import CONFIRMED, classify
+from compare import CONFIRMED, REPLAYED, classify
 from witness_constants import constant_extension
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
-from replay import confirmed
+from replay import confirmed, replay_status
 
 
 def main():
@@ -54,10 +54,10 @@ def main():
                     oracle["reference"], oracles.read(k + ".log").decode(), rc, log, **model,
                 )
                 status = result["status"]
-                if oracle["status"] == "replayed-witness" and confirmed(
-                    result, 12, oracles.read(k + ".replay.log").decode(), rc, log, **model,
+                if oracle["status"] in REPLAYED and confirmed(
+                    result, REPLAYED[oracle["status"]], oracles.read(k + ".replay.log").decode(), rc, log, **model,
                 ):
-                    status = "replayed-witness"
+                    status = replay_status(result)
                 output = log
             if status != oracle["status"] or status not in CONFIRMED:
                 print(case["project"], case["config"], status, output[:450])

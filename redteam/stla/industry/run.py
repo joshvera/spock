@@ -13,7 +13,7 @@ from compare import CONFIRMED, classify
 from witness_constants import constant_extension
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
-from replay import confirmed, projection, replay
+from replay import confirmed, projection, replay, replay_status
 
 
 def digest(path):
@@ -61,7 +61,7 @@ def run_one(case, root, opts, folder, reverse):
                 if rerun is not None:
                     result["replay_exit"] = rerun[0]
                     if confirmed(result, *rerun, result["check"], logs["check"], **model):
-                        result.update(status="replayed-witness", eligible=False)
+                        result.update(status=replay_status(result), eligible=False)
     if "check_ns" in result:
         result["end_to_end_ns"] = result["migrate_ns"] + result["check_ns"]
     return result
@@ -95,7 +95,7 @@ def main():
                    help="Spock virtual address-space limit in GiB (default 4)")
     p.add_argument("--all", action="store_true", help="include projects without archived bytes")
     p.add_argument("--replay-witnesses", action="store_true",
-                   help="ask sTLA+ to reproduce alternate invariant counterexamples")
+                   help="ask sTLA+ to reproduce alternate invariant and deadlock counterexamples")
     p.add_argument("--project", action="append", default=[])
     p.add_argument("--keys", type=Path, help="one case key per line")
     opts = p.parse_args()

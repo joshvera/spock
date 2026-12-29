@@ -57,7 +57,13 @@ Use `--workers 8` to give both tools eight workers. With `--repeats 3`, each eli
 
 Pass `--replay-witnesses` to ask sTLA+ to reproduce a different counterexample for the same configured invariant. The runner first preserves the unrestricted result. It then extends the unchanged module and adds a state constraint over the proposed trace. The filter can restrict which states sTLA+ explores. It cannot add an initial state or transition. A filter may omit fields that cannot be rendered safely. The verifier still requires every typed field of every state and the same invariant to match the new reference log.
 
-The separate `replayed-witness` result never earns timing credit. This check cannot validate deadlocks, liveness or successful searches because restricting the states can change those verdicts. Both logs stay in the output directory. The offline regressions store both logs for any replayed case.
+This gives a `replayed-witness` result. The state filter alone cannot validate deadlocks, because it could remove the final state's only successor.
+
+### Alternate deadlock witnesses
+
+For simple specifications using `Init` and a tuple of all state variables, the replay option can also check a second deadlock path. A temporary module restricts initial states and intermediate steps to the projected path. Outside the terminal projection it always enables a self-loop. At every state in the terminal projection it checks the entire original transition relation. Thus no earlier state can appear deadlocked due to filtering, and a terminal deadlock has no original successor. Replay still needs the complete typed trace. The temporary configuration changes only the specification name, preserving constants, fairness and checks. The validator rejects overrides, symmetry and user constraints.
+
+These cases report `replayed-deadlock` or `replayed-early-witness` when liveness remains unchecked. The output retains both logs and the generated replay module and configuration. Offline regressions store both logs. Replay cannot certify successful searches or liveness and never earns timing credit.
 
 ### Memory for large runs
 
