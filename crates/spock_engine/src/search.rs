@@ -1300,7 +1300,19 @@ fn seed_here<R: Send>(
         unchecked: unchecked.clone(),
         distinct_by_depth: Vec::new(),
     };
-    let compiled = match compile(program, initial, &lowered.live.fns, &mut heap, backend) {
+    // Seeding hands the frontier to another backend before exploring successors.
+    // Start in the VM as in a tiered CPU check. Search::initial can still
+    // promote expensive initial choices before enumerating them.
+    let compiled = match compile_with_options(
+        program,
+        initial,
+        &lowered.live.fns,
+        &mut heap,
+        backend,
+        false,
+        false,
+        true,
+    ) {
         Ok(compiled) => compiled,
         Err(err) => {
             let outcome = evaluation_error(&err, program, &store, Vec::new());
