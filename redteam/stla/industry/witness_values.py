@@ -7,6 +7,11 @@ Only the field type tells us where order matters and where keys must be unique.
 import json
 import re
 
+if __package__:
+    from .witness_constants import named_literal
+else:
+    from witness_constants import named_literal
+
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
 RANGE = r"[-+\w ]+\.\.=?[-+\w ]+"
@@ -111,7 +116,10 @@ def enum_labels(migration, code, unique_object):
 
 
 class Schema:
-    def __init__(self, code, labels, config):
+    def __init__(self, code, labels, config, source="", migration="", snake=None):
+        self.snake = snake
+        self.source = source
+        self.migration = migration
         self.labels = labels
         self.config = config
         self.code = code
@@ -162,9 +170,9 @@ class Schema:
         binding = rf"{name}\s*=\s*\{{([^{{}}]*)\}}"
         declared = re.findall(rf"^[ \t]+type {binding};$", models[0], re.MULTILINE)
         assigned = re.findall(rf"\b{binding}", config)
-        if len(declared) != 1 or len(assigned) != 1:
+        if len(declared) != 1 or len(assigned) > 1:
             raise Unsupported
-        if len(re.findall(rf"\b{name}\s*=", config)) != 1:
+        if len(re.findall(rf"\b{name}\s*(?:=|<-)", config)) != len(assigned):
             raise Unsupported
 
         def domain(members):
@@ -173,10 +181,93 @@ class Schema:
                 raise Unsupported
             return unique(names)
 
-        atoms = domain(assigned[0])
+        if not assigned:
+            # Statuses == {Normal, ViewChange} is also a domain if each
+            # identifier is separately configured as its own bare model value.
+            literal = named_literal(self.source, name)
+            if not self.snake or not literal or not re.fullmatch(r"\{[^{}]+\}", literal):
+                raise Unsupported
+            atoms = domain(literal[1:-1])
+            for atom in atoms:
+                self.require_identity(atom)
+                const = self.snake(atom).upper()
+                if re.findall(rf"^const {const}: ({IDENT});$", self.code, re.MULTILINE) != [name]:
+                    raise Unsupported
+                if re.findall(rf"^[ \t]+const {const} = ([^;]+);$", models[0], re.MULTILINE) != [atom]:
+                    raise Unsupported
+        else:
+            atoms = domain(assigned[0])
         if atoms != domain(declared[0]):
             raise Unsupported
         return atoms
+
+    def require_identity(self, atom):
+        cfg = re.sub(r"\\\*.*", "", self.config)
+        if re.search(r'\(\*|"|<-', cfg) or atom in ("TRUE", "FALSE"):
+            raise Unsupported
+        binding = re.search(
+            rf"^[ \t]*(?:CONSTANTS?[ \t]+)?({atom})[ \t]*=[ \t]*{atom}[ \t]*$", cfg, re.MULTILINE
+        )
+        if not binding or len(re.findall(rf"\b{atom}\s*=", cfg)) != 1:
+            raise Unsupported
+        directives = re.findall(
+            r"^[ \t]*(CONSTANTS?|INIT|NEXT|SPECIFICATION|INVARIANTS?|PROPERT(?:Y|IES)|"
+            r"(?:ACTION_)?CONSTRAINTS?|CHECK_DEADLOCK)\b", cfg[:binding.start(1)], re.MULTILINE
+        )
+        if not directives or directives[-1] not in ("CONSTANT", "CONSTANTS"):
+            raise Unsupported
+
+    def optional_atom(self, inner):
+        # No decoding of arbitrary None values: demand a single named
+        # sentinel, a bare self-binding and disjoint present-value atoms.
+        if inner[0] != "atom" or self.migration.count("sentinel name:") != 1:
+            raise Unsupported
+        label = re.search(
+            rf"^  - sentinel collapse: lowered None sentinel to Option<T>\n"
+            rf"  - sentinel name: ({IDENT})$", self.migration, re.MULTILINE
+        )
+        if not label or label[1] in inner[1] or self.migration.count("sentinel collapse:") != 1:
+            raise Unsupported
+        self.require_identity(label[1])
+        return ("optional", inner, label[1])
+
+    def record_sum(self, name):
+        # Erase only the importer's VRecord { val: Record } wrapper, with
+        # the same source record keys and generated field types on every arm.
+        if name in self.active or len(re.findall(
+            rf"^(?:type|struct) {name}\b", self.code, re.MULTILINE
+        )) != 1:
+            raise Unsupported
+        self.active.add(name)
+        definitions = re.findall(
+            rf"^type {name} =\n((?:[ \t]+\|[^\n]+\n)+)\n", self.code, re.MULTILINE
+        )
+        if len(definitions) != 1:
+            raise Unsupported
+        constructors = set()
+        fields = None
+        for line in definitions[0].splitlines():
+            arm = re.fullmatch(rf"\s+\| V({IDENT}) \{{ val: \1 \}}", line)
+            if not arm or arm[1] in constructors:
+                raise Unsupported
+            constructors.add(arm[1])
+            payload = self.fields(arm[1])
+            source = named_literal(self.source, arm[1])
+            if not source or not re.fullmatch(r"\[[^\[\]]+\]", source):
+                raise Unsupported
+            keys = []
+            for field in source[1:-1].split(","):
+                match = re.fullmatch(rf"\s*({IDENT})\s*:\s*(?:{IDENT}|\d+\.\.(?:{IDENT}|\d+))\s*", field)
+                if not match:
+                    raise Unsupported
+                keys.append(match[1])
+            if unique(keys) != payload.keys() or (fields is not None and fields != payload):
+                raise Unsupported
+            fields = payload
+        if len(constructors) < 2:
+            raise Unsupported
+        self.active.remove(name)
+        return ("wrapped", ("record", name, fields), frozenset("V" + c for c in constructors))
 
     def type(self, src):
         if src.take("("):
@@ -190,6 +281,11 @@ class Schema:
         name = src.read(IDENT)
         if name in ("String", "Int", "Bool", "Nat"):
             return (name,)
+        if name == "Option":
+            src.require("<")
+            inner = self.type(src)
+            src.require(">")
+            return self.optional_atom(inner)
         if name in ("Set", "Seq", "Map"):
             src.require("<")
             args = src.items(">", lambda: self.type(src))
@@ -209,6 +305,8 @@ class Schema:
             return ("Int",)
         if re.search(rf"^type {name};$", self.code, re.MULTILINE):
             return ("atom", self.atoms(name))
+        if re.search(rf"^type {name} =\n", self.code, re.MULTILINE):
+            return self.record_sum(name)
         return ("record", name, self.fields(name))
 
 
@@ -226,6 +324,19 @@ def mapping(pairs):
 
 def from_json(value, ty):
     kind = ty[0]
+    if kind == "optional":
+        if value == "None":
+            return ty[2]
+        if isinstance(value, dict) and value.keys() == {"Some"}:
+            return from_json(value["Some"], ty[1])
+        raise Unsupported
+    if kind == "wrapped":
+        if not isinstance(value, dict) or len(value) != 1:
+            raise Unsupported
+        name, payload = next(iter(value.items()))
+        if name not in ty[2] or not isinstance(payload, dict) or payload.keys() != {"val"}:
+            raise Unsupported
+        return from_json(payload["val"], ty[1])
     if kind == "atom" and isinstance(value, str) and value in ty[1]:
         return value
     if kind == "enum" and isinstance(value, str) and value in ty[1]:
@@ -266,7 +377,9 @@ class PrintedValue(Reader):
         kind = ty[0]
         if kind == "Bool":
             return self.read("TRUE|FALSE")
-        if kind == "atom":
+        if kind == "wrapped":
+            return self.parse(ty[1])
+        if kind in ("atom", "optional"):
             return self.read(IDENT)
         if kind in ("String", "enum"):
             return self.read(STRING)

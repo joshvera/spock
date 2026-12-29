@@ -97,17 +97,34 @@ def _matches(name, literal, code, model, labels):
     )
 
 
-def literal_overrides(cfg, source, code, labels):
-    """Refuse operator overrides, module-qualified aliases and computed values."""
+def _module_body(source):
     if not source or "\ufffd" in source:
-        return False
+        return None
     src = _module_without_comments(source)
     modules = list(re.finditer(r"^-{4,}\s*MODULE\s+\w+\s*-{4,}", src, re.MULTILINE))
     ends = list(re.finditer(r"^={4,}\s*$", src, re.MULTILINE))
+    if len(modules) != 1 or len(ends) != 1:
+        return None
+    return src[modules[0].end():ends[0].end()]
+
+
+def named_literal(source, name):
+    """Read a simple domain from the body of exactly one top-level module."""
+    src = _module_body(source)
+    if not src:
+        return None
+    # A record set may start immediately below the definition line.
+    src = re.sub(r"^[ \t]+$", "", src, flags=re.MULTILINE)
+    src = re.sub(rf"^({name}[ \t]*==)[ \t]*\n[ \t]+(?=\[)", r"\1 ", src, flags=re.MULTILINE)
+    return _literal(src, name)
+
+
+def literal_overrides(cfg, source, code, labels):
+    """Refuse operator overrides, module-qualified aliases and computed values."""
+    src = _module_body(source)
     models = re.findall(r"^model probe \{\n(.*?)^\}", code, re.MULTILINE | re.DOTALL)
-    if len(modules) != 1 or len(ends) != 1 or len(models) != 1:
+    if not src or len(models) != 1:
         return False
-    src = src[modules[0].end():ends[0].end()]
     overrides = list(re.finditer(
         r"^[ \t]*([A-Za-z]\w*)[ \t]*<-[ \t]*([A-Za-z]\w*)[ \t]*$", cfg, re.MULTILINE
     ))

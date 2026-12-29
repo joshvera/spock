@@ -211,3 +211,92 @@ MC_Inputs == <<"a", "b", "b">>
                            config="CONSTANT\nphase <- Small\n" + CONFIG,
                            source="---- MODULE Toy ----\nSmall == " + raw + "\n====")
             self.assertEqual(row["status"], "witness-match" if ok else "same-failure-class-review", row)
+
+class StructuralSumTests(unittest.TestCase):
+    """Several nominal record sets can encode the same TLA+ value."""
+    code = """type Packet =
+    | VRequest { val: Request }
+    | VReply { val: Reply }
+
+struct Request { op: Int, src: Int }
+struct Reply { op: 1..=N, src: Int }
+""" + SOURCE.replace("history: Seq<Int>", "history: Set<Packet>")
+    module = """---- MODULE Packets ----
+Request ==
+    [op: 0..N, src: Nodes]
+Reply == [op: 1..N, src: Nodes]
+====
+"""
+    entry = {"VRequest": {"val": {"op": 1, "src": 2}}}
+
+    def check(self, data, *, module=None, code=None, valid=False):
+        trace = json.loads(failure())["trace"]
+        for frame in trace[1:]:
+            frame["state"]["history"] = data
+        ref = TRACE.replace("<<>>", "{}").replace("<<1, 2>>", "{[src |-> 2, op |-> 1]}")
+        ref = ref.replace("<<1, 2, 2>>", "{[op |-> 1, src |-> 2]}")
+        row = classify(12, ref, 12, failure(trace=trace), config=CONFIG,
+                       code=code or self.code, source=self.module if module is None else module)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_wrappers_require_source_domains_equal_fields_and_exact_payloads(self):
+        entry, reply = self.entry, {"VReply": self.entry["VRequest"]}
+        self.check([entry], valid=True)
+        self.check([reply], valid=True)
+        for bad in (
+            [entry, reply], [entry | reply], [{"VUnknown": entry["VRequest"]}],
+            [{"VReply": {"val": {"op": 0, "src": 2}}}], [{"VRequest": {}}],
+            [{"VRequest": {"val": {"op": True, "src": 2}}}],
+            [{"VReply": entry["VRequest"] | {"tag": 1}}],
+        ):
+            self.check(bad)
+        self.check([entry], module="")
+        self.check([entry], module=self.module.replace("src: Nodes", "other: Nodes", 1))
+        self.check([entry], code=self.code.replace("op: 1..=N", "op: Bool"))
+        self.check([entry], code=self.code.replace("VReply", "Other"))
+        self.check([entry], code=self.code.replace("VReply { val: Reply", "VRequest { val: Request"))
+        self.check([entry], code=self.code.replace("src: Int", "src: Packet", 1))
+
+
+class OptionalAtomTests(unittest.TestCase):
+    module = """---- MODULE Pending ----
+Statuses == {Idle, Busy}
+====
+"""
+    log = ("optimizations:\n  - sentinel collapse: lowered None sentinel to Option<T>\n"
+           "  - sentinel name: Nil\n")
+    config = CONFIG + "CONSTANTS\nIdle = Idle\nBusy = Busy\nNil = Nil\n"
+    code = (
+        "type Statuses;\nconst IDLE: Statuses;\nconst BUSY: Statuses;\n"
+        + SOURCE.replace("phase: String", "phase: Option<Statuses>").replace(
+            "probe { ", "probe {\n    type Statuses = {Idle, Busy};\n"
+            "    const IDLE = Idle;\n    const BUSY = Busy;\n    "
+        ).replace("; }", ";\n}")
+    )
+
+    def check(self, first="None", *, config=None, code=None, module=None, log=None, valid=False):
+        trace = json.loads(failure())["trace"]
+        for frame, value in zip(trace, (first, {"Some": "Idle"}, {"Some": "Busy"})):
+            frame["state"]["phase"] = value
+        ref = TRACE.replace('"idle"', "Nil").replace('"busy"', "Idle").replace('"done"', "Busy")
+        row = classify(12, ref, 12, failure(trace=trace), config=config or self.config,
+                       code=code or self.code, source=self.module if module is None else module,
+                       migration=self.log if log is None else log)
+        self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_sentinel_and_all_atoms_require_exact_bindings(self):
+        self.check(valid=True)
+        for bad in (None, "Nil", {"Some": "Nil"}, {"Some": "Idle"}, {"None": "Nil"}):
+            self.check(first=bad)
+        self.check(log="")
+        self.check(log=self.log * 2)
+        self.check(log=self.log.replace("Nil", "Idle"))
+        self.check(config=self.config.replace("Nil = Nil", "Nil = Other"))
+        self.check(config=self.config.replace("Idle = Idle", "Idle = Busy"))
+        self.check(config=self.config + "Nil = Nil\n")
+        self.check(code=self.code.replace("const IDLE = Idle", "const IDLE = Busy"))
+        self.check(code=self.code.replace("IDLE =", "X =").replace("BUSY =", "IDLE =").replace("X =", "BUSY ="))
+        self.check(module=self.module.replace("Idle, Busy", "Busy, Idle, Idle"))
+        self.check(module=self.module.replace("Idle, Busy", "Busy, Other"))
+        self.check(module=self.module.replace("Statuses", r"\* Statuses"))
+        self.check(module=self.module.replace("====", "\\cup {Other}\n===="))
