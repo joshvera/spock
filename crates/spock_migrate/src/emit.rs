@@ -4374,30 +4374,7 @@ impl<'a> Emitter<'a> {
             }
             let mut stmts = Vec::new();
             let mut inner = scope.clone();
-            let zero_arg_defs: Vec<&OpDef> =
-                all_defs.iter().filter(|ld| ld.params.is_empty()).collect();
-            // TLA+ `LET` is call-by-name (lazy): if a `LET` binding may evaluate `CHOOSE` (e.g.
-            // `parent == ParentOf(node)` in btree's `WhichToSplit`) and `body` contains an `IF`,
-            // inline that binding (and any binding depending on it) lazily at its use sites so it
-            // is never evaluated eagerly on a branch where `CHOOSE` has no witness!
-            let body_has_if = expr_contains_if(cur_body);
-            let mut lazy_map: HashMap<String, Expr> = HashMap::new();
-            let mut eager_defs: Vec<&OpDef> = Vec::new();
-            for ld in &zero_arg_defs {
-                let mut refs = HashSet::new();
-                free_idents(&ld.body, &mut refs);
-                let depends_on_lazy = refs.iter().any(|r| lazy_map.contains_key(r));
-                if body_has_if && (depends_on_lazy || self.expr_may_choose(&ld.body, 0)) {
-                    let subst_rhs = if lazy_map.is_empty() {
-                        ld.body.clone()
-                    } else {
-                        subst_expr(&ld.body, &lazy_map)
-                    };
-                    lazy_map.insert(ld.name.clone(), subst_rhs);
-                } else {
-                    eager_defs.push(ld);
-                }
-            }
+            let (eager_defs, lazy_map) = self.action_let_bindings(&all_defs, cur_body);
             if !lazy_map.is_empty() {
                 for (g, refs) in &mut pending_guards {
                     *g = subst_expr(g, &lazy_map);
@@ -5017,7 +4994,8 @@ impl<'a> Emitter<'a> {
                 defs.extend(more);
                 cur_body = *body;
             }
-            let body = cur_body;
+            let (zero_arg_defs, lazy) = self.action_let_bindings(&defs, &cur_body);
+            let body = if lazy.is_empty() { cur_body } else { subst_expr(&cur_body, &lazy) };
             let mut hoisted = Vec::new();
             let mut rest = Vec::new();
             for c in flat {
@@ -5084,8 +5062,6 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
-            let zero_arg_defs: Vec<&OpDef> =
-                defs.iter().filter(|ld| ld.params.is_empty()).collect();
             for (di, ld) in zero_arg_defs.iter().enumerate() {
                 let remaining: HashSet<&str> =
                     zero_arg_defs[di..].iter().map(|d| d.name.as_str()).collect();
@@ -11615,6 +11591,32 @@ impl<'a> Emitter<'a> {
         }
 
         out.push_str("}\n");
+    }
+
+    /// An action LET is lazy even as a conjunct among sibling assignments.
+    /// Keep CHOOSE behind the IF or CASE that demands it, including aliases.
+    fn action_let_bindings<'d>(
+        &self,
+        defs: &'d [OpDef],
+        body: &Expr,
+    ) -> (Vec<&'d OpDef>, HashMap<String, Expr>) {
+        let conditional = expr_contains_if(body);
+        let mut lazy = HashMap::new();
+        let mut eager = Vec::new();
+        for def in defs.iter().filter(|d| d.params.is_empty()) {
+            let mut refs = HashSet::new();
+            free_idents(&def.body, &mut refs);
+            if conditional
+                && (self.expr_may_choose(&def.body, 0)
+                    || refs.iter().any(|id| lazy.contains_key(id)))
+            {
+                let rhs = subst_expr(&def.body, &lazy);
+                lazy.insert(def.name.clone(), rhs);
+            } else {
+                eager.push(def);
+            }
+        }
+        (eager, lazy)
     }
 
     fn expr_may_choose(&self, expr: &Expr, depth: usize) -> bool {
