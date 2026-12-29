@@ -33,7 +33,7 @@ use std::{
 
 use crate::{
     hash,
-    store::{REHASH_RUN, in_parallel, put_rehashed, try_zeroed_chunks, zeroed_slots},
+    store::{NoMemory, REHASH_RUN, in_parallel, put_rehashed, try_zeroed_chunks, try_zeroed_slots},
 };
 
 /// States per arena chunk: fewer in wasm, where a chunk's memory is taken whole when it is
@@ -287,7 +287,7 @@ fn checked_table_layout(log2: u32) -> Option<(usize, usize)> {
 ///
 /// On non-wasm Unix, tables of at least [`MMAP_MIN_BYTES`] bytes are allocated with anonymous
 /// `mmap` (`MAP_PRIVATE | MAP_ANON`) and released with `munmap` on `Drop`. Smaller tables and
-/// non-Unix / `wasm` targets (RFD0011) use a standard boxed slice from [`zeroed_slots`].
+/// non-Unix / `wasm` targets (RFD0011) use a standard boxed slice from [`try_zeroed_slots`].
 struct SlotTable {
     ptr: NonNull<AtomicU64>,
     len: usize,
@@ -303,33 +303,44 @@ unsafe impl Sync for SlotTable {}
 
 impl SlotTable {
     fn zeroed(log2: u32) -> Self {
-        let (len, bytes) = checked_table_layout(log2)
+        let _ = checked_table_layout(log2)
             .unwrap_or_else(|| panic!("seen-set table size overflow for log2={log2}"));
-        #[cfg(all(unix, not(target_family = "wasm")))]
-        if bytes >= MMAP_MIN_BYTES {
-            return Self::mmap_zeroed(len, bytes);
-        }
-        let _ = (len, bytes);
-        Self::heap_zeroed(log2)
+        Self::try_zeroed(log2).unwrap_or_else(|no| panic!("{no}"))
     }
 
-    fn heap_zeroed(log2: u32) -> Self {
-        let boxed = zeroed_slots(log2);
+    fn try_zeroed(log2: u32) -> Result<Self, NoMemory> {
+        let Some((len, bytes)) = checked_table_layout(log2) else {
+            return Err(NoMemory::slots(1usize.checked_shl(log2).unwrap_or(usize::MAX)));
+        };
+        #[cfg(all(unix, not(target_family = "wasm")))]
+        if bytes >= MMAP_MIN_BYTES {
+            return Self::try_mmap_zeroed(len, bytes);
+        }
+        let _ = (len, bytes);
+        Self::try_heap_zeroed(log2)
+    }
+
+    fn try_heap_zeroed(log2: u32) -> Result<Self, NoMemory> {
+        let boxed = try_zeroed_slots(log2)?;
         let len = boxed.len();
         let raw = Box::into_raw(boxed).cast::<AtomicU64>();
         // SAFETY: `Box::into_raw` on a non-empty boxed slice of `AtomicU64` is non-null and
         // aligned to `align_of::<AtomicU64>()`.
         let ptr = unsafe { NonNull::new_unchecked(raw) };
-        SlotTable {
+        Ok(SlotTable {
             ptr,
             len,
             #[cfg(all(unix, not(target_family = "wasm")))]
             mmap_bytes: 0,
-        }
+        })
     }
 
     #[cfg(all(unix, not(target_family = "wasm")))]
-    fn mmap_zeroed(len: usize, bytes: usize) -> Self {
+    fn try_mmap_zeroed(len: usize, bytes: usize) -> Result<Self, NoMemory> {
+        #[cfg(test)]
+        if crate::store::tests::NO_MEMORY.get() == Some("slots") {
+            return Err(NoMemory::slots(len));
+        }
         // SAFETY: anonymous private mapping with `addr = null`, `fd = -1`, `offset = 0`, and
         // `bytes >= MMAP_MIN_BYTES > 0` (and `bytes <= isize::MAX` verified by
         // `checked_table_layout`). The kernel returns page-aligned zero-filled memory or
@@ -344,11 +355,9 @@ impl SlotTable {
                 0,
             )
         };
-        assert!(
-            raw != libc::MAP_FAILED,
-            "out of memory for a table of {len} slots ({bytes} bytes via mmap): {}",
-            std::io::Error::last_os_error()
-        );
+        if raw == libc::MAP_FAILED {
+            return Err(NoMemory::slots(len));
+        }
         let ptr = NonNull::new(raw.cast::<AtomicU64>())
             .expect("mmap returned null pointer for anonymous mapping");
         debug_assert_eq!(
@@ -356,7 +365,7 @@ impl SlotTable {
             0,
             "mmap must be aligned for AtomicU64"
         );
-        SlotTable { ptr, len, mmap_bytes: bytes }
+        Ok(SlotTable { ptr, len, mmap_bytes: bytes })
     }
 
     #[inline(always)]
@@ -395,7 +404,7 @@ impl Drop for SlotTable {
             return;
         }
         // SAFETY: when not `mmap`-backed, `self.ptr` and `self.len` came from
-        // `Box::into_raw(zeroed_slots(log2))` in `Self::heap_zeroed`.
+        // `Box::into_raw(try_zeroed_slots(log2)?)` in `Self::try_heap_zeroed`.
         drop(unsafe {
             Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len))
         });
@@ -622,8 +631,19 @@ impl SeenSet {
     ///
     /// No other thread may use the set until it returns.
     pub unsafe fn grow(&self, threads: usize) {
+        // SAFETY: the caller guarantees no concurrent use.
+        unsafe { self.try_grow(threads) }.unwrap_or_else(|no| panic!("{no}"));
+    }
+
+    /// Like [`Self::grow`], keeping the live table untouched if allocating
+    /// its replacement fails.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may use the set until it returns.
+    pub unsafe fn try_grow(&self, threads: usize) -> Result<(), NoMemory> {
         let log2 = self.capacity().trailing_zeros() + 1;
-        let slots = SlotTable::zeroed(log2);
+        let slots = SlotTable::try_zeroed(log2)?;
         let slice = slots.as_slice();
         let mask = (1usize << log2) - 1;
         // Runs of each arena's states, in order.
@@ -666,6 +686,7 @@ impl SeenSet {
             *self.slots.get() = slots;
             *self.mask.get() = mask;
         }
+        Ok(())
     }
 }
 
@@ -728,6 +749,29 @@ mod tests {
         assert_eq!(w.insert(&a, hash::words(&a), 0), Inserted::Seen(id));
         // SAFETY: `id` came from this set.
         assert_eq!(unsafe { set.get(id) }, &a);
+    }
+
+    #[test]
+    fn refused_rehash_keeps_the_original_table_and_marks() {
+        use crate::store::tests::NO_MEMORY;
+
+        let set = SeenSet::new(3, 4, 2);
+        let a = [1, 2, 3];
+        let hash = hash::words(&a);
+        let Inserted::New(id) = set.writer(0).insert(&a, hash, 42) else { panic!() };
+        NO_MEMORY.set(Some("slots"));
+        // SAFETY: no other thread uses the set.
+        let result = unsafe { set.try_grow(2) };
+        NO_MEMORY.set(None);
+        assert!(result.is_err());
+        assert_eq!(set.capacity(), 16);
+        let mut writer = set.writer(1);
+        assert_eq!(writer.insert(&a, hash, 0), Inserted::Seen(id));
+        assert_eq!(set.mark(id), 42);
+        // SAFETY: no other thread uses the set.
+        unsafe { set.try_grow(2) }.unwrap();
+        assert_eq!(set.capacity(), 32);
+        assert_eq!(writer.insert(&a, hash, 0), Inserted::Seen(id));
     }
 
     #[test]
@@ -932,7 +976,7 @@ mod tests {
 
     #[test]
     fn slot_table_heap_fallback_is_aligned_zeroed_and_drops_cleanly() {
-        let table = SlotTable::heap_zeroed(10);
+        let table = SlotTable::try_heap_zeroed(10).unwrap();
         assert!(!table.is_mmap());
         let slice = table.as_slice();
         assert_eq!(slice.len(), 1 << 10);

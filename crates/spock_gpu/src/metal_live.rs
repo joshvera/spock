@@ -949,6 +949,15 @@ pub(crate) fn run_metal_liveness(
     // ctrl[0] = changed, ctrl[1] = any_active, ctrl[2] = found_violation, ctrl[3] = n_active_edges.
     let scc_ctrl_buf = try_alloc_zeroed(device, 16)?;
 
+    // Reachability, max colors and reverse marks are monotone. A full sweep
+    // (real edges plus stutters) with no changes proves convergence. Publish
+    // only the last sweep's flag, so early changes in a batch don't force
+    // another batch and host wait after reaching the fixed point. These
+    // kernels only store to ctrl[0], so earlier flags can use the scratch word.
+    let sweep_flags = |sweeps: usize| {
+        std::iter::repeat_n(&dummy_u32, sweeps - 1).chain(std::iter::once(&scc_ctrl_buf))
+    };
+
     let sp_size = mem::size_of::<LiveSccParams>() as u64;
 
     for part in &live.parts {
@@ -1024,7 +1033,7 @@ pub(crate) fn run_metal_liveness(
             }
             {
                 let cb = queue.new_command_buffer();
-                for _ in 0..2 {
+                for changed in sweep_flags(2) {
                     if edge_count > 0 {
                         let enc = cb.new_compute_command_encoder();
                         enc.set_buffer(0, Some(&edge_src_buf), 0);
@@ -1032,7 +1041,7 @@ pub(crate) fn run_metal_liveness(
                         enc.set_buffer(2, Some(&edge_bits_buf), 0);
                         enc.set_buffer(3, Some(&state_bits_buf), 0);
                         enc.set_buffer(4, Some(&active_buf), 0);
-                        enc.set_buffer(5, Some(&scc_ctrl_buf), 0);
+                        enc.set_buffer(5, Some(changed), 0);
                         enc.set_bytes(6, sp_size, &sp as *const _ as *const _);
                         dispatch_1d(enc, p_reach_edges, edge_count);
                         enc.end_encoding();
@@ -1041,7 +1050,7 @@ pub(crate) fn run_metal_liveness(
                         let enc = cb.new_compute_command_encoder();
                         enc.set_buffer(0, Some(&state_bits_buf), 0);
                         enc.set_buffer(1, Some(&active_buf), 0);
-                        enc.set_buffer(2, Some(&scc_ctrl_buf), 0);
+                        enc.set_buffer(2, Some(changed), 0);
                         enc.set_bytes(3, sp_size, &sp as *const _ as *const _);
                         dispatch_1d(enc, p_reach_stutter, seen_count);
                         enc.end_encoding();
@@ -1180,7 +1189,7 @@ pub(crate) fn run_metal_liveness(
                     enc.end_encoding();
                 }
                 if n_act_edges > 0 || has_nontrivial_stutter {
-                    for _ in 0..6 {
+                    for changed in sweep_flags(6) {
                         if n_act_edges > 0 {
                             let enc = cb.new_compute_command_encoder();
                             enc.set_buffer(0, Some(&act_edges_a), 0);
@@ -1191,7 +1200,7 @@ pub(crate) fn run_metal_liveness(
                             enc.set_buffer(5, Some(&active_buf), 0);
                             enc.set_buffer(6, Some(&label_buf), 0);
                             enc.set_buffer(7, Some(&color_buf), 0);
-                            enc.set_buffer(8, Some(&scc_ctrl_buf), 0);
+                            enc.set_buffer(8, Some(changed), 0);
                             enc.set_bytes(9, sp_size, &sp as *const _ as *const _);
                             dispatch_1d(enc, p_fwd_edges, n_act_edges);
                             enc.end_encoding();
@@ -1202,7 +1211,7 @@ pub(crate) fn run_metal_liveness(
                             enc.set_buffer(1, Some(&active_buf), 0);
                             enc.set_buffer(2, Some(&label_buf), 0);
                             enc.set_buffer(3, Some(&color_buf), 0);
-                            enc.set_buffer(4, Some(&scc_ctrl_buf), 0);
+                            enc.set_buffer(4, Some(changed), 0);
                             enc.set_bytes(5, sp_size, &sp as *const _ as *const _);
                             dispatch_1d(enc, p_fwd_stutter, seen_count);
                             enc.end_encoding();
@@ -1218,7 +1227,7 @@ pub(crate) fn run_metal_liveness(
                 }
                 {
                     let cb = queue.new_command_buffer();
-                    for _ in 0..6 {
+                    for changed in sweep_flags(6) {
                         if n_act_edges > 0 {
                             let enc = cb.new_compute_command_encoder();
                             enc.set_buffer(0, Some(&act_edges_a), 0);
@@ -1229,7 +1238,7 @@ pub(crate) fn run_metal_liveness(
                             enc.set_buffer(5, Some(&active_buf), 0);
                             enc.set_buffer(6, Some(&label_buf), 0);
                             enc.set_buffer(7, Some(&color_buf), 0);
-                            enc.set_buffer(8, Some(&scc_ctrl_buf), 0);
+                            enc.set_buffer(8, Some(changed), 0);
                             enc.set_bytes(9, sp_size, &sp as *const _ as *const _);
                             dispatch_1d(enc, p_fwd_edges, n_act_edges);
                             enc.end_encoding();
@@ -1240,7 +1249,7 @@ pub(crate) fn run_metal_liveness(
                             enc.set_buffer(1, Some(&active_buf), 0);
                             enc.set_buffer(2, Some(&label_buf), 0);
                             enc.set_buffer(3, Some(&color_buf), 0);
-                            enc.set_buffer(4, Some(&scc_ctrl_buf), 0);
+                            enc.set_buffer(4, Some(changed), 0);
                             enc.set_bytes(5, sp_size, &sp as *const _ as *const _);
                             dispatch_1d(enc, p_fwd_stutter, seen_count);
                             enc.end_encoding();
@@ -1266,7 +1275,7 @@ pub(crate) fn run_metal_liveness(
                     enc.end_encoding();
                 }
                 if n_act_edges > 0 || has_nontrivial_stutter {
-                    for _ in 0..6 {
+                    for changed in sweep_flags(6) {
                         if n_act_edges > 0 {
                             let enc = cb.new_compute_command_encoder();
                             enc.set_buffer(0, Some(&act_edges_a), 0);
@@ -1277,7 +1286,7 @@ pub(crate) fn run_metal_liveness(
                             enc.set_buffer(5, Some(&active_buf), 0);
                             enc.set_buffer(6, Some(&color_buf), 0);
                             enc.set_buffer(7, Some(&rev_mark_buf), 0);
-                            enc.set_buffer(8, Some(&scc_ctrl_buf), 0);
+                            enc.set_buffer(8, Some(changed), 0);
                             enc.set_bytes(9, sp_size, &sp as *const _ as *const _);
                             dispatch_1d(enc, p_bwd_edges, n_act_edges);
                             enc.end_encoding();
@@ -1288,7 +1297,7 @@ pub(crate) fn run_metal_liveness(
                             enc.set_buffer(1, Some(&active_buf), 0);
                             enc.set_buffer(2, Some(&color_buf), 0);
                             enc.set_buffer(3, Some(&rev_mark_buf), 0);
-                            enc.set_buffer(4, Some(&scc_ctrl_buf), 0);
+                            enc.set_buffer(4, Some(changed), 0);
                             enc.set_bytes(5, sp_size, &sp as *const _ as *const _);
                             dispatch_1d(enc, p_bwd_stutter, seen_count);
                             enc.end_encoding();
@@ -1304,7 +1313,7 @@ pub(crate) fn run_metal_liveness(
                 }
                 {
                     let cb = queue.new_command_buffer();
-                    for _ in 0..6 {
+                    for changed in sweep_flags(6) {
                         if n_act_edges > 0 {
                             let enc = cb.new_compute_command_encoder();
                             enc.set_buffer(0, Some(&act_edges_a), 0);
@@ -1315,7 +1324,7 @@ pub(crate) fn run_metal_liveness(
                             enc.set_buffer(5, Some(&active_buf), 0);
                             enc.set_buffer(6, Some(&color_buf), 0);
                             enc.set_buffer(7, Some(&rev_mark_buf), 0);
-                            enc.set_buffer(8, Some(&scc_ctrl_buf), 0);
+                            enc.set_buffer(8, Some(changed), 0);
                             enc.set_bytes(9, sp_size, &sp as *const _ as *const _);
                             dispatch_1d(enc, p_bwd_edges, n_act_edges);
                             enc.end_encoding();
@@ -1326,7 +1335,7 @@ pub(crate) fn run_metal_liveness(
                             enc.set_buffer(1, Some(&active_buf), 0);
                             enc.set_buffer(2, Some(&color_buf), 0);
                             enc.set_buffer(3, Some(&rev_mark_buf), 0);
-                            enc.set_buffer(4, Some(&scc_ctrl_buf), 0);
+                            enc.set_buffer(4, Some(changed), 0);
                             enc.set_bytes(5, sp_size, &sp as *const _ as *const _);
                             dispatch_1d(enc, p_bwd_stutter, seen_count);
                             enc.end_encoding();

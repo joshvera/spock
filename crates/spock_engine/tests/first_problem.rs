@@ -136,3 +136,34 @@ fn with_nothing_wrong_every_successor_is_found() {
     assert_eq!(report.outcome, Outcome::Ok);
     assert_eq!((report.distinct, report.generated, report.depth), (41, 41, 2));
 }
+
+#[test]
+fn step_properties_stop_at_the_first_false_or_error_on_a_seen_successor() {
+    let source = "struct State { x: Int }
+        impl State {
+            action init() -> State { State { x: 0 } }
+            action next(self) -> State { Self { ..self, x: 1 - self.x } }
+            fn changes(self, next: State) -> Bool { next.x != self.x }
+            fn grows(self, next: State) -> Bool { next.x > self.x }
+            fn divides(self, next: State) -> Bool { 1 / next.x == 1 }
+        }
+        model violation {
+            init = State::init; next = State::next;
+            step_properties = [State::changes, State::grows, State::divides];
+        }
+        model error {
+            init = State::init; next = State::next;
+            step_properties = [State::changes, State::divides, State::grows];
+        }";
+    use spock_engine::{Backend, Options, check_on};
+    let violation = load(source, "violation");
+    let error = load(source, "error");
+    let options = Options { workers: 1, ..Options::default() };
+    for backend in [Backend::Vm, Backend::MachineCode] {
+        let report = check_on(&violation, &options, backend);
+        assert_eq!(stopped(&report), ("State::grows".into(), Some("0".into())));
+        let report = check_on(&error, &options, backend);
+        let Outcome::Error { message, .. } = report.outcome else { panic!("{report:?}") };
+        assert!(message.contains("evaluating State::divides"), "{message}");
+    }
+}

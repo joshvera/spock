@@ -131,7 +131,7 @@ struct EngineState {
     watcher: Option<RecommendedWatcher>,
 }
 
-fn epoch_ms() -> u64 {
+pub(super) fn epoch_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -329,8 +329,18 @@ pub fn serve_unix(opts: ServeOptions) -> Result<(), String> {
         Arc::clone(&shutdown),
         Arc::clone(&last_activity),
     );
-    let io =
-        Arc::new(build_rpc_handler(tx.clone(), Arc::clone(&shutdown), Arc::clone(&last_activity)));
+    let io = build_rpc_handler(tx.clone(), Arc::clone(&shutdown), Arc::clone(&last_activity));
+    // Only the same-user Unix transport can reach the CUDA worker. A
+    // separate process cannot honor a budget on the daemon's own RSS.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    let io = {
+        let mut io = io;
+        if opts.max_memory_bytes.or_else(spock_engine::memory::env_max_memory).is_none() {
+            super::cuda::register(&mut io, Arc::clone(&last_activity));
+        }
+        io
+    };
+    let io = Arc::new(io);
 
     let idle_limit_ms = (opts.idle_timeout_secs > 0).then(|| opts.idle_timeout_secs * 1000);
 
@@ -359,7 +369,7 @@ pub fn serve_unix(opts: ServeOptions) -> Result<(), String> {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 if let Some(limit_ms) = idle_limit_ms {
                     let idle = epoch_ms().saturating_sub(last_activity.load(Ordering::Relaxed));
-                    if idle >= limit_ms {
+                    if idle >= limit_ms && active_clients.load(Ordering::SeqCst) == 0 {
                         shutdown.store(true, Ordering::SeqCst);
                         break;
                     }

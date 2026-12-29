@@ -80,3 +80,11 @@ fn comments_preserve_token_boundaries_and_do_not_start_inside_strings() {
     };
     assert_eq!(s, "(*literal*)");
 }
+
+#[test]
+fn an_invalid_scope_cannot_become_a_global_assignment() {
+    for assignment in ["F <- [] G", "F <- [N G", "F = [] 2", "F = [N 2"] {
+        let cfg = format!("CONSTANT {assignment} INIT Init NEXT Next");
+        assert!(parse_cfg(&cfg).is_err(), "{assignment}");
+    }
+}

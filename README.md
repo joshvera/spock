@@ -189,6 +189,24 @@ model or host cannot use CUDA. To pin a release, pass its tag to
 `SPOCK_CUDA=1 sh -s -- "$TAG"`. If the release only ships musl binaries
 (as in v0.21.0), use the Cargo install above on a glibc host instead.
 
+On Linux with glibc, local `spock check --gpu` starts a CUDA worker through
+the local daemon on first use. Look for `resident worker` and its process ID
+in the GPU note. Repeated checks reuse the CUDA context and up to four
+loaded modules when the compiled PTX matches exactly. Each check gets
+fresh search buffers and the exact program the CLI loaded, including imports
+and model bindings. `--no-cache` bypasses both the Spock compiler cache and
+module reuse. The CUDA context stays warm.
+
+To pay the context setup cost before your first check, run
+`spock daemon start --gpu`. The worker releases the GPU after five idle
+minutes. An automatically started daemon exits after ten idle minutes.
+`spock daemon stop` shuts down the daemon and its worker.
+
+Set `SPOCK_GPU_DAEMON=0` to check in the CLI process. Spock also uses this
+path for GPU debugging, when a worker cannot be reached, or when the daemon
+uses a different executable or CUDA device selection. Restart an old daemon
+after upgrading to use the new worker. CPU and Metal checks are unchanged.
+
 The development branch also checks eligible temporal properties with weak
 and strong fairness on NVIDIA GPUs. For example, from a checkout of `main`,
 check that a six-node ring eventually settles on one token and keeps it.

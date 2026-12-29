@@ -1,0 +1,267 @@
+use crate::action::free_idents;
+use crate::ast::{Expr, ExprKind, InfixOp, PrefixOp, TlaModule};
+use crate::cfg::{AssignKind, CfgVal, TlcConfig};
+use std::collections::{HashMap, HashSet};
+
+/// Follow nullary aliases without trying to evaluate arbitrary TLA+.
+fn resolve<'a>(module: &'a TlaModule, mut expr: &'a Expr) -> &'a Expr {
+    for _ in 0..module.defs.len() {
+        let ExprKind::Ident(name) = &expr.kind else { break };
+        let Some(def) = module.defs.iter().find(|d| d.name == *name && d.params.is_empty()) else {
+            break;
+        };
+        expr = &def.body;
+    }
+    expr
+}
+
+fn scalar(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_))
+}
+
+/// Return whether a property operand is action-level. A prime inside ENABLED,
+/// fairness or another modality does not make the surrounding formula an action.
+/// The RFD0027 extensions use explicit step predicates in their own scopes.
+struct PropertyLevels<'a> {
+    module: &'a TlaModule,
+    cache: HashMap<(&'a str, Vec<bool>), bool>,
+}
+
+impl<'a> PropertyLevels<'a> {
+    fn operator(&mut self, name: &str, args: Vec<bool>) -> Result<bool, &'static str> {
+        let Some(def) = self.module.defs.iter().find(|d| d.name == name) else {
+            return Ok(args.contains(&true));
+        };
+        let key = (def.name.as_str(), args);
+        if let Some(&level) = self.cache.get(&key) {
+            return Ok(level);
+        }
+        // Break recursive calls and share results across aliases and properties.
+        self.cache.insert(key.clone(), false);
+        let params =
+            def.params.iter().map(|p| p.name.as_str()).zip(key.1.iter().copied()).collect();
+        let level = self.action(&def.body, &params)?;
+        self.cache.insert(key, level);
+        Ok(level)
+    }
+
+    fn action(
+        &mut self,
+        e: &'a Expr,
+        params: &HashMap<&'a str, bool>,
+    ) -> Result<bool, &'static str> {
+        use ExprKind::*;
+        use PrefixOp::*;
+        let mut child = |x| self.action(x, params);
+        Ok(match &e.kind {
+            Postfix(..) | Prefix(Unchanged, _) | Stutter { .. } => true,
+            Prefix(Enabled, _)
+            | Fairness { .. }
+            | TemporalQuant { .. }
+            | Infix(InfixOp::Guarantees, _, _) => false,
+            Prefix(op @ (Always | Eventually), body) => {
+                let diamond = *op == Eventually;
+                // SANY checks the bracket shape of direct operator applications,
+                // not a scoped expression such as a LET or a label.
+                if child(body)?
+                    && !matches!(body.kind, Let { .. })
+                    && !matches!(body.kind, Stutter { no_stutter, .. } if no_stutter == diamond)
+                {
+                    return Err(if diamond { "<> requires <<A>>_v" } else { "[] requires [A]_v" });
+                }
+                false
+            }
+            Ident(name) => match params.get(name.as_str()) {
+                Some(&level) => level,
+                None => self.operator(name, Vec::new())?,
+            },
+            Apply { callee, args } => {
+                let levels = args.iter().map(child).collect::<Result<Vec<_>, _>>()?;
+                if let Ident(name) = &callee.kind {
+                    self.operator(name, levels)?
+                } else {
+                    levels.contains(&true)
+                }
+            }
+            Prefix(_, x)
+            | FieldAccess(x, _)
+            | Quant { body: x, .. }
+            | UnboundedQuant { body: x, .. } => child(x)?,
+            // Visit both sides even when the first already has action level.
+            Infix(_, a, b) => child(a)? | child(b)?,
+            If { cond, then_br, else_br } => child(cond)? | child(then_br)? | child(else_br)?,
+            ConjList(xs) | DisjList(xs) | SetLit(xs) | TupleLit(xs) => {
+                xs.iter().try_fold(false, |level, x| child(x).map(|v| level | v))?
+            }
+            FuncApply { base, args } => {
+                args.iter().try_fold(child(base)?, |level, x| child(x).map(|v| level | v))?
+            }
+            Case { arms, other } => {
+                let mut level = false;
+                for (guard, body) in arms {
+                    level |= child(guard)? | child(body)?;
+                }
+                level | other.as_deref().map(child).transpose()?.unwrap_or(false)
+            }
+            Let { defs, body } => {
+                let mut local = params.clone();
+                for def in defs {
+                    local.insert(&def.name, self.action(&def.body, &local)?);
+                }
+                self.action(body, &local)?
+            }
+            _ => false,
+        })
+    }
+}
+
+pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), String> {
+    // TLC checks the level of explicitly configured roots before exploring any
+    // states, even when deadlocks are allowed. A disabled branch of a larger
+    // action is different and must remain legal.
+    for (kind, name) in [("INIT", &cfg.init), ("NEXT", &cfg.next)] {
+        if let Some(name) = name
+            && let Some(def) = module.defs.iter().find(|d| d.name == *name)
+            && scalar(resolve(module, &def.body))
+        {
+            return Err(format!("{kind} operator `{name}` in .cfg cannot be a constant"));
+        }
+    }
+    let mut levels = PropertyLevels { module, cache: HashMap::new() };
+    for name in &cfg.properties {
+        levels
+            .operator(name, Vec::new())
+            .map_err(|msg| format!("PROPERTY {name} in .cfg: {msg} for an action operand"))?;
+    }
+    let Some(name) = &cfg.symmetry else { return Ok(()) };
+    let Some(sym) = module.defs.iter().find(|op| op.name == *name) else { return Ok(()) };
+
+    // Spock may omit a symmetry reduction, for instance on liveness checks.
+    // An invalid symmetry declaration still invalidates the TLC configuration.
+    let mut pending = vec![sym];
+    let mut seen = HashSet::new();
+    while let Some(def) = pending.pop() {
+        if !seen.insert(&def.name) {
+            continue;
+        }
+        let mut ids = HashSet::new();
+        free_idents(&def.body, &mut ids);
+        for param in &def.params {
+            ids.remove(&param.name);
+        }
+        if let Some(var) = module.variables.iter().find(|var| ids.contains(*var)) {
+            return Err(format!("SYMMETRY {name} in .cfg depends on state variable {var}"));
+        }
+        pending.extend(module.defs.iter().filter(|op| ids.contains(&op.name)));
+    }
+
+    let body = resolve(module, &sym.body);
+    if scalar(body)
+        || matches!(&body.kind, ExprKind::SetLit(xs) if xs.iter().any(|x| scalar(resolve(module, x))))
+    {
+        return Err(format!("SYMMETRY {name} in .cfg requires a set of functions"));
+    }
+    if let ExprKind::Apply { callee, args } = &body.kind
+        && matches!(&callee.kind, ExprKind::Ident(n) if n == "Permutations")
+        && let [domain] = args.as_slice()
+    {
+        let invalid = match &resolve(module, domain).kind {
+            ExprKind::SetLit(xs) => xs.iter().any(|x| scalar(resolve(module, x))),
+            ExprKind::Ident(n) => cfg.constants.iter().any(|c| {
+                if c.module.is_some() || c.name != *n {
+                    return false;
+                }
+                match &c.kind {
+                    AssignKind::Value(CfgVal::Set(xs)) => {
+                        xs.iter().any(|v| !matches!(v, CfgVal::ModelValue(_)))
+                    }
+                    AssignKind::Value(_) => true,
+                    AssignKind::Override(_) => false,
+                }
+            }),
+            _ => false,
+        };
+        if invalid {
+            return Err(format!("SYMMETRY {name} in .cfg can only permute model values"));
+        }
+    }
+    Ok(())
+}
+
+/// Interpret a nullary definition override before inference. The emitter already
+/// handles constant assignments and calls with arguments, but references to
+/// a named state expression would otherwise still call its old definition.
+pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result<(), String> {
+    let arity = |name: &str| {
+        module
+            .defs
+            .iter()
+            .find(|op| op.name == name)
+            .map(|op| op.params.len())
+            .or_else(|| module.constants.iter().find(|c| c.name == name).map(|c| c.arity))
+            .or(match name {
+                "Nat" | "Int" => Some(0),
+                // Built-ins have no OpDef because standard modules are not loaded.
+                "Seq" | "SubBag" | "Len" | "Head" | "Tail" | "Cardinality" | "IsFiniteSet" => {
+                    Some(1)
+                }
+                "Append" | "SelectSeq" => Some(2),
+                "SubSeq" => Some(3),
+                _ => None,
+            })
+    };
+    let mut replace = Vec::new();
+    for entry in &cfg.constants {
+        let source = &entry.name;
+        if let Some(scope) = &entry.module
+            && scope != &module.name
+            && !module.extends.contains(scope)
+            && !module.instances.iter().any(|i| &i.module == scope)
+            && !crate::parse::is_stdlib_module(scope)
+        {
+            return Err(format!("unknown module {scope} in .cfg assignment for {source}"));
+        }
+        let AssignKind::Override(target) = &entry.kind else { continue };
+        if cfg.constants.iter().any(|other| {
+            other.module == entry.module
+                && &other.name == target
+                && matches!(other.kind, AssignKind::Override(_))
+        }) {
+            return Err(format!("chained overrides through {target} in .cfg"));
+        }
+        let rhs = arity(target)
+            .ok_or_else(|| format!("unknown override target {target} for {source} in .cfg"))?;
+        let Some(lhs) = arity(source) else {
+            // A named INSTANCE can hide its declarations behind a prefix.
+            if entry.module.is_some() {
+                continue;
+            }
+            return Err(format!("unknown identifier {source} overridden in .cfg"));
+        };
+        if lhs != rhs {
+            return Err(format!(
+                ".cfg override {source} <- {target} requires {lhs} arguments, found {rhs}"
+            ));
+        }
+        if lhs == 0
+            && let Some(index) = module.defs.iter().position(|op| &op.name == source)
+            && let Some(def) = module.defs.iter().find(|op| &op.name == target)
+            && (entry.module.is_none()
+                || entry.module.as_ref() == Some(&module.name)
+                || entry.module.as_ref().is_some_and(|m| module.extends.contains(m)))
+        {
+            // An override whose replacement names the original operator
+            // would turn into an unbounded recursion during lowering.
+            let mut refs = HashSet::new();
+            free_idents(&def.body, &mut refs);
+            if refs.contains(source) {
+                return Err(format!("recursive .cfg override {source} <- {target}"));
+            }
+            replace.push((index, def.body.clone()));
+        }
+    }
+    for (index, body) in replace {
+        module.defs[index].body = body;
+    }
+    Ok(())
+}

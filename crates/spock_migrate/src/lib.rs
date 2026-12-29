@@ -4,6 +4,7 @@
 pub mod action;
 pub mod ast;
 pub mod cfg;
+mod cfg_checks;
 pub mod emit;
 pub mod export;
 pub mod infer;
@@ -34,6 +35,7 @@ pub fn migrate_str(
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),
     };
+    cfg_checks::apply_overrides(&mut module, &cfg)?;
     validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
     membership::expand_record_membership(&mut module, &cfg);
@@ -133,6 +135,7 @@ pub fn migrate_file(
         TlcConfig::default()
     };
 
+    cfg_checks::apply_overrides(&mut merged, &cfg)?;
     validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
     membership::expand_record_membership(&mut merged, &cfg);
@@ -202,5 +205,5 @@ fn validate_cfg(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> 
     {
         return Err("cannot migrate state checks on a variable-free module".into());
     }
-    Ok(())
+    cfg_checks::validate_roots(module, cfg)
 }

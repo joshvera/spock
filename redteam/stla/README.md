@@ -2,21 +2,23 @@
 
 Use this audit when changing TLA+ import or model checking. It translates each model with `spock migrate`, checks the generated Spock model with one worker and `--exact --no-cache`, and runs sTLA+ on the original TLA+ input. Every fixture gets a record, including failed migrations, intentionally invalid inputs and excluded runs.
 
+The [industry suite](industry/README.md) separately covers models from the 60 public projects in the sTLA+ benchmark. It includes an offline regression test and a live comparison runner.
+
 ## Run on Linux
 
-Use Python 3.11 or later, util-linux `prlimit`, a built Spock CLI, and the [sTLA+ 1.12.0 executable](https://github.com/vjeux/stlaplus/releases/tag/v1.12.0). Set `STLA` to the absolute path to that executable. Run from a Spock checkout with a fresh output directory and a trusted upstream checkout.
+Use Python 3.11 or later, util-linux `prlimit`, a built Spock CLI, and the [sTLA+ 1.12.0 executable](https://github.com/vjeux/stlaplus/releases/tag/v1.12.0). Set `STLA` to the absolute path to that executable. Run from a Spock checkout with a fresh output directory. The runner verifies and unpacks the [bundled sTLA+ inputs](upstream/NOTICE.md) into a private temporary directory for each suite. No sTLA+ source checkout is required.
 
 ```sh
-git clone https://github.com/vjeux/stlaplus.git /tmp/stlaplus
-git -C /tmp/stlaplus switch --detach a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6
 cargo gc build --locked --release -p spock-cli
 python3 -m unittest discover -s redteam/stla
 for suite in files cases; do
-  python3 redteam/stla/run.py --suite "$suite" --upstream /tmp/stlaplus \
+  python3 redteam/stla/run.py --suite "$suite" \
     --stla "$STLA" --spock target/release/spock --output "/tmp/results-$suite" \
     --jobs 3 --seconds 12
 done
 ```
+
+To test a different upstream revision, add `--upstream /path/to/stlaplus` with a trusted, clean Git checkout. The manifest records the checkout’s HEAD in that mode and the pinned commit for bundled inputs.
 
 The default importer is the checker binary. Pass `--migrator /path/to/other/spock` to isolate importer changes while keeping the checker fixed. Each manifest includes both binary digests, the sTLA+ digest and upstream revision. The runner caps Spock exploration at 200,000 distinct states, address space at 2 GiB per Spock process, the sTLA+ heap at 256 MiB and individual output files at 4 MiB. A timeout or resource limit never certifies a match.
 

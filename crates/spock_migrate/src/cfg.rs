@@ -255,6 +255,19 @@ fn take_name(toks: &[Tok], pos: &mut usize, keyword: &str) -> Result<String, Str
     }
 }
 
+fn take_module(toks: &[Tok], pos: &mut usize) -> Result<Option<String>, String> {
+    if !matches!(toks.get(*pos), Some(Tok::LBracket)) {
+        return Ok(None);
+    }
+    *pos += 1;
+    let name = take_name(toks, pos, "[")?;
+    if !matches!(toks.get(*pos), Some(Tok::RBracket)) {
+        return Err(format!("expected ] after module {name} in .cfg assignment"));
+    }
+    *pos += 1;
+    Ok(Some(name))
+}
+
 pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
     let toks = tokenize(src)?;
     let mut cfg = TlcConfig::default();
@@ -323,22 +336,7 @@ pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
                     match toks.get(i) {
                         Some(Tok::Eq) => {
                             i += 1;
-                            let module = if matches!(toks.get(i), Some(Tok::LBracket)) {
-                                i += 1;
-                                let m = match toks.get(i) {
-                                    Some(Tok::Ident(ms)) => {
-                                        i += 1;
-                                        Some(ms.clone())
-                                    }
-                                    _ => None,
-                                };
-                                if matches!(toks.get(i), Some(Tok::RBracket)) {
-                                    i += 1;
-                                }
-                                m
-                            } else {
-                                None
-                            };
+                            let module = take_module(&toks, &mut i)?;
                             let val = parse_val(&toks, &mut i)?;
                             cfg.constants.push(ConstAssignment {
                                 name: cname,
@@ -348,22 +346,7 @@ pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
                         }
                         Some(Tok::LArrow) => {
                             i += 1;
-                            let module = if matches!(toks.get(i), Some(Tok::LBracket)) {
-                                i += 1;
-                                let m = match toks.get(i) {
-                                    Some(Tok::Ident(ms)) => {
-                                        i += 1;
-                                        Some(ms.clone())
-                                    }
-                                    _ => None,
-                                };
-                                if matches!(toks.get(i), Some(Tok::RBracket)) {
-                                    i += 1;
-                                }
-                                m
-                            } else {
-                                None
-                            };
+                            let module = take_module(&toks, &mut i)?;
                             let target = take_name(&toks, &mut i, "<-")?;
                             cfg.constants.push(ConstAssignment {
                                 name: cname,
