@@ -56,3 +56,20 @@ fn a_later_action_witness_can_demand_an_error() {
     guard(r"(\E i \in {1,2}: i = 1 \/ 1 \div (2-i) = 1)", None);
     guard(r"((\E i \in {1,2}: i = 1 \/ 1 \div (2-i) = 1) = TRUE)", Some(3));
 }
+
+#[test]
+fn universally_quantified_alternatives_multiply_only_overlaps() {
+    guard(r"(\A i \in {1,2}: TRUE \/ TRUE)", Some(9));
+    guard(r"(\A i \in {1,2}: i = 1 \/ TRUE)", Some(5));
+    guard(r"(\A i \in {1,2}: i = 1 \/ i = 2)", Some(3));
+    guard(r"(TRUE \/ (\A i \in {1,2}: TRUE \/ TRUE))", Some(11));
+    guard(r"((\A i \in {1,2}: TRUE \/ TRUE) = TRUE)", Some(3));
+    guard(r"(\A i \in 1..0: TRUE \/ TRUE)", Some(3));
+}
+
+#[test]
+fn universal_guards_demand_alternatives_only_on_reachable_paths() {
+    guard(r"(\A i \in {1,2}: TRUE \/ 1 \div 0 = i)", None);
+    guard(r"(IF x >= 0 THEN TRUE ELSE (\A i \in {1,2}: TRUE \/ 1 \div 0 = i))", Some(3));
+    guard(r"(TRUE \/ (\A i \in 1..2: FALSE \/ 1 \div (i-2) = 5))", Some(3));
+}

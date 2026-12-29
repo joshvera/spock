@@ -4662,6 +4662,35 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    // A universal action guard chooses a successful branch independently
+    // for each bound value. Where only one side holds that choice is forced.
+    // For the remaining values, each subset gives one way to take the right
+    // side. Stream those subsets instead of building all Boolean maps.
+    fn universal_choices(&mut self, expr: &Expr, scope: &Scope) -> Option<(String, String)> {
+        let ExprKind::Quant { kind: QuantKind::Forall, bounds, body } = &expr.kind else {
+            return None;
+        };
+        let [bound] = bounds.as_slice() else { return None };
+        let [BoundPat::Ident(name)] = bound.pats.as_slice() else { return None };
+        let branches = split_disjuncts(body);
+        let [a, b] = branches.as_slice() else { return None };
+        if self.empty_binder(bounds)
+            || matches!(&bound.domain.kind, ExprKind::Ident(n) if self.split_vars.contains_key(n))
+        {
+            return None;
+        }
+        let mut inner = scope.clone();
+        let binder = self.emit_binders_into(bounds, scope, &mut inner);
+        let item = inner.locals.get(name)?.clone();
+        let left = self.emit_expr(a, &inner, Some(&Ty::Bool));
+        let right = self.emit_expr(b, &inner, Some(&Ty::Bool));
+        // Both alternatives must be evaluated at each reached element.
+        // 'all' stops before the next element if neither is possible.
+        let valid = format!("all {binder} {{ ({left}, {right}) != (false, false) }}");
+        let both = format!("{{{item} for {binder} if ({left}) && ({right})}}");
+        Some((valid, both))
+    }
+
     /// During successor generation TLC explores every disjunct of an action
     /// guard, even when the guard only reads the current state. In a value
     /// expression the same operator still short-circuits. Choose an arm here
@@ -4702,6 +4731,10 @@ impl<'a> Emitter<'a> {
                 .collect::<Vec<_>>()
                 .join(" ");
             return format!("let {item} = one_of({domain}); {test}");
+        }
+        if let Some((valid, both)) = self.universal_choices(guard, scope) {
+            let path = fresh_local_name("guard_path", scope);
+            return format!("require {valid}; let {path} = one_of(({both}).subsets());");
         }
         let indices = |start, end| {
             let ids = (start..end).map(|i: usize| i.to_string()).collect::<Vec<_>>().join(", ");
@@ -4744,14 +4777,24 @@ impl<'a> Emitter<'a> {
         }
         let name = fresh_local_name("guard_arm", scope);
         let mut out = format!("let {name} = one_of({domain}); require ");
+        let mut choices = String::new();
         for (i, arm) in arms.iter().enumerate() {
-            let value = self.emit_expr(arm, scope, Some(&Ty::Bool));
+            let value = if let Some((valid, both)) = self.universal_choices(arm, scope) {
+                let path = fresh_local_name("guard_path", scope);
+                choices.push_str(&format!(
+                    " let {path} = one_of((if {name} == {i} {{ {both} }} else {{ {{}} }}).subsets());"
+                ));
+                valid
+            } else {
+                self.emit_expr(arm, scope, Some(&Ty::Bool))
+            };
             if i + 1 == arms.len() {
                 out.push_str(&format!("{{ {value} }};"));
             } else {
                 out.push_str(&format!("if {name} == {i} {{ {value} }} else "));
             }
         }
+        out.push_str(&choices);
         out
     }
 
