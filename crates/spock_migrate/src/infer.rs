@@ -1363,6 +1363,39 @@ pub(super) fn infer_with_string_enums(
 
     // 12. Classify every operator (action / temporal / step_prop / uses_state) & finalize sigs.
     let classifications = classify_operators(module, &var_set);
+    let configured = (cfg.init.is_some() && cfg.next.is_some()) || cfg.specification.is_some();
+    // An unused declaration can be polymorphic even when the configured
+    // model is concrete. Only collect references if a signature has a gap.
+    let referenced = std::cell::LazyCell::new(|| {
+        let mut names = HashSet::new();
+        for def in &module.defs {
+            crate::action::free_idents(&def.body, &mut names);
+        }
+        for assumption in &module.assumes {
+            crate::action::free_idents(&assumption.expr, &mut names);
+        }
+        for assignment in &cfg.constants {
+            names.insert(assignment.name.clone());
+            if let AssignKind::Override(target) = &assignment.kind {
+                names.insert(target.clone());
+            }
+        }
+        for root in [
+            &cfg.specification,
+            &cfg.init,
+            &cfg.next,
+            &cfg.alias,
+            &cfg.symmetry,
+            &cfg.view,
+            &cfg.postcondition,
+        ] {
+            names.extend(root.iter().cloned());
+        }
+        for roots in [&cfg.invariants, &cfg.properties, &cfg.constraints, &cfg.action_constraints] {
+            names.extend(roots.iter().cloned());
+        }
+        names
+    });
     for def in &module.defs {
         let (params, ret) = op_raw_sigs[&def.name].clone();
         let mut class = classifications.get(&def.name).copied().unwrap_or_default();
@@ -1403,15 +1436,7 @@ pub(super) fn infer_with_string_enums(
             }
             ty
         };
-        let mut quiet = Vec::new();
-        // Polymorphic helpers have no emitted signature. Each call is
-        // inferred and inlined with its actual argument types. A generic
-        // parameter left open here is not an Int default at a call site.
-        let diag_sink = if is_meta_op || env.polymorphic_ops.contains(&def.name) {
-            &mut quiet
-        } else {
-            &mut env.diagnostics
-        };
+        let mut signature_diags = Vec::new();
         let params = params
             .into_iter()
             .enumerate()
@@ -1419,7 +1444,7 @@ pub(super) fn infer_with_string_enums(
                 let mut ft = finalize_ty(
                     align_map_key(solver.resolve(&t)),
                     &format!("param {n} of {}", def.name),
-                    diag_sink,
+                    &mut signature_diags,
                 );
                 // Unification prefers Nat for state-domain inference. A helper
                 // must also accept every signed value supplied by its callers.
@@ -1464,8 +1489,24 @@ pub(super) fn infer_with_string_enums(
         } else if class.is_action {
             Ty::Bool
         } else {
-            finalize_ty(align_map_key(ret), &format!("return of {}", def.name), diag_sink)
+            finalize_ty(
+                align_map_key(ret),
+                &format!("return of {}", def.name),
+                &mut signature_diags,
+            )
         };
+        // With explicit roots, emission drops unreferenced definitions.
+        // Preserve diagnostics for every referenced helper, even in dead
+        // branches. Inlined polymorphic calls are checked at their uses.
+        if !signature_diags.is_empty()
+            && !is_meta_op
+            && !env.polymorphic_ops.contains(&def.name)
+            && (!configured
+                || matches!(def.name.as_str(), "Init" | "Next" | "Spec")
+                || referenced.contains(&def.name))
+        {
+            env.diagnostics.extend(signature_diags);
+        }
         env.ops.insert(
             def.name.clone(),
             OpSig {

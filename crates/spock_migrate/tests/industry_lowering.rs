@@ -250,3 +250,27 @@ Next == Q /\ (P(x) \/ P(x)) /\ x' = 1
         }
     }
 }
+
+#[test]
+fn configured_models_only_diagnose_signatures_that_can_be_used() {
+    let src = r"---- MODULE Unused ----
+VARIABLE x
+Empty == {}
+Same(a, b) == a = b
+Init == x = 0
+Next == x' = 1
+Good == x = 0 \/ x = 1
+====";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Good\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let unused = migrate_str(src, Some(cfg), &opts).unwrap();
+        assert!(unused.diagnostics.is_empty(), "{:?}", unused.diagnostics);
+        let unconfigured = migrate_str(src, None, &opts).unwrap();
+        assert!(unconfigured.diagnostics.iter().any(|d| d.message.contains("Same")));
+        let used = src.replace("x = 0 \\/ x = 1", "Empty = {}");
+        let configured = migrate_str(&used, Some(cfg), &opts).unwrap();
+        assert!(configured.diagnostics.iter().any(|d| d.message.contains("Empty")));
+    }
+    verify(src, 2);
+}
