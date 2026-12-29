@@ -11750,9 +11750,10 @@ fn replace_standalone_self(src: &str) -> String {
 
 fn fresh_local_name(raw: &str, scope: &Scope) -> String {
     let base = to_snake(raw);
+    // A nested structural check can use the same synthetic name (e.g. _k)
+    // while its operand still references the outer binding.
     let collides = |cand: &str| {
-        scope.reserved_locals.contains(cand)
-            || scope.locals.iter().any(|(k, v)| k != raw && v == cand)
+        scope.reserved_locals.contains(cand) || scope.locals.values().any(|v| v == cand)
     };
     if !collides(&base) {
         return base;
