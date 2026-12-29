@@ -7187,7 +7187,9 @@ fn synthesize_tagged_enums_from_clashes(
         walk_rec_lits(&d.body, &mut rec_tags);
     }
 
-    let mut adj: HashMap<String, BTreeSet<String>> = HashMap::new();
+    // Component traversal determines both the generated type names and
+    // variant order. Keep it stable across processes and hash seeds.
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (a, b) in clashes {
         adj.entry(a.clone()).or_default().insert(b.clone());
         adj.entry(b.clone()).or_default().insert(a.clone());
