@@ -8298,6 +8298,39 @@ impl<'a> Emitter<'a> {
         {
             return if matches!(op, InfixOp::NotIn) { format!("!({check})") } else { check };
         }
+        // Evaluate concrete Seq domains once, after the sequence, even
+        // when it has no elements. Keep intervals as a pair of bounds.
+        if matches!(op, InfixOp::In | InfixOp::NotIn)
+            && let Some(domain) = self.seq_domain(rhs, scope)
+            && matches!(domain.kind, ExprKind::SetLit(_) | ExprKind::Infix(InfixOp::Range, _, _))
+            && self.known_empty_set(domain).is_none()
+            && (matches!(lhs.kind, ExprKind::TupleLit(_))
+                || matches!(self.guess_expr_ty(lhs, scope), Some(Ty::Seq(_))))
+        {
+            let args = fresh_local_name("_seq_args", scope);
+            let item = fresh_local_name("_elem", scope);
+            let (value, contains) = if let ExprKind::Infix(InfixOp::Range, lo, hi) = &domain.kind {
+                let lo = self.emit_expr(lo, scope, Some(&Ty::Int));
+                let hi = self.emit_expr(hi, scope, Some(&Ty::Int));
+                let bounds = fresh_local_name("_bounds", scope);
+                (
+                    format!("{{ let {bounds}: (Int, Int) = ({lo}, {hi}); {bounds} }}"),
+                    format!("{args}.1.0 <= {item} && {item} <= {args}.1.1"),
+                )
+            } else {
+                (self.emit_set_value(domain, scope), format!("{item} in {args}.1"))
+            };
+            let check = if matches!(&lhs.kind, ExprKind::TupleLit(items) if items.is_empty()) {
+                format!("(({value}, true).1)")
+            } else {
+                let hint = Ty::Seq(Box::new(Ty::Unknown("elem".into())));
+                let seq = self.emit_expr(lhs, scope, Some(&hint));
+                format!(
+                    "({{ let {args} = ({seq}, {value}); all {item} in {args}.0.elements() {{ {contains} }} }})"
+                )
+            };
+            return if matches!(op, InfixOp::NotIn) { format!("!{check}") } else { check };
+        }
         // A tuple literal in Seq(S) has sequence context. Test its elements
         // structurally, without trying to enumerate an infinite S such as Nat.
         if matches!(op, InfixOp::In | InfixOp::NotIn)

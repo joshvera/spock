@@ -150,3 +150,31 @@ Good == Seq(1) = Seq(3)
 ====";
     run(source, "Good", |o| matches!(o, Outcome::Ok));
 }
+
+#[test]
+fn empty_sequences_still_demand_the_domain_of_seq() {
+    let source = r"---- MODULE Demand ----
+EXTENDS Integers, Sequences
+VARIABLES i, xs
+Init == i = 0 /\ xs = <<>>
+Next == i' = 1 /\ xs' = <<1>>
+Good == /\ (i = 0 \/ xs \in Seq({1 \div i}))
+        /\ <<>> \in Seq({i})
+        /\ xs \in Seq(i..i)
+        /\ (xs \notin Seq(2..1) \/ i = 0)
+        /\ (i = 0 \/ xs \notin Seq({i + 1}))
+Bad == xs \in Seq({i + 1})
+Partial == xs \in Seq({1 \div i})
+Bounds == xs \in Seq(1..(1 \div i))
+Literal == <<>> \notin Seq({1 \div i})
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Bad",
+        |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
+    );
+    for property in ["Partial", "Literal", "Bounds"] {
+        run(source, property, |o| matches!(o, Outcome::Error { .. }));
+    }
+}
