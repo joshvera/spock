@@ -127,3 +127,29 @@ class EnumWitnessTests(unittest.TestCase):
         ):
             row = classify(12, text, 12, failure(trace=frames), code=code, config=CONFIG)
             self.assertEqual(row["status"], expected)
+
+
+class ModelValueTests(unittest.TestCase):
+    def check(self, *, ref=None, values=None, domain="n1, n2", cfg="n2, n1", expected=False):
+        code = "type Nodes;\n" + SOURCE.replace("ids: Set<Int>", "ids: Set<Nodes>")
+        code = code.replace("model probe { ", "model probe {\n    type Nodes = {" + domain + "};\n    ")
+        code = code.replace("; }", ";\n}")
+        trace = json.loads(failure())["trace"]
+        trace[1]["state"]["ids"] = ["n2", "n1"] if values is None else values
+        trace[2]["state"]["ids"] = ["n2"]
+        ref = TRACE.replace("{1, 2}", ref or "{n1, n2}").replace("{2}", "{n2}")
+        config = CONFIG + "CONSTANT Nodes = {" + cfg + "}\n"
+        row = classify(12, ref, 12, failure(trace=trace), code=code, config=config)
+        self.assertEqual(row["status"], "witness-match" if expected else "same-failure-class-review", row)
+
+    def test_model_values_must_be_bare_members_of_both_domains(self):
+        self.check(expected=True)
+        self.check(ref='{"n1", "n2"}')
+        self.check(ref="{n2, n3}", values=["n2", "n3"])
+        self.check(ref="{n1, n1}", values=["n1", "n1"])
+        self.check(ref="{n2, TRUE}", values=["n2", "TRUE"], domain="n2, TRUE", cfg="n2, TRUE")
+        self.check(domain="n1,n2,n3")
+        self.check(domain="n1,n2,n2")
+        self.check(cfg="n1,n1")
+        self.check(cfg='"n1","n2"')
+        self.check(cfg="n1,n2}\nCONSTANT Nodes={n1,n2")

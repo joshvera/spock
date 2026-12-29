@@ -120,9 +120,9 @@ def _configured(target, config: str, code: str) -> bool:
     return entries.count("State::" + name) == 1
 
 
-def _compare_states(body, headers, trace, code, labels) -> str | None:
+def _compare_states(body, headers, trace, code, labels, config) -> str | None:
     try:
-        fields = Schema(code, labels).fields("State")
+        fields = Schema(code, labels, config).fields("State")
     except (ValueError, RecursionError):
         return "state-schema"
     record_names = {}
@@ -223,7 +223,7 @@ def _finite_witness(result, report, reference, migration, code, config) -> str |
     result["ref_trace_length"] = len(headers)
     if len(headers) != len(trace) or headers[0].start() != 0:
         return "length"
-    return _compare_states(body, headers, trace, code, labels)
+    return _compare_states(body, headers, trace, code, labels, config)
 
 
 def classify(

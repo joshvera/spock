@@ -111,8 +111,9 @@ def enum_labels(migration, code, unique_object):
 
 
 class Schema:
-    def __init__(self, code, labels):
+    def __init__(self, code, labels, config):
         self.labels = labels
+        self.config = config
         self.code = code
         self.records = {}
         self.active = set()
@@ -143,6 +144,40 @@ class Schema:
         self.records[name] = fields
         return fields
 
+    def atoms(self, name):
+        # A bare TLA+ model value is not a quoted string. Require both a
+        # matching configuration assignment and the emitted probe binding.
+        declaration = rf"^type {name};$"
+        if len(re.findall(declaration, self.code, re.MULTILINE)) != 1:
+            raise Unsupported
+        if len(re.findall(rf"^(?:type|struct) {name}\b", self.code, re.MULTILINE)) != 1:
+            raise Unsupported
+        models = re.findall(r"^model probe \{\n(.*?)^\}", self.code, re.MULTILINE | re.DOTALL)
+        if len(models) != 1:
+            raise Unsupported
+        config = re.sub(r"\\\*.*", "", self.config)
+        config = re.sub(r'"(?:[^"\\\n]|\\.)*"', "?", config)
+        if '"' in config:
+            raise Unsupported
+        binding = rf"{name}\s*=\s*\{{([^{{}}]*)\}}"
+        declared = re.findall(rf"^[ \t]+type {binding};$", models[0], re.MULTILINE)
+        assigned = re.findall(rf"\b{binding}", config)
+        if len(declared) != 1 or len(assigned) != 1:
+            raise Unsupported
+        if len(re.findall(rf"\b{name}\s*=", config)) != 1:
+            raise Unsupported
+
+        def domain(members):
+            names = [s.strip() for s in members.split(",")]
+            if any(not re.fullmatch(IDENT, s) or s in ("TRUE", "FALSE") for s in names):
+                raise Unsupported
+            return unique(names)
+
+        atoms = domain(assigned[0])
+        if atoms != domain(declared[0]):
+            raise Unsupported
+        return atoms
+
     def type(self, src):
         if src.take("("):
             types = src.items(")", lambda: self.type(src))
@@ -172,6 +207,8 @@ class Schema:
             ):
                 raise Unsupported
             return ("Int",)
+        if re.search(rf"^type {name};$", self.code, re.MULTILINE):
+            return ("atom", self.atoms(name))
         return ("record", name, self.fields(name))
 
 
@@ -189,6 +226,8 @@ def mapping(pairs):
 
 def from_json(value, ty):
     kind = ty[0]
+    if kind == "atom" and isinstance(value, str) and value in ty[1]:
+        return value
     if kind == "enum" and isinstance(value, str) and value in ty[1]:
         return ty[1][value]
     if kind == "Bool" and type(value) is bool:
@@ -227,6 +266,8 @@ class PrintedValue(Reader):
         kind = ty[0]
         if kind == "Bool":
             return self.read("TRUE|FALSE")
+        if kind == "atom":
+            return self.read(IDENT)
         if kind in ("String", "enum"):
             return self.read(STRING)
         if kind in ("Int", "Nat"):
