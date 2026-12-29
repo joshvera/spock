@@ -8,8 +8,10 @@ import json
 import re
 
 if __package__:
+    from .pluscal_frames import DEFAULT, frames
     from .witness_constants import atom_unions, conditional_fields, configuration_text, domain_only_member, message_shapes, named_literal
 else:
+    from pluscal_frames import DEFAULT, frames
     from witness_constants import atom_unions, conditional_fields, configuration_text, domain_only_member, message_shapes, named_literal
 
 
@@ -128,6 +130,7 @@ class Schema:
         self.actions = {}
         self.conditions = None
         self.mixed = {}
+        self.frames = None
 
     def valid_transition(self, action, args):
         # Multiple source branches can lower to one action. Verify its name,
@@ -555,6 +558,19 @@ class Schema:
         self.active.remove(name)
         return ("wrapped", ("record", name, fields), frozenset("V" + c for c in constructors))
 
+    def call_stack(self):
+        if self.frames is None:
+            self.require_identity(DEFAULT)
+            marker = (
+                "  - sentinel collapse: lowered None sentinel to Option<T>\n"
+                f"  - sentinel name: {DEFAULT}\n"
+            )
+            if (self.migration.count("sentinel name:") != 1
+                    or self.migration.count("sentinel collapse:") != 1 or marker not in self.migration):
+                raise Unsupported
+            self.frames = frames(self.source, self.code, self.snake)
+        return self.frames
+
     def type(self, src, field=None):
         if src.take("("):
             types = src.items(")", lambda: self.type(src))
@@ -571,6 +587,9 @@ class Schema:
             src.require("<")
             inner = self.type(src)
             src.require(">")
+            if inner[0] in ("String", "Bool") and f"sentinel name: {DEFAULT}" in self.migration:
+                # Only the original default-initialized locals may be absent.
+                return ("pcal-option" if field in self.call_stack().defaults else "present", inner)
             if inner[0] == "tuple":
                 helper, arity = self.conditional(field)
                 if helper or arity != len(inner) - 1:
@@ -579,10 +598,13 @@ class Schema:
             return self.optional_atom(inner)
         if name in ("Set", "Seq", "Map"):
             src.require("<")
-            args = src.items(">", lambda: self.type(src))
+            local = field if f"sentinel name: {DEFAULT}" in self.migration else None
+            args = src.items(">", lambda: self.type(src, local))
             if len(args) != (2 if name == "Map" else 1):
                 raise Unsupported
             return (name, *args)
+        if name == "Msg" and field == "stack" and f"sentinel name: {DEFAULT}" in self.migration:
+            return ("pcal-frame", self.call_stack())
         if name in self.labels:
             return ("enum", self.labels[name])
         # Named integer ranges retain their underlying numeric representation.
@@ -618,7 +640,20 @@ def mapping(pairs):
 
 def from_json(value, ty):
     kind = ty[0]
-    if kind in ("optional", "present"):
+    if kind == "pcal-frame":
+        if not isinstance(value, dict) or len(value) != 1:
+            raise Unsupported
+        tag, payload = next(iter(value.items()))
+        stack = ty[1]
+        if tag not in stack.variants or not isinstance(payload, dict):
+            raise Unsupported
+        if not isinstance(payload.get("pc"), str) or payload["pc"] not in stack.addresses[tag]:
+            raise Unsupported
+        fields = from_json(payload, ("record", tag, stack.variants[tag]))
+        return fields | {("procedure", '"' + tag + '"')}
+    if kind == "pcal-option" and value == "None":
+        return DEFAULT
+    if kind in ("optional", "present", "pcal-option"):
         if kind == "optional" and value == "None":
             return ty[2]
         if isinstance(value, dict) and value.keys() == {"Some"}:
@@ -706,6 +741,11 @@ class PrintedValue(Reader):
             if "t" not in fields or ty[3].get(fields["t"][1:-1]) != fields.keys():
                 raise Unsupported
             return record
+        if kind == "pcal-frame":
+            self.names.setdefault("Msg", ty[1].labels)
+            return self.parse(("record", "Msg", ty[1].types))
+        if kind == "pcal-option":
+            return DEFAULT if self.take(DEFAULT) else self.parse(ty[1])
         if kind == "present":
             return self.parse(ty[1])
         if kind == "wrapped":
