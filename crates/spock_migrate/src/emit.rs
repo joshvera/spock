@@ -8098,6 +8098,29 @@ impl<'a> Emitter<'a> {
                 None
             };
             if let Some(other) = empty_side {
+                // A split set is empty exactly when every payload bucket
+                // is empty and no payload-free tag is present.
+                if let ExprKind::Ident(name) = &other.kind
+                    && scope.in_state_method
+                    && !scope.locals.contains_key(name)
+                    && (matches!(&lhs.kind, ExprKind::SetLit(xs) if xs.is_empty())
+                        || matches!(&rhs.kind, ExprKind::SetLit(xs) if xs.is_empty()))
+                    && let Some(split) = self.split_vars.get(name)
+                {
+                    let checks = split
+                        .tags
+                        .values()
+                        .map(|b| {
+                            if b.struct_name.is_some() {
+                                format!("self.{}.is_empty()", b.field_name)
+                            } else {
+                                format!("!self.{}", b.field_name)
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let neg = if is_neq { "!" } else { "" };
+                    return format!("{neg}({})", checks.join(" && "));
+                }
                 // Disjoint atom-type intersection `(AtomA \cap AtomB) = {}` -> statically `true`!
                 if let ExprKind::Infix(InfixOp::Cap, a, b) = &other.kind
                     && let (Some(Ty::Set(ta)), Some(Ty::Set(tb))) =
