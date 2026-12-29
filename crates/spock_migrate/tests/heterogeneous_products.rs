@@ -31,3 +31,20 @@ Bad == x # FALSE
     verify(source, "Good", |o| matches!(o, Outcome::Ok), 2);
     verify(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }), 2);
 }
+
+#[test]
+fn map_keys_distinguish_string_and_integer_payloads() {
+    let source = r#"---- MODULE Keys ----
+EXTENDS Integers, FiniteSets
+VARIABLE x
+Names == {"0", "x"}
+Slots == 0..1
+Keys == {<<"key", n>> : n \in Names} \cup {<<"key", n>> : n \in Slots}
+Init == x = [k \in Keys |-> 0]
+Next == x' = [x EXCEPT ![<<"key", 2 % 2>>] = 1]
+Good == Cardinality(DOMAIN x) = 4 /\ x[<<"key","0">>] = 0
+Bad == x[<<"key",0>>] = 0
+===="#;
+    verify(source, "Good", |o| matches!(o, Outcome::Ok), 2);
+    verify(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }), 2);
+}

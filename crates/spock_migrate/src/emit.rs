@@ -1635,25 +1635,11 @@ impl<'a> Emitter<'a> {
             rhs
         };
         let ExprKind::RecordSet(fields) = &target.kind else { return None };
-        let scalar = |e: &Expr| match e.kind {
-            ExprKind::Str(_) => Some(Ty::Str),
-            ExprKind::Prefix(PrefixOp::Neg, _)
-            | ExprKind::Infix(
-                InfixOp::Add
-                | InfixOp::Sub
-                | InfixOp::Mul
-                | InfixOp::Div
-                | InfixOp::Mod
-                | InfixOp::Pow,
-                _,
-                _,
-            ) => Some(Ty::Int),
-            _ => match self.guess_expr_ty(e, scope)? {
-                Ty::Bool => Some(Ty::Bool),
-                Ty::Str => Some(Ty::Str),
-                Ty::Int | Ty::Nat | Ty::Range { .. } => Some(Ty::Int),
-                _ => None,
-            },
+        let scalar = |e: &Expr| match scalar_syntax(e).or_else(|| self.guess_expr_ty(e, scope))? {
+            Ty::Bool => Some(Ty::Bool),
+            Ty::Str => Some(Ty::Str),
+            Ty::Int | Ty::Nat | Ty::Range { .. } => Some(Ty::Int),
+            _ => None,
         };
         let types = values.iter().map(|(_, v)| scalar(v)).collect::<Option<Vec<_>>>()?;
         let domains = fields
@@ -5664,7 +5650,7 @@ impl<'a> Emitter<'a> {
         if let Some(Ty::Sum(sn)) = expected
             && !matches!(expr.kind, ExprKind::If { .. } | ExprKind::Case { .. })
         {
-            let gty = self.guess_expr_ty(expr, scope);
+            let gty = self.guess_expr_ty(expr, scope).or_else(|| scalar_syntax(expr));
             if let Some(Ty::Sum(s2)) = &gty
                 && s2 != sn
                 && let Some(sd2) = self.env.sums.get(s2)
@@ -12064,6 +12050,22 @@ fn replace_standalone_self(src: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+// String literals are generally context-sensitive. In a sum that stores
+// strings directly they need the string constructor. Arithmetic likewise
+// has an integer result even when its operands came from other domains.
+fn scalar_syntax(e: &Expr) -> Option<Ty> {
+    match e.kind {
+        ExprKind::Str(_) => Some(Ty::Str),
+        ExprKind::Prefix(PrefixOp::Neg, _)
+        | ExprKind::Infix(
+            InfixOp::Add | InfixOp::Sub | InfixOp::Mul | InfixOp::Div | InfixOp::Mod | InfixOp::Pow,
+            _,
+            _,
+        ) => Some(Ty::Int),
+        _ => None,
+    }
 }
 
 // A missing record field is a demanded evaluation error. Choosing from

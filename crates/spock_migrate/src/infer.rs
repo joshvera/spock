@@ -2408,6 +2408,39 @@ fn try_build_tagged_enum(
     Some(TaggedEnumDef { name: ename, tag_field: candidate_tag, variants })
 }
 
+/// Joining two products with string and numeric alternatives in the same
+/// position needs a sum *in that position*. Wrapping the entire tuple would
+/// lose ordinary indexing of the common fields. Both membership inference
+/// and the expression producing the set need the same representation.
+fn heterogeneous_product(
+    left: &Ty,
+    right: &Ty,
+    env: &mut TypeEnv,
+    solver: &mut Solver,
+) -> Option<Ty> {
+    let (Ty::Tuple(xs), Ty::Tuple(ys)) = (left, right) else { return None };
+    fn mixed(a: &Ty, b: &Ty, env: &TypeEnv) -> bool {
+        let number = |t: &Ty| match t {
+            Ty::Alias(name) => {
+                matches!(env.aliases.get(name), Some(Ty::Range { .. } | Ty::Int | Ty::Nat))
+            }
+            _ => t.is_int_like(),
+        };
+        (number(a) && *b == Ty::Str) || (*a == Ty::Str && number(b))
+    }
+    if xs.len() != ys.len() || !xs.iter().zip(ys).any(|(x, y)| mixed(x, y, env)) {
+        return None;
+    }
+    let sum = find_or_create_sum_type(&Ty::Int, &Ty::Str, "product", env);
+    let fields = xs
+        .iter()
+        .zip(ys)
+        .map(|(x, y)| if mixed(x, y, env) { sum.clone() } else { solver.unify(x, y) });
+    let mut merged = Ty::Tuple(fields.collect());
+    widen_inferred_numbers(&mut merged, &env.aliases);
+    Some(merged)
+}
+
 /// Interpret a TLA+ set expression (as used on the RHS of `\in` or `\subseteq` in `TypeOK`) as
 /// the Spock type of its elements!
 fn type_from_set_expr(
@@ -2532,6 +2565,9 @@ fn type_from_set_expr(
                 (Ty::Sum(sn), other) if env.find_sum_variant(sn, other).is_some() => return lt,
                 (other, Ty::Sum(sn)) if env.find_sum_variant(sn, other).is_some() => return rt,
                 _ => {}
+            }
+            if let Some(product) = heterogeneous_product(&lp, &rp, env, solver) {
+                return product;
             }
             let is_heterogeneous_pair = |a: &Ty, b: &Ty| -> bool {
                 if a == b
@@ -3521,6 +3557,9 @@ fn infer_expr(
                                 && matches!(rp, Ty::Int | Ty::Nat | Ty::Range { .. })
                             {
                                 return Ty::Set(Box::new(Ty::Int));
+                            }
+                            if let Some(product) = heterogeneous_product(&lp, &rp, env, solver) {
+                                return Ty::Set(Box::new(product));
                             }
                             if let Some((sn, _)) = env.sums.iter().find(|(sn, _)| {
                                 (matches!(le.as_ref(), Ty::Sum(s) if s == *sn)
