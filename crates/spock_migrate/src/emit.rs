@@ -5672,8 +5672,28 @@ impl<'a> Emitter<'a> {
                 }
                 pending_guards = still_pending;
                 let sp = fresh_local_name(&ld.name, &inner);
-                let val = self.emit_expr(&ld.body, &inner, None);
-                if let Some(lt) = self.guess_let_ty(&ld.body, &inner) {
+                // A chosen function over 1..n used as a concatenation
+                // operand is a sequence. Use that layout both inside the
+                // choice predicate and at uses of its LET binding.
+                let as_seq = if let ExprKind::Choose { domain: Some(d), .. } = &ld.body.kind
+                    && let ExprKind::FuncSet { domain, codomain } = &d.kind
+                    && matches!(&domain.kind,ExprKind::Infix(InfixOp::Range,lo,_) if matches!(lo.kind,ExprKind::Int(1)))
+                    && let Some(Ty::Set(t)) = self.guess_expr_ty(codomain, &inner)
+                    && split_conjuncts(&body).iter().any(|c| {
+                        let ExprKind::Infix(InfixOp::Eq, _, rhs) = &c.kind else {
+                            return false;
+                        };
+                        let ExprKind::Infix(InfixOp::Concat, a, b) = &rhs.kind else {
+                            return false;
+                        };
+                        [a, b].iter().any(|e| matches!(&e.kind,ExprKind::Ident(n) if n == &ld.name))
+                    }) {
+                    Some(Ty::Seq(t))
+                } else {
+                    None
+                };
+                let val = self.emit_expr(&ld.body, &inner, as_seq.as_ref());
+                if let Some(lt) = as_seq.or_else(|| self.guess_let_ty(&ld.body, &inner)) {
                     inner.local_tys.insert(ld.name.clone(), lt);
                 }
                 inner.bind_let(ld, sp.clone());

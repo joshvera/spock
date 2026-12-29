@@ -124,3 +124,30 @@ fn primed_disjunctions_switch_to_predicates_only_after_the_last_binding() {
         }
     }
 }
+
+#[test]
+fn chosen_function_on_a_sequence_domain_can_be_concatenated() {
+    let src = r"---- MODULE ChooseSeq ----
+EXTENDS Naturals, Sequences, FiniteSets
+VARIABLE row
+Init == row = <<0>>
+Next == /\ Len(row) = 1
+        /\ LET l == CHOOSE p \in [1..2 -> {1,2}] : p[1] = 1 /\ p[2] = 2
+           IN row' = row \o l
+Good == Len(row) = 1 \/ (row[2] = 1 /\ row[3] = 2)
+====";
+    for optimize in [false, true] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let r = migrate_str(
+            src,
+            Some("INIT Init NEXT Next INVARIANT Good CHECK_DEADLOCK FALSE"),
+            &opts,
+        )
+        .unwrap();
+        assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+        let p = spock_types::load("row.spock", &r.code, None).unwrap();
+        let result = check(&p, &Options::exact());
+        assert_eq!(result.outcome, Outcome::Ok, "{}", r.code);
+        assert_eq!(result.distinct, 2);
+    }
+}
