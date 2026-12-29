@@ -1364,6 +1364,11 @@ fn check_program_differentially(
             let smt_res =
                 catch_unwind(AssertUnwindSafe(|| spock_smt::check_symbolic(program, &smt_opts)));
             match smt_res {
+                // The shortest-counterexample comparison requires a complete
+                // witness. A decoded prefix can end before the failing state.
+                Ok(report) if report.trace_decode_error.is_some() => {
+                    summary.smt_skipped += 1;
+                }
                 Ok(smt_report) => match &smt_report.outcome {
                     SymbolicOutcome::Unknown { .. } | SymbolicOutcome::Error { .. } => {
                         summary.smt_skipped += 1;
