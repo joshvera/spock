@@ -946,3 +946,89 @@ fn exported_liveness_preserves_sibling_binder_slots() {
     });
     assert_eq!(check_both(&p).outcome, Outcome::Ok);
 }
+
+#[test]
+fn fair_successors_and_steps_to_compare_copied_fields_and_handle_stutters() {
+    let source = r#"
+        struct State { x: Int, y: Int }
+        impl State {
+            action init() -> State { Self { x: 0, y: 0 } }
+            action stay(self) -> State { Self { ..self, x: self.x } }
+            action flip(self) -> State { Self { ..self, x: 1 - self.x } }
+            action maybe_flip(self) -> State { any { self.stay(), self.flip() } }
+            action next(self) -> State {
+                any { self.flip(), Self { x: 1 - self.x, y: 1 - self.y } }
+            }
+            fn targets(self, next: State) -> Bool {
+                steps_to(self.stay(), self) &&
+                (steps_to(self.maybe_flip(), next) == (self.y == next.y))
+            }
+            fn off_diagonal() -> Temporal { eventually(fn(s: State) { s.x != s.y }) }
+            fn impossible() -> Temporal { eventually(fn(s: State) { s.x == 2 }) }
+        }
+        model flip {
+            init = State::init;
+            next = State::next;
+            step_properties = [State::targets];
+            fairness = [weakly_fair(State::maybe_flip)];
+            properties = [State::off_diagonal];
+        }
+        model stationary { ..flip; fairness = [weakly_fair(State::stay)]; }
+        model cycle { ..flip; properties = [State::impossible]; }
+    "#;
+    let run = |model| check_both(&load(source, model));
+
+    // On the diagonal only flip leaves it. The other edge agrees on x but
+    // changes the copied y, so it cannot discharge fairness for maybe_flip.
+    let report = run("flip");
+    assert_eq!(report.distinct, 4);
+    assert_eq!(report.outcome, Outcome::Ok);
+    // stay reaches self for steps_to, but has no changing step for fairness.
+    assert!(matches!(
+        run("stationary").outcome,
+        Outcome::TemporalViolated { ending: Ending::Stutters, .. }
+    ));
+    // The second branch of maybe_flip supplies a genuine fair cycle.
+    assert!(matches!(
+        run("cycle").outcome,
+        Outcome::TemporalViolated { ending: Ending::Back { .. }, .. }
+    ));
+}
+
+#[test]
+fn successor_probes_evaluate_all_fields_but_stop_after_a_matching_arm() {
+    let source = r#"
+        struct State { x: Int, y: Int }
+        impl State {
+            action init() -> State { Self { x: 0, y: 0 } }
+            action next(self) -> State { Self { ..self, x: 1 - self.x } }
+            action partial(self) -> State { Self { ..self, x: 2, y: 1 / self.y } }
+            action ordered(self) -> State { any { self.next(), self.partial() } }
+            fn reaches(self, next: State) -> Bool { steps_to(self.ordered(), next) }
+            fn misses(self, next: State) -> Bool { !steps_to(self.partial(), next) }
+            fn impossible() -> Temporal { eventually(fn(s: State) { s.x == 2 }) }
+        }
+        model first {
+            init = State::init;
+            next = State::next;
+            step_properties = [State::reaches];
+            fairness = [weakly_fair(State::ordered)];
+            properties = [State::impossible];
+        }
+        model target_error { ..first; step_properties = [State::misses]; }
+        model change_error { ..first; fairness = [weakly_fair(State::partial)]; }
+    "#;
+    let run = |model| check_both(&load(source, model));
+    assert!(matches!(
+        run("first").outcome,
+        Outcome::TemporalViolated { ending: Ending::Back { .. }, .. }
+    ));
+    // x alone decides both comparisons, but evaluating y still fails.
+    for model in ["target_error", "change_error"] {
+        let report = run(model);
+        let Outcome::Error { message, .. } = report.outcome else {
+            panic!("{model}: {:?}", report.outcome);
+        };
+        assert!(message.contains("division by zero"), "{model}: {message}");
+    }
+}

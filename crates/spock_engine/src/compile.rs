@@ -391,6 +391,17 @@ enum Write {
     Done,
 }
 
+/// The only observations of an otherwise unused successor in a filtered `enabled`.
+#[derive(Clone, Copy)]
+enum SuccessorTest {
+    /// A non-stuttering step.
+    Changes,
+    /// A step to the given state, including a stutter.
+    Reaches(Src),
+    /// A non-stuttering step to `next`.
+    Taken,
+}
+
 /// Where a step's yields go.
 #[derive(Clone, Copy)]
 enum Yield {
@@ -399,7 +410,7 @@ enum Yield {
     /// Into `reg`, then into the rest of the calling action, the subroutine at `at`.
     Cont { reg: Reg, at: Label },
     /// For `enabled`: set `reg` to true, unwind to `mark` and jump to `done`.
-    Flag { reg: Reg, mark: Reg, done: Label },
+    Flag { reg: Reg, mark: Reg, done: Label, test: Option<SuccessorTest> },
 }
 
 /// Compiles `program` for the search, with `initial` checked on every initial state, and
@@ -1511,7 +1522,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             // Pre-commit `enabled()` slicing: under `Yield::Flag` (enabledness / fairness /
             // guard coverage), once we reach a step proved total (cannot stop) and error-free,
             // it is guaranteed to yield a successor without executing its post-commit body.
-            if let Yield::Flag { reg, mark, done } = y
+            if let Yield::Flag { reg, mark, done, test: None } = y
                 && self.p.step_is_total(s)
                 && !self.hoist.step_can_fail(s)
             {
@@ -1871,7 +1882,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         };
         let names = on_self && self.actions.last().is_some_and(|f| f.names);
         let frame = Frame { action, args: binds, names };
-        if tail {
+        let forward = if tail {
+            Some(y)
+        } else if let Yield::Flag { reg, mark, done, test: None } = y {
+            self.successor_test(local, then, scope).map(|test| Yield::Flag {
+                reg,
+                mark,
+                done,
+                test: Some(test),
+            })
+        } else {
+            None
+        };
+        if let Some(y) = forward {
             // Inlined tail actions share their caller's registers and current
             // state. Projections refer to registers, independent of local IDs.
             inner.projections.clone_from(&scope.projections);
@@ -1894,6 +1917,59 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.step(&body, &mut inner, Yield::Cont { reg, at: rest })?;
         self.actions.pop();
         Ok(())
+    }
+
+    /// The guards generated for `steps_to` and fairness only observe the
+    /// successor through equality. Match the actual bindings, never the name
+    /// of an action or parameter. A custom `changes` view needs its full call.
+    fn successor_test(&self, local: LocalId, step: &Step, scope: &Scope) -> Option<SuccessorTest> {
+        // next_fields can write a slotted map into the next state. A probe
+        // must leave both states intact, including inside another action.
+        if !self.code.layout.domains.is_empty() {
+            return None;
+        }
+        let Step::If { cond, then, otherwise } = step else { return None };
+        let Step::Yield(value) = &**then else { return None };
+        let bound = |e: &Expr| matches!(e.kind, ExprKind::Local(l) if l == local);
+        if !matches!(**otherwise, Step::Stop)
+            || !bound(value)
+            || *self.p.ty(value.ty) != Type::Def(self.p.state)
+        {
+            return None;
+        }
+        let against = |e: &Expr, op| {
+            let ExprKind::Binary(actual, a, b) = &e.kind else { return None };
+            if *actual != op || bound(a) == bound(b) {
+                return None;
+            }
+            self.state_of(if bound(a) { b } else { a }, scope)
+        };
+        match &cond.kind {
+            ExprKind::Binary(BinOp::And, eq, ne)
+                if against(eq, BinOp::Eq) == Some(Src::Next)
+                    && against(ne, BinOp::Ne) == Some(Src::Cur) =>
+            {
+                Some(SuccessorTest::Taken)
+            }
+            _ if against(cond, BinOp::Ne) == Some(Src::Cur) => Some(SuccessorTest::Changes),
+            _ => against(cond, BinOp::Eq).map(SuccessorTest::Reaches),
+        }
+    }
+
+    /// Branch on any different field. All expressions making the successor
+    /// have already run, including overwritten writes and later failing fields.
+    fn different_fields(&mut self, fields: &[Write], other: Src, different: Label) {
+        for (i, field) in fields.iter().enumerate() {
+            let x = match field {
+                Write::Copy if other == Src::Cur => continue,
+                Write::Copy => self.load_field(Src::Cur, i as u32),
+                Write::Reg(r) => *r,
+                Write::MapAt { .. } | Write::Done => unreachable!("no slotted maps in a probe"),
+            };
+            let y = self.load_field(other, i as u32);
+            let eq = self.op2(Op2::Eq, x, y);
+            self.emit(Inst::Test { cond: eq, when: false, to: different });
+        }
     }
 
     fn yield_state(&mut self, e: &Expr, scope: &mut Scope, y: Yield) -> R<()> {
@@ -1945,13 +2021,30 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.emit(Inst::Move { dst: reg, src: v });
                 self.emit(Inst::Call { to: at });
             }
-            Yield::Flag { reg, mark, done } => {
-                // The successor must exist, so it is computed: an error in it is an error. It
-                // is built as a value, since `enabled` can run while a state is being built.
-                self.expr(e, scope)?;
+            Yield::Flag { reg, mark, done, test } => {
+                let reject = self.label();
+                if let Some(test) = test {
+                    let fields = self.next_fields(e, scope)?;
+                    match test {
+                        SuccessorTest::Reaches(src) => self.different_fields(&fields, src, reject),
+                        SuccessorTest::Changes | SuccessorTest::Taken => {
+                            if matches!(test, SuccessorTest::Taken) {
+                                self.different_fields(&fields, Src::Next, reject);
+                            }
+                            let changed = self.label();
+                            self.different_fields(&fields, Src::Cur, changed);
+                            self.emit(Inst::Jump { to: reject });
+                            self.place(changed);
+                        }
+                    }
+                } else {
+                    // An error computing the successor is still an error in enabled.
+                    self.expr(e, scope)?;
+                }
                 self.emit(Inst::Const { dst: reg, w: Word::TRUE });
                 self.emit(Inst::StackReset { src: mark });
                 self.emit(Inst::Jump { to: done });
+                self.place(reject);
             }
         }
         self.span = saved;
@@ -4377,7 +4470,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::StackMark { dst: mark });
         self.actions.push(Frame { action, args: Vec::new(), names: false });
         let body = self.body(action);
-        self.step(&body, &mut inner, Yield::Flag { reg, mark, done })?;
+        self.step(&body, &mut inner, Yield::Flag { reg, mark, done, test: None })?;
         self.actions.pop();
         self.place(done);
         Ok(reg)
