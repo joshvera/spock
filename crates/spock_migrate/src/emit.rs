@@ -10423,7 +10423,8 @@ impl<'a> Emitter<'a> {
         let base_str = if let Some((ref fq, ref st_name, _)) = sum_rewrap {
             let raw_b = self.emit_expr(base, scope, None);
             format!(
-                "(match {raw_b} {{ {fq} {{ val }} => val, _ => choose _d: {st_name} {{ false }} }})"
+                "(match {raw_b} {{ {fq} {{ val }} => val, _ => {} }})",
+                missing_field_value(&Ty::Struct(st_name.clone()))
             )
         } else {
             self.emit_expr(base, scope, base_ty.as_ref().or(expected))
