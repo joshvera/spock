@@ -184,7 +184,60 @@ pub(super) fn emit_configured(
 ) -> EmitOutput {
     let selected = crate::configured_records::specialize(module, cfg);
     let env = crate::infer::infer_module(&selected, cfg);
-    emit_layout(&selected, cfg, &env, opts, Some(module))
+    let output = emit_layout(&selected, cfg, &env, opts, Some(module));
+    if !output.typecheck_errors.is_empty()
+        && let Some(indexed) = indexed_set_rows(&selected)
+    {
+        let env = crate::infer::infer_module(&indexed, cfg);
+        let retry = emit_layout(&indexed, cfg, &env, opts, None);
+        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+            return retry;
+        }
+    }
+    output
+}
+
+// A tuple of sets in a comprehension can represent an adjacency map.
+// Dynamic indexing requires a homogeneous map, while ordinary tuples have
+// statically numbered fields. Retry with the equivalent TLA+ function
+// 1 :> a @@ 2 :> b ... on distinct keys. Keep every binding and filter.
+fn indexed_set_rows(module: &TlaModule) -> Option<TlaModule> {
+    let mut result = None;
+    for (index, def) in module.defs.iter().enumerate() {
+        let ExprKind::SetFilter { bound, .. } = &def.body.kind else { continue };
+        let ExprKind::SetMap { expr, bounds } = &bound.domain.kind else { continue };
+        let ExprKind::TupleLit(items) = &expr.kind else { continue };
+        let is_set = |e: &Expr| match &e.kind {
+            ExprKind::SetLit(_) => true,
+            ExprKind::Ident(n) => bounds.iter().any(|b| {
+                b.pats.iter().any(|pat| matches!(pat,BoundPat::Ident(k) if k == n))
+                    && match &b.domain.kind {
+                        ExprKind::Prefix(PrefixOp::Powerset, _) => true,
+                        ExprKind::SetLit(rows) => {
+                            rows.iter().all(|x| matches!(x.kind, ExprKind::SetLit(_)))
+                        }
+                        _ => false,
+                    }
+            }),
+            _ => false,
+        };
+        if !(2..=32).contains(&items.len()) || !items.iter().all(is_set) {
+            continue;
+        }
+        let span = expr.span;
+        let entries = items.iter().enumerate().map(|(i, v)| {
+            let key = Expr::new(ExprKind::Int((i + 1) as i64), span);
+            Expr::new(ExprKind::Infix(InfixOp::MapTo, Box::new(key), Box::new(v.clone())), span)
+        });
+        let row = entries.reduce(|a, b| {
+            Expr::new(ExprKind::Infix(InfixOp::FuncOverride, Box::new(a), Box::new(b)), span)
+        })?;
+        let body = &mut result.get_or_insert_with(|| module.clone()).defs[index].body;
+        let ExprKind::SetFilter { bound, .. } = &mut body.kind else { unreachable!() };
+        let ExprKind::SetMap { expr, .. } = &mut bound.domain.kind else { unreachable!() };
+        **expr = row;
+    }
+    result
 }
 
 fn emit_layout(

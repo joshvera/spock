@@ -151,3 +151,31 @@ Good == Len(row) = 1 \/ (row[2] = 1 /\ row[3] = 2)
         assert_eq!(result.distinct, 2);
     }
 }
+
+#[test]
+fn dynamically_indexed_rows_of_sets_preserve_the_filter() {
+    let src = r"---- MODULE Rows ----
+EXTENDS Naturals
+CONSTANT Graphs
+VARIABLE graph
+Has(g,n) == 1 \in g[n]
+Rows == {g \in {<<{2},a,b>> : a \in {{1},{2}}, b \in SUBSET {1}} : Has(g,2)}
+Init == graph \in Graphs
+Next == UNCHANGED graph
+Good == Has(graph,2) /\ ~Has(graph,1)
+====";
+    for optimize in [false, true] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let r = migrate_str(
+            src,
+            Some("CONSTANT Graphs <- Rows\nINIT Init NEXT Next INVARIANT Good"),
+            &opts,
+        )
+        .unwrap();
+        assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+        let p = spock_types::load("rows.spock", &r.code, None).unwrap();
+        let result = check(&p, &Options::exact());
+        assert_eq!(result.outcome, Outcome::Ok, "{}", r.code);
+        assert_eq!(result.distinct, 2);
+    }
+}
