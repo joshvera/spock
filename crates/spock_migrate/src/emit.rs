@@ -10521,6 +10521,39 @@ impl<'a> Emitter<'a> {
                     self.apply_except_path(&values[i], Some(&fields[i]), rest, val_expr, &inner);
                 format!("{{ let {src} = {base_str}; ({}) }}", values.join(", "))
             }
+            // A computed key can select any field of a homogeneous tuple.
+            // Bind the source, key and replacement once. A missing key must
+            // not evaluate the RHS, even for a nested EXCEPT path.
+            ExceptStep::Index(args)
+                if let Some(Ty::Tuple(fields)) = base_ty
+                    && let [arg] = args.as_slice()
+                    && let Some(ty) = fields.first()
+                    && fields.iter().all(|field| field == ty) =>
+            {
+                let mut inner = scope.clone();
+                let src = fresh_local_name("_ex_tuple", &inner);
+                let key = fresh_local_name("_ex_index", &inner);
+                let new = fresh_local_name("_ex_value", &inner);
+                inner.reserved_locals.extend([src.clone(), key.clone(), new.clone()]);
+                let key_expr = self.emit_expr(arg, scope, Some(&Ty::Int));
+                let fields = (0..fields.len()).map(|i| format!("{src}.{i}")).collect::<Vec<_>>();
+                let at = format!("[{}][{key} - 1]", fields.join(", "));
+                inner.at_expr = Some(at.clone());
+                inner.at_ty = Some(ty.clone());
+                let replacement = self.apply_except_path(&at, Some(ty), rest, val_expr, &inner);
+                let result = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, old)| format!("if {key} == {} {{ {new} }} else {{ {old} }}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{{ let {src} = {base_str}; let {key} = {key_expr}; \
+                       if 1 <= {key} && {key} <= {} {{ let {new} = {replacement}; ({result}) }} \
+                       else {{ {src} }} }}",
+                    fields.len()
+                )
+            }
             ExceptStep::Index(args) => {
                 let is_seq = matches!(base_ty, Some(Ty::Seq(_)));
                 let elem_ty = match base_ty {

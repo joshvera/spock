@@ -4156,10 +4156,14 @@ fn infer_expr(
                                 .collect();
                             let k = if ats.len() == 1 { ats[0].clone() } else { Ty::Tuple(ats) };
                             let v = solver.fresh();
-                            if matches!(cur, Ty::Seq(_)) {
-                                if let Ty::Seq(inner) = cur {
-                                    cur = *inner;
-                                }
+                            if let Ty::Seq(inner) = cur {
+                                cur = *inner;
+                            } else if let Ty::Tuple(fields) = &cur
+                                && args.len() == 1
+                                && !fields.is_empty()
+                                && fields.iter().all(|ty| ty == &fields[0])
+                            {
+                                cur = fields[0].clone();
                             } else {
                                 solver.unify(&cur, &Ty::Map(Box::new(k), Box::new(v.clone())));
                                 cur = solver.resolve(&v);
