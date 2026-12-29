@@ -5245,6 +5245,494 @@
       "status": "witness-match",
       "reference": 12,
       "extended": true
+    },
+    "58995b2d687d3290096c": {
+      "project": "github/gh-aw",
+      "module": "specs/experiments-broker/ExperimentsBroker.tla",
+      "config": "specs/experiments-broker/BrokenAssignment.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a06a3e875c302e9550e2": {
+      "project": "github/gh-aw",
+      "module": "specs/experiments-broker/ExperimentsBroker.tla",
+      "config": "specs/experiments-broker/BrokenAuthorization.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "38adabccfa0aa8d007b4": {
+      "project": "github/gh-aw",
+      "module": "specs/experiments-broker/ExperimentsBroker.tla",
+      "config": "specs/experiments-broker/BrokenDryRun.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "36b6df5f9a4b4bdf0f6a": {
+      "project": "github/gh-aw",
+      "module": "specs/experiments-broker/ExperimentsBroker.tla",
+      "config": "specs/experiments-broker/BrokenReport.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "c3aa21e67269884c348e": {
+      "project": "github/gh-aw",
+      "module": "specs/workflow-security/MCPScriptInvocation.tla",
+      "config": "specs/workflow-security/MCPScriptInvocation.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "995bacaaa38d2954dcc1": {
+      "project": "github/gh-aw",
+      "module": "specs/workflow-security/SafeOutputTransport.tla",
+      "config": "specs/workflow-security/SafeOutputTransport.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "66c21d934a3904f51a8c": {
+      "project": "intel/dokimi",
+      "module": "dokimi/formal/ArmsResume.tla",
+      "config": "dokimi/formal/ArmsResumeTrustFingerprint.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "d9def923b248c2caceb8": {
+      "project": "intel/dokimi",
+      "module": "dokimi/formal/ArmsRun.tla",
+      "config": "dokimi/formal/ArmsRunCompletionOrder.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "5e838b52fa641b1ab0cb": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/FIXED-abandon.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "d8d5b7c969a8e7a08549": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseRedelivery.tla",
+      "config": "docs/tla/orchestration-leases/configs/FIXED-redelivery.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "1d550d2e876ab7a8507f": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseReleaseRace.tla",
+      "config": "docs/tla/orchestration-leases/configs/FIXED-release-race.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "6534e7b4a5304c7e47e9": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/FIXED-safety.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "7d8d23102b7547062307": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseReleaseRace.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-release-race.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "ea55df2966a0ab375629": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-structure.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "ae923791b81aeaff19a9": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/PR43-abandon.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "791832bd548c9c5efc20": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseReleaseRace.tla",
+      "config": "docs/tla/orchestration-leases/configs/PR43-release-race.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "358909e1d502a2d44219": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/PR43-safety.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "206595cfe2e9d3dbd3a4": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/activity-lock-renewal/ActivityLockRenewal.tla",
+      "config": "docs/formal/activity-lock-renewal/ActivityLockRenewal_bug.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "f2d50db317f1d88a9f02": {
+      "project": "microsoft/webui",
+      "module": "verification/tla/FrameworkLazyReleaseRevive.tla",
+      "config": "verification/tla/FrameworkLazyReleaseRevive.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "dedb41681396829b1053": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/AsyncTransfer.tla",
+      "config": "verification/helios-lifecycle/AsyncTransfer.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "fc7226f3e06c379de9f7": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/KvMigration.tla",
+      "config": "verification/helios-lifecycle/KvMigration.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "46de743cd25b982a14ce": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/Lifecycle.tla",
+      "config": "verification/helios-lifecycle/Lifecycle.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "e50475b8967fdacf2406": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/RankProtocol.tla",
+      "config": "verification/helios-lifecycle/RankProtocol.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "f68e1018dd56b60817aa": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/ResponseLifecycle.tla",
+      "config": "verification/helios-lifecycle/ResponseLifecycle.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "cfc3d86f3549796148bc": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/SharedResident.tla",
+      "config": "verification/helios-lifecycle/SharedResident.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "7af72faa0d73f3ed9e3f": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/RunLoop.tla",
+      "config": "formal/tla/RunLoop.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "8825382d572e9103497e": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/Task.tla",
+      "config": "formal/tla/TaskCallbackDestructor.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "228421104e82ebf007df": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/Task.tla",
+      "config": "formal/tla/TaskCallbackHop.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "06b5428c34cec05fc927": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/Task.tla",
+      "config": "formal/tla/TaskSameToken.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "9673a00579d4df44bfd5": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/Task.tla",
+      "config": "formal/tla/TaskStdexec.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "60b8c13757c30c3ae716": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/HostBudget.tla",
+      "config": "seaweed-block/docs/spec/cfg/HostBudget.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "f2dfb7c261c27417c276": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/RED_early_assign.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "042cc7f646c01c38c772": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/RED_epoch.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "d029684380849adda06f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/RED_epoch_hostonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "4f399ffedc16d4198a0a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/RED_epoch_storeonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "e862b3dde4ccfceb7150": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/RED_gc_ageonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "12a68d89d9fdafbe09ba": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/RED_hz_noclamp.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "43fe635aa6bbdd311da4": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/RED_hz_noclamp_safety.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "b1bdadc190eb620b267f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/RED_lsn.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "1ff0a5542dd752a32416": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/RED_lsn_storeonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "7677baf084ed35120ace": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutPipeline.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4b_reach.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "6b4986206a522080dab3": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutPipeline.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4b_red_cutWhileRec.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "99a517367f293e120d16": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutPipeline.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4b_red_noGen.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "f3ea9cfe397f23472d34": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutPipeline.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4b_red_segReuse.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "ad35321ce27817420184": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_both.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "86f1a2af3c2edaeecaf7": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_clean.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "f5948a59d01c028451de": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_drift.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "1ad4bb3aeb8f92641881": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_drift_heads.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "39a5c5e62e36d3f69801": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_forced.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "74c539b8bea47f684fd9": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_forced_exact.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "2e292f68c3712069d6be": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_forced_large.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "7ad4e2e7929de7f888ea": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_hz_both.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "b776c66f8e2e4d1c3e6e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_hz_forced.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "69dfd16cda416d600779": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_hz_reach_ext.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "95f04c3b33d2303e27e1": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_hz_reach_landed.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "06eccb4ea4fa42e6cf29": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_hz_reach_uncertain_restart.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "7eb13e50c02248e470f0": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_reach_bcut.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "f757f986e941f5987d98": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_reach_clean.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "1410970ea2040a01bf66": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_reach_forced.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "200726a106bfe78e040c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WorkspaceTakeover.tla",
+      "config": "seaweed-block/docs/spec/cfg/W4_reach_restart.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "9c89bafd93c742d3cb90": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence3.tla",
+      "config": "rollcall/tla/Presence3.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
     }
   }
 }
