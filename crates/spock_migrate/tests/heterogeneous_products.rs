@@ -109,3 +109,47 @@ Missing == Len(stack[1]) = 0 \/ Head(stack[1]).arg = 0
     verify(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }), 3);
     verify(source, "Missing", |o| matches!(o, Outcome::Error { .. }), 2);
 }
+
+#[test]
+fn model_values_keep_their_identity_in_conditional_payloads() {
+    let source = r"---- MODULE Mixed ----
+EXTENDS Integers
+CONSTANTS Slots
+VARIABLE phase
+Steps == 0..1
+Beyond == -1
+Init == phase = 0
+Next == phase' = 1
+Position(s,p) == IF p = 0 THEN s ELSE p
+High(s,p) == IF p = 1 THEN [e |-> p] ELSE s
+Good == \A s \in Slots:
+          /\ phase \in (Steps \cup {Beyond})
+          /\ ((Position(s,phase) = s) <=> (phase = 0))
+          /\ ((High(s,phase) = s) <=> (phase = 0))
+          /\ (phase = 1 => High(s,phase).e = 1)
+Bad == \A s \in Slots: Position(s,phase) = s
+Absent == \A s \in Slots: High(s,phase).e = 1
+====";
+    for optimize in [true, false] {
+        let run = |inv| {
+            let cfg =
+                format!("CONSTANT Slots = {{s1,s2}}\nINIT Init\nNEXT Next\nINVARIANT {inv}\n");
+            let m =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+            let p = spock_types::load("position.spock", &m.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            r
+        };
+        let good = run("Good");
+        assert_eq!(good.outcome, Outcome::Ok);
+        assert_eq!(good.distinct, 2);
+        assert!(
+            matches!(run("Bad").outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 2)
+        );
+        assert!(matches!(run("Absent").outcome, Outcome::Error { .. }));
+    }
+}

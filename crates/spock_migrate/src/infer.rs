@@ -3623,6 +3623,7 @@ fn infer_expr(
                             // Two equal domains are already homogeneous. An unrelated
                             // sum elsewhere in the module cannot change their union.
                             if lp != rp
+                                && !(le.is_int_like() && re.is_int_like())
                                 && let Some((sn, _)) = env.sums.iter().find(|(sn, _)| {
                                     (matches!(le.as_ref(), Ty::Sum(s) if s == *sn)
                                         || env.find_sum_variant(sn, le).is_some())
@@ -4060,6 +4061,27 @@ fn infer_expr(
                 (Ty::Struct(_), Ty::Bool | Ty::Int) | (Ty::Bool | Ty::Int, Ty::Struct(_))
             ) {
                 return find_or_create_sum_type(&r1, &r2, "conditional", env);
+            }
+            // An unbound parameter may be a model value at its call
+            // sites. Avoid fixing it to the other arm before those calls
+            // have been seen. Keep the result independent until then.
+            let payload = |t: &Ty| t.is_int_like() || matches!(t, Ty::Struct(_));
+            for (branch, ty, other) in [(then_br, &r1, &r2), (else_br, &r2, &r1)] {
+                if matches!(ty, Ty::Atom(_)) && payload(other) {
+                    let mut left = r1.clone();
+                    let mut right = r2.clone();
+                    widen_inferred_numbers(&mut left, &env.aliases);
+                    widen_inferred_numbers(&mut right, &env.aliases);
+                    return find_or_create_sum_type(&left, &right, "conditional", env);
+                }
+                if solver.pass == 0
+                    && !env.atom_types.is_empty()
+                    && matches!(ty, Ty::Var(_))
+                    && matches!(&branch.kind, ExprKind::Ident(n) if locals.contains_key(n))
+                    && payload(other)
+                {
+                    return solver.fresh();
+                }
             }
             // `IF r > 0 THEN <<Leader(r), r>> ELSE <<>>` -> `Option<(N, Int)>`!
             let has_empty_tuple_sentinel = env.sentinels.keys().any(|s| {

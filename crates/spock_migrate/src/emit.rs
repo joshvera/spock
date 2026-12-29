@@ -8709,6 +8709,7 @@ impl<'a> Emitter<'a> {
                     let rt = self.guess_expr_ty(rhs, scope);
                     if let (Some(Ty::Set(le)), Some(Ty::Set(re))) = (lt, rt)
                         && le != re
+                        && !(le.is_int_like() && re.is_int_like())
                     {
                         self.env.sums.keys().find_map(|sn| {
                             (self.env.find_sum_variant(sn, &le).is_some()
@@ -11715,6 +11716,7 @@ impl<'a> Emitter<'a> {
                 let bt = self.guess_expr_ty(b, scope);
                 if let (Some(Ty::Set(le)), Some(Ty::Set(re))) = (&at, &bt)
                     && le != re
+                    && !(le.is_int_like() && re.is_int_like())
                     && let Some((sn, _)) = self.env.sums.iter().find(|(sn, _)| {
                         (matches!(le.as_ref(), Ty::Sum(s) if s == *sn)
                             || self.env.find_sum_variant(sn, le).is_some())
