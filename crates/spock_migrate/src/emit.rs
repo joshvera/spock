@@ -5634,6 +5634,13 @@ impl<'a> Emitter<'a> {
                         {
                             guards.push(Self::unbound_read(name, rhs.span));
                         }
+                        // After a choice, equality filters the selected value.
+                        // Replacing the choice with its later RHS could demand
+                        // an undefined value even when the domain was empty.
+                        if primed_choices.iter().any(|(name, _)| name == v) {
+                            guards.push(c);
+                            continue;
+                        }
                         // Identity elision: `turn' = turn` -> UNCHANGED!
                         if self.opts.optimize && matches!(&rhs.kind, ExprKind::Ident(rv) if rv == v)
                         {
@@ -5712,8 +5719,8 @@ impl<'a> Emitter<'a> {
         }
         needed_as_let.extend(primed_assigns.iter().take(bound).map(|(v, _)| v.clone()));
 
-        // If a variable has BOTH a primed choice (`x' \in Dom`) AND a primed assignment (`x' = rhs`),
-        // `x' = rhs` determines `x'` and `x' \in Dom` becomes a post-assignment membership guard!
+        // A membership following an assignment is a predicate on that
+        // value. The reverse ordering was handled while collecting guards.
         let assigned_vars: HashSet<String> =
             primed_assigns.iter().map(|(v, _)| v.clone()).collect();
         let mut choice_post_guards: Vec<(String, Expr)> = Vec::new();
@@ -5738,7 +5745,7 @@ impl<'a> Emitter<'a> {
         needed_as_let.extend(unchanged_updates.iter().copied().cloned());
 
         // Collect primed dependencies across choices & deterministic assigns (including primed 0-arg ops).
-        for (_, dom) in &kept_choices {
+        for (_, dom) in kept_choices.iter().chain(&choice_post_guards) {
             primed_refs(dom, &mut needed_as_let);
         }
         for (_, rhs) in &ordered {
