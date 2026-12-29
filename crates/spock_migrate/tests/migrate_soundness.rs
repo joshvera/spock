@@ -1298,3 +1298,46 @@ Good == x = 6
         assert_eq!(check_migrated("pure.spock", &m.code).outcome, Outcome::Ok);
     }
 }
+
+#[test]
+fn fairness_of_one_conjunct_does_not_freeze_other_fields() {
+    let src = r"---- MODULE Projected ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Advance == x' = 1 - x
+Wait == x' = x
+Next == (Advance \/ Wait) /\ y' = 1 - y
+Spec == Init /\ [][Next]_<<x,y>> /\ FAIR
+Progress == <>(x = 1)
+Impossible == <>(y = 2)
+====";
+    for optimize in [true, false] {
+        for fair in ["WF_x(Advance)", "SF_x(Advance)", "WF_x(Wait)"] {
+            for property in ["Progress", "Impossible"] {
+                let opts = MigrateOptions { optimize, ..Default::default() };
+                let cfg = format!("SPECIFICATION Spec\nPROPERTY {property}");
+                let result = migrate_str(&src.replace("FAIR", fair), Some(&cfg), &opts).unwrap();
+                assert!(
+                    result.typecheck_errors.is_empty(),
+                    "{:?}\n{}",
+                    result.typecheck_errors,
+                    result.code
+                );
+                let r = check_migrated("projected.spock", &result.code);
+                assert!(r.unchecked.is_empty(), "{:?}\n{}", r.outcome, result.code);
+                assert_eq!(r.distinct, 4);
+                if property == "Progress" && fair.contains("Advance") {
+                    assert_eq!(r.outcome, Outcome::Ok, "{fair}\n{}", result.code);
+                } else {
+                    assert!(
+                        matches!(r.outcome, Outcome::TemporalViolated { .. }),
+                        "{fair} {property} {:?}\n{}",
+                        r.outcome,
+                        result.code
+                    );
+                }
+            }
+        }
+    }
+}

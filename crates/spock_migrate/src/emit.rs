@@ -2546,7 +2546,7 @@ impl<'a> Emitter<'a> {
             // disabled forever. Check the actual temporal assumption F => P
             // instead, alongside any ordinary model fairness constraints.
             for f in self.spec.fairness.clone().into_iter().rev() {
-                if !self.needs_fairness_formula(&f.action) {
+                if !self.needs_fairness_formula(&f) {
                     continue;
                 }
                 let assumption = self.emit_guard_assumption(f);
@@ -3011,7 +3011,19 @@ impl<'a> Emitter<'a> {
                     }
                     // Abstract actions can leave state fields unconstrained.
                     // A State update would silently copy them from the source.
-                    let mut guard_body = self.emit_enabled_body(&expanded, &scope, true);
+                    let mut guard_body = if self.projected_action(&expanded, vars) {
+                        let changing = Expr::new(
+                            ExprKind::Stutter {
+                                no_stutter: true,
+                                action: Box::new(expanded.clone()),
+                                vars: vars.clone(),
+                            },
+                            action.span,
+                        );
+                        replace_standalone_self(&self.explicit_enabled(&changing, &scope))
+                    } else {
+                        self.emit_enabled_body(&expanded, &scope, true)
+                    };
                     let view = self.view_expr(vars, tscope);
                     if self.constant_fair_view(view, tscope) {
                         // A fixed view can never change. Keep the left guard
@@ -12820,7 +12832,7 @@ impl<'a> Emitter<'a> {
         // (see emit_temporal_fn). Keep concrete actions as model fairness.
         let mut f_strs = Vec::new();
         for f in self.spec.fairness.clone() {
-            if !self.needs_fairness_formula(&f.action) {
+            if !self.needs_fairness_formula(&f) {
                 f_strs.push(self.emit_fairness(&f));
             }
         }
@@ -13067,6 +13079,10 @@ impl<'a> Emitter<'a> {
     // Only use a concrete update when every field is bound on every
     // branch. In particular a reference to x' in a guard is not a binding.
     fn complete_fair_action(&self, action: &Expr) -> bool {
+        !self.var_set.is_empty() && self.var_set.iter().all(|v| Self::binds_field(action, v))
+    }
+
+    fn binds_field(action: &Expr, field: &str) -> bool {
         fn binds(e: &Expr, v: &str) -> bool {
             match &e.kind {
                 ExprKind::Prefix(PrefixOp::Unchanged, vars) => unchanged(vars, v),
@@ -13090,7 +13106,17 @@ impl<'a> Emitter<'a> {
                 _ => false,
             }
         }
-        !self.var_set.is_empty() && self.var_set.iter().all(|v| binds(action, v))
+        binds(action, field)
+    }
+
+    // WF_x(A) and SF_x(A) can refer to just one part of Next. If A
+    // binds x, it can witness a change to x independently of fields
+    // supplied by another conjunct. A full State update would require
+    // those fields too, or accidentally restrict them to stuttering.
+    fn projected_action(&self, action: &Expr, vars: &Expr) -> bool {
+        matches!(&vars.kind, ExprKind::Ident(v)
+            if self.var_set.contains(v.as_str()) && Self::binds_field(action, v)
+                && !self.complete_fair_action(action))
     }
 
     fn constant_fair_view(&self, view: &Expr, scope: &Scope) -> bool {
@@ -13106,11 +13132,15 @@ impl<'a> Emitter<'a> {
 
     // A state-only arm of a disjunction also permits arbitrary successors.
     // A concrete update would lose any changing edge taken through that arm.
-    fn needs_fairness_formula(&self, action: &Expr) -> bool {
+    fn needs_fairness_formula(&self, f: &FairnessSpec) -> bool {
+        let action = &f.action;
         if !self.is_step_pred_expr(action) {
             return true;
         }
         let expanded = self.inline_step_action(action, 8);
+        if self.projected_action(&expanded, &f.vars) {
+            return true;
+        }
         let arms = split_disjuncts(&expanded);
         arms.len() > 1 && arms.iter().any(|arm| !self.is_step_pred_expr(arm))
     }
@@ -13149,13 +13179,14 @@ impl<'a> Emitter<'a> {
             // Mixed disjunctions share a single enabledness test. For one
             // projected field each equality or choice determines that test.
             let expanded = self.inline_step_action(&f.action, 8);
-            if self.var_set.len() != 1
-                || split_disjuncts(&expanded).iter().any(|a| {
-                    self.is_step_pred_expr(a)
-                        && !matches!(&a.kind,
+            if !self.projected_action(&expanded, &f.vars)
+                && (self.var_set.len() != 1
+                    || split_disjuncts(&expanded).iter().any(|a| {
+                        self.is_step_pred_expr(a)
+                            && !matches!(&a.kind,
                         ExprKind::Infix(InfixOp::Eq | InfixOp::In, _, rhs)
                         if self.complete_fair_action(a) && !self.is_step_pred_expr(rhs))
-                })
+                    }))
             {
                 return self.unresolved_expr(
                     "fairness mixing a state predicate with a compound action needs explicit successor bindings".into()
