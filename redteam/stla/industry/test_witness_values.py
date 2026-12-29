@@ -176,6 +176,10 @@ MC_Inputs == <<"a", "b", "b">>
     def test_only_complete_literal_overrides_with_matching_bindings(self):
         self.check(expected=True)
         self.check(source="")
+        self.check(config=self.config.replace("CONSTANTS", "PROPERTY"))
+        self.check(config=self.config.replace("CONSTANTS", ""))
+        self.check(source=self.source.replace("Small == 2", "====\\nSmall == 2").removesuffix("====\\n"))
+        self.check(source=self.source.replace("Small == 2", "    Small == 2"))
         for replacement in ("Small == 3", "Small == 2\n+ 1", "Small == 2+0", "(* Small == 2\n----\n*)",
                             "Small == 2\nSmall == 2", "N == 7\nSmall == 2", "Small(x) == 2"):
             self.check(self.source.replace("Small == 2", replacement))
@@ -184,6 +188,15 @@ MC_Inputs == <<"a", "b", "b">>
         self.check(code=self.code.replace('"b", "b"', '"b"'))
         for cfg in ("N <- Wrong", "Small <- Another", "N = 2", "Unverified <- Small"):
             self.check(config=self.config + cfg + "\n")
+
+    def test_literal_tuple_overrides_require_exact_arity_and_each_typed_slot(self):
+        code = self.code.replace("Seq<String>", "(String, String, String)").replace(
+            '["a", "b", "b"]', '("a", "b", "b")'
+        )
+        self.check(code=code, expected=True)
+        self.check(code=code.replace("String, String, String", "String, Int, String"))
+        self.check(code=code.replace('("a", "b", "b")', '("b", "a", "b")'))
+        self.check(code=code.replace("String, String, String", "String, String"))
 
     def test_string_set_override_requires_bijective_label_provenance(self):
         code = EnumWitnessTests.code.replace("probe { ", "probe {\n    ").replace("; }", ";\n}")

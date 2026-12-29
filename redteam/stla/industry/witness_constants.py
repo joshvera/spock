@@ -39,12 +39,12 @@ def _module_without_comments(source):
 def _literal(source, target):
     # Only top-level, single-line, nullary definitions. Guard against both
     # shadowing and a value continuing into the next line.
-    definitions = list(re.finditer(rf"^\s*{target}\s*==", source, re.MULTILINE))
+    definitions = list(re.finditer(rf"^{target}[ \t]*==", source, re.MULTILINE))
     if len(definitions) != 1:
         return None
     start = definitions[0].end()
     body, _, rest = source[start:].partition("\n")
-    if not re.match(r"^(?:----|====|[A-Za-z_]\w*(?:\([^()\n]*\))?\s*==)", rest.lstrip()):
+    if not re.match(r"^(?:----|====|[A-Za-z_]\w*(?:\([^()\n]*\))?\s*==)", rest.lstrip("\n")):
         return None
     return body.strip()
 
@@ -52,6 +52,10 @@ def _literal(source, target):
 def _matches(name, literal, code, model, labels):
     # Verify the exact optimized enum or the exact typed constant, including
     # the sequence order and duplicates when a tuple is stored as a sequence.
+    # JSON and TLA+ escape syntaxes differ. Restrict the bridge to direct
+    # literals rather than reinterpreting an escaped TLA+ expression.
+    if "\\" in literal:
+        return False
     try:
         if literal.startswith("{") and literal.endswith("}"):
             values = json.loads("[" + literal[1:-1] + "]")
@@ -72,6 +76,14 @@ def _matches(name, literal, code, model, labels):
             else:
                 return False
             expected = json.dumps(values)
+            if len(values) >= 2:
+                # A fixed-length tuple is another exact representation of
+                # the same TLA+ sequence. Check both arity and element types.
+                elem = ty[4:-1]
+                fixed = "(" + ", ".join([elem] * len(values)) + ")"
+                if f"const {name.upper()}: {fixed};" in code:
+                    ty = fixed
+                    expected = "(" + expected[1:-1] + ")"
         elif re.fullmatch(r"-?(0|[1-9]\d*)", literal):
             ty, expected = "Int", literal
         else:
@@ -90,14 +102,25 @@ def literal_overrides(cfg, source, code, labels):
     if not source or "\ufffd" in source:
         return False
     src = _module_without_comments(source)
-    modules = re.findall(r"^-{4,}\s*MODULE\s+\w+\s*-{4,}", src, re.MULTILINE)
+    modules = list(re.finditer(r"^-{4,}\s*MODULE\s+\w+\s*-{4,}", src, re.MULTILINE))
+    ends = list(re.finditer(r"^={4,}\s*$", src, re.MULTILINE))
     models = re.findall(r"^model probe \{\n(.*?)^\}", code, re.MULTILINE | re.DOTALL)
-    if len(modules) != 1 or len(models) != 1:
+    if len(modules) != 1 or len(ends) != 1 or len(models) != 1:
         return False
-    overrides = re.findall(r"^[ \t]*([A-Za-z]\w*)[ \t]*<-[ \t]*([A-Za-z]\w*)[ \t]*$", cfg, re.MULTILINE)
+    src = src[modules[0].end():ends[0].end()]
+    overrides = list(re.finditer(
+        r"^[ \t]*([A-Za-z]\w*)[ \t]*<-[ \t]*([A-Za-z]\w*)[ \t]*$", cfg, re.MULTILINE
+    ))
     if len(overrides) != cfg.count("<-"):
         return False
-    for name, target in overrides:
+    for binding in overrides:
+        name, target = binding.groups()
+        directives = re.findall(
+            r"^[ \t]*(CONSTANTS?|INIT|NEXT|SPECIFICATION|INVARIANTS?|PROPERT(?:Y|IES)|"
+            r"(?:ACTION_)?CONSTRAINTS?|CHECK_DEADLOCK)\b", cfg[:binding.start()], re.MULTILINE
+        )
+        if not directives or directives[-1] not in ("CONSTANT", "CONSTANTS"):
+            return False
         if len(re.findall(rf"\b{name}\s*(?:<-|=)", cfg)) != 1:
             return False
         if re.search(rf"\b{target}\s*(?:<-|=)", cfg):
