@@ -5718,12 +5718,13 @@ impl<'a> Emitter<'a> {
             }
         } else if let Some(exp_ty) = expected
             && !matches!(exp_ty, Ty::Unknown(_) | Ty::Sum(_) | Ty::Option(_))
+            && !matches!(expr.kind, ExprKind::If { .. } | ExprKind::Case { .. })
             && !raw.starts_with(&format!("(choose _fv: {}", exp_ty.render()))
             && let Some(Ty::Sum(sn)) = self.guess_expr_ty(expr, scope)
             && let Some((ctor, vty)) = self.env.find_sum_variant(&sn, exp_ty)
         {
             let fq = self.env.format_ctor(&sn, &ctor);
-            let def_s = self.emit_default_val(&vty);
+            let def_s = missing_field_value(&vty);
             return format!("(match {raw} {{ {fq} {{ val }} => val, _ => ({def_s}) }})");
         } else if let Some(exp_ty) = expected
             && !matches!(exp_ty, Ty::Unknown(_) | Ty::Sum(_) | Ty::Option(_))
@@ -5870,7 +5871,9 @@ impl<'a> Emitter<'a> {
             && let Some((ctor, _)) = self.env.find_sum_variant(sum_name, &got_elem)
         {
             let fq = self.env.format_ctor(sum_name, &ctor);
-            if !raw.contains(&format!("{fq} {{ val:")) {
+            if matches!(expr.kind, ExprKind::SetFilter { .. })
+                || !raw.contains(&format!("{fq} {{ val:"))
+            {
                 return format!("{{ {fq} {{ val: _sv }} for _sv in {raw} }}");
             }
         }

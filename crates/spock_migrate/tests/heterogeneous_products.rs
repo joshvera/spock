@@ -48,3 +48,41 @@ Bad == x[<<"key",0>>] = 0
     verify(source, "Good", |o| matches!(o, Outcome::Ok), 2);
     verify(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }), 2);
 }
+
+#[test]
+fn a_map_can_store_integers_and_records_without_synthesizing_zero() {
+    let source = r#"---- MODULE MixedValues ----
+EXTENDS Integers
+VARIABLE x
+Empty == [n |-> 0]
+Init == x = [k \in 0..1 |-> IF k = 0 THEN 0 ELSE Empty]
+Next == x' = [x EXCEPT ![0] = 1 + 1, ![1].n = 3]
+Good == IF x[0] = 0 THEN x[1].n = 0 ELSE x[0] = 2 /\ x[1].n = 3
+Bad == x[0] = 0
+Wrong == x[1] + 1 = 1
+===="#;
+    verify(source, "Good", |o| matches!(o, Outcome::Ok), 2);
+    verify(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }), 2);
+    verify(source, "Wrong", |o| matches!(o, Outcome::Error { .. }), 1);
+}
+
+#[test]
+fn filtered_keys_and_selected_payloads_use_their_result_types() {
+    let source = r#"---- MODULE Filtered ----
+EXTENDS Integers, FiniteSets
+VARIABLE x
+Names == {"x","y"}
+Slots == 0..1
+Keys == {<<"e", l>> : l \in Names} \cup {<<"r", s>> : s \in Slots}
+Empty == [n |-> 0]
+Init == x = [k \in Keys |-> IF k[1] = "e" THEN 0 ELSE Empty]
+Next == x' = [x EXCEPT ![<<"r",0>>].n = 2]
+Torn == {s \in Slots: x[<<"r",s>>].n > 0}
+Valid == {k \in Keys : k[1] = "r" /\ k[2] \in Torn}
+Value(b) == (IF b THEN x[<<"e","x">>] ELSE x[<<"e","y">>]) + 1
+Good == Cardinality(Valid) = Cardinality(Torn) /\ Value(TRUE) = 1
+Bad == Valid = {}
+===="#;
+    verify(source, "Good", |o| matches!(o, Outcome::Ok), 2);
+    verify(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }), 2);
+}

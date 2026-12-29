@@ -3561,12 +3561,16 @@ fn infer_expr(
                             if let Some(product) = heterogeneous_product(&lp, &rp, env, solver) {
                                 return Ty::Set(Box::new(product));
                             }
-                            if let Some((sn, _)) = env.sums.iter().find(|(sn, _)| {
-                                (matches!(le.as_ref(), Ty::Sum(s) if s == *sn)
-                                    || env.find_sum_variant(sn, le).is_some())
-                                    && (matches!(re.as_ref(), Ty::Sum(s) if s == *sn)
-                                        || env.find_sum_variant(sn, re).is_some())
-                            }) {
+                            // Two equal domains are already homogeneous. An unrelated
+                            // sum elsewhere in the module cannot change their union.
+                            if lp != rp
+                                && let Some((sn, _)) = env.sums.iter().find(|(sn, _)| {
+                                    (matches!(le.as_ref(), Ty::Sum(s) if s == *sn)
+                                        || env.find_sum_variant(sn, le).is_some())
+                                        && (matches!(re.as_ref(), Ty::Sum(s) if s == *sn)
+                                            || env.find_sum_variant(sn, re).is_some())
+                                })
+                            {
                                 return Ty::Set(Box::new(Ty::Sum(sn.clone())));
                             }
                         }
@@ -3978,7 +3982,10 @@ fn infer_expr(
             let et = infer_expr(else_br, locals, defs, op_sigs, var_set, env, solver);
             let r1 = solver.resolve(&tt);
             let r2 = solver.resolve(&et);
-            if matches!((&r1, &r2), (Ty::Struct(_), Ty::Bool) | (Ty::Bool, Ty::Struct(_))) {
+            if matches!(
+                (&r1, &r2),
+                (Ty::Struct(_), Ty::Bool | Ty::Int) | (Ty::Bool | Ty::Int, Ty::Struct(_))
+            ) {
                 return find_or_create_sum_type(&r1, &r2, "conditional", env);
             }
             // `IF r > 0 THEN <<Leader(r), r>> ELSE <<>>` -> `Option<(N, Int)>`!
