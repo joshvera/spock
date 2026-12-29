@@ -1589,17 +1589,12 @@ fn infer_layout(
                 (n, ft)
             })
             .collect();
-        // A function returning {} has no local evidence for the set element
-        // type. Its configured constant can supply that evidence, e.g.
-        // Blockers <- NoBlockers with Blockers in [Works -> SUBSET Works].
-        // Distinct uses must agree. Never replace a concrete inferred type.
+        // An override definition containing `{}` or `<<>>` can leave a type
+        // variable inside its return type (`NoBlockers == [w \in Works |-> {}]`,
+        // `c_SETS == {<<<<>>, 1>>}`). Its configured constant can supply that
+        // evidence when distinct uses agree. Never replace a concrete inferred type.
         let mut ret = solver.resolve(&ret);
-        if let Ty::Map(key, value) = &ret
-            && matches!(&**value, Ty::Set(t) if matches!(&**t, Ty::Var(_)))
-            && let ExprKind::FuncLit { body, .. } = &def.body.kind
-            && matches!(&body.kind, ExprKind::SetLit(es) if es.is_empty())
-            && def.params.is_empty()
-        {
+        if def.params.is_empty() && ty_has_var(&ret) {
             let mut hints = cfg.constants.iter().filter_map(|assignment| {
                 if matches!(&assignment.kind, AssignKind::Override(target) if target == &def.name) {
                     env.consts.get(&assignment.name).map(|c| &c.ty)
@@ -1607,12 +1602,11 @@ fn infer_layout(
                     None
                 }
             });
-            if let Some(hint @ Ty::Map(k, v)) = hints.next()
-                && key == k
-                && matches!(&**v, Ty::Set(t) if !matches!(&**t, Ty::Unknown(_) | Ty::Var(_)))
+            if let Some(hint) = hints.next()
                 && hints.all(|other| other == hint)
+                && let Some(filled) = fill_override_vars(&ret, hint)
             {
-                ret = hint.clone();
+                ret = filled;
             }
         }
         let ret = if class.is_step_prop {
@@ -1718,6 +1712,41 @@ fn widen_inferred_numbers(ty: &mut Ty, aliases: &BTreeMap<String, Ty>) {
             }
         }
         _ => {}
+    }
+}
+
+fn ty_has_var(ty: &Ty) -> bool {
+    match ty {
+        Ty::Var(_) => true,
+        Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) => ty_has_var(t),
+        Ty::Map(k, v) => ty_has_var(k) || ty_has_var(v),
+        Ty::Tuple(ts) => ts.iter().any(ty_has_var),
+        _ => false,
+    }
+}
+
+fn fill_override_vars(ty: &Ty, hint: &Ty) -> Option<Ty> {
+    if ty_has_var(hint) || matches!(hint, Ty::Unknown(_)) {
+        return None;
+    }
+    match (ty, hint) {
+        (Ty::Var(_), h) => Some(h.clone()),
+        (Ty::Set(a), Ty::Set(b)) => Some(Ty::Set(Box::new(fill_override_vars(a, b)?))),
+        (Ty::Seq(a), Ty::Seq(b)) => Some(Ty::Seq(Box::new(fill_override_vars(a, b)?))),
+        (Ty::Option(a), Ty::Option(b)) => Some(Ty::Option(Box::new(fill_override_vars(a, b)?))),
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) => Some(Ty::Map(
+            Box::new(fill_override_vars(k1, k2)?),
+            Box::new(fill_override_vars(v1, v2)?),
+        )),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+            let mut out = Vec::with_capacity(xs.len());
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                out.push(fill_override_vars(x, y)?);
+            }
+            Some(Ty::Tuple(out))
+        }
+        (a, b) if a == b => Some(a.clone()),
+        _ => None,
     }
 }
 
@@ -3715,7 +3744,9 @@ fn infer_expr(
                                             && matches!(&xs[0].kind, ExprKind::TupleLit(ys) if ys.is_empty())
                                 ) => {}
                         _ => {
-                            if matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, _)) {
+                            if matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, _))
+                                || matches!(&lhs.kind, ExprKind::Ident(v) if var_set.contains(v))
+                            {
                                 solver.unify(&lt, &rt);
                             } else {
                                 solver.unify(&lr, &rr);
@@ -3842,6 +3873,15 @@ fn infer_expr(
                                 })
                             {
                                 return Ty::Set(Box::new(Ty::Sum(sn.clone())));
+                            }
+                            if (matches!((&lp, &rp), (Ty::Tuple(xs), Ty::Tuple(ys)) if tuples_need_sum(xs, ys, solver)))
+                                || matches!(
+                                    (&lp, &rp),
+                                    (Ty::Sum(_), Ty::Tuple(_)) | (Ty::Tuple(_), Ty::Sum(_))
+                                )
+                            {
+                                let sum_ty = find_or_create_sum_type(le, re, "union", env);
+                                return Ty::Set(Box::new(sum_ty));
                             }
                         }
                     }
@@ -4223,6 +4263,17 @@ fn infer_expr(
                                         .or_default()
                                         .insert(i);
                                 }
+                                let rpt = solver.resolve(pt);
+                                let rat = solver.resolve(at);
+                                // If the callee's parameter is already a concrete variant of a
+                                // caller's disjoint sum, keep the narrower parameter type so the
+                                // emitter can unwrap the argument at the call site.
+                                if let Ty::Sum(sn) = &rat
+                                    && !matches!(rpt, Ty::Var(_) | Ty::Unknown(_) | Ty::Sum(_))
+                                    && env.find_sum_variant(sn, &rpt).is_some()
+                                {
+                                    continue;
+                                }
                                 let unified = solver.unify(pt, at);
                                 // A lookup like m[slot.owner] can infer an
                                 // optional key before a call supplies m. Keep
@@ -4514,6 +4565,35 @@ fn infer_expr(
                         return ts[0].clone();
                     }
                     solver.fresh()
+                }
+                Ty::Sum(sn)
+                    if args.len() == 1
+                        && let ExprKind::Int(idx) = args[0].kind
+                        && idx >= 1 =>
+                {
+                    let i = (idx - 1) as usize;
+                    let mut found: Option<Ty> = None;
+                    let mut conflict = false;
+                    if let Some(sd) = env.sums.get(&sn) {
+                        for (_, vty) in &sd.variants {
+                            let elem = match vty {
+                                Ty::Tuple(ts) => ts.get(i).cloned(),
+                                Ty::Seq(et) if i == 0 => Some((**et).clone()),
+                                _ => None,
+                            };
+                            if let Some(et) = elem {
+                                match &found {
+                                    None => found = Some(et),
+                                    Some(prev) if prev == &et => {}
+                                    Some(_) => {
+                                        conflict = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if conflict { solver.fresh() } else { found.unwrap_or_else(|| solver.fresh()) }
                 }
                 Ty::Option(inner) => match inner.as_ref() {
                     Ty::Tuple(ts)
@@ -6848,6 +6928,33 @@ fn sum_variant_name(ty: &Ty) -> String {
         Ty::Seq(_) => "VSeq".into(),
         _ => "VOther".into(),
     }
+}
+
+fn tuples_need_sum(xs: &[Ty], ys: &[Ty], solver: &Solver) -> bool {
+    if xs.is_empty() || ys.is_empty() || xs.len() == ys.len() {
+        return false;
+    }
+    let resolved: Vec<Ty> = xs
+        .iter()
+        .chain(ys.iter())
+        .map(|t| solver.resolve(t))
+        .filter(|t| !matches!(t, Ty::Var(_) | Ty::Unknown(_)))
+        .collect();
+    let Some(first) = resolved.first() else {
+        return false;
+    };
+    resolved.iter().skip(1).any(|t| {
+        if t == first {
+            return false;
+        }
+        if first.is_int_like() && t.is_int_like() {
+            return false;
+        }
+        if matches!((first, t), (Ty::Str, Ty::Enum(_)) | (Ty::Enum(_), Ty::Str)) {
+            return false;
+        }
+        true
+    })
 }
 
 fn sum_parts(a: &Ty, b: &Ty, env: &TypeEnv) -> Vec<Ty> {
