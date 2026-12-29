@@ -37,6 +37,7 @@ pub fn migrate_str(
     validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
     configured_records::specialize(&mut module, &cfg);
+    action::name_inline_init(&mut module, &cfg);
     let env = infer::infer_module(&module, &cfg);
     Ok(emit::emit_spock(&module, &cfg, &env, opts))
 }
@@ -72,6 +73,7 @@ pub fn migrate_file(
     validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
     configured_records::specialize(&mut merged, &cfg);
+    action::name_inline_init(&mut merged, &cfg);
 
     let mut effective_opts = opts.clone();
     if effective_opts.source_name.is_none() {

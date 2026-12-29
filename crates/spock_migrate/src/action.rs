@@ -50,6 +50,86 @@ pub struct SplitTagBucket {
     pub fields: Vec<(String, crate::infer::Ty)>,
 }
 
+/// Give a specification's inline initial bindings the same lowering path as
+/// a named Init. An unrelated operator named Init must not take precedence.
+pub(crate) fn name_inline_init(module: &mut TlaModule, cfg: &TlcConfig) {
+    let Some(name) = &cfg.specification else { return };
+    if cfg.init.is_some() {
+        return;
+    }
+    let Some(root) = module.defs.iter().position(|d| &d.name == name) else { return };
+    let mut body = std::borrow::Cow::Borrowed(&module.defs[root].body);
+    let mut seen = HashSet::new();
+    // INSTANCE expansion can leave either a nullary alias or an application
+    // to the concrete state variables of the importing module.
+    loop {
+        let (name, args) = match &body.kind {
+            ExprKind::Ident(n) => (n, &[][..]),
+            ExprKind::Apply { callee, args } => {
+                let ExprKind::Ident(n) = &callee.kind else { return };
+                (n, args.as_slice())
+            }
+            _ => break,
+        };
+        let Some(def) = module.defs.iter().find(|d| d.name == *name) else { return };
+        if !seen.insert(&def.name)
+            || def.params.len() != args.len()
+            || !args
+                .iter()
+                .all(|a| matches!(&a.kind, ExprKind::Ident(n) if module.variables.contains(n)))
+        {
+            return;
+        }
+        let bindings =
+            def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
+        body = std::borrow::Cow::Owned(subst_expr(&def.body, &bindings));
+    }
+
+    let mut state = Vec::new();
+    let mut temporal = Vec::new();
+    let mut has_next = false;
+    for clause in split_conjuncts(&body) {
+        match &clause.kind {
+            ExprKind::Prefix(PrefixOp::Always, inner)
+                if !has_next
+                    && matches!(inner.kind, ExprKind::Stutter { no_stutter: false, .. }) =>
+            {
+                has_next = true;
+                temporal.push(clause.clone());
+            }
+            ExprKind::Fairness { .. } => temporal.push(clause.clone()),
+            ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _)
+                if matches!(&lhs.kind, ExprKind::Ident(n) if module.variables.contains(n))
+                    && !expr_has_prime(clause) =>
+            {
+                state.push(clause.clone())
+            }
+            _ => return,
+        }
+    }
+    if !has_next || state.is_empty() {
+        return;
+    }
+    let mut name = "InlineInit".to_owned();
+    while module.defs.iter().any(|d| d.name == name)
+        || module.variables.contains(&name)
+        || module.constants.iter().any(|c| c.name == name)
+    {
+        name.push('_');
+    }
+    let span = body.span;
+    module.defs.push(OpDef {
+        name: name.clone(),
+        params: vec![],
+        body: Expr::new(ExprKind::ConjList(state), span),
+        is_local: true,
+        is_recursive: false,
+        span,
+    });
+    temporal.insert(0, Expr::new(ExprKind::Ident(name), span));
+    module.defs[root].body = Expr::new(ExprKind::ConjList(temporal), span);
+}
+
 /// Unpack `SPECIFICATION` (or `INIT`/`NEXT`) from `.cfg` + `.tla`.
 pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
     let defs: HashMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
