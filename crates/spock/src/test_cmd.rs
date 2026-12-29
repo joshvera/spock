@@ -553,6 +553,8 @@ struct RunningChild {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    request: Vec<u8>,
+    line: String,
 }
 
 #[derive(Clone)]
@@ -582,7 +584,13 @@ impl Worker {
                 .map_err(|e| format!("failed to launch `{}`: {e}", self.spec.program))?;
             let stdin = child.stdin.take().ok_or("worker stdin unavailable")?;
             let stdout = BufReader::new(child.stdout.take().ok_or("worker stdout unavailable")?);
-            self.child = Some(RunningChild { child, stdin, stdout });
+            self.child = Some(RunningChild {
+                child,
+                stdin,
+                stdout,
+                request: Vec::new(),
+                line: String::new(),
+            });
         }
         Ok(self.child.as_mut().expect("started"))
     }
@@ -594,26 +602,34 @@ impl Worker {
         steps: u64,
         faults: &BTreeMap<&'static str, u8>,
     ) -> Result<String, String> {
-        let req = json!({
-            "cmd": "run",
-            "entry": entry,
-            "seed": seed,
-            "steps": steps,
-            "faults": faults,
-        });
+        #[derive(Serialize)]
+        struct Request<'a> {
+            cmd: &'static str,
+            entry: &'a str,
+            faults: &'a BTreeMap<&'static str, u8>,
+            seed: u64,
+            steps: u64,
+        }
         let running = self.ensure_started()?;
-        writeln!(running.stdin, "{req}")
+        let req = Request { cmd: "run", entry, faults, seed, steps };
+        running.request.clear();
+        serde_json::to_writer(&mut running.request, &req)
+            .map_err(|e| format!("failed serializing seed request: {e}"))?;
+        running.request.push(b'\n');
+        running
+            .stdin
+            .write_all(&running.request)
             .and_then(|()| running.stdin.flush())
             .map_err(|e| format!("failed writing seed request to worker: {e}"))?;
 
         let mut trace_ndjson = String::new();
-        let mut line = String::new();
+        let line = &mut running.line;
         let mut saw_done = false;
         loop {
             line.clear();
             let n = running
                 .stdout
-                .read_line(&mut line)
+                .read_line(line)
                 .map_err(|e| format!("failed reading worker stdout: {e}"))?;
             if n == 0 {
                 break;
