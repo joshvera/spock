@@ -2,7 +2,7 @@
 
 The [sTLA+ industry table](https://github.com/vjeux/stlaplus/blob/a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6/BENCHMARKS.md) reports 1,336 results across 60 projects. The [methodology](https://github.com/vjeux/stlaplus/releases/tag/v1.0.0) describes selection and exclusions. At this revision neither source specifies the exact configuration list or all source revisions. This is a pinned reconstruction. A candidate is a module paired with a configuration, including fault injections, intentional errors, timeouts and inputs that may not work in sTLA+. Do not divide a Spock result by 1,336.
 
-See the [current coverage and performance results](ROUND4.md) for verified cases, remaining gaps and timing methodology. The [first](RESULTS.md), [second](ROUND2.md) and [third](ROUND3.md) passes are preserved for comparison.
+See the [current comparison](ROUND5.md) for verified configurations and remaining gaps. The [fourth pass](ROUND4.md) includes the most recent performance results and timing methodology. The [first](RESULTS.md), [second](ROUND2.md) and [third](ROUND3.md) passes are preserved for comparison.
 
 ## Run from the Spock root
 
@@ -63,7 +63,9 @@ The positive control conjoins the original invariant with equality of a state va
 
 Pass `--replay-witnesses` to ask sTLA+ to reproduce a different counterexample for the same configured invariant. The runner first preserves the unrestricted result. It then extends the unchanged module and adds a state constraint over the proposed trace. The filter can restrict which states sTLA+ explores. It cannot add an initial state or transition. A filter may omit fields that cannot be rendered safely. The verifier still requires every typed field of every state and the same invariant to match the new reference log.
 
-This gives a `replayed-witness` result. If both searches stopped before checking liveness, the stricter early-witness rules apply to the replay as well. The `replayed-early-invariant` result includes the exact deferred obligations. The state filter alone cannot validate deadlocks, because it could remove the final state's only successor.
+TLC may report an invariant violation on a generated successor even when the state constraint excludes that successor. If the filtered run misses the proposed trace, the runner can retry with the filter conjoined to the original initial condition and the original next-state relation. A primed filter checks the destination. All steps must still satisfy the original action. This retry requires a recognized specification and preserves its fairness clauses. It is available only for invariant failures.
+
+A successful replay gives a `replayed-witness` result. If both searches stopped before checking liveness, the stricter early-witness rules apply to the replay as well. The `replayed-early-invariant` result includes the exact deferred obligations. The state filter alone cannot validate deadlocks, because it could remove the final state's only successor.
 
 ### Alternate deadlock witnesses
 

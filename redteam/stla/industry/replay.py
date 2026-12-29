@@ -1,7 +1,7 @@
 """Ask sTLA+ to reproduce a different finite safety counterexample.
 
-Use a state filter for invariants and a separate, deadlock-preserving
-wrapper for deadlocks. Never use replay for temporal properties, graph
+Use a state or step filter for invariants and a separate wrapper that
+preserves deadlocks. Never use replay for temporal properties, graph
 counts, performance or a claim of success.
 """
 import json
