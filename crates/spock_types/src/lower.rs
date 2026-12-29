@@ -2267,6 +2267,62 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// `record[label]` where `label` is a variant whose constructors name fields
+    /// of one type. TLA+ indexes a record by a string from a closed set of field
+    /// names; migration turns that set into a variant (`Local`, `AgentNetwork`).
+    fn index_record_by_label(&mut self, b: &mut Body, base: ir::Expr, index: &Expr) -> R<ir::Expr> {
+        let at = base.span.into_syntax();
+        let Some((_, fields)) = self.struct_fields(base.ty) else {
+            return err(at, format!("a {} can't be indexed", self.show(base.ty)));
+        };
+        let index_expr = self.expr(b, index, None)?;
+        let Some((vid, ctors)) = self.variant_ctors(index_expr.ty) else {
+            return err(at, format!("a {} can't be indexed", self.show(base.ty)));
+        };
+        if ctors.is_empty() {
+            return err(at, format!("a {} can't be indexed", self.show(base.ty)));
+        }
+        let mut result = None;
+        let mut selected = Vec::new();
+        for (i, ctor) in ctors.iter().enumerate() {
+            let fname = label_field(&ctor.name);
+            let Some(fi) = fields.iter().position(|f| f.name == fname || f.name == ctor.name)
+            else {
+                return err(at, format!("a {} can't be indexed", self.show(base.ty)));
+            };
+            let fty = fields[fi].ty;
+            match result {
+                None => result = Some(fty),
+                Some(prev) if self.compatible(fty, prev) => {}
+                Some(_) => {
+                    return err(at, format!("a {} can't be indexed", self.show(base.ty)));
+                }
+            }
+            selected.push((i as u32, fi as u32, ctor.fields.len()));
+        }
+        let Some(result) = result else {
+            return err(at, format!("a {} can't be indexed", self.show(base.ty)));
+        };
+        let local = b.fresh("_record", base.ty, at);
+        let record = self.mk(ir::ExprKind::Local(local), base.ty, at);
+        let arms = selected
+            .into_iter()
+            .map(|(ctor_index, field_index, payload)| {
+                let pat = ir::Pattern::Ctor(vid, ctor_index, vec![ir::Pattern::Wild; payload]);
+                let value =
+                    self.mk(ir::ExprKind::Field(Box::new(record.clone()), field_index), result, at);
+                (pat, value)
+            })
+            .collect();
+        let matched =
+            self.mk(ir::ExprKind::Match { scrutinee: Box::new(index_expr), arms }, result, at);
+        Ok(self.mk(
+            ir::ExprKind::Let { local, value: Box::new(base), body: Box::new(matched) },
+            result,
+            at,
+        ))
+    }
+
     fn variant_ctors(&self, ty: Ty) -> Option<(TypeId, Vec<ir::Ctor>)> {
         match self.program.ty(ty) {
             Type::Def(id) => match &self.program.def(*id).kind {
@@ -3107,6 +3163,9 @@ impl<'a> Lowerer<'a> {
                             char_ty,
                             span,
                         ))
+                    }
+                    Type::Def(_) if self.struct_fields(base.ty).is_some() => {
+                        self.index_record_by_label(b, base, index)
                     }
                     _ => err(
                         base.span.into_syntax(),
@@ -8210,6 +8269,35 @@ impl StepPrefix {
             StepPrefix::Let(local, value) => ir::Step::Let { local, value, then: Box::new(then) },
         }
     }
+}
+
+/// Field name for a variant used as a record label: `AgentNetwork` and
+/// `agent_network` both select `agent_network`.
+fn label_field(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let chars: Vec<char> = name.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '_' || ch == '-' {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() {
+            let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
+            let next_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
+            if i > 0
+                && !out.ends_with('_')
+                && (prev_lower || (chars[i - 1].is_ascii_uppercase() && next_lower))
+            {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 fn missing_field_msg(struct_name: &str, field: &str, fields: &[ir::Field]) -> String {

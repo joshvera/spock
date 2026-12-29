@@ -1646,3 +1646,22 @@ fn a_tuple_len_is_its_component_count() {
             .contains("has no method len")
     );
 }
+
+#[test]
+fn a_record_indexes_by_a_variant_naming_its_fields() {
+    ok(
+        "struct Rec { local: Bool, agent_network: Bool, stage: String }
+         type Label = | Local | AgentNetwork
+         impl State { fn bit(self, r: Rec, label: Label) -> Bool { r[label] } }",
+        "",
+    );
+    assert!(
+        error(
+            "struct Rec { local: Bool, n: Int }
+         type Label = | Local | N
+         impl State { fn bit(self, r: Rec, label: Label) -> Int { r[label] } }",
+            "",
+        )
+        .contains("can't be indexed")
+    );
+}
