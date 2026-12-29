@@ -2953,6 +2953,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Compiles `(a1..ak) == (b1..bk)` (or `e == (b1..bk)` / `(a1..ak) == e`) without
     /// constructing and interning temporary tuples.
     fn try_tuple_eq(&mut self, ne: bool, a: &Expr, b: &Expr, scope: &mut Scope) -> R<Option<Reg>> {
+        // Both states already exist as fields. Comparing them need not build
+        // and intern two tuples per edge (in particular for fairness of next).
+        // load_field also records the reads and reconstructs a slotted map.
+        if let (Some(lhs), Some(rhs)) = (self.state_of(a, scope), self.state_of(b, scope)) {
+            let result = self.fresh(Word::bool(ne));
+            let different = self.label();
+            for i in 0..self.p.state_fields().len() as u32 {
+                let x = self.load_field(lhs, i);
+                let y = self.load_field(rhs, i);
+                let eq = self.op2(Op2::Eq, x, y);
+                self.emit(Inst::Test { cond: eq, when: false, to: different });
+            }
+            self.emit(Inst::Const { dst: result, w: Word::bool(!ne) });
+            self.place(different);
+            return Ok(Some(result));
+        }
         fn fields_of(e: &Expr) -> Option<&[Expr]> {
             match &e.kind {
                 ExprKind::Tuple(fs) | ExprKind::Struct(_, fs) if !fs.is_empty() => Some(fs),
@@ -5150,6 +5166,42 @@ mod tests {
                 Inst::BuildFinish { .. } | Inst::Op2 { op: Op2::Range | Op2::RangeExcl, .. }
             )
         })
+    }
+
+    #[test]
+    fn comparing_state_parameters_does_not_intern_tuples() {
+        let source = r#"
+            struct State { first: Int, last: Int }
+            impl State {
+                action init() -> State { Self { first: 0, last: 0 } }
+                action next(self) -> State { Self { ..self, last: 1 - self.last } }
+                fn differs(self, next: State) -> Bool { self != next }
+                fn equal(self, next: State) -> Bool { next == self }
+            }
+            model m {
+                init = State::init;
+                next = State::next;
+                step_properties = [State::differs, State::equal];
+            }
+        "#;
+        let program = spock_types::load("compare.spock", source, None).unwrap();
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm).unwrap();
+        assert!(
+            !compiled
+                .code
+                .insts
+                .iter()
+                .any(|inst| { matches!(inst, Inst::BuildFinish { kind: Build::Tuple, .. }) })
+        );
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let options = crate::Options { workers: 1, ..crate::Options::exact() };
+            let report = crate::check_on(&program, &options, backend);
+            assert!(
+                matches!(report.outcome, crate::Outcome::PropertyViolated { name, .. } if name.ends_with("equal"))
+            );
+        }
     }
 
     #[test]
