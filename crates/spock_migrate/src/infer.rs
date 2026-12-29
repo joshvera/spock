@@ -3032,8 +3032,19 @@ fn extract_typeok_constraints(
                     let ty = type_from_set_expr(rhs, v, defs, env, solver);
                     if let Some(vt) = env.vars.get(v).cloned() {
                         let u = solver.unify(&vt, &ty);
-                        env.vars.insert(v.clone(), u);
-                        if checked {
+                        // [DOMAIN x -> S] constrains x's values, but its keys
+                        // could still be the positions of a sequence. Retain
+                        // the solver variable so Append/Len can refine it.
+                        let own_domain = matches!(&rhs.kind,
+                            ExprKind::FuncSet { domain, .. }
+                            if matches!(&domain.kind, ExprKind::Prefix(PrefixOp::Domain, inner)
+                                if matches!(&inner.kind, ExprKind::Ident(name) if name == v)));
+                        if !own_domain {
+                            env.vars.insert(v.clone(), u);
+                        }
+                        // A dynamic domain needs a runtime check, including
+                        // its codomain. Do not narrow the stored element type.
+                        if checked && !own_domain {
                             env.typeok_covered_vars.insert(v.clone());
                         }
                     }
@@ -3280,6 +3291,16 @@ fn infer_expr(
                     Ty::Set(Box::new(Ty::Int))
                 }
                 InfixOp::In | InfixOp::NotIn => {
+                    // A membership test may reject a sequence because
+                    // its keys differ. It cannot turn it into a map.
+                    if matches!(rhs.kind, ExprKind::FuncSet { .. })
+                        && let Ty::Seq(element) = solver.resolve_head(&lt)
+                        && let Ty::Set(member) = solver.resolve_head(&rt)
+                        && let Ty::Map(_, value) = solver.resolve_head(&member)
+                    {
+                        solver.unify(&element, &value);
+                        return Ty::Bool;
+                    }
                     // If lhs is an unshadowed state var (NOT a local parameter!) and rhs is a
                     // structural set expression (like `[Node -> Color]` or a record/enum set),
                     // propagate that structure. Never narrow a state variable to a sub-range from

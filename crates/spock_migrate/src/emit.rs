@@ -1428,13 +1428,7 @@ impl<'a> Emitter<'a> {
                 matches!(&inner.kind, ExprKind::SetLit(items) if !items.is_empty())
                     || matches!(&inner.kind, ExprKind::SetMap { .. })
             }
-            ExprKind::FuncSet { domain, .. } => {
-                !matches!(eff_ty, Some(Ty::Seq(_)))
-                    || matches!(
-                        &domain.kind,
-                        ExprKind::Infix(InfixOp::Range, lo, _) if matches!(lo.kind, ExprKind::Int(1))
-                    )
-            }
+            ExprKind::FuncSet { .. } => true,
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(f) = &callee.kind {
                     if f == "Seq" && args.len() == 1 && !self.env.cfg_overrides.contains_key("Seq")
@@ -1927,10 +1921,23 @@ impl<'a> Emitter<'a> {
         // 4. `FuncSet` `[Dom -> Cod]`: recursively decompose nested maps/records/seqs!
         if let ExprKind::FuncSet { domain, codomain } = &rhs.kind
             && let Some(Ty::Seq(et)) = eff_ty
-            && let ExprKind::Infix(InfixOp::Range, lo, hi) = &domain.kind
-            && matches!(lo.kind, ExprKind::Int(1))
         {
-            let hi_s = self.emit_expr(hi, scope, Some(&Ty::Int));
+            let keys_match = if let ExprKind::Infix(InfixOp::Range, lo, hi) = &domain.kind
+                && matches!(lo.kind, ExprKind::Int(1))
+            {
+                let hi_s = self.emit_expr(hi, scope, Some(&Ty::Int));
+                format!("{lhs_recv}.len() == (if {hi_s} >= 0 {{ {hi_s} }} else {{ 0 }})")
+            } else if let ExprKind::Prefix(PrefixOp::Domain, other) = &domain.kind
+                && matches!(self.guess_expr_ty(other, scope), Some(Ty::Seq(_)))
+            {
+                // Both domains start at one. Compare lengths without building sets.
+                let other_s = self.emit_expr(other, scope, None);
+                let other_recv = wrap_recv(&other_s, other);
+                format!("{lhs_recv}.len() == {other_recv}.len()")
+            } else {
+                let keys = self.emit_set_value(domain, scope);
+                format!("(1..={lhs_recv}.len()) == ({keys})")
+            };
             let ev = fresh_local_name("_e", scope);
             let mut inner_scope = scope.clone();
             inner_scope.locals.insert(ev.clone(), ev.clone());
@@ -1943,11 +1950,10 @@ impl<'a> Emitter<'a> {
                 &inner_scope,
                 depth + 1,
             );
-            let len_cmp = format!("{lhs_recv}.len() == (if {hi_s} >= 0 {{ {hi_s} }} else {{ 0 }})");
             return if elem_check == "true" {
-                format!("({len_cmp})")
+                format!("({keys_match})")
             } else {
-                format!("({len_cmp} && all {ev} in {lhs_recv}.elements() {{ {elem_check} }})")
+                format!("({keys_match} && all {ev} in {lhs_recv}.elements() {{ {elem_check} }})")
             };
         }
         if let ExprKind::FuncSet { domain, codomain } = &rhs.kind
