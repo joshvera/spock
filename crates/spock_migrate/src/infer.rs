@@ -1071,19 +1071,21 @@ pub(super) fn infer_with_string_enums(
         // `[type |-> "pl"]` in EWD998PCal), synthesize a `Ty::TaggedEnum` and re-infer cleanly!
         let mut reset_needed = false;
         let mut synthesized_sums: Vec<(Ty, Ty, String)> = Vec::new();
-        let mut struct_sum_upgrades: Vec<(String, String, String)> = Vec::new();
+        let mut struct_sum_upgrades = BTreeMap::new();
         if (pass == 0 || pass == 1) && !solver.struct_clashes.is_empty() {
             let clashes = std::mem::take(&mut solver.struct_clashes);
             if synthesize_tagged_enums_from_clashes(module, &clashes, &mut env, &solver) {
                 reset_needed = true;
             } else {
-                // Untagged distinct-struct clash (e.g. `Rec4` vs `Rec5` in `DataKnowledge` in
-                // `SDP_Verification`): find any state var assigned sets of BOTH clashing structs
-                // and upgrade ONLY that var to `Set<Sum(sa | sb)>`!
+                // A message queue can receive more than two record shapes. Gather
+                // all proven producers per variable before choosing a sum, or the
+                // last pair of clashing shapes will overwrite earlier variants.
+                let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                let mut seen = HashSet::new();
                 for (sa, sb) in &clashes {
-                    let ta = Ty::Struct(sa.clone());
-                    let tb = Ty::Struct(sb.clone());
-                    let mut mixed_vars = Vec::new();
+                    if !seen.insert((sa.min(sb), sa.max(sb))) {
+                        continue;
+                    }
                     for vname in &module.variables {
                         let mut saw_a = false;
                         let mut saw_b = false;
@@ -1103,18 +1105,18 @@ pub(super) fn infer_with_string_enums(
                             );
                         }
                         if saw_a && saw_b {
-                            mixed_vars.push(vname.clone());
+                            groups
+                                .entry(vname.clone())
+                                .or_default()
+                                .extend([sa.clone(), sb.clone()]);
                         }
                     }
-                    if !mixed_vars.is_empty()
-                        && let Ty::Sum(sname) =
-                            find_or_create_sum_type(&ta, &tb, "DataMsg", &mut env)
-                    {
-                        for vn in mixed_vars {
-                            struct_sum_upgrades.push((vn, sa.clone(), sname.clone()));
-                        }
-                        reset_needed = true;
-                    }
+                }
+                for (vname, records) in groups {
+                    let parts = records.into_iter().map(Ty::Struct).collect();
+                    let union = find_or_create_sum_from_parts(parts, "DataMsg", &mut env);
+                    struct_sum_upgrades.insert(vname, union);
+                    reset_needed = true;
                 }
             }
         }
@@ -1181,10 +1183,8 @@ pub(super) fn infer_with_string_enums(
                         }
                     }
                 }
-                for (target_var, _, sname) in &struct_sum_upgrades {
-                    if vname == target_var {
-                        *vty = Ty::Set(Box::new(Ty::Sum(sname.clone())));
-                    }
+                if let Some(ty) = struct_sum_upgrades.get(vname) {
+                    *vty = Ty::Set(Box::new(ty.clone()));
                 }
             }
             for def in &module.defs {
@@ -4092,6 +4092,16 @@ fn infer_expr(
                     }
                     _ => solver.fresh(),
                 },
+                // A record projection can copy a field before its source
+                // parameter is known. Let the first pass discover call-site
+                // types before interpreting a dynamic index as map evidence.
+                Ty::Var(_)
+                    if solver.pass == 0
+                        && args.len() == 1
+                        && matches!(base.kind, ExprKind::FieldAccess(..)) =>
+                {
+                    solver.fresh()
+                }
                 // Defer assuming `Map` when `base` is an unresolved parameter indexed by a small
                 // integer literal (`p[1]`, `p[2]`) on early passes so call-site `Tuple` wins!
                 Ty::Var(_)
@@ -4250,7 +4260,10 @@ fn infer_expr(
                         }
                     }
                 }
-                Ty::Var(_) => {
+                // Record literals are discovered during the first pass. A
+                // single owner seen so far need not be unique: a message
+                // consumer can appear before any producer in the module.
+                Ty::Var(_) if solver.pass > 0 => {
                     let mut matching: Vec<(Ty, Ty)> = env
                         .structs
                         .values()
@@ -6266,6 +6279,10 @@ fn find_or_create_sum_type(a: &Ty, b: &Ty, hint_name: &str, env: &mut TypeEnv) -
             parts.push(t.clone());
         }
     }
+    find_or_create_sum_from_parts(parts, hint_name, env)
+}
+
+fn find_or_create_sum_from_parts(parts: Vec<Ty>, hint_name: &str, env: &mut TypeEnv) -> Ty {
     // Reuse an existing SumDef with the exact same set of variant payload types.
     for (name, sd) in &env.sums {
         if sd.variants.len() == parts.len()

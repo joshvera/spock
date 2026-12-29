@@ -6625,10 +6625,7 @@ impl<'a> Emitter<'a> {
                     let rec = fresh_local_name("_record", scope);
                     let key = fresh_local_name("_field", scope);
                     let key_expr = self.emit_expr(arg, scope, Some(&Ty::Str));
-                    let mut body = format!(
-                        "{{ let _absent: Set<{}> = {{}}; choose _missing in _absent {{ true }} }}",
-                        ty.render()
-                    );
+                    let mut body = missing_field_value(&ty);
                     for (k, t) in sd.fields.iter().rev() {
                         let access = format!("{rec}.{}", to_snake(k));
                         let value = if let Ty::Tuple(ts) = t
@@ -7044,7 +7041,7 @@ impl<'a> Emitter<'a> {
                         if matching.len() < sd.variants.len()
                             && let Some(ft) = first_field_ty
                         {
-                            arms.push(format!("_ => choose _d: {} {{ false }}", ft.render()));
+                            arms.push(format!("_ => {}", missing_field_value(&ft)));
                         }
                         return format!("(match {b} {{ {} }})", arms.join(", "));
                     }
@@ -7055,10 +7052,7 @@ impl<'a> Emitter<'a> {
                             && let Some((_, fty)) = st.fields.iter().find(|(k, _)| k == field)
                         {
                             let sp_f = to_snake(field);
-                            let def_s = format!(
-                                "{{ let _absent: Set<{}> = {{}}; choose _missing in _absent {{ true }} }}",
-                                fty.render()
-                            );
+                            let def_s = missing_field_value(fty);
                             return format!(
                                 "(match {b} {{ {fq} {{ val }} => val.{sp_f}, _ => ({def_s}) }})"
                             );
@@ -12024,6 +12018,12 @@ fn replace_standalone_self(src: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+// A missing record field is a demanded evaluation error. Choosing from
+// an empty set keeps that error lazy even when the field type is infinite.
+fn missing_field_value(ty: &Ty) -> String {
+    format!("{{ let _absent: Set<{}> = {{}}; choose _missing in _absent {{ true }} }}", ty.render())
 }
 
 fn fresh_local_name(raw: &str, scope: &Scope) -> String {
