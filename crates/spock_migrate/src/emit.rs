@@ -4978,13 +4978,15 @@ impl<'a> Emitter<'a> {
         let mut out = format!("let {name} = one_of({domain}); require ");
         let mut choices = String::new();
         for (i, arm) in arms.iter().enumerate() {
+            let terms = split_conjuncts(arm);
             let value = if let Some((valid, both)) = self.universal_choices(arm, scope) {
                 let path = fresh_local_name("guard_path", scope);
                 choices.push_str(&format!(
                     " let {path} = one_of((if {name} == {i} {{ {both} }} else {{ {{}} }}).subsets());"
                 ));
                 valid
-            } else if let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = &arm.kind
+            } else if let Some((last, prefix)) = terms.split_last()
+                && let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = &last.kind
                 && let Some((item, domain, inner)) = self.guard_witness(bounds, scope)
             {
                 // Every successful witness of the chosen disjunct produces
@@ -4993,7 +4995,14 @@ impl<'a> Emitter<'a> {
                 let predicate = self.emit_expr(body, &inner, Some(&Ty::Bool));
                 let path = fresh_local_name("guard_path", scope);
                 choices.push_str(&format!(" let {path} = one_of(if {name} == {i} {{ {{Some({item}) for {item} in {domain} if {predicate}}} }} else {{ {{None}} }});"));
-                "true".into()
+                // The preceding guard is part of this arm. It must succeed
+                // before the quantifier's domain or its predicate is evaluated.
+                if prefix.is_empty() {
+                    "true".into()
+                } else {
+                    let tests = ExprKind::ConjList(prefix.iter().copied().cloned().collect());
+                    self.emit_expr(&Expr::new(tests, arm.span), scope, Some(&Ty::Bool))
+                }
             } else {
                 self.emit_expr(arm, scope, Some(&Ty::Bool))
             };

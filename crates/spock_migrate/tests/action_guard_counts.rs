@@ -94,3 +94,10 @@ fn universal_alternatives_only_branch_when_the_premise_holds() {
     guard(r"(\A i \in {1,2}: i = 2 => TRUE \/ 1 \div (i-1) = 1)", Some(5));
     guard(r"(\A i \in {1,2}: i = 1 => TRUE \/ 1 \div (i-1) = 1)", None);
 }
+
+#[test]
+fn a_guarded_disjunct_demands_only_the_selected_witness_domain() {
+    guard(r"(TRUE \/ (TRUE /\ (\E i \in {1,2}: i > 0)))", Some(7));
+    guard(r"(TRUE \/ (FALSE /\ (\E i \in {1 \div 0}: i = 1)))", Some(3));
+    guard(r"(TRUE \/ (TRUE /\ (\E i \in {1 \div 0}: i = 1)))", None);
+}
