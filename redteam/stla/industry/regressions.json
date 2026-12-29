@@ -4685,6 +4685,566 @@
       "status": "witness-match",
       "reference": 12,
       "extended": true
+    },
+    "6fc027da4d56790dfb62": {
+      "project": "github/gh-aw",
+      "module": "specs/work-queue/WorkQueueV6.tla",
+      "config": "specs/work-queue/WorkQueueV6.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "0a19acd3745e9dd227bf": {
+      "project": "hyperledger/iroha",
+      "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
+      "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_tlc_small.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "168b59b2b002305602ec": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/REPLAY-shape-dq-group.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "ee90bafaa44c91dff875": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/REPLAY-shape-rb2-group-keep.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "5c660e0045731cef8fee": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/REPLAY-shape-wake-group.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "d2267cd8465528413892": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayCarry.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "42862cb455ab76e5881d": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayDelayed.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "89e8ac4a740b31179386": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayG11AddActivity.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "276be8b09dba8f265514": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayG11AddChild.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "afaf59d9fac7191dc3c2": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayG11ChangeInput.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "43f7b213f9d685af575d": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayG11ChangeTag.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "538a88a83b89714a8e4e": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayG11MoveDetach.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "a93ed7a9f60d697a4ed7": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayG11RemoveActivity.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "f1bd17636849f97b1dff": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayG11RemoveChild.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "ba95f4acba55a0b30753": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayG11SwapIds.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "57fa23adf14c7fb57aaf": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayG11WaitOnly.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "0b305b6affa40bb893f5": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayLate.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "848d44d23148d8c315e4": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayLateIneligible.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "1f42e05ed85b12bb4acb": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayPair.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "b299a40c7b85a018eb62": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayQueuesBA.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "e3176f322fa24cf3ee26": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayQuiet.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "d068c3c5361675d33ed3": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayQuietClaim.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "3bb4f51a9826085e2c34": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayRaceA.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "26089547561b08068688": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayRaceC.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "038f39d69c96cdf6abd3": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayRefuse.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "c7da287d4677cb8795fc": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayRefuseThenOwn.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "4f439e4f6f5a1928fb6f": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayReleaseA.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "7852edeeab674ad8acf3": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "e66f16e5eb00a0890cf7": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/SplitCommit.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "22f0ea2ae39ed5d660c7": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/witnesses/NoArrival.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "13ef325ebc1090338397": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/witnesses/NoDuplicateAccept.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "30ba5b38b36b1b5707fc": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/witnesses/NoDuplicateEntry.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a35e5165a2eedf2bbf28": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/witnesses/NoEntryElapsed.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "8f5431344ee6be819cec": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/witnesses/NoExhausted.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a366643dbb42233b8d54": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/witnesses/NoLateArrivalThenTimer.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "3ae272af220a3b1725c9": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/witnesses/NoPThenE.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "9982f9e261d18aad2fa0": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/witnesses/NoQWaiting.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "3d1f8eaf0321804622df": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/witnesses/NoSpentEntryWithMessage.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "0d35b4f50f60b23fdad2": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-simpler-loops/formal/SimplerLoops.tla",
+      "config": "docs/proposals/workflow-simpler-loops/formal/witnesses/NoTimerElapsed.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "7271c4b8c2417c5ed7cf": {
+      "project": "microsoft/webui",
+      "module": "verification/tla/FrameworkRenderScheduler.tla",
+      "config": "verification/tla/FrameworkRenderScheduler.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "e404c3d321e06eee5d4c": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/OffloadTransfer.tla",
+      "config": "verification/helios-lifecycle/OffloadTransfer.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "236b38063bcb59ac7b8c": {
+      "project": "vanlightly/vsr-tlaplus",
+      "module": "vsr-revisited/paper/v2/VSR.tla",
+      "config": "vsr-revisited/paper/v2/configs/02_vc_log_suffix_bug.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "cd2b6d5e84c29be2c5d8": {
+      "project": "vanlightly/vsr-tlaplus",
+      "module": "vsr-revisited/paper/v2/VSR.tla",
+      "config": "vsr-revisited/paper/v2/configs/03_checkpoint_view_jump_bug.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "f6167360e206869b948d": {
+      "project": "vanlightly/vsr-tlaplus",
+      "module": "vsr-revisited/paper/v2/VSR.tla",
+      "config": "vsr-revisited/paper/v2/configs/04_eager_truncation_only_bug.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "bd2678c0e758adfd9dad": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayEndpointAddActivity.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "1782721a2dc81cc329f4": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayEndpointAddChild.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "157278e433dfb0bd2213": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayEndpointChangeInput.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "8d9f9250abee23226a32": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayEndpointChangeTag.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a8b35a4030de19fe5ea8": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayEndpointMoveDetach.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "009681de30fb52241056": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayEndpointRemoveChild.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "2ef56705c00984138afa": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayEndpointSwapIds.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "117a33b71c3c58dcecd3": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayFaultAppendMark.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "c956004d8f55619adc05": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayFaultDrawOnError.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "5f340af83efa185a5f1e": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayFaultIgnoreMark.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "7ff304d8bfdd584fc581": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayFaultKeepDrop.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "fcf73a2e7f44910919ae": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayFaultKeepRefused.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "df17b9dcf5e0606eeb38": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayFaultLateFirst.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "7eefad4347c5f0587c04": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayFaultMidGroup.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "534b2fc0b0c4b6ddc7f3": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayFaultRecordAtBind.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "7b7e626ee155feab46ca": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayFaultScheduleOrdinal.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a81a563894ff5ce83d44": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayFaultWrongSeed.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "958347664d44dea64be2": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayWitnessCarrySeed.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "665e2a636df7f3d8ef27": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayWitnessDropRetry.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e6f6a8c076aacd6f208e": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayWitnessEligibility.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "8b3cc1eca696621fea46": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayWitnessLate.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "4a3218db619a6d8f4288": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayWitnessMismatch.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "3c79f4660b852970b63d": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayWitnessQueueGroup.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "44a54f6efc6ab1adb6fd": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayWitnessRefuse.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "d7dff9ba1526f30ed6b9": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayWitnessReverse.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "4b2f44519c7faedf8a62": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/HandleReplay.tla",
+      "config": "docs/formal/durable-handles/ReplayWitnessWaitOnly.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
     }
   }
 }
