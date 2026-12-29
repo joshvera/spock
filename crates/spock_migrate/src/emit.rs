@@ -4104,12 +4104,22 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    // Choices assign a value just like deterministic updates. In particular
+    // a domain of T supplies Some(t) when the destination is Option<T>.
+    fn option_choice_set(&mut self, dom: &Expr, ty: Option<&Ty>, scope: &Scope) -> Option<String> {
+        let ty @ Ty::Option(_) = ty? else { return None };
+        Some(self.emit_expr(dom, scope, Some(&Ty::Set(Box::new(ty.clone())))))
+    }
+
     fn try_set_expr_for_one_of_typed(
         &mut self,
         dom: &Expr,
         vty: Option<&Ty>,
         scope: &Scope,
     ) -> Option<String> {
+        if let Some(set) = self.option_choice_set(dom, vty, scope) {
+            return Some(set);
+        }
         match &dom.kind {
             ExprKind::FuncSet { domain, codomain } => {
                 let d = self.emit_set_value(domain, scope);
@@ -5358,7 +5368,9 @@ impl<'a> Emitter<'a> {
                 // Emit nondeterministic primed choices (`x' \in S`).
                 for (v, dom) in &kept_choices {
                     let next_local = format!("{}_next", self.var_names[v]);
-                    let dom_s = self.emit_set_value(dom, &local_scope);
+                    let dom_s = self
+                        .option_choice_set(dom, self.env.vars.get(v), &local_scope)
+                        .unwrap_or_else(|| self.emit_set_value(dom, &local_scope));
                     // An empty choice has no element from which to infer the type.
                     let ty = self
                         .env
