@@ -221,3 +221,32 @@ Good == /\ lock \in Keys \cup {Empty}
 ====";
     verify(source, 5);
 }
+
+#[test]
+fn named_guard_calls_preserve_branches_and_boolean_context() {
+    let src = r"---- MODULE Named ----
+EXTENDS Integers
+VARIABLE x
+P(i) == i >= 0 \/ i <= 1
+Q == x >= 0 /\ P(x)
+Init == x = 0
+Next == Q /\ (P(x) \/ P(x)) /\ x' = 1
+====";
+    for optimize in [true, false] {
+        for (step, generated) in
+            [("Q", 5), ("P(x) = TRUE", 3), ("P(x) \\/ P(x)", 9), ("Q /\\ (P(x) \\/ P(x))", 17)]
+        {
+            let m = migrate_str(
+                &src.replace("Q /\\ (P(x) \\/ P(x))", &format!("({step})")),
+                Some("INIT Init\nNEXT Next\n"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            let p = spock_types::load("named.spock", &m.code, None).unwrap();
+            let result = check(&p, &Options::exact());
+            assert_eq!(result.outcome, Outcome::Ok);
+            assert_eq!(result.distinct, 2);
+            assert_eq!(result.generated, generated, "{step}\n{}", m.code);
+        }
+    }
+}

@@ -4594,19 +4594,109 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    // In action position a predicate call may enumerate several successors
+    // with the same value. Only expand the positive conjunction spine.
+    // Inside negation, equality, or an assignment it is a Boolean value.
+    fn guard_conjuncts(&self, expr: &Expr, scope: &Scope, depth: usize) -> Option<Vec<Expr>> {
+        if depth == 0 {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Ident(_) | ExprKind::Apply { .. } => {
+                let (n, args) = match &expr.kind {
+                    ExprKind::Ident(n) => (n, &[][..]),
+                    ExprKind::Apply { callee, args } => {
+                        let ExprKind::Ident(n) = &callee.kind else { return None };
+                        (n, args.as_slice())
+                    }
+                    _ => unreachable!(),
+                };
+                let def = self.defs.get(n.as_str())?;
+                let sig = self.env.ops.get(n)?;
+                if scope.locals.contains_key(n)
+                    || def.is_recursive
+                    || def.params.len() != args.len()
+                    || def.params.iter().any(|p| p.arity != 0)
+                    || sig.is_action
+                    || sig.ret != Ty::Bool
+                    || self.env.cfg_overrides.contains_key(n)
+                {
+                    return None;
+                }
+                // A caller's local with the same spelling as a free name in
+                // the helper must not capture it during expansion.
+                let mut refs = HashSet::new();
+                free_idents(&def.body, &mut refs);
+                for p in &def.params {
+                    refs.remove(&p.name);
+                }
+                if refs.iter().any(|id| scope.locals.contains_key(id)) {
+                    return None;
+                }
+                if args.is_empty() {
+                    return self.guard_conjuncts(&def.body, scope, depth - 1);
+                }
+                let bindings =
+                    def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
+                let body = subst_expr(&def.body, &bindings);
+                self.guard_conjuncts(&body, scope, depth - 1)
+            }
+            ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, ..) => {
+                let mut parts = Vec::new();
+                let mut branches = false;
+                for term in split_conjuncts(expr) {
+                    if let Some(inner) = self.guard_conjuncts(term, scope, depth - 1) {
+                        parts.extend(inner);
+                        branches = true;
+                    } else {
+                        parts.push(term.clone());
+                    }
+                }
+                branches.then_some(parts)
+            }
+            ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, ..) => {
+                (split_disjuncts(expr).len() > 1).then(|| vec![expr.clone()])
+            }
+            _ => None,
+        }
+    }
+
     /// During successor generation TLC explores every disjunct of an action
     /// guard, even when the guard only reads the current state. In a value
     /// expression the same operator still short-circuits. Choose an arm here
     /// so we preserve both evaluation errors and duplicate successors without
     /// duplicating the rest of the action for each arm.
     fn emit_action_guard(&mut self, guard: &Expr, scope: &Scope) -> String {
+        if matches!(guard.kind, ExprKind::Ident(_) | ExprKind::Apply { .. })
+            && let Some(terms) = self.guard_conjuncts(guard, scope, 8)
+        {
+            return terms
+                .iter()
+                .map(|t| self.emit_guard_term(t, scope))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        self.emit_guard_term(guard, scope)
+    }
+
+    fn emit_guard_term(&mut self, guard: &Expr, scope: &Scope) -> String {
         let indices = |start, end| {
             let ids = (start..end).map(|i: usize| i.to_string()).collect::<Vec<_>>().join(", ");
             format!("{{{ids}}}")
         };
+        let mut expanded = Vec::new();
         let (arms, domain) = match &guard.kind {
             ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, ..) => {
-                let arms = split_disjuncts(guard);
+                for arm in split_disjuncts(guard) {
+                    if let Some(terms) = self.guard_conjuncts(arm, scope, 8)
+                        && terms.len() == 1
+                    {
+                        expanded.extend(split_disjuncts(&terms[0]).into_iter().cloned());
+                    } else {
+                        expanded.push(arm.clone());
+                    }
+                }
+                let arms = expanded.iter().collect::<Vec<_>>();
                 let domain = indices(0, arms.len());
                 (arms, domain)
             }
