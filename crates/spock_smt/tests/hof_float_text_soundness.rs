@@ -465,6 +465,243 @@ model m { init = State::init; next = State::next; invariants = [State::ok]; dead
 }
 
 #[test]
+fn concrete_rational_const_overflow_through_computed_expressions() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "computed_num",
+            "const Q: Rational = Rational::new(1 + 0, 3037000500) + Rational::new(1, 3037000501);",
+        ),
+        (
+            "computed_from_int",
+            "const N: Int = 9223372036854775807;\nconst Q: Rational = Rational::from_int(N + 0) + Rational::from_int(1);",
+        ),
+        (
+            "computed_den",
+            "const Q: Rational = Rational::new(1, 3037000500 + 0) + Rational::new(1, 3037000501);",
+        ),
+        (
+            "let_binding",
+            "const Q: Rational = { let a = Rational::new(1, 3037000500); a + Rational::new(1, 3037000501) };",
+        ),
+        (
+            "if_taken_branch",
+            "const Q: Rational = (if 1 + 1 == 2 { Rational::new(1, 3037000500) } else { Rational::from_int(0) }) + Rational::new(1, 3037000501);",
+        ),
+        (
+            "pure_fn_call",
+            "fn mk(d: Int) -> Rational { Rational::new(1, d) }\nconst Q: Rational = mk(3037000500) + mk(3037000501);",
+        ),
+        (
+            "match_binding",
+            "const Q: Rational = match 1 { x => Rational::new(x, 3037000500) } + Rational::new(1, 3037000501);",
+        ),
+        ("i64_min_div_neg_one", "const Q: Rational = Rational::new(-9223372036854775807 - 1, -1);"),
+        ("neg_i64_min", "const Q: Rational = -Rational::from_int(-9223372036854775807 - 1);"),
+        (
+            "two_let_bindings",
+            "const Q: Rational = { let a = Rational::new(1, 3037000500); let b = Rational::new(1, 3037000501); a * b };",
+        ),
+        (
+            "helper_parameters",
+            "fn add(a: Rational, b: Rational) -> Rational { a + b }\nconst Q: Rational = add(Rational::new(1, 3037000500), Rational::new(1, 3037000501));",
+        ),
+        (
+            "taken_match",
+            "const Q: Rational = match true { true => Rational::new(1, 3037000500) + Rational::new(1, 3037000501), false => Rational::from_int(0) };",
+        ),
+        (
+            "strict_ignored_argument",
+            "fn ignore(x: Rational) -> Rational { Rational::from_int(1) }\nconst Q: Rational = ignore(-Rational::from_int(-9223372036854775808));",
+        ),
+        (
+            "nested_const_and_normalized_result",
+            "const A: Rational = { let a = Rational::from_int(9223372036854775807); a };\nconst Q: Rational = (A + Rational::from_int(1)) - A;",
+        ),
+        (
+            "sequence_projection",
+            "const Q: Rational = { let xs = [Rational::new(1, 3037000500)]; xs[0] + Rational::new(1, 3037000501) };",
+        ),
+        (
+            "overflowing_divisor",
+            "const Q: Rational = Rational::from_int(1) / (Rational::new(1, 3037000500) + Rational::new(1, 3037000501));",
+        ),
+    ];
+
+    for (label, decls) in cases {
+        let src = format!(
+            r#"
+{decls}
+struct State {{ q: Rational }}
+impl State {{
+    action init() -> State {{ State {{ q: Q }} }}
+    action next(self) -> State {{ self }}
+    fn ok(self) -> Bool {{ self.q == Q }}
+}}
+model m {{ init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }}
+"#
+        );
+        let p = load(&src);
+        assert!(
+            matches!(check(&p, &Options::default()).outcome, Outcome::Error { .. }),
+            "case={label}: concrete check should fail"
+        );
+        for s in solvers() {
+            match prove_with(&p, s) {
+                ProveOutcome::Error { message, .. } => assert!(
+                    message.contains("rational overflow"),
+                    "case={label} prove solver={s:?}: unexpected message {message:?}"
+                ),
+                other => {
+                    panic!(
+                        "case={label} prove solver={s:?}: expected overflow error, got {other:?}"
+                    )
+                }
+            }
+            match symbolic_with(&p, s) {
+                SymbolicOutcome::Error { message, .. } => assert!(
+                    message.contains("rational overflow"),
+                    "case={label} symbolic solver={s:?}: unexpected message {message:?}"
+                ),
+                other => panic!(
+                    "case={label} symbolic solver={s:?}: expected overflow error, got {other:?}"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn computed_rationals_do_not_mask_other_errors_or_guess_unresolved_operands() {
+    let source = r#"
+DECLS
+struct State { q: Rational }
+impl State {
+    action init() -> State { State { q: Q } }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.q == Q }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#;
+    for (decls, reason) in [
+        (
+            "const X: Int = 1 / 0; const Q: Rational = -Rational::from_int(-9223372036854775808);",
+            "division by zero",
+        ),
+        (
+            "const Q: Rational = Rational::new(1, { let unused = 1 + 0; choose n in {2} { true } });",
+            "constant nonzero denominator",
+        ),
+        (
+            "const Q: Rational = { let n = choose n in {1} { true }; Rational::from_int(9223372036854775807) + Rational::from_int(n) };",
+            "64-bit Rational bounds",
+        ),
+    ] {
+        let p = load(&source.replace("DECLS", decls));
+        for s in solvers() {
+            let proof = prove_with(&p, s);
+            assert!(
+                matches!(&proof, ProveOutcome::Error { message, .. } if message.contains(reason)),
+                "{s:?} {reason}: {proof:?}"
+            );
+            let bounded = symbolic_with(&p, s);
+            assert!(
+                matches!(&bounded, SymbolicOutcome::Error { message, .. } if message.contains(reason)),
+                "{s:?} {reason}: {bounded:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rational_constant_folding_preserves_contracts_and_refinements() {
+    for (decl, owner) in [
+        (
+            "fn positive(n: Int) -> Rational requires n > 0 { Rational::from_int(n) } const Q: Rational = positive(-1);",
+            "positive",
+        ),
+        (
+            "fn nonzero(n: Int) -> Rational ensures result != 0.0 { Rational::from_int(n) } const Q: Rational = nonzero(0);",
+            "nonzero",
+        ),
+        (
+            "type Pos = Rational where self > 0.0; const Q: Pos = Rational::from_int(0);",
+            "where const Q",
+        ),
+    ] {
+        let source = format!(
+            r#"
+{decl}
+struct State {{ q: Rational }}
+impl State {{
+    action init() -> State {{ State {{ q: Q }} }}
+    action next(self) -> State {{ self }}
+    fn ok(self) -> Bool {{ self.q == Q }}
+}}
+model m {{ init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }}
+"#
+        );
+        let p = load(&source);
+        for s in solvers() {
+            let pr = prove_with(&p, s);
+            assert!(
+                matches!(&pr, ProveOutcome::Failed { failures } if failures.iter().any(|f| f.target.ends_with(owner))),
+                "{s:?} {owner} {pr:?}"
+            );
+            let sym = symbolic_with(&p, s);
+            assert!(
+                matches!(&sym, SymbolicOutcome::ContractViolated { name, .. } if name == owner),
+                "{s:?} {owner} {sym:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn computed_rational_constants_and_dead_branch_overflow_prove() {
+    let src = r#"
+const Q: Rational = if false {
+    Rational::new(1, 3037000500) + Rational::new(1, 3037000501)
+} else {
+    Rational::new(1, 2 + 1)
+};
+fn scale() -> Rational { Rational::new(1, 1 + 1) }
+fn twice(v: Rational) -> Rational { v + v }
+fn positive(q: Rational) -> Bool { q + q > 0.0 }
+const POSITIVE: Seq<Bool> = [positive(1.0)];
+const SIGNED: Rational = Rational::new(-7 / 3, -7 % 3);
+const VALUES: Seq<Rational> = [twice(Rational::new(1, 6))];
+const X: Rational = match false {
+    true => -Rational::from_int(-9223372036854775808),
+    false => twice(Rational::new(1, 6)),
+};
+const OK: Bool = true || -Rational::from_int(-9223372036854775808) == Q;
+const GUARDED: Rational = if [1] == [2] {
+    let n = choose x in {1} { true };
+    Rational::from_int(n) + Rational::from_int(1)
+} else { X };
+struct State { x: Int, q: Rational }
+impl State {
+    action init() -> State { State { x: 1, q: Q } }
+    action next(self) -> State {
+        require self.x < 3;
+        let scaled = self.q * scale();
+        State { x: self.x + 1, q: scaled / scale() }
+    }
+    fn ok(self) -> Bool {
+        OK && POSITIVE[0] && SIGNED == 2.0 && VALUES[0] == Q && GUARDED == Q && X == Q && self.q == Rational::new(1, 2 + 1) && Rational::new(self.x, 2 + 1) > Rational::from_int(0)
+    }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+"#;
+    let p = load(src);
+    assert!(matches!(check(&p, &Options::default()).outcome, Outcome::Ok));
+    for s in solvers() {
+        assert_eq!(prove_with(&p, s), ProveOutcome::Proved, "prove solver={s:?}");
+        assert_eq!(symbolic_with(&p, s), SymbolicOutcome::Ok, "symbolic solver={s:?}");
+    }
+}
+
+#[test]
 fn symbolic_float16_inductive_proof_and_cti_decoding() {
     // 1. Unbounded inductive proof over symbolic f16 (proves monotonically bounded step).
     let safe_src = r#"
