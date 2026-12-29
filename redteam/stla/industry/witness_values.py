@@ -216,6 +216,8 @@ class Schema:
 
         if not assigned and name == "Atom" and re.search(r"^const \w+: Set<Atom>;", self.code, re.MULTILINE):
             return self.pooled_atoms(models[0], domain(declared[0]), domain)
+        if not assigned and re.fullmatch(r"(?:ModelVal[0-9]+|[A-Za-z_]\w*Atom)", name):
+            return self.combined_atoms(name, models[0], domain(declared[0]), domain)
         if not assigned:
             # Statuses == {Normal, ViewChange} is also a domain if each
             # identifier is separately configured as its own bare model value.
@@ -283,6 +285,54 @@ class Schema:
         members[encoded] = '"' + literal + '"'
         return members
 
+    def combined_atoms(self, name, model, declared, domain):
+        """Validate a generated domain shared by scalar and set constants."""
+        if not self.snake or "<-" in self.config:
+            raise Unsupported
+        sources = {}
+        for item in re.finditer(
+            rf"^[ \t]*(?:CONSTANTS?[ \t]+)?({IDENT})[ \t]*=[ \t]*(\{{[^{{}}\n]*\}}|{IDENT})[ \t]*$",
+            self.config, re.MULTILINE,
+        ):
+            raw = item[1]
+            symbol = self.snake(raw).upper()
+            if symbol in sources:
+                raise Unsupported
+            sources[symbol] = item
+        members = set()
+        constants = re.findall(
+            rf"^const ({IDENT}): ({name}|Set<{name}>);$", self.code, re.MULTILINE
+        )
+        for symbol, ty in constants:
+            item = sources.get(symbol)
+            if not item:
+                raise Unsupported
+            raw, value = item.groups()
+            if len(re.findall(rf"^const {symbol}:", self.code, re.MULTILINE)) != 1:
+                raise Unsupported
+            values = re.findall(rf"^    const {symbol} = ([^;\n]+);$", model, re.MULTILINE)
+            if len(values) != 1:
+                raise Unsupported
+            if ty == name:
+                self.require_identity(raw)
+                if values[0] != raw:
+                    raise Unsupported
+                atoms = {raw}
+            else:
+                self.require_constant(raw, item.start(1))
+                generated = re.fullmatch(r"\{([^{}]*)\}", values[0])
+                if not value.startswith("{") or not generated:
+                    raise Unsupported
+                atoms = domain(value[1:-1])
+                if atoms != domain(generated[1]):
+                    raise Unsupported
+            if atoms & members:
+                raise Unsupported
+            members.update(atoms)
+        if len(constants) < 2 or members != declared:
+            raise Unsupported
+        return declared
+
     def require_identity(self, atom):
         cfg = self.config
         if "<-" in cfg or atom in ("TRUE", "FALSE"):
@@ -290,11 +340,16 @@ class Schema:
         binding = re.search(
             rf"^[ \t]*(?:CONSTANTS?[ \t]+)?({atom})[ \t]*=[ \t]*{atom}[ \t]*$", cfg, re.MULTILINE
         )
-        if not binding or len(re.findall(rf"\b{atom}\s*=", cfg)) != 1:
+        if not binding:
+            raise Unsupported
+        self.require_constant(atom, binding.start(1))
+
+    def require_constant(self, atom, pos):
+        if len(re.findall(rf"\b{atom}\s*=", self.config)) != 1:
             raise Unsupported
         directives = re.findall(
             r"^[ \t]*(CONSTANTS?|INIT|NEXT|SPECIFICATION|INVARIANTS?|PROPERT(?:Y|IES)|"
-            r"(?:ACTION_)?CONSTRAINTS?|CHECK_DEADLOCK)\b", cfg[:binding.start(1)], re.MULTILINE
+            r"(?:ACTION_)?CONSTRAINTS?|CHECK_DEADLOCK)\b", self.config[:pos], re.MULTILINE
         )
         if not directives or directives[-1] not in ("CONSTANT", "CONSTANTS"):
             raise Unsupported

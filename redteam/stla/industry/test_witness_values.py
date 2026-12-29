@@ -131,6 +131,50 @@ class EnumWitnessTests(unittest.TestCase):
 
 
 class ModelValueTests(unittest.TestCase):
+    def test_pooled_bare_scalars_and_sets_need_exact_independent_bindings(self):
+        definitions = """type OpsAtom;
+const OWNER: OpsAtom;
+const NONE: OpsAtom;
+const OPS: Set<OpsAtom>;
+"""
+        model = """model probe {
+    type OpsAtom = {a, b, Owner, None};
+    const OWNER = Owner;
+    const NONE = None;
+    const OPS = {a, b};
+    invariants = [State::no_late_cas];
+}
+"""
+        code = definitions + SOURCE.split("model probe")[0].replace(
+            "phase: String", "phase: OpsAtom"
+        ) + model
+        cfg = CONFIG + "CONSTANTS\n    Owner = Owner\n    None = None\n    Ops = {b, a}\n"
+        frames = json.loads(failure())["trace"]
+        ref = TRACE
+        for frame, atom in zip(frames, ("a", "None", "Owner")):
+            ref = ref.replace('"' + frame["state"]["phase"] + '"', atom)
+            frame["state"]["phase"] = atom
+        check = failure(trace=frames)
+
+        def verdict(text=code, config=cfg, trace=ref):
+            return classify(12, trace, 12, check, code=text, config=config)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for change in (
+            dict(text=code.replace("OWNER = Owner", "OWNER = None")),
+            dict(text=code.replace("b, Owner", "b, c, Owner")),
+            dict(text=code.replace("OPS = {a, b}", "OPS = {a, None}")),
+            dict(config=cfg.replace("Owner = Owner", "Owner = None")),
+            dict(config=cfg.replace("None = None", '\\* None = None')),
+            dict(config=cfg.replace("Ops = {b, a}", "Ops = {b, b, a}")),
+            dict(config=cfg.replace("Ops = {b, a}", "Ops = {a, Owner}")),
+            dict(config=cfg.replace("Ops =", "INVARIANT P\n    Ops =")),
+            dict(config=cfg + "CONSTANT Ops = {a, b}\n"),
+            dict(config=cfg + "CONSTANT Owner <- None\n"),
+            dict(trace=ref.replace("phase = None", 'phase = "None"')),
+        ):
+            self.assertEqual(verdict(**change), "same-failure-class-review", change)
+
     def check(self, *, ref=None, values=None, domain="n1, n2", cfg="n2, n1", expected=False):
         code = "type Nodes;\n" + SOURCE.replace("ids: Set<Int>", "ids: Set<Nodes>")
         code = code.replace("model probe { ", "model probe {\n    type Nodes = {" + domain + "};\n    ")
