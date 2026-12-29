@@ -175,3 +175,22 @@ fn malformed_bitvec_invariant_body_is_still_rejected() {
     ));
     assert!(lower::lower(&malformed, &[], &[], 8, 3, true).is_err());
 }
+
+#[test]
+fn packet_sequence_needs_only_bitvector_helpers() {
+    let src = include_str!("../../../specs/packet_sequence.spock");
+    let p = spock_types::load("packet_sequence.spock", src, Some("wrapped")).unwrap();
+    let spock_engine::Seed::Ready { consts, init_states, .. } =
+        spock_engine::seed(&p, &Options::default())
+    else {
+        panic!("expected an initial state")
+    };
+    let packed = lower::lower(&p, &consts, &init_states, 8, 3, true).unwrap();
+    for source in
+        [spock_gpu::cuda::emit_cuda(&packed).unwrap(), spock_gpu::msl::emit_msl(&packed).unwrap()]
+    {
+        assert!(source.contains("spock_bv_mask"));
+        assert!(!source.contains("spock_f_load"));
+        assert!(!source.contains("spock_rat_new"));
+    }
+}

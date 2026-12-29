@@ -529,8 +529,12 @@ QFN uint hash_state(QTHR const uint* s) {
 "#;
     s.push_str(&common_helpers.replace("QFN", q_fn).replace("QTHR ", q_thread));
 
-    if program_uses_float_or_rational(prog) {
+    let helpers = NumericHelpers::needed(prog);
+    if helpers.float_or_rational {
         emit_numeric_helpers(&mut s, target, q_fn, q_thread);
+    }
+    if helpers.bitvec {
+        emit_bitvec_helpers(&mut s, q_fn, q_thread);
     }
 
     match target {
@@ -3826,74 +3830,124 @@ fn emit_write_scalar(
     }
 }
 
-fn pexpr_uses_numeric(e: &PExpr) -> bool {
-    match e {
-        PExpr::BitVecOp { .. } | PExpr::FloatOp { .. } | PExpr::RationalOp { .. } => true,
-        PExpr::Bool(_)
-        | PExpr::Int(_)
-        | PExpr::Bits(_)
-        | PExpr::Var(_)
-        | PExpr::Read { .. }
-        | PExpr::MapLen { .. } => false,
-        PExpr::ReadIndexed { index, .. }
-        | PExpr::HasKey { index, .. }
-        | PExpr::BitSingleton { idx: index, .. }
-        | PExpr::Not(index)
-        | PExpr::Neg(index)
-        | PExpr::ToNat(index)
-        | PExpr::BitLen(index)
-        | PExpr::BitExtremum { set: index, .. }
-        | PExpr::CheckSeqCap { len: index, .. }
-        | PExpr::ExtractBits { val: index, .. } => pexpr_uses_numeric(index),
-        PExpr::Bin { lhs, rhs, .. }
-        | PExpr::BitIn { idx: lhs, set: rhs, .. }
-        | PExpr::BitRange { lo: lhs, hi: rhs, .. }
-        | PExpr::Let { val: lhs, body: rhs, .. } => {
-            pexpr_uses_numeric(lhs) || pexpr_uses_numeric(rhs)
+// Bit-vector programs do not need floating-point or rational helpers. In
+// particular, the header-free CUDA compiler cannot resolve SDK float intrinsics.
+#[derive(Default)]
+struct NumericHelpers {
+    bitvec: bool,
+    float_or_rational: bool,
+}
+
+impl NumericHelpers {
+    fn needed(prog: &PackedProgram) -> Self {
+        let mut needs = Self::default();
+        for (_, expr) in prog.invariants.iter().chain(&prog.step_properties) {
+            needs.expr(expr);
         }
-        PExpr::If { cond, then, otherwise } => {
-            pexpr_uses_numeric(cond) || pexpr_uses_numeric(then) || pexpr_uses_numeric(otherwise)
+        for expr in prog.constraints.iter().chain(&prog.step_constraints).chain(&prog.terminal) {
+            needs.expr(expr);
         }
-        PExpr::QuantRange { lo, hi, body, .. } => {
-            pexpr_uses_numeric(lo) || pexpr_uses_numeric(hi) || pexpr_uses_numeric(body)
+        if let Some(live) = &prog.liveness {
+            for expr in live.state_preds.iter().chain(&live.step_preds) {
+                needs.expr(expr);
+            }
         }
-        PExpr::QuantBits { words, body, .. } => {
-            words.iter().any(pexpr_uses_numeric) || pexpr_uses_numeric(body)
+        for action in &prog.actions {
+            for pre in &action.pre {
+                let (PreStep::Guard(expr) | PreStep::Let { val: expr, .. }) = pre;
+                needs.expr(expr);
+            }
+            needs.writes(&action.writes);
         }
-        PExpr::PackBits { parts } => parts.iter().any(|(_, _, p)| pexpr_uses_numeric(p)),
+        needs
     }
-}
 
-fn writes_use_numeric(writes: &[FieldWrite]) -> bool {
-    writes.iter().any(|w| match w {
-        FieldWrite::Scalar { value, .. } => pexpr_uses_numeric(value),
-        FieldWrite::Indexed { index, value, .. } => {
-            pexpr_uses_numeric(index) || pexpr_uses_numeric(value)
+    fn writes(&mut self, writes: &[FieldWrite]) {
+        for write in writes {
+            match write {
+                FieldWrite::Scalar { value, .. } | FieldWrite::Let { val: value, .. } => {
+                    self.expr(value)
+                }
+                FieldWrite::Indexed { index, value, .. } => {
+                    self.expr(index);
+                    self.expr(value);
+                }
+                FieldWrite::RemoveKey { index, .. } => self.expr(index),
+                FieldWrite::ZeroBits { .. } => {}
+                FieldWrite::Cond { cond, then, otherwise } => {
+                    self.expr(cond);
+                    self.writes(then);
+                    self.writes(otherwise);
+                }
+            }
         }
-        FieldWrite::RemoveKey { index, .. } => pexpr_uses_numeric(index),
-        FieldWrite::ZeroBits { .. } => false,
-        FieldWrite::Cond { cond, then, otherwise } => {
-            pexpr_uses_numeric(cond) || writes_use_numeric(then) || writes_use_numeric(otherwise)
-        }
-        FieldWrite::Let { val, .. } => pexpr_uses_numeric(val),
-    })
-}
+    }
 
-fn program_uses_float_or_rational(prog: &PackedProgram) -> bool {
-    prog.invariants.iter().any(|(_, e)| pexpr_uses_numeric(e))
-        || prog.step_properties.iter().any(|(_, e)| pexpr_uses_numeric(e))
-        || prog.constraints.iter().any(pexpr_uses_numeric)
-        || prog.step_constraints.iter().any(pexpr_uses_numeric)
-        || prog.terminal.as_ref().is_some_and(pexpr_uses_numeric)
-        || prog.liveness.as_ref().is_some_and(|l| {
-            l.state_preds.iter().any(pexpr_uses_numeric)
-                || l.step_preds.iter().any(pexpr_uses_numeric)
-        })
-        || prog.actions.iter().any(|a| {
-            a.pre.iter().any(|p| match p {
-                PreStep::Guard(e) | PreStep::Let { val: e, .. } => pexpr_uses_numeric(e),
-            }) || writes_use_numeric(&a.writes)
-        })
+    fn expr(&mut self, e: &PExpr) {
+        if self.bitvec && self.float_or_rational {
+            return;
+        }
+        match e {
+            PExpr::BitVecOp { a, b, .. }
+            | PExpr::FloatOp { a, b, .. }
+            | PExpr::RationalOp { a, b, .. } => {
+                if matches!(e, PExpr::BitVecOp { .. }) {
+                    self.bitvec = true;
+                } else {
+                    self.float_or_rational = true;
+                }
+                // A numeric operation can take the result of a different family.
+                self.expr(a);
+                if let Some(rhs) = b {
+                    self.expr(rhs);
+                }
+            }
+            PExpr::Bool(_)
+            | PExpr::Int(_)
+            | PExpr::Bits(_)
+            | PExpr::Var(_)
+            | PExpr::Read { .. }
+            | PExpr::MapLen { .. } => {}
+            PExpr::ReadIndexed { index, .. }
+            | PExpr::HasKey { index, .. }
+            | PExpr::BitSingleton { idx: index, .. }
+            | PExpr::Not(index)
+            | PExpr::Neg(index)
+            | PExpr::ToNat(index)
+            | PExpr::BitLen(index)
+            | PExpr::BitExtremum { set: index, .. }
+            | PExpr::CheckSeqCap { len: index, .. }
+            | PExpr::ExtractBits { val: index, .. } => self.expr(index),
+            PExpr::Bin { lhs, rhs, .. }
+            | PExpr::BitIn { idx: lhs, set: rhs, .. }
+            | PExpr::BitRange { lo: lhs, hi: rhs, .. }
+            | PExpr::Let { val: lhs, body: rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            PExpr::If { cond, then, otherwise } => {
+                self.expr(cond);
+                self.expr(then);
+                self.expr(otherwise);
+            }
+            PExpr::QuantRange { lo, hi, body, .. } => {
+                self.expr(lo);
+                self.expr(hi);
+                self.expr(body);
+            }
+            PExpr::QuantBits { words, body, .. } => {
+                for word in words {
+                    self.expr(word);
+                }
+                self.expr(body);
+            }
+            PExpr::PackBits { parts } => {
+                for (_, _, part) in parts {
+                    self.expr(part);
+                }
+            }
+        }
+    }
 }
 
 fn emit_numeric_helpers(s: &mut Source, target: CodegenTarget, q_fn: &str, q_thread: &str) {
@@ -4105,6 +4159,9 @@ QFN Val spock_rat_round(Val a) {{
 "#
     );
     s.push_str(&helpers.replace("QFN", q_fn).replace("QTHR ", q_thread));
+}
+
+fn emit_bitvec_helpers(s: &mut Source, q_fn: &str, q_thread: &str) {
     let bv_helpers = r#"
 // Fixed-width BitVec helpers (u8/u16/u32/u64, i8/i16/i32/i64; mechanized in TypedTLA.bvGpu_*).
 QFN uint64_t spock_bv_mask(uint bits) {
