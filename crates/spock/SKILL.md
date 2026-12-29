@@ -17,14 +17,16 @@ with TLC on the translated corpus; historical runs do not validate a newer build
 ## Install
 
 ```console
+$ npm install -g spock-cli
 $ cargo install --locked spock-cli
 ```
 
+Install from npm first (prebuilt binaries for macOS, Linux and Windows):
+`npm install -g spock-cli`, or `bun add -D spock-cli` and then `bun run spock`.
+`cargo install --locked spock-cli` builds from source when you prefer Cargo.
+
 This skill targets Spock 0.21.0. Keep the CLI and specs at that release; do not mix the
 `Nat`, `exists` or rooted-import examples below with a 0.13.0 binary.
-
-Or from npm / Bun (prebuilt binaries for macOS, Linux and Windows): `bun add -D spock-cli`
-and then `bun run spock`.
 
 The command is `spock`. Bare `spock` runs `spock check` recursively under `./spec`.
 In 0.14.0, `spock check` and `spock prove` share recursive file/directory

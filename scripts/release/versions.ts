@@ -249,7 +249,7 @@ interface DocField { path: string; pattern: RegExp; count?: number; minor?: bool
 export const DOC_FIELDS: DocField[] = [
   { path: "README.md", pattern: /(Install \*\*)(\d+\.\d+\.0)(\*\* and keep its examples at the same tag:)/g },
   { path: "README.md", pattern: /(cargo install --locked spock-cli --version )(\d+\.\d+\.0)()/g },
-  { path: "README.md", pattern: /(# npm alternative: npm install -D spock-cli@)(\d+\.\d+\.0)()/g },
+  { path: "README.md", pattern: /(npm install -D spock-cli@)(\d+\.\d+\.0)()/g },
   { path: "README.md", pattern: /(git clone --branch v)(\d+\.\d+\.0)( https:\/\/github\.com\/leostera\/spock)/g, count: 2 },
   { path: "examples/README.md", pattern: /(Use the \*\*)(\d+\.\d+\.0)( CLI and )/g },
   { path: "examples/README.md", pattern: /( CLI and `v)(\d+\.\d+\.0)(` examples together\*\*)/g },

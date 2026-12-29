@@ -152,8 +152,9 @@ See [RFD0024](docs/rfds/RFD0024-project-configuration.md).
 Install **0.21.0** and keep its examples at the same tag:
 
 ```sh
-cargo install --locked spock-cli --version 0.21.0
-# npm alternative: npm install -D spock-cli@0.21.0
+npm install -D spock-cli@0.21.0
+# or globally: npm install -g spock-cli@0.21.0
+# cargo (build from source): cargo install --locked spock-cli --version 0.21.0
 git clone --branch v0.21.0 https://github.com/leostera/spock && cd spock
 spock examples/
 ```

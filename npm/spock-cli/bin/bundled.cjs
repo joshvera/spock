@@ -17,7 +17,7 @@ module.exports = function bundledBinary() {
   if (!rel) {
     throw new Error(
       `spock-cli: no prebuilt binary for ${process.platform}/${process.arch}.\n` +
-        "Install from source with: cargo install spock-cli"
+        "Install with npm (npm install -g spock-cli), or from source with: cargo install spock-cli"
     );
   }
 
@@ -25,7 +25,7 @@ module.exports = function bundledBinary() {
   if (!existsSync(bin)) {
     throw new Error(
       `spock-cli: bundled binary missing at ${bin}.\n` +
-        "Reinstall spock-cli or install from source with: cargo install spock-cli"
+        "Reinstall with npm (npm install -g spock-cli), or build from source with: cargo install spock-cli"
     );
   }
   return bin;

@@ -64,13 +64,13 @@ curl -fsSL https://spock.leostera.dev/install.sh | SPOCK_CUDA=1 sh
 Look for \`checked on CUDA GPU\`. Spock reports when it falls back to the CPU.
 For a release without GNU archives, install with Cargo on a glibc host.
 
-If spock came from Cargo or npm, upgrade it the same way, so an old copy doesn't stay first on
+If spock came from npm or Cargo, upgrade it the same way, so an old copy doesn't stay first on
 the PATH (npm's package bundles all five platform binaries, with no postinstall):
 
 \`\`\`sh
-cargo install --locked --force spock-cli
-# or: npm install -g spock-cli@latest
+npm install -g spock-cli@latest
 # or, without installing: npx spock-cli@latest check spec.spock
+# or from Cargo (builds from source): cargo install --locked --force spock-cli
 \`\`\`
 
 Then run \`spock --version\` again and check it prints the latest version; if not, \`command -v
