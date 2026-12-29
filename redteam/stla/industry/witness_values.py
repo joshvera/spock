@@ -350,18 +350,27 @@ class Schema:
                 continue
             raw, value = item.groups()
             if ty == name:
-                # A scalar alias (e.g. InitLeader = s1) is unambiguous
-                # only if the target is independently pinned as a model value.
+                # A scalar alias must have exactly the same model value
+                # on both sides, with no other possible interpretation.
                 if not re.fullmatch(IDENT, value) or values[0] != value:
                     raise Unsupported
                 self.require_constant(raw, item.start(1))
-                self.require_identity(value)
+                # The cfg may introduce a fresh literal solely on the RHS.
+                # It cannot be another constant or a member shared by sets.
+                if raw == value or re.search(rf"\b{value}\s*=", self.config):
+                    self.require_identity(value)
+                elif (not _module_body(self.source)
+                      or re.search(rf"\b{value}\b", _module_body(self.source))
+                      or len(re.findall(rf"\b{value}\b", self.config)) != 1):
+                    raise Unsupported
                 atoms = {value}
             else:
                 self.require_constant(raw, item.start(1))
                 generated = re.fullmatch(r"\{([^{}]*)\}", values[0])
                 if not value.startswith("{") or not generated:
                     raise Unsupported
+                if not value[1:-1].strip() and not generated[1].strip():
+                    continue
                 atoms = domain(value[1:-1])
                 if atoms != domain(generated[1]):
                     raise Unsupported
@@ -448,6 +457,43 @@ class Schema:
             raise Unsupported
         payload = ("record", record, self.fields(record))
         return ("wrapped", payload, frozenset({"V" + record}))
+
+    def queue_sum(self, name, arms):
+        # Several messages can share a layout, and separate queues can use
+        # the same tag. Identify variants by both tag and complete field set.
+        body = _module_body(self.source)
+        if not body:
+            raise Unsupported
+        token = rf'(?:{IDENT}|\d+|{IDENT}\({IDENT}\))'
+        pair = rf'\s*,\s*({IDENT})\s*\|->\s*{token}'
+        literal = re.compile(r'\[\s*t\s*\|->\s*"(\w+)"((?:' + pair + r')*)\s*\]')
+        shapes = set()
+        for match in literal.finditer(body):
+            keys = unique(["t", *re.findall(pair, match[2])])
+            shapes.add((match[1], keys))
+        variants, fields, allowed = {}, {}, set()
+        for arm in arms.splitlines():
+            decl = re.fullmatch(r"    \| V(Rec[0-9]+) \{ val: \1 \}", arm)
+            if not decl or "V" + decl[1] in variants:
+                raise Unsupported
+            record = decl[1]
+            payload = self.fields(record)
+            keys = frozenset(payload)
+            if payload.get("t") != ("String",) or any(key != self.snake(key) for key in keys):
+                raise Unsupported
+            for key, ty in payload.items():
+                if fields.setdefault(key, ty) != ty:
+                    raise Unsupported
+            labels = set(re.findall(rf'\b{record}\s*\{{\s*t:\s*"(\w+)"', self.code))
+            if not labels or any((label, keys) not in shapes for label in labels):
+                raise Unsupported
+            if any(k == keys for _, k in allowed):
+                raise Unsupported
+            allowed.update((tag, keys) for tag in labels)
+            variants["V" + record] = (labels, ("record", record, payload))
+        if len(variants) < 2:
+            raise Unsupported
+        return ("queue", variants, ("record", name, fields), allowed)
 
     def message_sum(self, name, arms):
         # Anonymous structs have no matching named domain in the module.
@@ -600,6 +646,12 @@ class Schema:
             self.active.remove(name)
             return result
         record = re.search(r"\| V(Rec[0-9]+) ", definitions[0])
+        if (record and re.fullmatch(r"(?:UnionVal|DataMsgVal)[0-9]*", name)
+                and re.search(r'\b' + record[1] + r'\s*\{\s*t:\s*"', self.code)
+                and not message_shapes(self.source)):
+            result = self.queue_sum(name, definitions[0])
+            self.active.remove(name)
+            return result
         if (record and re.fullmatch(r"DataMsgVal[0-9]*", name)
                 and named_literal(self.source, record[1]) is None):
             result = self.message_sum(name, definitions[0])
@@ -740,7 +792,7 @@ def from_json(value, ty):
             raise Unsupported
         tag, record = ty[1][ctor]
         return from_json(payload, record) | {("kind", '"' + tag + '"')}
-    if kind in ("wrapped", "messages", "mixed", "atom_or_zero"):
+    if kind in ("wrapped", "messages", "mixed", "atom_or_zero", "queue"):
         if not isinstance(value, dict) or len(value) != 1:
             raise Unsupported
         name, payload = next(iter(value.items()))
@@ -756,6 +808,14 @@ def from_json(value, ty):
             if name == "VInt" and type(payload["val"]) is int and payload["val"] == 0:
                 return "0"
             raise Unsupported
+        if kind == "queue":
+            if name not in ty[1]:
+                raise Unsupported
+            labels, record = ty[1][name]
+            result = from_json(payload["val"], record)
+            if payload["val"]["t"] not in labels:
+                raise Unsupported
+            return result
         if kind == "messages":
             if name not in ty[1]:
                 raise Unsupported
@@ -818,6 +878,13 @@ class PrintedValue(Reader):
         if kind == "tagged":
             self.names.setdefault(ty[2][1], {k: "type" if k == "kind" else k for k in ty[2][2]})
             return self.parse(ty[2])
+        if kind == "queue":
+            self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
+            record = self.parse(ty[2])
+            fields = dict(record)
+            if "t" not in fields or (fields["t"][1:-1], frozenset(fields)) not in ty[3]:
+                raise Unsupported
+            return record
         if kind == "messages":
             self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
             record = self.parse(ty[2])

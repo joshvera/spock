@@ -746,3 +746,64 @@ fn messages() -> Set<DataMsgVal> {
                          ("| VRec11", "| VOther"), ("ok: Bool", "ok: Int"),
                          ("Rec10 { t:", "Rec11 { t:"), ("VRec10 { val: _v", "VRec11 { val: _v")):
             self.check(code=self.code.replace(old, new))
+
+
+class QueueWitnessTests(unittest.TestCase):
+    module = """---- MODULE Queues ----
+CONSTANTS Sender, Readers, Pending
+Tick == [t |-> "tick"]
+Resume == [t |-> "resume"]
+Start(i) == [t |-> "start", id |-> i]
+====
+"""
+    code = """type Atom;
+const SENDER: Atom;
+const READERS: Set<Atom>;
+const PENDING: Set<Atom>;
+
+type UnionVal2 =
+    | VRec1 { val: Rec1 }
+    | VRec2 { val: Rec2 }
+
+struct Rec1 { t: String, }
+struct Rec2 { t: String, id: Atom, }
+fn tick() -> Rec1 { Rec1 { t: "tick" } }
+fn resume() -> Rec1 { Rec1 { t: "resume" } }
+fn start(id: Atom) -> Rec2 { Rec2 { t: "start", id } }
+""" + SOURCE.replace("history: Seq<Int>", "history: Set<UnionVal2>").replace(
+        "probe { ", "probe {\n    type Atom = {p1, r1};\n    const SENDER = p1;\n"
+        "    const READERS = {r1};\n    const PENDING = {};\n    "
+    ).replace("; }", ";\n}")
+    config = CONFIG + "CONSTANTS\nSender = p1\nReaders = {r1}\nPending = {}\n"
+
+    def test_union_uses_tags_and_full_record_layouts(self):
+        trace = json.loads(failure())["trace"]
+        entries = [
+            [],
+            [{"VRec1": {"val": {"t": "tick"}}}],
+            [{"VRec2": {"val": {"t": "start", "id": "p1"}}}],
+        ]
+        for frame, entry in zip(trace, entries):
+            frame["state"]["history"] = entry
+        ref = TRACE.replace('<<>>', '{}').replace('<<1, 2>>', '{[t |-> "tick"]}')
+        ref = ref.replace('<<1, 2, 2>>', '{[t |-> "start", id |-> p1]}')
+
+        def verdict(reference=ref, code=self.code, config=self.config, source=self.module):
+            return classify(12, reference, 12, failure(trace=trace), code=code, config=config,
+                            source=source)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for change in (
+            dict(reference=ref.replace('"tick"', '"resume"')),
+            dict(reference=ref.replace("id |-> p1", "id |-> r1")),
+            dict(code=self.code.replace("SENDER = p1", "SENDER = r1")),
+            dict(config=self.config.replace("Pending = {}", "Pending = {r1}")),
+            dict(config=self.config + "p1 = p2\n"),
+            dict(source=self.module.replace("Pending", "Pending, p1")),
+            dict(source=self.module.replace("id |->", "name |->")),
+            dict(source=self.module.replace('"resume"', '"other"')),
+            dict(code=self.code.replace("VRec1", "VRec2")),
+        ):
+            self.assertEqual(verdict(**change), "same-failure-class-review", change)
+        entries[2][0]["VRec2"]["val"]["t"] = "tick"
+        self.assertEqual(verdict(ref.replace('"start"', '"tick"')), "same-failure-class-review")
