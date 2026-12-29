@@ -3135,7 +3135,9 @@ fn infer_expr(
                 }
                 PrefixOp::Domain => {
                     let r_res = solver.resolve(&rt);
-                    if let Ty::Tuple(ref ts) = r_res
+                    if matches!(r_res, Ty::Struct(_)) {
+                        Ty::Set(Box::new(Ty::Str))
+                    } else if let Ty::Tuple(ref ts) = r_res
                         && ts.len() >= 3
                         && ts.iter().all(|x| x == &ts[0])
                     {

@@ -6076,6 +6076,18 @@ impl<'a> Emitter<'a> {
                     match self.guess_expr_ty(rhs, scope) {
                         Some(Ty::Seq(_)) => format!("1..={}.len()", wrap_recv(&s, rhs)),
                         Some(Ty::Tuple(ts)) => format!("1..={}", ts.len()),
+                        Some(Ty::Struct(sn)) if let Some(rec) = self.env.structs.get(&sn) => {
+                            // DOMAIN returns TLA+ keys with their original case.
+                            // Bind the record first to preserve evaluation errors.
+                            let keys = rec
+                                .fields
+                                .iter()
+                                .map(|(name, _)| format!("{name:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let local = fresh_local_name("_domain_record", scope);
+                            format!("({{ let {local} = {s}; {{{keys}}} }})")
+                        }
                         _ => format!("{}.keys()", wrap_recv(&s, rhs)),
                     }
                 }
@@ -11276,6 +11288,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Prefix(PrefixOp::Domain, inner) => match self.guess_expr_ty(inner, scope) {
                 Some(Ty::Map(k, _)) => Some(Ty::Set(k)),
                 Some(Ty::Seq(_)) | Some(Ty::Tuple(_)) => Some(Ty::Set(Box::new(Ty::Int))),
+                Some(Ty::Struct(_)) => Some(Ty::Set(Box::new(Ty::Str))),
                 _ => None,
             },
             ExprKind::Prefix(PrefixOp::Powerset, inner) => {
