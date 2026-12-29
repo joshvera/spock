@@ -7358,7 +7358,31 @@ fn check_var_set_rhs_structs(
                 r, vname, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b,
             );
         }
-        ExprKind::Quant { body, .. } | ExprKind::Let { body, .. } => {
+        ExprKind::Let { defs: local, body } => {
+            // Inspect the producers behind LET names assigned directly to a set.
+            // Inferring the union first would erase one of the record layouts.
+            let items = match &body.kind {
+                ExprKind::ConjList(xs) => xs.as_slice(),
+                _ => std::slice::from_ref(body.as_ref()),
+            };
+            for item in items {
+                if let ExprKind::Infix(InfixOp::Eq, l, r) = &item.kind
+                    && let ExprKind::Postfix(PostfixOp::Prime, v) = &l.kind
+                    && matches!(&v.kind, ExprKind::Ident(n) if n == vname)
+                    && let ExprKind::Ident(rhs) = &r.kind
+                    && let Some(d) = local.iter().find(|d| d.name == *rhs && d.params.is_empty())
+                    && matches!(&d.body.kind, ExprKind::Infix(InfixOp::Cup, _, _))
+                {
+                    check_rhs_ty(
+                        &d.body, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b,
+                    );
+                }
+            }
+            check_var_set_rhs_structs(
+                body, vname, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b,
+            );
+        }
+        ExprKind::Quant { body, .. } => {
             check_var_set_rhs_structs(
                 body, vname, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b,
             );

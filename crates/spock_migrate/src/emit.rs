@@ -11680,7 +11680,26 @@ impl<'a> Emitter<'a> {
                 }
                 None
             }
-            ExprKind::FuncLit { body, .. } => {
+            ExprKind::FuncSet { domain, codomain } => {
+                match (self.guess_expr_ty(domain, scope), self.guess_expr_ty(codomain, scope)) {
+                    (Some(Ty::Set(k)), Some(Ty::Set(v))) if matches!(v.as_ref(), Ty::Sum(_)) => {
+                        Some(Ty::Set(Box::new(Ty::Map(k, v))))
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::FuncLit { body, bounds } => {
+                // A map over a heterogeneous set has sum keys. Carry that
+                // through DOMAIN and into projections in the map body.
+                if let [bound] = bounds.as_slice()
+                    && let [BoundPat::Ident(name)] = bound.pats.as_slice()
+                    && let Some(Ty::Set(k)) = self.guess_expr_ty(&bound.domain, scope)
+                    && matches!(k.as_ref(), Ty::Sum(_))
+                {
+                    let mut inner = scope.clone();
+                    inner.local_tys.insert(name.clone(), (*k).clone());
+                    return self.guess_expr_ty(body, &inner).map(|v| Ty::Map(k, Box::new(v)));
+                }
                 self.guess_expr_ty(body, scope).map(|v| Ty::Map(Box::new(Ty::Int), Box::new(v)))
             }
             ExprKind::If { then_br, else_br, .. } => {
