@@ -110,8 +110,10 @@ struct Found {
     event: Option<(u64, Problem)>,
     /// When finding initial states: each unit of `init` run, with the states it found.
     units: Vec<(u64, u64)>,
-    /// The steps explored, if recorded: from a frontier state to a state found.
-    steps: Vec<(StateId, StateId)>,
+    /// Each claimed parent owns a contiguous run of non-stuttering targets.
+    steps: Vec<StateId>,
+    /// Frontier index and exclusive end in `steps` for each nonempty run.
+    row_ends: Vec<(usize, usize)>,
     /// Under a symmetry, states whose key was found before in this level, at a higher
     /// position: the key's id, the position, and the state.
     kept: Vec<(StateId, u64, Vec<Word>)>,
@@ -1393,7 +1395,7 @@ fn seed_here<R: Send>(
             walk: Vm::new(&compiled.code, vars),
             crew: crew(s, &shared),
             frontiers: Vec::new(),
-            steps: Vec::new(),
+            steps: Recorded::default(),
             distinct: 0,
             generated: 0,
             distinct_by_depth: Vec::new(),
@@ -1690,7 +1692,7 @@ fn run(
             walk: Vm::new(&compiled.code, vars),
             crew: crew(s, &shared),
             frontiers: Vec::new(),
-            steps: Vec::new(),
+            steps: Recorded::default(),
             distinct: 0,
             generated: 0,
             distinct_by_depth: Vec::new(),
@@ -1790,6 +1792,65 @@ fn assumptions<'s>(program: &Program, compiled: &Compiled, heap: &mut Heap<'s>) 
     None
 }
 
+/// Targets can stay in worker order. Their rows follow the frontiers in BFS
+/// order, which is also the numbering the temporal checks use.
+#[derive(Default)]
+struct Recorded {
+    targets: Vec<StateId>,
+    rows: Vec<std::ops::Range<u32>>,
+}
+
+impl Recorded {
+    fn append(&mut self, parents: usize, found: &[Found]) {
+        let first = self.rows.len();
+        self.rows.resize(first + parents, 0..0);
+        for worker in found {
+            let base = self.targets.len();
+            self.targets.extend_from_slice(&worker.steps);
+            // Defer the size error to graph construction, after safety checks.
+            if self.targets.len() >= u32::MAX as usize {
+                return;
+            }
+            let mut start = base as u32;
+            for &(parent, end) in &worker.row_ends {
+                let end = (base + end) as u32;
+                self.rows[first + parent] = start..end;
+                start = end;
+            }
+        }
+    }
+}
+
+#[test]
+fn recorded_rows_keep_bfs_order_across_workers_and_levels() {
+    let seen = SeenSet::new(1, 4, 1);
+    let mut writer = seen.writer(0);
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| match writer.insert(&[i], hash::words(&[i]), 0) {
+        Inserted::New(id) => id,
+        Inserted::Seen(_) => unreachable!(),
+    });
+    let mut graph = Recorded::default();
+    graph.append(
+        1,
+        &[Found { steps: vec![c, b, c, d], row_ends: vec![(0, 4)], ..Found::default() }],
+    );
+    // One worker reports the last parent first. The other reports the
+    // first, and the middle parent has no non-stuttering successors.
+    graph.append(
+        3,
+        &[
+            Found { steps: vec![b, a], row_ends: vec![(2, 2)], ..Found::default() },
+            Found { steps: vec![d], row_ends: vec![(0, 1)], ..Found::default() },
+        ],
+    );
+    let graph =
+        live::Graph::from_rows(&graph.rows, &graph.targets, |id| Some(id.index() as u32)).unwrap();
+    assert_eq!(graph.successors(0), &[1, 2, 3]);
+    assert_eq!(graph.successors(1), &[3]);
+    assert!(graph.successors(2).is_empty());
+    assert_eq!(graph.successors(3), &[0, 1]);
+}
+
 struct Search<'a, 'm> {
     shared: &'a Shared<'m>,
     /// For finding the action that took each step of a trace, by running `next` again.
@@ -1801,7 +1862,7 @@ struct Search<'a, 'm> {
     /// Every level's states, in TLC's order.
     frontiers: Vec<Arc<[StateId]>>,
     /// The in-model steps, when recorded for the temporal checks.
-    steps: Vec<(StateId, StateId)>,
+    steps: Recorded,
     distinct: usize,
     generated: u64,
     distinct_by_depth: Vec<u64>,
@@ -2105,8 +2166,8 @@ impl Search<'_, '_> {
             if let Some((outcome, deeper)) = self.problem(&level, &found) {
                 return (outcome, depth + u32::from(deeper));
             }
-            for f in &found {
-                self.steps.extend_from_slice(&f.steps);
+            if shared.record {
+                self.steps.append(level.frontier.len(), &found);
             }
             let next_frontier = self.ordered_frontier(&mut found);
             let level_gen: u64 = found.iter().map(|f| f.generated).sum();
@@ -2397,7 +2458,7 @@ impl Search<'_, '_> {
     }
 
     fn graph(&mut self, ids: &[StateId]) -> Result<live::Graph, Error> {
-        if ids.len() >= u32::MAX as usize || self.steps.len() >= u32::MAX as usize {
+        if ids.len() >= u32::MAX as usize || self.steps.targets.len() >= u32::MAX as usize {
             return Err(Error::new("too many states or steps for the temporal graph"));
         }
         let graph = {
@@ -2418,14 +2479,10 @@ impl Search<'_, '_> {
                 number.get(id.worker())?.get(id.index()).copied().filter(|&n| n != u32::MAX)
             };
             let steps = std::mem::take(&mut self.steps);
-            let steps = steps
-                .into_iter()
-                .map(|(s, t)| Some((of(s)?, of(t)?)))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    Error::new("a temporal graph step is outside the reachable states")
-                })?;
-            live::Graph::new(ids.len(), &steps)
+            debug_assert_eq!(steps.rows.len(), ids.len());
+            live::Graph::from_rows(&steps.rows, &steps.targets, of).ok_or_else(|| {
+                Error::new("a temporal graph step is outside the reachable states")
+            })?
         };
         Ok(graph)
     }
@@ -3610,7 +3667,7 @@ impl<'s> Look<'_, '_, '_, 's> {
                 Inserted::New(id) => {
                     found.new.push(id);
                     if shared.record {
-                        found.steps.push((level.frontier[p], id));
+                        found.steps.push(id);
                     }
                     let checked = violated(checks, heap, compiled, succ, Some(cur), get_changed());
                     if !matches!(checked, Ok(None)) {
@@ -3639,7 +3696,7 @@ impl<'s> Look<'_, '_, '_, 's> {
                     // The graph supplies an implicit stutter at every state.
                     // Don't buffer explicit copies of that same edge.
                     if shared.record && id != level.frontier[p] {
-                        found.steps.push((level.frontier[p], id));
+                        found.steps.push(id);
                     }
                 }
             }
@@ -3734,6 +3791,7 @@ fn expand_level<'s>(
             // SAFETY: frontier ids came from this set.
             let cur = unsafe { shared.read_state(level.frontier[p], &mut cur_buf) };
             let _ = vars;
+            let first_step = found.steps.len();
             let mut look = Look {
                 shared,
                 level,
@@ -3883,6 +3941,9 @@ fn expand_level<'s>(
             // The successors found, some maybe after a stop: a report counts those of the
             // state it stops at by the stop's position, and only sums the states' before.
             level.counts[p].store(k, Ordering::Relaxed);
+            if shared.record && found.steps.len() != first_step {
+                found.row_ends.push((p, found.steps.len()));
+            }
             found.generated += k;
             let event = stop.and_then(|stop| stop.event);
             if let Some((at, problem)) = event {

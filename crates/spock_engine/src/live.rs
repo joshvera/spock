@@ -64,48 +64,54 @@ pub(crate) struct Graph {
 pub(crate) const STUTTER: u32 = u32::MAX;
 
 impl Graph {
-    /// The graph of `states` states, numbered `0..states`, and `steps` between them, given
-    /// as pairs in any order, with repeats and stutters.
-    ///
-    /// The steps are bucketed by their source, a counting sort, and then each state's few
-    /// successors are sorted, so it takes time linear in the steps rather than a sort of
-    /// them all.
-    pub fn new(states: usize, steps: &[(u32, u32)]) -> Graph {
-        let mut start = vec![0u32; states + 1];
-        for &(s, t) in steps {
-            if s != t {
-                start[s as usize + 1] += 1;
+    /// Each parent was expanded once. Only its targets need renumbering.
+    /// Sort and deduplicate each row in place, preserving the same step
+    /// numbers regardless of worker order. Stutters are implicit.
+    pub fn from_rows<T: Copy>(
+        rows: &[Range<u32>],
+        targets: &[T],
+        number: impl Fn(T) -> Option<u32>,
+    ) -> Option<Self> {
+        let mut start = Vec::with_capacity(rows.len() + 1);
+        let mut succ = Vec::with_capacity(targets.len());
+        start.push(0);
+        for (s, row) in rows.iter().enumerate() {
+            let first = succ.len();
+            for &target in &targets[row.start as usize..row.end as usize] {
+                let t = number(target)?;
+                if t != s as u32 {
+                    succ.push(t);
+                }
             }
-        }
-        for s in 0..states {
-            start[s + 1] += start[s];
-        }
-        let mut fill = start.clone();
-        let mut succ = vec![0u32; start[states] as usize];
-        for &(s, t) in steps {
-            if s != t {
-                succ[fill[s as usize] as usize] = t;
-                fill[s as usize] += 1;
-            }
-        }
-        // Sorts and dedups each state's successors, packing them down: `at` never passes `k`,
-        // and `start[s + 1]` is read before it is rewritten.
-        let mut at = 0;
-        for s in 0..states {
-            let (lo, hi) = (start[s] as usize, start[s + 1] as usize);
-            succ[lo..hi].sort_unstable();
-            let first = at;
-            start[s] = first as u32;
-            for k in lo..hi {
+            succ[first..].sort_unstable();
+            let mut at = first;
+            for k in first..succ.len() {
                 if at == first || succ[at - 1] != succ[k] {
                     succ[at] = succ[k];
                     at += 1;
                 }
             }
+            succ.truncate(at);
+            start.push(at as u32);
         }
-        start[states] = at as u32;
-        succ.truncate(at);
-        Graph { start, succ }
+        Some(Graph { start, succ })
+    }
+
+    #[cfg(test)]
+    pub fn new(states: usize, steps: &[(u32, u32)]) -> Graph {
+        let mut buckets = vec![Vec::new(); states];
+        for &(s, t) in steps {
+            buckets[s as usize].push(t);
+        }
+        let mut targets = Vec::new();
+        let mut rows = vec![0..0; states];
+        // Store rows in reverse order to exercise out-of-order arrival.
+        for (s, bucket) in buckets.into_iter().enumerate().rev() {
+            let start = targets.len() as u32;
+            targets.extend(bucket);
+            rows[s] = start..targets.len() as u32;
+        }
+        Self::from_rows(&rows, &targets, Some).unwrap()
     }
 
     pub fn states(&self) -> usize {
