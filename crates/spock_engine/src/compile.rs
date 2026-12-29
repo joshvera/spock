@@ -690,14 +690,22 @@ fn compile_with_options_extra(
     Ok((compiled, bound))
 }
 
+/// Subroutines on the current state can read its slots directly. Calls on
+/// ordinary state values still pass every parameter in a register.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Subroutine {
+    function: FnId,
+    current: bool,
+}
+
 struct Compiler<'p, 'h, 's> {
     p: &'p Program,
     heap: &'h mut Heap<'s>,
     code: Code,
     consts: Vec<Word>,
     /// Recursive functions with code, or code to come: their index in `code.functions`.
-    fns: HashMap<FnId, u32>,
-    pending: Vec<FnId>,
+    fns: HashMap<Subroutine, u32>,
+    pending: Vec<Subroutine>,
     type_values: HashMap<Ty, Word>,
     masks: HashMap<Vec<u32>, u32>,
     /// The register that holds each constant word, in `code.consts`.
@@ -1447,11 +1455,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let p = self.p;
         let prev_in_fn = std::mem::replace(&mut self.in_fn, true);
         while let Some(f) = self.pending.pop() {
-            let func = &p.fns[f.index()];
+            let func = &p.fns[f.function.index()];
             let index = self.fns[&f] as usize;
             let (regs, iters, builders) = (self.code.regs, self.code.iters, self.code.builders);
             let mut scope = Scope::new(func.locals.len());
-            let params: Vec<Reg> = (0..func.params)
+            if f.current {
+                scope.set(LocalId(0), Bind::State(Src::Cur));
+            }
+            let params: Vec<Reg> = (u32::from(f.current)..func.params)
                 .map(|i| {
                     let r = self.reg();
                     scope.set(LocalId(i), Bind::Reg(r));
@@ -3814,8 +3825,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             return Ok(res);
         }
         if func.recursive || self.inlined >= MAX_INLINED {
+            // A recursive method need not allocate and intern a tuple for its
+            // receiver on every call. The VM's current state is immutable for
+            // the entire entry, including recursive calls. A recursive call on
+            // a *different* state selects the ordinary subroutine instead.
+            let current = func.recursive
+                && self.arms.is_none()
+                && args.first().and_then(|a| self.state_of(a, scope)) == Some(Src::Cur);
+            if current && let Some(reads) = &mut self.reads {
+                // The subroutine is compiled later. Conservatively retain the
+                // same dependency on the full state as building the tuple.
+                *reads = Fields::ALL;
+            }
+            let args = &args[usize::from(current)..];
             let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
-            let func = self.function_index(f);
+            let func = self.function_index(Subroutine { function: f, current });
             let start = self.code.args.len() as u32;
             self.code.args.extend(regs);
             let dst = self.reg();
@@ -4237,7 +4261,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     /// The index of a subroutine function's code, which is compiled after the entries.
-    fn function_index(&mut self, f: FnId) -> u32 {
+    fn function_index(&mut self, f: Subroutine) -> u32 {
         if let Some(i) = self.fns.get(&f) {
             return *i;
         }

@@ -95,3 +95,58 @@ model test {
         assert!(matches!(report.outcome, Outcome::Error { .. }), "{:?}", report.outcome);
     }
 }
+
+#[test]
+fn recursive_method_on_a_new_state_receives_its_own_fields() {
+    assert_outcome(
+        r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 3 } }
+    action next(self) -> State { self }
+    fn bump(self, n: Int) -> Int {
+        if n == 0 { self.x } else {
+            let other = State { x: self.x + 1 };
+            other.bump(n - 1)
+        }
+    }
+    fn ok(self) -> Bool { self.bump(2) == 5 && self.x == 3 }
+}
+model test {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+}
+"#,
+        Outcome::Ok,
+    );
+}
+
+#[test]
+fn a_field_only_read_by_a_recursive_method_still_invalidates_the_invariant() {
+    let source = r#"
+struct State { n: Int, x: Int }
+impl State {
+    action init() -> State { State { n: 2, x: 0 } }
+    action next(self) -> State { Self { ..self, x: 1 } }
+    fn at_end(self, left: Int) -> Int {
+        if left == 0 { self.x } else { self.at_end(left - 1) }
+    }
+    fn ok(self) -> Bool { self.at_end(self.n) == 0 }
+}
+model test {
+    init = State::init;
+    next = State::next;
+    invariants = [State::ok];
+}
+"#;
+    let program = spock_types::load("dependencies.spock", source, None)
+        .unwrap_or_else(|e| panic!("{}", e.render("dependencies.spock", source)));
+    for backend in [Backend::Vm, Backend::MachineCode] {
+        let report = check_on(&program, &Options { workers: 1, ..Options::exact() }, backend);
+        let Outcome::InvariantViolated { trace, .. } = report.outcome else {
+            panic!("{:?}", report.outcome)
+        };
+        assert_eq!(trace.len(), 2);
+    }
+}
