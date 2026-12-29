@@ -90,7 +90,16 @@ def _field_name(name):
 
 def _configured(target, config: str, code: str) -> bool:
     """Exclude projections, overrides, symmetry and ambiguous target names."""
-    cfg = re.sub(r"\\\*.*", "", config)
+    # Some projects ship a standalone license header. Strip only a closed
+    # leading block with no nesting, never span directives or treat an inline
+    # comment as a separator when looking for the configured invariant.
+    cfg = config.lstrip()
+    if cfg.startswith("(*"):
+        header, end, rest = cfg[2:].partition("*)")
+        if not end or "(*" in header or not rest.startswith(("\n", "\r\n")):
+            return False
+        cfg = rest
+    cfg = re.sub(r"\\\*.*", "", cfg)
     if not cfg.strip() or re.search(r"\b(?:SYMMETRY|VIEW|ALIAS)\b|<-|\(\*", cfg):
         return False
     if re.search(r"\bsymmetry\b", code):

@@ -279,6 +279,22 @@ class WitnessTests(unittest.TestCase):
             row = self.compare(ref, failure(trace=frames), code=code)
             self.assertEqual(row["status"], "same-failure-class-review", row)
 
+    def test_leading_license_comment_cannot_supply_or_hide_configuration(self):
+        banner = "(*\nCopyright (C) Example\nSPDX-License-Identifier: Apache-2.0\n*)\n"
+        row = self.compare(config=banner + CONFIG)
+        self.assertEqual(row["status"], "witness-match")
+        for cfg in (
+            "(* INVARIANT NoLateCAS *)\nSPECIFICATION Spec",
+            banner + CONFIG + "CONSTANT S <- Small",
+            banner + "VIEW Private\n" + CONFIG,
+            "(* nested (*\n*)\n" + CONFIG,
+            "(* without end\n" + CONFIG,
+            "(* inline *)" + CONFIG,
+            CONFIG + "(* inline *)",
+        ):
+            row = self.compare(config=cfg)
+            self.assertEqual(row["status"], "same-failure-class-review")
+
     def test_uncertain_or_unchecked_witnesses_remain_unconfirmed(self):
         for opts in (
             dict(config=""),
