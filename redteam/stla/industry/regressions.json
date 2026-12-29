@@ -1373,6 +1373,3318 @@
       "status": "clean-match",
       "reference": 0,
       "extended": true
+    },
+    "4d454ad8c2758e636d55": {
+      "project": "block/buzz",
+      "module": "docs/spec/GitGovernanceLand.tla",
+      "config": "docs/spec/GitGovernanceLand.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "12fbc3cde22dc6dad81c": {
+      "project": "block/buzz",
+      "module": "docs/spec/NipFi.tla",
+      "config": "docs/spec/NipFi.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "b2227855b9e6a9e6beae": {
+      "project": "clickhouse/loom",
+      "module": "tests/fixtures/code_lanes/tla/Ledger.tla",
+      "config": "tests/fixtures/code_lanes/tla/Ledger.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "8c3f41c7eee77e30447c": {
+      "project": "cloudflare/agents",
+      "module": "design/models/Admission.tla",
+      "config": "design/models/Admission.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "65919e0378c54271ae5c": {
+      "project": "cloudflare/agents",
+      "module": "design/models/DurablePause.tla",
+      "config": "design/models/DurablePause.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "64897852bdae486fc634": {
+      "project": "cloudflare/agents",
+      "module": "design/models/ReplyPlacement.tla",
+      "config": "design/models/ReplyPlacement.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "11fb4852ad18710db346": {
+      "project": "github/gh-aw",
+      "module": "specs/advisory-handoff/AdvisoryHandoff.tla",
+      "config": "specs/advisory-handoff/BaseRace.cfg",
+      "status": "witness-match",
+      "reference": 13,
+      "extended": true
+    },
+    "f4dbabce83be32b05fe7": {
+      "project": "github/gh-aw",
+      "module": "specs/advisory-handoff/AdvisoryHandoff.tla",
+      "config": "specs/advisory-handoff/ForkRetry.cfg",
+      "status": "witness-match",
+      "reference": 13,
+      "extended": true
+    },
+    "b2695711b43783e519ef": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/ControlAuthorizationRetry.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "02ff0cd40f3b990f2902": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/ControlEndpoint.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "8b06a9aea83814fb2e1b": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/ControlGrant.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "681164419bec048701d9": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/ControlNetworkApproval.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "98952060a228b1a9212d": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/ControlPhasePruning.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "324643031b66808ffbb7": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/ControlResponseIdentity.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "cf1922dbdf1b442d8ae5": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/ControlStagedNetwork.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "80f3d1b85528842c6081": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/ControlStagedSecret.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "ad429983a2288d37f303": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/ControlWriteAuthorization.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "20f8db59b1f579bf17ae": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/ControlWriterIsolation.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "0d8e92da95db8237343a": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/WitnessAuthorizationDenied.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "813f653a2f9220be32d9": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/WitnessRead.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "10424027b5bdbdaddbee": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/WitnessStaged.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "b100d24549a3caaf9afb": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/WitnessWrite.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "1e8cec8d3a03ffc70230": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/ConnectorBoundary.tla",
+      "config": "specs/connectors/WitnessWrongGrantedIdentity.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "d91fa5923935f872baff": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/agent-boundary/AgentBoundary.tla",
+      "config": "specs/connectors/agent-boundary/ControlOIDC.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "a23d969981d0b5d0ab37": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/agent-boundary/AgentBoundary.tla",
+      "config": "specs/connectors/agent-boundary/ControlRunner.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "eb4f353a82e88bab5fc2": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/agent-boundary/AgentBoundary.tla",
+      "config": "specs/connectors/agent-boundary/ControlSelection.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "5a824b84949767abe03f": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/agent-boundary/AgentBoundary.tla",
+      "config": "specs/connectors/agent-boundary/ControlSocket.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "3ad61cb22a08dd9bb050": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/agent-boundary/AgentBoundary.tla",
+      "config": "specs/connectors/agent-boundary/ControlSocketExecution.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "7e067a388560bd561d24": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/ControlAuthorizationRetry.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "22468f9cfdf86117bde1": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/ControlImplicitSelection.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "166df929c6027819f866": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/ControlModelGrant.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "6fab2a86cf10b93a22ce": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/ControlNetworkApproval.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "aef3fa881a656adcfb72": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/ControlOIDCReadiness.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "e952397ea339e34d1de7": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/ControlOverride.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "2a5cc4120021cff2ae29": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/ControlPhasePruning.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "5d7e62b4ceeebe3c011f": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/ControlToolExecution.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "e3c69c1d6842a612fb60": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/ControlUnknownProfile.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "8f5762584b113c205b9d": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/ControlWireBinding.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "fe692c0032798e48e83c": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/WitnessCompletionsOIDC.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "cf3e15cfaec09e562b6b": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/WitnessExchangeDenied.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "987ad5d15d5ccbcee8ed": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/WitnessImportOnly.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "eabae5ca25a64dbe72dd": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/WitnessProviderDenied.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "a00f5f4efe980cda346b": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/WitnessResponsesKey.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "ac398b8538cc34b1f8da": {
+      "project": "github/gh-aw",
+      "module": "specs/connectors/inference/ConnectorInference.tla",
+      "config": "specs/connectors/inference/WitnessStagedInference.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "a6ee233b80257a6e35f4": {
+      "project": "github/gh-aw",
+      "module": "specs/ledger/CommentLedgerPublication.tla",
+      "config": "specs/ledger/CommentLedgerLostResponseWitness.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e49090c34904b0b6d384": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlAssertionExport.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "853a152897bf7583a0d6": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlAudience.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "004db94e46ed68a56eff": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlEndpoint.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "e6cd80d29837d206e7c8": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlExchangeFailOpen.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "db43c41f09a243d7a95c": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlExchangePolicy.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "50526eb4ec14481e0624": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlExchangeScope.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "375f0697b72bd2341ec4": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlExchangeTarget.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "fe1aa18ad726b1d09ccb": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlExportProxy.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "2aee4621bce1fc10fe44": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlExportRedirect.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "33bcc19d3ffe5d2a6249": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlInvalidSend.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "a053560ad9c8cbc22b9d": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlIssuerHeader.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "74058864373abc2e87f4": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlMissingError.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "daeea9874e00feac131b": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlMissingSend.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "5c000072becaa1bf5600": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlMissingWarning.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "af522971f8c3e97d0c3d": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlNonExportingMint.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "8d929af34491c86d39ab": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlPermissionPolicy.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "f1a0a09299f59a9b2048": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlProxy.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "204fa4bfde2190d020c9": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlRedaction.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "953414b7845d527ee4eb": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlRedirect.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "a87bbb7678b2efce5e54": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlRefresh.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "5d9739a6d403b880e6b9": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlRefreshFailOpen.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "f71233c866b99ee64c0f": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlRefreshOwner.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "46d4ea48f1edfe574133": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlRefreshScope.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "6ea8c39802a46f74687c": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlRefreshUnbounded.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "91366b676e832cd513c7": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlReplaceStatic.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "9e87b73843a6855595fe": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlSharedAssertion.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "0c4258cecebaa94ce93e": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/ControlSkipIAM.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "6793d30def13bcdeff3b": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessExchangeFailed.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "2362548fd7fc2a66faf7": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessExchangeIgnore.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "de5211ff81186e19439d": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessExchangeWarn.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "aad8cc10f10b5ace42c9": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessExpired.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "4f6a8f404597bfd0b247": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessExportRedirect.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "8da3c37d71e54f2f1091": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessForcedRefresh.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "759c1d217be75425fdb3": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessGoogle.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "bd07ab0a90073ccc82ae": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessGoogleIAM.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "841d1dc6f1c148aa8cc9": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessGoogleIAMFailed.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "6853823c911b4e849403": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessIAMIgnore.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "654e00fbbc52236eb2df": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessIAMWarn.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "d56580cb5c4cc0693a74": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessInvalid.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "a29fa010ac0b57a1b8ea": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessInvalidIgnore.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "0da69e1eeec30513c63f": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessInvalidWarn.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "fcf07a097affe412e17f": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessMissingError.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "b68af523fb8028e601de": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessMissingIgnore.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "20099333122e3b0878ff": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessMissingWarn.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "14718aea47c66d326274": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessNonExporter.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "1b92421c0910fe289098": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessPermission.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "5880dfbbd237611eea7c": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessPermissionIgnore.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "4b8bf63da5b3905d6b5c": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessPermissionWarn.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "3eff8ee8636dda93166b": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessProxy.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "757a30dcb3fc853ea6d9": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessRedirect.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "8917a0f0953b029e5f6c": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessRefresh.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "817092243e6c116f1b91": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessRefreshFailed.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "feda2d8fd2d50a759351": {
+      "project": "github/gh-aw",
+      "module": "specs/otel/WorkloadIdentity.tla",
+      "config": "specs/otel/WitnessStaticAuth.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "b5789738da3432f5b0b3": {
+      "project": "github/gh-aw",
+      "module": "specs/sandboxed-run-step/SandboxedRunStep.tla",
+      "config": "specs/sandboxed-run-step/Broken.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "0f2dfd664d25ff021d29": {
+      "project": "github/gh-aw",
+      "module": "specs/sandboxed-run-step/SandboxedRunStep.tla",
+      "config": "specs/sandboxed-run-step/BrokenInstallAgentReuse.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "60236b7e2c9964e27e42": {
+      "project": "github/gh-aw",
+      "module": "specs/sandboxed-run-step/SandboxedRunStep.tla",
+      "config": "specs/sandboxed-run-step/DiscoverAgentPathPlant.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "c9183a08c4ad1e1e2cbc": {
+      "project": "github/gh-aw",
+      "module": "specs/sandboxed-run-step/SandboxedRunStep.tla",
+      "config": "specs/sandboxed-run-step/DiscoverPathPlant.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "5ed49f57a4d65a3d9f73": {
+      "project": "github/gh-aw",
+      "module": "specs/sandboxed-run-step/SandboxedRunStep.tla",
+      "config": "specs/sandboxed-run-step/DiscoverPlacement.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "906293c764671c7783d2": {
+      "project": "github/gh-aw",
+      "module": "specs/sandboxed-run-step/SandboxedRunStep.tla",
+      "config": "specs/sandboxed-run-step/DiscoverSharedInstall.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "2f53fd2aef52dab1b085": {
+      "project": "github/gh-aw",
+      "module": "specs/sandboxed-run-step/SandboxedRunStep.tla",
+      "config": "specs/sandboxed-run-step/DiscoverStaging.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "4f637550e85224060177": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/BrokenAudience.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "04efa91017d8e6d94d7c": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/BrokenCloseCheck.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "03da30a834b3068fd56e": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/BrokenEnvExclusion.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e91b5640a5fb11df6b94": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/BrokenHostStep.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "c9f684678e2485f2800d": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/BrokenJobIdentity.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "83dfebdc02a00ed73709": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/BrokenPRTrust.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "5083bf7853d3beedb481": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/BrokenRecordOrder.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "0ad5b724bcafba23fede": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/BrokenRevision.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "9cf9b0f6b65135a06cbb": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/BrokenRunnerCheck.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "26a539c61870806f971f": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/BrokenTenant.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e19a739847b234b0f3c4": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/DiscoverInvalidationRace.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "83a83baf95e7a920a4e1": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/DiscoverPersistentRunner.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "cd440016ae46626250ba": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/DiscoverReusableCaller.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "4509534cbeff68ac0ef8": {
+      "project": "github/gh-aw",
+      "module": "specs/token-broker/TokenBrokerThreatModel.tla",
+      "config": "specs/token-broker/WitnessAgentAuthoredCI.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "98d5764f40c00d89b18e": {
+      "project": "google/cybernetic-agent-governance-engine",
+      "module": "proof/DistributedCBF.tla",
+      "config": "proof/DistributedCBF_nosync.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "f6f19e3626534075ce3c": {
+      "project": "intel/dokimi",
+      "module": "dokimi/formal/ArtifactPublication.tla",
+      "config": "dokimi/formal/ArtifactPublicationInPlace.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "50a7fac619195bc04288": {
+      "project": "intel/dokimi",
+      "module": "dokimi/formal/ArtifactPublication.tla",
+      "config": "dokimi/formal/ArtifactPublicationRejectedRace.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "54f89cf38526aeda2841": {
+      "project": "intel/dokimi",
+      "module": "dokimi/formal/ExecutableTask.tla",
+      "config": "dokimi/formal/ExecutableTaskStartLeak.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "de51cc34afb1dd12b3da": {
+      "project": "intel/dokimi",
+      "module": "dokimi/formal/RunComparison.tla",
+      "config": "dokimi/formal/RunComparisonIgnoreRubric.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e7ec66259bf865627083": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/FIXED-deadline-publication.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "43b21cc29023bf22f147": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/FIXED-strict-clock.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "ea6a170b831e88c1d557": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/FIXED-strict-validation.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "44745151e0c52710b47c": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-consumption.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "151cd39ac1fd3bf10b75": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-deadline-publication.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "9302de7a4362b5d93169": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-deadlock-abandon.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e9071de7217eec8aa8f9": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-deadlock-ack.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "479d5f0809eda730091e": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-deadlock-fetch.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "96d44c4eca47a42eed25": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseRedelivery.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-redelivery.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "5b727df24194318f7dd7": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-revival.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "454a7a5697a133d95007": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-shortening.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "d8b97945f77ea41107ab": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/MAIN-zero-skew-consumption.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "99e235987bc95c51fb50": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/PR43-consumption.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "1c36dce0a02aab4a1998": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/PR43-deadline-publication.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "19e221b47386c8ebb8a7": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseRedelivery.tla",
+      "config": "docs/tla/orchestration-leases/configs/PR43-redelivery.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "de901e2dbc75a790c9d3": {
+      "project": "microsoft/duroxide-pg",
+      "module": "docs/tla/orchestration-leases/LeaseProtocol.tla",
+      "config": "docs/tla/orchestration-leases/configs/PR43-strict-validation.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "c923c99b8b3c532455f8": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/activity-lock-renewal/ActivityLockRenewal.tla",
+      "config": "docs/formal/activity-lock-renewal/ActivityLockRenewal.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "aa6c6b4e0bb72b5b8c19": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/activity-lock-renewal/ActivityLockRenewal.tla",
+      "config": "docs/formal/activity-lock-renewal/ActivityLockRenewal_fault_ack_ok.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "06ed4ca740f75c79e1bd": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/activity-lock-renewal/ActivityLockRenewal.tla",
+      "config": "docs/formal/activity-lock-renewal/ActivityLockRenewal_fault_infra_err.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "93eb7cc71731e8af4c3f": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/activity-lock-renewal/ActivityLockRenewal.tla",
+      "config": "docs/formal/activity-lock-renewal/ActivityLockRenewal_fault_unfenced.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "46e0eba355558db741c5": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/activity-lock-renewal/ActivityLockRenewal.tla",
+      "config": "docs/formal/activity-lock-renewal/ActivityLockRenewal_witness_clean_cancel.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "e83680691d698ca2ad2d": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/activity-lock-renewal/ActivityLockRenewal.tla",
+      "config": "docs/formal/activity-lock-renewal/ActivityLockRenewal_witness_fenced.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "52ee80e3df225230766a": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/activity-lock-renewal/ActivityLockRenewal.tla",
+      "config": "docs/formal/activity-lock-renewal/ActivityLockRenewal_witness_redeliver.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "a58463b8ff223d35450c": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/activity-lock-renewal/ActivityLockRenewal.tla",
+      "config": "docs/formal/activity-lock-renewal/ActivityLockRenewal_witness_retry.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "89452d9e59497ea9a995": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/formal/TurnControlAttemptFence.tla",
+      "config": "docs/formal/TurnControlAttemptFence.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "73650cb12cb0f9766313": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/formal/TurnControlAttemptFence.tla",
+      "config": "docs/formal/TurnControlAttemptFence_fault.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "3c34681068a8746613e9": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/formal/TurnControlAttemptFence.tla",
+      "config": "docs/formal/TurnControlAttemptFence_late_start_fault.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "9e314265961049e506ac": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/formal/TurnControlAttemptFence.tla",
+      "config": "docs/formal/TurnControlAttemptFence_witness.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "983a1a349ca2e33e3430": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-child-workflows/formal/ChildWorkflows.tla",
+      "config": "docs/proposals/workflow-child-workflows/formal/ChildWorkflows_duplicate.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "dd387ade0f69422ef36a": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-child-workflows/formal/ChildWorkflows.tla",
+      "config": "docs/proposals/workflow-child-workflows/formal/ChildWorkflows_out_of_order.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "0d5a28fb22afdfab6c58": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-child-workflows/formal/ChildWorkflows.tla",
+      "config": "docs/proposals/workflow-child-workflows/formal/ChildWorkflows_refused.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "bb3450c57520e84ee400": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-child-workflows/formal/ChildWorkflows.tla",
+      "config": "docs/proposals/workflow-child-workflows/formal/ChildWorkflows_stop.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "91d268dfbd6198a89b2b": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/proposals/workflow-child-workflows/formal/original/ChildWorkflows.tla",
+      "config": "docs/proposals/workflow-child-workflows/formal/original/ChildWorkflows.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "bb61c4b4704ac8e15726": {
+      "project": "microsoft/tlalink",
+      "module": "examples/Dispatcher/verification/Tla/Dispatcher.tla",
+      "config": "examples/Dispatcher/verification/Tla/CancelReachable.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "acaa89880b0d7f7d4f98": {
+      "project": "microsoft/tlalink",
+      "module": "examples/Dispatcher/verification/Tla/EarlyRelease.tla",
+      "config": "examples/Dispatcher/verification/Tla/Defect.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "46cbce72c70ec14cd2fb": {
+      "project": "microsoft/tlalink",
+      "module": "examples/Dispatcher/verification/Tla/LeakedCredit.tla",
+      "config": "examples/Dispatcher/verification/Tla/Defect.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "01ca2861b01a8d7474ce": {
+      "project": "microsoft/tlalink",
+      "module": "examples/Dispatcher/verification/Tla/Dispatcher.tla",
+      "config": "examples/Dispatcher/verification/Tla/DrainReachable.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a813f3510849dae4ac20": {
+      "project": "microsoft/tlalink",
+      "module": "examples/Dispatcher/verification/Tla/Dispatcher.tla",
+      "config": "examples/Dispatcher/verification/Tla/RetryReachable.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "6a7e82744ba85a37f0fd": {
+      "project": "microsoft/webui",
+      "module": "verification/tla/FrameworkLazyHydrationLifecycle.tla",
+      "config": "verification/tla/FrameworkLazyHydrationLifecycle.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "4a514b83a8b07c64119b": {
+      "project": "microsoft/webui",
+      "module": "verification/tla/FrameworkRenderCompletion.tla",
+      "config": "verification/tla/FrameworkRenderCompletion.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ebf8a3e90831652f40e7": {
+      "project": "microsoft/webui",
+      "module": "verification/tla/FrameworkStreamingDpuPause.tla",
+      "config": "verification/tla/FrameworkStreamingDpuPause.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "d26adc2757169cdc6999": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/K-N2-I3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "dd3aa670679cc30d10ed": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/K-V9a-I6.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "af071fdba6ae57bd2f77": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/K-V9b-I6.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "bc9066df619a2d7515cc": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/K-base.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "98214072f03a507eedb0": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/O1-N1-I3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "351e2dd0b38c4dc42753": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/O1-N3-I3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "01f5b358ca68051a229f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/O1-N4-I3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "41091a24ff03d51415a6": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/O1-V6-I3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "4de7236e8e33152123c1": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/O1-W5.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "e83e6b927e723aa4599c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/O1-W6.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "3ca5627c9bcafcb46a3a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/O1-W7.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "fa8a0fc2f7a4ebc16119": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/O1-base.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "9bd6ebfcab937ea8e722": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/O2-base.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ae58a1259961cd82434b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/R-V11-Cap.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "521091409a8f70d9206a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/R-W1.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "8101b9d7f756134edfaa": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/R-W3.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "60b9b538d39597d359f2": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/R-base.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "c9f1780014b980833c1c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-F8.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "4cca15fdb44dca78d388": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V1-C3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "5410bba28ff97766133d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V10-C5.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ccb30a9557acf050cb82": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V12-F8.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "bf75ca107453924c53ea": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V2-C1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "c74ac52273a1648864b6": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V2-C4.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "3a2b729658df6ceb7990": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V2-I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "8faa34be39488bb2d067": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V4-I1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "9489d64cec8e1b68f272": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V5-C3.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "060751640064fddbeacb": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V5-I1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "0c1ff21616319cd01f29": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V7-I1.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a590b860a1254afd7617": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-V8-C4.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "0f5c9d7277fb1934c93d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-W2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ff91acd7203c8c42a489": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-W4.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "413ac24311c37935d889": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/S-base.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "de5ffd45cd8c89506af6": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/size-K.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "e246b4e4c51ce1a36d32": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/size-O1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "0b9015d6b9bc06a5b2e3": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/size-O2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "2a8f8f9e92b200d70a08": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/size-R.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "a97caabf50e9b247befc": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/design/tla/Block12.tla",
+      "config": "seaweed-block/docs/design/tla/size-S.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "4a8efa51cddd55024d6f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ScopedMaintenanceGC.tla",
+      "config": "seaweed-block/docs/spec/ScopedMaintenanceGC_import_global.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e0881206a1cd812b6c59": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ScopedMaintenanceGC.tla",
+      "config": "seaweed-block/docs/spec/ScopedMaintenanceGC_narrow_roots.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "4a9c878b1287c1821ba3": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ScopedMaintenanceGC.tla",
+      "config": "seaweed-block/docs/spec/ScopedMaintenanceGC_wide_sweep.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "c7ee389d9522c4e73fc0": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_bnd_D1E1G1.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "9c4f0061c6bdd127551a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_bnd_D2E0G1.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "fb2c488a8bbce77eb207": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_bnd_D2E1G2.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "fd71bbbcfb0645b852b1": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_bnd_D3E2G4.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "da32d8292485236f8e6a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_bnd_nc2_D2E1G2.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "3dffb76da0b4c8a5aee2": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_deletedNotRooted.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "2d862f2ce3de1468e368": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_na_P0_D2E1G2.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "5cb7f6d2fe382266fadb": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_na_P1_D2E1G3.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "fadfce39836f311190d7": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_na_P2_D1E2G4.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a061bc2755431291c3b8": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_na_P2_D2E1G4.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "2070d7f7194800e76826": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_noDeadlineCheck.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "4319113ac18a913de904": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_red_noRetryReread.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "19d72adf2e9b0473cfbc": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_D1E1G2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "cde724a68a68ad62bee5": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_D2E0G2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "200edf56db82f4b31387": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_D2E1G3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "71b97c9f099a3bd79095": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_D2E1G4.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "348389c9207d0c8b65ea": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_D2E2G6.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "b6de6238795b7f6e7d42": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_D3E2G5.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ba3d856df765915eadd5": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_na_P0_D2E1G3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "f8f4a19a8db6d400d30c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_na_P1_D2E1G4.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "2fbb184fef1d3b4e0f22": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_na_P2_D1E2G5.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "9cd3523f752657c910fb": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_na_P2_D2E1G5.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "1937f523cf696c77ee59": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_safe_nc2_D2E1G3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "56d2a73b76165ca1e7f4": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_wit_benefit.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "87cb8b63e95ddc200497": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_wit_benefit_na_P1.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e0e78820a8a2ca23780d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_wit_deadlineLoss.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "ca4e1507dffcc77993f8": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_wit_gcDeletes.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "54a3a93b83371e64612e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ForkDelete.tla",
+      "config": "seaweed-block/docs/spec/cfg/ForkDelete_wit_retryNotFound.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "f456e0f5c194530a8932": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/FrozenDetachBudget.tla",
+      "config": "seaweed-block/docs/spec/cfg/FrozenDetachBudget_hidden_override.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "9324ed39b4bec66293f7": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/FrozenDetachBudget.tla",
+      "config": "seaweed-block/docs/spec/cfg/FrozenDetachBudget_no_authority.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "688491660faa5067ae4d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/FrozenDetachBudget.tla",
+      "config": "seaweed-block/docs/spec/cfg/FrozenDetachBudget_no_barrier.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "98c99a5d200374fc41d5": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/FrozenDetachBudget.tla",
+      "config": "seaweed-block/docs/spec/cfg/FrozenDetachBudget_no_elapsed.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "119088d094253804f247": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/FrozenDetachBudget.tla",
+      "config": "seaweed-block/docs/spec/cfg/FrozenDetachBudget_staging_upload.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "c8f83814bec4e485cace": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/HostBudget.tla",
+      "config": "seaweed-block/docs/spec/cfg/HostBudget_early_release.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "8fad86d80a398a0fa7ef": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/HostBudget.tla",
+      "config": "seaweed-block/docs/spec/cfg/HostBudget_partial_config.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "8372982f53b3cb7ab485": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/HostTickets.tla",
+      "config": "seaweed-block/docs/spec/cfg/HostTickets_red_exclusiveProbe.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "94fe842d88c99690740e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/HostTickets.tla",
+      "config": "seaweed-block/docs/spec/cfg/HostTickets_red_noInodeCheck.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "3e602d88b6b6c0674cec": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/HostTickets.tla",
+      "config": "seaweed-block/docs/spec/cfg/HostTickets_safe_big_safety.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "1476a80627a906d09b5b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/HostTickets.tla",
+      "config": "seaweed-block/docs/spec/cfg/HostTickets_wit_falseSkip.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "ddfe4e24512ee3aaed6f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/PlainDetach.tla",
+      "config": "seaweed-block/docs/spec/cfg/PlainDetach.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ee02de2b6cf96e4ab542": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/PlainDetach.tla",
+      "config": "seaweed-block/docs/spec/cfg/PlainDetach_no_idle.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "7c26f46db47488b7e18a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/PlainSealReplay.tla",
+      "config": "seaweed-block/docs/spec/cfg/PlainSealReplay_memory.cfg",
+      "status": "replayed-witness",
+      "reference": 12,
+      "extended": true
+    },
+    "ce4c85c9b12a74e3ba67": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/PromoSelect.tla",
+      "config": "seaweed-block/docs/spec/cfg/PromoSelect_code_lsn_any_host.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e673742231330349d4ad": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/PromoSelect.tla",
+      "config": "seaweed-block/docs/spec/cfg/PromoSelect_epoch_any_host.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "749239d7cd8319360320": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/PromoSelect.tla",
+      "config": "seaweed-block/docs/spec/cfg/PromoSelect_rf3_quorum_code.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "414aba5af182d74bf55d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/PromoSelect.tla",
+      "config": "seaweed-block/docs/spec/cfg/PromoSelect_rf3_quorum_epoch_any.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "7cf581fb696d199b1964": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicaApplyOrder.tla",
+      "config": "seaweed-block/docs/spec/cfg/R292_red_delayed_prepare.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a0d84b43d07a0ba0875e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicaApplyOrder.tla",
+      "config": "seaweed-block/docs/spec/cfg/R292_red_probe_rollback.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "2324ef9b6f0697754952": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicaApplyOrder.tla",
+      "config": "seaweed-block/docs/spec/cfg/R292_red_session_versions.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "da121132f72b24e7070d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicaApplyOrder.tla",
+      "config": "seaweed-block/docs/spec/cfg/R292_red_unknown_confidence.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "b59691a370d7ee99cf75": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicaPrefixFloor.tla",
+      "config": "seaweed-block/docs/spec/cfg/R293_prefix_red_forgot_floor.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "4040f8a801f48abb348e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicaPrefixFloor.tla",
+      "config": "seaweed-block/docs/spec/cfg/R293_prefix_red_synced_max.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e42e2e9cfe72ae1532a4": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicaReviewGuards.tla",
+      "config": "seaweed-block/docs/spec/cfg/R293_review_red_ack.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "bc0bc01479db058a6dab": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicaReviewGuards.tla",
+      "config": "seaweed-block/docs/spec/cfg/R293_review_red_early_close.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "167057f2266f20f0f284": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicaReviewGuards.tla",
+      "config": "seaweed-block/docs/spec/cfg/R293_review_red_readiness.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e13f14c530b0b1603a0b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicaReviewGuards.tla",
+      "config": "seaweed-block/docs/spec/cfg/R293_review_red_retention.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "fd2fffba59abcd3fa29e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_bnd_G0D1.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "6d60ab84f056dc392101": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_bnd_G1D1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "a77c6f844de04ed7d647": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_bnd_G2D3.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "663e9ac890f16e6c780b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_bnd_G3D3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "463d1cd34432f72a011b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_CasBeforeUpload.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "214905d2abda511b2666": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_GltD.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "95a8d4aae8623bdf3776": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_ListForeign.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "aaacac4cd1e4755af8c1": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_MarkerBeforeCas.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "37934f38fdab65f2e7f6": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_MarkerEarly.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "4065b07fe4180b2992dd": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_NoIntent.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "66dbb60c6496ce11a06f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_ResumeLocal.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "b74a955b8f8b3cd22080": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_SnapDuringRestore.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "273f690931515e419550": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_noDeadline.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "5cd8b33459e32bd414e3": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_notRooted.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "230b837686e1c08fac81": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_red_resumeNoReread.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "b512faddf8859d6fc0a6": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_safe.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "62826ef0b8521a38d964": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_safe_G3D2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "89785e109f13076b9202": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_safe_b2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "57ee84c8612e2e721da3": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_safe_n4.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "c198f685122469f27e69": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_wit_DelInFork.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "80af37a7de60621513dd": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_nc_wit_FailNotFound.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "9ed0c2ca529a1704736d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_oldframe.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "f66318515b71a2c2f8c8": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_oldframe_drop.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "c683f21a5753d9bf640c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_opt1_safe.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "8c1d0ad61dd1cce115b1": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_red_DropClaimAtFork_gap.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "1474e4b98781db6893df": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RestoreIndependence.tla",
+      "config": "seaweed-block/docs/spec/cfg/RestoreIndependence_safe.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "657f72b97f39dc6c7bda": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALReplica.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_rep_c1_g1_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "4e9d01cf7ae4986661a9": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALReplica.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_rep_c1_g1_I3.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "d1bf991d1fd8f05be1f5": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALReplica.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_rep_c1_g1_I3_inrec.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "86ce465c4f6063ae390d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALReplica.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_rep_c1_g1jump_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "aed553d07f4e1810cdb7": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALReplica.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_rep_c1_g2_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "6d10d4dcec3f0a05b1e3": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALReplica.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_rep_c1_g2jump_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "f4d56173f9a3309cd59e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALReplica.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_rep_reach.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "f3561a68ba4b71ac3fcd": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_current_I1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "79fab40a4800a26f6574": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_current_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "b6f187f066c934c52cd7": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_current_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "1dfc2a5b839a577c5310": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_current_prefix.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "107549913e1643477d05": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_current_replay.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "79240376690ab2102fdb": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_holeFail_I1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "9b7ba356f49dea76c104": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_holeFail_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "2bda213f51f99019fb67": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_holeFail_prefix.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "d19172ab01a2f09c10ff": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_pr155_I1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "4280fc35100e6b8f1e1c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_pr155_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "d262914a42e4b8376abb": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_pr155_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "03c6fb36ebb2fadceabc": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_pr155_replay.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "22a742fcb2a9934b6953": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_reach_failclosed.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "fbda9273e2ff32f9fc22": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_reach_wrap.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "e611fd7310566db76588": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkFull_I0Prefix.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "44bc62019ad7130902e5": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkFull_I1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "cdd7b137fabdf909b772": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkFull_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "a370f25fd43e5a570b77": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkFull_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "616f93337a47b113d27e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkFull_ReplayLastWriter.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "e5356367835da79cc286": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkSB_I1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "c1245eed9d9bf8b2709c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkSB_I1_big.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "76efd98a96cea8fed8c6": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkSB_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "1d94b618871758c8548e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkSB_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "705e7e130cf08c3dd6d0": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkSB_I2_big.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "09c7416906c5e37c770a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkSB_prefix.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "139300372d675032ac53": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermarkSB_replay.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "646ec62d5a611539a01f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermark_I1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "0cdccb01046414ffefd9": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermark_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "d49c58e265d668b28479": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3_wal_watermark_prefix.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "69ee35db089a506f00de": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3f_lwwFull_forged.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "c6b667ab86aac3cc1735": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3f_prefixFullSB_forged.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "00076e2b15379540810d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3f_rootLww_forged.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "13c2811a14aaa7b10ebe": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3f_watermarkFull_forged.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "75bbd8ab2a9f0d859a33": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3m_prefixFullSB_I1_cFALSE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "91e80df63d88b4a7a1ca": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3m_prefixFullSB_I1_cTRUE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "409ff06072eb61822dc4": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3m_prefixFullSB_I2_cFALSE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "2dec33f710fe234fda81": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3m_prefixFullSB_ReplayLastWriter_cFALSE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "add091e83770aad0ef8b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3m_watermarkFull_I1_cFALSE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ec5c78a596e87cd78b9f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3m_watermarkFull_I1_cTRUE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "747b6c5aaf7b4781a0eb": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3m_watermarkFull_I2_cFALSE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "bc2fc20c01ff809fc549": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3m_watermarkFull_ReplayLastWriter_cFALSE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "0186eac9587d86d09743": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3r_rebuild_lwwFull_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "0c105d2c2744447251c6": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3r_rebuild_prefixFull_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "7a55606e5443200c8dfc": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3r_rebuild_rootLww_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "cfaa7daf1d677a82c3f9": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3r_rebuild_rootLww_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "e850ab9349516c873dff": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3r_rootLww_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "59f14e237343d8dd6812": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3r_rootLww_I2.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "bfa88b19a0eb0e47713b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3r_rootLww_replay.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "00c9c3ca104db8858c03": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v1_root_current_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "33eb16605afde5561f5e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v1_root_lww_I1.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "5ae3d6b82f821a32a5ab": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v1_root_lww_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "c8b919460caa72fe5e14": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v1_root_lww_replay.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ad35cb0c9cbdcbfa3c8b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v2_code_prefixFull_jump_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "f50677eebd4e22d9eb3a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v2_lww_jump_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "a1b49454426d557eb465": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v2_prefixFull_jumpNoPersist_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "7ffaac1f1b136446c7f4": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v2_prefixFull_jump_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "5579beeec4f677e0550c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v2_reach_jump.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "e0e7dcb081eccc808366": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v3_all_I0Prefix_corruptTRUE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "7040f18ef3ce78653a6d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v3_all_I1_corruptFALSE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "3a41b36e068e1ded0e9e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v3_all_I1_corruptTRUE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "df83b91f92ecf1263325": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v3_all_I2_corruptFALSE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "5d965d1067c7d1e6f699": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v3_all_ReplayLastWriter_corruptFALSE.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "f43394cf9fa54520c0cd": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v_code_current_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "4b13af7d214ef1c609c3": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v_code_lww_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "2ff5f393b5c01833a74b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/WALRecovery.tla",
+      "config": "seaweed-block/docs/spec/cfg/S3v_code_prefixFull_I1_crashonly.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "43003caee7d8b5331613": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_reach_rf1_lsnmap.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e9e3e90c141e29e9d39b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_reach_rf2_lsnmap.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a236034db1bf25a19264": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf1_bitmap.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "f1a4e8e0dd95cea4d83c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf1_bitmapHash.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "4cb3368fec3859a99dcf": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf1_bitmap_clearEarly.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "1c83768d84c2f12dedcd": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf1_bitmap_noPersist.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "89b681276d5d00516254": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf1_lsnmap.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "6b9ae00561e9ee27ae51": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf1_lsnmap_noPersist.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "25fccaa05afc37688de9": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf2_bitmap.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "2c4c9f5efed1c88765c1": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf2_bitmapHash.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "9e17e844d78a82e4ddeb": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf2_lsnmap.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "50c65cc8094a4a99d8f2": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf2_lsnmap_base.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "c0a81b70e7edf50dfcb0": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCapture.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4_rf2_lsnmap_localCut.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "a57808dd8272400506cf": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_barrier_safe.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "ce72dea6201db347ae5a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_cow_safe.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "8973587c2d2b3341ae05": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_red_copyAfter.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "580286e192809e5b9aaf": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_red_copyAtFlush.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "09d683b6d2f72ecaec8a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_red_earlyRelease.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "64cb3108af5181c769f2": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_red_noChunkLock.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "32d5c9788ca25d49c15a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_red_noCopy.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "3c7c851e4d990d023e1b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_red_sideReuse.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "505917b48649be643fa5": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_wit_CASAfterWindowWrite.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "46e8ac8745c391dcd8c5": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_wit_CrashDroppedSide.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "cef80add56d3d1de62ae": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4c_wit_WriteInWindow.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "95a00001dd1142d6a425": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW2.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4r2_barrier_safe.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "94a3ac0ac7c6e0fbcd1e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW2.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4r2_cow_safe.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "d172db203ceab330b539": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW2.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4r2_red_abortNoJoin.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "442c30b32cff63a491b2": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW2.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4r2_red_noChunkLock.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "5719d9083f0dda21af7d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW2.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4r2_red_noCopy.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e234b60a3e98d50d063c": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW2.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4r2_wit_AbortWhileSaving.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "86ae538147dde2d70a03": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW2.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4r2_wit_CASAfterAbort.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "ebd53a06335756c5675a": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/CutCOW2.tla",
+      "config": "seaweed-block/docs/spec/cfg/S4r2_wit_SaveUsedByCopier.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "9f4968a07a7c465c74a6": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicationFailover.tla",
+      "config": "seaweed-block/docs/spec/cfg/S6_design.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "2992591296d9ea3d14fa": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicationFailover.tla",
+      "config": "seaweed-block/docs/spec/cfg/S6_design_big.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "146a454e11cfa62483fe": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicationFailover.tla",
+      "config": "seaweed-block/docs/spec/cfg/S6_reach_handoff.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "6e116cb23f40c42b4598": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicationFailover.tla",
+      "config": "seaweed-block/docs/spec/cfg/S6_red_localCut.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "6769c75a04249502f3d5": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicationFailover.tla",
+      "config": "seaweed-block/docs/spec/cfg/S6_red_noEvidence.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "1acf09e6649258aa0c2b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ReplicationFailover.tla",
+      "config": "seaweed-block/docs/spec/cfg/S6_red_noFence.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "9cbb06034347470a481f": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/RetentionGCMulti.tla",
+      "config": "seaweed-block/docs/spec/cfg/S9b_reach.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "01c0d6e3385cce4b3527": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/mut_abandon_unsettled.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "c3e23be8338020b4d64e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/mut_absent_is_end.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "4f80c4bfc878831c5c96": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/mut_cursor_before_effects.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "edab61e8700e5accb772": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/mut_head_before_durable.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "cab892760c49ecc5ddd6": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/mut_retire_before_cursor.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e49302483cef79765e1b": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/mut_retire_by_membership.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "2f9ea3ebad674e6ba66e": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/mut_sweep_ignores_session.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "9200c258549336d54d73": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/safe_chain.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "61f6779c9969d2312edc": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/wit_WitConsumed.cfg",
+      "status": "witness-match",
+      "reference": 11,
+      "extended": true
+    },
+    "9fe1313caac3682820ad": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/wit_WitOrphanSwept.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "5d7a57c3dc6058c4f954": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/wit_WitRefusedLanded.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "97ffe0074c9a54a33ff3": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/pagechain/PageChain.tla",
+      "config": "seaweed-block/docs/spec/pagechain/cfg/wit_WitSecondAttempt.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "0f4fd498e48d22e61b63": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence1.tla",
+      "config": "rollcall/tla/Presence1_w1.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "c111bfb995ac5c498c5b": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence2.tla",
+      "config": "rollcall/tla/Presence2_w2.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "5730aa77407679151d6c": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence4.tla",
+      "config": "rollcall/tla/Presence4_w1.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "fe0e00504b7817af3e06": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence5.tla",
+      "config": "rollcall/tla/Presence5_w1.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
     }
   }
 }
