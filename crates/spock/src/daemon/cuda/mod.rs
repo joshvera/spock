@@ -60,6 +60,9 @@ struct Check<P> {
     max_distinct: Option<u64>,
     coi: bool,
     por: bool,
+    rewrites: bool,
+    sleep: bool,
+    sleep_after: u64,
     cache: Option<PathBuf>,
 }
 
@@ -145,6 +148,9 @@ pub fn check(
         coi,
         por,
         auto_symmetry,
+        rewrites,
+        sleep,
+        sleep_after,
     } = *opts;
     if progress
         || max_generated.is_some()
@@ -155,7 +161,8 @@ pub fn check(
         return Err("check requires local options".into());
     }
     let cache = cache.map(std::path::absolute).transpose().map_err(|e| e.to_string())?;
-    let job = Check { program, workers, max_distinct, coi, por, cache };
+    let job =
+        Check { program, workers, max_distinct, coi, por, rewrites, sleep, sleep_after, cache };
     let mut client = Client::connect_for_cuda()?;
     let (pid, result) = exchange(&mut client, Some(job))?;
     let result = match result {
@@ -190,6 +197,9 @@ fn run(session: &mut CudaSession, line: &str) -> Result<Answer, String> {
         coi: job.coi,
         por: job.por,
         auto_symmetry: false,
+        rewrites: job.rewrites,
+        sleep: job.sleep,
+        sleep_after: job.sleep_after,
     };
     spock_engine::memory::reset_oom();
     match session.check(&job.program, &options, job.cache.as_deref())? {
