@@ -310,6 +310,27 @@ fn emit_layout(
     opts: &EmitOptions,
     original: Option<&TlaModule>,
 ) -> EmitOutput {
+    use crate::cfg::{AssignKind, CfgVal};
+    // A conflicting source assignment cannot be resolved by picking a
+    // different emitted identifier. Do not return an executable model.
+    let mut bindings = HashMap::new();
+    for a in cfg.constants.iter().filter(|a| a.module.is_none()) {
+        if let Some(previous) = bindings.insert(&a.name, &a.kind)
+            && previous != &a.kind
+            && (matches!(previous, AssignKind::Value(CfgVal::ModelValue(_)))
+                || matches!(a.kind, AssignKind::Value(CfgVal::ModelValue(_))))
+        {
+            let reason =
+                format!("ambiguous model value for {}: conflicting .cfg assignments", a.name);
+            return EmitOutput {
+                code: String::new(),
+                formatted: false,
+                typecheck_errors: vec![reason],
+                diagnostics: env.diagnostics.clone(),
+                optimizations_applied: vec![],
+            };
+        }
+    }
     // Option has only one None. Even sentinels introduced in separate domains
     // can meet later through state equality or assignment. Until we preserve
     // their identities, refuse before producing a runnable, lossy model.
@@ -413,7 +434,12 @@ fn emit_layout(
     if !env.str_atom_members.is_empty() {
         let mut labels: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
         for (literal, (name, constant)) in &env.str_atom_members {
-            if let Some(atom) = env.consts.get(constant).and_then(|c| c.model_value.as_deref()) {
+            if let Some(atom) = env
+                .consts
+                .values()
+                .find(|c| c.spock_name == *constant)
+                .and_then(|c| c.model_value.as_deref())
+            {
                 labels.entry(name).or_default().push((literal, atom));
             }
         }
@@ -9545,7 +9571,7 @@ impl<'a> Emitter<'a> {
         // A configured model value can share the spelling of a state
         // variable. Follow the lexical lookup order used by infer_expr.
         if self.env.atom_members.contains_key(name) {
-            return safe_atom_name(name);
+            return self.env.atom_name(name).to_owned();
         }
         if let Some(ty) = self.env.set_def_types.get(name) {
             return self.emit_named_domain(name, ty, scope);
@@ -15994,6 +16020,11 @@ impl<'a> Emitter<'a> {
             }
             free_idents(&d.body, &mut refs);
         }
+        for ci in self.env.consts.values() {
+            if let Some(expr) = &ci.derived_expr {
+                free_idents(expr, &mut refs);
+            }
+        }
         for a in &self.module.assumes {
             free_idents(&a.expr, &mut refs);
         }
@@ -16001,6 +16032,11 @@ impl<'a> Emitter<'a> {
     }
 
     fn is_bare_mv_const(&self, ci: &crate::infer::ConstInfo) -> bool {
+        if ci.derived_expr.is_some() {
+            // An operator override names a value, possibly another constant.
+            // Its rendered identifier does not establish a fresh model atom.
+            return false;
+        }
         let Some(mv) = &ci.model_value else {
             return false;
         };
@@ -16052,12 +16088,10 @@ impl<'a> Emitter<'a> {
 
         for at in self.env.atom_types.values() {
             if !at.model_atoms.is_empty() {
-                let safe_atoms: Vec<String> =
-                    at.model_atoms.iter().map(|a| safe_atom_name(a)).collect();
                 out.push_str(&format!(
-                    "    type {} = {{{}}};\n",
+                    "    type {} = {};\n",
                     at.spock_name,
-                    safe_atoms.join(", ")
+                    self.env.render_atom_set(&at.model_atoms)
                 ));
             }
         }
@@ -16076,17 +16110,15 @@ impl<'a> Emitter<'a> {
                     out.push_str(&format!("    const {} = {expr_str};\n", ci.spock_name));
                     continue;
                 }
-                let rendered_mv =
-                    if matches!(ci.ty, Ty::Atom(_)) && !mv.contains('{') && !mv.contains(' ') {
-                        safe_atom_name(mv)
-                    } else if matches!(&ci.ty, Ty::Set(t) if matches!(**t, Ty::Atom(_)))
-                        && let Some(items) = mv.strip_prefix('{').and_then(|v| v.strip_suffix('}'))
-                    {
-                        let safe = items.split(", ").map(safe_atom_name).collect::<Vec<_>>();
-                        format!("{{{}}}", safe.join(", "))
-                    } else {
-                        mv.clone()
-                    };
+                let rendered_mv = if ci.derived_expr.is_none()
+                    && matches!(ci.ty, Ty::Atom(_))
+                    && !mv.contains('{')
+                    && !mv.contains(' ')
+                {
+                    self.env.atom_name(mv).to_owned()
+                } else {
+                    mv.clone()
+                };
                 out.push_str(&format!("    const {} = {rendered_mv};\n", ci.spock_name));
             }
         }
@@ -17507,16 +17539,6 @@ fn expr_contains_if(expr: &Expr) -> bool {
             expr_contains_if(base) || updates.iter().any(|u| expr_contains_if(&u.value))
         }
         _ => false,
-    }
-}
-
-fn safe_atom_name(name: &str) -> String {
-    match name {
-        "any" | "all" | "exists" | "in" | "let" | "fn" | "type" | "struct" | "impl" | "model"
-        | "action" | "require" | "choose" | "one_of" | "match" | "if" | "else" | "self"
-        | "Self" | "true" | "false" | "return" | "const" | "for" | "where" | "use" | "test"
-        | "assert" | "assume" | "property" | "invariant" => format!("{name}_v"),
-        _ => name.to_string(),
     }
 }
 

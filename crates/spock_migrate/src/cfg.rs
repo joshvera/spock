@@ -24,7 +24,7 @@ pub struct ConstAssignment {
     pub kind: AssignKind,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssignKind {
     /// `C = val` (model value, int, bool, string, or nested set of values).
     Value(CfgVal),
