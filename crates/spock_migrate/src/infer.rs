@@ -1379,12 +1379,25 @@ pub(super) fn infer_with_string_enums(
             || cfg.symmetry.as_deref() == Some(&def.name)
             || cfg.specification.as_deref() == Some(&def.name)
             || matches!(def.body.kind, ExprKind::ModuleRef { .. });
-        let unwrap_opt_map_key = |ty: Ty, vars: &BTreeMap<String, Ty>| -> Ty {
-            if let Ty::Map(k, v) = &ty
-                && let Ty::Option(kin) = k.as_ref()
-            {
-                let candidate = Ty::Map(kin.clone(), v.clone());
-                if vars.values().any(|vt| *vt == candidate) && !vars.values().any(|vt| *vt == ty) {
+        // Map parameters may be forwarded through several operators. Align
+        // their keys with the final state type, unless a state map still
+        // has the inferred signature and the match would be ambiguous.
+        let align_map_key = |ty: Ty| -> Ty {
+            if let Ty::Map(k, v) = &ty {
+                let key = match k.as_ref() {
+                    Ty::Option(inner) => inner.clone(),
+                    Ty::Nat => Box::new(Ty::Int),
+                    _ => return ty,
+                };
+                let candidate = Ty::Map(key, v.clone());
+                if !env.vars.values().any(|vt| *vt == ty)
+                    && env.vars.iter().any(|(name, vt)| {
+                        *vt == candidate
+                            && (matches!(k.as_ref(), Ty::Option(_))
+                                || (!env.typeok_covered_vars.contains(name)
+                                    && !env.total_maps.contains(name)))
+                    })
+                {
                     return candidate;
                 }
             }
@@ -1404,7 +1417,7 @@ pub(super) fn infer_with_string_enums(
             .enumerate()
             .map(|(i, (n, t))| {
                 let mut ft = finalize_ty(
-                    unwrap_opt_map_key(solver.resolve(&t), &env.vars),
+                    align_map_key(solver.resolve(&t)),
                     &format!("param {n} of {}", def.name),
                     diag_sink,
                 );
@@ -1451,11 +1464,7 @@ pub(super) fn infer_with_string_enums(
         } else if class.is_action {
             Ty::Bool
         } else {
-            finalize_ty(
-                unwrap_opt_map_key(ret, &env.vars),
-                &format!("return of {}", def.name),
-                diag_sink,
-            )
+            finalize_ty(align_map_key(ret), &format!("return of {}", def.name), diag_sink)
         };
         env.ops.insert(
             def.name.clone(),

@@ -208,3 +208,24 @@ Bad == DOMAIN entries = {}
     run(tla, "INVARIANT Good\n", 2, false);
     run(tla, "INVARIANT Bad\n", 0, true);
 }
+
+#[test]
+fn helpers_accept_partial_maps_with_widened_keys() {
+    let tla = r"---- MODULE Helpers ----
+EXTENDS Naturals, Sequences
+VARIABLES log, i
+Entry == [term: Nat]
+TypeOK == /\ DOMAIN log \subseteq Nat
+          /\ log = [k \in DOMAIN log |-> log[k]]
+          /\ \A k \in DOMAIN log: log[k] \in Seq(Entry)
+          /\ i \in Nat
+Get(m,t) == IF t \in DOMAIN m THEN m[t] ELSE <<[term |-> 0]>>
+Valid(m,t) == Get(m,t)[1].term = t
+Init == /\ log = [k \in 0..0 |-> <<[term |-> 0]>>] /\ i = 0
+Next == /\ i' = 1 /\ log' = [k \in {1} |-> <<[term |-> 1]>>]
+Good == Valid(log,i)
+Bad == Valid(log,0) /\ i # 1
+====";
+    run(tla, "INVARIANT Good\n", 2, false);
+    run(tla, "INVARIANT Bad\n", 0, true);
+}
