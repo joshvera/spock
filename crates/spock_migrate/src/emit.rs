@@ -1,6 +1,7 @@
 //! Idiomatic, optimizing Spock code emitter with formatting and type-check validation.
 
 mod enabled;
+mod guard_order;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -63,6 +64,8 @@ struct Emitter<'a> {
     split_vars: HashMap<String, SplitTagVar>,
     /// TLA+ op name -> Spock method/fn name.
     op_names: HashMap<String, String>,
+    /// Specialized predicate bodies reached in positive action positions.
+    guard_methods: BTreeMap<String, String>,
     /// Expensive constant-level 0-arg pure TLA+ ops hoisted to Spock `const` (evaluated once at
     /// startup instead of re-running `choose r in maps(...)` on every state!).
     const_hoisted_ops: HashMap<String, String>,
@@ -285,6 +288,7 @@ fn emit_layout(
         inline_subactions,
         split_vars,
         op_names,
+        guard_methods: BTreeMap::new(),
         const_hoisted_ops: HashMap::new(),
         var_names,
         opts_applied,
@@ -600,7 +604,7 @@ impl<'a> Emitter<'a> {
                         sig.ret.render()
                     ));
                 } else {
-                    self.emit_fn(def, sig, false, &mut out);
+                    self.emit_fn(def, sig, false, None, &mut out);
                 }
             }
         }
@@ -765,11 +769,14 @@ impl<'a> Emitter<'a> {
                 } else if sig.is_temporal {
                     self.emit_temporal_fn(def, &mut out);
                 } else {
-                    self.emit_fn(def, sig, true, &mut out);
+                    self.emit_fn(def, sig, true, None, &mut out);
                 }
             }
         }
 
+        for method in self.guard_methods.values() {
+            out.push_str(method);
+        }
         let step_constraints = self.emit_action_constraints(&mut out);
         out.push_str("}\n\n");
 
@@ -2388,9 +2395,10 @@ impl<'a> Emitter<'a> {
         def: &OpDef,
         sig: &crate::infer::OpSig,
         is_method: bool,
+        guard_name: Option<&str>,
         out: &mut String,
     ) {
-        let fname = self.op_names[&def.name].clone();
+        let fname = guard_name.unwrap_or(&self.op_names[&def.name]).to_owned();
         let mut scope = Scope::new(is_method);
         let mut param_strs = Vec::new();
         if is_method {
@@ -2402,7 +2410,11 @@ impl<'a> Emitter<'a> {
             scope.local_tys.insert(pname.clone(), pty.clone());
             param_strs.push(format!("{sp}: {}", pty.render()));
         }
-        let body = self.emit_expr(&def.body, &scope, Some(&sig.ret));
+        let body = if guard_name.is_some() {
+            self.emit_guard_value(&def.body, &scope)
+        } else {
+            self.emit_expr(&def.body, &scope, Some(&sig.ret))
+        };
         let indent = if is_method { "    " } else { "" };
         out.push_str(&format!(
             "{indent}fn {fname}({}) -> {} {{\n{indent}    {body}\n{indent}}}\n\n",
@@ -3818,7 +3830,13 @@ impl<'a> Emitter<'a> {
         // TLC binds variables as conjuncts are encountered. A direct read of an
         // unbound variable is an evaluation error, even if a later conjunct
         // would supply it. Keep the failure behind preceding guards.
+        // Once every field has been assigned TLC evaluates remaining
+        // conjuncts as expressions, including universal quantifiers.
+        let mut first_value_guard = None;
         for c in flat_conjs {
+            if assigns.len() + choices.len() == self.var_set.len() {
+                first_value_guard.get_or_insert(guards.len());
+            }
             match &c.kind {
                 ExprKind::Infix(InfixOp::Eq, lhs, rhs) => {
                     if let ExprKind::Ident(v) = &lhs.kind
@@ -4040,17 +4058,17 @@ impl<'a> Emitter<'a> {
         body_lines.extend(let_stmts);
 
         let mut post_state_guards = Vec::new();
-        for g in &guards {
+        for (index, g) in guards.iter().enumerate() {
+            let as_action = first_value_guard.is_none_or(|first| index < first);
             let mut ids = HashSet::new();
             free_idents(g, &mut ids);
             let calls_state_method = ids.iter().any(|id| {
                 self.env.ops.get(id).is_some_and(|s| s.uses_state && !s.is_action && !s.is_temporal)
             });
             if calls_state_method {
-                post_state_guards.push(g);
+                post_state_guards.push((g, as_action));
             } else {
-                let gs = self.emit_expr(g, &scope, Some(&Ty::Bool));
-                body_lines.push(format!("require {gs};"));
+                body_lines.push(self.emit_init_guard(g, &scope, as_action));
             }
         }
 
@@ -4089,10 +4107,9 @@ impl<'a> Emitter<'a> {
         } else {
             body_lines.push(format!("let init_state = State {{ {} }};", fields.join(", ")));
             let post_scope = Scope::new(true);
-            for g in post_state_guards {
-                let gs =
-                    self.emit_expr(g, &post_scope, Some(&Ty::Bool)).replace("self.", "init_state.");
-                body_lines.push(format!("require {gs};"));
+            for (g, as_action) in post_state_guards {
+                let guard = self.emit_init_guard(g, &post_scope, as_action);
+                body_lines.push(guard.replace("self.", "init_state."));
             }
             body_lines.push("init_state".to_string());
         }
@@ -4900,10 +4917,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Infix(InfixOp::Implies, p, alts) => (Some(p), alts.as_ref()),
             _ => (None, body.as_ref()),
         };
-        let branches = split_disjuncts(alternatives);
-        let [a, b] = branches.as_slice() else {
-            return None;
-        };
+        let branches = guard_order::branches(alternatives)?;
         if self.empty_binder(bounds)
             || matches!(&bound.domain.kind, ExprKind::Ident(n) if self.split_vars.contains_key(n))
         {
@@ -4912,8 +4926,8 @@ impl<'a> Emitter<'a> {
         let mut inner = scope.clone();
         let binder = self.emit_binders_into(bounds, scope, &mut inner);
         let item = inner.locals.get(name)?.clone();
-        let left = self.emit_expr(a, &inner, Some(&Ty::Bool));
-        let right = self.emit_expr(b, &inner, Some(&Ty::Bool));
+        let left = self.emit_guard_value(&branches[0], &inner);
+        let right = self.emit_guard_value(&branches[1], &inner);
         let (left, right) = if let Some(p) = premise {
             let cond = self.emit_expr(p, &inner, Some(&Ty::Bool));
             // Encode a skipped element as just the left arm matching.
@@ -4923,7 +4937,10 @@ impl<'a> Emitter<'a> {
         };
         // Both alternatives must be evaluated at each reached element.
         // 'all' stops before the next element if neither is possible.
-        let valid = format!("all {binder} {{ ({left}, {right}) != (false, false) }}");
+        let predicate = format!("({left}, {right}) != (false, false)");
+        let valid = self
+            .ordered_all(bounds, &inner, &predicate)
+            .unwrap_or_else(|| format!("all {binder} {{ {predicate} }}"));
         let both = format!("{{{item} for {binder} if ({left}) && ({right})}}");
         Some((valid, both))
     }
@@ -5030,7 +5047,7 @@ impl<'a> Emitter<'a> {
                 let middle = arms.len();
                 arms.extend(split_disjuncts(else_br));
                 if middle <= 1 && arms.len() - middle <= 1 {
-                    return format!("require {};", self.emit_expr(guard, scope, Some(&Ty::Bool)));
+                    return format!("require {};", self.emit_guard_value(guard, scope));
                 }
                 // Choose only among the selected branch's disjuncts. The
                 // condition is evaluated once and the other branch stays lazy.
@@ -5039,10 +5056,10 @@ impl<'a> Emitter<'a> {
                 let no = indices(middle, arms.len());
                 (arms, format!("if {condition} {{ {yes} }} else {{ {no} }}"))
             }
-            _ => return format!("require {};", self.emit_expr(guard, scope, Some(&Ty::Bool))),
+            _ => return format!("require {};", self.emit_guard_value(guard, scope)),
         };
         if arms.len() < 2 {
-            return format!("require {};", self.emit_expr(guard, scope, Some(&Ty::Bool)));
+            return format!("require {};", self.emit_guard_value(guard, scope));
         }
         let name = fresh_local_name("guard_arm", scope);
         let mut out = format!("let {name} = one_of({domain}); require ");
@@ -5062,7 +5079,7 @@ impl<'a> Emitter<'a> {
                 // Every successful witness of the chosen disjunct produces
                 // a successor. Unchosen arms must contribute exactly one
                 // neutral choice and must not evaluate their domain.
-                let predicate = self.emit_expr(body, &inner, Some(&Ty::Bool));
+                let predicate = self.emit_guard_value(body, &inner);
                 let path = fresh_local_name("guard_path", scope);
                 choices.push_str(&format!(" let {path} = one_of(if {name} == {i} {{ {{Some({item}) for {item} in {domain} if {predicate}}} }} else {{ {{None}} }});"));
                 // The preceding guard is part of this arm. It must succeed
@@ -5071,10 +5088,10 @@ impl<'a> Emitter<'a> {
                     "true".into()
                 } else {
                     let tests = ExprKind::ConjList(prefix.iter().copied().cloned().collect());
-                    self.emit_expr(&Expr::new(tests, arm.span), scope, Some(&Ty::Bool))
+                    self.emit_guard_value(&Expr::new(tests, arm.span), scope)
                 }
             } else {
-                self.emit_expr(arm, scope, Some(&Ty::Bool))
+                self.emit_guard_value(arm, scope)
             };
             if i + 1 == arms.len() {
                 out.push_str(&format!("{{ {value} }};"));
