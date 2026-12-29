@@ -577,7 +577,7 @@ impl<'a> Emitter<'a> {
                     || matches!(&def.body.kind, ExprKind::RecordSet(fs)
                         if fs.iter().any(|(_, v)| matches!(&v.kind, ExprKind::Apply { callee, .. }
                             if matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
-                                && !self.env.cfg_overrides.contains_key("Seq")))))
+                                && self.is_builtin_call("Seq")))))
             {
                 continue;
             }
@@ -1385,7 +1385,7 @@ impl<'a> Emitter<'a> {
                 if let ExprKind::Ident(f) = &callee.kind
                     && f == "Seq"
                     && args.len() == 1
-                    && !self.env.cfg_overrides.contains_key("Seq")
+                    && self.is_builtin_call("Seq")
                     && let Ty::Seq(et) = eff_ty
                 {
                     return self.set_expr_exact_match_ty(&args[0], et, None, depth + 1);
@@ -1509,8 +1509,7 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(f) = &callee.kind {
-                    if f == "Seq" && args.len() == 1 && !self.env.cfg_overrides.contains_key("Seq")
-                    {
+                    if f == "Seq" && args.len() == 1 && self.is_builtin_call("Seq") {
                         return true;
                     }
                     let eff_f = self.env.cfg_overrides.get(f).map(String::as_str).unwrap_or(f);
@@ -1952,7 +1951,7 @@ impl<'a> Emitter<'a> {
         if let ExprKind::Apply { callee, args } = &rhs.kind
             && matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
             && args.len() == 1
-            && !self.env.cfg_overrides.contains_key("Seq")
+            && self.is_builtin_call("Seq")
         {
             if let Some(Ty::Map(kt, vt)) = eff_ty {
                 let kv = fresh_local_name("_k", scope);
@@ -4655,7 +4654,7 @@ impl<'a> Emitter<'a> {
                     def.name
                 ));
             }
-            if needs_sequence(context, &def.name) {
+            if needs_sequence(context, &def.name, self) {
                 hint = self.sequence_type(&def.body, scope);
             }
         }
@@ -8941,7 +8940,7 @@ impl<'a> Emitter<'a> {
                 && let ExprKind::Apply { callee, args } = &inner.kind
                 && matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
                 && args.len() == 1
-                && !self.env.cfg_overrides.contains_key("Seq")
+                && self.is_builtin_call("Seq")
             {
                 let l = self.emit_expr(lhs, scope, None);
                 let s_dom = self.emit_set_value(&args[0], scope);
@@ -8960,7 +8959,7 @@ impl<'a> Emitter<'a> {
                 && let (fk, Expr { kind: ExprKind::Apply { callee: sc, args: sa }, .. }) = &fs[0]
                 && matches!(&sc.kind, ExprKind::Ident(n) if n == "Seq")
                 && sa.len() == 1
-                && !self.env.cfg_overrides.contains_key("Seq")
+                && self.is_builtin_call("Seq")
             {
                 let mut smap = HashMap::new();
                 for (p, a) in def.params.iter().zip(args) {
@@ -8982,7 +8981,7 @@ impl<'a> Emitter<'a> {
                 && args.len() == 1
                 && let ExprKind::Ident(sn) = &callee.kind
                 && sn == "Seq"
-                && !self.env.cfg_overrides.contains_key("Seq")
+                && self.is_builtin_call("Seq")
             {
                 let l = self.emit_expr(lhs, scope, None);
                 let l_recv = wrap_recv(&l, lhs);
@@ -9039,7 +9038,7 @@ impl<'a> Emitter<'a> {
                         | ExprKind::FuncSet { .. }
                 ) || matches!(&dom.kind, ExprKind::Apply { callee, args } if {
                     if let ExprKind::Ident(f) = &callee.kind {
-                        if f == "Seq" && args.len() == 1 {
+                        if f == "Seq" && self.is_builtin_call(f) && args.len() == 1 {
                             true
                         } else {
                             let eff_f = self.env.cfg_overrides.get(f).map(String::as_str).unwrap_or(f);
@@ -9168,7 +9167,7 @@ impl<'a> Emitter<'a> {
                     } else if let ExprKind::Apply { callee: sc, args: sargs } = &codomain.kind
                         && sargs.len() == 1
                         && matches!(&sc.kind, ExprKind::Ident(sn) if sn == "Seq")
-                        && !self.env.cfg_overrides.contains_key("Seq")
+                        && self.is_builtin_call("Seq")
                     {
                         let elem_dom = self.emit_set_value(&sargs[0], scope);
                         format!("all _e in {l_recv}[_k].elements() {{ _e in {elem_dom} }}")
@@ -9192,7 +9191,7 @@ impl<'a> Emitter<'a> {
             if let ExprKind::Apply { callee, args } = &rhs.kind
                 && matches!(&callee.kind, ExprKind::Ident(n) if n == "Seq")
                 && args.len() == 1
-                && !self.env.cfg_overrides.contains_key("Seq")
+                && self.is_builtin_call("Seq")
             {
                 let l = self.emit_expr(lhs, scope, None);
                 let recv = wrap_recv(&l, lhs);
@@ -9888,7 +9887,7 @@ impl<'a> Emitter<'a> {
             {
                 // Seq({}) contains only the empty sequence. With any
                 // element there is a sequence of every length.
-                if self.env.cfg_overrides.contains_key("Seq") || self.defs.contains_key("Seq") {
+                if !self.is_builtin_call("Seq") {
                     return None;
                 }
                 match test {
@@ -10037,6 +10036,10 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn is_builtin_call(&self, name: &str) -> bool {
+        !self.defs.contains_key(name) && !self.env.cfg_overrides.contains_key(name)
+    }
+
     fn emit_apply(
         &mut self,
         callee: &Expr,
@@ -10072,7 +10075,9 @@ impl<'a> Emitter<'a> {
         if let ExprKind::Ident(fname) = &callee.kind {
             // Parameterized `.cfg` operator override (e.g. `Seq <- LimitedSeq`, `Send <- MCSend`)!
             if let Some(target) = self.env.cfg_overrides.get(fname).cloned()
-                && self.defs.get(target.as_str()).is_some_and(|d| !d.params.is_empty())
+                && (self.defs.get(target.as_str()).is_some_and(|d| !d.params.is_empty())
+                    || (crate::parse::collection_owner(&target).is_some()
+                        && self.is_builtin_call(&target)))
             {
                 let target_callee = Expr::new(ExprKind::Ident(target), callee.span);
                 return self.emit_apply(&target_callee, args, scope, expected);
@@ -10137,6 +10142,7 @@ impl<'a> Emitter<'a> {
                 let inlined = subst_expr(&d.body, &bindings);
                 return format!("({})", self.emit_expr(&inlined, scope, expected));
             }
+            let builtin = self.is_builtin_call(fname);
             match fname.as_str() {
                 "IsFiniteSet" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
                     if let Some(test) = self.emit_set_test(&args[0], scope, SetTest::Finite, 0) {
@@ -10336,7 +10342,7 @@ impl<'a> Emitter<'a> {
                         .clone();
                     return format!("{helper}({r}.node, {r}.edge)");
                 }
-                "Cardinality" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                "Cardinality" if builtin && args.len() == 1 => {
                     if self.known_empty_set(&args[0]) == Some(true) {
                         return "0".into();
                     }
@@ -10448,7 +10454,7 @@ impl<'a> Emitter<'a> {
                         "(all {x} in {s}, {y} in {s} {{ {x} != {y} ==> {helper}({r}, {s})[({x}, {y})] }})"
                     );
                 }
-                "LongestCommonPrefix" if args.len() == 1 => {
+                "LongestCommonPrefix" if builtin && args.len() == 1 => {
                     let s = self.emit_expr(&args[0], scope, None);
                     let elem_ty = match self.guess_expr_ty(&args[0], scope) {
                         Some(Ty::Set(seq)) => match seq.as_ref() {
@@ -10465,7 +10471,7 @@ impl<'a> Emitter<'a> {
                         .clone();
                     return format!("{helper}({s})");
                 }
-                "Transpose" if args.len() == 1 => {
+                "Transpose" if builtin && args.len() == 1 => {
                     let g = self.emit_expr(&args[0], scope, None);
                     let g_recv = wrap_recv(&g, &args[0]);
                     if let Some(Ty::Struct(sn)) = self.guess_expr_ty(&args[0], scope)
@@ -10497,7 +10503,7 @@ impl<'a> Emitter<'a> {
                     let b = self.emit_expr(&args[1], scope, Some(&Ty::Int));
                     return format!("_bitxor({a}, {b})");
                 }
-                "SelectSeq" if args.len() == 2 => {
+                "SelectSeq" if builtin && args.len() == 2 => {
                     let seq = self.sequence_type(&args[0], scope);
                     let s = self.emit_expr(&args[0], scope, seq.as_ref());
                     let elem_ty = match seq.or_else(|| self.guess_expr_ty(&args[0], scope)) {
@@ -10533,7 +10539,7 @@ impl<'a> Emitter<'a> {
                         .clone();
                     return format!("{helper}({s}, {pred})");
                 }
-                "IsStrictPrefix" if args.len() == 2 => {
+                "IsStrictPrefix" if builtin && args.len() == 2 => {
                     let b_ty = self.guess_expr_ty(&args[1], scope);
                     let a = self.emit_expr(&args[0], scope, b_ty.as_ref());
                     let b = self.emit_expr(&args[1], scope, None);
@@ -10543,7 +10549,7 @@ impl<'a> Emitter<'a> {
                         "({ar}.len() < {br}.len() && {br}.slice(0, {ar}.len()) == {a})"
                     );
                 }
-                "IsPrefix" if args.len() == 2 => {
+                "IsPrefix" if builtin && args.len() == 2 => {
                     let b_ty = self.guess_expr_ty(&args[1], scope);
                     let a = self.emit_expr(&args[0], scope, b_ty.as_ref());
                     let b = self.emit_expr(&args[1], scope, None);
@@ -10553,7 +10559,7 @@ impl<'a> Emitter<'a> {
                         "({ar}.len() <= {br}.len() && {br}.slice(0, {ar}.len()) == {a})"
                     );
                 }
-                "IsTreeWithRoot" if args.len() == 2 => {
+                "IsTreeWithRoot" if builtin && args.len() == 2 => {
                     let g = self.emit_expr(&args[0], scope, None);
                     let r = self.emit_expr(&args[1], scope, None);
                     let g_recv = wrap_recv(&g, &args[0]);
@@ -10595,30 +10601,30 @@ impl<'a> Emitter<'a> {
                     };
                     return format!("{helper}({g_recv}.node, {edges_expr}, {r})");
                 }
-                "SetToBag" if args.len() == 1 => {
+                "SetToBag" if builtin && args.len() == 1 => {
                     let s = self.emit_expr(&args[0], scope, None);
                     let x = fresh_local_name("_x", scope);
                     return format!("{{{x} -> 1 for {x} in {s}}}");
                 }
-                "BagToSet" if args.len() == 1 => {
+                "BagToSet" if builtin && args.len() == 1 => {
                     let b = self.emit_expr(&args[0], scope, None);
                     let br = wrap_recv(&b, &args[0]);
                     let k = fresh_local_name("_k", scope);
                     return format!("{{{k} for {k} in {br}.keys() if {br}[{k}] > 0}}");
                 }
-                "BagIn" if args.len() == 2 => {
+                "BagIn" if builtin && args.len() == 2 => {
                     let e = self.emit_expr(&args[0], scope, None);
                     let b = self.emit_expr(&args[1], scope, None);
                     let br = wrap_recv(&b, &args[1]);
                     return format!("({e} in {br}.keys() && {br}[{e}] > 0)");
                 }
-                "CopiesIn" if args.len() == 2 => {
+                "CopiesIn" if builtin && args.len() == 2 => {
                     let e = self.emit_expr(&args[0], scope, None);
                     let b = self.emit_expr(&args[1], scope, None);
                     let br = wrap_recv(&b, &args[1]);
                     return format!("(if {e} in {br}.keys() {{ {br}[{e}] }} else {{ 0 }})");
                 }
-                "BagAdd" if args.len() == 2 => {
+                "BagAdd" if builtin && args.len() == 2 => {
                     let b = self.emit_expr(&args[0], scope, None);
                     let e = self.emit_expr(&args[1], scope, None);
                     let br = wrap_recv(&b, &args[0]);
@@ -10627,7 +10633,7 @@ impl<'a> Emitter<'a> {
                         "{{{k} -> if {k} == {e} {{ (if {k} in {br}.keys() {{ {br}[{k}] }} else {{ 0 }}) + 1 }} else {{ {br}[{k}] }} for {k} in {br}.keys() | {{{e}}}}}"
                     );
                 }
-                "BagRemove" if args.len() == 2 => {
+                "BagRemove" if builtin && args.len() == 2 => {
                     let b = self.emit_expr(&args[0], scope, None);
                     let e = self.emit_expr(&args[1], scope, None);
                     let br = wrap_recv(&b, &args[0]);
@@ -10637,7 +10643,7 @@ impl<'a> Emitter<'a> {
                         "{{{k} -> if {k} == {e} {{ {br}[{k}] - 1 }} else {{ {br}[{k}] }} for {k} in {{{k2} for {k2} in {br}.keys() if {k2} != {e} || {br}[{k2}] > 1}}}}"
                     );
                 }
-                "Len" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                "Len" if builtin && args.len() == 1 => {
                     if matches!(&args[0].kind, ExprKind::TupleLit(xs) if xs.is_empty()) {
                         return "0".into();
                     }
@@ -10691,15 +10697,15 @@ impl<'a> Emitter<'a> {
                     }
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
-                "Head" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                "Head" if args.len() == 1 && builtin => {
                     let s = self.emit_sequence_operand(&args[0], scope);
                     return format!("{}.head()", wrap_recv(&s, &args[0]));
                 }
-                "Tail" if args.len() == 1 => {
+                "Tail" if builtin && args.len() == 1 => {
                     let s = self.emit_sequence_operand(&args[0], scope);
                     return format!("{}.tail()", wrap_recv(&s, &args[0]));
                 }
-                "Append" if args.len() == 2 => {
+                "Append" if builtin && args.len() == 2 => {
                     let s = self.emit_sequence_operand(&args[0], scope);
                     let recv = wrap_recv(&s, &args[0]);
                     let seq_elem_ty = match self.guess_expr_ty(&args[0], scope) {
@@ -10718,7 +10724,7 @@ impl<'a> Emitter<'a> {
                     let x = self.emit_expr(&args[1], scope, seq_elem_ty.as_ref());
                     return format!("{recv}.push({x})");
                 }
-                "BoundedSeq" if args.len() == 2 => {
+                "BoundedSeq" if builtin && args.len() == 2 => {
                     let elem_ty_str = match self.guess_expr_ty(&args[0], scope) {
                         Some(Ty::Set(et)) => et.render(),
                         _ => "Int".into(),
@@ -10733,7 +10739,7 @@ impl<'a> Emitter<'a> {
                     let hi_s = self.emit_expr(&args[1], scope, Some(&Ty::Int));
                     return format!("{helper}({s_str}, {hi_s})");
                 }
-                "SubSeq" if args.len() == 3 => {
+                "SubSeq" if builtin && args.len() == 3 => {
                     let s = self.emit_sequence_operand(&args[0], scope);
                     let m = self.emit_expr(&args[1], scope, Some(&Ty::Int));
                     let lo = self.emit_seq_index(&args[1], scope);
@@ -10744,7 +10750,7 @@ impl<'a> Emitter<'a> {
                     );
                 }
                 // `Range(f)` from TLCExt/Functions: `f.elements()` for Seq, `{ f[_k] for _k in f.keys() }` for Map.
-                "Range" if args.len() == 1 => {
+                "Range" if builtin && args.len() == 1 => {
                     let s = self.emit_expr(&args[0], scope, None);
                     let recv = wrap_recv(&s, &args[0]);
                     if matches!(self.guess_expr_ty(&args[0], scope), Some(Ty::Seq(_))) {
@@ -10753,9 +10759,9 @@ impl<'a> Emitter<'a> {
                     return format!("{{ {recv}[_k] for _k in {recv}.keys() }}");
                 }
                 // Optimization: `ToSet(SelectSeq(s, pred))` -> `{ x for x in s.elements() if pred(x) }`!
-                "ToSet" if args.len() == 1 => {
+                "ToSet" if builtin && args.len() == 1 => {
                     if let ExprKind::Apply { callee: inner_c, args: inner_a } = &args[0].kind
-                        && matches!(&inner_c.kind, ExprKind::Ident(n) if n == "SelectSeq")
+                        && matches!(&inner_c.kind, ExprKind::Ident(n) if n == "SelectSeq" && self.is_builtin_call(n))
                         && inner_a.len() == 2
                     {
                         let ss = self.emit_expr(&inner_a[0], scope, None);
@@ -11005,7 +11011,7 @@ impl<'a> Emitter<'a> {
                 || matches!(
                     &hi.kind,
                     ExprKind::Apply { callee, .. }
-                        if matches!(&callee.kind, ExprKind::Ident(f) if f == "Cardinality" || f == "Len")
+                        if matches!(&callee.kind, ExprKind::Ident(f) if matches!(f.as_str(), "Cardinality" | "Len") && self.is_builtin_call(f))
                 ))
         {
             let elem_ty = match expected {
@@ -11887,8 +11893,9 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
+                    let builtin = self.is_builtin_call(fname);
                     match fname.as_str() {
-                        "Head" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
+                        "Head" if builtin && args.len() == 1 => {
                             match self.guess_expr_ty(&args[0], scope) {
                                 Some(Ty::Seq(inner)) => return Some(*inner),
                                 Some(Ty::Tuple(ts)) if !ts.is_empty() => {
@@ -11898,11 +11905,15 @@ impl<'a> Emitter<'a> {
                             }
                         }
                         "SelectSeq"
-                            if args.len() == 2 && one_based_function(&args[0]).is_some() =>
+                            if builtin
+                                && args.len() == 2
+                                && one_based_function(&args[0]).is_some() =>
                         {
                             return self.sequence_type(&args[0], scope);
                         }
-                        "Tail" | "Append" | "SelectSeq" | "SubSeq" if !args.is_empty() => {
+                        "Tail" | "Append" | "SelectSeq" | "SubSeq"
+                            if builtin && !args.is_empty() =>
+                        {
                             return match self.guess_expr_ty(&args[0], scope) {
                                 Some(Ty::Seq(t)) => Some(Ty::Seq(t)),
                                 Some(Ty::Tuple(ts)) if !ts.is_empty() => {
@@ -11911,20 +11922,22 @@ impl<'a> Emitter<'a> {
                                 other => other,
                             };
                         }
-                        "ToSet" if args.len() == 1 => {
+                        "ToSet" if builtin && args.len() == 1 => {
                             if let Some(Ty::Seq(inner)) = self.guess_expr_ty(&args[0], scope) {
                                 return Some(Ty::Set(inner));
                             }
                         }
-                        "Range" if args.len() == 1 => match self.guess_expr_ty(&args[0], scope) {
-                            Some(Ty::Map(_, v)) => return Some(Ty::Set(v)),
-                            Some(Ty::Seq(v)) => return Some(Ty::Set(v)),
-                            _ => {}
-                        },
-                        "Transpose" if args.len() == 1 => {
+                        "Range" if builtin && args.len() == 1 => {
+                            match self.guess_expr_ty(&args[0], scope) {
+                                Some(Ty::Map(_, v)) => return Some(Ty::Set(v)),
+                                Some(Ty::Seq(v)) => return Some(Ty::Set(v)),
+                                _ => {}
+                            }
+                        }
+                        "Transpose" if builtin && args.len() == 1 => {
                             return self.guess_expr_ty(&args[0], scope);
                         }
-                        "Seq" if args.len() == 1 => {
+                        "Seq" if builtin && args.len() == 1 => {
                             let elem = match self.guess_expr_ty(&args[0], scope) {
                                 Some(Ty::Set(et)) => *et,
                                 _ => Ty::Int,
@@ -13733,13 +13746,13 @@ fn contains_division(e: &Expr) -> bool {
     found
 }
 
-fn needs_sequence(e: &Expr, name: &str) -> bool {
+fn needs_sequence(e: &Expr, name: &str, emitter: &Emitter<'_>) -> bool {
     let local = |x: &Expr| matches!(&x.kind, ExprKind::Ident(n) if n == name);
     let target =
         |x: &Expr| local(x) || matches!(&x.kind, ExprKind::Except { base, .. } if local(base));
     let mut found = match &e.kind {
         ExprKind::Infix(InfixOp::Concat, a, b) => local(a) || local(b),
-        ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "SelectSeq" | "Tail" | "Head" | "Append" | "SubSeq" | "Len")) => {
+        ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if emitter.is_builtin_call(n) && matches!(n.as_str(), "SelectSeq" | "Tail" | "Head" | "Append" | "SubSeq" | "Len")) => {
             args.first().is_some_and(local)
         }
         ExprKind::Infix(InfixOp::Eq | InfixOp::Neq, a, b) => {
@@ -13748,11 +13761,11 @@ fn needs_sequence(e: &Expr, name: &str) -> bool {
         }
         _ => false,
     };
-    visit_expr_children(e, &mut |c| found |= needs_sequence(c, name));
+    visit_expr_children(e, &mut |c| found |= needs_sequence(c, name, emitter));
     found
 }
 
-fn visit_expr_children(expr: &Expr, f: &mut impl FnMut(&Expr)) {
+pub(crate) fn visit_expr_children(expr: &Expr, f: &mut impl FnMut(&Expr)) {
     match &expr.kind {
         ExprKind::Bool(_)
         | ExprKind::Int(_)

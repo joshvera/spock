@@ -362,7 +362,9 @@ impl<'a> Emitter<'a> {
                 let Ty::Set(elem) = ty else { return None };
                 return self.subset(value, &Ty::Set(elem.clone()), elements, scope);
             }
-            ExprKind::Apply { callee, args } if is_ident(callee, "Seq") && args.len() == 1 => {
+            ExprKind::Apply { callee, args }
+                if is_ident(callee, "Seq") && args.len() == 1 && self.is_builtin_call("Seq") =>
+            {
                 let Ty::Seq(elem) = ty else { return None };
                 return self.elements_member(value, elem, &args[0], scope);
             }
@@ -715,7 +717,9 @@ impl<'a> Emitter<'a> {
                 }
             }
             ExprKind::Apply { callee, args }
-                if is_ident(callee, "Cardinality") && args.len() == 1 =>
+                if is_ident(callee, "Cardinality")
+                    && args.len() == 1
+                    && self.is_builtin_call("Cardinality") =>
             {
                 i64::try_from(self.set_lits(&args[0], depth + 1)?.len()).ok()
             }
