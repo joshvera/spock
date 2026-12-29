@@ -52,3 +52,25 @@ Bad == CopiesIn(2, b) = 1
 ====",
     );
 }
+
+#[test]
+fn aggregate_bags_count_equal_multiplicities_and_colliding_images() {
+    check_invariants(
+        r"---- MODULE Aggregates ----
+EXTENDS Bags, Naturals
+VARIABLE b
+A == SetToBag({1, 2})
+B == SetToBag({2, 3})
+MapOne(v) == 1
+Init == b = A
+Next == b' = A (+) B
+Good == /\ BagCardinality(A) = 2
+        /\ BagCardinality(EmptyBag) = 0
+        /\ BagUnion({A, B}) = A (+) B
+        /\ BagUnion({A, A}) = A
+        /\ BagCardinality(BagUnion({A, B})) = 4
+        /\ CopiesIn(1, BagOfAll(MapOne, b)) = BagCardinality(b)
+Bad == BagCardinality(b) = 2
+====",
+    );
+}

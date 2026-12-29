@@ -9893,6 +9893,71 @@ impl<'a> Emitter<'a> {
         format!("{{ let {a} = {left}; let {b} = {right}; {body} }}")
     }
 
+    // Fold over keys rather than a set of counts. Distinct elements can
+    // have the same multiplicity, and each must contribute to the sum.
+    fn bag_sum_helper(&mut self, key: &Ty) -> String {
+        let k = key.render();
+        let mut name = format!("_sum_counts_{}", self.extra_helpers.len());
+        while self.op_names.values().any(|op| op == &name) {
+            name.push('_');
+        }
+        let code = format!(
+            "fn {name}(counts: Map<{k}, Int>, keys: Set<{k}>, total: Int) -> Int {{\n\
+             if keys.is_empty() {{ total }} else {{\n\
+             let key = choose k in keys {{ true }};\n\
+             {name}(counts, keys - {{key}}, total + counts[key])\n\
+             }}\n}}"
+        );
+        self.extra_helpers.push((name.clone(), code));
+        name
+    }
+
+    fn emit_bag_aggregate(&mut self, op: &str, args: &[Expr], scope: &Scope) -> Option<String> {
+        let input = args.last()?;
+        let ty = self.guess_expr_ty(input, scope)?;
+        let value = self.emit_expr(input, scope, None);
+        let b = fresh_local_name("_bags", scope);
+        let k = fresh_local_name("_key", scope);
+        let d = fresh_local_name("_source", scope);
+        let counts = fresh_local_name("_counts", scope);
+        Some(match (op, ty) {
+            ("BagCardinality", Ty::Map(item, _)) => {
+                let sum = self.bag_sum_helper(&item);
+                format!("{{ let {b} = {value}; {sum}({b}, {b}.keys(), 0) }}")
+            }
+            ("BagUnion", Ty::Set(bag)) if matches!(*bag, Ty::Map(..)) => {
+                let sum = self.bag_sum_helper(&bag);
+                let keys = format!("{{{d}.keys() for {d} in {b}}}.flatten()");
+                let count = format!("if {k} in {d}.keys() {{ {d}[{k}] }} else {{ 0 }}");
+                format!(
+                    "{{ let {b} = {value}; {{{k} -> {{ \
+                    let {counts} = {{{d} -> {count} for {d} in {b}}}; \
+                    {sum}({counts}, {b}, 0) }} for {k} in {keys}}} }}"
+                )
+            }
+            ("BagOfAll", Ty::Map(item, _)) => {
+                let mut inner = scope.clone();
+                inner.locals.insert("$source".into(), d.clone());
+                inner.local_tys.insert("$source".into(), (*item).clone());
+                let source = Expr::new(ExprKind::Ident("$source".into()), input.span);
+                let mapped = self.emit_apply(&args[0], &[source], &inner, None);
+                let image = fresh_local_name("_image", scope);
+                let sum = self.bag_sum_helper(&item);
+                // Different source keys can map to the same output. Sum
+                // their multiplicities before constructing the result.
+                let keys = format!("{{{image}[{d}] for {d} in {b}.keys()}}");
+                let count = format!("if {image}[{d}] == {k} {{ {b}[{d}] }} else {{ 0 }}");
+                format!(
+                    "{{ let {b} = {value}; \
+                    let {image} = {{{d} -> {mapped} for {d} in {b}.keys()}}; \
+                    {{{k} -> {{ let {counts} = {{{d} -> {count} for {d} in {b}.keys()}}; \
+                    {sum}({counts}, {b}.keys(), 0) }} for {k} in {keys}}} }}"
+                )
+            }
+            _ => return None,
+        })
+    }
+
     fn emit_apply(
         &mut self,
         callee: &Expr,
@@ -10447,6 +10512,17 @@ impl<'a> Emitter<'a> {
                         format!("{g_recv}.edge")
                     };
                     return format!("{helper}({g_recv}.node, {edges_expr}, {r})");
+                }
+                "BagCardinality" | "BagOfAll" | "BagUnion"
+                    if !self.defs.contains_key(fname.as_str())
+                        && args.len() == if fname == "BagOfAll" { 2 } else { 1 } =>
+                {
+                    if fname == "BagCardinality" && self.empty_bag(&args[0]) {
+                        return "0".into();
+                    }
+                    if let Some(result) = self.emit_bag_aggregate(fname, args, scope) {
+                        return result;
+                    }
                 }
                 "$bag_sum" | "$bag_difference" | "$subbag" if args.len() == 2 => {
                     return self.emit_bag_binary(fname, &args[0], &args[1], scope, expected);
@@ -11877,6 +11953,13 @@ impl<'a> Emitter<'a> {
                         {
                             if let Some(Ty::Set(item)) = self.guess_expr_ty(&args[0], scope) {
                                 return Some(Ty::Map(item, Box::new(Ty::Int)));
+                            }
+                        }
+                        "BagUnion"
+                            if args.len() == 1 && !self.defs.contains_key(fname.as_str()) =>
+                        {
+                            if let Some(Ty::Set(item)) = self.guess_expr_ty(&args[0], scope) {
+                                return Some(*item);
                             }
                         }
                         "$bag_sum" | "$bag_difference" if args.len() == 2 => {

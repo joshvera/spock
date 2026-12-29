@@ -3926,6 +3926,34 @@ fn infer_expr(
                             &Ty::Map(Box::new(arg_tys[1].clone()), Box::new(Ty::Int)),
                         );
                     }
+                    "BagCardinality"
+                        if arg_tys.len() == 1 && !defs.contains_key(fname.as_str()) =>
+                    {
+                        let bag = Ty::Map(Box::new(solver.fresh()), Box::new(Ty::Int));
+                        solver.unify(&arg_tys[0], &bag);
+                        return Ty::Int;
+                    }
+                    "BagOfAll" if arg_tys.len() == 2 && !defs.contains_key(fname.as_str()) => {
+                        let item = solver.fresh();
+                        let bag = Ty::Map(Box::new(item.clone()), Box::new(Ty::Int));
+                        solver.unify(&arg_tys[1], &bag);
+                        let mapped = match &args[0].kind {
+                            ExprKind::Lambda { params, body } if params.len() == 1 => {
+                                let mut inner = locals.clone();
+                                inner.insert(params[0].clone(), solver.resolve(&item));
+                                infer_expr(body, &mut inner, defs, op_sigs, var_set, env, solver)
+                            }
+                            ExprKind::Ident(name)
+                                if let Some((params, ret)) = op_sigs.get(name)
+                                    && params.len() == 1 =>
+                            {
+                                solver.unify(&params[0].1, &item);
+                                solver.resolve(ret)
+                            }
+                            _ => solver.fresh(),
+                        };
+                        return Ty::Map(Box::new(mapped), Box::new(Ty::Int));
+                    }
                     "BagUnion" if arg_tys.len() == 1 => {
                         let e = solver.fresh();
                         let bag = Ty::Map(Box::new(e), Box::new(Ty::Int));
