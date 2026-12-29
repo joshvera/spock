@@ -316,8 +316,13 @@ impl<'s> Shared<'s> {
             if !self.check_memory(next_bytes) {
                 return;
             }
+            // A refusal while holding the grow lock must still wake parked
+            // workers. The coordinator reports the OOM after the barrier.
             // SAFETY: the caller guarantees no one else uses the tables.
-            unsafe { self.seen.grow(self.workers) };
+            if unsafe { self.seen.try_grow(self.workers) }.is_err() {
+                self.oom.store(true, Ordering::Release);
+                return;
+            }
         }
         while self.store.len() * 2 > self.store.capacity() {
             let log2 = self.store.capacity().trailing_zeros() + 1;
@@ -326,7 +331,10 @@ impl<'s> Shared<'s> {
                 return;
             }
             // SAFETY: as above.
-            unsafe { self.store.grow(log2, self.workers) };
+            if unsafe { self.store.try_grow(log2, self.workers) }.is_err() {
+                self.oom.store(true, Ordering::Release);
+                return;
+            }
         }
         // If we are growing a table during a large `init()` (e.g. MCBakery with 655K initial
         // states), every worker is already parked: promote to native machine code right now so
@@ -3065,6 +3073,10 @@ fn find_initial<'c, 's>(
         }
         if shared.grow.requested.load(Ordering::Acquire) {
             shared.park();
+            if shared.oom.load(Ordering::Acquire) {
+                cut.store(0, Ordering::Release);
+                return Ok(false);
+            }
         }
         if let Some(overflow) = emit.overflow {
             let in_model = checks
@@ -3167,6 +3179,9 @@ fn run_live<'c, 's>(
     }
     shared.grow.requested.store(false, Ordering::Release);
     let found = std::mem::take(&mut *shared.found.lock().expect("found"));
+    if shared.oom.load(Ordering::Acquire) {
+        return Some(Error::new(crate::memory::OUT_OF_MEMORY));
+    }
     // A worker that panicked.
     if let Some((_, Problem::Error(err))) = found.into_iter().find_map(|f| f.event) {
         return Some(err);
@@ -3188,6 +3203,10 @@ fn evaluate_live<'s>(
         for i in units {
             if shared.grow.requested.load(Ordering::Acquire) {
                 shared.park();
+                if shared.oom.load(Ordering::Acquire) {
+                    task.job.stop();
+                    return;
+                }
             }
             // SAFETY: every id here came from this set, and no one grows it until this worker
             // parks, after the unit.
@@ -3646,6 +3665,10 @@ fn expand_level<'s>(
             }
             if shared.grow.requested.load(Ordering::Relaxed) {
                 shared.park();
+                if shared.oom.load(Ordering::Acquire) {
+                    level.cut.store(0, Ordering::Release);
+                    return;
+                }
             }
             // SAFETY: frontier ids came from this set.
             let cur = unsafe { shared.read_state(level.frontier[p], &mut cur_buf) };

@@ -32,7 +32,10 @@ use std::{
 
 use crate::{
     hash,
-    store::{REHASH_RUN, in_parallel, put_rehashed, try_zeroed_chunks, zeroed_slots},
+    store::{
+        NoMemory, REHASH_RUN, in_parallel, put_rehashed, try_zeroed_chunks, try_zeroed_slots,
+        zeroed_slots,
+    },
 };
 
 /// States per arena chunk: fewer in wasm, where a chunk's memory is taken whole when it is
@@ -485,8 +488,19 @@ impl SeenSet {
     ///
     /// No other thread may use the set until it returns.
     pub unsafe fn grow(&self, threads: usize) {
+        // SAFETY: the caller guarantees no concurrent use.
+        unsafe { self.try_grow(threads) }.unwrap_or_else(|no| panic!("{no}"));
+    }
+
+    /// Like [`Self::grow`], keeping the live table untouched if allocating
+    /// its replacement fails.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may use the set until it returns.
+    pub unsafe fn try_grow(&self, threads: usize) -> Result<(), NoMemory> {
         let log2 = self.capacity().trailing_zeros() + 1;
-        let slots = zeroed_slots(log2);
+        let slots = try_zeroed_slots(log2)?;
         let mask = (1usize << log2) - 1;
         // Runs of each arena's states, in order.
         let runs: Vec<(usize, usize, usize)> = (self.arenas.iter().enumerate())
@@ -527,6 +541,7 @@ impl SeenSet {
             *self.slots.get() = slots;
             *self.mask.get() = mask;
         }
+        Ok(())
     }
 }
 
@@ -586,6 +601,29 @@ mod tests {
         assert_eq!(w.insert(&a, hash::words(&a), 0), Inserted::Seen(id));
         // SAFETY: `id` came from this set.
         assert_eq!(unsafe { set.get(id) }, &a);
+    }
+
+    #[test]
+    fn refused_rehash_keeps_the_original_table_and_marks() {
+        use crate::store::tests::NO_MEMORY;
+
+        let set = SeenSet::new(3, 4, 2);
+        let a = [1, 2, 3];
+        let hash = hash::words(&a);
+        let Inserted::New(id) = set.writer(0).insert(&a, hash, 42) else { panic!() };
+        NO_MEMORY.set(Some("slots"));
+        // SAFETY: no other thread uses the set.
+        let result = unsafe { set.try_grow(2) };
+        NO_MEMORY.set(None);
+        assert!(result.is_err());
+        assert_eq!(set.capacity(), 16);
+        let mut writer = set.writer(1);
+        assert_eq!(writer.insert(&a, hash, 0), Inserted::Seen(id));
+        assert_eq!(set.mark(id), 42);
+        // SAFETY: no other thread uses the set.
+        unsafe { set.try_grow(2) }.unwrap();
+        assert_eq!(set.capacity(), 32);
+        assert_eq!(writer.insert(&a, hash, 0), Inserted::Seen(id));
     }
 
     #[test]

@@ -517,7 +517,11 @@ pub(crate) fn in_parallel(threads: usize, jobs: usize, job: impl Fn(usize) + Syn
     }
     std::thread::scope(|s| {
         for _ in 1..threads {
-            s.spawn(work);
+            // Rehashing may hold a grow lock. If the OS cannot map another
+            // stack, finish the queue with the threads already running.
+            if std::thread::Builder::new().spawn_scoped(s, work).is_err() {
+                break;
+            }
         }
         work();
     });
