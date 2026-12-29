@@ -10,8 +10,8 @@
 //! an entry's words stay valid for the store's life. Publishing a slot with Release makes
 //! the entry's words visible to a reader that loads it with Acquire.
 //!
-//! The table grows only when no other thread uses the store ([`Store::grow`]): the search
-//! grows it between levels, while its workers wait.
+//! Between levels the search can grow the table while its workers wait. During a level,
+//! live growth waits only for inserts and keeps old tables alive for concurrent readers.
 
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
@@ -139,8 +139,18 @@ struct Arena {
     /// Where the arena's last writer left off, for the next one: a [`StoreWriter`]'s chunk,
     /// offset and next chunk.
     left: Mutex<(Option<usize>, usize, usize)>,
-    /// `true` while this writer is probing `Store::slots` inside `StoreWriter::intern`.
+    /// Set while this writer can publish to the current table.
     in_intern: AtomicBool,
+}
+
+/// A worker can catch an allocation panic and keep its writer. Release the arena on
+/// unwind too, or another worker waiting to grow the table could spin forever.
+struct Inserting<'a>(&'a AtomicBool);
+
+impl Drop for Inserting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Heap-allocated slot table wrapper so readers can load a thin pointer atomically
@@ -447,7 +457,7 @@ impl Store {
     /// other writers are actively computing in parallel. Quiesces only active `in_intern`
     /// probes (bounded hash lookups, never VM loops or barriers), so this cannot deadlock.
     fn grow_live(&self, target_log2: u32) {
-        let _guard = self.grow_mu.lock().expect("store grow lock");
+        let guard = self.grow_mu.lock().expect("store grow lock");
         if self.slots().len() >= (1usize << target_log2) {
             return;
         }
@@ -463,6 +473,7 @@ impl Store {
         let res = unsafe { self.grow_inner(target_log2, threads, false) };
         self.growing.store(false, Ordering::Release);
         self.grow_cv.notify_all();
+        drop(guard); // Report allocation failure outside the lock.
         res.unwrap_or_else(|no| panic!("{no}"));
     }
 }
@@ -783,8 +794,9 @@ impl<'s> StoreWriter<'s> {
                 store.wait_for_grow();
             }
             arena.in_intern.store(true, Ordering::SeqCst);
+            let inserting = Inserting(&arena.in_intern);
             if store.growing.load(Ordering::SeqCst) {
-                arena.in_intern.store(false, Ordering::Release);
+                drop(inserting);
                 store.wait_for_grow();
                 continue;
             }
@@ -836,7 +848,7 @@ impl<'s> StoreWriter<'s> {
             };
 
             let target_log2 = slots.len().trailing_zeros() + 1;
-            arena.in_intern.store(false, Ordering::Release);
+            drop(inserting);
 
             if need_grow {
                 store.grow_live(target_log2);
@@ -1109,6 +1121,29 @@ pub(crate) mod tests {
             assert_eq!(w.intern(Kind::Seq, &[Word::int(i), Word::int(i * 7)]), *word);
         }
         assert_eq!(store.len(), 6);
+    }
+
+    #[test]
+    fn failed_insert_and_growth_leave_the_store_available() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let store = Store::new(4, 2);
+        let mut writer = store.writer(0);
+        // A worker catches allocation failures without dropping its writer.
+        writer.next_chunk = CHUNKS;
+        let result = catch_unwind(AssertUnwindSafe(|| writer.intern(Kind::Seq, &[Word::TRUE])));
+        assert!(result.is_err());
+        assert!(!store.arenas[0].in_intern.load(Ordering::Acquire));
+
+        NO_MEMORY.set(Some("slots"));
+        let result = catch_unwind(AssertUnwindSafe(|| store.grow_live(5)));
+        NO_MEMORY.set(None);
+        assert!(result.is_err());
+        assert_eq!(store.capacity(), 16);
+        store.grow_live(5);
+        let word = store.writer(1).intern(Kind::Seq, &[Word::TRUE]);
+        assert_eq!(store.words(word), &[Word::TRUE]);
+        assert_eq!(store.len(), 1);
     }
 
     #[test]
