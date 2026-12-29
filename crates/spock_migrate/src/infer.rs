@@ -1343,7 +1343,14 @@ pub(super) fn infer_with_string_enums(
             ty
         };
         let mut quiet = Vec::new();
-        let diag_sink = if is_meta_op { &mut quiet } else { &mut env.diagnostics };
+        // Polymorphic helpers have no emitted signature. Each call is
+        // inferred and inlined with its actual argument types. A generic
+        // parameter left open here is not an Int default at a call site.
+        let diag_sink = if is_meta_op || env.polymorphic_ops.contains(&def.name) {
+            &mut quiet
+        } else {
+            &mut env.diagnostics
+        };
         let params = params
             .into_iter()
             .enumerate()

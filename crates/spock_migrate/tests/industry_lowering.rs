@@ -182,3 +182,26 @@ Next == /\ ({guard})
         }
     }
 }
+
+#[test]
+fn inlined_helpers_use_each_callers_element_type_without_a_phantom_default() {
+    let source = r"---- MODULE InlineDomain ----
+EXTENDS Integers
+VARIABLE x
+Copy(f) == [i \in {1} |-> f[i]]
+Init == x = 0
+Next == x' = x
+Good == Copy([i \in {1} |-> TRUE])[1] /\ Copy([i \in {1} |-> 3])[1] = 3
+====";
+    verify(source, 1);
+    for optimize in [true, false] {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Good\n";
+        let result = migrate_str(
+            source,
+            Some(cfg),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    }
+}
