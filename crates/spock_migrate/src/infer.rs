@@ -7340,7 +7340,9 @@ fn synthesize_tagged_enums_from_clashes(
         if comp.len() < 2 {
             continue;
         }
-        let tag_candidates = ["type", "kind", "tag", "mtype", "op"];
+        // A PlusCal call stack has one frame shape per procedure. Different
+        // procedures may share a shape, but a tag must identify one shape.
+        let tag_candidates = ["type", "kind", "tag", "mtype", "op", "procedure"];
         let mut chosen_tag: Option<String> = None;
         for cand in tag_candidates {
             let mut all_ok = true;

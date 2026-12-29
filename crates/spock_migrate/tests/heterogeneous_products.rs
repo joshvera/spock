@@ -86,3 +86,26 @@ Bad == Valid = {}
     verify(source, "Good", |o| matches!(o, Outcome::Ok), 2);
     verify(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }), 2);
 }
+
+#[test]
+fn procedure_frames_share_a_stack_without_inventing_missing_locals() {
+    let source = r#"---- MODULE Calls ----
+EXTENDS Integers, Sequences
+VARIABLE stack
+Init == stack = [i \in 1..1 |-> <<>>]
+Push(f) == stack' = [stack EXCEPT ![1] = <<f>> \o stack[1]]
+Next == IF Len(stack[1]) = 0
+        THEN Push([procedure |-> "outer", pc |-> "back"])
+        ELSE IF Len(stack[1]) = 1
+             THEN Push([procedure |-> "inner", pc |-> "more", arg |-> 7])
+             ELSE UNCHANGED stack
+Good == Len(stack[1]) = 0 \/
+        (IF Head(stack[1]).procedure = "outer" THEN Head(stack[1]).pc = "back"
+         ELSE Head(stack[1]).arg = 7 /\ Head(Tail(stack[1])).pc = "back")
+Bad == Len(stack[1]) < 2
+Missing == Len(stack[1]) = 0 \/ Head(stack[1]).arg = 0
+===="#;
+    verify(source, "Good", |o| matches!(o, Outcome::Ok), 3);
+    verify(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }), 3);
+    verify(source, "Missing", |o| matches!(o, Outcome::Error { .. }), 2);
+}

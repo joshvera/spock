@@ -7179,7 +7179,9 @@ impl<'a> Emitter<'a> {
                                 | Ty::Set(_)
                                 | Ty::Str
                         ) {
-                            let default_val = self.emit_default_val(fty);
+                            // A different variant does not supply a default
+                            // value. Fail only when that field is evaluated.
+                            let default_val = missing_field_value(fty);
                             let mut arms: Vec<String> = te
                                 .variants
                                 .iter()
