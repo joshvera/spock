@@ -33,12 +33,15 @@ class IndustryInputs(unittest.TestCase):
         self.assertLessEqual(regressions.keys(), set(selected))
         self.assertTrue(any(row.get("extended") for row in regressions.values()))
         with ZipFile(BASE / "oracles.zip") as archive:
-            self.assertEqual(sorted(archive.namelist()), sorted(k + ".log" for k in regressions))
+            expected = [k + ".log" for k in regressions]
+            expected += [k + ".replay.log" for k, r in regressions.items()
+                         if r["status"] == "replayed-witness"]
+            self.assertEqual(sorted(archive.namelist()), sorted(expected))
             self.assertIsNone(archive.testzip())
         for ident, row in regressions.items():
             case = index[ident]
             self.assertTrue(manifest[case["project"]]["vendored"])
-            self.assertIn(row["status"], ("clean-match", "witness-match"))
+            self.assertIn(row["status"], ("clean-match", "witness-match", "replayed-witness"))
             for field in ("project", "config", "module"):
                 self.assertEqual(row[field], case[field])
 

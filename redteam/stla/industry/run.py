@@ -12,6 +12,7 @@ import tempfile
 from compare import classify
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
+from replay import confirmed, projection, replay
 
 
 def digest(path):
@@ -40,12 +41,22 @@ def run_one(case, root, opts, folder, reverse):
     if result["reference"] not in (0, 11, 12, 13):
         result.update(status="reference-incomplete")
     elif code is not None:
-        result.update(classify(
-            result["reference"], logs["reference"], result["check"], logs["check"],
+        model = dict(
             migration=logs["migrate"], code=code,
             config=(root / case["project"] / case["config"]).read_text(errors="replace"),
             source=(root / case["project"] / case["module"]).read_text(errors="replace"),
+        )
+        result.update(classify(
+            result["reference"], logs["reference"], result["check"], logs["check"], **model,
         ))
+        if opts.replay_witnesses:
+            predicate = projection(result, logs["check"], logs["reference"])
+            if predicate is not None:
+                rerun = replay(case, root, opts.stla, opts.seconds, predicate, folder)
+                if rerun is not None:
+                    result["replay_exit"] = rerun[0]
+                    if confirmed(result, *rerun, result["check"], logs["check"], **model):
+                        result.update(status="replayed-witness", eligible=False)
     if "check_ns" in result:
         result["end_to_end_ns"] = result["migrate_ns"] + result["check_ns"]
     return result
@@ -76,6 +87,8 @@ def main():
     p.add_argument("--sources", type=Path, help="local root for the projects without archived bytes")
     p.add_argument("--fetch", action="store_true", help="fetch missing files from pinned revisions")
     p.add_argument("--all", action="store_true", help="include projects without archived bytes")
+    p.add_argument("--replay-witnesses", action="store_true",
+                   help="ask sTLA+ to reproduce alternate invariant counterexamples")
     p.add_argument("--project", action="append", default=[])
     p.add_argument("--keys", type=Path, help="one case key per line")
     opts = p.parse_args()
@@ -100,6 +113,7 @@ def main():
         spock=digest(opts.spock), stla=digest(opts.stla), corpus=digest(BASE / "models.json"),
         system=platform.platform(), cpus=sorted(os.sched_getaffinity(0)),
         repeats=opts.repeats, seconds=opts.seconds, count=len(selected), workers=opts.workers,
+        replay_witnesses=opts.replay_witnesses,
     ), indent=2))
     counts = collections.Counter()
     passed = 0
@@ -122,7 +136,7 @@ def main():
             print(json.dumps(dict(key=ident, status=status, samples=rows, timings=timings)),
                   file=report, flush=True)
             counts[status] += 1
-            passed += status in ("clean-match", "witness-match")
+            passed += status in ("clean-match", "witness-match", "replayed-witness")
             if (index + 1) % 25 == 0:
                 print(index + 1, dict(counts), flush=True)
     print(dict(counts), flush=True)

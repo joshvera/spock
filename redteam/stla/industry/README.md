@@ -52,3 +52,9 @@ Spock migrates the original inputs and checks the result with one worker, no cac
 `regressions.json` selects verified offline cases by ID. CI runs a small subset, and `--extended` includes the larger models and additional configuration variants. `oracles.zip` stores the matching sTLA+ outputs so CI can compare new Spock results offline. To expand the set, first run the live comparison, inspect both logs and the exact model pair, and add the reference log and corresponding entry. Never update the oracle from Spock's own output.
 
 Use `--workers 8` to give both tools eight workers. With `--repeats 3`, each eligible pair has one untimed warm-up and three timed samples. The runner alternates which tool starts first. Wall times include launch, isolation and shutdown. Compare sTLA+ to both checking an already imported model and the sum of Spock migration and checking. Summaries use the median and range, with no timing credit for differing graphs, warnings, negative cases, resource limits or an unstable result. A run with no repetitions is for correctness only.
+
+### Alternate invariant witnesses
+
+Pass `--replay-witnesses` to ask sTLA+ to reproduce a different counterexample for the same configured invariant. The runner first preserves the unrestricted result. It then extends the unchanged module and adds a state constraint over the proposed trace. The filter can restrict which states sTLA+ explores. It cannot add an initial state or transition. A filter may omit fields that cannot be rendered safely. The verifier still requires every typed field of every state and the same invariant to match the new reference log.
+
+The separate `replayed-witness` result never earns timing credit. This check cannot validate deadlocks, liveness or successful searches because restricting the states can change those verdicts. Both logs stay in the output directory. The offline regressions store both logs for any replayed case.

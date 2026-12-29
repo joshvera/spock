@@ -10,6 +10,7 @@ from zipfile import ZipFile
 from compare import classify
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
+from replay import confirmed
 
 
 def main():
@@ -40,14 +41,22 @@ def main():
             if m == 0 and code:
                 rc, _, log, _ = execute(case, root, exe, "check", timeout, code, sandbox=False)
                 config = (root / case["project"] / case["config"]).read_text(errors="replace")
-                result = classify(
-                    oracle["reference"], oracles.read(k + ".log").decode(),
-                    rc, log, migration=output, code=code, config=config,
+                model = dict(
+                    migration=output, code=code, config=config,
                     source=(root / case["project"] / case["module"]).read_text(errors="replace"),
                 )
+                result = classify(
+                    oracle["reference"], oracles.read(k + ".log").decode(), rc, log, **model,
+                )
                 status = result["status"]
+                if oracle["status"] == "replayed-witness" and confirmed(
+                    result, 12, oracles.read(k + ".replay.log").decode(), rc, log, **model,
+                ):
+                    status = "replayed-witness"
                 output = log
-            if status != oracle["status"] or status not in ("clean-match", "witness-match"):
+            if status != oracle["status"] or status not in (
+                "clean-match", "witness-match", "replayed-witness",
+            ):
                 print(case["project"], case["config"], status, output[:450])
                 counts["failed"] += 1
             else:
