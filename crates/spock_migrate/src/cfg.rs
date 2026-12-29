@@ -334,7 +334,8 @@ pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
                     "CONSTRAINT" | "CONSTRAINTS" => &mut cfg.constraints,
                     _ => &mut cfg.action_constraints,
                 };
-                names.push(take_name(&toks, &mut i, kw)?);
+                // TLC keeps a section whose every entry is commented out. The
+                // next keyword, not a missing name, ends the section.
                 while let Some(Tok::Ident(name)) = toks.get(i) {
                     if is_keyword(name) {
                         break;

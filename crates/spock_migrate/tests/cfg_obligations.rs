@@ -55,10 +55,49 @@ fn invalid_config_cannot_swallow_a_later_obligation() {
         "INIT Init INIT Init NEXT Next",
         "INIT Init NEXT Next SPECIFICATION Spec",
         "INIT Init NEXT Next CHECK_DEADLOCK TRUE CHECK_DEADLOCK FALSE",
-        "INIT Init NEXT Next INVARIANT PROPERTY Good",
     ] {
         assert!(parse_cfg(cfg).is_err(), "accepted malformed input {cfg}");
     }
+}
+
+#[test]
+fn a_commented_out_properties_section_does_not_reject_the_config() {
+    let cfg = parse_cfg(
+        r#"
+SPECIFICATION Spec
+INVARIANT Inv
+PROPERTIES
+    \* temporal properties stay disabled while the constraint is on
+\*  PropertyAllKeysReturned
+CONSTRAINT Limit
+SYMMETRY Symmetry
+"#,
+    )
+    .unwrap();
+    assert!(cfg.properties.is_empty(), "{cfg:?}");
+    assert_eq!(cfg.invariants, ["Inv"]);
+    assert_eq!(cfg.constraints, ["Limit"]);
+    assert_eq!(cfg.symmetry.as_deref(), Some("Symmetry"));
+
+    let src = r#"
+---- MODULE EmptyProps ----
+VARIABLE x
+Init == x = FALSE
+Next == x' = ~x
+Spec == Init /\ [][Next]_x
+Inv == x \/ ~x
+Limit == TRUE
+Symmetry == {}
+====
+"#;
+    let migrated = migrate_str(
+        src,
+        Some("SPECIFICATION Spec\nINVARIANT Inv\nPROPERTIES\n\\* PropertyAllKeysReturned\nCONSTRAINT Limit\n"),
+        &MigrateOptions::default(),
+    )
+    .expect("empty PROPERTIES is a legal TLC section");
+    assert!(migrated.typecheck_errors.is_empty(), "{:?}", migrated.typecheck_errors);
+    assert!(!migrated.code.is_empty());
 }
 
 #[test]
