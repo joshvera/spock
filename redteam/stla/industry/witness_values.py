@@ -127,6 +127,7 @@ class Schema:
         self.active = set()
         self.actions = {}
         self.conditions = None
+        self.mixed = {}
 
     def valid_transition(self, action, args):
         # Multiple source branches can lower to one action. Verify its name,
@@ -439,6 +440,31 @@ class Schema:
             raise Unsupported
         return ("messages", variants, ("record", name, fields), shapes)
 
+    def mixed_value(self, name, declaration):
+        # Tuple components and map values can have disjoint concrete TLA+
+        # kinds. Validate both generated wrappers before inspecting any value.
+        # Restrict each kind to one constructor so the printed token is
+        # unambiguous, including inside a record stored back into the map.
+        arms = [line.strip() for line in declaration.splitlines()]
+        if len(arms) != 2 or "| VInt { val: Int }" not in arms:
+            raise Unsupported
+        arms.remove("| VInt { val: Int }")
+        variants = {"VInt": ("Int",)}
+        if arms[0] == "| VStr { val: String }":
+            variants["VStr"] = ("String",)
+        else:
+            record = re.fullmatch(r"\| V(Rec[0-9]+) \{ val: \1 \}", arms[0])
+            if not record:
+                raise Unsupported
+            # References to the same sum from the record can only consume
+            # another wrapper. No alias or unguarded type cycles are allowed.
+            self.mixed[name] = variants
+            try:
+                variants["V" + record[1]] = ("record", record[1], self.fields(record[1]))
+            finally:
+                del self.mixed[name]
+        return ("mixed", variants)
+
     def record_sum(self, name, field):
 
         # Erase only the importer's VRecord { val: Record } wrapper, with
@@ -453,6 +479,11 @@ class Schema:
         )
         if len(definitions) != 1:
             raise Unsupported
+        if (re.fullmatch(r"(?:Conditional|Product)Val[0-9]*", name)
+                and "| VInt " in definitions[0]):
+            result = self.mixed_value(name, definitions[0])
+            self.active.remove(name)
+            return result
         if re.fullmatch(r"ConditionalVal[0-9]*", name):
             result = self.conditional_record(name, field, definitions[0])
             self.active.remove(name)
@@ -531,6 +562,8 @@ class Schema:
             atoms = self.atoms(name)
             return ("pooled" if isinstance(atoms, dict) else "atom", atoms)
         if re.search(rf"^type {name} =\n", self.code, re.MULTILINE):
+            if name in self.mixed:
+                return ("mixed", self.mixed[name])
             return self.record_sum(name, field)
         return ("record", name, self.fields(name))
 
@@ -555,12 +588,16 @@ def from_json(value, ty):
         if isinstance(value, dict) and value.keys() == {"Some"}:
             return from_json(value["Some"], ty[1])
         raise Unsupported
-    if kind in ("wrapped", "messages"):
+    if kind in ("wrapped", "messages", "mixed"):
         if not isinstance(value, dict) or len(value) != 1:
             raise Unsupported
         name, payload = next(iter(value.items()))
         if not isinstance(payload, dict) or payload.keys() != {"val"}:
             raise Unsupported
+        if kind == "mixed":
+            if name not in ty[1]:
+                raise Unsupported
+            return from_json(payload["val"], ty[1][name])
         if kind == "messages":
             if name not in ty[1]:
                 raise Unsupported
@@ -612,6 +649,14 @@ class PrintedValue(Reader):
         kind = ty[0]
         if kind == "Bool":
             return self.read("TRUE|FALSE")
+        if kind == "mixed":
+            self.skip()
+            token = self.text[self.at:self.at + 1]
+            expected = {'"': "String", "[": "record"}.get(token, "Int")
+            for variant in ty[1].values():
+                if variant[0] == expected:
+                    return self.parse(variant)
+            raise Unsupported
         if kind == "messages":
             self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
             record = self.parse(ty[2])

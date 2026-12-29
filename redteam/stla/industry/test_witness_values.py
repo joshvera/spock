@@ -23,6 +23,34 @@ class StructuredWitnessTests(unittest.TestCase):
         self.assertFalse(row["eligible"])
         self.assertEqual(row["status"], "witness-match" if expected else "same-failure-class-review", row)
 
+    def test_heterogeneous_tuple_keys_and_recursive_map_values(self):
+        decl = """type ProductVal =
+    | VInt { val: Int }
+    | VStr { val: String }
+
+type ConditionalVal =
+    | VRec1 { val: Rec1 }
+    | VInt { val: Int }
+
+struct Rec1 { crc: ConditionalVal, key: ProductVal, }
+"""
+        ty = "Map<(String, ProductVal), ConditionalVal>"
+        number = {"VInt": {"val": 7}}
+        text = {"VStr": {"val": "7"}}
+        item = {"VRec1": {"val": {"crc": number, "key": text}}}
+        value = [[["k", number], item], [["k", text], number]]
+        printed = '(<<"k","7">> :> 7 @@ <<"k",7>> :> [key |-> "7", crc |-> 7])'
+        self.check(ty, value, printed, declarations=decl)
+        for bad in (printed.replace('"7"', "7", 1), printed.replace("crc |-> 7", "crc |-> 8"),
+                    printed.replace("key", "slot"), printed.replace('key |-> "7"', "key |-> 7")):
+            self.check(ty, value, bad, declarations=decl, expected=False)
+        for bad in ({"VStr": {"val": 7}}, {"VInt": {"val": True}}, {"VInt": {"val": 7, "x": 0}},
+                    {"VInt": {"val": "7"}}, {"VUnknown": {"val": 7}}):
+            self.check(ty, [[["k", bad], item], value[1]], printed, declarations=decl, expected=False)
+        for bad in (decl.replace("VStr", "VInt"), decl.replace("VRec1", "VRec2"),
+                    decl.replace("val: Int", "val: Bool"), decl + decl):
+            self.check(ty, value, printed, declarations=bad, expected=False)
+
     def test_nested_sets_of_records_in_a_map_keep_keys_and_field_names(self):
         decl = "struct Entry { request_id: Int, labels: Set<String>, ready: Bool, }\n"
         ty = "Map<String, Set<Entry>>"
