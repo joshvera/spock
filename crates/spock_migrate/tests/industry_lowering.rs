@@ -140,3 +140,42 @@ Good == y = 0 \/ y = 3
         2,
     );
 }
+
+#[test]
+fn direct_disjunctive_guards_enumerate_but_boolean_values_short_circuit() {
+    for optimize in [true, false] {
+        for (guard, generated, error) in [
+            (r"x = 1 \/ x > 0", 3, false),
+            (r"x = 1 \/ x > 0 \/ x < 2", 4, false),
+            (r"x = 1 \/ 1 \div 0 = 5", 0, true),
+            (r"(x = 1 \/ 1 \div 0 = 5) = TRUE", 2, false),
+            (r"x = 2 /\ (x = 1 \/ 1 \div 0 = 5)", 1, false),
+        ] {
+            let src = format!(
+                r"---- MODULE Guard ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == /\ ({guard})
+        /\ x' = 1
+===="
+            );
+            let output = migrate_str(
+                &src,
+                Some("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(output.typecheck_errors.is_empty(), "{}", output.code);
+            let program = spock_types::load("guard.spock", &output.code, None).unwrap();
+            let r = check(&program, &Options::exact());
+            if error {
+                assert!(matches!(r.outcome, Outcome::Error { .. }), "{}", output.code);
+            } else {
+                assert_eq!(r.outcome, Outcome::Ok, "{}", output.code);
+                assert_eq!(r.generated, generated, "{}", output.code);
+                assert_eq!(r.distinct, 1);
+            }
+        }
+    }
+}

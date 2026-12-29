@@ -4426,8 +4426,7 @@ impl<'a> Emitter<'a> {
                 for (g, refs) in pending_guards {
                     if !refs.iter().any(|r| remaining.contains(r.as_str())) {
                         if !(self.opts.optimize && matches!(g.kind, ExprKind::Bool(true))) {
-                            let gs = self.emit_expr(&g, &inner, Some(&Ty::Bool));
-                            stmts.push(format!("require {gs};"));
+                            stmts.push(self.emit_action_guard(&g, &inner));
                         }
                     } else {
                         still_pending.push((g, refs));
@@ -4444,8 +4443,7 @@ impl<'a> Emitter<'a> {
             }
             for (g, _) in pending_guards {
                 if !(self.opts.optimize && matches!(g.kind, ExprKind::Bool(true))) {
-                    let gs = self.emit_expr(&g, &inner, Some(&Ty::Bool));
-                    stmts.push(format!("require {gs};"));
+                    stmts.push(self.emit_action_guard(&g, &inner));
                 }
             }
             let rem_body = if kept_body.len() == 1 {
@@ -4601,6 +4599,33 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// During successor generation TLC explores every disjunct of an action
+    /// guard, even when the guard only reads the current state. In a value
+    /// expression the same operator still short-circuits. Choose an arm here
+    /// so we preserve both evaluation errors and duplicate successors without
+    /// duplicating the rest of the action for each arm.
+    fn emit_action_guard(&mut self, guard: &Expr, scope: &Scope) -> String {
+        if matches!(guard.kind, ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, ..)) {
+            let arms = split_disjuncts(guard);
+            if arms.len() > 1 {
+                let name = fresh_local_name("guard_arm", scope);
+                let indices = (0..arms.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+                let mut out = format!("let {name} = one_of({{{indices}}}); require ");
+                for (i, arm) in arms.iter().enumerate() {
+                    let value = self.emit_expr(arm, scope, Some(&Ty::Bool));
+                    if i + 1 == arms.len() {
+                        out.push_str(&format!("{{ {value} }};"));
+                    } else {
+                        out.push_str(&format!("if {name} == {i} {{ {value} }} else "));
+                    }
+                }
+                return out;
+            }
+        }
+        let value = self.emit_expr(guard, scope, Some(&Ty::Bool));
+        format!("require {value};")
+    }
+
     fn emit_action_conjunction(&mut self, expr: &Expr, scope: &Scope) -> String {
         // Expand inline sub-actions (like `Send(m)`) and flatten conjuncts.
         let mut flat = Vec::new();
@@ -4705,8 +4730,7 @@ impl<'a> Emitter<'a> {
                 if self.opts.optimize && matches!(g.kind, ExprKind::Bool(true)) {
                     continue;
                 }
-                let gs = self.emit_expr(g, scope, Some(&Ty::Bool));
-                stmts.push(format!("require {gs};"));
+                stmts.push(self.emit_action_guard(g, scope));
             }
             // Inlining can expose a helper's existential binder with the same
             // name as a caller's parameter. Moving x' = t into that helper
@@ -4779,8 +4803,7 @@ impl<'a> Emitter<'a> {
                 if self.opts.optimize && matches!(g.kind, ExprKind::Bool(true)) {
                     continue;
                 }
-                let gs = self.emit_expr(g, scope, Some(&Ty::Bool));
-                stmts.push(format!("require {gs};"));
+                stmts.push(self.emit_action_guard(g, scope));
             }
             let mut disj_scope = scope.clone();
             // If `disj` reads `v'` and `rest` already has deterministic `v' = rhs` or `UNCHANGED v`,
@@ -4851,8 +4874,7 @@ impl<'a> Emitter<'a> {
                 if self.opts.optimize && matches!(g.kind, ExprKind::Bool(true)) {
                     continue;
                 }
-                let gs = self.emit_expr(g, scope, Some(&Ty::Bool));
-                stmts.push(format!("require {gs};"));
+                stmts.push(self.emit_action_guard(g, scope));
             }
             // If `cond` or a branch references primed variables (like Boulanger's `IF unchecked'[p] = {}`
             // or Sailfish's `IF r > 2 THEN LET votes == { ... \in es' }`), hoist any deterministic
@@ -4988,8 +5010,7 @@ impl<'a> Emitter<'a> {
                 if self.opts.optimize && matches!(g.kind, ExprKind::Bool(true)) {
                     continue;
                 }
-                let gs = self.emit_expr(g, scope, Some(&Ty::Bool));
-                stmts.push(format!("require {gs};"));
+                stmts.push(self.emit_action_guard(g, scope));
             }
             let mut out = String::new();
             for (i, (g, act)) in arms.into_iter().enumerate() {
@@ -5070,8 +5091,7 @@ impl<'a> Emitter<'a> {
                 if self.opts.optimize && matches!(g.kind, ExprKind::Bool(true)) {
                     continue;
                 }
-                let gs = self.emit_expr(g, scope, Some(&Ty::Bool));
-                stmts.push(format!("require {gs};"));
+                stmts.push(self.emit_action_guard(g, scope));
             }
             // If any `LET` def references a primed var `v'` (e.g. `LET diskPosA == lo'` in braf)
             // whose assignment `v' = rhs` is a sibling conjunct in `rest`, hoist `let v_next = rhs;`
@@ -5112,8 +5132,7 @@ impl<'a> Emitter<'a> {
                 for (g, refs) in pending_guards {
                     if !refs.iter().any(|r| remaining.contains(r.as_str())) {
                         if !(self.opts.optimize && matches!(g.kind, ExprKind::Bool(true))) {
-                            let gs = self.emit_expr(&g, &inner, Some(&Ty::Bool));
-                            stmts.push(format!("require {gs};"));
+                            stmts.push(self.emit_action_guard(&g, &inner));
                         }
                     } else {
                         still_pending.push((g, refs));
@@ -5130,8 +5149,7 @@ impl<'a> Emitter<'a> {
             }
             for (g, _) in pending_guards {
                 if !(self.opts.optimize && matches!(g.kind, ExprKind::Bool(true))) {
-                    let gs = self.emit_expr(&g, &inner, Some(&Ty::Bool));
-                    stmts.push(format!("require {gs};"));
+                    stmts.push(self.emit_action_guard(&g, &inner));
                 }
             }
             if rest.is_empty() {
@@ -5273,8 +5291,7 @@ impl<'a> Emitter<'a> {
             primed_refs(g, &mut prefs);
             if post_guards.is_empty() && prefs.is_subset(&ready) {
                 if bound == 0 {
-                    let gs = self.emit_expr(g, &local_scope, Some(&Ty::Bool));
-                    stmts.push(format!("require {gs};"));
+                    stmts.push(self.emit_action_guard(g, &local_scope));
                 } else {
                     between.entry(bound).or_default().push(g);
                 }
@@ -5427,8 +5444,7 @@ impl<'a> Emitter<'a> {
                 }
                 if let Some(gs) = between.remove(&(index + 1)) {
                     for g in gs {
-                        let test = self.emit_expr(g, &local_scope, Some(&Ty::Bool));
-                        stmts.push(format!("require {test};"));
+                        stmts.push(self.emit_action_guard(g, &local_scope));
                     }
                 }
             }
@@ -5447,8 +5463,7 @@ impl<'a> Emitter<'a> {
             }
         }
         for g in post_guards {
-            let gs = self.emit_expr(g, &local_scope, Some(&Ty::Bool));
-            stmts.push(format!("require {gs};"));
+            stmts.push(self.emit_action_guard(g, &local_scope));
         }
 
         for (f, val) in extra_field_updates {
