@@ -27,6 +27,50 @@ Next == UNCHANGED <<color, mode>>
 }
 
 #[test]
+fn string_set_enums_preserve_tla_string_order() {
+    let source = r#"
+---- MODULE StringOrder ----
+VARIABLE x
+Init == x \in {"none", "scheduled", "manual"}
+Next == UNCHANGED x
+Inv == x = "none"
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let out = migrate_str(source, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+    let json = out
+        .optimizations_applied
+        .iter()
+        .find_map(|s| s.strip_prefix("string-set labels: "))
+        .unwrap();
+    let labels: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        serde_json::from_str(json).unwrap();
+    let raw_order: Vec<&str> = labels["X"].iter().map(|(raw, _)| raw.as_str()).collect();
+    assert_eq!(raw_order, vec!["manual", "none", "scheduled"]);
+    let program = spock_types::load("string_order.spock", &out.code, None).unwrap();
+    let report = spock_engine::check(&program, &spock_engine::Options::exact());
+    match report.outcome {
+        spock_engine::Outcome::InvariantViolated { trace, .. } => {
+            assert_eq!(trace.len(), 1);
+            match &trace[0].fields[0] {
+                spock_engine::Value::Ctor(def_id, ctor, args) => {
+                    assert!(args.is_empty());
+                    match &program.def(*def_id).kind {
+                        spock_ir::TypeDefKind::Variant(ctors) => {
+                            assert_eq!(ctors[*ctor as usize].name, "Manual");
+                        }
+                        other => panic!("expected Variant typedef, got {other:?}"),
+                    }
+                }
+                other => panic!("expected Ctor value for x, got {other:?}"),
+            }
+        }
+        other => panic!("expected InvariantViolated with Manual first, got {other:?}"),
+    }
+}
+
+#[test]
 fn enum_metadata_keeps_dangerous_text_in_one_log_line() {
     use spock_migrate::{
         cfg::parse_cfg, emit::emit_spock, infer::EnumDef, infer::infer_module, parse::parse_tla,

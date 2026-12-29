@@ -1531,6 +1531,12 @@ fn infer_layout(
     // (e.g. `EXCEPT !.op = "Free"` in MCInnerSequential, `[type |-> "genesis", ...]` in NanoBlockchain)
     // is registered as a variant of that enum!
     expand_enum_variants_from_struct_uses(module, &mut env);
+    // String enums are a storage optimization for TLA+ String sets. Declare
+    // their variants in original TLA+ string order so Set iteration and
+    // CHOOSE order match plain String values.
+    for ed in env.enums.values_mut() {
+        ed.variants.sort_by(|a, b| a.0.cmp(&b.0));
+    }
 
     // 10c. Detect structurally-polymorphic non-recursive pure operators called with distinct
     // `Ty::Struct` argument types across call sites (e.g. `hasMatchLink`, `pureChannel` in SDP).
