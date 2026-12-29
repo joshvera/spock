@@ -187,3 +187,23 @@ Bad == item.s \in Slots
         );
     }
 }
+
+#[test]
+fn absent_nested_record_projections_fail_only_when_demanded() {
+    let src = r#"---- MODULE Echo ----
+EXTENDS Naturals
+VARIABLE kid
+NoMsg == [t |-> "none"]
+Link(i) == [pe |-> i, pid |-> 1]
+Start(i) == [kind |-> "go", echo |-> Link(i)]
+Init == kid = [pending |-> TRUE, echo |-> NoMsg]
+Next == LET m == Start(2)
+        IN kid' = [kid EXCEPT !.pending = FALSE, !.echo = m.echo]
+Good == kid.pending \/ kid.echo.pe = 2
+Bad == kid.pending \/ kid.echo.pe = 0
+Missing == kid.echo.pe = 0
+===="#;
+    verify(src, "Good", |o| matches!(o, Outcome::Ok), 2);
+    verify(src, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }), 2);
+    verify(src, "Missing", |o| matches!(o, Outcome::Error { .. }), 1);
+}

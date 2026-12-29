@@ -7388,11 +7388,9 @@ impl<'a> Emitter<'a> {
                         if let Some(sd) = self.env.structs.get(stn)
                             && let Some((_, fty)) = sd.fields.iter().find(|(k, _)| k == field)
                         {
-                            let def_s = if fty.is_finite_type(self.env) {
-                                format!("(choose _opt_v: {} {{ false }})", fty.render())
-                            } else {
-                                self.emit_default_val(fty)
-                            };
+                            // An absent record has no field. Keep the failure
+                            // lazy even when the field type cannot be enumerated.
+                            let def_s = missing_field_value(fty);
                             return format!(
                                 "(match {b} {{ Some(_ov) => _ov.{}, None => ({def_s}) }})",
                                 to_snake(field),
