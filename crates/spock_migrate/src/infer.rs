@@ -1683,6 +1683,10 @@ fn infer_layout(
             || c == "Some"
             || c == "Ok"
             || c == "Err"
+            // The model struct is always named `State`, and it is not in
+            // `env.structs`. A variant `State` would otherwise be constructed
+            // as that struct (`State { refs: .. }`).
+            || c == "State"
         {
             env.duplicate_ctors.insert(c);
         }
