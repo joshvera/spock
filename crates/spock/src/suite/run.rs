@@ -154,8 +154,8 @@ pub(crate) struct SuiteRun {
 
 /// Runs every case, `observer` hearing of each, and gives their results in discovery order.
 pub(crate) fn run(cases: &[Case], config: &RunConfig, observer: &dyn Observer) -> SuiteRun {
-    // GPU checks use their own compiler cache. Only hash the CLI and read
-    // CPU reports if a case needs the CPU, including a GPU fallback.
+    // The report cache answers an unchanged check before GPU or CPU exploration.
+    // Metal/PTX archives are a compiler cache and do not replace that result.
     let cache = LazyLock::new(|| {
         config
             .cache
@@ -340,13 +340,34 @@ fn explicit<'a>(
     gpu: Option<&CacheSettings>,
 ) -> CaseRun {
     let mut notes = Vec::new();
+    // Timed searches use this invocation's clock and are never stored. Every other
+    // explicit check, including one the GPU completes, is answered from the report
+    // cache when the key matches (RFD0002). GPU and CPU share that key.
+    let session = if options.max_duration.is_none() { cache() } else { None };
+    if let Some(hit) =
+        session.and_then(|session| spock_check::cached_in(&loaded.program, options, session))
+    {
+        notes.extend(hit.source.note().map(|note| format!("spock: {note}")));
+        let Loaded { program, expect, .. } = loaded;
+        return CaseRun {
+            actual: Actual::Answered {
+                program: Box::new(program),
+                expect,
+                answer: Answer::Checked { report: hit.report, cached: true },
+            },
+            notes,
+        };
+    }
     let gpu_report =
         gpu.and_then(|settings| check_on_gpu(&loaded.program, options, settings, &mut notes));
     let (report, cached) = match gpu_report {
-        Some(report) => (report, false),
+        Some(report) => {
+            if let Some(session) = session {
+                spock_check::remember(&loaded.program, options, session, &report);
+            }
+            (report, false)
+        }
         None => {
-            // Timed searches always use this run's clock and never cache a report.
-            let session = if options.max_duration.is_some() { None } else { cache() };
             let checked = spock_check::check_in(&loaded.program, options, session);
             notes.extend(checked.source.note().map(|note| format!("spock: {note}")));
             (checked.report, matches!(checked.source, Source::Cache { .. }))
