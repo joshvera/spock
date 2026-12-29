@@ -56,3 +56,37 @@ Short == Len(Chosen) <= 1
         |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
     );
 }
+
+#[test]
+fn unrelated_record_shapes_do_not_erase_a_sequences_element_type() {
+    let source = r"---- MODULE SequenceSet ----
+EXTENDS Naturals, Sequences
+VARIABLE i
+ToEntries(q) == {q[j] : j \in 1..Len(q)}
+Entries == <<[n |-> i]>>
+Extra == [flag |-> TRUE]
+Init == i = 1
+Next == i' = IF i < 2 THEN i + 1 ELSE i
+Good == Extra.flag /\ (\A item \in ToEntries(Entries) : item.n = i)
+Bad == \A item \in ToEntries(Entries) : item.n < 2
+====";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Good\n";
+    let m = migrate_str(source, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(m.diagnostics.is_empty(), "{:?}\n{}", m.diagnostics, m.code);
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Bad",
+        |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
+    );
+
+    // A genuinely polymorphic call still needs two specializations.
+    let polymorphic =
+        source.replace("Extra.flag", "(\\A flag \\in ToEntries(<<Extra>>) : flag.flag)");
+    run(&polymorphic, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        &polymorphic,
+        "Bad",
+        |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
+    );
+}

@@ -6359,7 +6359,12 @@ fn detect_polymorphic_struct_ops(
             _ => None,
         }
     }
-    let mut seen: HashMap<(String, usize), HashSet<String>> = HashMap::new();
+    #[derive(Default)]
+    struct CallTypes {
+        shapes: HashSet<String>,
+        differs_from_parameter: bool,
+    }
+    let mut seen: HashMap<(String, usize), CallTypes> = HashMap::new();
     #[allow(clippy::too_many_arguments)]
     fn walk_calls(
         expr: &Expr,
@@ -6369,7 +6374,7 @@ fn detect_polymorphic_struct_ops(
         op_sigs: &OpRawSigs,
         env: &mut TypeEnv,
         solver: &mut Solver,
-        seen: &mut HashMap<(String, usize), HashSet<String>>,
+        seen: &mut HashMap<(String, usize), CallTypes>,
     ) {
         match &expr.kind {
             ExprKind::Apply { callee, args } => {
@@ -6382,8 +6387,14 @@ fn detect_polymorphic_struct_ops(
                     for (i, a) in args.iter().enumerate() {
                         let at = infer_expr(a, locals, defs, op_sigs, var_set, env, solver);
                         let resolved = solver.resolve(&at);
+                        let used = seen.entry((fname.clone(), i)).or_default();
                         if let Some(sn) = extract_struct_name(&resolved) {
-                            seen.entry((fname.clone(), i)).or_default().insert(sn);
+                            used.shapes.insert(sn);
+                        }
+                        if args.len() == 1 {
+                            let formal = op_sigs.get(fname).and_then(|(ps, _)| ps.first());
+                            used.differs_from_parameter |=
+                                formal.is_none_or(|(_, ty)| solver.resolve(ty) != resolved);
                         }
                     }
                 }
@@ -6493,8 +6504,12 @@ fn detect_polymorphic_struct_ops(
             &mut seen,
         );
     }
-    for ((fname, _), structs) in seen {
-        if structs.len() >= 2
+    let mut uniform = HashSet::new();
+    for ((fname, _), used) in seen {
+        if used.shapes.len() == 1 && !used.differs_from_parameter {
+            uniform.insert(fname.clone());
+        }
+        if used.shapes.len() >= 2
             && let Some(d) = defs_by_name.get(&fname)
             && !crate::action::expr_has_prime(&d.body)
         {
@@ -6550,6 +6565,10 @@ fn detect_polymorphic_struct_ops(
             if d.params.len() == 1
                 && !d.is_recursive
                 && !crate::action::expr_has_prime(&d.body)
+                // Unrelated record types elsewhere in the module do not
+                // make a helper polymorphic. Preserve its inferred signature
+                // when every observed argument already matches it exactly.
+                && !uniform.contains(&d.name)
                 && !has_concrete_struct_or_field(&d.body)
                 && let Some((ps, ret)) = op_raw_sigs.get(&d.name)
                 && extract_struct_name(&solver.resolve(ret)).is_some()
