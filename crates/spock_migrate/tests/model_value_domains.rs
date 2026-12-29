@@ -197,3 +197,45 @@ Bad == Owners(Active) = 0
         assert!(matches!(run(&demanded, "Good").outcome, Outcome::Error { .. }));
     }
 }
+
+#[test]
+fn disjoint_atom_domains_can_share_the_same_absence_value() {
+    let source = r"---- MODULE SharedNil ----
+CONSTANTS Values, Servers, Nil
+VARIABLE leader, value
+TypeOK == value \in Values \cup {Nil} /\ leader \in [Servers -> Servers \cup {Nil}]
+Init == value = Nil /\ leader = [s \in Servers |-> Nil]
+Next == \E v \in Values: value' = v /\ leader' = [s \in Servers |-> s]
+Good == \A s \in Servers:
+          /\ (leader[s] = Nil \/ leader[s] = s)
+          /\ ((Nil # leader[s]) <=> (s = leader[s]))
+          /\ ((leader[s] = value) <=> (s # leader[s]))
+          /\ ((value # leader[s]) <=> (s = leader[s]))
+Bad == \A s \in Servers: leader[s] = Nil
+Demanded == (value # Nil) => value # leader[CHOOSE s \in Servers: FALSE]
+====";
+    for optimize in [true, false] {
+        let run = |invariant| {
+            let cfg = format!(
+                "CONSTANTS Servers = {{s1,s2}} Values = {{v1,v2}} Nil = Nil\n\
+                 INIT Init\nNEXT Next\nINVARIANT {invariant}\n"
+            );
+            let m =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+            let p = spock_types::load("shared.spock", &m.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            r
+        };
+        let good = run("Good");
+        assert_eq!(good.outcome, Outcome::Ok);
+        assert_eq!(good.distinct, 3);
+        assert!(matches!(run("Demanded").outcome, Outcome::Error { .. }));
+        assert!(
+            matches!(run("Bad").outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 2)
+        );
+    }
+}

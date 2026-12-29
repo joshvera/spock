@@ -8225,6 +8225,31 @@ impl<'a> Emitter<'a> {
             if let (Some(la), Some(ra)) = (atom_of(&lt), atom_of(&rt))
                 && la != ra
             {
+                // Disjoint payloads can share one sentinel. Its inferred
+                // payload type depends on which union was visited first.
+                if matches!(lt, Some(Ty::Option(_))) && matches!(rt, Some(Ty::Option(_))) {
+                    if self.env.sentinels.len() != 1 {
+                        return self.unresolved_expr(
+                            "ambiguous sentinel identity across different atom domains".into(),
+                        );
+                    }
+                    let sym = if matches!(op, InfixOp::Neq) { "!=" } else { "==" };
+                    for (sentinel, value) in [(lhs, rhs), (rhs, lhs)] {
+                        if matches!(&sentinel.kind, ExprKind::Ident(n) if self.env.sentinels.contains_key(n) && !scope.locals.contains_key(n))
+                        {
+                            let v = self.emit_expr(value, scope, None);
+                            return format!("({v}) {sym} None");
+                        }
+                    }
+                    // Demand both operands even when the first is present.
+                    let l = self.emit_expr(lhs, scope, lt.as_ref());
+                    let r = self.emit_expr(rhs, scope, rt.as_ref());
+                    let pair = fresh_local_name("_values", scope);
+                    let join = if matches!(op, InfixOp::Neq) { "||" } else { "&&" };
+                    return format!(
+                        "{{ let {pair} = ({l}, {r}); {pair}.0 {sym} None {join} {pair}.1 {sym} None }}"
+                    );
+                }
                 return if matches!(op, InfixOp::Neq) { "true".into() } else { "false".into() };
             }
         }
