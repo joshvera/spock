@@ -440,6 +440,20 @@ fn check_gpu_matches_cpu_and_falls_back_when_ineligible() {
 }
 
 #[test]
+fn a_timed_cpu_check_does_not_open_the_report_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reports");
+    let args =
+        ["check", "specs/two_phase.spock", "--no-gpu", "--cache-dir", path.to_str().unwrap()];
+    let timed = spock(&[&args[..], &["--max-seconds", "30"]].concat());
+    assert_eq!(timed.code, 0, "{}", timed.stderr);
+    assert!(!path.exists());
+    let plain = spock(&args);
+    assert_eq!(plain.code, 0, "{}", plain.stderr);
+    assert!(path.join("v1/store").is_file());
+}
+
+#[test]
 fn explicit_wall_time_limits_are_distinct_from_symbolic_timeouts() {
     let model = "specs/two_phase.spock";
     let bad = spock(&["check", model, "--timeout", "2"]);

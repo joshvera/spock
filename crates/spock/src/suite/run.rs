@@ -326,7 +326,9 @@ fn explicit<'a>(
     let (report, cached) = match gpu_report {
         Some(report) => (report, false),
         None => {
-            let checked = spock_check::check_in(&loaded.program, options, cache());
+            // Timed searches always use this run's clock and never cache a report.
+            let session = if options.max_duration.is_some() { None } else { cache() };
+            let checked = spock_check::check_in(&loaded.program, options, session);
             notes.extend(checked.source.note().map(|note| format!("spock: {note}")));
             (checked.report, matches!(checked.source, Source::Cache { .. }))
         }
