@@ -3556,7 +3556,9 @@ impl<'s> Look<'_, '_, '_, 's> {
                     {
                         found.kept.push((id, pos, succ.to_vec()));
                     }
-                    if shared.record {
+                    // The graph supplies an implicit stutter at every state.
+                    // Don't buffer explicit copies of that same edge.
+                    if shared.record && id != level.frontier[p] {
                         found.steps.push((level.frontier[p], id));
                     }
                 }
