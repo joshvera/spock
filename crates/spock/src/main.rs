@@ -34,6 +34,13 @@ use spock_ir::Program;
 use spock_report::{Sources, json};
 use spock_syntax::Span;
 
+// Concurrent native float proofs allocate many short-lived circuit nodes.
+// Use thread-local heaps on musl Linux to avoid allocator contention across models.
+// Keep this in the binary so embedding applications choose their own allocator.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// The exit code for an error in the spec, as TLC's.
 const SPEC_ERROR: u8 = 150;
 
