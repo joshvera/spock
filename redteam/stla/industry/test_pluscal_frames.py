@@ -69,6 +69,39 @@ class PlusCalFrames(unittest.TestCase):
         self.assertFalse(same_value(printed.replace("end", "last"), [["main", [bad, finish]]], ty,
                                     {}, _field_name))
 
+    def test_multiple_saved_locals_include_atoms_sets_and_optional_atoms(self):
+        module = MODULE.replace("fromBody |-> fromBody[self]",
+                                "todo |-> todo[self], name |-> name[self], fromBody |-> fromBody[self]")
+        config = CONFIG + "CONSTANTS\nMembers = {a, b}\nNone = None\n"
+        program = (
+            "type Atom;\nconst MEMBERS: Set<Atom>;\nconst NONE: Atom;\n"
+            "const MEMBERS_ATOM: Set<Atom>;\n" + CODE.replace("Option<Bool>", "Option<Atom>")
+            .replace("Resume { pc: String,", "Resume { pc: String, todo: Set<Atom>, name: Atom,")
+            .replace("    from_body: Map", "    todo: Map<String, Set<Atom>>,\n"
+                     "    name: Map<String, Atom>,\n    from_body: Map")
+            + "model probe {\n    type Atom = {a, b, None};\n    const MEMBERS = {b, a};\n"
+            "    const NONE = None;\n    const MEMBERS_ATOM = {a, b, None};\n}\n"
+        )
+        schema = fields(module, config, program)
+        payload = dict(pc="end", todo=["b", "a"], name="None", from_body="None")
+        value = [["main", [{"Resume": payload}]]]
+        printed = ('[main |-> <<[pc |-> "end", todo |-> {a, b}, name |-> None, '
+                   'fromBody |-> defaultInitValue, procedure |-> "Resume"]>>]')
+        self.assertTrue(same_value(printed, value, schema["stack"], {}, _field_name))
+        for text in (
+            printed.replace("name |-> None", "name |-> defaultInitValue"),
+            printed.replace("defaultInitValue", "None"), printed.replace("{a, b}", "{b}"),
+        ):
+            self.assertFalse(same_value(text, value, schema["stack"], {}, _field_name))
+        for invalid in (
+            program.replace("MEMBERS_ATOM = {a, b, None}", "MEMBERS_ATOM = {a, other}"),
+            program.replace("todo: Set<Atom>", "todo: Atom"),
+            program.replace("todo: Set<Atom>, name: Atom", "name: Atom, todo: Set<Atom>"),
+            program + "fn extra() -> Set<Atom> { MEMBERS_ATOM }\n",
+        ):
+            with self.assertRaises(ValueError):
+                fields(module, config, invalid)
+
     def test_defaults_are_confined_to_the_declared_locals(self):
         schema = fields()
         for value, expected in [("None", "defaultInitValue"), ({"Some": False}, "FALSE")]:

@@ -253,7 +253,9 @@ class Schema:
         # with a disjoint string. Verify every binding on both sides before
         # converting the compiler-generated atom back to its quoted value.
         unions = atom_unions(self.source)
-        if not unions or not self.snake or "<-" in self.config:
+        if not unions:
+            return self.combined_atoms("Atom", model, declared, domain)
+        if not self.snake or "<-" in self.config:
             raise Unsupported
         members = {}
         literal = unions[0][3]
@@ -315,14 +317,25 @@ class Schema:
         )
         for symbol, ty in constants:
             item = sources.get(symbol)
-            if not item:
-                raise Unsupported
-            raw, value = item.groups()
             if len(re.findall(rf"^const {symbol}:", self.code, re.MULTILINE)) != 1:
                 raise Unsupported
             values = re.findall(rf"^    const {symbol} = ([^;\n]+);$", model, re.MULTILINE)
             if len(values) != 1:
                 raise Unsupported
+            if not item:
+                # Unused aliases for subsets generated while pooling atoms
+                # cannot supply any domain member. Require a closed subset
+                # and no references outside the declaration and binding.
+                subset = re.fullmatch(r"\{([^{}]*)\}", values[0])
+                if (
+                    ty != "Set<Atom>" or not subset or not domain(subset[1]) <= declared
+                    or not re.fullmatch(r"(?:\w+_ATOM|MODEL_VAL\d+)", symbol)
+                    or len(re.findall(rf"\b{symbol}\b", self.code)) != 2
+                    or re.search(rf"\b{symbol}\b", self.config, re.IGNORECASE)
+                ):
+                    raise Unsupported
+                continue
+            raw, value = item.groups()
             if ty == name:
                 self.require_identity(raw)
                 if values[0] != raw:
@@ -568,7 +581,7 @@ class Schema:
             if (self.migration.count("sentinel name:") != 1
                     or self.migration.count("sentinel collapse:") != 1 or marker not in self.migration):
                 raise Unsupported
-            self.frames = frames(self.source, self.code, self.snake)
+            self.frames = frames(self.source, self.code, self.snake, self.atoms)
         return self.frames
 
     def type(self, src, field=None):
@@ -587,7 +600,8 @@ class Schema:
             src.require("<")
             inner = self.type(src)
             src.require(">")
-            if inner[0] in ("String", "Bool") and f"sentinel name: {DEFAULT}" in self.migration:
+            if (inner[0] in ("String", "Bool", "atom") and f"sentinel name: {DEFAULT}" in self.migration
+                    and re.search(r"^type Msg =", self.code, re.MULTILINE)):
                 # Only the original default-initialized locals may be absent.
                 return ("pcal-option" if field in self.call_stack().defaults else "present", inner)
             if inner[0] == "tuple":
