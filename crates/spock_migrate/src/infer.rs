@@ -3568,6 +3568,14 @@ fn infer_expr(
                             return Ty::Bool;
                         }
                     }
+                    // Testing an optional value for membership in a set
+                    // of its payloads does not make that set optional.
+                    if let (Ty::Option(inner), Ty::Set(element)) =
+                        (solver.resolve_head(&lt), solver.resolve_head(&rt))
+                        && solver.resolve(&inner) == solver.resolve(&element)
+                    {
+                        return Ty::Bool;
+                    }
                     solver.unify(&rt, &Ty::Set(Box::new(lt)));
                     Ty::Bool
                 }

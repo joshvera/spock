@@ -5905,10 +5905,14 @@ impl<'a> Emitter<'a> {
                 ExprKind::SetLit(_)
                     | ExprKind::SetMap { .. }
                     | ExprKind::RecordSet(_)
+                    | ExprKind::Let { .. }
                     | ExprKind::Infix(InfixOp::Cup | InfixOp::SetMinus | InfixOp::Cap, _, _)
                     | ExprKind::If { .. }
                     | ExprKind::Case { .. }
             )
+            // Inlined operators already pass the expected type to the body.
+            && !matches!(&expr.kind, ExprKind::Apply { callee, .. }
+                if matches!(&callee.kind, ExprKind::Ident(name) if self.env.polymorphic_ops.contains(name)))
             && let Some(Ty::Set(got_elem)) = self.guess_expr_ty(expr, scope)
             && !matches!(got_elem.as_ref(), Ty::Option(_))
             && (got_elem.as_ref() == inner.as_ref()
@@ -6441,6 +6445,14 @@ impl<'a> Emitter<'a> {
                 format!("if {c} {{ {t} }} else {{ {e} }}")
             }
             ExprKind::Case { arms, other } => {
+                // A local CASE has no expected type at the let binding.
+                // A later sentinel arm determines the wrapper for all arms.
+                let inferred = expected
+                    .is_none()
+                    .then(|| self.guess_expr_ty(expr, scope))
+                    .flatten()
+                    .filter(Self::optional_branch);
+                let expected = expected.or(inferred.as_ref());
                 let mut out = String::new();
                 for (i, (g, v)) in arms.iter().enumerate() {
                     let gs = group_condition(self.emit_expr(g, scope, Some(&Ty::Bool)));
@@ -8530,6 +8542,41 @@ impl<'a> Emitter<'a> {
                 let l = wrap_arm(lhs);
                 let r = wrap_arm(rhs);
                 return format!("({l} | {r})");
+            }
+        }
+
+        // Lift a plain operand exactly once. Difference and intersection
+        // preserve the left domain, whereas union can introduce absence.
+        if matches!(op, InfixOp::Cup | InfixOp::Cap | InfixOp::SetMinus)
+            && let (Some(Ty::Set(lt)), Some(Ty::Set(rt))) =
+                (self.guess_expr_ty(lhs, scope), self.guess_expr_ty(rhs, scope))
+        {
+            let lift_left = matches!(rt.as_ref(), Ty::Option(inner) if inner == &lt);
+            let lift_right = matches!(lt.as_ref(), Ty::Option(inner) if inner == &rt);
+            if lift_left || lift_right {
+                let l = self.emit_set_value(lhs, scope);
+                let r = self.emit_set_value(rhs, scope);
+                let x = fresh_local_name("_item", scope);
+                let want_option =
+                    matches!(expected, Some(Ty::Set(e)) if matches!(e.as_ref(), Ty::Option(_)));
+                if lift_left && !want_option && !matches!(op, InfixOp::Cup) {
+                    let pair = fresh_local_name("_sets", scope);
+                    let neg = if matches!(op, InfixOp::SetMinus) { "!" } else { "" };
+                    return format!(
+                        "{{ let {pair} = ({l}, {r}); {{ {x} for {x} in {pair}.0 if {neg}(Some({x}) in {pair}.1) }} }}"
+                    );
+                }
+                let lift = |s: &str| format!("{{ Some({x}) for {x} in ({s}) }}");
+                let sym = match op {
+                    InfixOp::Cup => "|",
+                    InfixOp::Cap => "&",
+                    _ => "-",
+                };
+                return if lift_left {
+                    format!("({} {sym} ({r}))", lift(&l))
+                } else {
+                    format!("(({l}) {sym} {})", lift(&r))
+                };
             }
         }
 
@@ -11215,6 +11262,11 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn optional_branch(ty: &Ty) -> bool {
+        matches!(ty, Ty::Option(_))
+            || matches!(ty, Ty::Set(element) if matches!(element.as_ref(), Ty::Option(_)))
+    }
+
     fn guess_expr_ty(&self, expr: &Expr, scope: &Scope) -> Option<Ty> {
         match &expr.kind {
             ExprKind::Bool(_) => Some(Ty::Bool),
@@ -11393,12 +11445,22 @@ impl<'a> Emitter<'a> {
                 self.guess_expr_ty(body, scope).map(|v| Ty::Map(Box::new(Ty::Int), Box::new(v)))
             }
             ExprKind::If { then_br, else_br, .. } => {
-                self.guess_expr_ty(then_br, scope).or_else(|| self.guess_expr_ty(else_br, scope))
+                let left = self.guess_expr_ty(then_br, scope);
+                let right = self.guess_expr_ty(else_br, scope);
+                if matches!(right, Some(Ty::Option(_))) { right } else { left.or(right) }
             }
-            ExprKind::Case { arms, other } => arms
-                .first()
-                .and_then(|(_, v)| self.guess_expr_ty(v, scope))
-                .or_else(|| other.as_ref().and_then(|o| self.guess_expr_ty(o, scope))),
+            ExprKind::Case { arms, other } => {
+                let mut first = None;
+                for e in arms.iter().map(|(_, v)| v).chain(other.as_deref()) {
+                    if let Some(ty) = self.guess_expr_ty(e, scope) {
+                        if Self::optional_branch(&ty) {
+                            return Some(ty);
+                        }
+                        first.get_or_insert(ty);
+                    }
+                }
+                first
+            }
             ExprKind::Let { body, .. } => self.guess_expr_ty(body, scope),
             ExprKind::Except { base, .. } => self.guess_expr_ty(base, scope),
             ExprKind::SetMap { expr: e, bounds } => {
@@ -11462,6 +11524,11 @@ impl<'a> Emitter<'a> {
                     })
                 {
                     return Some(Ty::Set(Box::new(Ty::Sum(sn.clone()))));
+                }
+                if let (Some(Ty::Set(le)), Some(Ty::Set(re))) = (&at, &bt)
+                    && matches!(re.as_ref(), Ty::Option(inner) if inner == le)
+                {
+                    return bt;
                 }
                 at.or(bt)
             }
