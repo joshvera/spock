@@ -96,3 +96,24 @@ Done == <>(x = 1)
         }
     }
 }
+
+#[test]
+fn fairness_supplies_the_type_of_an_otherwise_unused_parameter() {
+    let source = r"---- MODULE Dormant ----
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Dormant(i) == FALSE
+Fair == \A i \in BOOLEAN : WF_x(Dormant(i))
+Spec == Init /\ [][Next]_x /\ Fair
+Never == <>(x = 1)
+====";
+    for optimize in [false, true] {
+        let cfg = "SPECIFICATION Spec\nPROPERTY Never\nCHECK_DEADLOCK FALSE\n";
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let m = migrate_str(source, Some(cfg), &opts).unwrap();
+        assert!(m.diagnostics.is_empty(), "{:?}\n{}", m.diagnostics, m.code);
+        assert!(m.code.contains("dormant(i: Bool)"), "{}", m.code);
+        assert!(matches!(run(source, "Never", optimize), Outcome::TemporalViolated { .. }));
+    }
+}

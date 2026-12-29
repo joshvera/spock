@@ -4387,7 +4387,13 @@ fn infer_expr(
             }
             solver.resolve(&bt)
         }
-        ExprKind::Fairness { .. } | ExprKind::Stutter { .. } => Ty::Temporal,
+        ExprKind::Fairness { action, .. } => {
+            // A quantified fairness clause may be the only call that
+            // constrains the argument type of a disabled action.
+            infer_expr(action, locals, defs, op_sigs, var_set, env, solver);
+            Ty::Temporal
+        }
+        ExprKind::Stutter { .. } => Ty::Temporal,
         ExprKind::ModuleRef { prefix, op } => {
             if let Some(sub) = resolve_subexpr_ref(prefix, op, defs) {
                 return infer_expr(sub, locals, defs, op_sigs, var_set, env, solver);
