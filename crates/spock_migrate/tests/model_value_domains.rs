@@ -44,3 +44,67 @@ TypeOK == voter \in Voters
         );
     }
 }
+
+#[test]
+fn opaque_process_ids_and_named_none_preserve_identity() {
+    let source = r"---- MODULE ProcIds ----
+EXTENDS FiniteSets
+CONSTANTS Main, Other, None
+ASSUME Cardinality({Main, Other, None}) = 3
+VARIABLES pc, owner
+ProcSet == {Main} \cup {Other}
+Init == /\ pc = [p \in ProcSet |-> p = Main]
+        /\ owner = None
+Next == /\ owner' \in ProcSet
+        /\ UNCHANGED pc
+Good == /\ DOMAIN pc = ProcSet
+        /\ None \notin ProcSet
+        /\ pc[Main] /\ ~pc[Other]
+        /\ owner \in {Main, Other, None}
+Bad == owner # Other
+====";
+    for optimize in [true, false] {
+        let run = |invariant| {
+            let cfg = format!(
+                "CONSTANTS Main = Main Other = Other None = None\n\
+                 INIT Init\nNEXT Next\nINVARIANT {invariant}\n"
+            );
+            let m =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+            let p = spock_types::load("proc.spock", &m.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            r
+        };
+        let good = run("Good");
+        assert_eq!(good.outcome, Outcome::Ok);
+        assert_eq!(good.distinct, 3);
+        assert!(
+            matches!(run("Bad").outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 2)
+        );
+    }
+}
+
+#[test]
+fn a_standalone_sentinel_still_extends_numeric_values() {
+    let source = r"---- MODULE OptionValues ----
+EXTENDS Naturals
+CONSTANT None
+VARIABLE value
+Init == value = None
+Next == value' = 1 \/ value' = 2
+TypeOK == value \in (1..2) \cup {None}
+====";
+    let cfg = "CONSTANT None = None\nINIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    let m = migrate_str(source, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+    assert!(m.code.contains("Option<"), "{}", m.code);
+    let p = spock_types::load("option.spock", &m.code, None).unwrap();
+    let r = check(&p, &Options { workers: 1, ..Options::exact() });
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert_eq!(r.distinct, 3);
+    assert!(r.unchecked.is_empty());
+}

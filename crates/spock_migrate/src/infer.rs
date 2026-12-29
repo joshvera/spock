@@ -1939,7 +1939,9 @@ fn try_render_const_int_expr(
         ExprKind::Int(n) => Some(n.to_string()),
         ExprKind::Ident(s) => {
             if let Some(c) = env.consts.get(s) {
-                return Some(c.spock_name.clone());
+                // A set of opaque model values is not an integer domain.
+                // In particular PlusCal's ProcSet can be a union of singletons.
+                return (!matches!(c.ty, Ty::Atom(_))).then(|| c.spock_name.clone());
             }
             if let Some(d) = defs.get(s)
                 && d.params.is_empty()
@@ -4998,12 +5000,13 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
     let mut handled_mvs: HashSet<String> = HashSet::new();
     let mut renamed_atoms: HashMap<String, (String, String)> = HashMap::new();
     for a in &cfg.constants {
-        if a.module.is_some() || env.sentinels.contains_key(&a.name) {
+        if a.module.is_some() {
             continue;
         }
         if let AssignKind::Value(CfgVal::ModelValue(mv)) = &a.kind {
             let t = mv.trim();
             if let Some((atom_ty, atom_ident)) = renamed_atoms.get(t).cloned() {
+                env.sentinels.remove(&a.name);
                 handled_mvs.insert(a.name.clone());
                 let spock_const = to_const_name(&a.name);
                 env.consts.insert(
@@ -5019,6 +5022,7 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
                 continue;
             }
             if let Some(atom_ty) = env.atom_members.get(t).cloned() {
+                env.sentinels.remove(&a.name);
                 handled_mvs.insert(a.name.clone());
                 let spock_const = to_const_name(&a.name);
                 let atom_ident = if spock_const == t
@@ -5062,10 +5066,7 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
 
     let mut bare_mvs: HashMap<String, String> = HashMap::new(); // tla_name -> mv_ident
     for a in &cfg.constants {
-        if a.module.is_some()
-            || env.sentinels.contains_key(&a.name)
-            || handled_mvs.contains(&a.name)
-        {
+        if a.module.is_some() || handled_mvs.contains(&a.name) {
             continue;
         }
         if let AssignKind::Value(CfgVal::ModelValue(mv)) = &a.kind {
@@ -5253,6 +5254,24 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
     for a in &module.assumes {
         walk_mv(&a.expr, &bare_mvs, env, &mut mv_sets, &mut atom_attachments);
     }
+
+    // Names like None are only a hint. In a literal such as {Main, Stopper, None}
+    // each configured model value denotes an atom of the same domain. Keep the
+    // Option encoding for a standalone sentinel, e.g. (1..N) \cup {None}.
+    for group in &mv_sets {
+        if group.len() > 1 {
+            for name in group {
+                env.sentinels.remove(name);
+            }
+        }
+    }
+    for group in &mut mv_sets {
+        group.retain(|name| !env.sentinels.contains_key(name));
+    }
+    atom_attachments.retain(|_, extras| {
+        extras.retain(|name| !env.sentinels.contains_key(name));
+        !extras.is_empty()
+    });
 
     // Collect atom-set names declared symmetric in `.cfg` (`SYMMETRY Symmetry == Permutations(NODE)`):
     // NEVER merge fixed sentinel model values (like `Other` or `any`) into a symmetric atom type,
