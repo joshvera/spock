@@ -5,6 +5,7 @@ pub mod action;
 pub mod ast;
 pub mod cfg;
 mod cfg_checks;
+mod configured_records;
 pub mod emit;
 pub mod export;
 pub mod infer;
@@ -35,6 +36,7 @@ pub fn migrate_str(
     cfg_checks::apply_overrides(&mut module, &cfg)?;
     validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
+    configured_records::specialize(&mut module, &cfg);
     let env = infer::infer_module(&module, &cfg);
     Ok(emit::emit_spock(&module, &cfg, &env, opts))
 }
@@ -69,6 +71,7 @@ pub fn migrate_file(
     cfg_checks::apply_overrides(&mut merged, &cfg)?;
     validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
+    configured_records::specialize(&mut merged, &cfg);
 
     let mut effective_opts = opts.clone();
     if effective_opts.source_name.is_none() {
