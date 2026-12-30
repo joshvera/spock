@@ -8337,7 +8337,7 @@ Inv == \A m \in x : Decode(m) >= 0
 ===="#;
         let module = crate::parse::parse_tla(src).unwrap();
         let cfg = crate::cfg::parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
-        let env = super::infer_module(&module, &cfg);
+        let env = super::infer_specialized(&module, &cfg);
         let op = env.ops.get("Wrap").expect("Wrap op inferred");
         assert!(
             matches!(op.params[0].1, Ty::Sum(_)),
