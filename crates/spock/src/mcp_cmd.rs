@@ -498,7 +498,7 @@ struct DiffToolArgs {
     base: Option<String>,
     /// Optional model name filter.
     model: Option<String>,
-    /// Maximum distinct states explored per side (default `1_000_000`).
+    /// Maximum distinct states explored per side (default `100_000`).
     max_states: Option<u64>,
     /// Optional maximum BFS depth per side.
     depth: Option<u32>,

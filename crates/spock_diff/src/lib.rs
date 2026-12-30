@@ -33,13 +33,17 @@ use crate::{
     },
 };
 
-/// Default per-side state exploration cap (`1_000_000`).
-pub const DEFAULT_MAX_STATES: u64 = 1_000_000;
+/// Default per-side state exploration cap (`100_000`).
+///
+/// Peak RSS of `explore_graph` scales linearly with explored states (`~1–80 KB/state` across both
+/// sides depending on state record size). `100_000` keeps worst-case complex specs (e.g. KRaft,
+/// VSR) under ~8 GB RSS and ~12s while resolving ~59% of real-world specs out of the box.
+pub const DEFAULT_MAX_STATES: u64 = 100_000;
 
 /// Options controlling `spock diff`.
 #[derive(Clone, Debug)]
 pub struct DiffOptions {
-    /// Maximum distinct states explored per side (default `1_000_000`).
+    /// Maximum distinct states explored per side (default `100_000`).
     pub max_states: u64,
     /// Optional maximum BFS depth per side.
     pub depth: Option<u32>,

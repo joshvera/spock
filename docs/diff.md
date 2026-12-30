@@ -38,7 +38,7 @@ spock diff --base HEAD~1 --json
 - `--json` — emit one JSON object per model pair per line on stdout.
 - `--base <REV>` — base revision for git mode (default `origin/main` else `HEAD`).
 - `--model <NAME>` — compare only the named model.
-- `--max-states <N>` — per-side state exploration limit (default `1_000_000`).
+- `--max-states <N>` — per-side state exploration limit (default `100_000`).
 - `--depth <K>` — maximum BFS depth per side.
 - `--structural` — report only structural changes (fields, actions, guards, properties,
   constants) without running behavioural exploration.
@@ -74,6 +74,45 @@ The isomorphism bijection strictly forbids:
   exact same `(u, v)` edge deduplicate to one edge),
 - disagreeing on any shared named property (a shared property passing on one side and failing
   on the other always reports `differs`).
+
+### Raising `--max-states`: what it buys, what it costs
+
+`spock diff` defaults to `--max-states 100_000` per side so interactive runs and CI jobs stay
+bounded in time and memory. When a pair hits the cap and both sides have matching explored
+prefixes, `spock diff` keeps the verdict `unknown` (exit `15`) and adds a note such as:
+
+```text
+explored prefixes (100000 states each) are isomorphic up to renaming; verdict stays unknown — raise --max-states to prove
+```
+
+Because `spock diff` retains both sides' full state graphs in RAM for exact isomorphism and
+bisimulation proofs, **peak RSS scales linearly (`O(N)`) with states explored**, with a
+spec-dependent constant ranging from **`~1 KB/state`** on small integer specs to
+**`~30–80 KB/state`** on record-heavy distributed-protocol specs (Raft, VSR, KRaft). Wall time
+scales linearly to slightly superlinearly (`~1.1–1.3×` per `4×` state step).
+
+Empirical sweep across a stratified 64-model sample of real-world TLA+ specs that hit a `50_000`
+cap (measured on Apple M1 Ultra, 128 GB RAM; see `docs/notes/diff-caps.md`):
+
+| `--max-states` | Additional capped specs resolved | Capped p50 wall / RSS | Capped p95 wall / RSS | Heavy worst-case (KRaft, ~80 KB/state) |
+| --- | --- | --- | --- | --- |
+| `50_000` | baseline (623 / 1,135 = 54.9% of corpus) | ~0.8s / ~0.5 GB | ~5.8s / ~2.3 GB | ~5.4s / 3.9 GB |
+| `100_000` *(default)* | ~+44 (~58.8% of corpus) | ~2.0s / ~1.0 GB | ~11s / ~4.6 GB | ~12s / ~7.8 GB |
+| `200_000` | ~+118 vs 50k (~65.3% of corpus) | 4.2s / 2.1 GB | 22.7s / 9.1 GB | 27.5s / 16.1 GB |
+| `1_000_000` | resolves 200k–1M models (e.g. `MCCount4`, `HandleReplay`, `test19`) | 16.5s / 7.3 GB | >120s (timeout) | >120s / ~78–80 GB (proj.) |
+
+Practical guidance:
+
+- **Default (`100_000`)**: safe for laptops and 16 GB CI runners; completes in seconds even on
+  large specs while resolving ~59% of real-world models out of the box.
+- **`--max-states 200000`–`500000`**: recommended on 32+ GB machines when a model shows an
+  isomorphic-prefix note and you know its state space is a few hundred thousand states.
+- **`--max-states 1000000+`**: use on high-memory machines (64+ GB RAM) or on compact state
+  spaces (`<10 KB/state`, e.g. `test19` at 400k states takes `1.1s` and `325 MB`; `ChildWorkflows`
+  at 1M states takes `16.5s` and `8.35 GB`). On record-heavy specs (KRaft, VSR, Block12), `1M`
+  per side can exceed 50–80 GB RSS.
+- **Unbounded or huge state spaces**: pass `--depth <K>` for a fast bounded check, or
+  `--structural` to diff declarations without state exploration.
 
 ## MCP tool (`spock_diff`)
 

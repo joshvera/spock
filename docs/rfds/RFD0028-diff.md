@@ -66,7 +66,7 @@ spock diff [OPTIONS] [ARGS...]
 | `--json` | off | Emit one JSON object per model pair per line (NDJSON) on stdout. |
 | `--base <REV>` | `origin/main` else `HEAD` | Base revision for git mode (invalid with positional files). |
 | `--model <NAME>` | all paired models | Select a specific model name. |
-| `--max-states <N>` | `1_000_000` | Maximum distinct reachable states explored per side. |
+| `--max-states <N>` | `100_000` | Maximum distinct reachable states explored per side. |
 | `--depth <K>` | unlimited | Maximum BFS depth explored per side (1-indexed, matching TLC / `spock check`). |
 | `--structural` | off | Compute structural diff only; skip behavioural exploration (verdict is `unknown`). |
 | `--quiet` | off | Suppress human-readable output; exit code still reflects the worst verdict. |
