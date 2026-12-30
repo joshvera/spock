@@ -4302,6 +4302,9 @@ fn infer_expr(
                             .unify(&arg_tys[0], &Ty::Map(Box::new(k.clone()), Box::new(v.clone())));
                         return Ty::Map(Box::new(solver.resolve(&v)), Box::new(solver.resolve(&k)));
                     }
+                    "ToString" if arg_tys.len() == 1 && !defs.contains_key("ToString") => {
+                        return Ty::Str;
+                    }
                     "Print" if arg_tys.len() == 2 => return arg_tys[1].clone(),
                     "Half" if arg_tys.len() == 1 => {
                         let dr = Ty::Tuple(vec![Ty::Int, Ty::Int]);

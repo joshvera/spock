@@ -11208,6 +11208,47 @@ impl<'a> Emitter<'a> {
         format!("({})", self.emit_expr(&body, &inner, expected))
     }
 
+    // Print discards its text, but the terms it renders are strict. Elide
+    // formatting only for a direct print argument or its concatenated parts.
+    fn print_argument(&mut self, expr: &Expr, scope: &Scope) -> String {
+        if let ExprKind::Infix(InfixOp::Concat, left, right) = &expr.kind {
+            let a = self.print_argument(left, scope);
+            let b = self.print_argument(right, scope);
+            return format!("({a} ++ {b})");
+        }
+        if let ExprKind::Apply { callee, args } = &expr.kind
+            && matches!(&callee.kind, ExprKind::Ident(n) if n == "ToString")
+            && args.len() == 1
+            && !self.defs.contains_key("ToString")
+        {
+            let value = self.emit_expr(&args[0], scope, None);
+            let pair = fresh_local_name("_shown", scope);
+            return format!("{{ let {pair} = ({value}, \"\"); {pair}.1 }}");
+        }
+        self.emit_expr(expr, scope, None)
+    }
+
+    fn decimal_helper(&mut self) -> String {
+        let mut name = "_tla_decimal".to_owned();
+        while self.op_names.values().any(|op| op == &name) {
+            name.push('_');
+        }
+        if !self.extra_helpers.iter().any(|(n, _)| n == &name) {
+            // Negation would overflow at the minimum signed integer.
+            let body = r#"fn $name(n: Int) -> String {
+    if n < -9223372036854775807 { "-9223372036854775808" }
+    else if n < 0 { "-" ++ $name(-n) }
+    else {
+        let digit = ["0","1","2","3","4","5","6","7","8","9"][n % 10];
+        if n < 10 { digit } else { $name(n / 10) ++ digit }
+    }
+}"#
+            .replace("$name", &name);
+            self.extra_helpers.push((name.clone(), body));
+        }
+        name
+    }
+
     fn emit_apply(
         &mut self,
         callee: &Expr,
@@ -11358,8 +11399,6 @@ impl<'a> Emitter<'a> {
                         "(if {exp} {{ true }} else {{ choose _pick_successor in {{true, false}} {{ true }} }})"
                     );
                 }
-                // Print discards the rendered text. Evaluate the value so a
-                // demanded error still fires, and yield a String for `\o`.
                 // Community `FoldSet(Op, v, S)` is `Op(v, elem)` until S is empty.
                 // CHOOSE picks the element, as in the TLA+ definition. The parser
                 // still drops a recursive higher-order definition before emit;
@@ -11369,8 +11408,12 @@ impl<'a> Emitter<'a> {
                 }
                 "ToString" if args.len() == 1 && !self.defs.contains_key("ToString") => {
                     let value = self.emit_expr(&args[0], scope, None);
-                    let pair = fresh_local_name("_shown", scope);
-                    return format!("{{ let {pair} = ({value}, \"\"); {pair}.1 }}");
+                    if matches!(self.guess_expr_ty(&args[0], scope), Some(Ty::Bool)) {
+                        return format!("(if {value} {{ \"TRUE\" }} else {{ \"FALSE\" }})");
+                    }
+                    // A non-integer argument must fail typechecking rather than
+                    // silently acquire the same text as every other value.
+                    return format!("{}({value})", self.decimal_helper());
                 }
                 // Randomization's pure definition is one subset of that size.
                 // A later RandomElement draw stays unresolved: one CHOOSE would
@@ -11390,7 +11433,7 @@ impl<'a> Emitter<'a> {
                     // TLC evaluates the printed value before the return value.
                     // Preserve demanded errors even though Spock omits the output.
                     let first = self.unsupported_errors.len();
-                    let value = self.emit_expr(&args[0], scope, None);
+                    let value = self.print_argument(&args[0], scope);
                     for error in &mut self.unsupported_errors[first..] {
                         *error = format!("{fname} argument: {error}");
                     }
