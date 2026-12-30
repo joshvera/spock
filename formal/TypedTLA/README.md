@@ -82,6 +82,7 @@ for related work.
 | Past locality and stuttering invariance on their respective fragments | `TypedTLA/Past.lean` | `pastOnly_prefix_local`, `once_recurrence`, `historically_recurrence`, `since_recurrence`, `stutterEquiv_past_invariance`, `previously_not_stutter_invariant` |
 | Boolean past monitor for once, historically and since | `TypedTLA/Past.lean` | `pastMonitor_sound`, `pastMonitor_stutter_idempotent` |
 | Bounded `within(k)` Non-Stuttering Step Counting vs Raw Index Trivialization | `TypedTLA/Bounded.lean` | `stutterRefines_changesBetween`, `rawWithinEventually_not_stutter_invariant`, `rawWithinEventually_trivializes_on_fair_tla`, `stutterEquiv_bounded_invariance` |
+| Bounded response failures on progressing paths | `TypedTLA/DeadlineSplit.lean` | `DeadlineSplit.miss_iff`, `DeadlineSplit.dp_failure_iff`, `DeadlineSplit.boundary_witness`, `DeadlineSplit.progress_required` |
 | Bounded BFS & `k`-Round DP Decision Procedures (`EF_{≤k}`, `AF_{≤k}`, `⇝_{≤k}`) | `TypedTLA/Bounded.lean` | `possiblyWithin_iff_bfs`, `possiblyWithin_iff_raw_steps`, `inevitablyWithin_iff_dp`, `leadsToWithin_iff_dp` |
 | Finite-state greatest fixed points | `TypedTLA/Probability.lean` | `gfp_fixed`, `gfp_greatest` |
 | Qualitative support attractor, avoiding traps and specializations | `TypedTLA/Probability.lean` | `positivelyExists_iff_supportReach`, `almostSurely_iff_no_trap_before_target`, `markov_almostSurely_iff`, `demonic_almostSurely_iff_inevitably` |

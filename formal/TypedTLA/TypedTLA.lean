@@ -8,6 +8,7 @@ import TypedTLA.Fixpoint
 import TypedTLA.Branching
 import TypedTLA.Past
 import TypedTLA.Bounded
+import TypedTLA.DeadlineSplit
 import TypedTLA.Probability
 import TypedTLA.BitVec
 import TypedTLA.Actions
@@ -110,6 +111,10 @@ the dependencies of selected results. `Audit.lean` checks every declaration.
 #print axioms TypedTLA.possiblyWithin_iff_raw_steps
 #print axioms TypedTLA.inevitablyWithin_iff_dp
 #print axioms TypedTLA.leadsToWithin_iff_dp
+#print axioms TypedTLA.DeadlineSplit.miss_iff
+#print axioms TypedTLA.DeadlineSplit.dp_failure_iff
+#print axioms TypedTLA.DeadlineSplit.boundary_witness
+#print axioms TypedTLA.DeadlineSplit.progress_required
 -- v0.13: Qualitative probability (MDPs, attractors, traps, StepFair, cylinder bounds)
 #print axioms TypedTLA.gfp_fixed
 #print axioms TypedTLA.gfp_greatest
