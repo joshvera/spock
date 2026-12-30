@@ -1,0 +1,40 @@
+// Variant spec adding a non-interfering `#seen_max` ghost field.
+struct State {
+    count: 0..=3,
+    #seen_max: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0, #seen_max: false }
+    }
+
+    action inc(self) -> State {
+        require self.count < 3;
+        let next_count = self.count + 1;
+        State {
+            count: next_count,
+            #seen_max: self.#seen_max || next_count == 3,
+        }
+    }
+
+    action reset(self) -> State {
+        require self.count == 3;
+        State {
+            count: 0,
+            #seen_max: self.#seen_max,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.inc(),
+            self.reset(),
+        }
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+}

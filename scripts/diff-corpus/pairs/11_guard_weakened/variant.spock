@@ -1,0 +1,32 @@
+// Variant spec with `inc` guard weakened (`count < 4`), making state `count = 4` reachable.
+struct State {
+    count: 0..=4,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0 }
+    }
+
+    action inc(self) -> State {
+        require self.count < 4;
+        State { count: self.count + 1 }
+    }
+
+    action reset(self) -> State {
+        require self.count >= 3;
+        State { count: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.inc(),
+            self.reset(),
+        }
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+}
