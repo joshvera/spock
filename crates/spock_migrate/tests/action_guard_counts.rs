@@ -8,6 +8,9 @@ EXTENDS Integers
 VARIABLE x
 P == x >= 0 \/ x <= 1
 Local(z) == LET b == 1 IN IF x < b THEN (z = 0 \/ z <= b) ELSE z = 0
+Allowed(z) == CASE z = 0 -> (TRUE \/ TRUE) /\ (TRUE \/ TRUE)
+                  [] z = 1 -> TRUE
+                  [] OTHER -> 1 \div 0 = z
 Witness(z) == \E i \in {{1,2}} : i >= z
 Init == x = 0
 Next == /\ {expr}
@@ -107,4 +110,13 @@ fn a_guarded_disjunct_demands_only_the_selected_witness_domain() {
 fn named_guards_keep_local_bindings_in_each_selected_path() {
     guard("Local(0)", Some(4));
     guard("Local(0) = TRUE", Some(3));
+}
+
+#[test]
+fn selected_case_guard_counts_overlapping_arms_only_in_action_position() {
+    // Four paths from x=0, one from x=1, and the initial state.
+    guard("Allowed(x)", Some(6));
+    guard("Allowed(x) = TRUE", Some(3));
+    guard(r"(CASE FALSE -> 1 \div 0 = 1 [] OTHER -> TRUE \/ TRUE)", Some(5));
+    guard(r"(CASE TRUE -> TRUE \/ (1 \div 0 = 1) [] OTHER -> TRUE)", None);
 }

@@ -5186,6 +5186,22 @@ impl<'a> Emitter<'a> {
                         .collect();
                 }
             }
+            ExprKind::Case { arms, other: Some(other) } if arms.len() < depth => {
+                // CASE selects the first true guard. Only its value can
+                // generate alternatives, just like nested IF expressions.
+                let mut selected = other.as_ref().clone();
+                for (cond, branch) in arms.iter().rev() {
+                    selected = Expr::new(
+                        ExprKind::If {
+                            cond: Box::new(cond.clone()),
+                            then_br: Box::new(branch.clone()),
+                            else_br: Box::new(selected),
+                        },
+                        expr.span,
+                    );
+                }
+                return self.guard_paths(&selected, scope, depth);
+            }
             ExprKind::If { cond, then_br, .. }
             | ExprKind::Infix(InfixOp::Implies, cond, then_br) => {
                 let yes = paths(then_br);
@@ -5279,9 +5295,10 @@ impl<'a> Emitter<'a> {
             ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, ..) => {
                 (split_disjuncts(expr).len() > 1).then(|| vec![expr.clone()])
             }
-            ExprKind::If { .. } | ExprKind::Infix(InfixOp::Implies, ..) => self
-                .guard_paths(expr, scope, depth)
-                .map(|paths| vec![Expr::new(ExprKind::DisjList(paths), expr.span)]),
+            ExprKind::Case { .. } | ExprKind::If { .. } | ExprKind::Infix(InfixOp::Implies, ..) => {
+                self.guard_paths(expr, scope, depth)
+                    .map(|paths| vec![Expr::new(ExprKind::DisjList(paths), expr.span)])
+            }
             ExprKind::Quant { kind: QuantKind::Exists, .. } => Some(vec![expr.clone()]),
             _ => None,
         }
@@ -5353,6 +5370,7 @@ impl<'a> Emitter<'a> {
             guard.kind,
             ExprKind::Ident(_)
                 | ExprKind::Apply { .. }
+                | ExprKind::Case { .. }
                 | ExprKind::If { .. }
                 | ExprKind::Infix(InfixOp::Implies, ..)
         ) && let Some(terms) = self.guard_conjuncts(guard, scope, 8)
