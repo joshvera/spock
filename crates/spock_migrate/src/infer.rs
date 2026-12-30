@@ -613,9 +613,6 @@ impl Solver {
                 }
             }
         }
-        if result == old {
-            return None;
-        }
         self.bind(*id, result.clone());
         Some(result)
     }
@@ -4336,11 +4333,16 @@ fn infer_expr(
                                 }
                                 let rpt = solver.resolve(pt);
                                 let rat = solver.resolve(at);
-                                // If the callee's parameter is already a concrete variant of a
-                                // caller's disjoint sum, keep the narrower parameter type so the
-                                // emitter can unwrap the argument at the call site.
+                                // If the callee's parameter is already a concrete tuple variant of
+                                // a caller's mixed-arity tuple sum (e.g. MCBoundedCollection's
+                                // Insert(x) guarded by Len(x) # 2), keep the narrower tuple type so
+                                // the emitter unwraps at the guarded call site without widening
+                                // state collections like databaseResult. Do not apply this to
+                                // record/scalar sums (e.g. DurableHandles' ReplyMsg(k.echo.pid)),
+                                // where an unguarded caller passes the whole sum and unwrapping at
+                                // the call site aborts on other variants at runtime.
                                 if let Ty::Sum(sn) = &rat
-                                    && !matches!(rpt, Ty::Var(_) | Ty::Unknown(_) | Ty::Sum(_))
+                                    && matches!(rpt, Ty::Tuple(_))
                                     && env.find_sum_variant(sn, &rpt).is_some()
                                 {
                                     continue;
@@ -8317,37 +8319,31 @@ mod solver_tests {
     }
 
     #[test]
-    fn field_join_that_keeps_existing_sum_still_unifies_value_parameter() {
-        let mut env = TypeEnv::default();
-        let mut solver = Solver::new(false);
-        solver.join_fields = true;
-        solver.pass = 1;
-
-        env.structs.insert(
-            "High".into(),
-            StructDef { name: "High".into(), fields: vec![("e".into(), Ty::Int)] },
+    fn helper_parameter_widens_to_record_sum_argument_instead_of_staying_narrow() {
+        // Pins the DurableHandles shape: a helper `Wrap(s)` places `s` into a
+        // record field whose consumer checks `m.s \in High`, while an unguarded
+        // caller passes a widened `High | Int` sum. Keeping `s: High` forces a
+        // partial unwrap at the call site that aborts on `Int` values.
+        let src = r#"---- MODULE SumParam ----
+EXTENDS Integers
+VARIABLE x
+High == [e : {1}]
+Wrap(s) == [t |-> "r", s |-> s]
+Link(b) == IF b THEN [pid |-> [e |-> 1]] ELSE [pid |-> 1]
+Decode(m) == IF m.s \in High THEN m.s.e ELSE 0
+Init == x = {Wrap(Link(TRUE).pid), Wrap(Link(FALSE).pid)}
+Next == x' = x
+Inv == \A m \in x : Decode(m) >= 0
+===="#;
+        let module = crate::parse::parse_tla(src).unwrap();
+        let cfg = crate::cfg::parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+        let env = super::infer_module(&module, &cfg);
+        let (params, _) = env.ops.get("Wrap").expect("Wrap op inferred");
+        assert!(
+            matches!(params[0].1, Ty::Sum(_)),
+            "expected Wrap(s) parameter to widen to Ty::Sum, got {:?}",
+            params[0].1
         );
-        env.structs.insert(
-            "Low".into(),
-            StructDef { name: "Low".into(), fields: vec![("x".into(), Ty::Bool)] },
-        );
-
-        // Widen `slot` from `High` to `High | Low`.
-        let slot = solver.fresh();
-        solver.unify(&slot, &Ty::Struct("High".into()));
-        let widened = solver.unify_field(&slot, &Ty::Struct("Low".into()), &mut env);
-        assert!(matches!(widened, Ty::Sum(_)), "expected widened sum, got {widened:?}");
-        assert_eq!(solver.resolve(&slot), widened);
-
-        // A helper parameter currently narrowed to `High` placed into the widened
-        // record field must still unify up to the widened sum instead of being
-        // short-circuited when `field_join` computes `result == old`.
-        let param = solver.fresh();
-        solver.unify(&param, &Ty::Struct("High".into()));
-        let res = solver.unify_field(&slot, &param, &mut env);
-        assert_eq!(res, widened);
-        assert_eq!(solver.resolve(&slot), widened);
-        assert_eq!(solver.resolve(&param), widened);
     }
 
     #[test]
