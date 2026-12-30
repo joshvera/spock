@@ -201,6 +201,16 @@ pub(super) fn emit_configured(
     output
 }
 
+/// Use the same left-biased union for executable expressions and configured
+/// constants. Keep each operand outside the comprehension so it runs once.
+pub(crate) fn render_function_override(l: &str, r: &str, args: &str, key: &str) -> String {
+    format!(
+        "{{ let {args} = ({l}, {r}); \
+         {{ {key} -> if {args}.0.contains_key({key}) {{ {args}.0[{key}] }} \
+         else {{ {args}.1[{key}] }} for {key} in {args}.0.keys() | {args}.1.keys() }} }}"
+    )
+}
+
 // A tuple of sets in a comprehension can represent an adjacency map.
 // Dynamic indexing requires a homogeneous map, while ordinary tuples have
 // statically numbered fields. Retry with the equivalent TLA+ function
@@ -10468,7 +10478,9 @@ impl<'a> Emitter<'a> {
 
         if matches!(op, InfixOp::FuncOverride) {
             let l = self.emit_expr(lhs, scope, expected);
-            let l_recv = wrap_recv(&l, lhs);
+            // TLC's f @@ g takes f's value on the intersection. Bind both
+            // operands first, including shadowed entries that can fail.
+            let args = fresh_local_name("_override_args", scope);
             if let ExprKind::Infix(InfixOp::MapTo, k, v) = &rhs.kind {
                 let (k_exp, v_exp) = match expected {
                     Some(Ty::Map(kt, vt)) => (Some(kt.as_ref()), Some(vt.as_ref())),
@@ -10476,14 +10488,15 @@ impl<'a> Emitter<'a> {
                 };
                 let ks = self.emit_expr(k, scope, k_exp);
                 let vs = self.emit_expr(v, scope, v_exp);
-                return format!("{l_recv}.update({ks}, {vs})");
+                return format!(
+                    "{{ let {args} = ({l}, {ks}, {vs}); \
+                     if {args}.0.contains_key({args}.1) {{ {args}.0 }} \
+                     else {{ {args}.0.update({args}.1, {args}.2) }} }}"
+                );
             }
             let r = self.emit_expr(rhs, scope, expected);
-            let r_recv = wrap_recv(&r, rhs);
-            let kvar = fresh_local_name("_k", scope);
-            return format!(
-                "{{ {kvar} -> if {kvar} in {r_recv}.keys() {{ {r_recv}[{kvar}] }} else {{ {l_recv}[{kvar}] }} for {kvar} in {l_recv}.keys() | {r_recv}.keys() }}"
-            );
+            let key = fresh_local_name("_k", scope);
+            return render_function_override(&l, &r, &args, &key);
         }
 
         let (l_exp, r_exp) = match op {

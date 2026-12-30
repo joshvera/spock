@@ -2176,10 +2176,18 @@ fn render_simple_tla_const(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &Ty
                 format!("[{}]", inner.join(", "))
             }
         }
-        ExprKind::Infix(InfixOp::MapTo, _, _) | ExprKind::Infix(InfixOp::FuncOverride, _, _) => {
-            let mut entries = Vec::new();
-            collect_const_map_entries(expr, defs, env, &mut entries);
-            format!("{{{}}}", entries.join(", "))
+        ExprKind::Infix(InfixOp::MapTo, key, value) => format!(
+            "{{{} -> {}}}",
+            render_simple_tla_const(key, defs, env),
+            render_simple_tla_const(value, defs, env),
+        ),
+        ExprKind::Infix(InfixOp::FuncOverride, left, right) => {
+            crate::emit::render_function_override(
+                &render_simple_tla_const(left, defs, env),
+                &render_simple_tla_const(right, defs, env),
+                "_override_args",
+                "_k",
+            )
         }
         ExprKind::Infix(InfixOp::Range, lo, hi) => {
             format!(
@@ -2210,28 +2218,6 @@ fn render_simple_tla_const(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &Ty
             )
         }
         _ => "/* TODO: const expr */ 0".into(),
-    }
-}
-
-fn collect_const_map_entries(
-    expr: &Expr,
-    defs: &HashMap<String, &OpDef>,
-    env: &TypeEnv,
-    out: &mut Vec<String>,
-) {
-    match &expr.kind {
-        ExprKind::Infix(InfixOp::MapTo, k, v) => {
-            out.push(format!(
-                "{} -> {}",
-                render_simple_tla_const(k, defs, env),
-                render_simple_tla_const(v, defs, env)
-            ));
-        }
-        ExprKind::Infix(InfixOp::FuncOverride, l, r) => {
-            collect_const_map_entries(l, defs, env, out);
-            collect_const_map_entries(r, defs, env, out);
-        }
-        _ => {}
     }
 }
 

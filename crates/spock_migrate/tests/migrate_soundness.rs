@@ -1419,3 +1419,79 @@ Inv == n = 0 \/ (/\ IsUndirectedGraph(G) = {ok}
         assert_eq!(report.outcome, Outcome::Ok, "{}", m.code);
     }
 }
+
+#[test]
+fn function_override_keeps_the_first_binding_for_each_key() {
+    // sTLA+ values.txt/value-434. Checking the graph alone cannot detect a
+    // changed value in PrintT, so force the lookup into an invariant.
+    let tla = r"
+---- MODULE OverrideProbe ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == PRED
+====
+";
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let run = |pred: &str| {
+            let input = tla.replace("PRED", pred);
+            let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+            let migrated = migrate_str(&input, Some(cfg), &options).unwrap();
+            assert!(
+                migrated.typecheck_errors.is_empty(),
+                "{pred}: {:?}\n{}",
+                migrated.typecheck_errors,
+                migrated.code
+            );
+            check_migrated("override_probe.spock", &migrated.code).outcome
+        };
+        for rhs in ["(1 :> 3)", r"[i \in 1..2 |-> 3]"] {
+            let key = format!("((1 :> 2) @@ {rhs})[1]");
+            assert_eq!(run(&format!("{key} = 2")), Outcome::Ok);
+            assert!(
+                matches!(run(&format!("{key} = 3")), Outcome::InvariantViolated { trace, .. } if trace.len() == 1)
+            );
+        }
+        for pred in [
+            r"((1 :> 2) @@ [i \in 1..2 |-> 3])[2] = 3",
+            "((1 :> 2) @@ (2 :> 3) @@ (1 :> 4))[1] = 2",
+            "((x :> 2) @@ (1 :> 3))[1] = IF x = 1 THEN 2 ELSE 3",
+            r"\A k \in 1..2 : ((k :> k) @@ (k :> 0))[k] = k",
+        ] {
+            assert_eq!(run(pred), Outcome::Ok, "{pred}");
+        }
+        // Constructing the shadowed entry must still demand its value.
+        assert!(matches!(run(r"((1 :> 2) @@ (1 :> (1 \div x)))[1] = 2"), Outcome::Error { .. }));
+    }
+}
+
+#[test]
+fn configured_function_override_resolves_equal_computed_keys() {
+    let tla = r"
+---- MODULE ConfiguredOverride ----
+EXTENDS Integers, TLC
+VARIABLE x
+CONSTANT F
+Default == (1 :> 2) @@ ((2 - 1) :> 3) @@ (2 :> 4)
+Init == x = 0
+Next == x' = 1 - x
+Inv == F[1] = 2 /\ F[2] = 4
+Wrong == F[1] = 3
+====
+";
+    for optimize in [false, true] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let check = |name: &str| {
+            let cfg = format!("INIT Init\nNEXT Next\nCONSTANT F <- Default\nINVARIANT {name}\n");
+            let migrated = migrate_str(tla, Some(&cfg), &options).unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+            check_migrated("configured_override.spock", &migrated.code).outcome
+        };
+        assert_eq!(check("Inv"), Outcome::Ok);
+        assert!(
+            matches!(check("Wrong"), Outcome::InvariantViolated { trace, .. } if trace.len() == 1)
+        );
+    }
+}
