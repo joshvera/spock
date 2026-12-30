@@ -4700,7 +4700,7 @@ impl<'a> Emitter<'a> {
             }
             let mut stmts = Vec::new();
             let mut inner = scope.clone();
-            let (eager_defs, lazy_map) = self.action_let_bindings(&all_defs);
+            let (eager_defs, lazy_map) = self.action_let_bindings(&all_defs, cur_body);
             if !lazy_map.is_empty() {
                 for (g, refs) in &mut pending_guards {
                     *g = subst_expr(g, &lazy_map);
@@ -5795,7 +5795,7 @@ impl<'a> Emitter<'a> {
                 defs.extend(more);
                 cur_body = *body;
             }
-            let (zero_arg_defs, lazy) = self.action_let_bindings(&defs);
+            let (zero_arg_defs, lazy) = self.action_let_bindings(&defs, &cur_body);
             let body = if lazy.is_empty() { cur_body } else { subst_expr(&cur_body, &lazy) };
             let mut hoisted = Vec::new();
             let mut rest = Vec::new();
@@ -7175,7 +7175,20 @@ impl<'a> Emitter<'a> {
                 // `ChildNodeFor` in btree with `maxKey == Max(keys)` / `closestKey == CHOOSE ...`).
                 let body_has_if = expr_contains_if(body);
                 let mut lazy_map: HashMap<String, Expr> = HashMap::new();
-                let mut eff_defs: Vec<&OpDef> = Vec::new();
+                // Follow only the first operand, never an unselected branch.
+                // A binding read there is already demanded. Sharing it avoids
+                // duplicating a whole recursive call tree in each branch.
+                let mut required = HashSet::new();
+                if body_has_if {
+                    let mut first = first_value_read(body);
+                    for ld in defs.iter().rev() {
+                        if ld.params.is_empty() && first == Some(ld.name.as_str()) {
+                            required.insert(ld.name.as_str());
+                            first = first_value_read(&ld.body);
+                        }
+                    }
+                }
+                let mut eff_defs = Vec::new();
                 for ld in defs {
                     if ld.params.is_empty() {
                         let mut refs = HashSet::new();
@@ -7198,10 +7211,17 @@ impl<'a> Emitter<'a> {
                             } else {
                                 subst_expr(&ld.body, &lazy_map)
                             };
-                            lazy_map.insert(ld.name.clone(), subst_rhs);
+                            if !state_alias && !empty_literal && required.contains(ld.name.as_str())
+                            {
+                                let mut binding = ld.clone();
+                                binding.body = subst_rhs;
+                                eff_defs.push(std::borrow::Cow::Owned(binding));
+                            } else {
+                                lazy_map.insert(ld.name.clone(), subst_rhs);
+                            }
                             continue;
                         }
-                        eff_defs.push(ld);
+                        eff_defs.push(std::borrow::Cow::Borrowed(ld));
                     }
                 }
                 let eff_body_owned;
@@ -13722,14 +13742,24 @@ impl<'a> Emitter<'a> {
     fn action_let_bindings<'d>(
         &self,
         defs: &'d [OpDef],
+        body: &Expr,
     ) -> (Vec<&'d OpDef>, HashMap<String, Expr>) {
+        // Work backwards from the action, including guards. An unused
+        // definition can hide a failing choice arbitrarily far down a call
+        // chain. Dropping it needs no expansion of the callee's body.
+        let mut live = HashSet::new();
+        free_idents(body, &mut live);
+        for def in defs.iter().rev() {
+            if live.contains(&def.name) {
+                free_idents(&def.body, &mut live);
+            }
+        }
         let mut eager = Vec::new();
         let mut lazy = HashMap::new();
-        for def in defs.iter().filter(|d| d.params.is_empty()) {
+        for def in defs.iter().filter(|d| d.params.is_empty() && live.contains(&d.name)) {
             let mut refs = HashSet::new();
             free_idents(&def.body, &mut refs);
-            if refs.iter().any(|name| lazy.contains_key(name)) || self.expr_may_choose(&def.body, 0)
-            {
+            if refs.iter().any(|name| lazy.contains_key(name)) || self.expr_may_choose(&def.body, 0) {
                 lazy.insert(def.name.clone(), subst_expr(&def.body, &lazy));
             } else {
                 eager.push(def);
@@ -14642,6 +14672,32 @@ fn prec(op: &InfixOp) -> u8 {
         InfixOp::Add | InfixOp::Sub | InfixOp::Concat => 9,
         InfixOp::Mul | InfixOp::Div | InfixOp::Mod => 10,
         _ => 11,
+    }
+}
+
+// A direct read along the strict left edge of a value expression. Stop at
+// calls: a TLA+ operator need not evaluate any of its actual arguments.
+fn first_value_read(mut expr: &Expr) -> Option<&str> {
+    loop {
+        expr = match &expr.kind {
+            ExprKind::Ident(name) => return Some(name),
+            ExprKind::If { cond, .. } => cond,
+            ExprKind::FieldAccess(base, _) | ExprKind::FuncApply { base, .. } => base,
+            ExprKind::Prefix(PrefixOp::Not, arg) => arg,
+            ExprKind::Infix(
+                InfixOp::And
+                | InfixOp::Or
+                | InfixOp::Implies
+                | InfixOp::Gt
+                | InfixOp::Lt
+                | InfixOp::Ge
+                | InfixOp::Le,
+                left,
+                _,
+            ) => left,
+            ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => xs.first()?,
+            _ => return None,
+        };
     }
 }
 
