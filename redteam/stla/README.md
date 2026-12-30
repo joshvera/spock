@@ -1,6 +1,6 @@
 # Cross-checking imported TLA+ models
 
-Use this audit when changing TLA+ import or model checking. It translates each model with `spock migrate`, checks the generated Spock model with one worker and `--exact --no-cache`, and runs sTLA+ on the original TLA+ input. Every fixture gets a record, including failed migrations, intentionally invalid inputs and excluded runs.
+Use this audit when changing TLA+ import or model checking. It translates each model with `spock migrate`, checks the generated Spock model with one CPU worker and `--exact --no-gpu --no-cache`, and runs sTLA+ on the original TLA+ input. Every fixture gets a record, including failed migrations, intentionally invalid inputs and excluded runs.
 
 The [external runner](external/README.md) checks the 434 TLC test-model and 194 Examples selections made by sTLA+ against pinned local checkouts. It runs the 622 exhaustive configurations and records six other modes separately.
 
