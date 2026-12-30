@@ -505,7 +505,13 @@ impl Solver {
                 Box::new(self.resolve_depth(k, depth + 1)),
                 Box::new(self.resolve_depth(v, depth + 1)),
             ),
-            Ty::Option(t) => Ty::Option(Box::new(self.resolve_depth(t, depth + 1))),
+            // Every Option in this importer represents the same absent
+            // value. Substituting an already optional variable into another
+            // Option must not add an extra absence on each solver pass.
+            Ty::Option(t) => match self.resolve_depth(t, depth + 1) {
+                ty @ Ty::Option(_) => ty,
+                ty => Ty::Option(Box::new(ty)),
+            },
             Ty::Tuple(ts) => {
                 Ty::Tuple(ts.iter().map(|t| self.resolve_depth(t, depth + 1)).collect())
             }
@@ -8383,6 +8389,19 @@ fn collect_temporal_var_domains(
 #[cfg(test)]
 mod solver_tests {
     use super::{Solver, StructDef, Ty, TypeEnv};
+
+    #[test]
+    fn resolving_an_optional_alias_preserves_one_absence() {
+        let mut solver = Solver::new(false);
+        let elem = solver.fresh();
+        let optional = Ty::Option(Box::new(elem.clone()));
+        let member = Ty::Option(Box::new(Ty::Atom("Node".into())));
+        solver.unify(&elem, &member);
+        assert_eq!(solver.resolve(&optional), member);
+        // A collection boundary changes the meaning of absence.
+        let nested = Ty::Option(Box::new(Ty::Set(Box::new(member))));
+        assert_eq!(solver.resolve(&nested), nested);
+    }
 
     #[test]
     fn a_record_domain_used_for_choices_must_retain_its_exact_values() {

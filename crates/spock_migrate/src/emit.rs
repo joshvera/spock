@@ -2374,6 +2374,14 @@ impl<'a> Emitter<'a> {
                     );
                 }
                 let ov = fresh_local_name("_ov", scope);
+                if has_sentinel
+                    && matches!(self.guess_expr_ty(&combined, scope), Some(Ty::Set(t)) if matches!(t.as_ref(), Ty::Option(_)))
+                {
+                    let rest = self.emit_set_value(&combined, scope);
+                    return format!(
+                        "(match {lhs_str} {{ None => true, Some({ov}) => (Some({ov}) in {rest}) }})"
+                    );
+                }
                 let mut inner_scope = scope.clone();
                 inner_scope.locals.insert(ov.clone(), ov.clone());
                 inner_scope.local_tys.insert(ov.clone(), (**inner_ty).clone());
