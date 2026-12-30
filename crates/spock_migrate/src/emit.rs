@@ -5465,15 +5465,15 @@ impl<'a> Emitter<'a> {
 
         // If one of the conjuncts is an action-carrying `\E x \in S : Body`, hoist all pure
         // guards that don't mention `x` BEFORE `any`, and push remaining primed assignments inside!
-        if let Some(ex_idx) = flat.iter().position(|e| {
-            matches!(
-                &e.kind,
-                ExprKind::Quant {
-                    kind: QuantKind::Exists,
-                    body,
-                    ..
-                } if is_action_expr(body, self.env)
-            )
+        // Once the successor is bound an existential comparison is a
+        // predicate. Its domain may itself read a prime and successful
+        // witnesses must not multiply an already completed successor.
+        if let Some(ex_idx) = flat.iter().enumerate().find_map(|(i, e)| {
+            let ExprKind::Quant { kind: QuantKind::Exists, body, .. } = &e.kind else {
+                return None;
+            };
+            (is_action_expr(body, self.env) && !self.bound_comparisons(&flat[..i], body))
+                .then_some(i)
         }) {
             let mut ex = flat.remove(ex_idx);
             let ExprKind::Quant { bounds, .. } = &ex.kind else { unreachable!() };
