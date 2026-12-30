@@ -969,9 +969,18 @@ impl<'a> Emitter<'a> {
         if let Some(al) = &self.cfg.alias {
             skip.insert(al.clone());
         }
+        // UNCHANGED can expand a view in place, but another tuple such as
+        // <<vars, testStep>> still calls its helper to construct a value.
+        let tuple_component = |name: &str| {
+            self.module.defs.iter().any(|op| {
+                matches!(&op.body.kind, ExprKind::TupleLit(xs) if xs.iter().any(|e| {
+                    matches!(&e.kind, ExprKind::Ident(n) if n == name)
+                }))
+            })
+        };
         for d in &self.module.defs {
             if (d.name == "vars" || d.name == "Spec" || d.name.ends_with("Spec"))
-                && (matches!(d.body.kind, ExprKind::TupleLit(_))
+                && ((matches!(d.body.kind, ExprKind::TupleLit(_)) && !tuple_component(&d.name))
                     || (self.env.ops.get(&d.name).is_some_and(|s| s.is_temporal)
                         && !self.cfg.properties.contains(&d.name)))
             {
