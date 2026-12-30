@@ -158,6 +158,24 @@ typechecked, and explored identically to native `.spock` specs.
    1-WL color refinement with budgeted individualization-refinement backtracking on the rooted
    directed transition systems. Every candidate bijection is independently verified before
    returning `identical`.
+
+   **Value-renaming consequence**: Because isomorphism allows renaming of both *fields and
+   values*, an edit to a constant or guard can still yield `identical` whenever the two
+   reachable transition graphs are isomorphic. For example, a 3-cycle `0 → 1 → 2 → 0` and a
+   3-cycle `0 → 1 → 3 → 0` are proven `identical` via the value renaming `2 ↦ 3`. Such edits
+   surface in the `structural` section (`actions.changed[].guard_changed`, `consts.changed`,
+   `fields`) rather than as a behavioural divergence.
+
+   **What the bijection does NOT allow**:
+   - An initial state cannot map to a non-initial state (and vice versa): `u ∈ I_A ⇔ φ(u) ∈ I_B`.
+   - Distinct states cannot be merged or split: `φ: S_A → S_B` must be a bijection.
+   - Edge direction and self-loops cannot be altered: `(u, v) ∈ R_A ⇔ (φ(u), φ(v)) ∈ R_B`.
+     (Note: each side's transition relation `R ⊆ S × S` is a set of directed transitions —
+     deduplicated per `(u, v)` pair, matching TLA+ next-state relation semantics — so parallel
+     action arms that emit the exact same `(u, v)` state pair collapse to one edge rather than
+     tracking multigraph multiplicity.)
+   - Shared property verdicts cannot disagree: if a named property passes on one side and fails
+     on the other, step 1 returns `differs` regardless of graph isomorphism.
 3. **Observable bisimulation and refinement (`bisimilar`, `refines_a_b`, `refines_b_a`)**: When
    neither side is truncated and both sides share at least one non-ghost state field, partition
    refinement computes the coarsest observable bisimulation (preserving common-field valuations

@@ -57,6 +57,24 @@ spock diff --base HEAD~1 --json
 
 CLI usage errors exit with code `2`.
 
+### Note on `identical` and value renaming
+
+`identical` proves a bijection between the two explored transition systems **up to renaming of
+both fields and values**. As a consequence, changing a constant or guard can still report
+`identical` when the reachable state graphs remain isomorphic — for example, `0 → 1 → 2 → 0`
+versus `0 → 1 → 3 → 0` (via `2 ↦ 3`). Those edits still appear in the `structural` diff
+(`guard_changed`, `consts.changed`).
+
+The isomorphism bijection strictly forbids:
+
+- mapping an initial state to a non-initial state (or vice versa),
+- merging or splitting distinct states,
+- reversing or dropping directed edges or self-loops (each side's transition relation
+  `R ⊆ S × S` is a set of directed pairs matching TLA+ semantics; parallel arms producing the
+  exact same `(u, v)` edge deduplicate to one edge),
+- disagreeing on any shared named property (a shared property passing on one side and failing
+  on the other always reports `differs`).
+
 ## MCP tool (`spock_diff`)
 
 When running `spock mcp`, agents can call `spock_diff` with either:
