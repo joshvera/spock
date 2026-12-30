@@ -76,3 +76,20 @@ These cases report `replayed-deadlock` or `replayed-early-witness` when liveness
 ### Memory for large runs
 
 The offline extended suite allows 8 GiB of virtual address space per Spock check and 240 seconds per process. The short smoke test retains its 4 GiB and 20 second limits. For example, WorkQueueV6 builds a temporal graph of over six million states and can exceed the smaller limit. On the live runner use `--spock-gib 8 --seconds 240` to reproduce those limits. The runner records the Spock limit in `run.json`. This virtual address limit includes reserved stacks. It differs from peak resident memory and from sTLA+'s 4096 MiB heap setting.
+
+### Check assumption-only modules
+
+The twelve pinned Apalache modules with no reachable states and explicit assumptions contain
+183 top-level assumptions. To test them against a local sTLA+ binary on Linux,
+use the same pinned model checkout as the full corpus run.
+
+```sh
+python3 redteam/stla/industry/assumption_controls.py \
+  --spock target/release/spock --stla /path/to/stla --sources /path/to/sources
+```
+
+Use `--fetch` in place of `--sources` to retrieve the pinned files. The runner
+checks the original module, then negates each assumption in its own copy.
+Both checkers must reject the same declaration. A zero-state run alone proves
+nothing about those expressions. These results cover assumption evaluation
+only. They carry no state-search, printed-output or theorem-proof claim.
