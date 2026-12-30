@@ -3127,13 +3127,65 @@ where
     if threads::inline(shared.workers) {
         return Some(Worker::new(shared, 0));
     }
-    for w in 0..shared.workers {
-        std::thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn_scoped(s, move || worker(shared, w))
-            .expect("a worker thread");
-    }
+    start_crew(
+        s,
+        shared.workers,
+        |_| Ok(std::thread::Builder::new().stack_size(256 << 20)),
+        |w| worker(shared, w),
+    )
+    .expect("a worker thread");
     None
+}
+
+/// The task barriers require the entire crew. Hold the gate through all
+/// spawns so a failed spawn releases earlier threads without letting them
+/// enter a barrier that can never fill. This lock is used only at startup.
+fn start_crew<'scope>(
+    s: &'scope Scope<'scope, '_>,
+    workers: usize,
+    mut builder: impl FnMut(usize) -> std::io::Result<std::thread::Builder>,
+    run: impl Fn(usize) + Copy + Send + 'scope,
+) -> std::io::Result<()> {
+    let gate = Arc::new(Mutex::new(false));
+    let mut ready = gate.lock().expect("new crew gate");
+    for w in 0..workers {
+        let gate = Arc::clone(&gate);
+        builder(w)?.spawn_scoped(s, move || {
+            // Drop the guard before running. A panic during startup also
+            // cancels the crew, leaving the gate poisoned.
+            if gate.lock().is_ok_and(|ready| *ready) {
+                run(w);
+            }
+        })?;
+    }
+    *ready = true;
+    Ok(())
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn partial_crew_never_enters_the_task_barrier() {
+    for fail_second in [true, false] {
+        let entered = AtomicUsize::new(0);
+        let result = std::thread::scope(|s| {
+            start_crew(
+                s,
+                2,
+                |w| {
+                    if fail_second && w == 1 {
+                        return Err(std::io::Error::other("simulated thread limit"));
+                    }
+                    Ok(std::thread::Builder::new())
+                },
+                |_| {
+                    entered.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+        // Scope exit joins the first thread even on the failed launch.
+        assert_eq!(result.is_err(), fail_second);
+        assert_eq!(entered.load(Ordering::Relaxed), if fail_second { 0 } else { 2 });
+    }
 }
 
 fn worker(shared: &Shared, w: usize) {
