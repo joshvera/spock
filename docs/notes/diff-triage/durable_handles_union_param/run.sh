@@ -11,10 +11,12 @@ TLC_JAR="${TLC_JAR:-$HOME/.cache/spock/tlc-deps/tools/tla2tools.jar}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+cp "$DIR/DurableHandlesMin.tla" "$DIR/DurableHandlesMin.cfg" "$TMP/"
+
 echo "=== 1. TLC ==="
 set +e
-"$JAVA" -XX:+UseParallelGC -cp "$TLC_JAR" tlc2.TLC -workers 1 -cleanup \
-  -metadir "$TMP/meta" -config "$DIR/DurableHandlesMin.cfg" "$DIR/DurableHandlesMin.tla" \
+(cd "$TMP" && "$JAVA" -XX:+UseParallelGC -cp "$TLC_JAR" tlc2.TLC -workers 1 -cleanup \
+  -metadir "$TMP/meta" -config "$TMP/DurableHandlesMin.cfg" "$TMP/DurableHandlesMin.tla") \
   | grep -E "Error:|states generated|Finished"
 TLC_RC=${PIPESTATUS[0]}
 set -e

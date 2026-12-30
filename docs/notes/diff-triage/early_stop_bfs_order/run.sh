@@ -12,10 +12,12 @@ TLC_JAR="${TLC_JAR:-$HOME/.cache/spock/tlc-deps/tools/tla2tools.jar}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+cp "$DIR/EarlyStopOrder.tla" "$DIR/EarlyStopOrder.cfg" "$TMP/"
+
 echo "=== Early-stopping violation (UniqueRefs = FALSE) ==="
 set +e
-"$JAVA" -XX:+UseParallelGC -cp "$TLC_JAR" tlc2.TLC -workers 1 -cleanup \
-  -metadir "$TMP/m1" -config "$DIR/EarlyStopOrder.cfg" "$DIR/EarlyStopOrder.tla" \
+(cd "$TMP" && "$JAVA" -XX:+UseParallelGC -cp "$TLC_JAR" tlc2.TLC -workers 1 -cleanup \
+  -metadir "$TMP/m1" -config "$TMP/EarlyStopOrder.cfg" "$TMP/EarlyStopOrder.tla") \
   | grep -E "Error:|State |states generated"
 set -e
 "$SPOCK" migrate "$DIR/EarlyStopOrder.tla" "$DIR/EarlyStopOrder.cfg" -o "$TMP/viol.spock" 2>/dev/null
@@ -27,8 +29,8 @@ echo ""
 echo "=== Exhaustive ok (UniqueRefs = TRUE) ==="
 sed 's/UniqueRefs = FALSE/UniqueRefs = TRUE/' "$DIR/EarlyStopOrder.cfg" > "$TMP/ok.cfg"
 echo "CHECK_DEADLOCK FALSE" >> "$TMP/ok.cfg"
-"$JAVA" -XX:+UseParallelGC -cp "$TLC_JAR" tlc2.TLC -workers 1 -cleanup \
-  -metadir "$TMP/m2" -config "$TMP/ok.cfg" "$DIR/EarlyStopOrder.tla" \
+(cd "$TMP" && "$JAVA" -XX:+UseParallelGC -cp "$TLC_JAR" tlc2.TLC -workers 1 -cleanup \
+  -metadir "$TMP/m2" -config "$TMP/ok.cfg" "$TMP/EarlyStopOrder.tla") \
   | grep -E "states generated|No error"
 "$SPOCK" migrate "$DIR/EarlyStopOrder.tla" "$TMP/ok.cfg" -o "$TMP/ok.spock" 2>/dev/null
 "$SPOCK" check --exact --workers 1 --no-config --no-cache "$TMP/ok.spock" | grep -E "distinct states|passed"
