@@ -4333,11 +4333,16 @@ fn infer_expr(
                                 }
                                 let rpt = solver.resolve(pt);
                                 let rat = solver.resolve(at);
-                                // If the callee's parameter is already a concrete variant of a
-                                // caller's disjoint sum, keep the narrower parameter type so the
-                                // emitter can unwrap the argument at the call site.
+                                // If the callee's parameter is already a concrete tuple variant of
+                                // a caller's mixed-arity tuple sum (e.g. MCBoundedCollection's
+                                // Insert(x) guarded by Len(x) # 2), keep the narrower tuple type so
+                                // the emitter unwraps at the guarded call site without widening
+                                // state collections like databaseResult. Do not apply this to
+                                // record/scalar sums (e.g. DurableHandles' ReplyMsg(k.echo.pid)),
+                                // where an unguarded caller passes the whole sum and unwrapping at
+                                // the call site aborts on other variants at runtime.
                                 if let Ty::Sum(sn) = &rat
-                                    && !matches!(rpt, Ty::Var(_) | Ty::Unknown(_) | Ty::Sum(_))
+                                    && matches!(rpt, Ty::Tuple(_))
                                     && env.find_sum_variant(sn, &rpt).is_some()
                                 {
                                     continue;
@@ -8311,6 +8316,34 @@ mod solver_tests {
             assert_eq!(solver.resolve(&slot), Ty::Struct("Empty".into()));
         }
         assert!(env.sums.is_empty());
+    }
+
+    #[test]
+    fn helper_parameter_widens_to_record_sum_argument_instead_of_staying_narrow() {
+        // Pins the DurableHandles shape: a helper `Wrap(s)` places `s` into a
+        // record field whose consumer checks `m.s \in High`, while an unguarded
+        // caller passes a widened `High | Low` record sum. Keeping `s: High`
+        // forces a partial unwrap at the call site that aborts on `Low` values.
+        let src = r#"---- MODULE SumParam ----
+EXTENDS Integers
+VARIABLE x
+High == [e : {1}]
+Wrap(s) == [t |-> "r", s |-> s]
+Link(b) == IF b THEN [pid |-> [e |-> 1]] ELSE [pid |-> [x |-> 2]]
+Decode(m) == IF m.s \in High THEN m.s.e ELSE 0
+Init == x = {Wrap(Link(TRUE).pid), Wrap(Link(FALSE).pid)}
+Next == x' = x
+Inv == \A m \in x : Decode(m) >= 0
+===="#;
+        let module = crate::parse::parse_tla(src).unwrap();
+        let cfg = crate::cfg::parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+        let env = super::infer_specialized(&module, &cfg);
+        let op = env.ops.get("Wrap").expect("Wrap op inferred");
+        assert!(
+            matches!(op.params[0].1, Ty::Sum(_)),
+            "expected Wrap(s) parameter to widen to Ty::Sum, got {:?}",
+            op.params[0].1
+        );
     }
 
     #[test]
