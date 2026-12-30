@@ -468,7 +468,10 @@ fn emit_layout(
     // with TLA+ strings so types, constants and membership checks agree.
     // A record can also mix a string literal with a model value, even if
     // no string domain was large enough to become an enum. Retry only once.
-    let mixed_fields = original.is_some() && !env.atom_types.is_empty() && !env.structs.is_empty();
+    let mixed_fields = original.is_some()
+        && !env.structs.is_empty()
+        && (!env.atom_types.is_empty()
+            || env.vars.values().any(|ty| matches!(ty, Ty::Str | Ty::Struct(_))));
     if !typecheck_errors.is_empty()
         && em.unsupported_errors.is_empty()
         && (!env.enums.is_empty() || mixed_fields)

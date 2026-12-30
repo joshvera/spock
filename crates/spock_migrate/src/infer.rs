@@ -3799,6 +3799,23 @@ fn infer_expr(
                 InfixOp::Eq | InfixOp::Neq => {
                     let lr = solver.resolve(&lt);
                     let rr = solver.resolve(&rt);
+                    // A state slot can start as a string sentinel, receive a
+                    // record, and later return to the string. Preserve each
+                    // value and reject field reads from the string variant.
+                    if !solver.string_enums
+                        && matches!(op, InfixOp::Eq)
+                        && let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
+                        && let ExprKind::Ident(n) = &inner.kind
+                        && var_set.contains(n.as_str())
+                        && !locals.contains_key(n)
+                        && !env.typeok_covered_vars.contains(n)
+                        && let Ty::Var(id) = &lt
+                        && matches!((&lr, &rr), (Ty::Str, Ty::Struct(_)) | (Ty::Struct(_), Ty::Str))
+                    {
+                        let sum = find_or_create_sum_type(&lr, &rr, "state", env);
+                        solver.bind(*id, sum);
+                        return Ty::Bool;
+                    }
                     match (&lr, &rr) {
                         // In TLA+, comparing `opt = v` where `v` is an unbound parameter (and the
                         // `Option` side is NOT a sentinel literal like `null` / `None`!) means `v`
