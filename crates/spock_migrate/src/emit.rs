@@ -14010,7 +14010,22 @@ impl<'a> Emitter<'a> {
             return true;
         }
         let arms = split_disjuncts(&expanded);
-        arms.len() > 1 && arms.iter().any(|arm| !self.is_step_pred_expr(arm))
+        arms.len() > 1
+            && arms.iter().any(|arm| {
+                !self.is_step_pred_expr(arm) && !self.has_complete_case_action(arm)
+            })
+    }
+
+    // A guarded CASE can call named actions without a syntactic prime.
+    // Only treat it as a concrete update when every branch binds all fields.
+    fn has_complete_case_action(&self, arm: &Expr) -> bool {
+        split_conjuncts(arm).iter().any(|clause| {
+            let ExprKind::Case { arms, other: Some(other) } = &clause.kind else {
+                return false;
+            };
+            let complete = |e| self.complete_fair_action(&self.inline_step_action(e, 8));
+            complete(other) && arms.iter().all(|(_, branch)| complete(branch))
+        })
     }
 
     fn emit_fairness_binders(&mut self, bounds: &[QuantBound], scope: &mut Scope) -> String {
