@@ -8338,11 +8338,11 @@ Inv == \A m \in x : Decode(m) >= 0
         let module = crate::parse::parse_tla(src).unwrap();
         let cfg = crate::cfg::parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
         let env = super::infer_module(&module, &cfg);
-        let (params, _) = env.ops.get("Wrap").expect("Wrap op inferred");
+        let op = env.ops.get("Wrap").expect("Wrap op inferred");
         assert!(
-            matches!(params[0].1, Ty::Sum(_)),
+            matches!(op.params[0].1, Ty::Sum(_)),
             "expected Wrap(s) parameter to widen to Ty::Sum, got {:?}",
-            params[0].1
+            op.params[0].1
         );
     }
 
