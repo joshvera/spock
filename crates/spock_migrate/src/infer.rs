@@ -5427,6 +5427,20 @@ struct OpClass {
     uses_state: bool,
 }
 
+/// A name can hide a successor binding from the syntactic prime check.
+/// Keep ENABLED local to its own witness, as during signature inference.
+pub(super) fn action_argument(module: &TlaModule) -> impl Fn(&Expr) -> bool + use<> {
+    let known = classify_operators(module, &module.variables.iter().cloned().collect());
+    move |expr| {
+        if crate::action::expr_has_prime(expr) {
+            return true;
+        }
+        let mut class = OpClass::default();
+        propagate_calls(expr, &known, &mut class);
+        class.is_action
+    }
+}
+
 fn classify_operators(module: &TlaModule, var_set: &HashSet<String>) -> HashMap<String, OpClass> {
     let mut map: HashMap<String, OpClass> = HashMap::new();
     for def in &module.defs {

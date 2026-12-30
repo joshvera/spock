@@ -1103,8 +1103,11 @@ pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConf
             (d.name.clone(), (d.clone(), primes_formal))
         })
         .collect();
+    // An action passed as an operator argument must bind the same
+    // successor as its caller, including through a named helper.
+    let action_argument = crate::infer::action_argument(module);
     for d in &mut module.defs {
-        d.body = expand_primed_arg_calls(&d.body, &op_defs, &overrides, 0);
+        d.body = expand_primed_arg_calls(&d.body, &op_defs, &overrides, &action_argument, 0);
     }
     specialize_recursive_witnesses(module);
 }
@@ -1323,6 +1326,7 @@ fn expand_primed_arg_calls(
     expr: &Expr,
     op_defs: &HashMap<String, (OpDef, bool)>,
     overrides: &HashMap<String, String>,
+    action_argument: &impl Fn(&Expr) -> bool,
     depth: usize,
 ) -> Expr {
     if depth > 8 {
@@ -1332,7 +1336,7 @@ fn expand_primed_arg_calls(
     if let ExprKind::Let { defs, body } = &expr.kind
         && defs.is_empty()
     {
-        return expand_primed_arg_calls(body, op_defs, overrides, depth);
+        return expand_primed_arg_calls(body, op_defs, overrides, action_argument, depth);
     }
     if let ExprKind::Apply { callee, args } = &expr.kind
         && let ExprKind::Ident(fname) = &callee.kind
@@ -1343,7 +1347,7 @@ fn expand_primed_arg_calls(
             // containing a prime can duplicate the entire argument tree on
             // every self-call. The emitter resolves primes at the call site.
             && !def.is_recursive
-            && (*primes_formal || args.iter().any(crate::action::expr_has_prime))
+            && (*primes_formal || args.iter().any(action_argument))
             && def.params.len() == args.len()
             && def.params.iter().all(|p| p.arity == 0)
         {
@@ -1351,14 +1355,16 @@ fn expand_primed_arg_calls(
             for (p, a) in def.params.iter().zip(args.iter()) {
                 val_map.insert(
                     p.name.clone(),
-                    expand_primed_arg_calls(a, op_defs, overrides, depth + 1),
+                    expand_primed_arg_calls(a, op_defs, overrides, action_argument, depth + 1),
                 );
             }
             let subst = crate::action::subst_expr(&def.body, &val_map);
-            return expand_primed_arg_calls(&subst, op_defs, overrides, depth + 1);
+            return expand_primed_arg_calls(&subst, op_defs, overrides, action_argument, depth + 1);
         }
     }
-    map_expr_children(expr, &|c| expand_primed_arg_calls(c, op_defs, overrides, depth))
+    map_expr_children(expr, &|c| {
+        expand_primed_arg_calls(c, op_defs, overrides, action_argument, depth)
+    })
 }
 
 /// Inline non-recursive parameterized `LET F(x, y) == body IN tail` operator definitions
