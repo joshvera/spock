@@ -9,6 +9,7 @@ mod cloud_cmd;
 mod cloud_node;
 mod config;
 mod daemon_cmd;
+mod diff_cmd;
 mod dst_wasm;
 mod fmt_cmd;
 mod fuzz;
@@ -90,6 +91,11 @@ enum Command {
     Trace(trace::TraceArgs),
     /// Find modeling bugs and state-space bloat, with concrete fixes and verification hints.
     Lint(lint_cmd::LintArgs),
+    /// Compare two specs (`.spock`/`.tla`) or changed specs in git structurally and behaviourally.
+    ///
+    /// Explores both sides exactly (COI+POR disabled), proves state-graph isomorphism up to
+    /// renaming, checks bisimulation/refinement, and emits verified trace or formula witnesses.
+    Diff(diff_cmd::DiffArgs),
     /// Migrate between TLA+ (.tla + .cfg), Quint (.qnt), and statically typed `.spock`.
     ///
     /// Converts `.tla`/`.qnt` -> `.spock` with static type inference and optimizations, or
@@ -101,7 +107,7 @@ enum Command {
     Fmt(fmt_cmd::Args),
     /// Manage the local Spock daemon (warm JIT cache, file-watching pre-warmer, OOM watchdog).
     Daemon(daemon_cmd::DaemonArgs),
-    /// Serve the Model Context Protocol (MCP) over stdio (22 tools, interactive model REPL, resources).
+    /// Serve the Model Context Protocol (MCP) over stdio (23 tools, interactive model REPL, resources).
     Mcp(mcp_cmd::McpArgs),
     /// Serve the language server (LSP) on stdin/stdout for editor integration.
     Lsp,
@@ -182,6 +188,7 @@ fn main() -> ExitCode {
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Trace(args)) => trace::run(args),
         Some(Command::Lint(args)) => lint_cmd::run(args),
+        Some(Command::Diff(args)) => diff_cmd::run(args),
         Some(Command::Migrate(args)) => migrate_cmd::run(args),
         Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Daemon(args)) => daemon_cmd::run(args),

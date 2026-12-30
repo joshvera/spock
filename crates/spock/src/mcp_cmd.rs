@@ -484,6 +484,29 @@ struct MigrateToolArgs {
     cfg_output: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DiffToolArgs {
+    /// First spec path (`.spock` or `.tla`). Omit both `a` and `b` for git mode (diff changed specs vs `base`).
+    a: Option<String>,
+    /// Optional `.cfg` path for side `a` when `a` is a `.tla` file.
+    a_cfg: Option<String>,
+    /// Second spec path (`.spock` or `.tla`). Required when `a` is provided.
+    b: Option<String>,
+    /// Optional `.cfg` path for side `b` when `b` is a `.tla` file.
+    b_cfg: Option<String>,
+    /// Base git revision for git mode (default: `origin/main` if present, else `HEAD`).
+    base: Option<String>,
+    /// Optional model name filter.
+    model: Option<String>,
+    /// Maximum distinct states explored per side (default `1_000_000`).
+    max_states: Option<u64>,
+    /// Optional maximum BFS depth per side.
+    depth: Option<u32>,
+    /// Structural diff only (skip behavioural transition-system exploration).
+    #[serde(default)]
+    structural: bool,
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for SpockMcpServer {
     fn get_info(&self) -> ServerConfig {
@@ -497,6 +520,7 @@ impl ServerHandler for SpockMcpServer {
              spock_lint for static and state-space model linting, spock_fmt for formatting, \
              spock_test_list / spock_test_run for simulation & drive tests, \
              spock_migrate for bidirectional TLA+/Quint <-> Spock conversion, \
+             spock_diff for structural and behavioural semantic diff of specs (pair mode or git mode), \
              spock_trace_check / spock_trace_gen for NDJSON traces, and \
              spock_session_{open,state,step,rewind,eval,steps,choose,push,finish} for interactive \
              model exploration (REPL) and live trace driving. \
@@ -1353,6 +1377,71 @@ impl SpockMcpServer {
             "warnings": exported.warnings,
             "source": exported.code,
             "cfg_source": exported.cfg,
+        }))
+        .map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "spock_diff",
+        description = "Structurally and behaviourally diff two specs (`.spock` or `.tla` + `.cfg`) in pair mode, or diff specs changed in git vs `base` when `a` and `b` are omitted. Uses exact exploration (COI+POR disabled), proves isomorphism/bisimulation/refinement, and produces verified trace or formula witnesses."
+    )]
+    fn spock_diff(&self, Parameters(args): Parameters<DiffToolArgs>) -> Result<String, String> {
+        let opts = spock_diff::DiffOptions {
+            max_states: args.max_states.unwrap_or(spock_diff::DEFAULT_MAX_STATES),
+            depth: args.depth,
+            structural_only: args.structural,
+            model: args.model.clone(),
+        };
+
+        let reports = match (&args.a, &args.b) {
+            (None, None) => {
+                let dir = match &self.workspace_root {
+                    Some(root) => root.as_ref().clone(),
+                    None => std::env::current_dir()
+                        .map_err(|e| format!("failed to determine current directory: {e}"))?,
+                };
+                spock_diff::diff_git(&dir, args.base.as_deref(), &opts)?
+            }
+            (Some(a_raw), Some(b_raw)) => {
+                if args.base.is_some() {
+                    return Err("`base` is only valid in git mode (when `a` and `b` are omitted)".into());
+                }
+                let a_path = self.resolve_path(a_raw, "a")?;
+                let a_cfg = match &args.a_cfg {
+                    Some(p) => Some(self.resolve_path(p, "a_cfg")?),
+                    None => None,
+                };
+                let b_path = self.resolve_path(b_raw, "b")?;
+                let b_cfg = match &args.b_cfg {
+                    Some(p) => Some(self.resolve_path(p, "b_cfg")?),
+                    None => None,
+                };
+                spock_diff::diff_pair_paths(
+                    &a_path,
+                    a_cfg.as_deref(),
+                    &b_path,
+                    b_cfg.as_deref(),
+                    &opts,
+                )
+            }
+            _ => {
+                return Err(
+                    "provide both `a` and `b` for pair mode, or omit both for git mode".into()
+                );
+            }
+        };
+
+        let exit_code = spock_diff::worst_exit_code(&reports);
+        let verdict = reports
+            .iter()
+            .map(|r| r.verdict)
+            .max_by_key(|v| v.severity())
+            .map_or("identical", spock_diff::Verdict::as_str);
+
+        serde_json::to_string_pretty(&json!({
+            "verdict": verdict,
+            "exit_code": exit_code,
+            "reports": reports,
         }))
         .map_err(|e| e.to_string())
     }

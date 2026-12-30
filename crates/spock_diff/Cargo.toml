@@ -1,0 +1,22 @@
+[package]
+name = "spock_diff"
+description = "Structural and behavioural semantic diff for Spock and TLA+ specifications"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+spock_engine = { workspace = true }
+spock_ir = { workspace = true }
+spock_migrate = { workspace = true }
+spock_report = { workspace = true }
+spock_syntax = { workspace = true }
+spock_types = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

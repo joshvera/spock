@@ -3,6 +3,7 @@
 //! lock-free set of the states seen so far.
 
 pub mod cov;
+pub mod graph;
 pub mod hash;
 pub mod memory;
 pub mod probability;
@@ -40,7 +41,8 @@ pub(crate) mod types;
 pub(crate) mod vm;
 pub mod writes;
 
-pub use live::{LiveAutomaton, LiveFair, LiveLiteral, LivePart, LivePlan, LivePred};
+pub use graph::{ExploredGraph, GraphOptions, explore_graph};
+pub use live::{LiveAutomaton, LiveFair, LiveLiteral, LivePart, LivePred, LivePlan};
 pub use report::{
     Arm, ArmKind, Coverage, Ending, Options, Outcome, Report, State, Status, Value, Witness,
     WitnessKind,
