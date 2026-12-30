@@ -8322,14 +8322,14 @@ mod solver_tests {
     fn helper_parameter_widens_to_record_sum_argument_instead_of_staying_narrow() {
         // Pins the DurableHandles shape: a helper `Wrap(s)` places `s` into a
         // record field whose consumer checks `m.s \in High`, while an unguarded
-        // caller passes a widened `High | Int` sum. Keeping `s: High` forces a
-        // partial unwrap at the call site that aborts on `Int` values.
+        // caller passes a widened `High | Low` record sum. Keeping `s: High`
+        // forces a partial unwrap at the call site that aborts on `Low` values.
         let src = r#"---- MODULE SumParam ----
 EXTENDS Integers
 VARIABLE x
 High == [e : {1}]
 Wrap(s) == [t |-> "r", s |-> s]
-Link(b) == IF b THEN [pid |-> [e |-> 1]] ELSE [pid |-> 1]
+Link(b) == IF b THEN [pid |-> [e |-> 1]] ELSE [pid |-> [x |-> 2]]
 Decode(m) == IF m.s \in High THEN m.s.e ELSE 0
 Init == x = {Wrap(Link(TRUE).pid), Wrap(Link(FALSE).pid)}
 Next == x' = x
