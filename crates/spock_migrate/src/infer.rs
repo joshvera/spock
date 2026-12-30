@@ -4488,8 +4488,24 @@ fn infer_expr(
                     && !matches!(opt_in, Ty::Sum(sn) if env.find_sum_variant(sn, other).is_some())
                     && matches!(
                         (opt_in, other),
-                        (Ty::Atom(_), Ty::Sum(_) | Ty::Atom(_) | Ty::Alias(_) | Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Struct(_))
-                            | (Ty::Sum(_) | Ty::Alias(_) | Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Struct(_), Ty::Atom(_))
+                        (
+                            Ty::Atom(_),
+                            Ty::Sum(_)
+                                | Ty::Atom(_)
+                                | Ty::Alias(_)
+                                | Ty::Int
+                                | Ty::Nat
+                                | Ty::Range { .. }
+                                | Ty::Struct(_)
+                        ) | (
+                            Ty::Sum(_)
+                                | Ty::Alias(_)
+                                | Ty::Int
+                                | Ty::Nat
+                                | Ty::Range { .. }
+                                | Ty::Struct(_),
+                            Ty::Atom(_)
+                        )
                     );
                 if disjoint {
                     let sum = find_or_create_sum_type(opt_in, other, "conditional", env);
@@ -4507,8 +4523,24 @@ fn infer_expr(
                 && !(a.is_int_like() && b.is_int_like())
                 && matches!(
                     (a.as_ref(), b.as_ref()),
-                    (Ty::Atom(_), Ty::Atom(_) | Ty::Alias(_) | Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Struct(_) | Ty::Sum(_))
-                        | (Ty::Alias(_) | Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Struct(_) | Ty::Sum(_), Ty::Atom(_))
+                    (
+                        Ty::Atom(_),
+                        Ty::Atom(_)
+                            | Ty::Alias(_)
+                            | Ty::Int
+                            | Ty::Nat
+                            | Ty::Range { .. }
+                            | Ty::Struct(_)
+                            | Ty::Sum(_)
+                    ) | (
+                        Ty::Alias(_)
+                            | Ty::Int
+                            | Ty::Nat
+                            | Ty::Range { .. }
+                            | Ty::Struct(_)
+                            | Ty::Sum(_),
+                        Ty::Atom(_)
+                    )
                 )
             {
                 let sum = find_or_create_sum_type(a, b, "conditional", env);

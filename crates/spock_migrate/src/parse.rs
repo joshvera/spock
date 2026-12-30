@@ -588,10 +588,8 @@ fn expand_single_instance(
                 nd.params = new_params;
                 to_emit.push((prefixed, nd));
             } else {
-                sub_map.insert(
-                    d.name.clone(),
-                    Expr::new(ExprKind::Ident(prefixed.clone()), d.span),
-                );
+                sub_map
+                    .insert(d.name.clone(), Expr::new(ExprKind::Ident(prefixed.clone()), d.span));
                 alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
                 to_emit.push((prefixed, d.clone()));
             }
@@ -628,12 +626,7 @@ fn expand_single_instance(
         added_defs.push(d);
     }
 
-    Ok(ExpandedInstance {
-        defs: added_defs,
-        alias_renames,
-        param_inst_renames,
-        alias_expr_renames,
-    })
+    Ok(ExpandedInstance { defs: added_defs, alias_renames, param_inst_renames, alias_expr_renames })
 }
 
 fn collect_all_idents(expr: &Expr, out: &mut HashSet<String>) {
@@ -669,7 +662,12 @@ fn expand_let_instances_in_expr(
                 || !param_inst_renames.is_empty()
                 || !alias_expr_renames.is_empty()
             {
-                rewrite_alias_refs(&ld.body, &alias_renames, &param_inst_renames, &alias_expr_renames)
+                rewrite_alias_refs(
+                    &ld.body,
+                    &alias_renames,
+                    &param_inst_renames,
+                    &alias_expr_renames,
+                )
             } else {
                 ld.body.clone()
             };
@@ -821,14 +819,8 @@ fn expand_aliased_instances_rec(
             continue;
         }
         let sub = load_instance_module(&inst.module, &merged.name, dir, visited)?;
-        let expanded = expand_single_instance(
-            inst,
-            &sub,
-            &parent_consts,
-            &parent_vars,
-            &parent_defs,
-            false,
-        )?;
+        let expanded =
+            expand_single_instance(inst, &sub, &parent_consts, &parent_vars, &parent_defs, false)?;
         alias_renames.extend(expanded.alias_renames);
         param_inst_renames.extend(expanded.param_inst_renames);
         added_defs.extend(expanded.defs);
@@ -838,12 +830,20 @@ fn expand_aliased_instances_rec(
     if !alias_renames.is_empty() || !param_inst_renames.is_empty() {
         // Rewrite `Alias!Op`, `Alias!Op(args)`, and parameterized `Alias(a)!Op` in existing defs.
         for d in &mut merged.defs {
-            d.body =
-                rewrite_alias_refs(&d.body, &alias_renames, &param_inst_renames, &empty_expr_renames);
+            d.body = rewrite_alias_refs(
+                &d.body,
+                &alias_renames,
+                &param_inst_renames,
+                &empty_expr_renames,
+            );
         }
         for a in &mut merged.assumes {
-            a.expr =
-                rewrite_alias_refs(&a.expr, &alias_renames, &param_inst_renames, &empty_expr_renames);
+            a.expr = rewrite_alias_refs(
+                &a.expr,
+                &alias_renames,
+                &param_inst_renames,
+                &empty_expr_renames,
+            );
         }
     }
     if !added_defs.is_empty() {
@@ -2459,10 +2459,7 @@ fn rewrite_aliased_selector(
     let renamed = renames.get(&(alias.clone(), name.join("_")))?;
     let mut new_prefix = vec![renamed.clone()];
     new_prefix.extend(selectors);
-    Some(Expr::new(
-        ExprKind::ModuleRef { prefix: new_prefix, op: Box::new(op.clone()) },
-        span,
-    ))
+    Some(Expr::new(ExprKind::ModuleRef { prefix: new_prefix, op: Box::new(op.clone()) }, span))
 }
 
 fn rewrite_alias_refs(
@@ -2582,8 +2579,12 @@ fn rewrite_alias_refs(
                     {
                         let mut new_args = inst_args;
                         for a in args {
-                            new_args
-                                .push(rewrite_alias_refs(a, renames, param_renames, expr_renames));
+                            new_args.push(rewrite_alias_refs(
+                                a,
+                                renames,
+                                param_renames,
+                                expr_renames,
+                            ));
                         }
                         return Expr::new(
                             ExprKind::Apply {

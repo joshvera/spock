@@ -685,10 +685,7 @@ Inv == x = 0 /\ PRED
     };
     let recursive = migrate("Fold(Plus, x, {1}) = 1");
     assert!(
-        recursive
-            .typecheck_errors
-            .iter()
-            .any(|e| e.to_ascii_lowercase().contains("fold")),
+        recursive.typecheck_errors.iter().any(|e| e.to_ascii_lowercase().contains("fold")),
         "{:?}",
         recursive.typecheck_errors
     );

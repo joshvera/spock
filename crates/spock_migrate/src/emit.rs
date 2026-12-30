@@ -7488,7 +7488,11 @@ impl<'a> Emitter<'a> {
                     && !comps.iter().all(|t| t == &comps[0])
                 {
                     return self.emit_projected_tuple_index(
-                        inner, &inner_args[0], &comps, k, scope,
+                        inner,
+                        &inner_args[0],
+                        &comps,
+                        k,
+                        scope,
                     );
                 }
                 if let ExprKind::Ident(name) = &base.kind
@@ -7497,7 +7501,9 @@ impl<'a> Emitter<'a> {
                 {
                     let arg = self.emit_expr(&args[0], scope, Some(&Ty::Int));
                     let sp = self.op_names.get(name).cloned().unwrap_or_else(|| to_snake(name));
-                    let call = if self.env.ops.get(name).is_some_and(|s| s.uses_state) && scope.in_state_method {
+                    let call = if self.env.ops.get(name).is_some_and(|s| s.uses_state)
+                        && scope.in_state_method
+                    {
                         format!("self.{sp}({arg})")
                     } else {
                         format!("{sp}({arg})")
@@ -7566,7 +7572,11 @@ impl<'a> Emitter<'a> {
                         && let Some(Ty::Tuple(comps)) = self.guess_expr_ty(inner, scope)
                     {
                         return self.emit_projected_tuple_index(
-                            inner, &inner_args[0], &comps, k, scope,
+                            inner,
+                            &inner_args[0],
+                            &comps,
+                            k,
+                            scope,
                         );
                     }
                     return self.emit_dynamic_tuple_index(base, &args[0], ts, scope);
@@ -8217,9 +8227,7 @@ impl<'a> Emitter<'a> {
                 format!("({})", ps.join(", "))
             }
             ExprKind::Except { base, updates } => self.emit_except(base, updates, scope, expected),
-            ExprKind::ModuleRef { prefix, op } => {
-                self.emit_module_ref(prefix, op, scope, expected)
-            }
+            ExprKind::ModuleRef { prefix, op } => self.emit_module_ref(prefix, op, scope, expected),
             ExprKind::Unsupported(txt) => {
                 self.unresolved_expr(format!("unsupported TLA+ expression {txt}"))
             }
@@ -8335,7 +8343,8 @@ impl<'a> Emitter<'a> {
         let crate::cfg::AssignKind::Value(crate::cfg::CfgVal::Set(items)) = &assign.kind else {
             return None;
         };
-        if items.is_empty() || !items.iter().all(|item| matches!(item, crate::cfg::CfgVal::Int(_))) {
+        if items.is_empty() || !items.iter().all(|item| matches!(item, crate::cfg::CfgVal::Int(_)))
+        {
             return None;
         }
         let nums: Vec<String> = items
@@ -8355,7 +8364,9 @@ impl<'a> Emitter<'a> {
         let Some(def) = self.defs.get(name) else { return false };
         let ExprKind::FuncLit { bounds, .. } = &def.body.kind else { return false };
         let [bound] = bounds.as_slice() else { return false };
-        if bound.pats.len() != 1 || !matches!(bound.domain.kind, ExprKind::NatSet | ExprKind::IntSet) {
+        if bound.pats.len() != 1
+            || !matches!(bound.domain.kind, ExprKind::NatSet | ExprKind::IntSet)
+        {
             return false;
         }
         self.only_applied_as_function(name)
@@ -8367,23 +8378,27 @@ impl<'a> Emitter<'a> {
         }
         fn walk(expr: &Expr, name: &str) -> bool {
             match &expr.kind {
-                ExprKind::FuncApply { base, args }
-                    if matches!(&base.kind, ExprKind::Ident(n) if n == name) =>
-                {
+                ExprKind::FuncApply { base, args } if matches!(&base.kind, ExprKind::Ident(n) if n == name) => {
                     args.iter().all(|arg| walk(arg, name))
                 }
                 ExprKind::Ident(n) if n == name => false,
-                ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::NatSet
-                | ExprKind::IntSet | ExprKind::BoolSet | ExprKind::StrSet | ExprKind::PrevFuncVal
+                ExprKind::Bool(_)
+                | ExprKind::Int(_)
+                | ExprKind::Str(_)
+                | ExprKind::NatSet
+                | ExprKind::IntSet
+                | ExprKind::BoolSet
+                | ExprKind::StrSet
+                | ExprKind::PrevFuncVal
                 | ExprKind::Unsupported(_) => true,
                 ExprKind::Ident(_) => true,
                 ExprKind::Apply { callee, args } | ExprKind::FuncApply { base: callee, args } => {
                     walk(callee, name) && args.iter().all(|arg| walk(arg, name))
                 }
                 ExprKind::ModuleRef { op, .. } => walk(op, name),
-                ExprKind::Prefix(_, inner) | ExprKind::Postfix(_, inner) | ExprKind::FieldAccess(inner, _) => {
-                    walk(inner, name)
-                }
+                ExprKind::Prefix(_, inner)
+                | ExprKind::Postfix(_, inner)
+                | ExprKind::FieldAccess(inner, _) => walk(inner, name),
                 ExprKind::Infix(_, lhs, rhs) => walk(lhs, name) && walk(rhs, name),
                 ExprKind::ConjList(xs)
                 | ExprKind::DisjList(xs)
@@ -8406,11 +8421,15 @@ impl<'a> Emitter<'a> {
                 ExprKind::Let { defs, body } => {
                     defs.iter().all(|d| walk(&d.body, name)) && walk(body, name)
                 }
-                ExprKind::SetFilter { bound, filter } => walk(&bound.domain, name) && walk(filter, name),
+                ExprKind::SetFilter { bound, filter } => {
+                    walk(&bound.domain, name) && walk(filter, name)
+                }
                 ExprKind::SetMap { expr, bounds } | ExprKind::FuncLit { bounds, body: expr } => {
                     bounds_ok(bounds, name) && walk(expr, name)
                 }
-                ExprKind::FuncSet { domain, codomain } => walk(domain, name) && walk(codomain, name),
+                ExprKind::FuncSet { domain, codomain } => {
+                    walk(domain, name) && walk(codomain, name)
+                }
                 ExprKind::RecordLit(fields) | ExprKind::RecordSet(fields) => {
                     fields.iter().all(|(_, v)| walk(v, name))
                 }
@@ -8419,14 +8438,15 @@ impl<'a> Emitter<'a> {
                         && updates.iter().all(|u| {
                             walk(&u.value, name)
                                 && u.path.iter().all(|step| match step {
-                                    crate::ast::ExceptStep::Index(xs) => xs.iter().all(|x| walk(x, name)),
+                                    crate::ast::ExceptStep::Index(xs) => {
+                                        xs.iter().all(|x| walk(x, name))
+                                    }
                                     crate::ast::ExceptStep::Field(_) => true,
                                 })
                         })
                 }
-                ExprKind::Fairness { vars, action, .. } | ExprKind::Stutter { vars, action, .. } => {
-                    walk(vars, name) && walk(action, name)
-                }
+                ExprKind::Fairness { vars, action, .. }
+                | ExprKind::Stutter { vars, action, .. } => walk(vars, name) && walk(action, name),
                 ExprKind::Lambda { body, .. } => walk(body, name),
             }
         }
@@ -8583,9 +8603,7 @@ impl<'a> Emitter<'a> {
         scope: &Scope,
         expected: Option<&Ty>,
     ) -> String {
-        let acc_ty = self
-            .guess_fold_set_acc_ty(op, base, set, scope, expected)
-            .unwrap_or(Ty::Int);
+        let acc_ty = self.guess_fold_set_acc_ty(op, base, set, scope, expected).unwrap_or(Ty::Int);
         let elem_ty = match self.guess_expr_ty(set, scope) {
             Some(Ty::Set(elem)) => *elem,
             _ => Ty::Int,
@@ -8639,8 +8657,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Ident(name) => {
                 let eff = self.env.cfg_overrides.get(name).unwrap_or(name);
                 let sp = self.op_names.get(eff).cloned().unwrap_or_else(|| to_snake(eff));
-                if scope.in_state_method
-                    && self.env.ops.get(eff).is_some_and(|sig| sig.uses_state)
+                if scope.in_state_method && self.env.ops.get(eff).is_some_and(|sig| sig.uses_state)
                 {
                     needs_state = true;
                     format!("self.{sp}(_acc, _elem)")
@@ -8656,10 +8673,8 @@ impl<'a> Emitter<'a> {
         };
         let base_s = self.emit_expr(base, scope, Some(&acc_ty));
         let set_s = self.emit_set_value(set, scope);
-        let hname = format!(
-            "_fold_set_{}",
-            self.extra_helpers.len() + self.state_extra_helpers.len()
-        );
+        let hname =
+            format!("_fold_set_{}", self.extra_helpers.len() + self.state_extra_helpers.len());
         let acc = acc_ty.render();
         let elem = elem_ty.render();
         let mut param_list = Vec::new();
@@ -8674,7 +8689,8 @@ impl<'a> Emitter<'a> {
         let mut rec_args: Vec<String> = captures.iter().map(|(p, _, _)| p.clone()).collect();
         rec_args.push("_s - {_elem}".to_string());
         rec_args.push(step);
-        let mut call_args: Vec<String> = captures.iter().map(|(_, outer, _)| outer.clone()).collect();
+        let mut call_args: Vec<String> =
+            captures.iter().map(|(_, outer, _)| outer.clone()).collect();
         call_args.push(set_s);
         call_args.push(base_s);
         let (indent, rec_prefix, call_prefix) =
@@ -8766,12 +8782,8 @@ impl<'a> Emitter<'a> {
                         .iter()
                         .map(|arg| self.inline_enabled_wrappers(arg, depth + 1))
                         .collect();
-                    let bindings = def
-                        .params
-                        .iter()
-                        .zip(args)
-                        .map(|(p, arg)| (p.name.clone(), arg))
-                        .collect();
+                    let bindings =
+                        def.params.iter().zip(args).map(|(p, arg)| (p.name.clone(), arg)).collect();
                     self.inline_enabled_wrappers(&subst_expr(&def.body, &bindings), depth + 1)
                 } else {
                     expr.clone()
@@ -8779,7 +8791,9 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Ident(name)
                 if self.defs.get(name.as_str()).is_some_and(|d| {
-                    d.params.is_empty() && !d.is_recursive && self.hides_enabled(name, &mut HashSet::new())
+                    d.params.is_empty()
+                        && !d.is_recursive
+                        && self.hides_enabled(name, &mut HashSet::new())
                 }) =>
             {
                 self.inline_enabled_wrappers(&self.defs[name.as_str()].body, depth + 1)
@@ -8830,13 +8844,21 @@ impl<'a> Emitter<'a> {
         fn walk(expr: &Expr, emitter: &Emitter<'_>, seen: &mut HashSet<String>) -> bool {
             match &expr.kind {
                 ExprKind::Prefix(PrefixOp::Enabled, _) => true,
-                ExprKind::Ident(n) => emitter.defs.contains_key(n.as_str()) && emitter.hides_enabled(n, seen),
+                ExprKind::Ident(n) => {
+                    emitter.defs.contains_key(n.as_str()) && emitter.hides_enabled(n, seen)
+                }
                 ExprKind::Apply { callee, args } => {
                     walk(callee, emitter, seen) || args.iter().any(|arg| walk(arg, emitter, seen))
                 }
-                ExprKind::Prefix(_, inner) | ExprKind::Postfix(_, inner) => walk(inner, emitter, seen),
-                ExprKind::Infix(_, lhs, rhs) => walk(lhs, emitter, seen) || walk(rhs, emitter, seen),
-                ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => xs.iter().any(|x| walk(x, emitter, seen)),
+                ExprKind::Prefix(_, inner) | ExprKind::Postfix(_, inner) => {
+                    walk(inner, emitter, seen)
+                }
+                ExprKind::Infix(_, lhs, rhs) => {
+                    walk(lhs, emitter, seen) || walk(rhs, emitter, seen)
+                }
+                ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => {
+                    xs.iter().any(|x| walk(x, emitter, seen))
+                }
                 _ => false,
             }
         }
@@ -13086,13 +13108,8 @@ impl<'a> Emitter<'a> {
                             };
                         }
                         "FoldSet" if args.len() == 3 && !self.defs.contains_key("FoldSet") => {
-                            return self.guess_fold_set_acc_ty(
-                                &args[0],
-                                &args[1],
-                                &args[2],
-                                scope,
-                                None,
-                            );
+                            return self
+                                .guess_fold_set_acc_ty(&args[0], &args[1], &args[2], scope, None);
                         }
                         "ToSet" if args.len() == 1 => {
                             if let Some(Ty::Seq(inner)) = self.guess_expr_ty(&args[0], scope) {
@@ -13759,7 +13776,8 @@ impl<'a> Emitter<'a> {
         for def in defs.iter().filter(|d| d.params.is_empty() && live.contains(&d.name)) {
             let mut refs = HashSet::new();
             free_idents(&def.body, &mut refs);
-            if refs.iter().any(|name| lazy.contains_key(name)) || self.expr_may_choose(&def.body, 0) {
+            if refs.iter().any(|name| lazy.contains_key(name)) || self.expr_may_choose(&def.body, 0)
+            {
                 lazy.insert(def.name.clone(), subst_expr(&def.body, &lazy));
             } else {
                 eager.push(def);
@@ -14105,9 +14123,9 @@ impl<'a> Emitter<'a> {
         }
         let arms = split_disjuncts(&expanded);
         arms.len() > 1
-            && arms.iter().any(|arm| {
-                !self.is_step_pred_expr(arm) && !self.has_complete_case_action(arm)
-            })
+            && arms
+                .iter()
+                .any(|arm| !self.is_step_pred_expr(arm) && !self.has_complete_case_action(arm))
     }
 
     // A guarded CASE can call named actions without a syntactic prime.
@@ -14480,7 +14498,12 @@ fn flatten_cart_prod<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 
 fn collect_type_names(ty: &Ty, out: &mut HashSet<String>) {
     match ty {
-        Ty::Atom(n) | Ty::Alias(n) | Ty::Enum(n) | Ty::TaggedEnum(n) | Ty::Sum(n) | Ty::Struct(n) => {
+        Ty::Atom(n)
+        | Ty::Alias(n)
+        | Ty::Enum(n)
+        | Ty::TaggedEnum(n)
+        | Ty::Sum(n)
+        | Ty::Struct(n) => {
             out.insert(n.clone());
         }
         Ty::Set(inner) | Ty::Seq(inner) | Ty::Option(inner) => collect_type_names(inner, out),
@@ -14518,10 +14541,7 @@ fn parse_raw_arith(input: &str) -> Option<(&str, Expr)> {
         let after_op = rest.trim_start()[1..].trim_start();
         let (next, rhs) = parse_raw_term(after_op)?;
         let infix = if op == '+' { InfixOp::Add } else { InfixOp::Sub };
-        expr = Expr::new(
-            ExprKind::Infix(infix, Box::new(expr), Box::new(rhs)),
-            raw_span(),
-        );
+        expr = Expr::new(ExprKind::Infix(infix, Box::new(expr), Box::new(rhs)), raw_span());
         rest = next;
     }
     Some((rest, expr))
@@ -14541,10 +14561,7 @@ fn parse_raw_term(input: &str) -> Option<(&str, Expr)> {
             '/' => InfixOp::Div,
             _ => InfixOp::Mod,
         };
-        expr = Expr::new(
-            ExprKind::Infix(infix, Box::new(expr), Box::new(rhs)),
-            raw_span(),
-        );
+        expr = Expr::new(ExprKind::Infix(infix, Box::new(expr), Box::new(rhs)), raw_span());
         rest = next;
     }
     Some((rest, expr))
@@ -14573,9 +14590,7 @@ fn parse_raw_atom(input: &str) -> Option<(&str, Expr)> {
     if neg {
         return None;
     }
-    let end = input
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(input.len());
+    let end = input.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(input.len());
     if end == 0 {
         return None;
     }
