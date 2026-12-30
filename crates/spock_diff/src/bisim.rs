@@ -327,12 +327,10 @@ fn synthesize_hml_witness(
     let (target_u, opponent_inits): (usize, Vec<usize>) =
         if let Some(i) = (0..a.initial_count).find(|&i| !b_init_blocks.contains(&final_blocks[i])) {
             (i, (0..b.initial_count).map(|j| na + j).collect())
-        } else if let Some(j) =
-            (0..b.initial_count).find(|&j| !a_init_blocks.contains(&final_blocks[na + j]))
-        {
-            (na + j, (0..a.initial_count).collect())
         } else {
-            return None;
+            let j =
+                (0..b.initial_count).find(|&j| !a_init_blocks.contains(&final_blocks[na + j]))?;
+            (na + j, (0..a.initial_count).collect())
         };
 
     // Build a conjunction of pairwise distinguishers `dist(target_u, opp)` for each opponent

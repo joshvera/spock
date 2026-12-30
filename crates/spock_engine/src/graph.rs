@@ -105,6 +105,7 @@ fn state_key<'s>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_state_props<'s>(
     compiled: &Compiled,
     idx: u32,
@@ -217,14 +218,14 @@ fn explore_here(program: &Program, options: &GraphOptions) -> Result<ExploredGra
             return Ok(true);
         }
         let key = state_key(&compiled, &mut checks, heap, &mut renamer, state)?;
-        if !seen.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = seen.entry(key) {
             if state_words.len() as u64 >= options.max_states {
                 truncated = true;
                 truncation_reason = Some(format!("max_states ({})", options.max_states));
                 return Ok(false);
             }
             let idx = state_words.len() as u32;
-            seen.insert(key, idx);
+            slot.insert(idx);
             state_words.push(state.to_vec());
             state_depth.push(1);
             parent.push(None);

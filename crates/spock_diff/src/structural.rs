@@ -194,7 +194,7 @@ fn collect_arms(p: &Program, locals: &[Local], step: &Step, out: &mut BTreeSet<S
     match step {
         Step::Any(branches) => {
             for (i, branch) in branches.iter().enumerate() {
-                if let Some(label) = arm_label(p, locals, branch) {
+                if let Some(label) = arm_label(p, branch) {
                     out.insert(label);
                 } else {
                     out.insert(format!("arm#{i}"));
@@ -221,12 +221,12 @@ fn collect_arms(p: &Program, locals: &[Local], step: &Step, out: &mut BTreeSet<S
     }
 }
 
-fn arm_label(p: &Program, locals: &[Local], step: &Step) -> Option<String> {
+fn arm_label(p: &Program, step: &Step) -> Option<String> {
     match step {
         Step::Bind { action, .. } => Some(p.actions[action.index()].name.clone()),
-        Step::Let { then, .. } | Step::OneOf { then, .. } => arm_label(p, locals, then),
+        Step::Let { then, .. } | Step::OneOf { then, .. } => arm_label(p, then),
         Step::If { then, otherwise, .. } if matches!(otherwise.as_ref(), Step::Stop) => {
-            arm_label(p, locals, then)
+            arm_label(p, then)
         }
         _ => None,
     }

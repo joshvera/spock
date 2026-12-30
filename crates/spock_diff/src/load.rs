@@ -280,12 +280,15 @@ fn list_models_in_spock_str(
     Ok(models)
 }
 
+/// A matched (or one-sided) pair of model names between side A and side B.
+pub type ModelPair = (Option<String>, Option<String>);
+
 /// Computes `(model_a, model_b)` pairs to compare between two inspected sides.
 pub fn pair_models(
     a: &InspectedSide,
     b: &InspectedSide,
     requested_model: Option<&str>,
-) -> Result<Vec<(Option<String>, Option<String>)>, String> {
+) -> Result<Vec<ModelPair>, String> {
     let models_a = match &a.models {
         Ok(m) => m.as_slice(),
         Err(e) => return Err(e.clone()),

@@ -54,9 +54,14 @@ fn is_cfg(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cfg"))
 }
 
-fn parse_pair_args(
-    files: &[PathBuf],
-) -> Result<(&Path, Option<&Path>, &Path, Option<&Path>), String> {
+struct PairArgs<'a> {
+    a: &'a Path,
+    a_cfg: Option<&'a Path>,
+    b: &'a Path,
+    b_cfg: Option<&'a Path>,
+}
+
+fn parse_pair_args(files: &[PathBuf]) -> Result<PairArgs<'_>, String> {
     match files {
         [a, b] => {
             if is_cfg(a) || is_cfg(b) {
@@ -65,13 +70,13 @@ fn parse_pair_args(
                         .into(),
                 );
             }
-            Ok((a, None, b, None))
+            Ok(PairArgs { a, a_cfg: None, b, b_cfg: None })
         }
         [p0, p1, p2] => {
             if is_cfg(p1) && !is_cfg(p0) && !is_cfg(p2) {
-                Ok((p0, Some(p1), p2, None))
+                Ok(PairArgs { a: p0, a_cfg: Some(p1), b: p2, b_cfg: None })
             } else if is_cfg(p2) && !is_cfg(p0) && !is_cfg(p1) {
-                Ok((p0, None, p1, Some(p2)))
+                Ok(PairArgs { a: p0, a_cfg: None, b: p1, b_cfg: Some(p2) })
             } else {
                 Err(
                     "expected `a.tla a.cfg b.spock` (or `a.spock b.tla b.cfg`) when passing 3 files"
@@ -81,7 +86,7 @@ fn parse_pair_args(
         }
         [p0, p1, p2, p3] => {
             if is_cfg(p1) && is_cfg(p3) && !is_cfg(p0) && !is_cfg(p2) {
-                Ok((p0, Some(p1), p2, Some(p3)))
+                Ok(PairArgs { a: p0, a_cfg: Some(p1), b: p2, b_cfg: Some(p3) })
             } else {
                 Err("expected `a.tla a.cfg b.tla b.cfg` when passing 4 files".into())
             }
@@ -121,14 +126,14 @@ pub fn run(args: DiffArgs) -> ExitCode {
             eprintln!("spock diff: `--base` is only valid in git mode (no positional files)");
             return ExitCode::from(USAGE_ERROR);
         }
-        let (a, a_cfg, b, b_cfg) = match parse_pair_args(&args.files) {
+        let pair = match parse_pair_args(&args.files) {
             Ok(parsed) => parsed,
             Err(msg) => {
                 eprintln!("spock diff: {msg}");
                 return ExitCode::from(USAGE_ERROR);
             }
         };
-        diff_pair_paths(a, a_cfg, b, b_cfg, &opts)
+        diff_pair_paths(pair.a, pair.a_cfg, pair.b, pair.b_cfg, &opts)
     };
 
     if args.json {

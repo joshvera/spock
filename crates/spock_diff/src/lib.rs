@@ -459,25 +459,25 @@ pub fn diff_programs(
             notes,
         };
     }
-    if both_complete && projected.is_none() {
-        if let BisimResult::NotBisimilar { distinguishing: Some(hml) } =
+    if both_complete
+        && projected.is_none()
+        && let BisimResult::NotBisimilar { distinguishing: Some(hml) } =
             check_bisimulation(&ga, &gb, None)
-        {
-            notes.push("distinguished by verified Hennessy-Milner modal formula".into());
-            return DiffReport {
-                a: info_a,
-                b: info_b,
-                verdict: Verdict::Differs,
-                structural,
-                behaviour: Some(behaviour),
-                witness: Some(Witness::Property {
-                    formula: hml.formula,
-                    side: hml.side.to_owned(),
-                }),
-                properties,
-                notes,
-            };
-        }
+    {
+        notes.push("distinguished by verified Hennessy-Milner modal formula".into());
+        return DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Differs,
+            structural,
+            behaviour: Some(behaviour),
+            witness: Some(Witness::Property {
+                formula: hml.formula,
+                side: hml.side.to_owned(),
+            }),
+            properties,
+            notes,
+        };
     }
 
     // 6. Sound fallback: never guess!
