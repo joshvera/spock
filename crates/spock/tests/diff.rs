@@ -1,0 +1,308 @@
+use std::{
+    fs,
+    io::{BufRead as _, BufReader, Write as _},
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+use serde_json::{Value, json};
+
+fn spock() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_spock"))
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../spock_diff/tests/fixtures")
+        .join(name)
+}
+
+#[test]
+fn cli_pair_mode_exit_codes_and_json_contract() {
+    // 0: identical (renamed copy)
+    let out = spock()
+        .args(["diff", "--json"])
+        .arg(fixture("counter_base.spock"))
+        .arg(fixture("counter_renamed.spock"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(v["verdict"], "identical");
+    assert_eq!(v["behaviour"]["a"]["states"], 5);
+    assert_eq!(v["behaviour"]["b"]["states"], 5);
+    assert!(v["witness"].is_null());
+
+    // 1: bisimilar
+    let out = spock()
+        .args(["diff", "--json"])
+        .arg(fixture("bisim_a.spock"))
+        .arg(fixture("bisim_b.spock"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(v["verdict"], "bisimilar");
+
+    // 2: refines_a_b and refines_b_a
+    let out = spock()
+        .args(["diff", "--json"])
+        .arg(fixture("refine_concrete.spock"))
+        .arg(fixture("refine_abstract.spock"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(v["verdict"], "refines_a_b");
+
+    // 3: differs (guard change with concrete trace witness)
+    let out = spock()
+        .args(["diff", "--json"])
+        .arg(fixture("counter_base.spock"))
+        .arg(fixture("counter_guard_changed.spock"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(v["verdict"], "differs");
+    assert_eq!(v["witness"]["kind"], "trace");
+    assert_eq!(v["witness"]["side"], "a");
+    assert!(!v["witness"]["trace"].as_array().unwrap().is_empty());
+
+    // 15: unknown (--max-states cap hit)
+    let out = spock()
+        .args(["diff", "--json", "--max-states", "2"])
+        .arg(fixture("counter_base.spock"))
+        .arg(fixture("counter_base.spock"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(15));
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(v["verdict"], "unknown");
+    assert_eq!(v["behaviour"]["a"]["truncated"], true);
+
+    // 150: error (missing file)
+    let out = spock()
+        .args(["diff", "--json"])
+        .arg(fixture("does_not_exist.spock"))
+        .arg(fixture("counter_base.spock"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(150));
+
+    // 2: usage error (only 1 file argument)
+    let out = spock().arg("diff").arg(fixture("counter_base.spock")).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn cli_tla_cfg_against_spock_and_quiet_flag() {
+    let out = spock()
+        .args(["diff", "--json"])
+        .arg(fixture("tla_counter.tla"))
+        .arg(fixture("tla_counter.cfg"))
+        .arg(fixture("counter_base.spock"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(v["verdict"], "identical");
+    assert!(v["a"]["cfg"].is_string());
+    assert!(v["b"]["cfg"].is_null());
+
+    // --quiet prints nothing to stdout, still returns exit code 3 for differs.
+    let quiet = spock()
+        .args(["diff", "--quiet"])
+        .arg(fixture("counter_base.spock"))
+        .arg(fixture("counter_guard_changed.spock"))
+        .output()
+        .unwrap();
+    assert_eq!(quiet.status.code(), Some(3));
+    assert!(quiet.stdout.is_empty());
+}
+
+#[test]
+fn cli_git_mode_in_scratch_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git").current_dir(root).args(args).output().unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+
+    let base_src = fs::read_to_string(fixture("counter_base.spock")).unwrap();
+    let guard_src = fs::read_to_string(fixture("counter_guard_changed.spock")).unwrap();
+
+    fs::write(root.join("counter.spock"), &base_src).unwrap();
+    git(&["add", "counter.spock"]);
+    git(&["commit", "-m", "init"]);
+
+    // Modify counter.spock in working tree (no positional args -> default git mode uses HEAD).
+    fs::write(root.join("counter.spock"), &guard_src).unwrap();
+
+    let out = spock()
+        .current_dir(root)
+        .args(["diff", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["verdict"], "differs");
+    assert_eq!(lines[0]["a"]["path"], "HEAD:counter.spock");
+    assert_eq!(lines[0]["b"]["path"], "counter.spock");
+    assert_eq!(lines[0]["witness"]["kind"], "trace");
+}
+
+#[test]
+fn mcp_spock_diff_tool_pair_git_and_containment() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git").current_dir(root).args(args).output().unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+
+    fs::write(root.join("a.spock"), fs::read_to_string(fixture("counter_base.spock")).unwrap())
+        .unwrap();
+    fs::write(root.join("b.spock"), fs::read_to_string(fixture("counter_renamed.spock")).unwrap())
+        .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+
+    // Edit a.spock in working tree for git mode check later.
+    fs::write(
+        root.join("a.spock"),
+        fs::read_to_string(fixture("counter_guard_changed.spock")).unwrap(),
+    )
+    .unwrap();
+
+    let sock = root.join("daemon.sock");
+    let mut child = spock()
+        .args(["mcp", "--root"])
+        .arg(root)
+        .arg("--socket")
+        .arg(&sock)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn spock mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let rpc = |stdin: &mut std::process::ChildStdin,
+               stdout: &mut BufReader<std::process::ChildStdout>,
+               req: Value|
+     -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC response")
+    };
+
+    let _init = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "diff-mcp-test", "version": "0.1" }
+            }
+        }),
+    );
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .unwrap();
+    stdin.flush().unwrap();
+
+    // 1. Verify spock_diff is listed in tools/list.
+    let tools = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    );
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"spock_diff"), "spock_diff missing from {names:?}");
+
+    // 2. Pair mode via MCP: b.spock vs b.spock -> identical (0).
+    let pair_resp = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_diff",
+                "arguments": { "a": "b.spock", "b": "b.spock" }
+            }
+        }),
+    );
+    let pair_text = pair_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let pair_json: Value = serde_json::from_str(pair_text).unwrap();
+    assert_eq!(pair_json["verdict"], "identical");
+    assert_eq!(pair_json["exit_code"], 0);
+
+    // 3. Git mode via MCP (omit a and b) -> catches modified a.spock as differs (3).
+    let git_resp = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_diff",
+                "arguments": {}
+            }
+        }),
+    );
+    let git_text = git_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let git_json: Value = serde_json::from_str(git_text).unwrap();
+    assert_eq!(git_json["verdict"], "differs");
+    assert_eq!(git_json["exit_code"], 3);
+    assert_eq!(git_json["reports"][0]["witness"]["kind"], "trace");
+
+    // 4. Workspace containment rejects escaping path.
+    let escape_resp = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_diff",
+                "arguments": { "a": "/etc/hosts", "b": "b.spock" }
+            }
+        }),
+    );
+    assert_eq!(escape_resp["result"]["isError"], true, "expected containment error: {escape_resp}");
+
+    drop(stdin);
+    let _ = child.wait();
+}

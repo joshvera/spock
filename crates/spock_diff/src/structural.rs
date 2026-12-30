@@ -74,12 +74,13 @@ pub fn structural_diff(a: &Program, b: &Program) -> StructuralDiff {
 }
 
 fn diff_fields(a: &Program, b: &Program) -> NameChangeDiff {
-    let a_fields: BTreeMap<String, String> =
-        a.state_fields().iter().map(|f| (f.name.clone(), show_ty(a, f.ty))).collect();
-    let b_fields: BTreeMap<String, String> =
-        b.state_fields().iter().map(|f| (f.name.clone(), show_ty(b, f.ty))).collect();
-
-    diff_string_maps(&a_fields, &b_fields)
+    let fields_of = |p: &Program| -> BTreeMap<String, String> {
+        if p.types.is_empty() {
+            return BTreeMap::new();
+        }
+        p.state_fields().iter().map(|f| (f.name.clone(), show_ty(p, f.ty))).collect()
+    };
+    diff_string_maps(&fields_of(a), &fields_of(b))
 }
 
 fn diff_consts(a: &Program, b: &Program) -> NameChangeDiff {

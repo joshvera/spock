@@ -1,0 +1,54 @@
+// Same observable traces on `obs` as branching_a, but branches early on (2,3) and late on (4,5).
+// Neither refines the other; distinguished by a verified HML modal formula!
+struct State {
+    obs: 0..=5,
+    kind: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        State { obs: 0, kind: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            // Left side (obs 1): early choice between 2 and 3.
+            {
+                require self.obs == 0;
+                any {
+                    State { obs: 1, kind: 0 },
+                    State { obs: 1, kind: 1 },
+                }
+            },
+            {
+                require self.obs == 1 && self.kind == 0;
+                State { obs: 2, kind: 0 }
+            },
+            {
+                require self.obs == 1 && self.kind == 1;
+                State { obs: 3, kind: 0 }
+            },
+            // Right side (obs 4): late choice between 5 and 0.
+            {
+                require self.obs == 0;
+                State { obs: 4, kind: 0 }
+            },
+            {
+                require self.obs == 4;
+                any {
+                    State { obs: 5, kind: 0 },
+                    State { obs: 0, kind: 0 },
+                }
+            },
+            {
+                require self.obs == 2 || self.obs == 3 || self.obs == 5;
+                State { obs: 0, kind: 0 }
+            },
+        }
+    }
+}
+
+model branching {
+    init = State::init;
+    next = State::next;
+}

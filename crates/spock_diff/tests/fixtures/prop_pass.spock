@@ -1,0 +1,23 @@
+struct State {
+    x: 0..=4,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action next(self) -> State {
+        if self.x < 4 { State { x: self.x + 1 } } else { State { x: 0 } }
+    }
+
+    fn safe(self) -> Bool {
+        self.x <= 4
+    }
+}
+
+model prop_check {
+    init = State::init;
+    next = State::next;
+    invariants = [State::safe];
+}
