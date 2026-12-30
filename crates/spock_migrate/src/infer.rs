@@ -613,6 +613,9 @@ impl Solver {
                 }
             }
         }
+        if result == old {
+            return None;
+        }
         self.bind(*id, result.clone());
         Some(result)
     }
@@ -8311,6 +8314,40 @@ mod solver_tests {
             assert_eq!(solver.resolve(&slot), Ty::Struct("Empty".into()));
         }
         assert!(env.sums.is_empty());
+    }
+
+    #[test]
+    fn field_join_that_keeps_existing_sum_still_unifies_value_parameter() {
+        let mut env = TypeEnv::default();
+        let mut solver = Solver::new(false);
+        solver.join_fields = true;
+        solver.pass = 1;
+
+        env.structs.insert(
+            "High".into(),
+            StructDef { name: "High".into(), fields: vec![("e".into(), Ty::Int)] },
+        );
+        env.structs.insert(
+            "Low".into(),
+            StructDef { name: "Low".into(), fields: vec![("x".into(), Ty::Bool)] },
+        );
+
+        // Widen `slot` from `High` to `High | Low`.
+        let slot = solver.fresh();
+        solver.unify(&slot, &Ty::Struct("High".into()));
+        let widened = solver.unify_field(&slot, &Ty::Struct("Low".into()), &mut env);
+        assert!(matches!(widened, Ty::Sum(_)), "expected widened sum, got {widened:?}");
+        assert_eq!(solver.resolve(&slot), widened);
+
+        // A helper parameter currently narrowed to `High` placed into the widened
+        // record field must still unify up to the widened sum instead of being
+        // short-circuited when `field_join` computes `result == old`.
+        let param = solver.fresh();
+        solver.unify(&param, &Ty::Struct("High".into()));
+        let res = solver.unify_field(&slot, &param, &mut env);
+        assert_eq!(res, widened);
+        assert_eq!(solver.resolve(&slot), widened);
+        assert_eq!(solver.resolve(&param), widened);
     }
 
     #[test]
