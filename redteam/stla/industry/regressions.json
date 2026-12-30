@@ -1386,7 +1386,7 @@
       "project": "block/buzz",
       "module": "docs/spec/NipFi.tla",
       "config": "docs/spec/NipFi.cfg",
-      "status": "witness-match",
+      "status": "replayed-deadlock",
       "reference": 11,
       "extended": true
     },

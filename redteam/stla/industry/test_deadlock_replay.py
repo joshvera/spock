@@ -88,3 +88,22 @@ class DeadlockReplayTests(unittest.TestCase):
         self.assertFalse(confirmed(original, 12, alternate, 11, check, **model))
         self.assertFalse(confirmed(original, 11, alternate, 11, check, **MODEL))
         self.assertFalse(original["eligible"])
+
+
+class InitialReplayTests(unittest.TestCase):
+    def test_only_the_first_state_restricts_the_original_behavior(self):
+        from deadlock_replay import restrict_initial
+
+        path = DeadlockPath("(x = 0)\n  \\/ (x = 1)", "(x = 1)")
+        for cfg, op in [(CONFIG, "Spec"), ("INIT\nMC_Init\nNEXT\nNext\n", "MC_Init")]:
+            body, edited = restrict_initial(cfg, path)
+            self.assertEqual(body, f"SpockWitnessStart == {op} /\\ (x = 0)\n")
+            self.assertEqual(edited, cfg.replace(op, "SpockWitnessStart"))
+
+    def test_refuse_ambiguous_or_projected_configs(self):
+        from deadlock_replay import restrict_initial
+
+        for extra in ["INIT Other", "NEXT Next", "SYMMETRY G", "VIEW V", "ALIAS A",
+                      "CONSTRAINT P", "SPECIFICATION Other", "CONSTANT SpockWitnessStart = 0"]:
+            self.assertIsNone(restrict_initial(CONFIG + extra, PATH))
+        self.assertIsNone(restrict_initial("INIT I", PATH))
