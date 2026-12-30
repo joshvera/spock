@@ -3142,6 +3142,7 @@ dependencies = [
  "sha2 0.10.9",
  "spock_cache",
  "spock_check",
+ "spock_diff",
  "spock_engine",
  "spock_gpu",
  "spock_ir",
@@ -3191,6 +3192,22 @@ dependencies = [
  "spock_engine",
  "spock_ir",
  "spock_trace",
+ "spock_types",
+ "tempfile",
+]
+
+[[package]]
+name = "spock_diff"
+version = "0.21.0"
+dependencies = [
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "spock_engine",
+ "spock_ir",
+ "spock_migrate",
+ "spock_report",
+ "spock_syntax",
  "spock_types",
  "tempfile",
 ]
