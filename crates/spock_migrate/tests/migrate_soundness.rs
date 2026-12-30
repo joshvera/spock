@@ -1495,3 +1495,34 @@ Wrong == F[1] = 3
         );
     }
 }
+
+#[test]
+fn configured_map_preserves_literals_only_for_distinct_atoms() {
+    let tla = r"
+---- MODULE Assigned ----
+EXTENDS Integers, TLC
+VARIABLE x
+CONSTANTS CLIENT, F, c1, c2
+Clients == {c1, c2}
+Assignment == c1 :> 1 @@ c2 :> 2
+Init == x \in CLIENT
+Next == UNCHANGED x
+Inv == F[x] = IF x = c1 THEN 1 ELSE 2
+====
+";
+    let cfg = "CONSTANTS c1 = c1 c2 = c2 CLIENT <- Clients F <- Assignment\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for repeat in [false, true] {
+        let src = if repeat { tla.replace("c2 :> 2", "c1 :> 3 @@ c2 :> 2") } else { tla.into() };
+        let result = migrate_str(&src, Some(cfg), &MigrateOptions::default()).unwrap();
+        assert!(result.typecheck_errors.is_empty(), "{}", result.code);
+        assert_eq!(
+            result.code.contains("const F = {c1 -> 1, c2 -> 2};"),
+            !repeat,
+            "{}",
+            result.code
+        );
+        let report = check_migrated("assigned.spock", &result.code);
+        assert_eq!(report.outcome, Outcome::Ok);
+        assert_eq!(report.distinct, 2);
+    }
+}

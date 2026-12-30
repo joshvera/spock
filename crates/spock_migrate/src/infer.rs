@@ -2139,6 +2139,34 @@ pub fn render_cfg_val(val: &CfgVal) -> String {
     }
 }
 
+/// Keep a literal map for disjoint model atoms with integer values.
+/// Aliased, computed or repeated keys need the left-biased lowering.
+fn literal_atom_map(expr: &Expr, env: &TypeEnv) -> Option<String> {
+    let mut todo = vec![expr];
+    let mut keys = HashSet::new();
+    let mut entries = Vec::new();
+    while let Some(part) = todo.pop() {
+        match &part.kind {
+            ExprKind::Infix(InfixOp::FuncOverride, left, right) => {
+                todo.push(right);
+                todo.push(left);
+            }
+            ExprKind::Infix(InfixOp::MapTo, k, v)
+                if let ExprKind::Ident(key) = &k.kind
+                    && let ExprKind::Int(value) = v.kind
+                    && env.atom_members.contains_key(key)
+                    && !env.consts.contains_key(key)
+                    && !env.cfg_overrides.contains_key(key)
+                    && keys.insert(key) =>
+            {
+                entries.push(format!("{key} -> {value}"));
+            }
+            _ => return None,
+        }
+    }
+    Some(format!("{{{}}}", entries.join(", ")))
+}
+
 fn render_simple_tla_const(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &TypeEnv) -> String {
     match &expr.kind {
         ExprKind::Int(n) => n.to_string(),
@@ -2182,6 +2210,9 @@ fn render_simple_tla_const(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &Ty
             render_simple_tla_const(value, defs, env),
         ),
         ExprKind::Infix(InfixOp::FuncOverride, left, right) => {
+            if let Some(literal) = literal_atom_map(expr, env) {
+                return literal;
+            }
             crate::emit::render_function_override(
                 &render_simple_tla_const(left, defs, env),
                 &render_simple_tla_const(right, defs, env),
