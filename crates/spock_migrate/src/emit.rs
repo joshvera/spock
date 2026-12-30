@@ -431,7 +431,13 @@ fn emit_layout(
     // String enums are a storage optimization. A shared operator or record field
     // can mix several such domains and arbitrary strings. Re-infer the whole module
     // with TLA+ strings so types, constants and membership checks agree.
-    if !typecheck_errors.is_empty() && em.unsupported_errors.is_empty() && !env.enums.is_empty() {
+    // A record can also mix a string literal with a model value, even if
+    // no string domain was large enough to become an enum. Retry only once.
+    let mixed_fields = original.is_some() && !env.atom_types.is_empty() && !env.structs.is_empty();
+    if !typecheck_errors.is_empty()
+        && em.unsupported_errors.is_empty()
+        && (!env.enums.is_empty() || mixed_fields)
+    {
         let plain = crate::infer::infer_with_string_enums(module, cfg, false);
         if plain.enums.is_empty() {
             let retry = emit_layout(module, cfg, &plain, opts, None);

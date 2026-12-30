@@ -569,13 +569,24 @@ impl Solver {
     // record. Preserve their disjoint shapes across constructors and
     // EXCEPT updates. Never widen a declared record domain here.
     fn field_join(&mut self, field: &Ty, value: &Ty, env: &mut TypeEnv) -> Option<Ty> {
-        if !self.join_fields || self.pass == 0 {
+        if self.pass == 0 || (!self.join_fields && self.string_enums) {
             return None;
         }
         let Ty::Var(id) = field else { return None };
         let old = self.resolve_head(field);
         let next = self.resolve_head(value);
-        if old == next
+        // On the string-layout retry a record may hold a raw string initially
+        // and a model value later. Their tags are disjoint even if the atom
+        // and string spellings coincide. Keep the configured atom domain exact.
+        if !self.string_enums
+            && matches!((&old, &next), (Ty::Atom(_), Ty::Str) | (Ty::Str, Ty::Atom(_)))
+        {
+            let result = find_or_create_sum_type(&old, &next, "field", env);
+            self.bind(*id, result.clone());
+            return Some(result);
+        }
+        if !self.join_fields
+            || old == next
             || !matches!(old, Ty::Struct(_) | Ty::Sum(_))
             || !matches!(next, Ty::Struct(_) | Ty::Sum(_))
         {
