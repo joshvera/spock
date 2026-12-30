@@ -327,3 +327,181 @@ fn git_mode_detects_modified_staged_untracked_and_committed_specs() {
     assert!(matches!(by_b_path("specs/c.spock").witness, Some(Witness::Trace { ref side, .. }) if side == "b"));
     assert_eq!(worst_exit_code(&reports), 3);
 }
+
+#[test]
+fn choose_failure_after_invariant_violation_degrades_to_unknown_not_error() {
+    // x = 0 -> x = 1 (violates invariant `small: x < 1`) -> expanding x = 1 runs `choose` over
+    // an empty set (`v in {0}` with `v > 10`). Because the runtime error occurs only *after* a
+    // prior invariant violation, `spock diff` must degrade to `unknown` (exit 15), not `error`.
+    let spec = r#"
+struct State {
+    x: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action next(self) -> State {
+        if self.x == 0 {
+            State { x: 1 }
+        } else {
+            let bad = choose v in {0} { v > 10 };
+            State { x: bad }
+        }
+    }
+
+    fn small(self) -> Bool {
+        self.x < 1
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+    invariants = [State::small];
+}
+"#;
+    let reports = diff_spock_strs(spec, spec, &DiffOptions::default());
+    assert_eq!(reports.len(), 1);
+    let r = &reports[0];
+    assert_eq!(r.verdict, Verdict::Unknown, "notes: {:?}", r.notes);
+    assert_eq!(worst_exit_code(&reports), 15);
+    assert!(r.witness.is_none());
+    let beh = r.behaviour.as_ref().expect("partial behaviour preserved");
+    assert!(beh.a.truncated);
+    assert!(beh.b.truncated);
+    assert!(
+        r.notes.iter().any(|n| n.contains("side a") && n.contains("choose") && n.contains("post-violation")),
+        "expected side a post-violation choose note, got {:?}",
+        r.notes
+    );
+    assert!(
+        r.notes.iter().any(|n| n.contains("side b") && n.contains("choose") && n.contains("post-violation")),
+        "expected side b post-violation choose note, got {:?}",
+        r.notes
+    );
+}
+
+#[test]
+fn choose_failure_after_deadlock_degrades_to_unknown_not_error() {
+    // Mirrors apalache `etest8.tla`: initial state x = 0 deadlocks at depth 1 (with deadlock
+    // checking enabled), then exploring sibling initial state x = 1 hits a failing `choose`.
+    let spec = r#"
+struct State {
+    x: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        any {
+            State { x: 0 },
+            State { x: 1 },
+        }
+    }
+
+    action next(self) -> State {
+        require self.x != 0;
+        let bad = choose v in {0} { v > 10 };
+        State { x: bad }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+}
+"#;
+    let reports = diff_spock_strs(spec, spec, &DiffOptions::default());
+    assert_eq!(reports.len(), 1);
+    let r = &reports[0];
+    assert_eq!(r.verdict, Verdict::Unknown, "notes: {:?}", r.notes);
+    assert_eq!(worst_exit_code(&reports), 15);
+    assert!(r.witness.is_none());
+    let beh = r.behaviour.as_ref().expect("partial behaviour preserved");
+    assert!(beh.a.truncated);
+    assert_eq!(beh.a.deadlocks, 1);
+    assert!(
+        r.notes.iter().any(|n| n.contains("deadlock") && n.contains("choose")),
+        "expected post-deadlock choose note, got {:?}",
+        r.notes
+    );
+}
+
+#[test]
+fn choose_failure_before_any_violation_stays_hard_error() {
+    // No invariant violation or deadlock precedes the failing `choose` — genuinely an `error`.
+    let spec = r#"
+struct State {
+    x: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action next(self) -> State {
+        let bad = choose v in {0} { v > 10 };
+        State { x: bad }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+}
+"#;
+    let reports = diff_spock_strs(spec, spec, &DiffOptions::default());
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].verdict, Verdict::Error, "notes: {:?}", reports[0].notes);
+    assert_eq!(worst_exit_code(&reports), 150);
+}
+
+#[test]
+fn choose_failure_in_init_stays_hard_error() {
+    let spec = r#"
+struct State {
+    x: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        let bad = choose v in {0} { v > 10 };
+        State { x: bad }
+    }
+
+    action next(self) -> State {
+        State { x: self.x }
+    }
+}
+
+model m {
+    init = State::init;
+    next = State::next;
+}
+"#;
+    let reports = diff_spock_strs(spec, spec, &DiffOptions::default());
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].verdict, Verdict::Error, "notes: {:?}", reports[0].notes);
+    assert_eq!(worst_exit_code(&reports), 150);
+}
+
+#[test]
+fn truncated_isomorphic_prefixes_note_while_staying_unknown() {
+    let a = fixture("counter_base.spock");
+    let b = fixture("counter_renamed.spock");
+    let opts = DiffOptions { max_states: 3, ..DiffOptions::default() };
+    let reports = diff_pair_paths(&a, None, &b, None, &opts);
+    assert_eq!(reports.len(), 1);
+    let r = &reports[0];
+    assert_eq!(r.verdict, Verdict::Unknown);
+    assert_eq!(worst_exit_code(&reports), 15);
+    assert!(r.witness.is_none());
+    assert!(
+        r.notes.iter().any(|n| n.contains("explored prefixes (3 states each) are isomorphic up to renaming; verdict stays unknown")),
+        "expected isomorphic-prefix note, got {:?}",
+        r.notes
+    );
+}

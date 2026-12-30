@@ -247,10 +247,26 @@ pub fn diff_programs(
     let behaviour =
         BehaviourDiff { a: BehaviourSide::from_graph(&ga), b: BehaviourSide::from_graph(&gb) };
 
-    // Per-property verdict table and shared-property contradiction check.
+    // Per-property verdict table (recorded even when exploration stopped early).
     let props_a = evaluate_properties(prog_a, &ga, options.max_states);
     let props_b = evaluate_properties(prog_b, &gb, options.max_states);
     let (properties, prop_witness) = compare_properties(&props_a, &props_b);
+
+    // If either side stopped due to a post-violation runtime evaluation error, exploration is
+    // incomplete: never claim `identical`, `bisimilar`, `refines_*`, or `differs` from a
+    // stopped graph. Sound verdict is `unknown` (exit 15) with `truncated: true`.
+    if ga.stopped_reason.is_some() || gb.stopped_reason.is_some() {
+        return DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Unknown,
+            structural,
+            behaviour: Some(behaviour),
+            witness: None,
+            properties,
+            notes,
+        };
+    }
 
     if let Some(pw) = prop_witness {
         if let Witness::Property { formula, side } = &pw {
@@ -482,6 +498,25 @@ pub fn diff_programs(
 
     // 6. Sound fallback: never guess!
     if !both_complete {
+        if ga.truncated
+            && gb.truncated
+            && ga.stopped_reason.is_none()
+            && gb.stopped_reason.is_none()
+            && !ga.states.is_empty()
+            && ga.states.len() == gb.states.len()
+            && ga.depth == gb.depth
+        {
+            let exact_labels = projected
+                .as_ref()
+                .filter(|_| common.exact_schema_match)
+                .map(|p| (p.a_labels.as_slice(), p.b_labels.as_slice()));
+            if matches!(check_isomorphism(&ga, &gb, exact_labels), IsoResult::Isomorphic { .. }) {
+                notes.push(format!(
+                    "explored prefixes ({} states each) are isomorphic up to renaming; verdict stays unknown — raise --max-states to prove",
+                    ga.states.len()
+                ));
+            }
+        }
         notes.push(
             "exploration truncated before proving equivalence or finding a verified witness".into(),
         );

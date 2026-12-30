@@ -67,10 +67,16 @@ pub struct ExploredGraph {
     pub deadlocks: u64,
     /// Indices of fully-expanded deadlock states.
     pub deadlock_states: Vec<u32>,
-    /// Whether exploration stopped early due to `max_states` or `max_depth`.
+    /// Whether exploration stopped early due to `max_states`, `max_depth`, or a post-violation
+    /// runtime evaluation error.
     pub truncated: bool,
     /// Human-readable reason for truncation, if any.
     pub truncation_reason: Option<String>,
+    /// Set when transition exploration stopped due to a runtime evaluation error (e.g. an
+    /// empty `choose`) encountered only *after* a prior model violation (deadlock, invariant,
+    /// type, step-property, or assumption failure). Runtime errors during compilation,
+    /// assumptions, initial states, or before any violation still return `Err`.
+    pub stopped_reason: Option<String>,
     /// Names of `ASSUME` predicates that evaluated to `false`.
     pub assumptions_failed: Vec<String>,
     /// First violating state index per failed invariant name.
@@ -137,6 +143,32 @@ fn check_state_props<'s>(
     Ok(())
 }
 
+fn prior_violation_summary(
+    compiled: &Compiled,
+    assumptions_failed: &[String],
+    invariant_violations: &BTreeMap<String, u32>,
+    type_violations: &BTreeMap<String, u32>,
+    step_property_violations: &BTreeMap<String, (u32, u32)>,
+    deadlocks: u64,
+) -> Option<String> {
+    if let Some(name) = assumptions_failed.first() {
+        return Some(format!("assumption `{name}` violated"));
+    }
+    if let Some(name) = invariant_violations.keys().next() {
+        return Some(format!("invariant `{name}` violated"));
+    }
+    if let Some(name) = type_violations.keys().next() {
+        return Some(format!("type/range `{name}` violated"));
+    }
+    if let Some(name) = step_property_violations.keys().next() {
+        return Some(format!("step property `{name}` violated"));
+    }
+    if compiled.deadlock && deadlocks > 0 {
+        return Some("deadlock reached".to_owned());
+    }
+    None
+}
+
 /// Explores `program`'s exact transition system without COI, POR, or automatic symmetry.
 ///
 /// Unlike [`crate::check`], exploration does not halt on invariant, type, step-property, or
@@ -195,6 +227,7 @@ fn explore_here(program: &Program, options: &GraphOptions) -> Result<ExploredGra
     let mut generated: u64 = 0;
     let mut truncated = false;
     let mut truncation_reason: Option<String> = None;
+    let mut stopped_reason: Option<String> = None;
 
     // 1. Initial states (depth 1).
     let mut init_err: Option<String> = None;
@@ -386,10 +419,32 @@ fn explore_here(program: &Program, options: &GraphOptions) -> Result<ExploredGra
                 Ok(true)
             });
 
-            if let Some(e) = step_err {
-                return Err(e);
+            let runtime_err: Option<String> = match (step_err, step_res) {
+                (Some(e), _) => Some(e),
+                (None, Err(e)) => Some(format!("exploring transitions: {}", e.message)),
+                (None, Ok(_)) => None,
+            };
+
+            if let Some(err_msg) = runtime_err {
+                if let Some(prior) = prior_violation_summary(
+                    &compiled,
+                    &assumptions_failed,
+                    &invariant_violations,
+                    &type_violations,
+                    &step_property_violations,
+                    deadlocks,
+                ) {
+                    let reason = format!(
+                        "stopped during post-violation exploration (after {prior}): {err_msg}"
+                    );
+                    truncated = true;
+                    level_truncated = true;
+                    truncation_reason = Some(reason.clone());
+                    stopped_reason = Some(reason);
+                    break;
+                }
+                return Err(err_msg);
             }
-            step_res.map_err(|e| format!("exploring transitions: {}", e.message))?;
 
             out.sort_unstable();
             out.dedup();
@@ -403,9 +458,30 @@ fn explore_here(program: &Program, options: &GraphOptions) -> Result<ExploredGra
             // Deadlock check: 0 raw successors from `next`, unless valid `terminal` holds.
             if raw_succs == 0 {
                 let is_terminal = match &compiled.terminal {
-                    Some(term) => checks
-                        .holds(&mut heap, &term.entry, &cur, None)
-                        .map_err(|e| format!("evaluating terminal {}: {}", term.name, e.message))?,
+                    Some(term) => match checks.holds(&mut heap, &term.entry, &cur, None) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let err_msg = format!("evaluating terminal {}: {}", term.name, e.message);
+                            if let Some(prior) = prior_violation_summary(
+                                &compiled,
+                                &assumptions_failed,
+                                &invariant_violations,
+                                &type_violations,
+                                &step_property_violations,
+                                deadlocks,
+                            ) {
+                                let reason = format!(
+                                    "stopped during post-violation exploration (after {prior}): {err_msg}"
+                                );
+                                truncated = true;
+                                level_truncated = true;
+                                truncation_reason = Some(reason.clone());
+                                stopped_reason = Some(reason);
+                                break;
+                            }
+                            return Err(err_msg);
+                        }
+                    },
                     None => false,
                 };
                 if !is_terminal {
@@ -445,6 +521,7 @@ fn explore_here(program: &Program, options: &GraphOptions) -> Result<ExploredGra
         deadlock_states,
         truncated,
         truncation_reason,
+        stopped_reason,
         assumptions_failed,
         invariant_violations,
         type_violations,
