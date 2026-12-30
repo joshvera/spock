@@ -1238,7 +1238,18 @@ pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConf
                 crate::action::primed_refs(body, &mut refs);
             }
             let primes_formal = d.params.iter().any(|p| refs.contains(&p.name));
-            (d.name.clone(), (d.clone(), primes_formal))
+            // A value constructor can inspect a field of the successor
+            // supplied by another conjunct. Expose that dependency before
+            // the assignment scheduler decides which fields need bindings.
+            let reads_successor = matches!(
+                d.body.kind,
+                ExprKind::FuncLit { .. }
+                    | ExprKind::RecordLit(_)
+                    | ExprKind::TupleLit(_)
+                    | ExprKind::SetMap { .. }
+                    | ExprKind::SetFilter { .. }
+            ) && module.variables.iter().any(|name| refs.contains(name));
+            (d.name.clone(), (d.clone(), primes_formal || reads_successor))
         })
         .collect();
     // An action passed as an operator argument must bind the same

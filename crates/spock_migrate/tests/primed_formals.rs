@@ -132,3 +132,32 @@ Allowed == Checks(a') /\ (a = 2 => Checks(b'))
         }
     }
 }
+
+#[test]
+fn nested_function_constructor_reads_the_shared_successor() {
+    let src = r"---- MODULE Handoff ----
+EXTENDS Naturals
+CONSTANT Threads
+VARIABLES granted, phase, count
+Marked(ph) == [c \in Threads |-> IF c \in granted' THEN 1 ELSE ph[c]]
+Mark(c) == phase' = Marked([phase EXCEPT ![c] = 2]) /\ UNCHANGED count
+Grant(c) == granted' = {c}
+Init == granted = {} /\ phase = [c \in Threads |-> 0] /\ count = 0
+Next == \E c \in Threads : Grant(c) /\ Mark(c)
+Good == \A c \in Threads : phase[c] \in {0,1} /\ (c \in granted => phase[c] = 1)
+====";
+    for optimize in [true, false] {
+        let out = migrate_str(
+            src,
+            Some("CONSTANTS Threads = {t1,t2}\nINIT Init\nNEXT Next\nINVARIANT Good\n"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        let program = spock_types::load("handoff.spock", &out.code, None).unwrap();
+        let report = check(&program, &Options { workers: 1, ..Options::exact() });
+        assert_eq!(report.outcome, Outcome::Ok, "{}", out.code);
+        assert!(report.unchecked.is_empty());
+        assert_eq!((report.distinct, report.generated), (5, 11), "{}", out.code);
+    }
+}
