@@ -722,7 +722,21 @@ class Schema:
             self.active.remove(name)
             return result
         if re.fullmatch(r"FieldVal[0-9]*", name):
-            result = self.field_records(name, definitions[0])
+            # A bare TLA+ value and a quoted string may have identical
+            # spelling. Validate the exact arm names and the configured
+            # finite domain before interpreting any payload.
+            scalar = re.fullmatch(
+                r"    \| VStr \{ val: String \}\n"
+                rf"    \| V({IDENT}) \{{ val: \1 \}}\n", definitions[0],
+            )
+            if scalar:
+                domain = scalar[1]
+                atoms = self.atoms(domain)
+                if domain in ("Str", "String") or not isinstance(atoms, frozenset):
+                    raise Unsupported
+                result = ("mixed", {"VStr": ("String",), "V" + domain: ("atom", atoms)})
+            else:
+                result = self.field_records(name, definitions[0])
             self.active.remove(name)
             return result
         if re.fullmatch(r"UnionVal[0-9]*", name) and "| VAtom " in definitions[0]:
@@ -967,7 +981,7 @@ class PrintedValue(Reader):
             self.skip()
             token = self.text[self.at:self.at + 1]
             expected = {'"': "String", "[": "record"}.get(token, "Int")
-            if "VAtom" in ty[1] and re.fullmatch(r"[A-Za-z_]", token):
+            if re.fullmatch(r"[A-Za-z_]", token):
                 expected = "atom"
             for variant in ty[1].values():
                 if variant[0] == expected:

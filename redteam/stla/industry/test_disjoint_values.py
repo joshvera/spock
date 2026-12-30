@@ -101,3 +101,28 @@ class DisjointValues(unittest.TestCase):
         self.assertIn("pid |-> 7", expr)
         rec["pid"] = {"VAtom": {"val": "s2"}}
         self.assertIsNone(_project("pending", [["s1", rec]], ty, labels, model))
+
+    def test_string_and_atom_field_tags_are_not_interchangeable(self):
+        code = """type Rids;
+
+type FieldVal =
+    | VStr { val: String }
+    | VRids { val: Rids }
+
+struct State { holder: FieldVal, }
+model probe {
+    type Rids = {r1, r2};
+}
+"""
+        cfg = "CONSTANTS Rids = {r1, r2}"
+        ty = schema(code=code, config=cfg).fields("State")["holder"]
+        for token, wrapper in [('"r1"', "VStr"), ("r1", "VRids")]:
+            for tag in ("VStr", "VRids"):
+                value = {tag: {"val": "r1"}}
+                self.assertEqual(same_value(token, value, ty, {}, _field_name), tag == wrapper)
+        outsider = {"VRids": {"val": "r3"}}
+        self.assertFalse(same_value("r3", outsider, ty, {}, _field_name))
+        for bad in [code.replace("VRids", "VWrong"), code.replace("{r1, r2}", "{r1}"),
+                    code.replace("val: Rids", "val: String")]:
+            with self.assertRaises(Unsupported):
+                schema(code=bad, config=cfg).fields("State")
