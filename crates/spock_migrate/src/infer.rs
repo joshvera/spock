@@ -4466,7 +4466,7 @@ fn infer_expr(
                         solver.unify(&arg_tys[1], &Ty::Int);
                         return Ty::Int;
                     }
-                    "IsStrictPrefix" | "IsPrefix" if builtin && arg_tys.len() == 2 => {
+                    "IsStrictPrefix" | "IsPrefix" | "IsSuffix" if builtin && arg_tys.len() == 2 => {
                         let e = solver.fresh();
                         let s0 = solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
                         solver.unify(&arg_tys[1], &s0);
@@ -4571,15 +4571,27 @@ fn infer_expr(
                         solver.unify(&arg_tys[1], &b0);
                         return Ty::Bool;
                     }
-                    "Head" if builtin && arg_tys.len() == 1 => {
+                    "Head" | "Last" if builtin && arg_tys.len() == 1 => {
                         let e = solver.fresh();
                         solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e.clone())));
                         return solver.resolve(&e);
                     }
-                    "Tail" if builtin && arg_tys.len() == 1 => {
+                    "Tail" | "Front" | "Reverse" if builtin && arg_tys.len() == 1 => {
                         let e = solver.fresh();
                         let s = Ty::Seq(Box::new(e));
                         return solver.unify(&arg_tys[0], &s);
+                    }
+                    "Snoc" | "Cons" if builtin && arg_tys.len() == 2 => {
+                        let s = Ty::Seq(Box::new(arg_tys[0].clone()));
+                        return solver.unify(&arg_tys[1], &s);
+                    }
+                    "Contains" if builtin && arg_tys.len() == 2 => {
+                        solver.unify(&arg_tys[0], &Ty::Seq(Box::new(arg_tys[1].clone())));
+                        return Ty::Bool;
+                    }
+                    "InsertAt" if builtin && arg_tys.len() == 3 => {
+                        solver.unify(&arg_tys[1], &Ty::Int);
+                        return solver.unify(&arg_tys[0], &Ty::Seq(Box::new(arg_tys[2].clone())));
                     }
                     "Append" if builtin && arg_tys.len() == 2 => {
                         let s = Ty::Seq(Box::new(arg_tys[1].clone()));
@@ -4591,7 +4603,8 @@ fn infer_expr(
                         solver.unify(&arg_tys[2], &Ty::Int);
                         return solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
                     }
-                    "SelectSeq" if builtin && arg_tys.len() == 2 => {
+                    "SelectSeq" | "SelectInSeq" if builtin && arg_tys.len() == 2 => {
+                        let return_index = fname == "SelectInSeq";
                         let e = solver.fresh();
                         let seq_ty = solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e.clone())));
                         let elem = match solver.resolve(&seq_ty) {
@@ -4616,6 +4629,9 @@ fn infer_expr(
                                 solver.unify(pt, &elem);
                             }
                             solver.unify(ret, &Ty::Bool);
+                        }
+                        if return_index {
+                            return Ty::Int;
                         }
                         return seq_ty;
                     }

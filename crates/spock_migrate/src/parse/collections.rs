@@ -13,9 +13,20 @@ pub(crate) fn collection_owner(name: &str) -> Option<&'static str> {
         "SetToBag" | "BagToSet" | "BagIn" | "CopiesIn" => "Bags",
         "BagAdd" | "BagRemove" => "BagsExt",
         "Cardinality" => "FiniteSets",
-        "ToSet" | "IsPrefix" | "IsStrictPrefix" | "BoundedSeq" | "LongestCommonPrefix" => {
-            "SequencesExt"
-        }
+        "Last"
+        | "Front"
+        | "Cons"
+        | "Snoc"
+        | "InsertAt"
+        | "Reverse"
+        | "Contains"
+        | "SelectInSeq"
+        | "IsSuffix"
+        | "ToSet"
+        | "IsPrefix"
+        | "IsStrictPrefix"
+        | "BoundedSeq"
+        | "LongestCommonPrefix" => "SequencesExt",
         "Range" => "Functions",
         "Transpose" | "IsTreeWithRoot" => "Graphs",
         _ => return None,

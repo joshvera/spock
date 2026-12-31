@@ -4799,6 +4799,16 @@ impl<'a> Emitter<'a> {
         Some(Ty::Seq(Box::new(elem)))
     }
 
+    fn sequence_element(&self, operand: &Expr, scope: &Scope) -> Option<Ty> {
+        match self.sequence_type(operand, scope).or_else(|| self.guess_expr_ty(operand, scope)) {
+            Some(Ty::Seq(elem)) => Some(*elem),
+            Some(Ty::Tuple(ts)) if !ts.is_empty() && ts.iter().all(|t| t == &ts[0]) => {
+                Some(ts[0].clone())
+            }
+            _ => None,
+        }
+    }
+
     fn emit_sequence_operand(&mut self, operand: &Expr, scope: &Scope) -> String {
         let hint = if matches!(operand.kind, ExprKind::TupleLit(_)) {
             Some(Ty::Seq(Box::new(Ty::Unknown("seq_elem".into()))))
@@ -12426,17 +12436,78 @@ impl<'a> Emitter<'a> {
                     let b = self.emit_expr(&args[1], scope, Some(&Ty::Int));
                     return format!("_bitxor({a}, {b})");
                 }
-                "SelectSeq" if builtin && args.len() == 2 => {
-                    let elem_ty = match self
-                        .sequence_type(&args[0], scope)
-                        .or_else(|| self.guess_expr_ty(&args[0], scope))
-                    {
-                        Some(Ty::Seq(et)) => *et,
-                        Some(Ty::Tuple(ts)) if !ts.is_empty() && ts.iter().all(|t| t == &ts[0]) => {
-                            ts[0].clone()
+                "Front" | "Last" | "Reverse" if builtin && args.len() == 1 => {
+                    let s = fresh_local_name("_seq", scope);
+                    if matches!(&args[0].kind, ExprKind::TupleLit(t) if t.is_empty()) {
+                        // Empty sequences have no intrinsic element type. A
+                        // last-element read must still fail when demanded.
+                        let elem = match expected {
+                            Some(Ty::Seq(t)) if fname != "Last" => t.render(),
+                            Some(t) if fname == "Last" => t.render(),
+                            _ => "Int".into(),
+                        };
+                        let index = if fname == "Last" { "[0]" } else { "" };
+                        return format!("{{ let {s}: Seq<{elem}> = []; {s}{index} }}");
+                    }
+                    let seq = self.emit_sequence_operand(&args[0], scope);
+                    let value = match fname.as_str() {
+                        "Front" => format!(
+                            "if {s}.is_empty() {{ {s} }} else {{ {s}.slice(0, {s}.len() - 1) }}"
+                        ),
+                        "Last" => format!("{s}[{s}.len() - 1]"),
+                        _ => {
+                            let elem = self.sequence_element(&args[0], scope).unwrap_or(Ty::Int);
+                            let idx = self.seq_from_helpers.len();
+                            let name = self
+                                .seq_from_helpers
+                                .entry(elem.render())
+                                .or_insert_with(|| format!("_seq_from_{idx}"));
+                            format!("{name}({s}.len(), fn(i: Int) {{ {s}[{s}.len() - i] }})")
                         }
-                        _ => Ty::Int,
                     };
+                    return format!("{{ let {s} = {seq}; {value} }}");
+                }
+                "Cons" | "Snoc" if builtin && args.len() == 2 => {
+                    let seq = self.emit_sequence_operand(&args[1], scope);
+                    let elem = self.sequence_element(&args[1], scope);
+                    let x = self.emit_expr(&args[0], scope, elem.as_ref());
+                    if matches!(&args[1].kind, ExprKind::TupleLit(t) if t.is_empty()) {
+                        return format!("[{x}]");
+                    }
+                    return if fname == "Cons" {
+                        format!("([{x}] ++ ({seq}))")
+                    } else {
+                        format!("(({seq}) ++ [{x}])")
+                    };
+                }
+                "InsertAt" if builtin && args.len() == 3 => {
+                    let s = fresh_local_name("_seq", scope);
+                    let idx = fresh_local_name("_offset", scope);
+                    let seq = self.emit_sequence_operand(&args[0], scope);
+                    let i = self.emit_seq_index(&args[1], scope);
+                    let elem = self.sequence_element(&args[0], scope);
+                    let x = self.emit_expr(&args[2], scope, elem.as_ref());
+                    return format!(
+                        "{{ let {s} = {seq}; let {idx} = {i}; {s}.slice(0, {idx}).push({x}) ++ {s}.slice({idx}, {s}.len()) }}"
+                    );
+                }
+                "Contains" if builtin && args.len() == 2 => {
+                    let seq = self.emit_sequence_operand(&args[0], scope);
+                    let elem = self.sequence_element(&args[0], scope);
+                    let x = self.emit_expr(&args[1], scope, elem.as_ref());
+                    return format!("({x} in ({seq}).elements())");
+                }
+                "IsSuffix" if builtin && args.len() == 2 => {
+                    let a = self.emit_sequence_operand(&args[0], scope);
+                    let b = self.emit_sequence_operand(&args[1], scope);
+                    let x = fresh_local_name("_suffix", scope);
+                    let y = fresh_local_name("_seq", scope);
+                    return format!(
+                        "{{let {x} = {a}; let {y} = {b}; {x}.len() <= {y}.len() && {y}.slice({y}.len() - {x}.len(), {y}.len()) == {x} }}"
+                    );
+                }
+                "SelectSeq" | "SelectInSeq" if builtin && args.len() == 2 => {
+                    let elem_ty = self.sequence_element(&args[0], scope).unwrap_or(Ty::Int);
                     let seq = Ty::Seq(Box::new(elem_ty.clone()));
                     let s = self.emit_expr(&args[0], scope, Some(&seq));
                     let elem_r = elem_ty.render();
@@ -12460,6 +12531,22 @@ impl<'a> Emitter<'a> {
                         }
                         _ => self.emit_expr(&args[1], scope, None),
                     };
+                    if fname == "SelectInSeq" {
+                        // SequencesExt collects every matching one-based index
+                        // before returning the minimum, or zero for no match.
+                        let mut helper =
+                            format!("_first_matching_index_{}", self.extra_helpers.len());
+                        while self.op_names.values().any(|name| name == &helper) {
+                            helper.push('_');
+                        }
+                        let code = format!(
+                            "fn {helper}(xs: Seq<{elem_r}>, pred: fn({elem_r}) -> Bool) -> Int {{\n\
+                            let matches = {{i for i in 1..=xs.len() if pred(xs[i - 1])}};\n\
+                            if matches.is_empty() {{0}} else {{choose i in matches {{all j in matches {{i <= j}} }} }}\n}}"
+                        );
+                        self.extra_helpers.push((helper.clone(), code));
+                        return format!("{helper}({s}, {pred})");
+                    }
                     let idx = self.select_seq_helpers.len();
                     let helper = self
                         .select_seq_helpers
@@ -14198,7 +14285,16 @@ impl<'a> Emitter<'a> {
                                 .guess_expr_ty(&args[0], scope)
                                 .or_else(|| self.guess_expr_ty(&args[1], scope));
                         }
-                        "Head" if builtin && args.len() == 1 => {
+                        "IsSuffix" | "Contains" if builtin && args.len() == 2 => {
+                            return Some(Ty::Bool);
+                        }
+                        "SelectInSeq" if builtin && args.len() == 2 => return Some(Ty::Int),
+                        "Cons" | "Snoc" if builtin && args.len() == 2 => {
+                            return self
+                                .guess_expr_ty(&args[0], scope)
+                                .map(|t| Ty::Seq(Box::new(t)));
+                        }
+                        "Head" | "Last" if builtin && args.len() == 1 => {
                             // Match emit_sequence_operand: a function over 1..n
                             // is a sequence here. Its element may already be optional.
                             match self
@@ -14212,7 +14308,8 @@ impl<'a> Emitter<'a> {
                                 _ => {}
                             }
                         }
-                        "Tail" | "Append" | "SelectSeq" | "SubSeq"
+                        "Tail" | "Append" | "SelectSeq" | "SubSeq" | "Front" | "Reverse"
+                        | "InsertAt"
                             if builtin
                                 && !args.is_empty()
                                 && one_based_function(&args[0]).is_some() =>
@@ -14231,7 +14328,8 @@ impl<'a> Emitter<'a> {
                                     .map(|t| Ty::Seq(Box::new(t))),
                             };
                         }
-                        "Tail" | "Append" | "SelectSeq" | "SubSeq"
+                        "Tail" | "Append" | "SelectSeq" | "SubSeq" | "Front" | "Reverse"
+                        | "InsertAt"
                             if builtin && !args.is_empty() =>
                         {
                             return match self.guess_expr_ty(&args[0], scope) {
@@ -15948,7 +16046,7 @@ fn needs_sequence(e: &Expr, name: &str, env: &TypeEnv) -> bool {
         |x: &Expr| local(x) || matches!(&x.kind, ExprKind::Except { base, .. } if local(base));
     let mut found = match &e.kind {
         ExprKind::Infix(InfixOp::Concat, a, b) => local(a) || local(b),
-        ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "SelectSeq" | "Tail" | "Head" | "Append" | "SubSeq" | "Len")) => {
+        ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "SelectSeq" | "Tail" | "Head" | "Append" | "SubSeq" | "Len" | "Last" | "Front" | "Reverse" | "InsertAt" | "Contains" | "SelectInSeq")) => {
             args.first().is_some_and(local)
         }
         ExprKind::Infix(InfixOp::Eq | InfixOp::Neq, a, b) => {
