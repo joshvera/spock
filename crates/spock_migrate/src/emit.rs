@@ -4589,10 +4589,15 @@ impl<'a> Emitter<'a> {
 
         if post_state_guards.is_empty() {
             body_lines.push(format!("State {{ {} }}", fields.join(", ")));
-        } else if let Some(guard_scope) = self.opts.optimize.then(|| {
-            let guard_exprs: Vec<&Expr> = post_state_guards.iter().map(|(g, _)| *g).collect();
-            self.try_prepare_init_state_helpers(&guard_exprs, &scope, false)
-        }).flatten() {
+        } else if let Some(guard_scope) = self
+            .opts
+            .optimize
+            .then(|| {
+                let guard_exprs: Vec<&Expr> = post_state_guards.iter().map(|(g, _)| *g).collect();
+                self.try_prepare_init_state_helpers(&guard_exprs, &scope, false)
+            })
+            .flatten()
+        {
             for (g, _) in post_state_guards {
                 body_lines.push(self.emit_init_guard(g, &guard_scope, false));
             }
