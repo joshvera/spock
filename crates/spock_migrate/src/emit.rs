@@ -332,7 +332,24 @@ fn emit_layout(
     let var_set: HashSet<&str> = module.variables.iter().map(String::as_str).collect();
     let spec = unpack_spec(module, cfg);
     let inline_subactions = detect_inline_subactions(module, env, &spec);
-    let split_vars = analyze_tag_set_splitting(module, env, opts.optimize);
+    let mut split_vars = analyze_tag_set_splitting(module, env, opts.optimize);
+    // Split buckets start empty. Only use this layout when the configured
+    // initial predicate actually fixes that set to the empty set.
+    if !split_vars.is_empty() {
+        let clauses = spec
+            .init_op
+            .as_deref()
+            .and_then(|n| defs.get(n))
+            .map(|init| split_conjuncts(&init.body))
+            .unwrap_or_default();
+        split_vars.retain(|var, _| {
+            clauses.iter().any(|clause| {
+                matches!(&clause.kind, ExprKind::Infix(InfixOp::Eq, l, r)
+                if matches!(&l.kind, ExprKind::Ident(n) if n == var)
+                && matches!(&r.kind, ExprKind::SetLit(xs) if xs.is_empty()))
+            })
+        });
+    }
 
     let mut op_names = HashMap::new();
     let mut used_names: HashSet<String> = HashSet::new();
@@ -8549,6 +8566,33 @@ impl<'a> Emitter<'a> {
                             .collect();
                         return format!("(match {b} {{ {} }})", arms.join(", "));
                     }
+                    if let Some(ty) = te.shared_optional_field(field) {
+                        let arms = te
+                            .variants
+                            .iter()
+                            .map(|v| {
+                                let ctor = self.env.format_ctor(&te.name, &v.ctor_name);
+                                if let Some((_, slot)) =
+                                    v.fields.iter().find(|(name, _)| name == field)
+                                {
+                                    let value = if slot == ty {
+                                        sp_f.clone()
+                                    } else {
+                                        format!("Some({sp_f})")
+                                    };
+                                    format!("{ctor} {{ {sp_f}, .. }} => {value}")
+                                } else {
+                                    let pattern = if v.fields.is_empty() {
+                                        ctor
+                                    } else {
+                                        format!("{ctor} {{ .. }}")
+                                    };
+                                    format!("{pattern} => ({})", missing_field_value(ty))
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        return format!("(match {b} {{ {} }})", arms.join(", "));
+                    }
                     let all_have =
                         te.variants.iter().all(|v| v.fields.iter().any(|(k, _)| k == field));
                     if all_have {
@@ -14437,6 +14481,9 @@ impl<'a> Emitter<'a> {
                         if let Some(te) = self.env.tagged_enums.get(&tn) {
                             if field == &te.tag_field {
                                 return Some(Ty::Str);
+                            }
+                            if let Some(ty) = te.shared_optional_field(field) {
+                                return Some(ty.clone());
                             }
                             for v in &te.variants {
                                 if let Some((_, ft)) = v.fields.iter().find(|(k, _)| k == field) {

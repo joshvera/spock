@@ -143,6 +143,26 @@ pub struct TaggedEnumDef {
     pub variants: Vec<TaggedVariant>,
 }
 
+impl TaggedEnumDef {
+    /// A shared field may be mandatory on one message and carry a
+    /// sentinel on another. Absent fields are still projection errors.
+    pub(crate) fn shared_optional_field(&self, field: &str) -> Option<&Ty> {
+        let mut plain = None;
+        let mut optional = None;
+        for variant in &self.variants {
+            let Some((_, ty)) = variant.fields.iter().find(|(k, _)| k == field) else {
+                continue;
+            };
+            let slot = if matches!(ty, Ty::Option(_)) { &mut optional } else { &mut plain };
+            if slot.replace(ty).is_some_and(|other| other != ty) {
+                return None;
+            }
+        }
+        let Ty::Option(inner) = optional? else { return None };
+        (plain? == inner.as_ref()).then_some(optional?)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SumDef {
     pub name: String,
@@ -5291,6 +5311,9 @@ fn infer_expr(
                     if let Some(te) = env.tagged_enums.get(&tname) {
                         if field == &te.tag_field {
                             return Ty::Str;
+                        }
+                        if let Some(ty) = te.shared_optional_field(field) {
+                            return ty.clone();
                         }
                         for v in &te.variants {
                             if let Some((_, fty)) = v.fields.iter().find(|(k, _)| k == field) {
