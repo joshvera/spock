@@ -68,6 +68,7 @@ struct Emitter<'a> {
     spec: SpecStructure,
     inline_subactions: HashSet<String>,
     split_vars: HashMap<String, SplitTagVar>,
+    needs_unsplit_layout: bool,
     /// TLA+ op name -> Spock method/fn name.
     op_names: HashMap<String, String>,
     /// Specialized predicate bodies reached in positive action positions.
@@ -451,6 +452,7 @@ fn emit_layout(
         spec,
         inline_subactions,
         split_vars,
+        needs_unsplit_layout: false,
         op_names,
         guard_methods: BTreeMap::new(),
         const_hoisted_ops: HashMap::new(),
@@ -473,6 +475,13 @@ fn emit_layout(
     };
 
     let raw = em.render_file();
+    // A split bucket layout only implements typed singleton insertions.
+    // A whole-set replacement, removal or other unsupported update must
+    // still take effect. Re-emit once with the ordinary message set.
+    if em.needs_unsplit_layout {
+        let plain = EmitOptions { optimize: false, ..opts.clone() };
+        return emit_layout(module, cfg, env, &plain, original);
+    }
 
     // Format with `spock_syntax::format`!
     let (code, formatted) = match spock_syntax::format(&raw) {
@@ -6657,8 +6666,9 @@ impl<'a> Emitter<'a> {
                     continue;
                 }
                 if self.split_vars.contains_key(&v) {
-                    // The original field was replaced by per-tag sets. An
-                    // unrecognized update must not write `msgs:` back.
+                    if !matches!(&rhs.kind, ExprKind::Ident(name) if name == &v) {
+                        self.needs_unsplit_layout = true;
+                    }
                     continue;
                 }
                 let expected = self.env.vars.get(&v);
@@ -6765,6 +6775,11 @@ impl<'a> Emitter<'a> {
             return None;
         };
         let bucket = sv.tags.get(tag)?;
+        if fields.len() != bucket.fields.len() + 1
+            || !bucket.fields.iter().all(|(name, _)| fields.iter().any(|(key, _)| key == name))
+        {
+            return None;
+        }
         if let Some(sname) = &bucket.struct_name {
             let mut fstrs = Vec::new();
             for (bf, bty) in &bucket.fields {
