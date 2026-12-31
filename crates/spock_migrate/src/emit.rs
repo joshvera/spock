@@ -7150,7 +7150,29 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_expr(&mut self, expr: &Expr, scope: &Scope, expected: Option<&Ty>) -> String {
-        let raw = self.emit_expr_inner(expr, scope, expected);
+        // A finite recursive step can nest a quantifier and several arithmetic
+        // nodes per iteration. Keep the large general-purpose match frames
+        // off that recursive path, especially in unoptimized builds.
+        let raw = match &expr.kind {
+            ExprKind::Quant { kind, bounds, body } => self.emit_quant(*kind, bounds, body, scope),
+            ExprKind::Infix(op, lhs, rhs) => match op {
+                InfixOp::Add | InfixOp::Sub | InfixOp::Mul | InfixOp::Div | InfixOp::Mod => {
+                    self.emit_plain_infix(op, lhs, rhs, scope, expected)
+                }
+                _ => self.emit_infix(op, lhs, rhs, scope, expected),
+            },
+            _ => self.emit_expr_inner(expr, scope, expected),
+        };
+        self.coerce_expr(expr, scope, expected, raw)
+    }
+
+    fn coerce_expr(
+        &mut self,
+        expr: &Expr,
+        scope: &Scope,
+        expected: Option<&Ty>,
+        raw: String,
+    ) -> String {
         // 1. Disjoint Sum wrapping/unwrapping (`expected = Ty::Sum(sn)` vs concrete variant type `T`,
         //    Sum-subset coercion `DictVal -> RetVal`, or `expected = T` vs `Ty::Sum(sn)`).
         // Branches already receive the expected sum type. Wrapping the
@@ -7920,9 +7942,7 @@ impl<'a> Emitter<'a> {
                     .collect();
                 parts.join(" || ")
             }
-            ExprKind::Infix(op, lhs, rhs) => self.emit_infix(op, lhs, rhs, scope, expected),
             ExprKind::Apply { callee, args } => self.emit_apply(callee, args, scope, expected),
-            ExprKind::Quant { kind, bounds, body } => self.emit_quant(*kind, bounds, body, scope),
             ExprKind::TemporalQuant { .. } => self.emit_temporal_expr_in(expr, scope),
             ExprKind::Choose { pat, domain, body } => {
                 let mut inner = scope.clone();
@@ -11864,6 +11884,17 @@ impl<'a> Emitter<'a> {
             return render_function_override(&l, &r, &args, &key);
         }
 
+        self.emit_plain_infix(op, lhs, rhs, scope, expected)
+    }
+
+    fn emit_plain_infix(
+        &mut self,
+        op: &InfixOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        scope: &Scope,
+        expected: Option<&Ty>,
+    ) -> String {
         let (l_exp, r_exp) = match op {
             InfixOp::And | InfixOp::Or | InfixOp::Implies | InfixOp::Iff => {
                 (Some(Ty::Bool), Some(Ty::Bool))

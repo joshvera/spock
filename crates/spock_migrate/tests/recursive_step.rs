@@ -15,7 +15,14 @@ Build(n, v) == IF n = 0 THEN x' = v
 Allowed == \E n \in 0..Width-1: Build(n, 0)
 Prop == [][Allowed]_x
 ===="#;
-    for (width, target, valid) in [(3, 2, true), (2, 2, false), (8, 65, true), (1, 1, false)] {
+    for (width, target, valid) in [
+        (3, 2, true),
+        (2, 2, false),
+        (8, 65, true),
+        (10, 300, true),
+        (10, 512, false),
+        (1, 1, false),
+    ] {
         for optimize in [false, true] {
             let cfg = format!(
                 "INIT Init NEXT Next PROPERTY Prop CONSTANTS Width = {width} Target = {target}"
