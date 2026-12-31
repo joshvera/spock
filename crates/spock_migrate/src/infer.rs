@@ -1212,9 +1212,7 @@ fn infer_layout(
     for def in &module.defs {
         if def.params.is_empty()
             && matches!(&def.body.kind, ExprKind::TupleLit(xs) if xs.is_empty())
-            && (def.name.starts_with("NotA")
-                || def.name.starts_with("NoEdge")
-                || def.name == "Genesis")
+            && (def.name.starts_with("NotA") || def.name.starts_with("NoEdge"))
         {
             env.sentinels
                 .entry(def.name.clone())
@@ -4317,7 +4315,7 @@ fn infer_expr(
                             solver.unify(&lr, inner);
                         }
                         // `v = <<>>` or `S = {<<>>}` where `v: Option<Tuple>` (or an unbound `Var`
-                        // in a spec with an empty-tuple sentinel like `Genesis == <<>>`) compares
+                        // in a spec with an empty-tuple sentinel like `NoEdge == <<>>`) compares
                         // against `<<>>`: don't eagerly unify with `Seq<Var>`!
                         (Ty::Option(_), _)
                             if matches!(&rhs.kind, ExprKind::TupleLit(xs) if xs.is_empty()) => {}

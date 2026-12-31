@@ -282,3 +282,23 @@ Bad == Examples.long.entries[1][i] = "a"
     run(source, "Good", |o| matches!(o, Outcome::Ok));
     run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated{trace,..} if trace.len()==2));
 }
+
+#[test]
+fn a_named_empty_path_can_be_extended_and_sliced() {
+    let source = r"---- MODULE Paths ----
+EXTENDS Naturals, Sequences
+Genesis == <<>>
+VARIABLE path
+Height(p) == IF p = Genesis THEN 0 ELSE p[Len(p)]
+Init == path = Genesis
+Next == path' = IF Len(path) = 0 THEN Append(path, 1) ELSE Genesis
+Good == Height(path) = Len(path) /\ SubSeq(path, 1, 0) = Genesis
+Empty == path = Genesis
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Empty",
+        |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
+    );
+}
