@@ -2803,7 +2803,11 @@ impl<'a> Emitter<'a> {
 
         // 10. Fallback: standard set membership `lhs in rhs`.
         let r = if let Some(lt) = lhs_ty
-            && matches!(rhs.kind, ExprKind::SetLit(_) | ExprKind::If { .. } | ExprKind::Case { .. })
+            && (matches!(
+                rhs.kind,
+                ExprKind::SetLit(_) | ExprKind::If { .. } | ExprKind::Case { .. }
+            ) || (matches!(lt, Ty::Sum(_))
+                && matches!(rhs.kind, ExprKind::Infix(InfixOp::Cup, _, _))))
         {
             self.emit_expr(rhs, scope, Some(&Ty::Set(Box::new(lt.clone()))))
         } else {
