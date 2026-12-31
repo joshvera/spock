@@ -53,6 +53,10 @@ Spock migrates the original inputs and checks the result with one worker, no cac
 
 Use `--workers 8` to give both tools eight workers. With `--repeats 3`, each eligible pair has one untimed warm-up and three timed samples. The runner alternates which tool starts first. Wall times include launch, isolation and shutdown. Compare sTLA+ to both checking an already imported model and the sum of Spock migration and checking. Summaries use the median and range, with no timing credit for differing graphs, warnings, negative cases, resource limits or an unstable result. A run with no repetitions is for correctness only.
 
+### PlusCal renaming advisories
+
+When sTLA+ reports only that it renamed symbols while parsing a PlusCal algorithm, `--check-advisories` runs both tools again on a scratch copy. The control replaces the two dashes inside the opening `(*--algorithm` comment with spaces. It keeps the generated TLA+ translation, configuration and line positions unchanged. Spock must emit the same code and migration messages. Both searches must succeed without warnings and reproduce the original nonempty state counts and depth. The `controlled-pluscal` verdict records this evidence separately and excludes it from timings. Violations, unchecked properties and multiple warnings remain under review.
+
 ### Constant invariant advisories
 
 sTLA+ warns when a configured invariant contains no state variables and evaluates to true. The default comparison keeps that case under review. Pass `--check-advisories` to run two further checks on temporary copies. The original warning must be the only one, the model must complete a nonempty search with identical counts and depth, and the importer must have no diagnostics.

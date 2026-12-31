@@ -16,7 +16,8 @@ REPLAYED = {
     "replayed-witness": 12, "replayed-deadlock": 11,
     "replayed-early-witness": 11, "replayed-early-invariant": 12,
 }
-CONFIRMED = ("clean-match", "witness-match", "early-witness", "controlled-invariant", "unreduced-deadlock", *REPLAYED)
+CONFIRMED = ("clean-match", "witness-match", "early-witness", "controlled-invariant",
+             "controlled-pluscal", "unreduced-deadlock", *REPLAYED)
 SUCCESS = "Model checking completed. No error has been found."
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 # Ignore TLC's periodic progress lines. Only the final summary measures the graph.
