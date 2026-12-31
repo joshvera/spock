@@ -1,0 +1,216 @@
+//! Decode the finite TLA+ value subset in TLC's DOT labels. In TLA+, a sequence
+//! is a function on 1..Len and a record is a function on string keys.
+use std::collections::BTreeMap;
+
+use spock_diff::canonical::CanonicalValue as V;
+use spock_ir::{Program, TypeDefKind, Value};
+use spock_migrate::infer::to_snake;
+
+pub type Strings = BTreeMap<String, Vec<(String, String)>>;
+
+fn map(mut entries: Vec<(V, V)>) -> Result<V, String> {
+    entries.sort_unstable();
+    if entries.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err("duplicate function key".into());
+    }
+    Ok(V::Map(entries))
+}
+
+fn sequence(items: Vec<V>) -> V {
+    V::Map(items.into_iter().enumerate().map(|(i, v)| (V::Int(i as i64 + 1), v)).collect())
+}
+
+pub fn translated(
+    p: &Program,
+    value: &Value,
+    strings: &Strings,
+    sentinel: Option<&str>,
+) -> Result<V, String> {
+    let rec = |v| translated(p, v, strings, sentinel);
+    Ok(match value {
+        Value::Bool(_) | Value::Int(_) | Value::String(_) | Value::Atom(..) => V::from_ir(p, value),
+        Value::Set(xs) => {
+            let mut set = xs.iter().map(rec).collect::<Result<Vec<_>, _>>()?;
+            set.sort_unstable();
+            if set.windows(2).any(|w| w[0] == w[1]) {
+                return Err("non-injective set encoding".into());
+            }
+            V::Set(set)
+        }
+        Value::Map(items) => map(items
+            .iter()
+            .map(|(k, v)| Ok((rec(k)?, rec(v)?)))
+            .collect::<Result<_, String>>()?)?,
+        Value::Seq(xs) | Value::Tuple(xs) => {
+            sequence(xs.iter().map(rec).collect::<Result<_, _>>()?)
+        }
+        Value::Struct(id, values) => {
+            let TypeDefKind::Struct(fields) = &p.def(*id).kind else {
+                return Err("unknown record".into());
+            };
+            if fields.len() != values.len() {
+                return Err("invalid record".into());
+            }
+            map(fields
+                .iter()
+                .zip(values)
+                .map(|(f, v)| Ok((V::String(f.name.clone()), rec(v)?)))
+                .collect::<Result<_, String>>()?)?
+        }
+        Value::Ctor(id, i, args) if p.def(*id).name.starts_with("Option<") => {
+            let TypeDefKind::Variant(cs) = &p.def(*id).kind else {
+                return Err("invalid option".into());
+            };
+            let absent = V::Atom(sentinel.ok_or("missing sentinel metadata")?.to_owned());
+            match (cs[*i as usize].name.as_str(), args.as_slice()) {
+                ("None", []) => absent,
+                ("Some", [v]) => {
+                    let present = rec(v)?;
+                    if present == absent {
+                        return Err("ambiguous sentinel".into());
+                    }
+                    present
+                }
+                _ => return Err("unknown option layout".into()),
+            }
+        }
+        Value::Ctor(id, i, args) if args.is_empty() => {
+            let def = p.def(*id);
+            let TypeDefKind::Variant(cs) = &def.kind else { return Err("unknown enum".into()) };
+            let name = &cs[*i as usize].name;
+            let Some(pairs) = strings.get(&def.name) else {
+                return Err(format!("no string labels for {}", def.name));
+            };
+            let mut labels = pairs.iter().filter(|(_, ctor)| ctor == name);
+            let Some((s, _)) = labels.next() else { return Err("missing enum label".into()) };
+            if labels.next().is_some() {
+                return Err("ambiguous enum label".into());
+            }
+            V::String(s.clone())
+        }
+        _ => return Err("unsupported translated value".into()),
+    })
+}
+
+struct Reader<'a>(&'a str);
+impl<'a> Reader<'a> {
+    fn take(&mut self, token: &str) -> bool {
+        self.0 = self.0.trim_start();
+        if let Some(tail) = self.0.strip_prefix(token) {
+            self.0 = tail;
+            true
+        } else {
+            false
+        }
+    }
+    fn need(&mut self, token: &str) -> Result<(), String> {
+        if self.take(token) { Ok(()) } else { Err(format!("expected {token} in TLC value")) }
+    }
+    fn word(&mut self) -> Result<&'a str, String> {
+        self.0 = self.0.trim_start();
+        let end =
+            self.0.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(self.0.len());
+        if end == 0 {
+            return Err("expected TLC identifier".into());
+        }
+        let (s, rest) = self.0.split_at(end);
+        self.0 = rest;
+        Ok(s)
+    }
+    fn number(&mut self) -> Result<i64, String> {
+        let minus = self.take("-");
+        let v = self.word()?.parse::<i64>().map_err(|_| "invalid TLC integer")?;
+        Ok(if minus { -v } else { v })
+    }
+    fn value(&mut self, depth: usize) -> Result<V, String> {
+        if depth > 128 {
+            return Err("TLC value nesting limit".into());
+        }
+        let tuple = self.take("<<");
+        if tuple || self.take("{") {
+            let end = if tuple { ">>" } else { "}" };
+            let mut xs = Vec::new();
+            if !self.take(end) {
+                loop {
+                    xs.push(self.value(depth + 1)?);
+                    if self.take(end) {
+                        break;
+                    }
+                    self.need(",")?;
+                }
+            }
+            if tuple {
+                return Ok(sequence(xs));
+            }
+            xs.sort_unstable();
+            xs.dedup();
+            return Ok(V::Set(xs));
+        }
+        let record = self.take("[");
+        if record || self.take("(") {
+            let end = if record { "]" } else { ")" };
+            let mut items = Vec::new();
+            if !self.take(end) {
+                loop {
+                    let key = if record {
+                        V::String(self.word()?.into())
+                    } else {
+                        self.value(depth + 1)?
+                    };
+                    self.need(if record { "|->" } else { ":>" })?;
+                    items.push((key, self.value(depth + 1)?));
+                    if self.take(end) {
+                        break;
+                    }
+                    self.need(if record { "," } else { "@@" })?;
+                }
+            }
+            return map(items);
+        }
+        if self.0.starts_with('"') {
+            let mut reader = serde_json::Deserializer::from_str(self.0).into_iter::<String>();
+            let s = reader.next().ok_or("missing string")?.map_err(|_| "invalid TLC string")?;
+            self.0 = &self.0[reader.byte_offset()..];
+            return Ok(V::String(s));
+        }
+        if self.0.starts_with('-') || self.0.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            let n = self.number()?;
+            return if self.take("..") {
+                let last = self.number()?;
+                if last.saturating_sub(n) > 100000 {
+                    return Err("oversized TLC interval".into());
+                }
+                Ok(V::Set((n..=last).map(V::Int).collect()))
+            } else {
+                Ok(V::Int(n))
+            };
+        }
+        Ok(match self.word()? {
+            "TRUE" => V::Bool(true),
+            "FALSE" => V::Bool(false),
+            id => V::Atom(id.into()),
+        })
+    }
+}
+
+pub fn state(label: &str, fields: &[&str]) -> Result<Vec<V>, String> {
+    let mut r = Reader(label);
+    let mut out = vec![None; fields.len()];
+    r.take("/\\");
+    loop {
+        let name = to_snake(r.word()?);
+        let i = fields
+            .iter()
+            .position(|f| *f == name)
+            .ok_or_else(|| format!("unmapped field {name}"))?;
+        r.need("=")?;
+        if out[i].replace(r.value(0)?).is_some() {
+            return Err("duplicate field".into());
+        }
+        if r.0.trim().is_empty() {
+            break;
+        }
+        r.need("/\\")?;
+    }
+    out.into_iter().collect::<Option<_>>().ok_or("missing field".into())
+}

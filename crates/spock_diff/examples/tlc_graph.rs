@@ -1,0 +1,271 @@
+//! Compare a migrated model with TLC's independently generated DOT graph.
+//! Run through redteam/voiys/graphs.py, which validates the TLC completion log.
+#[path = "tlc/values.rs"]
+mod values;
+use rustc_hash::FxHashMap;
+use serde_json::{Value as Json, json};
+use spock_diff::canonical::CanonicalValue;
+use spock_diff::isomorphism::{IsoResult, check_isomorphism, try_exact_state_isomorphism};
+use spock_engine::{ExploredGraph, GraphOptions, explore_graph};
+use std::{
+    collections::VecDeque,
+    env, fs,
+    io::{BufRead, BufReader},
+};
+use values::Strings;
+
+type Labels = Result<FxHashMap<Vec<CanonicalValue>, u32>, String>;
+
+fn dot(
+    input: impl BufRead,
+    fields: &[&str],
+    expected: usize,
+) -> Result<(ExploredGraph, Labels), String> {
+    let mut ids = FxHashMap::default();
+    let mut edges = Vec::new();
+    let mut labels: Labels = Ok(FxHashMap::default());
+    let mut initial = 0;
+    let mut lines = input.lines();
+    for expected in [
+        "strict digraph DiskGraph {",
+        "node [shape=box,style=rounded]",
+        "nodesep=0.35;",
+        "subgraph cluster_graph {",
+        "color=\"white\";",
+    ] {
+        if !matches!(lines.next(),Some(Ok(line)) if line==expected) {
+            return Err("unexpected DOT header".into());
+        }
+    }
+    let mut closed = 0;
+    for line in lines {
+        let line = line.map_err(|e| e.to_string())?;
+        if line == "}" {
+            closed += 1;
+            continue;
+        }
+        if closed != 0 {
+            return Err("trailing DOT contents".into());
+        }
+        if line.starts_with("{rank = same; ") && line.ends_with('}') && !line.contains("->") {
+            continue;
+        }
+        let (id, rest) = line.split_once(' ').ok_or("missing node ID")?;
+        let id = id.parse::<i64>().map_err(|_| "invalid node ID")?;
+        if let Some(edge) = rest.strip_prefix("-> ") {
+            let dest = edge
+                .strip_suffix(" [label=\"\",color=\"black\",fontcolor=\"black\"];")
+                .ok_or("unknown edge style")?;
+            edges.push((id, dest.parse::<i64>().map_err(|_| "invalid edge")?));
+            continue;
+        }
+        let def = rest.strip_prefix("[label=").ok_or("unknown node syntax")?;
+        let mut reader = serde_json::Deserializer::from_str(def).into_iter::<String>();
+        let label = reader.next().ok_or("missing label")?.map_err(|_| "bad DOT quoting")?;
+        let style = &def[reader.byte_offset()..];
+        let index = ids.len();
+        if style == ",style = filled]" {
+            if index != initial {
+                return Err("noncontiguous initial nodes".into());
+            }
+            initial += 1;
+        } else if !style.starts_with(",tooltip=\"") || !style.ends_with("\"];") {
+            return Err("unknown node style".into());
+        }
+        if index >= expected || ids.insert(id, index as u32).is_some() {
+            return Err("duplicate or excess node".into());
+        }
+        if let Ok(table) = &mut labels {
+            match values::state(&label, fields) {
+                Ok(state) => {
+                    if table.insert(state, index as u32).is_some() {
+                        labels = Err("ambiguous reference labels".into())
+                    }
+                }
+                Err(e) => labels = Err(e),
+            }
+        }
+    }
+    if closed != 2 || initial == 0 || ids.len() != expected {
+        return Err("incomplete or empty reference".into());
+    }
+    let mut succs = vec![Vec::new(); expected];
+    for (src, dst) in edges {
+        let a = ids.get(&src).ok_or("undefined source")?;
+        let b = ids.get(&dst).ok_or("undefined successor")?;
+        succs[*a as usize].push(*b);
+    }
+    let mut deadlock_states = vec![];
+    let mut state_depth = vec![0; expected];
+    state_depth[..initial].fill(1);
+    let mut queue: VecDeque<usize> = (0..initial).collect();
+    while let Some(i) = queue.pop_front() {
+        let out = &mut succs[i];
+        out.sort_unstable();
+        out.dedup();
+        if out.is_empty() {
+            deadlock_states.push(i as u32)
+        }
+        for &k in out.iter() {
+            if state_depth[k as usize] == 0 {
+                state_depth[k as usize] = state_depth[i] + 1;
+                queue.push_back(k as usize);
+            }
+        }
+    }
+    if state_depth.contains(&0) {
+        return Err("unreachable reference node".into());
+    }
+    let depth = *state_depth.iter().max().ok_or("no reference nodes")?;
+    // Only the rooted topology is consumed by the isomorphism verifier.
+    let g = ExploredGraph {
+        states: vec![vec![]; expected],
+        initial_count: initial,
+        state_depth,
+        depth,
+        complete_depth: depth,
+        parent: vec![None; expected],
+        generated: 0,
+        deadlocks: deadlock_states.len() as u64,
+        deadlock_states,
+        succs,
+        truncated: false,
+        truncation_reason: None,
+        stopped_reason: None,
+        assumptions_failed: vec![],
+        invariant_violations: Default::default(),
+        type_violations: Default::default(),
+        step_property_violations: Default::default(),
+    };
+    Ok((g, labels))
+}
+
+fn compare() -> Result<Json, String> {
+    let expected =
+        env::args().nth(1).and_then(|x| x.parse::<usize>().ok()).ok_or("missing count")?;
+    let limit = env::args().nth(2).and_then(|x| x.parse::<u64>().ok()).ok_or("missing limit")?;
+    if expected == 0 || expected as u64 > limit || limit > 1_000_000 {
+        return Err("empty or oversized reference".into());
+    }
+    let source = fs::read_to_string("probe.spock").map_err(|e| e.to_string())?;
+    let p =
+        spock_types::load("probe.spock", &source, Some("probe")).map_err(|e| format!("{e:?}"))?;
+    let fields = p.state_fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>();
+    let log = fs::read_to_string("migration.log").map_err(|e| e.to_string())?;
+    let mut strings = Strings::new();
+    let sentinel = log.lines().find_map(|line| line.strip_prefix("  - sentinel name: "));
+    for line in log.lines() {
+        if let Some(text) = line.strip_prefix("  - string-set labels: ") {
+            strings = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        }
+    }
+    let opts = GraphOptions { max_states: limit, ..GraphOptions::default() };
+    let g = explore_graph(&p, &opts)?;
+    if g.truncated
+        || g.stopped_reason.is_some()
+        || !g.assumptions_failed.is_empty()
+        || g.initial_count == 0
+    {
+        return Err(g
+            .truncation_reason
+            .unwrap_or_else(|| "empty or incomplete exploration".into()));
+    }
+    let input = fs::File::open("graph.dot").map_err(|e| e.to_string())?;
+    let (reference, table) = dot(BufReader::new(input), &fields, expected)?;
+    let labels = table.and_then(|table| {
+        g.states
+            .iter()
+            .map(|state| {
+                let vals = state
+                    .iter()
+                    .map(|v| values::translated(&p, v, &strings, sentinel))
+                    .collect::<Result<Vec<_>, _>>()?;
+                table
+                    .get(&vals)
+                    .copied()
+                    .ok_or_else(|| "state absent from reference labels".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()
+    });
+    let identity = (0..expected as u32).collect::<Vec<_>>();
+    let verified =
+        matches!(&labels,Ok(v) if try_exact_state_isomorphism(&g,&reference,v,&identity).is_some());
+    let status = if verified {
+        "labelled-isomorphism"
+    } else {
+        match check_isomorphism(&g, &reference, None) {
+            IsoResult::Isomorphic { .. } => "topology-only",
+            IsoResult::NotIsomorphic => "different-graph",
+            IsoResult::Unknown(_) => "undecided",
+        }
+    };
+    let stats = |a: &ExploredGraph| json!({"states":a.states.len(),"initial":a.initial_count,"depth":a.depth,"edges":a.succs.iter().map(Vec::len).sum::<usize>()});
+    Ok(
+        json!({"status":status,"spock":stats(&g),"tlc":stats(&reference),"label_issue":labels.err()}),
+    )
+}
+
+fn main() {
+    let result = compare().unwrap_or_else(|reason| json!({"status":"incomplete","reason":reason}));
+    println!("{result}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spock_diff::canonical::CanonicalValue as V;
+    use spock_diff::isomorphism::verify_bijection;
+    const HEADER: &str = "strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n";
+    fn graph(edges: &[(i32, i32)]) -> String {
+        let mut s = format!(
+            "{HEADER}1 [label=\"x = 1\",style = filled]\n2 [label=\"x = 2\",tooltip=\"x = 2\"];\n"
+        );
+        for (a, b) in edges {
+            s.push_str(&format!("{a} -> {b} [label=\"\",color=\"black\",fontcolor=\"black\"];\n"));
+        }
+        s.push_str("}\n}\n");
+        s
+    }
+    #[test]
+    fn equal_counts_cannot_hide_a_changed_edge_or_label() {
+        let a = graph(&[(1, 2), (2, 1)]);
+        let b = graph(&[(1, 2), (2, 2)]);
+        let (a, labels) = dot(a.as_bytes(), &["x"], 2).unwrap();
+        let (b, _) = dot(b.as_bytes(), &["x"], 2).unwrap();
+        assert_eq!(labels.unwrap()[&vec![V::Int(2)]], 1);
+        assert!(verify_bijection(&a, &a, &[0, 1]));
+        assert!(try_exact_state_isomorphism(&a, &a, &[0, 1], &[1, 0]).is_none());
+        assert!(try_exact_state_isomorphism(&a, &b, &[0, 1], &[0, 1]).is_none());
+    }
+    #[test]
+    fn reject_incomplete_or_disconnected_exports() {
+        let full = graph(&[(1, 2)]);
+        for text in [
+            graph(&[(2, 2)]),
+            graph(&[(1, 3)]),
+            full[..full.len() - 2].into(),
+            full.replace("style = filled", "style = dashed"),
+        ] {
+            assert!(dot(text.as_bytes(), &["x"], 2).is_err());
+        }
+        assert!(dot(full.as_bytes(), &["x"], 3).is_err());
+        assert!(dot(full.as_bytes(), &["x"], 0).is_err());
+    }
+    #[test]
+    fn full_state_labels_preserve_types_and_field_order() {
+        let t = |s| values::state(s, &["x", "other_var"]);
+        assert_eq!(
+            t(r#"/\ otherVar = 1..2 /\ x = <<a, "b">>"#).unwrap(),
+            t(r#"/\ x = (2 :> "b" @@ 1 :> a) /\ otherVar = {2,1}"#).unwrap()
+        );
+        assert_ne!(
+            t(r#"/\ x = "a" /\ otherVar = 2"#).unwrap(),
+            t(r"/\ x = a /\ otherVar = 2").unwrap()
+        );
+        for invalid in
+            ["x = TRUE", r"/\ x = {} /\ x = TRUE", r"/\ x = TRUE /\ otherVar = [a |-> 1, a |-> 2]"]
+        {
+            assert!(t(invalid).is_err())
+        }
+    }
+}
