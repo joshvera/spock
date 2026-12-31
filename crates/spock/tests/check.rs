@@ -510,7 +510,7 @@ model m { init = State::init; next = State::next; invariants = [State::ok]; dead
         v
     };
     let run_json = |extra: &[&str]| {
-        let mut args = vec!["check", spec_s, "--json", "--no-config"];
+        let mut args = vec!["check", spec_s, "--json", "--no-config", "--workers", "1"];
         args.extend_from_slice(extra);
         let r = spock(&args);
         let report: serde_json::Value = serde_json::from_str(&r.stdout)
