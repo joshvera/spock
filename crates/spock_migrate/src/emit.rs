@@ -11536,6 +11536,29 @@ impl<'a> Emitter<'a> {
         let d = fresh_local_name("_source", scope);
         let counts = fresh_local_name("_counts", scope);
         Some(match (op, ty) {
+            ("SubBag", Ty::Map(item, _)) => {
+                // Pick a key once. A zero count means omission, not a stored
+                // zero. Every positive count extends each smaller subbag.
+                let mut name = format!("_subbags_{}", self.extra_helpers.len());
+                while self.op_names.values().any(|op| op == &name) {
+                    name.push('_');
+                }
+                let ty = item.render();
+                let code = format!(
+                    "fn {name}(bag: Map<{ty}, Int>, keys: Set<{ty}>) -> Set<Map<{ty}, Int>> {{\n\
+                     if keys.is_empty() {{ {{ {{ key -> 1 for key in keys }} }} }} else {{\n\
+                     let key = choose x in keys {{ true }};\n\
+                     let rest = {name}(bag, keys - {{key}});\n\
+                     rest | {{ sub.update(key, count) for sub in rest, count in 1..=bag[key] }}\n\
+                     }}\n}}"
+                );
+                self.extra_helpers.push((name.clone(), code));
+                format!(
+                    "{{ let {b} = {value}; if all {k} in {b}.keys() {{ {b}[{k}] > 0 }} \
+                     {{ {name}({b}, {b}.keys()) }} \
+                     else {{ choose _invalid in {{{{{b}}}}} {{ false }} }} }}"
+                )
+            }
             ("BagCardinality", Ty::Map(item, _)) => {
                 let sum = self.bag_sum_helper(&item);
                 format!(
@@ -12299,6 +12322,14 @@ impl<'a> Emitter<'a> {
                         format!("{g_recv}.edge")
                     };
                     return format!("{helper}({g_recv}.node, {edges_expr}, {r})");
+                }
+                "SubBag" if builtin && args.len() == 1 => {
+                    if self.empty_bag(&args[0]) {
+                        return "{{}}".into();
+                    }
+                    if let Some(result) = self.emit_bag_aggregate(fname, args, scope) {
+                        return result;
+                    }
                 }
                 "BagCardinality" | "BagOfAll" | "BagUnion"
                     if !self.defs.contains_key(fname.as_str())
@@ -13913,6 +13944,11 @@ impl<'a> Emitter<'a> {
                     match fname.as_str() {
                         "SumSet" | "SumFunction" if builtin && args.len() == 1 => {
                             return Some(Ty::Int);
+                        }
+                        "SubBag" if builtin && args.len() == 1 => {
+                            return self
+                                .guess_expr_ty(&args[0], scope)
+                                .map(|b| Ty::Set(Box::new(b)));
                         }
                         "SetToBag" if builtin && args.len() == 1 => {
                             if let Some(Ty::Set(item)) = self.guess_expr_ty(&args[0], scope) {

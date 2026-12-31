@@ -4510,6 +4510,10 @@ fn infer_expr(
                             _ => bag,
                         };
                     }
+                    "SubBag" if builtin && arg_tys.len() == 1 => {
+                        let bag = Ty::Map(Box::new(solver.fresh()), Box::new(Ty::Int));
+                        return Ty::Set(Box::new(solver.unify(&arg_tys[0], &bag)));
+                    }
                     "SubBag" if arg_tys.len() == 2 => {
                         let e = solver.fresh();
                         let bag = Ty::Map(Box::new(e), Box::new(Ty::Int));
