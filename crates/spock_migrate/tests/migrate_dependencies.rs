@@ -377,3 +377,104 @@ Inv == {value} = <<{expected}>> /\ Tail(<<1,2>>) = <<{outer}>>
         }
     }
 }
+
+fn collection_model(
+    tag: &str,
+    imports: &str,
+    defs: &str,
+    predicate: &str,
+    config: &str,
+) -> Modules {
+    let files = Modules::new(tag);
+    files.write(
+        "Wrapper",
+        &format!(
+            "---- MODULE Wrapper ----\nEXTENDS Integers{imports}\nVARIABLE x\n{defs}\n\
+             Init == x = 0\nNext == x' = x\nInv == x = 0 => ({predicate})\n===="
+        ),
+    );
+    fs::write(
+        files.0.join("Wrapper.cfg"),
+        format!("INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{config}"),
+    )
+    .unwrap();
+    files
+}
+
+#[test]
+fn collection_arguments_belong_to_the_caller() {
+    // TLC 2.19 exits 12: the caller's Tail returns <<99>>, not <<2>>.
+    let files = collection_model(
+        "caller_tail",
+        "",
+        "H == INSTANCE Helper\nTail(s) == <<99>>",
+        "H!Id(Tail(<<1,2>>)) = <<2>>",
+        "",
+    );
+    files.write(
+        "Helper",
+        "---- MODULE Helper ----\nEXTENDS Integers, Sequences\nId(a) == a\nHelperVal == Tail(<<1,2>>)\n====",
+    );
+    for optimize in [true, false] {
+        let result = migrate_file(
+            &files.0.join("Wrapper.tla"),
+            None,
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        let program = spock_types::load("wrapper.spock", &result.code, None).unwrap();
+        let report = check(
+            &program,
+            &Options { workers: 1, max_memory_bytes: Some(200000000), ..Options::exact() },
+        );
+        assert!(report.unchecked.is_empty());
+        assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }), "{}", result.code);
+    }
+}
+
+#[test]
+fn collection_alias_cannot_capture_a_nested_builtin() {
+    // TLC 2.19 exits 12: SeqMod uses Sequences!Tail.
+    let files =
+        collection_model("nested_tail", "", "H == INSTANCE Helper", "H!HelperVal = <<99>>", "");
+    files.write("Helper", "---- MODULE Helper ----\nEXTENDS Integers\nS == INSTANCE SeqMod\nTail(s) == <<99>>\nHelperVal == S!SeqVal\n====");
+    files.write(
+        "SeqMod",
+        "---- MODULE SeqMod ----\nEXTENDS Integers, Sequences\nSeqVal == Tail(<<1,2>>)\n====",
+    );
+    files.rejects("Tail");
+}
+
+#[test]
+fn collection_override_cannot_capture_a_private_builtin() {
+    // TLC 2.19 exits 12 with the declaration and 151 without it.
+    for decl in ["CONSTANT Tail(_)", ""] {
+        let files = collection_model(
+            "override_tail",
+            "",
+            &format!("{decl}\nH == INSTANCE Helper\nCustom(s) == <<99>>"),
+            "H!HelperVal = <<99>>",
+            "CONSTANT Tail <- Custom\n",
+        );
+        files.write("Helper", "---- MODULE Helper ----\nEXTENDS Integers, Sequences\nHelperVal == Tail(<<1,2>>)\n====");
+        files.rejects("Tail");
+    }
+}
+
+#[test]
+fn collection_instances_with_distinct_substitutions_cannot_share_a_definition() {
+    // TLC 2.19 exits 12: the second instance returns <<2>>.
+    let files = collection_model(
+        "two_local_tail",
+        ", Sequences, H1, H2",
+        "",
+        r"Val1 = <<1>> /\ Val2 = <<1>>",
+        "",
+    );
+    files
+        .write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nCONSTANT c\nTail(s) == <<c>>\n====");
+    for i in [1, 2] {
+        files.write(&format!("H{i}"), &format!("---- MODULE H{i} ----\nEXTENDS Integers\nLOCAL INSTANCE Sub WITH c <- {i}\nVal{i} == Tail(<<1,2>>)\n===="));
+    }
+    files.rejects("Tail");
+}

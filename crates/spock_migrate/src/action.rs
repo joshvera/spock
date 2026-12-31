@@ -619,6 +619,17 @@ fn subst_expr_inner(
             callee: Box::new(subst_expr_inner(callee, bindings, rhs_frees)),
             args: args.iter().map(|a| subst_expr_inner(a, bindings, rhs_frees)).collect(),
         },
+        ExprKind::ModuleRef { prefix, op } => {
+            // In H!F(arg), only arg belongs to the caller. Keep the qualified
+            // callee even when the caller also declares F.
+            let mut op = op.clone();
+            if let ExprKind::Apply { args, .. } = &mut op.kind {
+                for arg in args {
+                    *arg = subst_expr_inner(arg, bindings, rhs_frees);
+                }
+            }
+            ExprKind::ModuleRef { prefix: prefix.clone(), op }
+        }
         ExprKind::SetLit(xs) => {
             ExprKind::SetLit(xs.iter().map(|x| subst_expr_inner(x, bindings, rhs_frees)).collect())
         }

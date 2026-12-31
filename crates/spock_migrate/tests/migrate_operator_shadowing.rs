@@ -126,7 +126,14 @@ fn sequence_shortcuts_respect_the_selected_operator() {
     for optimize in [true, false] {
         // The usual ToSet(SelectSeq(...)) rewrite would discard this definition.
         assert_eq!(
-            run("", "SelectSeq(s, n) == <<n>>", "ToSet(SelectSeq(1, 7)) = {7}", CFG, optimize),
+            // TLC 2.19 exits 0 (1 distinct, 2 generated).
+            run(
+                "",
+                "SelectSeq(s, n) == <<n>>\nToSet(s) == {s[i] : i \\in DOMAIN s}",
+                "ToSet(SelectSeq(1, 7)) = {7}",
+                CFG,
+                optimize
+            ),
             Outcome::Ok
         );
     }

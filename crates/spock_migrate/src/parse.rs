@@ -246,6 +246,7 @@ pub fn load_module_graph(entry_path: &Path) -> Result<Vec<TlaModule>, String> {
 struct ModuleLoader {
     modules: HashMap<String, TlaModule>,
     let_imports: HashMap<String, Vec<String>>,
+    private_builtins: HashSet<String>,
 }
 
 pub(crate) fn load_resolved_module(
@@ -375,6 +376,17 @@ impl ModuleLoader {
         Ok(root)
     }
 
+    fn dependencies(&self, name: &str) -> Result<Vec<String>, String> {
+        let module = self.get(name)?;
+        Ok(module
+            .extends
+            .iter()
+            .chain(module.instances.iter().map(|i| &i.module))
+            .chain(self.let_imports.get(name).into_iter().flatten())
+            .cloned()
+            .collect())
+    }
+
     fn discover(&mut self, root: &str, dir: Option<&Path>) -> Result<(), String> {
         let mut todo = vec![root.to_owned()];
         let mut seen = HashSet::new();
@@ -382,15 +394,7 @@ impl ModuleLoader {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            let module = self.get(&name)?;
-            let imports: Vec<_> = module
-                .extends
-                .iter()
-                .chain(module.instances.iter().map(|i| &i.module))
-                .chain(self.let_imports.get(&name).into_iter().flatten())
-                .cloned()
-                .collect();
-            for dep in imports {
+            for dep in self.dependencies(&name)? {
                 if is_stdlib_module(&dep) {
                     continue;
                 }
@@ -411,6 +415,20 @@ impl ModuleLoader {
     }
 
     fn expanded(&self, root: &str, cfg: &mut crate::cfg::TlcConfig) -> Result<TlaModule, String> {
+        // Global overrides are applied after expansion, when a root constant
+        // and a private builtin of the same name can no longer be separated.
+        for entry in &cfg.constants {
+            if entry.module.is_none()
+                && matches!(entry.kind, crate::cfg::AssignKind::Override(_))
+                && let Some(owner) = collection_owner(&entry.name)
+                && self.private_builtins.contains(owner)
+            {
+                return Err(format!(
+                    "ambiguous override of {} across private {owner} imports",
+                    entry.name
+                ));
+            }
+        }
         let mut merged = merge_extended_modules(self.graph(root)?);
         let _ = expand_aliased_instances_rec(&mut merged, self, &mut HashSet::new())?;
         crate::cfg_checks::apply_instance_overrides(&mut merged, cfg, &self.modules)?;
@@ -663,7 +681,13 @@ fn check_instance_alias_collisions(
         }
         top_declared.insert(d.name.as_str());
     }
+    let mut expanded = HashSet::new();
     for name in extra_unaliased_defs {
+        // Two LOCAL INSTANCEs of the same module can bind different WITH
+        // values. Their origin strings match, but their bodies need not.
+        if !expanded.insert(name) {
+            return Err(format!("ambiguous unaliased INSTANCE definition {name}"));
+        }
         if top_aliases.contains(name.as_str()) {
             return Err(collide(name));
         }
