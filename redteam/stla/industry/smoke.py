@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 from compare import CONFIRMED, REPLAYED, classify
 from witness_constants import constant_extension
-from controls import check_advisory, CONTROLS
+from controls import check_advisory, CONTROLS, symmetry_control
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
 from replay import confirmed, replay_status
@@ -54,6 +54,11 @@ def main():
                 reference = oracles.read(k + ".log").decode()
                 result = classify(oracle["reference"], reference, rc, log, **model)
                 status = result["status"]
+                if (oracle["status"] == "unreduced-deadlock" and oracle["reference"] == rc == 11
+                        and result.get("witness_review") == "configuration"
+                        and symmetry_control(case, root, exe, timeout, reference, log, model,
+                                             captured=oracles.read(k + ".unreduced.log").decode())):
+                    status = "unreduced-deadlock"
                 if oracle["status"] in REPLAYED and confirmed(
                     result, REPLAYED[oracle["status"]], oracles.read(k + ".replay.log").decode(), rc, log, **model,
                 ):

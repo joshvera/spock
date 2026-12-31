@@ -69,6 +69,8 @@ A successful replay gives a `replayed-witness` result. If both searches stopped 
 
 ### Alternate deadlock witnesses
 
+For a deadlock with one standalone `SYMMETRY` directive, the replay option can rerun the full sTLA+ search without that directive. The translated Spock code and migration messages must stay identical. Both reference traces must match the complete Spock trace, including the deadlocked state. The unreduced sTLA+ run must also match the generated and distinct counts and depth. These cases are marked `unreduced-deadlock` and excluded from timing comparisons. The check does not establish the validity of a symmetry reduction.
+
 For simple specifications using `Init` and a tuple of all state variables, the replay option can also check a second deadlock path. A temporary module restricts initial states and intermediate steps to the projected path. Outside the terminal projection it always enables a self-loop. At every state in the terminal projection it checks the entire original transition relation. Thus no earlier state can appear deadlocked due to filtering, and a terminal deadlock has no original successor. Replay still needs the complete typed trace. The temporary configuration changes only the specification name, preserving constants, fairness and checks. The validator rejects overrides, symmetry and user constraints.
 
 These cases report `replayed-deadlock` or `replayed-early-witness` when liveness remains unchecked. The output retains both logs and the generated replay module and configuration. Offline regressions store both logs. Replay cannot certify successful searches or liveness and never earns timing credit.

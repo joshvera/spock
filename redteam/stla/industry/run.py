@@ -11,7 +11,7 @@ import tempfile
 
 from compare import CONFIRMED, classify
 from witness_constants import constant_extension
-from controls import check_advisory
+from controls import check_advisory, symmetry_control
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
 from replay import confirmed, projection, replay, replay_status
@@ -63,6 +63,11 @@ def run_one(case, root, opts, folder, reverse):
             if target:
                 result.update(status="controlled-invariant", advisory=target, eligible=False)
         if opts.replay_witnesses:
+            if (result["reference"] == result["check"] == 11
+                    and result.get("witness_review") == "configuration"
+                    and symmetry_control(case, root, opts.spock, opts.seconds, logs["reference"],
+                                         logs["check"], model, stla=opts.stla, dest=folder)):
+                result.update(status="unreduced-deadlock", eligible=False)
             predicate = projection(result, logs["check"], logs["reference"], **model)
             if predicate is not None:
                 # TLC can report an invariant violation on a generated

@@ -36,6 +36,8 @@ class IndustryInputs(unittest.TestCase):
         self.assertTrue(any(row.get("extended") for row in regressions.values()))
         with ZipFile(BASE / "oracles.zip") as archive:
             expected = [k + ".log" for k in regressions]
+            expected += [k + ".unreduced.log" for k, r in regressions.items()
+                         if r["status"] == "unreduced-deadlock"]
             expected += [k + ".replay.log" for k, r in regressions.items()
                          if r["status"] in REPLAYED]
             expected += [f"{k}.{control}.log" for k, r in regressions.items()

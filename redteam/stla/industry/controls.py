@@ -123,3 +123,51 @@ def check_advisory(case, root, spock, seconds, original, reference, model, *,
               or result["trace_length"] != 1 or result["depth"] != 1):
             return None
     return target
+
+
+def _unreduced(config):
+    """Delete exactly one standalone directive. Reject ambiguous config text."""
+    cfg = configuration_text(config)
+    pattern = re.compile(r"^[ \t]*SYMMETRY[ \t]+[a-zA-Z_]\w*[ \t]*$", re.MULTILINE)
+    if (not cfg or re.search(r"\b(?:VIEW|ALIAS)\b|<-", cfg)
+            or len(re.findall(r"\bSYMMETRY\b", cfg)) != 1
+            or len(pattern.findall(config)) != 1 or len(pattern.findall(cfg)) != 1):
+        return None
+    result = pattern.sub("", config)
+    if re.search(r"\bSYMMETRY\b", configuration_text(result)):
+        return None
+    return result
+
+
+def symmetry_control(case, root, spock, seconds, reference, check, model, *,
+                     stla=None, dest=None, captured=None):
+    """Require the same typed deadlock with and without state-space reduction.
+
+    The caller has already checked both original exit codes. Re-import the
+    unreduced configuration and demand byte-identical Spock code. An entire
+    second sTLA+ search must agree, including the unreduced graph summary.
+    """
+    config = _unreduced(model["config"])
+    if config is None or (stla is None) == (captured is None):
+        return False
+    plain = dict(model, config=config)
+    if classify(11, reference, 11, check, **plain)["status"] != "witness-match":
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        staging = Path(tmp)
+        derived = _stage(case, root, staging, model["source"], config)
+        rc, _, migration, code = execute(
+            derived, staging, spock, "migrate", seconds, sandbox=stla is not None,
+        )
+        if rc != 0 or not code or code != model["code"] or migration != model["migration"]:
+            return False
+        if stla is not None:
+            status, _, log, _ = execute(derived, staging, stla, "reference", seconds)
+        else:
+            status, log = 11, captured
+    if dest is not None:
+        (dest / "unreduced.cfg").write_text(config)
+        (dest / "unreduced.log").write_text(log)
+    result = classify(status, log, 11, check, **plain)
+    return (status == 11 and result["status"] == "witness-match"
+            and all(result[k] == result["ref_" + k] for k in ("distinct", "generated", "depth")))
