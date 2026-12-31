@@ -7322,6 +7322,39 @@ fn collect_bare_model_value_atoms(
         mv_sets.push(standalone);
         mv_sets.extend(aliases);
     }
+    // A failed transition can write a value outside a declared type
+    // invariant. Record each map's stored atoms independently of that
+    // invariant so membership is checked against the original literal.
+    fn map_updates(
+        expr: &Expr,
+        bare: &HashMap<String, String>,
+        env: &TypeEnv,
+        by_map: &mut BTreeMap<String, BTreeSet<String>>,
+    ) {
+        if let ExprKind::Except { base, updates } = &expr.kind
+            && let ExprKind::Ident(map) = &base.kind
+        {
+            for update in updates {
+                if matches!(update.path.as_slice(), [ExceptStep::Index(_)])
+                    && let ExprKind::Ident(value) = &update.value.kind
+                    && bare.contains_key(value)
+                    && !env.sentinels.contains_key(value)
+                {
+                    by_map.entry(map.clone()).or_default().insert(value.clone());
+                }
+            }
+        }
+        crate::emit::visit_expr_children(expr, &mut |child| map_updates(child, bare, env, by_map));
+    }
+    let mut by_map = BTreeMap::new();
+    for def in &module.defs {
+        map_updates(&def.body, &bare_mvs, env, &mut by_map);
+    }
+    for (map, values) in by_map {
+        if values.len() > 1 && module.variables.contains(&map) {
+            mv_sets.push(values);
+        }
+    }
     // 2. Union-find overlapping bare-MV sets (excluding already attached MVs).
     let mut groups: Vec<BTreeSet<String>> = Vec::new();
     for s in mv_sets {
