@@ -569,3 +569,44 @@ fn scope_plain_instance_keeps_private_bindings_separate() {
     );
     files.rejects("Helper");
 }
+
+fn check_revision_model(files: &Modules, ok: bool) {
+    let result = files.migrate().unwrap();
+    let program = spock_types::load("wrapper.spock", &result.code, None).unwrap();
+    let report = check(
+        &program,
+        &Options { workers: 1, max_memory_bytes: Some(200_000_000), ..Options::exact() },
+    );
+    if ok {
+        assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+        assert_eq!((report.distinct, report.generated), (1, 2));
+    } else {
+        assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }), "{}", result.code);
+    }
+}
+
+#[test]
+fn revision_let_instance_uses_the_callers_tail() {
+    // TLC 2.19 exits 12 in both scopes. Tail returns <<99>>.
+    let value = "LET B == INSTANCE Box WITH c <- Tail(<<1,2>>) IN B!Out";
+    for (imports, defs, helper, expression) in [
+        (
+            "",
+            "H == INSTANCE Helper\nTail(s) == <<99>>",
+            "EXTENDS Integers, Sequences\nHelperVal == Tail(<<1,2>>)",
+            value,
+        ),
+        (
+            ", Sequences, Helper",
+            "",
+            &format!("EXTENDS Integers\nLOCAL Tail(s) == <<99>>\nHelperVal == {value}"),
+            "HelperVal",
+        ),
+    ] {
+        let files =
+            collection_model("let_tail", imports, defs, &format!("{expression} = <<2>>"), "");
+        files.write("Helper", &format!("---- MODULE Helper ----\n{helper}\n===="));
+        files.write("Box", "---- MODULE Box ----\nEXTENDS Integers\nCONSTANT c\nOut == c\n====");
+        check_revision_model(&files, false);
+    }
+}

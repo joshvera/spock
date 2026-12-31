@@ -627,6 +627,10 @@ fn subst_expr_inner(
                 for arg in args {
                     *arg = subst_expr_inner(arg, bindings, rhs_frees);
                 }
+            } else if matches!(op.kind, ExprKind::RecordLit(_)) {
+                // LET INSTANCE encodes WITH as a record. The keys are
+                // formals of the imported module, the values are caller expressions.
+                *op = subst_expr_inner(&op, bindings, rhs_frees);
             }
             ExprKind::ModuleRef { prefix: prefix.clone(), op }
         }
