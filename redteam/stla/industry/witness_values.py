@@ -76,6 +76,27 @@ def _constructor(raw):
     return "M" + name if name[0].isdigit() else name
 
 
+def _expected_names(literals):
+    # Reproduce the importer independently of the metadata order. A real
+    # literal like "Busy2" gets to reserve its spelling before any suffixes.
+    reserved = {_constructor(raw) for raw in literals}
+    names = {}
+    next_suffix = {}
+    for raw in sorted(literals):
+        base = _constructor(raw)
+        if base not in next_suffix:
+            names[raw] = base
+            next_suffix[base] = 2
+        else:
+            suffix = next_suffix[base]
+            while f"{base}{suffix}" in reserved:
+                suffix += 1
+            names[raw] = f"{base}{suffix}"
+            reserved.add(names[raw])
+            next_suffix[base] = suffix + 1
+    return names
+
+
 def enum_labels(migration, code, unique_object):
     """Only accept one complete, bijective mapping per generated unit enum."""
     if "string-set enums:" not in migration and "string-set labels:" not in migration:
@@ -98,6 +119,7 @@ def enum_labels(migration, code, unique_object):
         if len(re.findall(rf"^(?:type|struct) {name}\b", code, re.MULTILINE)) != 1:
             raise Unsupported
         forward = {}
+        literals = set()
         for entry in entries:
             if not isinstance(entry, list) or len(entry) != 2:
                 raise Unsupported
@@ -105,11 +127,16 @@ def enum_labels(migration, code, unique_object):
             if (
                 not isinstance(raw, str)
                 or not re.fullmatch(STRING, '"' + raw + '"')
-                or _constructor(raw) != ctor
+                or not isinstance(ctor, str)
+                or raw in literals
                 or ctor in forward
             ):
                 raise Unsupported
+            literals.add(raw)
             forward[ctor] = '"' + raw + '"'
+        expected = _expected_names(literals)
+        if any(expected[raw] != ctor for raw, ctor in entries):
+            raise Unsupported
         # The importer prints the same sequence of constructors in both outputs.
         declaration = rf"^type {name}\s*=" + "".join(rf"\s*\|\s*{ctor}" for ctor in forward)
         if not re.search(declaration + r"(?=\n\n|\n?\Z)", code, re.MULTILINE):

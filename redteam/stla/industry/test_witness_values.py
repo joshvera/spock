@@ -149,6 +149,18 @@ class EnumWitnessTests(unittest.TestCase):
         self.check(code=self.code + "type Phase = | Another\n")
         self.check(code=self.code.replace("    | Busy", "    | Busy { n: Int }"))
 
+    def test_collision_suffixes_reserve_literal_names_and_preserve_case(self):
+        entries = [["Busy", "Busy"], ["Busy2", "Busy2"], ["busy", "Busy3"],
+                   ["done", "Done"], ["idle", "Idle"]]
+        code = ("type Phase = | Busy | Busy2 | Busy3 | Done | Idle\n\n"
+                + SOURCE.replace("phase: String", "phase: Phase"))
+        self.check(labels={"Phase": entries}, code=code, value="Busy3", expected=True)
+        self.check(labels={"Phase": entries}, code=code, value="Busy")
+        for updates in ({0: ["busy", "Busy"]}, {2: ["busy", "Busy4"]},
+                        {0: ["busy", "Busy"], 2: ["Busy", "Busy3"]}):
+            bad = [updates.get(i, pair) for i, pair in enumerate(entries)]
+            self.check(labels={"Phase": bad}, code=code, value="Busy3")
+
     def test_incomplete_or_ambiguous_label_maps_cannot_certify_a_trace(self):
         entries = self.labels["Phase"]
         for labels in (
