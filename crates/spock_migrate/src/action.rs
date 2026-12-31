@@ -1446,18 +1446,24 @@ pub fn extract_symmetry_types(
         ExprKind::Infix(InfixOp::Cup, ..) => 2,
         _ => 0,
     };
-    if arity >= 2
-        && let [name] = out.as_slice()
-    {
-        let atoms = env.atom_types.values().find(|a| a.spock_name == *name)?;
-        let mut permutations = 1usize;
-        for n in 2..=atoms.model_atoms.len() {
-            permutations = permutations.saturating_mul(n);
-            if permutations > arity {
+    if arity >= 2 {
+        // TLC tests the size of the union before closing the group.
+        let mut total = 0usize;
+        for name in &out {
+            let atoms = env.atom_types.values().find(|a| a.spock_name == *name)?;
+            let mut permutations = 1usize;
+            for n in 2..=atoms.model_atoms.len() {
+                permutations = permutations.saturating_mul(n);
+                if permutations > arity {
+                    break;
+                }
+            }
+            total = total.saturating_add(permutations);
+            if total > arity {
                 break;
             }
         }
-        if permutations <= arity {
+        if total <= arity {
             out.clear();
         }
     }
@@ -1481,16 +1487,31 @@ fn collect_symmetry_types(
                     && args.len() == 1
                     && let ExprKind::Ident(arg) = &args[0].kind
                 {
-                    // Resolve `MCAcceptor` -> `Acceptor` via cfg_overrides if needed.
-                    let base_name = env
-                        .cfg_overrides
-                        .iter()
-                        .find_map(|(k, v)| if v == arg { Some(k.as_str()) } else { None })
-                        .unwrap_or(arg.as_str());
-                    if let Some(at) = env.atom_types.get(base_name)
-                        && !out.contains(&at.spock_name)
-                    {
-                        out.push(at.spock_name.clone());
+                    // Only aliases preserve the entire group. A named set
+                    // expression may be a proper subset of the atom type.
+                    let mut name = arg;
+                    let mut seen = HashSet::new();
+                    loop {
+                        if !seen.insert(name) {
+                            return None;
+                        }
+                        let atoms = env.atom_types.get(name).or_else(|| {
+                            env.cfg_overrides.iter().find_map(|(base, target)| {
+                                (target == name).then(|| env.atom_types.get(base)).flatten()
+                            })
+                        });
+                        if let Some(at) = atoms {
+                            if !out.contains(&at.spock_name) {
+                                out.push(at.spock_name.clone());
+                            }
+                            break;
+                        }
+                        let d = defs.get(name.as_str())?;
+                        let ExprKind::Ident(next) = &d.body.kind else { return None };
+                        if !d.params.is_empty() {
+                            return None;
+                        }
+                        name = next;
                     }
                 } else if let Some(&d) = defs.get(f.as_str())
                     && d.params.len() == args.len()

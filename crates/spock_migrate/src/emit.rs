@@ -17587,16 +17587,19 @@ impl<'a> Emitter<'a> {
         if !has_liveness
             && !has_temporal_ext
             && let Some(sym_name) = &self.cfg.symmetry
-            && let Some(def) = self.defs.get(sym_name.as_str())
         {
-            match extract_symmetry_types(&def.body, self.env, &self.defs) {
+            let groups = self
+                .defs
+                .get(sym_name.as_str())
+                .and_then(|def| extract_symmetry_types(&def.body, self.env, &self.defs));
+            match groups {
                 Some(syms) if !syms.is_empty() => {
                     out.push_str(&format!("    symmetry = [{}];\n", syms.join(", ")));
                 }
                 Some(_) => {}
                 None => self
                     .unsupported_errors
-                    .push(format!("cannot resolve SYMMETRY condition or wrapper in {sym_name}")),
+                    .push(format!("cannot resolve SYMMETRY {sym_name}. Spock supports only permutations of whole sets of model values. Try removing SYMMETRY from the .cfg to check the full state space.")),
             }
         }
 
