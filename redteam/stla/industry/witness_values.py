@@ -316,6 +316,13 @@ class Schema:
 
         if binding(symbol, "Atom") != encoded:
             raise Unsupported
+        # Match the actual initial state, not a similarly shaped map in a
+        # different action. The ordered emitter names each field before use.
+        bodies = re.findall(r"^    action init\(\) -> State \{\n(.*?)^    \}$",
+                            self.code, re.MULTILINE | re.DOTALL)
+        if len(bodies) != 1 or bodies[0].count("        State {\n") != 1:
+            raise Unsupported
+        bindings, fields = bodies[0].split("        State {\n")
         seen = set()
         for field, keys, origin, label in unions:
             const = self.snake(origin).upper()
@@ -323,9 +330,15 @@ class Schema:
                 raise Unsupported
             seen.add(const)
             field = self.snake(field)
-            init = rf"^ +{field}: \{{({IDENT}) -> {symbol} for \1: {keys}\}},$"
-            if len(re.findall(init, self.code, re.MULTILINE)) != 1:
+            value = rf"\{{({IDENT}) -> {symbol} for \1: {keys}\}}"
+            if len(re.findall(rf"^            {field}(?:,|:)", fields, re.MULTILINE)) != 1:
                 raise Unsupported
+            if not re.search(rf"^            {field}: {value},$", fields, re.MULTILINE):
+                bound = rf"^        let {field}: Map<{keys}, Atom> = {value};$"
+                if (not re.search(rf"^            {field},$", fields, re.MULTILINE)
+                        or not re.search(bound, bindings, re.MULTILINE)
+                        or len(re.findall(rf"\blet\s+{field}\b", bindings)) != 1):
+                    raise Unsupported
             assigned = re.findall(rf"^[ \t]+{origin}\s*=\s*\{{([^{{}}]*)\}}[ \t]*$", self.config, re.MULTILINE)
             if len(assigned) != 1 or len(re.findall(rf"\b{origin}\s*=", self.config)) != 1:
                 raise Unsupported

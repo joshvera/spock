@@ -743,6 +743,27 @@ const NONE: Atom;
                        code=code or self.code, source=self.source if source is None else source)
         self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
 
+    def test_bound_map_initializer_requires_the_same_sentinel_and_field(self):
+        bindings = """        let phase: Map<Keys, Atom> = {k -> NONE for k: Keys};
+        let reports: Map<Keys, Atom> = {k -> NONE for k: Keys};
+        State {
+            phase,
+            reports,
+        }"""
+        inline = self.code[self.code.index("        State {"):self.code.index("\n    }")]
+        code = self.code.replace(inline, bindings)
+        self.check(code=code, valid=True)
+        self.check(code=code, first="none_atom")
+        for old, new in (
+            ("-> NONE", "-> a"), ("k: Keys", "k: Other"),
+            ("let phase: Map<Keys", "let phase: Map<Other"),
+            ("phase,", "phase: reports,"), ("phase,", "reports,"),
+            ("let phase:", "let phase: Atom = a;\n        let phase:"),
+            ("action init()", "action other()"),
+        ):
+            with self.subTest(new=new):
+                self.check(code=code.replace(old, new, 1))
+
     def test_quoted_sentinel_cannot_be_confused_with_bare_model_values(self):
         self.check(valid=True)
         self.check(first="none_atom")
