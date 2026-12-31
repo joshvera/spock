@@ -7683,7 +7683,11 @@ impl<'a> Emitter<'a> {
                             }
                             _ => None,
                         };
-                        if let Some((lo_opt, hi_s)) = bounds_lo_hi {
+                        let mut deps = HashSet::new();
+                        free_idents(codomain, &mut deps);
+                        if let Some((lo_opt, hi_s)) = bounds_lo_hi
+                            && !deps.contains(nvar)
+                        {
                             let elem_ty_str = match self.guess_expr_ty(codomain, scope) {
                                 Some(Ty::Set(et)) => et.render(),
                                 _ => match expected {
@@ -7709,7 +7713,15 @@ impl<'a> Emitter<'a> {
                             return format!("{helper}({s_str}, {hi_s})");
                         }
                     }
-                    let s = self.emit_expr(rhs, scope, None);
+                    // Sparse or length-dependent sequence domains need the
+                    // exact-length generator inside the comprehension. Pass
+                    // the extra set layer that UNION removes.
+                    let sets = expected
+                        .filter(
+                            |ty| matches!(ty, Ty::Set(item) if matches!(item.as_ref(), Ty::Seq(_))),
+                        )
+                        .map(|ty| Ty::Set(Box::new(ty.clone())));
+                    let s = self.emit_expr(rhs, scope, sets.as_ref());
                     format!("{}.flatten()", wrap_recv(&s, rhs))
                 }
                 PrefixOp::Enabled => self.explicit_enabled(rhs, scope),
