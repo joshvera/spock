@@ -336,6 +336,33 @@ pub fn detect_inline_subactions(
             }
         }
     }
+    // A wrapper around a partial update is itself partial. Emitting it as
+    // a standalone action loses the concrete arguments from its caller,
+    // including the tag that determines a message record's constructor.
+    loop {
+        let before = out.len();
+        for def in &module.defs {
+            if spec.init_op.as_deref() == Some(&def.name)
+                || spec.next_op.as_deref() == Some(&def.name)
+                || top_next_arms.contains(&def.name)
+                || out.contains(&def.name)
+                || !env.ops.get(&def.name).is_some_and(|s| s.is_action && !s.is_temporal)
+            {
+                continue;
+            }
+            let parts = split_conjuncts(&def.body);
+            if let [part] = parts.as_slice()
+                && let ExprKind::Apply { callee, .. } = &part.kind
+                && let ExprKind::Ident(name) = &callee.kind
+                && out.contains(name)
+            {
+                out.insert(def.name.clone());
+            }
+        }
+        if out.len() == before {
+            break;
+        }
+    }
     out
 }
 
