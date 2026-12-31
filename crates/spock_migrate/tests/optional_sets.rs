@@ -85,3 +85,35 @@ Bad == current.members \notin SUBSET Clients
 ====",
     );
 }
+
+#[test]
+fn named_initial_set_uses_the_state_tuple_payload_for_absence() {
+    let source = r"---- MODULE Slots ----
+CONSTANTS Workers, Values, NIL
+VARIABLE slot
+Empty == {<<w, NIL>> : w \in Workers}
+Init == slot \in Empty
+Next == \E w \in Workers, v \in Values : slot' = <<w, v>>
+TypeOK == slot \in (Workers \X (Values \cup {NIL}))
+Absent == slot[2] = NIL
+====";
+    for optimize in [true, false] {
+        for inv in ["TypeOK", "Absent"] {
+            let cfg = format!(
+                "CONSTANTS Workers = {{w1,w2}}\nValues = {{v1,v2}}\nNIL = NIL\nINIT Init\nNEXT Next\nINVARIANT {inv}\n"
+            );
+            let out =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            assert!(out.diagnostics.is_empty(), "{:?}\n{}", out.diagnostics, out.code);
+            let p = spock_types::load("slots.spock", &out.code, None).unwrap();
+            let report = check(&p, &Options { workers: 1, ..Options::exact() });
+            match (inv, report.outcome) {
+                ("TypeOK", Outcome::Ok) => assert_eq!(report.distinct, 6),
+                ("Absent", Outcome::InvariantViolated { trace, .. }) => assert_eq!(trace.len(), 2),
+                (_, other) => panic!("{other:?}\n{}", out.code),
+            }
+        }
+    }
+}

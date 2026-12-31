@@ -4446,6 +4446,16 @@ fn infer_expr(
                                 return Ty::Bool;
                             }
                             let u = solver.unify(&lt, &rich);
+                            // Membership can constrain a named set's unresolved
+                            // payload, including the element carried by None.
+                            if matches!(&rhs.kind, ExprKind::Ident(name) if op_sigs.contains_key(name))
+                                && let Ty::Set(element) = solver.resolve(&rt)
+                                && ty_has_var(&element)
+                                && let Some(filled) =
+                                    fill_override_vars(&element, &solver.resolve(&u))
+                            {
+                                solver.unify(&element, &filled);
+                            }
                             env.vars.insert(v.clone(), u);
                             return Ty::Bool;
                         }
