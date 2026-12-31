@@ -1,5 +1,7 @@
 //! Compare a migrated model with TLC's independently generated DOT graph.
 //! Run through redteam/voiys/graphs.py, which validates the TLC completion log.
+#[path = "tlc/split.rs"]
+mod split;
 #[path = "tlc/values.rs"]
 mod values;
 use rustc_hash::FxHashMap;
@@ -164,9 +166,10 @@ fn compare() -> Result<Json, String> {
     let source = fs::read_to_string("probe.spock").map_err(|e| e.to_string())?;
     let p =
         spock_types::load("probe.spock", &source, Some("probe")).map_err(|e| format!("{e:?}"))?;
-    let fields = p.state_fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>();
     let log = fs::read_to_string("migration.log").map_err(|e| e.to_string())?;
     let (strings, sentinel, variants) = values::metadata(&log)?;
+    let layout = split::Layout::new(&p, &log, &variants)?;
+    let fields = layout.names.iter().map(String::as_str).collect::<Vec<_>>();
     let opts = GraphOptions { max_states: limit, ..GraphOptions::default() };
     let mut g = explore_graph(&p, &opts)?;
     if g.truncated
@@ -187,10 +190,9 @@ fn compare() -> Result<Json, String> {
             g.states
                 .iter()
                 .map(|state| {
-                    let vals = state
-                        .iter()
-                        .map(|v| values::translated(&p, v, &strings, sentinel, &variants, names))
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let vals = layout.decode(state, |v| {
+                        values::translated(&p, v, &strings, sentinel, &variants, names)
+                    })?;
                     table.get(&vals).copied().ok_or_else(|| ABSENT.to_string())
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -335,6 +337,56 @@ TypeOK == /\ inbox \subseteq Messages /\ ready \in [All -> BOOLEAN]
             }
         }
         assert!(decode(&damaged).is_err());
+    }
+
+    #[test]
+    fn split_sets_require_a_complete_typed_partition() {
+        let source = r#"---- MODULE Channel ----
+VARIABLE msgs
+Message == [type: {"1a"}, fromPeer: {1}] \cup [type: {"1b"}, seq: {2}]
+Init == msgs = {}
+Next == \/ msgs' = msgs \cup {[type |-> "1a", fromPeer |-> 1]}
+        \/ msgs' = msgs \cup {[type |-> "1b", seq |-> 2]}
+TypeOK == msgs \subseteq Message
+===="#;
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK";
+        let m = spock_migrate::migrate_str(
+            source,
+            Some(cfg),
+            &spock_migrate::MigrateOptions { optimize: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+        let p = spock_types::load("channel.spock", &m.code, None).unwrap();
+        let g = explore_graph(&p, &GraphOptions::default()).unwrap();
+        let log =
+            m.optimizations_applied.iter().map(|line| format!("  - {line}\n")).collect::<String>();
+        assert!(log.contains("tag-set splitting:"), "{log}\n{}", m.code);
+        let (strings, sentinel, variants) = values::metadata(&log).unwrap();
+        let layout = split::Layout::new(&p, &log, &variants).unwrap();
+        assert_eq!(layout.names, ["msgs"]);
+        let mut names = values::RecordNames::default();
+        let states = g
+            .states
+            .iter()
+            .map(|state| {
+                layout
+                    .decode(state, |v| {
+                        values::translated(&p, v, &strings, sentinel, &variants, &mut names)
+                    })
+                    .unwrap()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(states.len(), 4);
+        let both = values::state(
+            r#"msgs = {[type |-> "1a",fromPeer |-> 1],[type |-> "1b",seq |-> 2]}"#,
+            &["msgs"],
+        )
+        .unwrap();
+        assert!(states.contains(&both));
+        assert!(split::Layout::new(&p, &log.replace("into 2", "into 3"), &variants).is_err());
+        assert!(split::Layout::new(&p, &log.repeat(2), &variants).is_err());
+        assert!(split::Layout::new(&p, &log, &values::Variants::new()).is_err());
     }
 
     #[test]

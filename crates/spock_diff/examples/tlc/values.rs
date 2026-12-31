@@ -117,7 +117,7 @@ pub fn metadata(log: &str) -> Result<(Strings, Option<&str>, Variants), String> 
     Ok((strings, sentinel, variants))
 }
 
-fn map(mut entries: Vec<(V, V)>) -> Result<V, String> {
+pub(super) fn map(mut entries: Vec<(V, V)>) -> Result<V, String> {
     entries.sort_unstable();
     if entries.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err("duplicate function key".into());
