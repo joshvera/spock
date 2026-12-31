@@ -1017,9 +1017,9 @@ Spec == Init /\ [][Next]_y_
 
 #[test]
 fn migrate_init_transitive_assign_deps_order_before_predicate() {
-    // Regression: `x = ReadY` depends transitively on `y` through helper `ReadY`.
-    // `y = 2` must be bound before `x = ReadY` (not rejected as unbound `y`).
-    let tla = r#"
+    // TLC evaluates Init conjuncts left to right: reading `y` via `ReadY` before `y = 2`
+    // is an evaluation error (TLC 2.19 rc=75), whereas binding `y = 2` first succeeds.
+    let tla_x_first = r#"
 ---- MODULE TransitiveAssign ----
 EXTENDS Naturals
 VARIABLES x, y
@@ -1032,9 +1032,9 @@ Spec == Init /\ [][Next]_vars
 ====
 "#;
     let cfg = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n";
-    let (opt_code, opt_report) = migrate_and_check(tla, cfg);
+    let (opt_code, opt_report) = migrate_and_check(tla_x_first, cfg);
     let raw_opts = MigrateOptions { optimize: false, ..MigrateOptions::default() };
-    let raw_out = migrate_str(tla, Some(cfg), &raw_opts).expect("raw migrate");
+    let raw_out = migrate_str(tla_x_first, Some(cfg), &raw_opts).expect("raw migrate");
     assert!(
         raw_out.typecheck_errors.is_empty(),
         "{:?}\n{}",
@@ -1043,10 +1043,36 @@ Spec == Init /\ [][Next]_vars
     );
     let raw_report = check_migrated(&raw_out.code);
 
-    assert_eq!(opt_report.outcome, spock_engine::Outcome::Ok, "{opt_code}");
-    assert!(!opt_code.contains("let init_state = State"), "{opt_code}");
-    assert_eq!(opt_report.distinct, 1, "{opt_code}");
-    assert_eq!(opt_report.distinct, raw_report.distinct, "{opt_code}");
+    assert!(
+        matches!(opt_report.outcome, spock_engine::Outcome::Error { .. }),
+        "x-first opt should error like TLC: {:?}\n{opt_code}",
+        opt_report.outcome
+    );
+    assert!(
+        matches!(raw_report.outcome, spock_engine::Outcome::Error { .. }),
+        "x-first no-opt should error like TLC: {:?}\n{}",
+        raw_report.outcome,
+        raw_out.code
+    );
+
+    // Well-ordered counterpart: `y = 2` before `x = ReadY` passes with 1 distinct state.
+    let tla_y_first = tla_x_first
+        .replace("Init == x = ReadY /\\ y = 2 /\\ Good", "Init == y = 2 /\\ x = ReadY /\\ Good");
+    let (opt_ok_code, opt_ok_report) = migrate_and_check(&tla_y_first, cfg);
+    let raw_ok_out = migrate_str(&tla_y_first, Some(cfg), &raw_opts).expect("raw migrate y-first");
+    assert!(
+        raw_ok_out.typecheck_errors.is_empty(),
+        "{:?}\n{}",
+        raw_ok_out.typecheck_errors,
+        raw_ok_out.code
+    );
+    let raw_ok_report = check_migrated(&raw_ok_out.code);
+
+    assert_eq!(opt_ok_report.outcome, spock_engine::Outcome::Ok, "{opt_ok_code}");
+    assert!(!opt_ok_code.contains("let init_state = State"), "{opt_ok_code}");
+    assert_eq!(opt_ok_report.distinct, 1, "{opt_ok_code}");
+    assert_eq!(raw_ok_report.outcome, spock_engine::Outcome::Ok, "{}", raw_ok_out.code);
+    assert_eq!(opt_ok_report.distinct, raw_ok_report.distinct, "{opt_ok_code}");
 }
 
 #[test]

@@ -27,6 +27,9 @@ jobs:
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,6 +56,7 @@ jobs:
       - run: z3 --version
       - run: bun .github/scripts/release-ci.ts bootstrap-gc
       - run: cargo gc fmt --all -- --check
+      - run: df -h /
       # GPU parity needs Metal or CUDA, which hosted Linux runners lack; it runs on a GPU host before tagging.
       - run: cargo gc test --workspace --exclude spock_gpu --locked --no-fail-fast --config 'profile.dev.package."*".opt-level=0'
       - run: cargo gc test -p spock_trace --all-features --locked --no-fail-fast --config 'profile.dev.package."*".opt-level=0'
@@ -66,8 +70,14 @@ jobs:
         env:
           SPOCK_SLEEP_AFTER: "0"
       - run: python3 redteam/engine/sleep_diff_control.py
+      - name: Free dev build artifacts before release build
+        run: |
+          df -h /
+          cargo clean --profile dev
+          df -h /
       - name: Build release spock binary for differential and integration checks
         run: cargo gc build --release -p spock-cli --locked
+      - run: df -h /
       - name: Check vendored TLA+ fixtures and offline industrial regressions
         run: |
           python3 -m unittest discover -s redteam/stla

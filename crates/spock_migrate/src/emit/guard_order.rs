@@ -5,6 +5,182 @@
 use super::*;
 
 impl Emitter<'_> {
+    // Counting an alternative eagerly must not expose errors in a later
+    // witness before the current action finishes. A literal test on a
+    // total map at a key in its finite domain cannot fail.
+    fn total_guard_lookup(&self, bounds: &[QuantBound], test: &Expr, scope: &Scope) -> bool {
+        let [bound] = bounds else { return false };
+        let [BoundPat::Ident(name)] = bound.pats.as_slice() else { return false };
+        let ExprKind::Ident(set) = &bound.domain.kind else { return false };
+        let literal =
+            |e: &Expr| matches!(e.kind, ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_));
+        let literal_set =
+            |e: &Expr| matches!(&e.kind, ExprKind::SetLit(xs) if xs.iter().all(literal));
+        let lookup = match &test.kind {
+            ExprKind::Infix(InfixOp::Eq | InfixOp::Neq, a, b) if literal(b) => a,
+            ExprKind::Infix(InfixOp::In, a, b) if literal_set(b) => a,
+            _ => return false,
+        };
+        let ExprKind::FuncApply { base, args } = &lookup.kind else { return false };
+        let ExprKind::Ident(map) = &base.kind else { return false };
+        let [arg] = args.as_slice() else { return false };
+        let Some(Ty::Map(key, _)) = self.env.vars.get(map) else { return false };
+        !scope.locals.contains_key(map)
+            && !scope.locals.contains_key(set)
+            && map != name
+            && self.env.atom_types.contains_key(set)
+            && self.env.total_maps.contains(map)
+            && self.env.set_def_types.get(set) == Some(key.as_ref())
+            && matches!(&arg.kind, ExprKind::Ident(n) if n == name)
+    }
+
+    // In an action, every choice of one witness per universal binding
+    // generates a successor. Count satisfying witnesses per key, keeping
+    // equal counts distinct, and stream the product as a range.
+    pub(super) fn universal_witnesses(&mut self, guard: &Expr, scope: &Scope) -> Option<String> {
+        let (enabled, guard) = match &guard.kind {
+            ExprKind::Infix(InfixOp::Implies, p, g) => (Some(p), g.as_ref()),
+            _ => (None, guard),
+        };
+        // Expand only a named universal at the head of this action guard.
+        let named = if let ExprKind::Ident(id) = &guard.kind
+            && matches!(
+                self.defs.get(id.as_str())?.body.kind,
+                ExprKind::Quant { kind: QuantKind::Forall, .. }
+            ) {
+            self.guard_body(guard, scope)
+        } else {
+            None
+        };
+        let ExprKind::Quant { kind: QuantKind::Forall, bounds, body } =
+            &named.as_ref().unwrap_or(guard).kind
+        else {
+            return None;
+        };
+        let [bound] = bounds.as_slice() else { return None };
+        let [BoundPat::Ident(name)] = bound.pats.as_slice() else { return None };
+        if self.empty_binder(bounds)
+            || matches!(&bound.domain.kind, ExprKind::Ident(n) if self.split_vars.contains_key(n))
+        {
+            return None;
+        }
+        let (premise, goal) = match &body.kind {
+            ExprKind::Infix(InfixOp::Implies, p, g) => (Some(p), g.as_ref()),
+            _ => (None, body.as_ref()),
+        };
+        let mut outer = scope.clone();
+        let mut local = scope.clone();
+        local.locals.insert(name.clone(), to_snake(name));
+        // The independent choice at each key is either the left action
+        // or one of the successful witnesses on the right.
+        let alternatives = split_disjuncts(goal);
+        let (extra, goal) = if let [left, right] = alternatives.as_slice()
+            && premise.is_none()
+            && self.total_guard_lookup(bounds, left, scope)
+            && let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = &right.kind
+            && self.total_guard_lookup(bounds, body, &local)
+        {
+            (Some(*left), *right)
+        } else if named.is_some() {
+            return None;
+        } else {
+            (None, goal)
+        };
+        let expanded = self.guard_body(goal, &local);
+        let ExprKind::Quant { kind: QuantKind::Exists, bounds: domains, body: test } =
+            &expanded.as_ref().unwrap_or(goal).kind
+        else {
+            return None;
+        };
+        let binder = self.emit_binders_into(bounds, scope, &mut outer);
+        let key = outer.locals.get(name)?.clone();
+        let ty = outer.local_tys.get(name)?.render();
+        // A second existential binds an independent witness. Include all
+        // binders in the key so the set cannot merge distinct assignments.
+        let (first, domain, mut inner) = self.guard_witness(domains, &outer)?;
+        let mut bindings = vec![format!("{first} in {domain}")];
+        let mut witnesses = vec![first];
+        let mut leaf = (**test).clone();
+        loop {
+            match &leaf.kind {
+                ExprKind::Let { defs, body }
+                    if defs.iter().all(|d| d.params.is_empty() && !d.is_recursive) =>
+                {
+                    let mut expanded = (**body).clone();
+                    for d in defs.iter().rev() {
+                        expanded = subst_expr(
+                            &expanded,
+                            &HashMap::from([(d.name.clone(), d.body.clone())]),
+                        );
+                    }
+                    leaf = expanded;
+                }
+                ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
+                    let (next, values, nested) = self.guard_witness(bounds, &inner)?;
+                    bindings.push(format!("{next} in {values}"));
+                    witnesses.push(next);
+                    inner = nested;
+                    inner.reserved_locals.extend(witnesses.iter().cloned());
+                    leaf = (**body).clone();
+                }
+                _ => break,
+            }
+        }
+        let entries = if witnesses.len() == 1 {
+            witnesses.pop()?
+        } else {
+            format!("({})", witnesses.join(", "))
+        };
+        let binders = bindings.join(", ");
+        let arms = self.guard_paths(&leaf, &inner, 8).unwrap_or_else(|| vec![leaf]);
+        let count = arms
+            .iter()
+            .map(|arm| {
+                let predicate = self.emit_guard_value(arm, &inner);
+                format!("{{{entries} for {binders} if {predicate}}}.len()")
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let count = if let Some(left) = extra {
+            let test = group_condition(self.emit_guard_value(left, &outer));
+            format!("(if {test} {{ 1 }} else {{ 0 }}) + ({count})")
+        } else {
+            count
+        };
+        let count = if let Some(p) = premise {
+            let cond = group_condition(self.emit_expr(p, &outer, Some(&Ty::Bool)));
+            format!("if {cond} {{ {count} }} else {{ 1 }}")
+        } else {
+            count
+        };
+        let positive = format!("({count}) > 0");
+        let valid = self
+            .ordered_all(bounds, &outer, &positive)
+            .unwrap_or_else(|| format!("all {binder} {{ {positive} }}"));
+        let mut helper = format!("_guard_product_{}", self.extra_helpers.len());
+        while self.op_names.values().any(|n| n == &helper) {
+            helper.push('_');
+        }
+        let code = format!(
+            "fn {helper}(xs: Set<({ty}, Int)>) -> Int {{\n    if xs.is_empty() {{ 1 }} else {{\n        let x = choose i in xs {{ true }};\n        x.1 * {helper}(xs - {{x}})\n    }}\n}}"
+        );
+        self.extra_helpers.push((helper.clone(), code));
+        // Do not recurse over deterministic bindings. With every factor
+        // at least two, recursion is bounded by the width of the count.
+        let entry = fresh_local_name("guard_entry", &outer);
+        let product = format!(
+            "{helper}({{{entry} for {entry} in {{({key}, {count}) for {binder}}} if {entry}.1 > 1}})"
+        );
+        let (valid, product) = if let Some(p) = enabled {
+            let cond = group_condition(self.emit_expr(p, scope, Some(&Ty::Bool)));
+            (format!("({cond}) ==> ({valid})"), format!("if {cond} {{ {product} }} else {{ 1 }}"))
+        } else {
+            (valid, product)
+        };
+        let path = fresh_local_name("guard_path", scope);
+        Some(format!("require {valid}; let {path} = one_of(1..=({product}));"))
+    }
+
     pub(super) fn emit_init_guard(
         &mut self,
         expr: &Expr,
@@ -153,9 +329,30 @@ impl Emitter<'_> {
 fn interval(bounds: &[QuantBound]) -> Option<(&str, i64, i64)> {
     let [bound] = bounds else { return None };
     let [BoundPat::Ident(name)] = bound.pats.as_slice() else { return None };
-    let ExprKind::Infix(InfixOp::Range, lo, hi) = &bound.domain.kind else { return None };
-    let (ExprKind::Int(lo), ExprKind::Int(hi)) = (&lo.kind, &hi.kind) else { return None };
-    (*lo >= 0 && hi.checked_sub(*lo)? >= 2).then_some((name.as_str(), *lo, *hi))
+    let (lo, hi) = match &bound.domain.kind {
+        ExprKind::Infix(InfixOp::Range, lo, hi) => {
+            let (ExprKind::Int(lo), ExprKind::Int(hi)) = (&lo.kind, &hi.kind) else { return None };
+            (*lo, *hi)
+        }
+        // Ascending consecutive literal integers have the same enumeration
+        // as an interval. Checking every element avoids filling holes or
+        // dropping a demanded expression between the endpoints.
+        ExprKind::SetLit(items) => {
+            let (first, rest) = items.split_first()?;
+            let ExprKind::Int(lo) = first.kind else { return None };
+            let mut hi = lo;
+            for item in rest {
+                let ExprKind::Int(n) = item.kind else { return None };
+                if n != hi.checked_add(1)? {
+                    return None;
+                }
+                hi = n;
+            }
+            (lo, hi)
+        }
+        _ => return None,
+    };
+    (lo >= 0 && hi.checked_sub(lo)? >= 2).then_some((name.as_str(), lo, hi))
 }
 
 pub(super) fn has_interval(expr: &Expr) -> bool {

@@ -45,3 +45,28 @@ modules TLC needs, and how to fetch them:
 $ cargo gc build --release -p spock-cli -p spock_oracle
 $ target/release/spock_oracle --examples <tlaplus/Examples>
 ```
+
+## Replaying TLC offline
+
+Run the oracle against the checked-in [TLC answers](tlc_answers.json) without installing
+Java or downloading Examples. A quick check of three models takes this form.
+
+```sh
+target/release/spock_oracle --answers specs/tlc_answers.json --filter die_hard --min-compared 3
+```
+
+Omit the filter and use `--min-compared 185` for the whole set. The oracle checks the
+configuration and its edits, including action composition. A missing or duplicate answer
+fails the run. The minimum counts full and partial matches. A skipped pair contributes zero.
+For a fresh recording, run the same build command above, then use
+`target/release/spock_oracle --examples <tlaplus/Examples> --record /tmp/tlc_answers.json --no-cache`.
+Review changes to the inputs and the recorded outcomes together before updating the file.
+
+The first 180 answers come from [Josh Vera’s Vrai recording](https://github.com/vrai-lang/vrai/blob/629495b71fecce3ecea697204e1f290af7996699/spock/specs/tlc_answers.json).
+Nine action-composition flags come from the [matching pair declarations](https://github.com/vrai-lang/vrai/blob/629495b71fecce3ecea697204e1f290af7996699/spock/specs/pairs.json).
+The five additional configurations use the same [Examples revision](https://github.com/tlaplus/Examples/tree/efba04f0a2b0bafea3959d7564c0a3d4019b1cea)
+and [TLC build 6926ea7](https://github.com/vrai-lang/vrai/releases/tag/tlc-6926ea7)
+with SHA-256 `774754af3f523cc7c33185fe54af8db09323031c838aa04f27722340254a9017`.
+The replicated log is expected to violate `InSync`. TLC warns about symmetry and
+liveness on KVsnap. A separate run without symmetry also passed, exploring 189,664 states.
+The fixture keeps the original configuration and its 32,293 distinct states.

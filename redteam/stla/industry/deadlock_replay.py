@@ -93,3 +93,28 @@ def wrapper(source, config, path):
         f"SpockWitnessSpec == SpockWitnessInit /\\ [][SpockWitnessStep]_vars{fairness}\n"
     )
     return module, CONFIG.sub(r"\1SpockWitnessSpec", config)
+
+
+def restrict_initial(config, path):
+    """Narrow only the set of starts, leaving the entire step relation intact.
+
+    Conjoining a state predicate with a temporal specification restricts
+    its first state. This needs no reconstruction of Next or of the frame
+    tuple. The complete typed trace still has to match on replay.
+    """
+    if not isinstance(path, DeadlockPath):
+        return None
+    cfg = configuration_text(config)
+    if (not cfg or re.search(r"\b(?:SpockWitness\w*|ALIAS|VIEW|SYMMETRY|(?:ACTION_)?CONSTRAINTS?)\b", cfg)
+            or len(re.findall(r"\b(?:INIT|SPECIFICATION)\b", cfg)) != 1):
+        return None
+    entry = re.compile(rf"^[ \t]*(INIT|SPECIFICATION)\s+({IDENT})[ \t]*$", re.MULTILINE)
+    matches = list(entry.finditer(config))
+    if len(matches) != 1 or entry.findall(cfg) != [matches[0].groups()]:
+        return None
+    match = matches[0]
+    if len(re.findall(r"\bNEXT\b", cfg)) != int(match[1] == "INIT"):
+        return None
+    first = path.allowed.splitlines()[0]
+    body = f"SpockWitnessStart == {match[2]} /\\ {first}\n"
+    return body, config[:match.start(2)] + "SpockWitnessStart" + config[match.end(2):]

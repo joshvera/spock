@@ -653,6 +653,21 @@ fn assumptions_are_functions_of_the_constants_and_may_be_all_a_model_checks() {
 }
 
 #[test]
+fn a_real_fairness_view_cannot_hide_a_ghost_target_comparison() {
+    let source = "
+struct State { x: Int, #g: Int }
+impl State {
+    action init() -> State { State { x: 0, #g: 0 } }
+    action next(self) -> State { self }
+    fn request() -> Fairness { [strongly_fair(State::next, changes: fn(s: State) { s.x })] }
+}
+model m { init = State::init; next = State::next; properties = [State::request]; }
+";
+    let error = load("ghost.spock", source, Some("m")).expect_err("unchecked ghost comparison");
+    assert!(error.to_string().contains("action guard"), "{error}");
+}
+
+#[test]
 fn a_property_may_be_a_fairness() {
     let path = format!("{}/tests/files/inline.spock", env!("CARGO_MANIFEST_DIR"));
     let source = |properties: &str| {

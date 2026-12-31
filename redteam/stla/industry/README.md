@@ -2,7 +2,7 @@
 
 The [sTLA+ industry table](https://github.com/vjeux/stlaplus/blob/a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6/BENCHMARKS.md) reports 1,336 results across 60 projects. The [methodology](https://github.com/vjeux/stlaplus/releases/tag/v1.0.0) describes selection and exclusions. At this revision neither source specifies the exact configuration list or all source revisions. This is a pinned reconstruction. A candidate is a module paired with a configuration, including fault injections, intentional errors, timeouts and inputs that may not work in sTLA+. Do not divide a Spock result by 1,336.
 
-See the [current comparison](ROUND6.md) for verified configurations and remaining gaps. The [fifth pass](ROUND5.md) covers DurableHandles and Apalache. The [fourth pass](ROUND4.md) includes the most recent performance results and timing methodology. The [first](RESULTS.md), [second](ROUND2.md) and [third](ROUND3.md) passes are preserved for comparison.
+See the [current comparison](ROUND9.md) for verified configurations and remaining gaps. The [eighth pass](ROUND8.md) covers KRaft safety models and symmetry controls. The [seventh pass](ROUND7.md) covers LedgerProtocol and FastAddIndex. The [sixth pass](ROUND6.md) covers MongoDB and LangGraph. The [fifth pass](ROUND5.md) covers DurableHandles and Apalache. The [fourth pass](ROUND4.md) includes the most recent performance results and timing methodology. The [first](RESULTS.md), [second](ROUND2.md) and [third](ROUND3.md) passes are preserved for comparison.
 
 ## Run from the Spock root
 
@@ -53,6 +53,10 @@ Spock migrates the original inputs and checks the result with one worker, no cac
 
 Use `--workers 8` to give both tools eight workers. With `--repeats 3`, each eligible pair has one untimed warm-up and three timed samples. The runner alternates which tool starts first. Wall times include launch, isolation and shutdown. Compare sTLA+ to both checking an already imported model and the sum of Spock migration and checking. Summaries use the median and range, with no timing credit for differing graphs, warnings, negative cases, resource limits or an unstable result. A run with no repetitions is for correctness only.
 
+### PlusCal renaming advisories
+
+When sTLA+ reports only that it renamed symbols while parsing a PlusCal algorithm, `--check-advisories` runs both tools again on a scratch copy. The control replaces the two dashes inside the opening `(*--algorithm` comment with spaces. It keeps the generated TLA+ translation, configuration and line positions unchanged. Spock must emit the same code and migration messages. Both searches must succeed without warnings and reproduce the original nonempty state counts and depth. The `controlled-pluscal` verdict records this evidence separately and excludes it from timings. Violations, unchecked properties and multiple warnings remain under review.
+
 ### Constant invariant advisories
 
 sTLA+ warns when a configured invariant contains no state variables and evaluates to true. The default comparison keeps that case under review. Pass `--check-advisories` to run two further checks on temporary copies. The original warning must be the only one, the model must complete a nonempty search with identical counts and depth, and the importer must have no diagnostics.
@@ -69,6 +73,8 @@ A successful replay gives a `replayed-witness` result. If both searches stopped 
 
 ### Alternate deadlock witnesses
 
+For a deadlock or invariant violation with one standalone `SYMMETRY` directive, the replay option can rerun the full sTLA+ search without that directive. The translated Spock code and migration messages must stay identical, apart from an optional notice that Spock already disabled that reduction because fixed atoms share a model-value type. Both reference traces must match the complete Spock trace and the same failure, including the invariant name where applicable. The unreduced sTLA+ run must also match the generated and distinct counts and depth. These cases are marked `unreduced-deadlock` or `unreduced-invariant` and excluded from timing comparisons. The check does not establish the validity of a symmetry reduction.
+
 For simple specifications using `Init` and a tuple of all state variables, the replay option can also check a second deadlock path. A temporary module restricts initial states and intermediate steps to the projected path. Outside the terminal projection it always enables a self-loop. At every state in the terminal projection it checks the entire original transition relation. Thus no earlier state can appear deadlocked due to filtering, and a terminal deadlock has no original successor. Replay still needs the complete typed trace. The temporary configuration changes only the specification name, preserving constants, fairness and checks. The validator rejects overrides, symmetry and user constraints.
 
 These cases report `replayed-deadlock` or `replayed-early-witness` when liveness remains unchecked. The output retains both logs and the generated replay module and configuration. Offline regressions store both logs. Replay cannot certify successful searches or liveness and never earns timing credit.
@@ -76,3 +82,20 @@ These cases report `replayed-deadlock` or `replayed-early-witness` when liveness
 ### Memory for large runs
 
 The offline extended suite allows 8 GiB of virtual address space per Spock check and 240 seconds per process. The short smoke test retains its 4 GiB and 20 second limits. For example, WorkQueueV6 builds a temporal graph of over six million states and can exceed the smaller limit. On the live runner use `--spock-gib 8 --seconds 240` to reproduce those limits. The runner records the Spock limit in `run.json`. This virtual address limit includes reserved stacks. It differs from peak resident memory and from sTLA+'s 4096 MiB heap setting.
+
+### Check assumption-only modules
+
+The twelve pinned Apalache modules with no reachable states and explicit assumptions contain
+183 top-level assumptions. To test them against a local sTLA+ binary on Linux,
+use the same pinned model checkout as the full corpus run.
+
+```sh
+python3 redteam/stla/industry/assumption_controls.py \
+  --spock target/release/spock --stla /path/to/stla --sources /path/to/sources
+```
+
+Use `--fetch` in place of `--sources` to retrieve the pinned files. The runner
+checks the original module, then negates each assumption in its own copy.
+Both checkers must reject the same declaration. A zero-state run alone proves
+nothing about those expressions. These results cover assumption evaluation
+only. They carry no state-search, printed-output or theorem-proof claim.

@@ -74,3 +74,19 @@ Keys == DOMAIN x = {-1, 0}
         2,
     );
 }
+
+#[test]
+fn an_action_can_assign_a_selected_map_in_index_order() {
+    let source = r"---- MODULE Selected ----
+EXTENDS Integers, Sequences
+VARIABLE s
+Init == s = <<0, 0>>
+Tables(D) == {[i \in D |-> i + 1]}
+Next == \E t \in Tables({2, 1}) : s' = t
+Good == Len(s) = 2 /\ (s[1] = 0 \/ (s[1] = 2 /\ s[2] = 3))
+Bad == s[2] = 0
+====";
+    verify(source, "Good", |o| matches!(o, Outcome::Ok), 2);
+    verify(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }), 2);
+    verify(&source.replace("{2, 1}", "{2, 3}"), "Good", |o| matches!(o, Outcome::Error { .. }), 1);
+}

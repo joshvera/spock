@@ -1386,7 +1386,7 @@
       "project": "block/buzz",
       "module": "docs/spec/NipFi.tla",
       "config": "docs/spec/NipFi.cfg",
-      "status": "witness-match",
+      "status": "replayed-deadlock",
       "reference": 11,
       "extended": true
     },
@@ -5810,7 +5810,7 @@
       "project": "hyperledger/iroha",
       "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
       "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_bug_future_evidence_drop.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-invariant",
       "reference": 12,
       "extended": true
     },
@@ -5818,7 +5818,7 @@
       "project": "hyperledger/iroha",
       "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
       "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_bug_future_promotion.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-invariant",
       "reference": 12,
       "extended": true
     },
@@ -5826,7 +5826,7 @@
       "project": "hyperledger/iroha",
       "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
       "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_bug_future_reanchor_clear.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-invariant",
       "reference": 12,
       "extended": true
     },
@@ -5834,7 +5834,7 @@
       "project": "hyperledger/iroha",
       "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
       "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_bug_future_stale_owner.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-invariant",
       "reference": 12,
       "extended": true
     },
@@ -5842,7 +5842,7 @@
       "project": "hyperledger/iroha",
       "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
       "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_bug_height_only_recovery.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-invariant",
       "reference": 12,
       "extended": true
     },
@@ -5858,7 +5858,7 @@
       "project": "hyperledger/iroha",
       "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
       "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_bug_progress_touch.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-invariant",
       "reference": 12,
       "extended": true
     },
@@ -5866,7 +5866,7 @@
       "project": "hyperledger/iroha",
       "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
       "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_bug_promotion_reset.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-witness",
       "reference": 11,
       "extended": true
     },
@@ -5882,7 +5882,7 @@
       "project": "hyperledger/iroha",
       "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
       "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_bug_stale_owner.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-invariant",
       "reference": 12,
       "extended": true
     },
@@ -5890,7 +5890,7 @@
       "project": "hyperledger/iroha",
       "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
       "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_bug_vote_queue.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-invariant",
       "reference": 12,
       "extended": true
     },
@@ -5898,7 +5898,7 @@
       "project": "hyperledger/iroha",
       "module": "docs/formal/sumeragi/SumeragiFrontierRecovery.tla",
       "config": "docs/formal/sumeragi/SumeragiFrontierRecovery_fast.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-witness",
       "reference": 11,
       "extended": true
     },
@@ -6442,7 +6442,7 @@
       "project": "nvidia/stdexec",
       "module": "formal/tla/Task.tla",
       "config": "formal/tla/Task.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-invariant",
       "reference": 12,
       "extended": true
     },
@@ -6458,7 +6458,7 @@
       "project": "nvidia/stdexec",
       "module": "formal/tla/Task.tla",
       "config": "formal/tla/TaskResetLate.cfg",
-      "status": "early-witness",
+      "status": "replayed-early-invariant",
       "reference": 12,
       "extended": true
     },
@@ -7462,6 +7462,206 @@
       "module": "proof/LangGraphHarness.tla",
       "config": "proof/LangGraphHarness_unguarded.cfg",
       "status": "witness-match",
+      "reference": 12
+    },
+    "2c4842c4ce53fed62a94": {
+      "project": "microsoft/tlalink",
+      "module": "tests/TlaLink.Tests/Fixtures/PrimitiveKinds/MCCountingResource.tla",
+      "config": "tests/TlaLink.Tests/Fixtures/PrimitiveKinds/MCCountingResourceWitness.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "302e0f14bae1784742a5": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ControlPlane.tla",
+      "config": "seaweed-block/docs/spec/cfg/S5_red_noUncertain.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "471f8b010bd2ad8f4e5d": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ControlPlane.tla",
+      "config": "seaweed-block/docs/spec/cfg/S5_code.cfg",
+      "status": "witness-match",
+      "reference": 11
+    },
+    "7300d44f48fdffa317bd": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ControlPlane.tla",
+      "config": "seaweed-block/docs/spec/cfg/S5_reach.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "847446141e9199c33c51": {
+      "project": "seaweedfs/seaweedfs",
+      "module": "seaweed-block/docs/spec/ControlPlane.tla",
+      "config": "seaweed-block/docs/spec/cfg/S5_red_noReserve.cfg",
+      "status": "witness-match",
+      "reference": 11
+    },
+    "b9fe1f929380048a1bea": {
+      "project": "microsoft/tlalink",
+      "module": "tests/TlaLink.Tests/Fixtures/PrimitiveKinds/MCCountingResource.tla",
+      "config": "tests/TlaLink.Tests/Fixtures/PrimitiveKinds/MCCountingResource.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "bafb25c0f91550e5292d": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/formal/SessionEventWake.tla",
+      "config": "docs/formal/SessionEventWake_witness.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "extended": true
+    },
+    "e3ecb93277bfa9d90122": {
+      "project": "microsoft/pilotswarm",
+      "module": "docs/formal/SessionEventWake.tla",
+      "config": "docs/formal/SessionEventWake.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "35b393510dcdaee39cab": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/StopToken.tla",
+      "config": "formal/tla/StopTokenNonBlocking.cfg",
+      "status": "early-witness",
+      "reference": 12
+    },
+    "36c81d1417087e39bb20": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_4node_safety.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "3d09b0aa74cbc5345d49": {
+      "project": "informalsystems/modelator-py",
+      "module": "tests/resource/TlcMultipleTraceParse.tla",
+      "config": "tests/resource/TlcMultipleTraceParse.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "53824275ad20377794a5": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence7.tla",
+      "config": "rollcall/tla/Presence7_w1.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "6302d91b104754a0d276": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/CacheOwnership.tla",
+      "config": "verification/helios-lifecycle/CacheOwnership.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "65fefe69d44bec4c0aca": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_symmetric_safety.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "7e5de8d5d8f7985818af": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/StopToken.tla",
+      "config": "formal/tla/StopToken.cfg",
+      "status": "clean-match",
+      "reference": 0
+    },
+    "8801c88a41ab4dbdde32": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence7.tla",
+      "config": "rollcall/tla/Presence7_live.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "8da3156f3f30ad9898b3": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_asymmetric_safety.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "99ea01cb7f80949d297c": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_reconfig_bfs.cfg",
+      "status": "early-witness",
+      "reference": 11
+    },
+    "9aa8b5916aaf683c15fc": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_asymmetric_p2_safety.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "bef29f5bc4fd97441916": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_issue1_partial_partition_livelock.cfg",
+      "status": "early-witness",
+      "reference": 12
+    },
+    "d2d5445061b4c292132a": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_4node_safety.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "d66754aa7bf5dd5f1ba5": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_issue2_lease_deadlock.cfg",
+      "status": "early-witness",
+      "reference": 11
+    },
+    "f2ae592af4f83e6fffca": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_asymmetric.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "fdf8c0aefe35940757bc": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/StopToken.tla",
+      "config": "formal/tla/StopTokenNonAtomic.cfg",
+      "status": "early-witness",
+      "reference": 12
+    },
+    "8c49cb34d1aba49cacc5": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/Associate.tla",
+      "config": "formal/tla/Associate.cfg",
+      "status": "controlled-pluscal",
+      "reference": 0
+    },
+    "2b740c8fa33a4574a09c": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/Associate.tla",
+      "config": "formal/tla/Spawn.cfg",
+      "status": "controlled-pluscal",
+      "reference": 0
+    },
+    "f0c671c1fdea6db23611": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/WITNESS-W8.cfg",
+      "status": "unreduced-invariant",
       "reference": 12
     }
   }

@@ -1880,10 +1880,33 @@ fn fairness_in_a_property_that_cannot_be_written_is_refused() {
     };
     // The subscript names what the property binds.
     refused(CYCLE, "A \\/ T", "\\A i \\in {1, 2} : (WF_(<<x, i>>)(A) => <>(y = i))");
-    // Computed views over an unsaid variable or coupled primed constraints cannot be written out.
+    // Computed views over an unsaid variable remain refused at migration.
     let next = "(A /\\ y' = y) \\/ (A /\\ y' = 1 - y)";
     refused("x' = 1 - x", next, "WF_(x + y)(A) => <>(x = 1)");
-    refused("x' \\in {0, 1} /\\ x' > y'", "x' = 1 - x /\\ y' = y", "WF_x(A) => <>(x = 1)");
+    // Coupled primed constraints with unbound `y'` fault at run time (matching TLC 2.19 rc=255).
+    for optimize in [false, true] {
+        let tla = fairness_model(
+            "x' \\in {0, 1} /\\ x' > y'",
+            "x' = 1 - x /\\ y' = y",
+            "WF_x(A) => <>(x = 1)",
+        );
+        let result =
+            migrate_str(&tla, Some(LIVE_CFG), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(
+            result.typecheck_errors.is_empty(),
+            "optimize={optimize}: {:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        let report = check_migrated("migrated.spock", &result.code);
+        assert!(
+            matches!(report.outcome, Outcome::Error { .. }),
+            "optimize={optimize}: expected runtime Error matching TLC, got {:?}\n{}",
+            report.outcome,
+            result.code
+        );
+    }
     // Actions with an unconstrained bare variable in the subscript or a primed choice are
     // lowered directly to exact enabledness formulas matching TLC.
     assert_ends_as_tlc(
@@ -2153,15 +2176,31 @@ fn an_instance_takes_its_variables_for_independent_in_its_own_fairness() {
     // No step of `A` changes `c`, so `WF_c(A)` says nothing, though `x` does change.
     check("c", "x' = x", "L!Fair", Tlc::Ok(1));
     check("c", "x' = x", "~L!Fair", Tlc::Liveness);
-    // Two variables that stand for one would pass for one.
-    let one = instanced_model(flip, "<<c, d>>", "c <- x, d <- x", "UNCHANGED x", "L!Fair");
-    assert_refuses_fairness(&one, "don't each stand for one of the model's");
+    // The same holds for coincident plain-variable substitutions, with
+    // either weak or strong fairness. A step in the outer model can never
+    // both flip x and keep x unchanged.
+    for mapping in ["c <- x, d <- x", "c <- x + 0, d <- x"] {
+        let one = instanced_model(flip, "<<c, d>>", mapping, "UNCHANGED x", "L!Fair");
+        for clause in ["WF_", "SF_"] {
+            let model = one.replace("Fair == WF_", &format!("Fair == {clause}"));
+            assert_ends_as_tlc(mapping, &model, LIVE_CFG, Tlc::Liveness);
+        }
+    }
+    // If both variables flip, an actual step can satisfy the obligation.
+    let both = instanced_model(
+        r"d' = 1 - d /\ c' = 1 - c",
+        "<<c, d>>",
+        "c <- x, d <- x",
+        "x' = 1 - x",
+        "L!Fair",
+    );
+    assert_ends_as_tlc("both flip", &both, LIVE_CFG, Tlc::Ok(2));
 }
 
 #[test]
 fn fairness_in_a_property_refuses_a_next_value_for_more_than_a_variable() {
     // Written in `T`, `ENABLED` is over `T`'s variables, so these next values rule each other out.
-    let why = "gives a next value to something that isn't a variable";
+    // Witness-based ENABLED evaluates all 7 models faithfully to match TLC 2.19 (both opt/no-opt).
     let next = r"y' = 1 - y /\ x' = x";
     for a in [
         r"x' = 1 - x /\ UNCHANGED (x + 0)",
@@ -2170,12 +2209,17 @@ fn fairness_in_a_property_refuses_a_next_value_for_more_than_a_variable() {
     ] {
         // With `y` unsaid, and with every variable said.
         for a in [a.to_string(), format!(r"{a} /\ y' = y")] {
-            assert_refuses_fairness(&fairness_model(&a, next, "WF_x(A) => <>(x = 1)"), why);
+            assert_ends_as_tlc(
+                &a,
+                &fairness_model(&a, next, "WF_x(A) => <>(x = 1)"),
+                LIVE_CFG,
+                Tlc::Liveness,
+            );
         }
     }
     let flip = r"d' = 1 - d /\ UNCHANGED c";
     let outer = instanced_model(flip, "d", "c <- x + 0, d <- x", "x' = 1 - x", "WF_x(L!A)");
-    assert_refuses_fairness(&outer, why);
+    assert_ends_as_tlc("WF_x(L!A) c<-x+0 d<-x", &outer, LIVE_CFG, Tlc::Ok(2));
 }
 
 #[test]
@@ -2309,7 +2353,7 @@ fn unaliased_instance_without_with_records_its_own_variables() {
          VARIABLES x, y\ns == x + y\nINSTANCE Low\nvars == <<x, y>>\n\
          Init == x = 0 /\\ y = 0\nNext == y' = 1 - y /\\ x' = x\n\
          Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\nLive == Fair\n====\n";
-    assert_refuses_fairness(refused, "don't each stand for one of the model's");
+    assert_refuses_fairness(refused, "unbound INSTANCE witness s");
 
     // When `Low`'s `Step` assigns `s' = s + 2`, `Low`'s `ENABLED` treats `s'` as independent of
     // `x', y'`, so `Fair` is violated (while an outer fairness in `R` still uses `R`'s variables).
@@ -2769,4 +2813,24 @@ Inv == F[x] = IF x = c1 THEN 1 ELSE 2
         assert_eq!(report.outcome, Outcome::Ok);
         assert_eq!(report.distinct, 2);
     }
+}
+
+#[test]
+fn record_domains_keep_multi_tag_arms_with_exact_nested_fields() {
+    let model = r#"---- MODULE BoundDomain ----
+EXTENDS Integers
+CONSTANT Pool
+VARIABLE owner
+Init == owner = "w1"
+Next == owner' = "w2"
+Inner == [o : Pool]
+AliasInner == Inner
+Arm == [type : {"a", "c"}, x : AliasInner]
+Msg == Arm \cup [type : {"b"}, n : {0, 1}]
+Inv == LET M == Msg IN [type |-> "c", x |-> [o |-> owner]] \in M
+===="#;
+    let cfg = "CONSTANT Pool = {\"w1\", \"w2\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    assert_ends_as_tlc("nested field", model, cfg, Tlc::Ok(2));
+    let bad = model.replace(r#"owner' = "w2""#, r#"owner' = "none""#);
+    assert_ends_as_tlc("nested field outside Pool", &bad, cfg, Tlc::Invariant);
 }

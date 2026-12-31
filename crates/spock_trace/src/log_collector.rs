@@ -21,11 +21,10 @@
 //! ```
 
 use std::{
-    cell::RefCell,
     collections::BTreeMap,
     fmt, io,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -106,15 +105,17 @@ impl Logger {
     /// Installs this logger for the current thread via spock's process-global router.
     ///
     /// Safe to call concurrently from parallel `cargo test` threads: each thread only captures
-    /// its own `log::*!` calls until the returned [`Guard`] is dropped.
+    /// its own `log::*!` calls. The most recently installed live guard takes precedence.
     pub fn try_install_thread(self) -> Result<Guard, SetLoggerError> {
         ensure_router()?;
         let trace = self.trace.clone();
-        let previous = THREAD_SINK.with(|slot| slot.borrow_mut().replace(self));
+        let logger = Arc::new(self);
+        let sinks = THREAD_SINKS.with(Arc::clone);
+        sinks.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::clone(&logger));
         Ok(Guard {
             trace,
-            previous,
-            active: true,
+            sinks,
+            logger: Some(logger),
             #[cfg(feature = "check")]
             expectation: None,
         })
@@ -200,12 +201,12 @@ impl fmt::Debug for Logger {
     }
 }
 
-/// Active thread-scoped `log` capture guard. Dropping it restores any previous thread sink
+/// Active thread-scoped `log` capture guard. Dropping it unregisters only this capture
 /// and, if configured with [`Self::check_on_drop`] or [`expect`], validates the trace.
 pub struct Guard {
     trace: Trace,
-    previous: Option<Logger>,
-    active: bool,
+    sinks: ThreadSinks,
+    logger: Option<Arc<Logger>>,
     #[cfg(feature = "check")]
     expectation: Option<DropExpectation>,
 }
@@ -234,7 +235,7 @@ impl Guard {
         {
             self.expectation = None;
         }
-        self.restore();
+        self.unregister();
         self.trace.clone()
     }
 
@@ -270,7 +271,7 @@ impl Guard {
     /// configured expectation.
     #[cfg(feature = "check")]
     pub fn finish(mut self) -> Result<Matched, Rejected> {
-        self.restore();
+        self.unregister();
         let expectation = self
             .expectation
             .take()
@@ -278,20 +279,17 @@ impl Guard {
         expectation.verify(&self.trace)
     }
 
-    fn restore(&mut self) {
-        if self.active {
-            self.active = false;
-            let prev = self.previous.take();
-            let _ = THREAD_SINK.try_with(|slot| {
-                *slot.borrow_mut() = prev;
-            });
+    fn unregister(&mut self) {
+        if let Some(logger) = self.logger.take() {
+            let mut sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
+            sinks.retain(|sink| !Arc::ptr_eq(sink, &logger));
         }
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.restore();
+        self.unregister();
         #[cfg(feature = "check")]
         if let Some(expectation) = self.expectation.take() {
             expectation.verify_on_drop(&self.trace);
@@ -479,8 +477,19 @@ static ROUTER: Router = Router { global_sinks: Mutex::new(Vec::new()) };
 static ROUTER_STATE: Mutex<Option<bool>> = Mutex::new(None);
 static NEXT_SINK_ID: AtomicU64 = AtomicU64::new(1);
 
+// A guard can be dropped on another thread. Keep its original registry with it.
+type ThreadSinks = Arc<Mutex<Vec<Arc<Logger>>>>;
+
 thread_local! {
-    static THREAD_SINK: RefCell<Option<Logger>> = const { RefCell::new(None) };
+    static THREAD_SINKS: ThreadSinks = ThreadSinks::default();
+}
+
+fn thread_logger() -> Option<Arc<Logger>> {
+    // Release the lock before invoking the user-supplied mapper.
+    THREAD_SINKS
+        .try_with(|sinks| sinks.lock().unwrap_or_else(|p| p.into_inner()).last().cloned())
+        .ok()
+        .flatten()
 }
 
 fn ensure_router() -> Result<&'static Router, SetLoggerError> {
@@ -503,10 +512,7 @@ fn ensure_router() -> Result<&'static Router, SetLoggerError> {
 
 impl Log for Router {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        let thread_hit = THREAD_SINK
-            .try_with(|slot| slot.borrow().as_ref().is_some_and(|l| l.enabled(metadata)))
-            .unwrap_or(false);
-        if thread_hit {
+        if thread_logger().is_some_and(|logger| logger.enabled(metadata)) {
             return true;
         }
         let sinks = self.global_sinks.lock().unwrap_or_else(|p| p.into_inner());
@@ -514,17 +520,8 @@ impl Log for Router {
     }
 
     fn log(&self, record: &Record<'_>) {
-        let handled = THREAD_SINK
-            .try_with(|slot| {
-                if let Some(logger) = slot.borrow().as_ref() {
-                    logger.handle(record);
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        if handled {
+        if let Some(logger) = thread_logger() {
+            logger.handle(record);
             return;
         }
         let sinks = self.global_sinks.lock().unwrap_or_else(|p| p.into_inner());

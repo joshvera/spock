@@ -748,8 +748,13 @@ fn check_witness(
     assumptions: &str,
     query: &str,
 ) -> Result<CheckSat, String> {
+    // cvc5's default instantiation can refute a bad map but returns
+    // incomplete when asked to construct one for a quantified witness.
+    // Enable model-based quantifier instantiation only for these witnesses.
+    let mbqi = session.solver() == Solver::Cvc5 && query.contains("(forall ");
     let sat = session
         .reset()
+        .and_then(|()| if mbqi { session.send("(set-option :mbqi true)\n") } else { Ok(()) })
         .and_then(|()| session.send(&enc.preamble))
         .and_then(|()| session.send(assumptions))
         .and_then(|()| session.send(query))

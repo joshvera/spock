@@ -152,6 +152,17 @@ pub struct Ctl {
     reader: BufReader<File>,
 }
 
+fn invalid_field(field: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("missing or invalid spock_ctl field: {field}"),
+    )
+}
+
+fn reply_u64(reply: &Value, field: &str) -> io::Result<u64> {
+    reply.get(field).and_then(Value::as_u64).ok_or_else(|| invalid_field(field))
+}
+
 impl Ctl {
     /// Open `/dev/spock_ctl`. Fails with `NotFound` when running outside `spock-dst-wasm`.
     pub fn connect() -> io::Result<Self> {
@@ -197,7 +208,7 @@ impl Ctl {
     /// Discard all unsynced dirty VFS writes, reverting every file to its last `fsync` state.
     pub fn vfs_power_loss(&mut self) -> io::Result<u64> {
         let r = self.call(&json!({ "op": "vfs.power_loss" }))?;
-        Ok(r.get("power_losses").and_then(Value::as_u64).unwrap_or(0))
+        reply_u64(&r, "power_losses")
     }
 
     /// Inject `EIO` after `countdown` subsequent VFS writes (`0` = next write fails).
@@ -231,7 +242,7 @@ impl Ctl {
             "offset": offset,
             "xor_mask": xor_mask,
         }))?;
-        Ok(r.get("changed").and_then(Value::as_bool).unwrap_or(false))
+        r.get("changed").and_then(Value::as_bool).ok_or_else(|| invalid_field("changed"))
     }
 
     pub fn vfs_stats(&mut self) -> io::Result<VfsStats> {
@@ -247,13 +258,13 @@ impl Ctl {
     /// Instantly advance both monotonic and wall virtual clocks by `ms` milliseconds.
     pub fn time_advance_ms(&mut self, ms: u64) -> io::Result<u64> {
         let r = self.call(&json!({ "op": "time.advance_ms", "ms": ms }))?;
-        Ok(r.get("wall_ms").and_then(Value::as_u64).unwrap_or(0))
+        reply_u64(&r, "wall_ms")
     }
 
     /// Jump ONLY the wall clock forward or backward by `delta_ms` (NTP skew / leap second).
     pub fn time_jump_wall_ms(&mut self, delta_ms: i64) -> io::Result<u64> {
         let r = self.call(&json!({ "op": "time.jump_wall_ms", "delta_ms": delta_ms }))?;
-        Ok(r.get("wall_ms").and_then(Value::as_u64).unwrap_or(0))
+        reply_u64(&r, "wall_ms")
     }
 
     pub fn net_partition_node(&mut self, node: u32, isolated: bool) -> io::Result<()> {
@@ -324,8 +335,11 @@ impl Ctl {
     }
 
     pub fn trace_read(&mut self, channel: Option<&str>) -> io::Result<Vec<Value>> {
-        let r = self.call(&json!({ "op": "trace.read", "channel": channel }))?;
-        Ok(r.get("events").and_then(Value::as_array).cloned().unwrap_or_default())
+        let mut r = self.call(&json!({ "op": "trace.read", "channel": channel }))?;
+        r.get_mut("events")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .ok_or_else(|| invalid_field("events"))
     }
 
     /// Save a named host-side snapshot of VFS + virtual clocks mid-run.
@@ -442,5 +456,117 @@ impl<A, R> Spy<A, R> {
         A: Clone,
     {
         self.calls.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fmt::Debug, io::Seek};
+
+    use super::*;
+    use tempfile::tempfile;
+
+    fn exchange<T>(
+        op: &str,
+        reply: Value,
+        call: impl FnOnce(&mut Ctl) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut reader = tempfile().unwrap();
+        writeln!(reader, "{reply}").unwrap();
+        reader.rewind().unwrap();
+        let mut ctl = Ctl { reader: BufReader::new(reader), writer: tempfile().unwrap() };
+        let result = call(&mut ctl);
+
+        // Parsing the entire file as one request also catches accidental retries.
+        ctl.writer.rewind().unwrap();
+        let request: Value = serde_json::from_reader(ctl.writer).unwrap();
+        assert_eq!(request["op"], op);
+        result
+    }
+
+    fn check_payload<T: Debug + PartialEq + Serialize>(
+        op: &str,
+        field: &str,
+        call: impl Fn(&mut Ctl) -> io::Result<T>,
+        valid: [T; 2],
+        invalid: &[Value],
+    ) {
+        for expected in valid {
+            let reply = json!({ "ok": true, (field): expected, "extra": 1 });
+            assert_eq!(exchange(op, reply, &call).unwrap(), expected);
+        }
+        let err = exchange(op, json!({ "ok": false, "error": "denied" }), &call).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(err.to_string(), "denied");
+
+        let missing = json!({ "ok": true });
+        let malformed = invalid.iter().map(|value| json!({ "ok": true, (field): value }));
+        for reply in std::iter::once(missing).chain(malformed) {
+            let result = exchange(op, reply.clone(), &call);
+            assert!(
+                matches!(&result, Err(e) if e.kind() == io::ErrorKind::InvalidData),
+                "{op} returned {result:?} for {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn power_loss_requires_unsigned_count() {
+        check_payload(
+            "vfs.power_loss",
+            "power_losses",
+            Ctl::vfs_power_loss,
+            [0, u64::MAX],
+            &[Value::Null, json!("0"), json!(-1), json!(1.5)],
+        );
+    }
+
+    #[test]
+    fn corrupt_file_requires_boolean_changed() {
+        check_payload(
+            "vfs.corrupt_file",
+            "changed",
+            |ctl| ctl.vfs_corrupt_file("data", 0, 1),
+            [false, true],
+            &[Value::Null, json!(0), json!("false")],
+        );
+    }
+
+    #[test]
+    fn advance_requires_unsigned_wall_time() {
+        check_payload(
+            "time.advance_ms",
+            "wall_ms",
+            |ctl| ctl.time_advance_ms(1),
+            [0, 42],
+            &[Value::Null, json!("0"), json!(-1), json!(1.5)],
+        );
+    }
+
+    #[test]
+    fn jump_requires_unsigned_wall_time_even_for_negative_delta() {
+        check_payload(
+            "time.jump_wall_ms",
+            "wall_ms",
+            |ctl| ctl.time_jump_wall_ms(-1),
+            [0, 42],
+            &[Value::Null, json!("0"), json!(-1), json!(1.5)],
+        );
+    }
+
+    #[test]
+    fn trace_read_requires_event_array() {
+        check_payload(
+            "trace.read",
+            "events",
+            |ctl| ctl.trace_read(None),
+            [vec![], vec![json!({ "channel": "clock", "ms": 42 })]],
+            &[Value::Null, json!({}), json!("[]")],
+        );
+    }
+
+    #[test]
+    fn trace_disable_only_requires_acknowledgment() {
+        exchange("trace.disable", json!({ "ok": true }), Ctl::trace_disable).unwrap();
     }
 }

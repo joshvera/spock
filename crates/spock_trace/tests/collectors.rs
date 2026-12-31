@@ -12,7 +12,7 @@ use std::{
 };
 
 use serde_json::json;
-use spock_trace::{Trace, TraceEvent, check_file};
+use spock_trace::{Coverage, CoverageSuite, Matched, Spec, Trace, TraceEvent, check_file};
 use tracing_subscriber::layer::SubscriberExt;
 
 const SPEC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/counter.spock");
@@ -292,18 +292,35 @@ fn raii_expect_guards_validate_on_drop_and_skip_double_panic() {
     assert_eq!(msg, "original assertion failure");
 }
 
-#[test]
-fn coverage_gate_catches_missing_actions_fields_and_stutters() {
-    use spock_trace::{Coverage, CoverageSuite, Spec};
-
-    // 1. counter.spock: leaf action is `State::incr`, fields are `x` and `done`.
+fn counter_matches() -> (Matched, Matched) {
     const COUNTER: Spec<'static> = Spec::new("crates/spock_trace/tests/counter.spock", Some("two"));
 
     // Trivial trace: init + stutter (no action fired, `done` never observed).
     let trivial = Trace::new();
     trivial.init(json!({ "x": 0 }));
     trivial.saw(json!({ "x": 0 }));
-    let m_trivial = COUNTER.assert_conforms(&trivial);
+
+    let full = Trace::new();
+    full.init(json!({ "x": 0, "done": [] }));
+    full.step("incr", ["a"], json!({ "x": 1 }));
+    (COUNTER.assert_conforms(&trivial), COUNTER.assert_conforms(&full))
+}
+
+fn tcommit_matches() -> (Matched, Matched) {
+    const TCOMMIT: Spec<'static> = Spec::new("specs/tcommit.spock", Some("three_rms"));
+    let prepare = Trace::new();
+    prepare.init(json!({ "rm_state": { "r1": "Working", "r2": "Working", "r3": "Working" } }));
+    prepare.step("prepare", ["r1"], json!({ "rm_state[r1]": "Prepared" }));
+
+    let abort = Trace::new();
+    abort.init(json!({ "rm_state": { "r1": "Working", "r2": "Working", "r3": "Working" } }));
+    abort.step("decide", ["r1"], json!({ "rm_state[r1]": "Aborted" }));
+    (TCOMMIT.assert_conforms(&prepare), TCOMMIT.assert_conforms(&abort))
+}
+
+#[test]
+fn coverage_gate_catches_missing_actions_fields_and_stutters() {
+    let (m_trivial, m_full) = counter_matches();
     assert_eq!(m_trivial.leaf_actions, vec!["State::incr"]);
     assert_eq!(m_trivial.spec_fields, vec!["x", "done"]);
     assert_eq!(m_trivial.action_coverage(), (0, 1));
@@ -321,10 +338,6 @@ fn coverage_gate_catches_missing_actions_fields_and_stutters() {
     assert!(err.to_string().contains("stutters 1"), "{err}");
 
     // Complete trace satisfies every gate (including short action name `"incr"`).
-    let full = Trace::new();
-    full.init(json!({ "x": 0, "done": [] }));
-    full.step("incr", ["a"], json!({ "x": 1 }));
-    let m_full = COUNTER.assert_conforms(&full);
     assert_eq!(m_full.stutters, 0);
     m_full.assert_coverage(
         &Coverage::new()
@@ -334,20 +347,10 @@ fn coverage_gate_catches_missing_actions_fields_and_stutters() {
             .max_stutters(0),
     );
 
-    // 2. tcommit.spock: two leaf actions (`State::prepare`, `State::decide`).
-    //    Accumulate across two separate test runs using CoverageSuite.
-    const TCOMMIT: Spec<'static> = Spec::new("specs/tcommit.spock", Some("three_rms"));
-    let t_prepare = Trace::new();
-    t_prepare.init(json!({ "rm_state": { "r1": "Working", "r2": "Working", "r3": "Working" } }));
-    t_prepare.step("prepare", ["r1"], json!({ "rm_state[r1]": "Prepared" }));
-    let m1 = TCOMMIT.assert_conforms(&t_prepare);
+    let (m1, m2) = tcommit_matches();
     assert_eq!(m1.leaf_actions, vec!["State::prepare", "State::decide"]);
     assert_eq!(m1.missing_actions(), vec!["State::decide"]);
 
-    let t_abort = Trace::new();
-    t_abort.init(json!({ "rm_state": { "r1": "Working", "r2": "Working", "r3": "Working" } }));
-    t_abort.step("decide", ["r1"], json!({ "rm_state[r1]": "Aborted" }));
-    let m2 = TCOMMIT.assert_conforms(&t_abort);
     assert_eq!(m2.missing_actions(), vec!["State::prepare"]);
 
     let mut suite = CoverageSuite::new();
@@ -361,9 +364,55 @@ fn coverage_gate_catches_missing_actions_fields_and_stutters() {
     );
 }
 
+fn coverage_suite<'a>(matches: impl IntoIterator<Item = &'a Matched>) -> CoverageSuite {
+    let mut suite = CoverageSuite::new();
+    for matched in matches {
+        suite.record(matched);
+    }
+    suite
+}
+
+#[test]
+fn suite_coverage_requires_actions_from_both_specs_in_either_order() {
+    let (_, full) = counter_matches();
+    let (prepare, abort) = tcommit_matches();
+    let gate = Coverage::new().require_all_actions();
+    let counter_first = coverage_suite([&full, &prepare]);
+    let tcommit_first = coverage_suite([&prepare, &full]);
+    assert_eq!(counter_first.check_coverage(&gate), tcommit_first.check_coverage(&gate));
+    assert_eq!(counter_first.leaf_actions, ["State::incr", "State::prepare", "State::decide"]);
+    assert_eq!(tcommit_first.leaf_actions, ["State::prepare", "State::decide", "State::incr"]);
+    for mut suite in [counter_first, tcommit_first] {
+        assert_eq!(suite.check_coverage(&gate).unwrap_err().missing_actions, ["State::decide"]);
+        assert_eq!(suite.action_coverage(), (2, 3));
+        suite.record(&abort);
+        assert_eq!(suite.action_coverage(), (3, 3));
+        suite.assert_coverage(&gate);
+    }
+}
+
+#[test]
+fn suite_coverage_requires_fields_from_both_specs_in_either_order() {
+    let (trivial, full) = counter_matches();
+    let (prepare, abort) = tcommit_matches();
+    let gate = Coverage::new().require_all_fields();
+    let counter_first = coverage_suite([&trivial, &prepare, &abort]);
+    let tcommit_first = coverage_suite([&prepare, &abort, &trivial]);
+    assert_eq!(counter_first.check_coverage(&gate), tcommit_first.check_coverage(&gate));
+    assert_eq!(counter_first.spec_fields, ["x", "done", "rm_state"]);
+    assert_eq!(tcommit_first.spec_fields, ["rm_state", "x", "done"]);
+    for mut suite in [counter_first, tcommit_first] {
+        assert_eq!(suite.check_coverage(&gate).unwrap_err().missing_fields, ["done"]);
+        assert_eq!(suite.field_coverage(), (2, 3));
+        suite.record(&full);
+        assert_eq!(suite.field_coverage(), (3, 3));
+        suite.assert_coverage(&gate);
+    }
+}
+
 #[test]
 fn zero_instrumentation_json_logs_and_otlp_adapters() {
-    use spock_trace::{Coverage, Spec, from_json_logs_default, from_otel_json_default};
+    use spock_trace::{from_json_logs_default, from_otel_json_default};
 
     const COUNTER: Spec<'static> = Spec::new("crates/spock_trace/tests/counter.spock", Some("two"));
 
@@ -427,7 +476,7 @@ not even json — ignored cleanly
 fn p2z_coverage_uses_compiled_tail_step_sites() {
     use std::path::Path;
 
-    use spock_trace::{Coverage, check_dir, check_file};
+    use spock_trace::{check_dir, check_file};
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let spec = root.join("redteam/repros/trace/p2z_coverage_leaf_actions.spock");

@@ -54,7 +54,7 @@ fn ghost_err(p: &Program, span: ir::Span, msg: impl Into<String>) -> Diagnostic 
 }
 
 /// Returns `true` if `ty` is a struct containing a ghost field or contains one transitively.
-fn ty_has_ghost(p: &Program, ty: Ty, seen: &mut HashSet<Ty>) -> bool {
+pub(super) fn ty_has_ghost(p: &Program, ty: Ty, seen: &mut HashSet<Ty>) -> bool {
     if !seen.insert(ty) {
         return false;
     }

@@ -118,10 +118,25 @@ fn alternate_records(expr: &Expr) -> bool {
     matches!((&then_br.kind, &else_br.kind), (ExprKind::RecordLit(l), ExprKind::RecordLit(r)) if l.len() != r.len())
 }
 
+fn alternate_collections(expr: &Expr) -> bool {
+    use ExprKind::*;
+    let If { then_br, else_br, .. } = &expr.kind else { return false };
+    matches!(
+        (&then_br.kind, &else_br.kind),
+        (SetLit(l), TupleLit(r)) | (TupleLit(l), SetLit(r)) if l.is_empty() && r.is_empty()
+    )
+}
+
+pub(super) struct ConfiguredSlice {
+    pub module: TlaModule,
+    pub collection_layout: bool,
+}
+
 /// Retry inference for a single configured specification whose alternative
-/// record layouts pull in mutually incompatible helper operators.
-pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
+/// layouts pull in mutually incompatible helper operators.
+pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<ConfiguredSlice> {
     let spec = cfg.specification.as_ref()?;
+    let collection = module.defs.iter().any(|d| alternate_collections(&d.body));
     if let Some(sym) = &cfg.symmetry {
         let def = module.defs.iter().find(|d| d.name == *sym)?;
         if !permutations(&def.body, cfg) {
@@ -131,7 +146,7 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
     if cfg.view.is_some()
         || cfg.alias.is_some()
         || !module.instances.is_empty()
-        || !module.defs.iter().any(|d| alternate_records(&d.body))
+        || (!collection && !module.defs.iter().any(|d| alternate_records(&d.body)))
     {
         return None;
     }
@@ -177,12 +192,19 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
     }
     if module.extends.iter().any(|m| m == "TLC") {
         globals.insert("Permutations".into(), 1);
+        globals.entry("Assert".into()).or_insert(2);
+    }
+    if module.extends.iter().any(|m| m == "Sequences") {
+        for (op, n) in [("Append", 2), ("Head", 1), ("Tail", 1), ("Len", 1)] {
+            globals.entry(op.into()).or_insert(n);
+        }
     }
     if module.extends.iter().any(|m| m == "FiniteSets") {
         globals.insert("Cardinality".into(), 1);
         globals.insert("IsFiniteSet".into(), 1);
     }
     let mut selected_layout = false;
+    let mut collection_layout = false;
     for d in &mut modified.defs {
         let mut names = HashSet::new();
         free_idents(&d.body, &mut names);
@@ -196,6 +218,8 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
             return None;
         }
         let folded = fold(&d.body, &flags, &globals)?;
+        collection_layout |= alternate_collections(&d.body)
+            && matches!(&folded.kind, ExprKind::SetLit(_) | ExprKind::TupleLit(_));
         selected_layout |=
             alternate_records(&d.body) && matches!(&folded.kind, ExprKind::RecordLit(_));
         d.body = folded;
@@ -205,12 +229,15 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
             flags.insert(d.name.clone(), CfgVal::Bool(*v));
         }
     }
-    if !selected_layout {
+    if !selected_layout && !collection_layout {
         return None;
     }
     // Only unreferenced helpers may be discarded. ASSUME and every active
     // cfg root survive; compute transitive references before filtering.
     let mut live = HashSet::from([spec.clone()]);
+    if collection_layout {
+        live.extend(cfg.symmetry.iter().cloned());
+    }
     live.extend(
         cfg.init
             .iter()
@@ -236,7 +263,7 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
         }
     }
     modified.defs.retain(|d| live.contains(&d.name));
-    Some(modified)
+    Some(ConfiguredSlice { module: modified, collection_layout })
 }
 
 fn fold(
@@ -373,6 +400,97 @@ fn fold(
     })
 }
 
+/// A CASE dispatching among comparisons can legally compare model values
+/// for equality while its numeric ordering branches are unreachable. Avoid
+/// constraining the parameters to Int from those branches. Require a single
+/// configured selector and first-order comparisons with no local binders.
+pub(super) fn comparisons(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
+    use ExprKind::*;
+    use InfixOp::*;
+    let mut out = None;
+    let mut pinned = HashSet::new();
+    for c in module.constants.iter().filter(|c| c.arity == 0) {
+        let mut bindings = cfg.constants.iter().filter(|b| b.name == c.name);
+        let Some(binding) = bindings.next() else { continue };
+        let AssignKind::Value(CfgVal::Str(value)) = &binding.kind else { continue };
+        if binding.module.is_some() || bindings.next().is_some() {
+            continue;
+        }
+        for (index, def) in module.defs.iter().enumerate() {
+            if def.params.iter().any(|p| p.name == c.name) {
+                continue;
+            }
+            let operand = |x: &Expr| {
+                let Ident(n) = &x.kind else { return false };
+                def.params.iter().any(|p| p.arity == 0 && &p.name == n)
+            };
+            let compare = |e: &Expr| {
+                matches!(&e.kind, Bool(_))
+                    || matches!(&e.kind, Infix(Eq | Neq | Lt | Gt | Le | Ge, x, y) if operand(x) && operand(y))
+            };
+            let select = |e: &Expr| -> Option<Expr> {
+                let Case { arms, other } = &e.kind else { return None };
+                if !other.as_deref().is_none_or(compare) {
+                    return None;
+                }
+                let mut chosen = None;
+                for (guard, body) in arms {
+                    let Infix(Eq, x, y) = &guard.kind else { return None };
+                    let (Ident(name), Str(label)) = (&x.kind, &y.kind) else { return None };
+                    if *name != c.name || !compare(body) {
+                        return None;
+                    }
+                    if label == value && chosen.replace(body).is_some() {
+                        return None;
+                    }
+                }
+                chosen.or(other.as_deref()).cloned()
+            };
+            let current = out.as_ref().unwrap_or(module);
+            let body = &current.defs[index].body;
+            let mut changed = false;
+            let replacement = match &body.kind {
+                Case { .. } => {
+                    let Some(v) = select(body) else {
+                        continue;
+                    };
+                    v
+                }
+                DisjList(_) | ConjList(_) | Infix(Or | And, _, _) => {
+                    let result = map_expr_children_mut(body, &mut |e| {
+                        if let Some(v) = select(e) {
+                            changed = true;
+                            v
+                        } else {
+                            e.clone()
+                        }
+                    });
+                    if !changed {
+                        continue;
+                    }
+                    result
+                }
+                _ => continue,
+            };
+            let modified = out.get_or_insert_with(|| module.clone());
+            modified.defs[index].body = replacement;
+            if pinned.insert(c.name.clone()) {
+                let span = def.span;
+                let expr = Expr::new(
+                    Infix(
+                        Eq,
+                        Box::new(Expr::new(Ident(c.name.clone()), span)),
+                        Box::new(Expr::new(Str(value.clone()), span)),
+                    ),
+                    span,
+                );
+                modified.assumes.push(AssumeDecl { name: None, expr, span });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,13 +522,13 @@ Spec == Init /\ [][Next]_item
                 fold(&condition.body, &flags, &HashMap::new()).unwrap().kind,
                 ExprKind::Bool(true)
             ));
-            let action = selected.defs.iter().find(|d| d.name == "Next").unwrap();
+            let action = selected.module.defs.iter().find(|d| d.name == "Next").unwrap();
             let mut refs = HashSet::new();
             free_idents(&action.body, &mut refs);
             assert!(refs.contains("Step"), "{:?}", action.body);
             assert!(refs.contains("On"));
             assert!(!refs.contains("Off"));
-            assert!(selected.defs.iter().any(|d| d.name == "Step"));
+            assert!(selected.module.defs.iter().any(|d| d.name == "Step"));
         }
     }
 }

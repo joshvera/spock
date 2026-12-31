@@ -56,3 +56,14 @@ fn only_earlier_bindings_count_and_their_errors_remain_demanded() {
     check_guard(r"x' = 1 /\ (TRUE \/ 1 \div 0 = 1) /\ UNCHANGED y", None);
     check_guard(r"x' = 1 \div 0 /\ UNCHANGED y /\ FALSE", None);
 }
+
+#[test]
+fn postcondition_witnesses_use_the_completed_successor() {
+    check_guard(r"UNCHANGED y /\ x' = 2 /\ (\E i \in 1..x': i <= x')", Some((2, 3)));
+    check_guard(
+        r"x' = 2 /\ UNCHANGED y /\ (\E i \in 1..x': i = 1 \/ x' \div (2-i) = 1)",
+        Some((2, 3)),
+    );
+    check_guard(r"x' = 2 /\ UNCHANGED y /\ (\E i \in 1..x': i = 0 \/ x' \div (2-i) = 1)", None);
+    check_guard(r"(\E i \in 1..2: x' = i) /\ UNCHANGED y", Some((3, 7)));
+}

@@ -533,7 +533,7 @@ fn check_symbolic_here(
             );
         }
     }
-    append_state_constraints(&enc, &mut base_script, 0);
+    append_state_constraints(&enc.constraints, &mut base_script, 0);
 
     // Discharge depth-independent `typeok /\ state_constraints => next_eval_check` lemmas once
     // before checking `next` branches on `s_0..s_{depth}`.
@@ -716,8 +716,8 @@ fn check_symbolic_here(
                 );
             }
         }
-        append_state_constraints(&enc, &mut base_script, d);
-        append_step_constraints(&enc, &mut base_script, d);
+        append_state_constraints(&enc.constraints, &mut base_script, d);
+        append_step_constraints(&enc.step_constraints, &mut base_script, d);
 
         let cur = format!("s_{d}");
         match check_branches_eval_checks(
@@ -992,7 +992,7 @@ impl InductiveDischarges {
         if enc.state_typeok {
             writeln!(pre_base, "(assert (typeok_{state_ty} s_0))");
         }
-        append_state_constraints(enc, &mut pre_base, 0);
+        append_state_constraints(&enc.constraints, &mut pre_base, 0);
         let branch_scripts: Vec<String> = enc
             .next_branches
             .iter()
@@ -1173,7 +1173,7 @@ impl InductiveDischarges {
         for dom_fn in &self.proved_dom_fns {
             writeln!(base, "(assert ({dom_fn} s_0))");
         }
-        append_state_constraints(enc, &mut base, 0);
+        append_state_constraints(&enc.constraints, &mut base, 0);
 
         let mut tried_chooses: FxHashSet<String> = FxHashSet::default();
         let mut tried_evals: FxHashSet<String> = FxHashSet::default();
@@ -1267,7 +1267,7 @@ impl InductiveDischarges {
         for dom_fn in &self.proved_dom_fns {
             writeln!(pre_base, "(assert ({dom_fn} s_0))");
         }
-        append_state_constraints(enc, &mut pre_base, 0);
+        append_state_constraints(&enc.constraints, &mut pre_base, 0);
         append_proved_invariants(enc, &mut pre_base, 0);
 
         // Pre-build one independent single-branch transition script per `next` branch!
@@ -1483,12 +1483,12 @@ impl InductiveDischarges {
     }
 }
 
-fn append_state_constraints(enc: &Encoded<'_>, script: &mut Source, d: usize) {
-    if enc.constraints.is_empty() {
+fn append_state_constraints(constraints: &[NamedPred], script: &mut Source, d: usize) {
+    if constraints.is_empty() {
         return;
     }
     let s_d = format!("s_{d}");
-    for (ci, c) in enc.constraints.iter().enumerate() {
+    for (ci, c) in constraints.iter().enumerate() {
         let mut smt = replace_ident(&c.smt, "s_cur", &s_d);
         for sk in &c.skolems {
             let sk_d = format!("{}_c{d}_{ci}", sk.name);
@@ -1522,7 +1522,9 @@ fn check_constraints_eval_checks(
         if c.eval_checks.is_empty() && c.choose_defined.is_empty() {
             continue;
         }
+        // Earlier exclusions short-circuit later constraint evaluations.
         let mut prefix = Source::default();
+        append_state_constraints(&enc.constraints[..ci], &mut prefix, d);
         for sk in &c.skolems {
             let sk_d = format!("{}_ce{d}_{ci}", sk.name);
             sk.declare_as(&sk_d, &mut prefix);
@@ -1621,7 +1623,10 @@ fn check_constraints_eval_checks(
             if sc.eval_checks.is_empty() && sc.choose_defined.is_empty() {
                 continue;
             }
+            // Step constraints run only on successors admitted by the state constraints.
             let mut prefix = Source::default();
+            append_state_constraints(&enc.constraints, &mut prefix, d);
+            append_step_constraints(&enc.step_constraints[..ci], &mut prefix, d);
             for sk in &sc.skolems {
                 let sk_d = format!("{}_sce{d}_{ci}", sk.name);
                 sk.declare_as(&sk_d, &mut prefix);
@@ -1722,13 +1727,13 @@ fn check_constraints_eval_checks(
     Ok(None)
 }
 
-fn append_step_constraints(enc: &Encoded<'_>, script: &mut Source, d: usize) {
-    if enc.step_constraints.is_empty() {
+fn append_step_constraints(constraints: &[NamedPred], script: &mut Source, d: usize) {
+    if constraints.is_empty() {
         return;
     }
     let s_prev = format!("s_{}", d - 1);
     let s_d = format!("s_{d}");
-    for (ci, sc) in enc.step_constraints.iter().enumerate() {
+    for (ci, sc) in constraints.iter().enumerate() {
         let mut smt = replace_ident(&sc.smt, "s_cur", &s_prev);
         smt = replace_ident(&smt, "s_next", &s_d);
         for sk in &sc.skolems {
@@ -2652,9 +2657,9 @@ fn triage_single_cti(
                 // Extending past `s_{d-1}` requires `s_{d-1}` (and the step into it, if `d > 1`)
                 // to satisfy constraints so exploration actually continues from `s_{d-1}`.
                 if d > 1 {
-                    append_step_constraints(enc, &mut base_script, d - 1);
+                    append_step_constraints(&enc.step_constraints, &mut base_script, d - 1);
                 }
-                append_state_constraints(enc, &mut base_script, d - 1);
+                append_state_constraints(&enc.constraints, &mut base_script, d - 1);
                 let prev = format!("s_{}", d - 1);
                 let skolems =
                     append_step(enc, &mut base_script, &enc.next_branches, Some(&prev), d);
@@ -2679,9 +2684,9 @@ fn triage_single_cti(
                 // constraints, per RFD0001. When `post` is `None` (`SafetyInvariant`), `s_d` itself
                 // is the checked violating state, so neither constraint is asserted on `s_d`.
                 if d > 0 {
-                    append_step_constraints(enc, &mut post_tail, d);
+                    append_step_constraints(&enc.step_constraints, &mut post_tail, d);
                 }
-                append_state_constraints(enc, &mut post_tail, d);
+                append_state_constraints(&enc.constraints, &mut post_tail, d);
                 // Distinct step tag avoids colliding with `s_{d+1}` declared in `base_script`
                 // on the next incremental iteration.
                 let post_step = 100_000 + d;

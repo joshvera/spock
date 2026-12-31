@@ -365,45 +365,45 @@ impl<'a> Lowerer<'a> {
         concrete_args: &[Ty],
         unit: usize,
     ) -> R<Option<HashMap<String, Ty>>> {
-        if pat_args.len() != concrete_args.len() {
-            return Ok(None);
-        }
-        let param_set: HashSet<&str> = type_params.iter().map(|p| p.text.as_str()).collect();
-        let mut subst: HashMap<String, Ty> = HashMap::new();
-        for (pat, &concrete) in pat_args.iter().zip(concrete_args.iter()) {
-            if !self.match_one_type_arg(&param_set, pat, concrete, unit, &mut subst)? {
-                return Ok(None);
-            }
-        }
-        if subst.len() != type_params.len() {
-            return Ok(None);
-        }
-        Ok(Some(subst))
+        use crate::lower::impl_patterns::{Constructor, match_args};
+        match_args(
+            self,
+            type_params,
+            pat_args,
+            concrete_args,
+            |this, path| crate::lower::traits::qualify_in_units(&this.units, unit, path),
+            |this, pat, bound| this.impl_pattern_ty(unit, bound, pat),
+            |this, ty| {
+                let (name, parts) = match this.program.ty(ty) {
+                    Type::Tuple(parts) => return Some((Constructor::Tuple, parts.clone())),
+                    Type::Set(t) => ("Set".to_owned(), vec![*t]),
+                    Type::Seq(t) => ("Seq".to_owned(), vec![*t]),
+                    Type::Map(k, v) => ("Map".to_owned(), vec![*k, *v]),
+                    Type::Def(id) => match this.option_inner.get(id) {
+                        Some(t) => ("Option".to_owned(), vec![*t]),
+                        None => this.mono_origin.get(id)?.clone(),
+                    },
+                    _ => return None,
+                };
+                Some((Constructor::Named(name), parts))
+            },
+        )
     }
 
-    fn match_one_type_arg(
+    // A cache miss can happen inside an unrelated specialization. Only parameters
+    // bound so far in this impl are in scope. Its receiver is not known yet.
+    fn impl_pattern_ty(
         &mut self,
-        param_set: &HashSet<&str>,
-        pat: &TypeExpr,
-        concrete: Ty,
         unit: usize,
-        subst: &mut HashMap<String, Ty>,
-    ) -> R<bool> {
-        if let TypeExprKind::Path(path, args) = &pat.kind
-            && path.segments.len() == 1
-            && args.is_empty()
-            && param_set.contains(path.last().text.as_str())
-        {
-            let name = path.last().text.clone();
-            if let Some(&prev) = subst.get(&name) {
-                return Ok(prev == concrete);
-            }
-            subst.insert(name, concrete);
-            return Ok(true);
-        }
-        // Concrete pattern arg: lower in `unit` with current bindings and compare.
-        let lowered = self.in_unit(unit, |this| this.ty(pat))?;
-        Ok(lowered == concrete)
+        subst: &HashMap<String, Ty>,
+        pat: &TypeExpr,
+    ) -> R<Ty> {
+        self.in_unit(unit, |this| {
+            let caller_self = this.self_ty.take();
+            let result = this.with_subst(subst.clone(), |this| this.ty(pat));
+            this.self_ty = caller_self;
+            result
+        })
     }
 
     /// Instantiates a generic trait `Net<Node, Token>` into a concrete `TraitDef` entry in
@@ -523,14 +523,31 @@ impl<'a> Lowerer<'a> {
         let mut bound_id: Option<TypeId> = None;
         let mut bound_key: Option<String> = None;
 
+        // A short selector can match several monomorphizations of one struct.
+        // Choosing the first would silently check the same implementation twice.
+        let named_impl = |name: &str, at: Span| -> R<Option<TraitImpl<'a>>> {
+            let mut candidates =
+                matched.iter().filter(|(imp, short, _)| imp.ty_key == name || short == name);
+            let found = candidates.next();
+            if candidates.next().is_some() {
+                return err(
+                    at,
+                    format!(
+                        "ambiguous implementation {name} for {inst_key}; specify its type arguments"
+                    ),
+                );
+            }
+            Ok(found.map(|(imp, _, _)| imp.clone()))
+        };
+
         if let Some((target, pin_span)) = pinned_target {
             // Accept either full `Bag<Node, Token>` or short `Bag` (when `Bag` is generic).
             let found = if let TypeExprKind::Path(p, pargs) = &target.kind
                 && pargs.is_empty()
                 && let short = self.in_unit(0, |this| Ok(this.qualify(p)))?
-                && let Some((imp, _, _)) = matched.iter().find(|(_, sk, _)| *sk == short)
+                && let Some(imp) = named_impl(&short, pin_span)?
             {
-                Some(imp.clone())
+                Some(imp)
             } else {
                 let target_ty = self.in_unit(0, |this| this.ty(target))?;
                 let Type::Def(tid) = *self.program.ty(target_ty) else {
@@ -550,10 +567,7 @@ impl<'a> Lowerer<'a> {
             bound_id = Some(found.ty_id);
             bound_key = Some(found.ty_key);
         } else if let Some(impl_name) = name_binding {
-            let found = matched
-                .iter()
-                .find(|(imp, sk, _)| imp.ty_key == impl_name || *sk == impl_name)
-                .map(|(i, _, _)| i.clone());
+            let found = named_impl(&impl_name, span)?;
             let Some(found) = found else {
                 let avail: Vec<&str> = matched.iter().map(|(i, _, _)| i.ty_key.as_str()).collect();
                 return err(

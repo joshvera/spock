@@ -149,6 +149,8 @@ pub enum InfixOp {
     Pow,
     Concat,
     CartProd,
+    /// A product factor separated by parentheses from its outer product.
+    GroupedCartProd,
     LeadsTo,
     Guarantees,   // -+->
     MapTo,        // :>
@@ -259,12 +261,14 @@ pub enum ExprKind {
     PrevFuncVal,
     Fairness {
         strong: bool,
+        /// Imported VARIABLEs resolved to outer operators. Only ENABLED
+        /// quantifies their successors independently of the outer state.
+        shadowed: Vec<String>,
+        /// For non-injective INSTANCE substitutions, the changing relation
+        /// in the source module, before substituting its current values.
+        instance_guard: Option<Box<Expr>>,
         vars: Box<Expr>,
         action: Box<Expr>,
-        /// What the variables of the module this is written in stand for, once that module is
-        /// instanced. Empty where it isn't. TLA+ takes `ENABLED` over the variables of the module
-        /// it is written in, so two of them are independent there even if their values aren't.
-        instance: Vec<Expr>,
     },
     Stutter {
         no_stutter: bool,

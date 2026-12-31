@@ -132,7 +132,11 @@ pub(crate) fn expand_models(file: &ast::File) -> Vec<String> {
     expand_models_units(&[single])
 }
 
-fn qualify_in_units(units: &[Unit<'_>], start: usize, path: &ast::Path) -> String {
+pub(super) fn qualify_in_units(units: &[Unit<'_>], start: usize, path: &ast::Path) -> String {
+    resolved_name(units, start, path).1
+}
+
+fn resolved_name(units: &[Unit<'_>], start: usize, path: &ast::Path) -> (usize, String) {
     let mut unit = start;
     let mut rest = path.segments.as_slice();
     while rest.len() > 1
@@ -147,10 +151,10 @@ fn qualify_in_units(units: &[Unit<'_>], start: usize, path: &ast::Path) -> Strin
         let mut segs = Vec::with_capacity(1 + tail.len());
         segs.push(orig.as_str());
         segs.extend(tail.iter().map(|s| s.text.as_str()));
-        return format!("{}{}", units[*target].prefix, segs.join("::"));
+        return (*target, format!("{}{}", units[*target].prefix, segs.join("::")));
     }
     let text: Vec<&str> = rest.iter().map(|s| s.text.as_str()).collect();
-    format!("{}{}", units[unit].prefix, text.join("::"))
+    (unit, format!("{}{}", units[unit].prefix, text.join("::")))
 }
 
 pub(super) fn ast_type_label(units: &[Unit<'_>], unit: usize, t: &TypeExpr) -> String {
@@ -195,6 +199,181 @@ pub(super) fn ast_type_label(units: &[Unit<'_>], unit: usize, t: &TypeExpr) -> S
     }
 }
 
+// Intern type arguments for matching. Keep spelling for display separate from
+// identity so nested and repeated parameters do not depend on formatting.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct LabelId(usize);
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum Label {
+    Named(String, Vec<LabelId>),
+    Tuple(Vec<LabelId>),
+    Function(Vec<LabelId>, LabelId),
+    // Retain the written trait argument even when the module prefix is
+    // absent from the built-in's concrete identity.
+    BitVec(String, ir::bitvec::BitVecType),
+}
+
+#[derive(Default)]
+struct TypeLabels {
+    ids: HashMap<Label, LabelId>,
+    nodes: Vec<Label>,
+    resolved: HashMap<LabelId, LabelId>,
+    active: HashSet<String>,
+    aliases: HashMap<String, (usize, usize)>,
+}
+
+impl TypeLabels {
+    fn display(&self, base: &str, args: &[LabelId]) -> String {
+        if args.is_empty() {
+            return base.to_owned();
+        }
+        let labels: Vec<_> = args.iter().map(|&id| self.render(id)).collect();
+        format!("{base}<{}>", labels.join(", "))
+    }
+
+    // Keep the short name when it uniquely identifies a specialization.
+    fn implementation_name(
+        &mut self,
+        units: &[Unit<'_>],
+        unit: usize,
+        imp: &ast::ImplItem,
+        subst: &HashMap<String, LabelId>,
+    ) -> String {
+        let key = format!("{}{}", units[unit].prefix, imp.ty.text);
+        let args: Vec<_> = imp
+            .ty_args
+            .iter()
+            .map(|arg| {
+                let written = self.intern(units, unit, arg, subst);
+                self.resolve(units, written)
+            })
+            .collect();
+        self.display(&key, &args)
+    }
+
+    fn render(&self, id: LabelId) -> String {
+        let list = |args: &[LabelId]| {
+            args.iter().map(|&arg| self.render(arg)).collect::<Vec<_>>().join(", ")
+        };
+        crate::grow_stack(|| match &self.nodes[id.0] {
+            Label::Named(name, args) if args.is_empty() => name.clone(),
+            Label::Named(name, args) => format!("{name}<{}>", list(args)),
+            Label::BitVec(written, _) => written.clone(),
+            Label::Tuple(items) => format!("({})", list(items)),
+            Label::Function(params, ret) => {
+                format!("fn({}) -> {}", list(params), self.render(*ret))
+            }
+        })
+    }
+
+    fn intern(
+        &mut self,
+        units: &[Unit<'_>],
+        unit: usize,
+        t: &TypeExpr,
+        subst: &HashMap<String, LabelId>,
+    ) -> LabelId {
+        let mut child = |ty: &TypeExpr| self.intern(units, unit, ty, subst);
+        let node = match &t.kind {
+            TypeExprKind::Path(path, args) => {
+                if args.is_empty()
+                    && path.segments.len() == 1
+                    && let Some(&actual) = subst.get(&path.last().text)
+                {
+                    return actual;
+                }
+                let (target, base) = if path.segments.len() == 1
+                    && matches!(
+                        path.last().text.as_str(),
+                        "Bool" | "Int" | "Nat" | "Set" | "Seq" | "Option" | "Map"
+                    ) {
+                    (unit, path.last().text.clone())
+                } else {
+                    resolved_name(units, unit, path)
+                };
+                // As in lowering, a selective import can bind a bit-vector spelling.
+                // Only a name resolved in the current unit can denote the built-in.
+                if target == unit
+                    && args.is_empty()
+                    && path.segments.len() == 1
+                    && let Ok(fixed) = path.last().text.parse::<ir::bitvec::BitVecType>()
+                {
+                    Label::BitVec(base, fixed)
+                } else {
+                    Label::Named(base, args.iter().map(child).collect())
+                }
+            }
+            TypeExprKind::AnyTrait(path, args) => {
+                let base = qualify_in_units(units, unit, path);
+                Label::Named(format!("any {base}"), args.iter().map(child).collect())
+            }
+            TypeExprKind::Tuple(items) => Label::Tuple(items.iter().map(child).collect()),
+            TypeExprKind::Range { lo, hi, inclusive } => {
+                // Use the same closed bounds as pins, fields and impls.
+                let lo = crate::lower::bound_text(lo, None);
+                let hi = crate::lower::bound_text(hi, (!inclusive).then_some(1));
+                Label::Named(format!("{lo}..={hi}"), Vec::new())
+            }
+            TypeExprKind::Fn { params, ret } => {
+                Label::Function(params.iter().map(&mut child).collect(), child(ret))
+            }
+        };
+        self.node(node)
+    }
+
+    fn node(&mut self, node: Label) -> LabelId {
+        *self.ids.entry(node).or_insert_with_key(|node| {
+            let id = LabelId(self.nodes.len());
+            self.nodes.push(node.clone());
+            id
+        })
+    }
+
+    // Written labels remain available for display. Compare arguments by
+    // expanding only transparent aliases, in their declaration scopes.
+    // Keep the result interned too: a substitution can repeat a large tree.
+    fn resolve(&mut self, units: &[Unit<'_>], id: LabelId) -> LabelId {
+        if let Some(&resolved) = self.resolved.get(&id) {
+            return resolved;
+        }
+        let resolved = crate::grow_stack(|| {
+            let original = self.nodes[id.0].clone();
+            let mut children = |args: Vec<LabelId>| {
+                args.into_iter().map(|arg| self.resolve(units, arg)).collect::<Vec<_>>()
+            };
+            let node = match original {
+                Label::Named(name, args) => {
+                    let args = children(args);
+                    if let Some(&(unit, index)) = self.aliases.get(&name)
+                        && let Item::Type(alias) = &units[unit].file.items[index]
+                        && let ast::TypeDef::Alias(target) = &alias.def
+                        && alias.type_params.len() == args.len()
+                        // Invalid cycles are diagnosed by lowering.
+                        && self.active.insert(name.clone())
+                    {
+                        let subst =
+                            alias.type_params.iter().map(|p| p.text.clone()).zip(args).collect();
+                        let target = self.intern(units, unit, target, &subst);
+                        let result = self.resolve(units, target);
+                        self.active.remove(&name);
+                        return result;
+                    }
+                    Label::Named(name, args)
+                }
+                Label::BitVec(_, fixed) => Label::BitVec(fixed.to_string(), fixed),
+                Label::Tuple(args) => Label::Tuple(children(args)),
+                Label::Function(args, ret) => {
+                    Label::Function(children(args), self.resolve(units, ret))
+                }
+            };
+            self.node(node)
+        });
+        self.resolved.insert(id, resolved);
+        resolved
+    }
+}
+
 fn expand_models_units(units: &[Unit<'_>]) -> Vec<String> {
     // base_trait_key -> list of (imp_unit, impl_item, short_ty_key)
     let mut impls_by_trait: HashMap<String, Vec<(usize, &ast::ImplItem, String)>> = HashMap::new();
@@ -202,12 +381,16 @@ fn expand_models_units(units: &[Unit<'_>]) -> Vec<String> {
     let mut specs: HashMap<String, (usize, &ast::SpecItem)> = HashMap::new();
     let mut fn_rets: HashMap<String, (usize, &TypeExpr)> = HashMap::new();
     let mut model_map: HashMap<&str, &ast::ModelItem> = HashMap::new();
+    let mut names = TypeLabels::default();
     let mut model_list: Vec<&ast::ModelItem> = Vec::new();
 
     for (u_idx, unit) in units.iter().enumerate() {
         let q = |name: &str| format!("{}{name}", unit.prefix);
-        for item in &unit.file.items {
+        for (item_idx, item) in unit.file.items.iter().enumerate() {
             match item {
+                Item::Type(t) if matches!(t.def, ast::TypeDef::Alias(_)) => {
+                    names.aliases.insert(q(&t.name.text), (u_idx, item_idx));
+                }
                 Item::Struct(s) => {
                     structs.insert(q(&s.name.text), (u_idx, s));
                 }
@@ -252,8 +435,7 @@ fn expand_models_units(units: &[Unit<'_>]) -> Vec<String> {
     let mut out = Vec::new();
     for m in model_list {
         let (init_expr, pinned) = resolve_model_traits(units, m, &model_map, &specs);
-        // Each entry is `(display_key, base_key, arg_labels)`.
-        let mut used_traits: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut used_traits = Vec::new();
         if let Some((init_unit, init_expr)) = init_expr {
             let root_struct = match &init_expr.kind {
                 ast::ExprKind::Path(path) => {
@@ -279,16 +461,36 @@ fn expand_models_units(units: &[Unit<'_>]) -> Vec<String> {
         let unpinned: Vec<(String, Vec<String>)> = used_traits
             .into_iter()
             .filter(|(disp, base, _)| !pinned.contains(disp) && !pinned.contains(base))
-            .map(|(disp, base, arg_labels)| {
-                let matching: Vec<String> = impls_by_trait
-                    .get(&base)
-                    .map(|list| {
-                        list.iter()
-                            .filter(|(iu, imp, _)| impl_matches_ast(units, *iu, imp, &arg_labels))
-                            .map(|(_, _, ty_key)| ty_key.clone())
-                            .collect()
+            .map(|(disp, base, (unit, args))| {
+                let arg_labels: Vec<_> = args
+                    .iter()
+                    .map(|arg| {
+                        let written = names.intern(units, unit, arg, &HashMap::new());
+                        names.resolve(units, written)
                     })
-                    .unwrap_or_default();
+                    .collect();
+                // A short name is sufficient only among the implementations of
+                // this particular instance. Keep the impl substitution for collisions.
+                let mut matches = Vec::new();
+                let mut counts = HashMap::new();
+                for (iu, imp, key) in impls_by_trait.get(&base).into_iter().flatten() {
+                    if let Some(subst) = impl_substitution(units, &mut names, *iu, imp, &arg_labels)
+                    {
+                        *counts.entry(key).or_insert(0usize) += 1;
+                        matches.push((*iu, *imp, key, subst));
+                    }
+                }
+                let mut matching = Vec::new();
+                for (unit, imp, key, subst) in matches {
+                    let choice = if counts.get(key) == Some(&1) {
+                        key.clone()
+                    } else {
+                        names.implementation_name(units, unit, imp, &subst)
+                    };
+                    if !matching.contains(&choice) {
+                        matching.push(choice);
+                    }
+                }
                 (disp, matching)
             })
             .collect();
@@ -316,39 +518,34 @@ fn expand_models_units(units: &[Unit<'_>]) -> Vec<String> {
     out
 }
 
-fn impl_matches_ast(
+fn impl_substitution(
     units: &[Unit<'_>],
+    names: &mut TypeLabels,
     imp_unit: usize,
     imp: &ast::ImplItem,
-    arg_labels: &[String],
-) -> bool {
-    if imp.trait_args.len() != arg_labels.len() {
-        return false;
-    }
-    let params: HashSet<&str> = imp.type_params.iter().map(|p| p.text.as_str()).collect();
-    let mut bound: HashMap<&str, &str> = HashMap::new();
-    for (pat, actual) in imp.trait_args.iter().zip(arg_labels.iter()) {
-        if let TypeExprKind::Path(p, pargs) = &pat.kind
-            && p.segments.len() == 1
-            && pargs.is_empty()
-            && params.contains(p.last().text.as_str())
-        {
-            let name = p.last().text.as_str();
-            if let Some(&prev) = bound.get(name)
-                && prev != actual.as_str()
-            {
-                return false;
-            }
-            bound.insert(name, actual.as_str());
-        } else {
-            let pat_label = ast_type_label(units, imp_unit, pat);
-            if pat_label != *actual {
-                return false;
-            }
-        }
-    }
-    true
+    arg_labels: &[LabelId],
+) -> Option<HashMap<String, LabelId>> {
+    use crate::lower::impl_patterns::{Constructor, match_args};
+    let Ok(result) = match_args(
+        names,
+        &imp.type_params,
+        &imp.trait_args,
+        arg_labels,
+        |_, path| qualify_in_units(units, imp_unit, path),
+        |names, pat, bound| {
+            let written = names.intern(units, imp_unit, pat, bound);
+            Ok::<_, std::convert::Infallible>(names.resolve(units, written))
+        },
+        |names, actual| match &names.nodes[actual.0] {
+            Label::Tuple(parts) => Some((Constructor::Tuple, parts.clone())),
+            Label::Named(base, parts) => Some((Constructor::Named(base.clone()), parts.clone())),
+            _ => None,
+        },
+    );
+    result
 }
+
+type UsedTrait<'a> = (String, String, (usize, &'a [TypeExpr]));
 
 fn resolve_model_traits<'a>(
     units: &[Unit<'a>],
@@ -409,7 +606,7 @@ fn collect_struct_traits<'a>(
     name: &str,
     structs: &HashMap<String, (usize, &'a ast::StructItem)>,
     seen: &mut HashSet<String>,
-    out: &mut Vec<(String, String, Vec<String>)>,
+    out: &mut Vec<UsedTrait<'a>>,
 ) {
     if !seen.insert(name.to_owned()) {
         return;
@@ -426,7 +623,7 @@ fn collect_type_traits<'a>(
     ty: &'a TypeExpr,
     structs: &HashMap<String, (usize, &'a ast::StructItem)>,
     seen: &mut HashSet<String>,
-    out: &mut Vec<(String, String, Vec<String>)>,
+    out: &mut Vec<UsedTrait<'a>>,
 ) {
     match &ty.kind {
         TypeExprKind::AnyTrait(path, args) => {
@@ -439,7 +636,7 @@ fn collect_type_traits<'a>(
                 format!("{base}<{}>", arg_labels.join(", "))
             };
             if !out.iter().any(|(d, _, _)| d == &disp) {
-                out.push((disp, base, arg_labels));
+                out.push((disp, base, (unit, args)));
             }
         }
         TypeExprKind::Path(path, args) => {

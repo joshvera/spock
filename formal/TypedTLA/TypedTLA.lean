@@ -8,9 +8,11 @@ import TypedTLA.Fixpoint
 import TypedTLA.Branching
 import TypedTLA.Past
 import TypedTLA.Bounded
+import TypedTLA.DeadlineSplit
 import TypedTLA.Probability
 import TypedTLA.BitVec
 import TypedTLA.Actions
+import TypedTLA.TypeCheck
 import TypedTLA.Refinement
 import TypedTLA.Symmetry
 import TypedTLA.Constraints
@@ -109,6 +111,10 @@ the dependencies of selected results. `Audit.lean` checks every declaration.
 #print axioms TypedTLA.possiblyWithin_iff_raw_steps
 #print axioms TypedTLA.inevitablyWithin_iff_dp
 #print axioms TypedTLA.leadsToWithin_iff_dp
+#print axioms TypedTLA.DeadlineSplit.miss_iff
+#print axioms TypedTLA.DeadlineSplit.dp_failure_iff
+#print axioms TypedTLA.DeadlineSplit.boundary_witness
+#print axioms TypedTLA.DeadlineSplit.progress_required
 -- v0.13: Qualitative probability (MDPs, attractors, traps, StepFair, cylinder bounds)
 #print axioms TypedTLA.gfp_fixed
 #print axioms TypedTLA.gfp_greatest
@@ -137,6 +143,10 @@ the dependencies of selected results. `Audit.lean` checks every declaration.
 #print axioms TypedTLA.math_int_refines_bv
 -- Actions, Refinement mappings, Symmetry reduction, Constraints, and Fair-Cycle search
 #print axioms TypedTLA.action_type_soundness
+#print axioms TypedTLA.infer_sound
+#print axioms TypedTLA.checkAction_sound
+#print axioms TypedTLA.infer_hint_witness
+#print axioms TypedTLA.checkAction_error_witness
 #print axioms TypedTLA.wd_action_adequacy
 #print axioms TypedTLA.disabled_require_short_circuits
 #print axioms TypedTLA.RefinementMapping.comp

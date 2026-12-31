@@ -130,3 +130,52 @@ fn exists_in_an_invariant_finds_a_shortest_counterexample() {
         }
     }
 }
+
+#[test]
+fn enabled_records_only_the_decisions_it_reaches() {
+    let source = "
+        struct State { n: Int }
+        impl State {
+            action init() -> State { State { n: 0 } }
+            action probe(self) -> State {
+                if self.n == 0 { self } else { State { n: 1 } }
+            }
+            action next(self) -> State {
+                require enabled(self.probe());
+                self
+            }
+        }
+        model m { init = State::init; next = State::next; }";
+    let program = spock_types::load("any_arms.spock", source, Some("m")).unwrap();
+    let options = Options { workers: 1, ..Options::exact() };
+    let (report, arms) = spock_engine::check_arms(&program, &options);
+    assert_eq!(report.outcome, Outcome::Ok);
+    assert_eq!((report.distinct, report.generated), (1, 2));
+    assert_eq!(arms.len(), 2, "{arms:?}");
+    for (arm, hit) in arms {
+        assert_eq!(arm.kind, spock_engine::ArmKind::If);
+        assert_eq!(hit, arm.index == 0, "{arm:?}");
+    }
+}
+
+#[test]
+fn an_empty_choice_takes_no_arm() {
+    let source = "
+        struct State { n: Int }
+        impl State {
+            action init() -> State { State { n: 0 } }
+            action next(self) -> State {
+                any i in 0..self.n {
+                    let v = if self.n == 0 { 1 } else { 2 };
+                    State { n: v }
+                }
+            }
+        }
+        model m { init = State::init; next = State::next; deadlock = false; }";
+    let program = spock_types::load("any_arms.spock", source, Some("m")).unwrap();
+    let (report, arms) = spock_engine::check_arms(&program, &Options::exact());
+    assert_eq!(report.outcome, Outcome::Ok);
+    assert_eq!((report.distinct, report.generated), (1, 1));
+    assert_eq!(arms.len(), 2);
+    assert!(arms.iter().all(|(_, hit)| !hit), "{arms:?}");
+}

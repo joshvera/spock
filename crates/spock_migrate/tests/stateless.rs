@@ -28,3 +28,19 @@ fn assumptions_run_even_when_there_is_no_behavior_to_explore() {
         }
     }
 }
+
+#[test]
+fn configured_checks_cannot_vanish_in_a_variable_free_model() {
+    for (body, cfg) in [
+        ("Init == TRUE\nNext == TRUE\nInv == FALSE", "INIT Init\nNEXT Next\nINVARIANT Inv"),
+        ("Inv == FALSE", "INVARIANT Inv"),
+        ("Spec == FALSE", "SPECIFICATION Spec"),
+    ] {
+        let text = format!("---- MODULE Static ----\n{body}\n====");
+        let error = migrate_str(&text, Some(cfg), &MigrateOptions::default()).unwrap_err();
+        assert!(error.contains("variable-free"), "{cfg}: {error}");
+    }
+    let temporal = "---- MODULE Static ----\nSpec == <>FALSE\n====";
+    let error = migrate_str(temporal, None, &MigrateOptions::default()).unwrap_err();
+    assert!(error.contains("variable-free"), "{error}");
+}

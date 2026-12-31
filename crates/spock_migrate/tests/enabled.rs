@@ -154,3 +154,38 @@ fn enabled_searches_unlisted_function_spaces_left_to_right() {
     run(r"x' \in ([{1} -> {3}] \cup [{1} -> {5}]) /\ (x'[1] = 3 \/ x'[2] = 0)", Some(2));
     run(r"x' \in ([{1} -> {5}] \cup [{1} -> {3}]) /\ x'[1] = 3", Some(2));
 }
+
+#[test]
+fn primed_enabled_field_reads_the_enclosing_successor() {
+    let src = r#"---- MODULE Signal ----
+VARIABLES ready, seen
+Init == ready = FALSE /\ seen = FALSE
+Next == ~ready /\ ready' = TRUE /\ seen' = (ENABLED ready)'
+Inv == ~seen
+===="#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [false, true] {
+        for (field, primed) in [("(ENABLED ready)'", true), ("(ENABLED ready)", false)] {
+            let source = src.replace("(ENABLED ready)'", field);
+            let out =
+                migrate_str(&source, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            let model = spock_types::load("signal.spock", &out.code, None).unwrap();
+            match check(&model, &Options::exact()).outcome {
+                Outcome::InvariantViolated { trace, .. } if primed => assert_eq!(trace.len(), 2),
+                Outcome::Ok if !primed => (),
+                other => panic!("unexpected result for {field}: {other:?}\n{}", out.code),
+            }
+        }
+    }
+}
+
+#[test]
+fn let_alias_on_the_left_of_an_enabled_assignment_binds_the_same_successor() {
+    run(r"(LET a == x' IN a) = 0", Some(2));
+    run(r"(LET a == x' b == a IN b) \in {0, 1} /\ x' = 1", Some(2));
+    run(r"(LET a == x' IN a) = 0 /\ x' = 1", Some(1));
+    run(r"x' = 1 /\ (LET a == x' IN a) = 0", Some(1));
+    run(r"(LET a == x' IN a) = y'", None);
+}

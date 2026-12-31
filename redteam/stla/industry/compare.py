@@ -16,7 +16,9 @@ REPLAYED = {
     "replayed-witness": 12, "replayed-deadlock": 11,
     "replayed-early-witness": 11, "replayed-early-invariant": 12,
 }
-CONFIRMED = ("clean-match", "witness-match", "early-witness", "controlled-invariant", *REPLAYED)
+UNREDUCED = {11: "unreduced-deadlock", 12: "unreduced-invariant"}
+CONFIRMED = ("clean-match", "witness-match", "early-witness", "controlled-invariant",
+             "controlled-pluscal", *UNREDUCED.values(), *REPLAYED)
 SUCCESS = "Model checking completed. No error has been found."
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 # Ignore TLC's periodic progress lines. Only the final summary measures the graph.
@@ -152,7 +154,7 @@ def _snake(name: str) -> str:
 
 # Keep in sync with spock_migrate::infer::escape_spock_keyword.
 FIELD_KEYWORDS = {
-    "in": "input", "self": "p", "type": "kind", "match": "matched", "let": "let_v",
+    "in": "input", "as": "as_v", "self": "p", "type": "kind", "match": "matched", "let": "let_v",
     "fn": "fn_v", "action": "act", "model": "mdl", "spec": "spc", "struct": "strct",
     "impl": "imp", "trait": "trt", "const": "cst", "use": "used", "any": "any_v",
     "all": "all_v", "exists": "exists_v", "choose": "chosen", "require": "req",

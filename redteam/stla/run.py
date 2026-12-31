@@ -108,6 +108,9 @@ def probe(job):
                     options.spock,
                     "check",
                     "--json",
+                    # Each case has a private HOME. Auto GPU discovery would
+                    # start a detached daemon per fixture on CUDA hosts.
+                    "--no-gpu",
                     "--no-cache",
                     "--no-config",
                     "--ignore-expect",
@@ -239,6 +242,11 @@ def run_suite(options, revision):
     print(summarize(options.output))
     if options.regressions:
         verify(options.output, expected)
+        if options.suite == "cases":
+            from printed_values import verify_prints
+
+            count = verify_prints(options.output, options.spock, options.seconds, run)
+            print(f"{count} PrintT values matched")
 
 
 if __name__ == "__main__":

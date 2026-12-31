@@ -194,3 +194,30 @@ Done == <>(item.detail = 1)
         );
     }
 }
+
+#[test]
+fn later_type_invariant_cannot_preempt_an_earlier_configured_failure() {
+    let source = r#"---- MODULE OrderedBounds ----
+EXTENDS Integers
+VARIABLE balance
+Init == balance = [b \in 1..2 |-> 1]
+Next == balance' = [balance EXCEPT ![1] = @ + 1]
+Refund == balance[1] <= 1
+TypeOK == balance \in [1..2 -> 0..1]
+====
+"#;
+    for optimize in [false, true] {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANTS Refund TypeOK";
+        let outcome = check_model(source, cfg, optimize);
+        assert!(
+            matches!(&outcome, Outcome::InvariantViolated {name, trace, ..} if name.ends_with("refund") && trace.len()==2),
+            "{outcome:?}"
+        );
+        let source = source.replace("balance[1] <= 1", "balance[1] <= 5");
+        let outcome = check_model(&source, cfg, optimize);
+        assert!(
+            matches!(&outcome, Outcome::InvariantViolated {name, trace, ..} if name.ends_with("type_ok") && trace.len()==2),
+            "{outcome:?}"
+        );
+    }
+}

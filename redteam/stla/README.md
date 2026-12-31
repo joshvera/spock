@@ -1,10 +1,12 @@
 # Cross-checking imported TLA+ models
 
-Use this audit when changing TLA+ import or model checking. It translates each model with `spock migrate`, checks the generated Spock model with one worker and `--exact --no-cache`, and runs sTLA+ on the original TLA+ input. Every fixture gets a record, including failed migrations, intentionally invalid inputs and excluded runs.
+Use this audit when changing TLA+ import or model checking. It translates each model with `spock migrate`, checks the generated Spock model with one CPU worker and `--exact --no-gpu --no-cache`, and runs sTLA+ on the original TLA+ input. Every fixture gets a record, including failed migrations, intentionally invalid inputs and excluded runs.
 
 The [external runner](external/README.md) checks the 434 TLC test-model and 194 Examples selections made by sTLA+ against pinned local checkouts. It runs the 622 exhaustive configurations and records six other modes separately.
 
 The [industry suite](industry/README.md) separately covers models from the 60 public projects in the sTLA+ benchmark. It includes an offline regression test and a live comparison runner.
+
+See the [latest suite breakdown](PARITY.md) for verified outcomes, exclusions and open cases.
 
 ## Run on Linux
 
@@ -32,7 +34,7 @@ To verify that the snapshot still matches a local sTLA+ commit, run the followin
 
 ## Run the core regressions offline
 
-The current archive covers **535 core cases**. It includes 422 successful searches, 108 counterexamples and 5 early safety failures. These are the cases with positive evidence. The full inventory includes invalid inputs, unsupported models and resource-limited runs.
+The current archive covers **562 core cases**. It includes 447 successful searches, 110 counterexamples and 5 early safety failures. These are the cases with positive evidence. The full inventory includes invalid inputs, unsupported models and resource-limited runs.
 
 CI rebuilds the Spock translation for each previously verified core case. It runs the checker again and compares the new result with the original sTLA+ log. These tests cover successful searches, complete counterexamples and separately labeled early safety failures. Each case has to keep its own outcome. A new success cannot compensate for a lost counterexample.
 
@@ -43,6 +45,8 @@ for suite in files cases; do
     --spock target/release/spock --output "$out/$suite" --seconds 30
 done
 ```
+
+The offline cases run also checks the 122 successful `values.txt` expressions against the original sTLA+ `PrintT` output. A second Spock run stores the emitted expression in a typed field. An intentional violation produces two states that must contain the same expected value. An unexpected failure, missing output or changed fixture layout fails the test.
 
 The [manifest](regressions.json) binds each log to an input ID, the bundled snapshot and the reference executable digest. The runner checks the full selection before choosing its regression subset. Use the live comparison above to discover additional matches. After running both suites into fresh subdirectories named `files` and `cases`, run `python3 redteam/stla/capture.py /path/to/runs /path/to/new-archive`. The capture command refuses an incomplete inventory, offline results, a different input snapshot or a changed previous verdict. Review new matches before copying the two files into `redteam/stla` and rerun the offline tests.
 

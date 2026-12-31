@@ -27,6 +27,29 @@ class Frames:
     defaults: set
 
 
+def _default_map(code, key, declared):
+    """Check an inline or let-bound default in the returned State."""
+    actions = re.findall(r"^    action init\(\) -> State \{\n(.*?)^    \}$", code, re.M | re.S)
+    if len(actions) != 1:
+        return False
+    body = actions[0]
+    value = (
+        rf"\{{\s*p -> \{{\s*let _none: {declared} = None;\s*_none\s*\}}"
+        r" for p(?:: ProcSet| in proc_set\(\))\s*\}"
+    )
+    if re.search(rf"^ +{key}:\s*{value},", body, re.M):
+        return True
+    # A binder elsewhere or an unused initializer does not establish this field.
+    types = re.findall(rf"^    {key}: (Map<\w+, {declared}>),$", code, re.M)
+    if len(types) != 1 or len(re.findall(rf"\blet\s+{key}\b", body)) != 1:
+        return False
+    result = re.search(rf"^        State \{{\s*({ID}(?:,\s*{ID})*,?)\s*\}}\s*\Z", body, re.M)
+    if not result or re.findall(ID, result[1]).count(key) != 1:
+        return False
+    binding = rf"^        let {key}: {types[0]} = {value};$"
+    return bool(re.search(binding, body[:result.start()], re.M))
+
+
 def frames(source, code, snake, atoms):
     """Recover a procedure's saved locals and possible return addresses."""
     body = _module_body(source)
@@ -89,11 +112,7 @@ def frames(source, code, snake, atoms):
                 ty = (declared.removeprefix("Option<").removesuffix(">"),)
             if declared.startswith("Option<"):
                 ty = ("pcal-option", ty)
-                init = (
-                    rf"^ +{key}:\s*\{{\s*p -> \{{\s*let _none: {declared} = None;\s*_none\s*\}}"
-                    r" for p(?:: ProcSet| in proc_set\(\))\s*\},"
-                )
-                if not re.search(init, code, re.MULTILINE):
+                if not _default_map(code, key, declared):
                     raise ValueError("missing default initialization")
             if types.setdefault(key, ty) != ty:
                 raise ValueError("ambiguous procedure field type")

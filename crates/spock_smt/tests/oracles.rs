@@ -336,6 +336,35 @@ model m { init = State::init; next = State::next; deadlock = false; invariants =
             let r = prove(&cq_prog, &ProveOptions { solver, ..ProveOptions::default() });
             assert_eq!(r.outcome, ProveOutcome::Proved, "cvc5 quant/typeok ({solver:?}): {r:#?}");
         }
+
+        // The EWD840 oracle needs a witness for maps over integer keys.
+        // A quantified map with no admissible initial value must still fail.
+        let no_map = load_inline(
+            r#"
+struct State { flags: Map<0..3, Bool> }
+impl State {
+    action init() -> State {
+        let flags = one_of(maps(0..3, {false}));
+        require flags[0];
+        State { flags }
+    }
+    action next(self) -> State { self }
+    fn ok(self) -> Bool { self.flags[0] }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; }
+"#,
+            Some("m"),
+        );
+        for solver in [Solver::Z3, Solver::Cvc5] {
+            let report =
+                prove(&no_map, &ProveOptions { solver, dump_smt: true, ..Default::default() });
+            let ProveOutcome::Failed { failures } = report.outcome else {
+                panic!("expected vacuity for {solver:?}, got {report:?}");
+            };
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].kind, spock_smt::ObligationKind::Vacuity);
+            assert_eq!(failures[0].target, "init");
+        }
     }
 }
 

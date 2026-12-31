@@ -21,6 +21,8 @@ pub struct SpecStructure {
 pub struct FairnessSpec {
     pub strong: bool,
     /// The `v` of `WF_v` or `SF_v`: only a step that changes it counts.
+    pub shadowed: Vec<String>,
+    pub instance_guard: Option<Box<Expr>>,
     pub vars: Expr,
     pub action: Expr,
     pub binders: Vec<QuantBound>,
@@ -237,12 +239,16 @@ fn collect_fairness(expr: &Expr, binders: &mut Vec<QuantBound>, out: &mut Vec<Fa
     }
     for clause in split_conjuncts(expr) {
         match &clause.kind {
-            ExprKind::Fairness { strong, vars, action, .. } => out.push(FairnessSpec {
-                strong: *strong,
-                vars: (**vars).clone(),
-                action: (**action).clone(),
-                binders: binders.clone(),
-            }),
+            ExprKind::Fairness { strong, vars, action, shadowed, instance_guard } => {
+                out.push(FairnessSpec {
+                    strong: *strong,
+                    shadowed: shadowed.clone(),
+                    instance_guard: instance_guard.clone(),
+                    vars: (**vars).clone(),
+                    action: (**action).clone(),
+                    binders: binders.clone(),
+                })
+            }
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
                 let outer = binders.len();
                 binders.extend_from_slice(bounds);
@@ -339,6 +345,33 @@ pub fn detect_inline_subactions(
             {
                 out.insert(def.name.clone());
             }
+        }
+    }
+    // A wrapper around a partial update is itself partial. Emitting it as
+    // a standalone action loses the concrete arguments from its caller,
+    // including the tag that determines a message record's constructor.
+    loop {
+        let before = out.len();
+        for def in &module.defs {
+            if spec.init_op.as_deref() == Some(&def.name)
+                || spec.next_op.as_deref() == Some(&def.name)
+                || top_next_arms.contains(&def.name)
+                || out.contains(&def.name)
+                || !env.ops.get(&def.name).is_some_and(|s| s.is_action && !s.is_temporal)
+            {
+                continue;
+            }
+            let parts = split_conjuncts(&def.body);
+            if let [part] = parts.as_slice()
+                && let ExprKind::Apply { callee, .. } = &part.kind
+                && let ExprKind::Ident(name) = &callee.kind
+                && out.contains(name)
+            {
+                out.insert(def.name.clone());
+            }
+        }
+        if out.len() == before {
+            break;
         }
     }
     out
@@ -806,12 +839,17 @@ fn subst_expr_inner(
             action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
             vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
         },
-        ExprKind::Fairness { strong, vars, action, instance } => ExprKind::Fairness {
-            strong: *strong,
-            vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
-            action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
-            instance: instance.iter().map(|e| subst_expr_inner(e, bindings, rhs_frees)).collect(),
-        },
+        ExprKind::Fairness { strong, vars, action, shadowed, instance_guard } => {
+            ExprKind::Fairness {
+                strong: *strong,
+                shadowed: shadowed.clone(),
+                instance_guard: instance_guard
+                    .as_ref()
+                    .map(|e| Box::new(subst_expr_inner(e, bindings, rhs_frees))),
+                vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
+                action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
+            }
+        }
         ExprKind::Lambda { params, body } => {
             let mut inner = bindings.clone();
             for p in params {
@@ -862,6 +900,14 @@ pub fn analyze_tag_set_splitting(
         // `Set<Message>` would mismatch the split per-tag struct bucket `Set<MessageP1a>`.
         fn has_unsplit_use(e: &Expr, var: &str) -> bool {
             match &e.kind {
+                // A computed message can refer to any variant. Membership
+                // cannot be tested by unioning sets of distinct payload types.
+                ExprKind::Infix(InfixOp::In | InfixOp::NotIn, item, set)
+                    if matches!(&set.kind, ExprKind::Ident(name) if name == var)
+                        && !matches!(&item.kind, ExprKind::RecordLit(_)) =>
+                {
+                    true
+                }
                 // Multi-element set literal union `msgs' = msgs \cup {m1, m2}`
                 ExprKind::Infix(InfixOp::Cup, a, b) => {
                     let is_multi_add = |v_e: &Expr, s_e: &Expr| {

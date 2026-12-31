@@ -178,3 +178,127 @@ Literal == <<>> \notin Seq({1 \div i})
         run(source, property, |o| matches!(o, Outcome::Error { .. }));
     }
 }
+
+#[test]
+fn tuple_function_equality_keeps_one_based_keys() {
+    let source = r"---- MODULE TupleEquality ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Good == /\ [i \in {3,2,1} |-> i + 2] = <<3,4,5>>
+        /\ <<3,4,5>> = [i \in 1..3 |-> i + 2]
+        /\ <<7,7>> # [i \in {1,3} |-> 7]
+Bad == [i \in {2,1} |-> i] = <<2,1>>
+Partial == <<7, 1 \div x>> = [i \in {1,3} |-> 7]
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }));
+    run(source, "Partial", |o| matches!(o, Outcome::Error { .. }));
+}
+
+#[test]
+fn named_tuples_supply_one_based_map_arguments() {
+    let source = r"---- MODULE Counters ----
+EXTENDS Naturals
+VARIABLE x
+Parts == 1..3
+Mem == <<7, 4, 1>>
+Init == x = 0
+Next == UNCHANGED x
+Used(amount) == [i \in Parts |-> IF x = 0 THEN amount[i] ELSE 0]
+Good == Used(Mem) = [i \in Parts |-> 10 - 3 * i] /\ Mem[2] = 4
+Bad == Used(Mem)[1] = 4
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }));
+}
+
+#[test]
+fn local_zero_and_one_functions_are_not_builtin_dyadic_pairs() {
+    let source = r"---- MODULE Partitions ----
+EXTENDS Naturals
+VARIABLE x
+Indices == 1..3
+Zero == [i \in Indices |-> 0]
+One == [i \in Indices |-> 1]
+Init == x = Zero
+Next == x' = One
+Good == x = Zero \/ x = One
+Bad == x[3] = 0
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Bad",
+        |o| matches!(o, Outcome::InvariantViolated { trace,.. } if trace.len() == 2),
+    );
+}
+
+#[test]
+fn head_of_one_based_function_preserves_absence() {
+    let source = r"---- MODULE OptionalHead ----
+EXTENDS Naturals, Sequences
+VARIABLES buf, out
+Values == 1..2
+Missing == CHOOSE x : x \notin Values
+Init == /\ buf = [i \in 1..2 |-> Missing] /\ out = Missing
+Next == /\ buf' = [buf EXCEPT ![1] = 2]
+        /\ out' = Head([j \in 1..2 |-> buf[j]])
+Good == /\ out = Missing \/ out = 2
+        /\ [i \in 1..1 |-> buf[i + 1]] = Tail([j \in 1..2 |-> buf[j]])
+        /\ Head(Append([i \in 1..0 |-> buf[i]], 2)) = 2
+Absent == out = Missing
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Absent",
+        |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 3),
+    );
+}
+
+#[test]
+fn varying_string_sequence_lengths_keep_the_same_record_wrapper() {
+    let source = r#"---- MODULE Tapes ----
+EXTENDS Naturals, Sequences
+VARIABLE i
+Pair(a,b) == [entries |-> <<a,b>>]
+Wrap(a) == Pair(a, <<>>)
+Examples == [both |-> Pair(<<"z","w">>, <<"c">>),
+             long |-> Wrap(<<"a","b","c">>),
+             short |-> Wrap(<<"a","b">>)]
+Init == i = 1
+Next == i' = IF i = 1 THEN 2 ELSE i
+Good == /\ Len(Examples.long.entries[1]) = 3
+        /\ Len(Examples.long.entries[2]) = 0
+        /\ Len(Examples.short.entries[1]) = 2
+Bad == Examples.long.entries[1][i] = "a"
+===="#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Good\n";
+    let m = migrate_str(source, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+    assert!(m.code.contains("fn wrap(a: Seq<String>)"), "{}", m.code);
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated{trace,..} if trace.len()==2));
+}
+
+#[test]
+fn a_named_empty_path_can_be_extended_and_sliced() {
+    let source = r"---- MODULE Paths ----
+EXTENDS Naturals, Sequences
+Genesis == <<>>
+VARIABLE path
+Height(p) == IF p = Genesis THEN 0 ELSE p[Len(p)]
+Init == path = Genesis
+Next == path' = IF Len(path) = 0 THEN Append(path, 1) ELSE Genesis
+Good == Height(path) = Len(path) /\ SubSeq(path, 1, 0) = Genesis
+Empty == path = Genesis
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Empty",
+        |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
+    );
+}

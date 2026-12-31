@@ -317,3 +317,35 @@ Bad == x = Alias
         }
     }
 }
+
+#[test]
+fn a_map_can_store_an_atom_excluded_by_its_invariant() {
+    let source = r"---- MODULE Workflow ----
+CONSTANTS Workers, Ready, Working, Invalid
+VARIABLE phase
+Init == phase = [w \in Workers |-> Ready]
+Next == \E w \in Workers :
+          \/ phase' = [phase EXCEPT ![w] = Working]
+          \/ phase' = [phase EXCEPT ![w] = Invalid]
+TypeOK == phase \in [Workers -> {Ready, Working}]
+All == \A w \in Workers : phase[w] = Ready \/ phase[w] = Working \/ phase[w] = Invalid
+====";
+    for optimize in [true, false] {
+        for inv in ["TypeOK", "All"] {
+            let cfg = format!(
+                "CONSTANTS Workers = {{w1}}\nReady = Ready\nWorking = Working\nInvalid = Invalid\nINIT Init\nNEXT Next\nINVARIANT {inv}\n"
+            );
+            let out =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            let p = spock_types::load("workflow.spock", &out.code, None).unwrap();
+            let report = check(&p, &Options { workers: 1, ..Options::exact() });
+            match (inv, report.outcome) {
+                ("TypeOK", Outcome::InvariantViolated { trace, .. }) => assert_eq!(trace.len(), 2),
+                ("All", Outcome::Ok) => assert_eq!(report.distinct, 3),
+                (_, other) => panic!("{other:?}\n{}", out.code),
+            }
+        }
+    }
+}

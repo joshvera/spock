@@ -35,6 +35,67 @@ impl Drop for Modules {
     }
 }
 
+#[test]
+fn entry_module_must_match_its_file_stem() {
+    let files = Modules::new("entry_name");
+    files.write("Wrapper", COUNTER);
+    files.rejects("expected MODULE Wrapper, found Counter");
+    files.write("Wrapper", &COUNTER.replace("MODULE Counter", "MODULE Wrapper"));
+    files.migrate().unwrap();
+}
+
+#[test]
+fn direct_aliases_need_a_visible_target_even_when_unused() {
+    let migrate = |defs: &str| {
+        let src = format!(
+            "---- MODULE Aliases ----\nVARIABLE x\n{defs}\nInit == x = 0\nNext == x' = x\n===="
+        );
+        spock_migrate::migrate_str(&src, Some("INIT Init NEXT Next"), &MigrateOptions::default())
+    };
+    for defs in [
+        "A == A",
+        "A == B\nB == A",
+        "A == B\nB == C\nC == A",
+        "A == B\nB == 1",
+        "A == B\nRECURSIVE B\nB == 1",
+    ] {
+        let error = migrate(defs).unwrap_err();
+        assert!(error.contains("before its declaration"), "{defs}: {error}");
+    }
+    for defs in ["B == 1\nA == B", "RECURSIVE B\nA == B\nB == 1", "A(B) == B\nB == 1"] {
+        let result = migrate(defs).unwrap();
+        assert!(result.typecheck_errors.is_empty(), "{}", result.code);
+    }
+}
+
+#[test]
+fn config_values_do_not_hide_incompatible_symbol_declarations() {
+    let migrate = |declarations: &str, cfg| {
+        let src = format!(
+            "---- MODULE Collision ----\n{declarations}\nInit == x = 0\nNext == x' = x\n===="
+        );
+        spock_migrate::migrate_str(&src, Some(cfg), &MigrateOptions::default())
+    };
+    for decl in ["VARIABLE x\nCONSTANT x", "CONSTANT x\nVARIABLE x"] {
+        for cfg in ["INIT Init NEXT Next", "INIT Init NEXT Next CONSTANT x = 2"] {
+            let e = migrate(decl, cfg).unwrap_err();
+            assert!(e.contains("constant x"), "{e}");
+        }
+    }
+    let cfg = "INIT Init NEXT Next CONSTANT N = 2";
+    let err = migrate("VARIABLE x\nCONSTANT N\nN == 1", cfg).unwrap_err();
+    assert!(err.contains("constant N"), "{err}");
+    let cfg = "INIT Init NEXT Next";
+    assert!(migrate("VARIABLE x\nx == 1", cfg).is_err());
+    for declarations in ["VARIABLE x\nVARIABLE x", "VARIABLES x, x"] {
+        let result = migrate(declarations, cfg).unwrap();
+        let program = spock_types::load("dup.spock", &result.code, None).unwrap();
+        let report = check(&program, &Options { workers: 1, ..Options::exact() });
+        assert_eq!(report.outcome, Outcome::Ok);
+        assert_eq!((report.distinct, report.generated), (1, 2));
+    }
+}
+
 const COUNTER: &str = r#"
 ---- MODULE Counter ----
 EXTENDS Naturals
@@ -189,4 +250,130 @@ ASSUME X!Flag
 "#,
     );
     files.rejects("A");
+}
+
+#[test]
+fn local_sequence_operator_stays_in_its_defining_module() {
+    let files = Modules::new("private_tail");
+    fs::write(
+        files.0.join("Wrapper.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    for (value, expected) in [("1", "1"), ("Tail(<<1,2>>)", "<<99>>")] {
+        files.write("Helper", &format!("---- MODULE Helper ----\nEXTENDS Integers\nLOCAL Tail(s) == <<99>>\nHelperVal == {value}\n===="));
+        files.write(
+            "Wrapper",
+            &format!(
+                r"---- MODULE Wrapper ----
+EXTENDS Integers, Sequences, Helper
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == HelperVal = {expected} /\ Tail(<<1,2>>) = <<2>>
+===="
+            ),
+        );
+        for optimize in [true, false] {
+            let result = migrate_file(
+                &files.0.join("Wrapper.tla"),
+                None,
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            let program = spock_types::load("wrapper.spock", &result.code, None).unwrap();
+            let report = check(
+                &program,
+                &Options { workers: 1, max_memory_bytes: Some(200000000), ..Options::exact() },
+            );
+            assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+            assert!(report.unchecked.is_empty());
+        }
+    }
+}
+
+#[test]
+fn transitive_sequence_import_prevents_redeclaration() {
+    let files = Modules::new("transitive_tail");
+    files.write("Helper", "---- MODULE Helper ----\nEXTENDS Sequences\n====");
+    files.write("Wrapper", "---- MODULE Wrapper ----\nEXTENDS Helper\nTail(s) == s\n====");
+    files.rejects("Tail");
+}
+
+#[test]
+fn conflicting_public_exports_cannot_silently_replace_the_builtin() {
+    let files = Modules::new("sibling_tail");
+    files.write("Helper", "---- MODULE Helper ----\nEXTENDS Integers\nTail(s) == <<99>>\n====");
+    files.write(
+        "Wrapper",
+        "---- MODULE Wrapper ----\nEXTENDS Sequences, Helper\nF(s) == Tail(s)\n====",
+    );
+    files.rejects("ambiguous import of Tail");
+}
+
+#[test]
+fn instance_boundaries_keep_both_tail_bindings() {
+    for (tag, imports, instance, helper, value) in [
+        (
+            "with",
+            ", Sequences",
+            "INSTANCE Helper WITH c <- 99",
+            "\nCONSTANT c\nLOCAL Tail(s) == <<c>>",
+            "HelperVal",
+        ),
+        ("local", ", Sequences, Helper", "", "\nLOCAL INSTANCE Sub", "HelperVal"),
+        ("builtin", ", Helper", "Tail(s) == <<99>>", "\nLOCAL INSTANCE Sequences", "HelperVal"),
+        ("alias", "", "H == INSTANCE Helper\nTail(s) == <<99>>", ", Sequences", "H!HelperVal"),
+    ] {
+        let files = Modules::new(tag);
+        files.write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nTail(s) == <<99>>\n====");
+        files.write("Helper",&format!("---- MODULE Helper ----\nEXTENDS Integers{helper}\nHelperVal == Tail(<<1,2>>)\n===="));
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let reverse = matches!(tag, "builtin" | "alias");
+        let (inner, outer) = if reverse { (2, 99) } else { (99, 2) };
+        for good in [true, false] {
+            let expected = if good { inner } else { outer };
+            files.write(
+                "Wrapper",
+                &format!(
+                    r"---- MODULE Wrapper ----
+EXTENDS Integers{imports}
+VARIABLE x
+{instance}
+Init == x = 0
+Next == x' = x
+Inv == {value} = <<{expected}>> /\ Tail(<<1,2>>) = <<{outer}>>
+===="
+                ),
+            );
+            fs::write(files.0.join("Wrapper.cfg"), cfg).unwrap();
+            for optimize in [true, false] {
+                let result = migrate_file(
+                    &files.0.join("Wrapper.tla"),
+                    None,
+                    &MigrateOptions { optimize, ..Default::default() },
+                )
+                .unwrap();
+                let p = spock_types::load("wrapper.spock", &result.code, None).unwrap();
+                let report = check(
+                    &p,
+                    &Options { workers: 1, max_memory_bytes: Some(200000000), ..Options::exact() },
+                );
+                assert!(report.unchecked.is_empty());
+                assert!(
+                    matches!(
+                        (good, report.outcome),
+                        (true, Outcome::Ok) | (false, Outcome::InvariantViolated { .. })
+                    ),
+                    "{tag} optimize={optimize}\n{}",
+                    result.code
+                );
+            }
+        }
+        if reverse {
+            fs::write(files.0.join("Wrapper.cfg"), format!("{cfg}CONSTANT Tail <- Head\n"))
+                .unwrap();
+            files.rejects("Tail");
+        }
+    }
 }

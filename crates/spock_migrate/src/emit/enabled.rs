@@ -25,6 +25,15 @@ impl Scope {
 
 impl Emitter<'_> {
     pub(super) fn explicit_enabled(&mut self, action: &Expr, scope: &Scope) -> String {
+        self.enabled_in_instance(action, scope, &[])
+    }
+
+    pub(super) fn enabled_in_instance(
+        &mut self,
+        action: &Expr,
+        scope: &Scope,
+        shadowed: &[String],
+    ) -> String {
         let mut inner = scope.clone();
         inner.primed_locals.clear();
         // A LET that refers to the outer n' is call-by-name. Its prior
@@ -35,21 +44,41 @@ impl Emitter<'_> {
             &subst_expr(action, &scope.successor_aliases)
         };
         inner.in_step_prop = false;
-        let mut search = Search { emitter: self, remaining: 4096 };
-        match search.visit(vec![action], &inner, 0) {
+        inner.in_init = false;
+        let mut search = Search { emitter: self, shadowed, remaining: 4096 };
+        match search.visit(vec![Goal::Action(action)], &inner, 0) {
             Ok(test) => format!("({test})"),
             Err(reason) => search.emitter.unresolved_expr(format!("ENABLED: {reason}")),
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum Goal<'a> {
+    Action(&'a Expr),
+    Changed(&'a Expr),
+}
+
 struct Search<'e, 'a> {
     emitter: &'e mut Emitter<'a>,
+    shadowed: &'e [String],
     // Avoid exponential output from nested choices and recursive action calls.
     remaining: usize,
 }
 
-impl Search<'_, '_> {
+impl<'a> Search<'_, 'a> {
+    // In the imported module, a shadowed name still designates a variable
+    // for both UNCHANGED and the non-stuttering projection.
+    fn witness_view<'e>(&self, vars: &'e Expr, scope: &Scope) -> &'e Expr
+    where
+        'a: 'e,
+    {
+        match &vars.kind {
+            ExprKind::Ident(n) if self.shadowed.contains(n) => vars,
+            _ => self.emitter.view_expr(vars, scope),
+        }
+    }
+
     // A use of an unbound prime is undefined only on paths that reach it.
     // A choice with no witness has the field's type and fails at the use
     // site, including inside a short-circuited predicate or conditional RHS.
@@ -65,7 +94,7 @@ impl Search<'_, '_> {
             if scope.primed_locals.contains_key(&name) {
                 continue;
             }
-            if name.starts_with(crate::parse::INSTANCE_WITNESS) {
+            if self.shadowed.contains(&name) || name.starts_with(crate::parse::INSTANCE_WITNESS) {
                 return Err(format!("unbound INSTANCE witness {name}"));
             }
             if self.emitter.var_set.contains(name.as_str()) {
@@ -93,26 +122,44 @@ impl Search<'_, '_> {
 
     fn visit(
         &mut self,
-        mut todo: Vec<&Expr>,
+        mut todo: Vec<Goal<'_>>,
         scope: &Scope,
         depth: usize,
     ) -> Result<String, String> {
-        let Some(expr) = todo.pop() else { return Ok("true".into()) };
+        let Some(goal) = todo.pop() else { return Ok("true".into()) };
         if self.remaining == 0 || depth >= 96 {
             return Err("action too large or recursive to expand".into());
         }
         self.remaining -= 1;
         let depth = depth + 1;
+        let expr = match goal {
+            Goal::Action(expr) => expr,
+            Goal::Changed(view) => {
+                // Compare whole views after binding the candidate successor.
+                // A change in the first component must not hide a fault in
+                // another. Use the same type hints as the taken-edge check.
+                let mut vars = std::borrow::Cow::Borrowed(&self.emitter.var_set);
+                if !self.shadowed.is_empty() {
+                    vars.to_mut().extend(self.shadowed.iter().map(String::as_str));
+                }
+                let target = prime_state_vars(view, &vars);
+                let target_scope = self.read_scope(&target, scope)?;
+                let next = self.emitter.emit_view(&target, &target_scope);
+                let current = self.emitter.emit_view(view, scope);
+                let rest = self.visit(todo, scope, depth)?;
+                return Ok(format!("(({next} != {current}) && ({rest}))"));
+            }
+        };
         match &expr.kind {
             ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, _, _) => {
-                todo.extend(split_conjuncts(expr).into_iter().rev());
+                todo.extend(split_conjuncts(expr).into_iter().rev().map(Goal::Action));
                 return self.visit(todo, scope, depth);
             }
             ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, _, _) => {
                 let mut branches = Vec::new();
                 for alt in split_disjuncts(expr) {
                     let mut next = todo.clone();
-                    next.push(alt);
+                    next.push(Goal::Action(alt));
                     branches.push(self.visit(next, scope, depth)?);
                 }
                 return Ok(format!("({})", branches.join(" || ")));
@@ -124,7 +171,7 @@ impl Search<'_, '_> {
                 }
                 let mut inner = scope.clone();
                 let bindings = self.emitter.emit_binders_into(bounds, &domains, &mut inner);
-                todo.push(body);
+                todo.push(Goal::Action(body));
                 let test = self.visit(todo, &inner, depth)?;
                 return Ok(format!("(exists {bindings} {{ {test} }})"));
             }
@@ -252,7 +299,7 @@ impl Search<'_, '_> {
                 return Ok(format!("({branches}{{ {last} }})"));
             }
             ExprKind::Prefix(PrefixOp::Unchanged, vars) => {
-                let view = self.emitter.view_expr(vars, scope);
+                let view = self.witness_view(vars, scope);
                 let mut stack = vec![view];
                 let mut bindings = Vec::new();
                 while let Some(part) = stack.pop() {
@@ -273,24 +320,45 @@ impl Search<'_, '_> {
                 return self.visit_with(todo, &sequence, scope, depth);
             }
             ExprKind::Stutter { action, vars, no_stutter } => {
-                let view = self.emitter.view_expr(vars, scope);
-                let test = if *no_stutter {
-                    let target = prime_state_vars(view, &self.emitter.var_set);
-                    ExprKind::Infix(InfixOp::Neq, Box::new(target), Box::new(view.clone()))
-                } else {
-                    ExprKind::Prefix(PrefixOp::Unchanged, vars.clone())
-                };
-                let op = if *no_stutter { InfixOp::And } else { InfixOp::Or };
+                if *no_stutter {
+                    let mut todo = todo;
+                    todo.push(Goal::Changed(self.witness_view(vars, scope)));
+                    todo.push(Goal::Action(action));
+                    return self.visit(todo, scope, depth);
+                }
+                let test =
+                    Expr::new(ExprKind::Prefix(PrefixOp::Unchanged, vars.clone()), expr.span);
                 let relation = Expr::new(
-                    ExprKind::Infix(op, action.clone(), Box::new(Expr::new(test, expr.span))),
+                    ExprKind::Infix(InfixOp::Or, action.clone(), Box::new(test)),
                     expr.span,
                 );
                 return self.visit_with(todo, &relation, scope, depth);
+            }
+            // A LET may name the variable being assigned, not the whole
+            // action. Resolve its aliases before deciding whether the prime
+            // binds a fresh successor or reads a previous witness. Keep the
+            // right operand outside the local definitions' lexical scope.
+            ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::In | InfixOp::SubsetEq), lhs, rhs)
+                if let ExprKind::Let { defs, body } = &lhs.kind
+                    && defs.iter().all(|d| d.params.is_empty() && !d.is_recursive) =>
+            {
+                let mut bindings = HashMap::new();
+                for def in defs {
+                    let value = subst_expr(&def.body, &bindings);
+                    bindings.insert(def.name.clone(), value);
+                }
+                let target = subst_expr(body, &bindings);
+                let resolved = Expr::new(
+                    ExprKind::Infix(op.clone(), Box::new(target), rhs.clone()),
+                    expr.span,
+                );
+                return self.visit_with(todo, &resolved, scope, depth);
             }
             ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::In | InfixOp::SubsetEq), lhs, rhs)
                 if let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
                     && let ExprKind::Ident(name) = &inner.kind
                     && (self.emitter.var_set.contains(name.as_str())
+                        || self.shadowed.contains(name)
                         || name.starts_with(crate::parse::INSTANCE_WITNESS))
                     && !scope.primed_locals.contains_key(name) =>
             {
@@ -375,12 +443,12 @@ impl Search<'_, '_> {
 
     fn visit_with<'b>(
         &mut self,
-        mut todo: Vec<&'b Expr>,
+        mut todo: Vec<Goal<'b>>,
         expr: &'b Expr,
         scope: &Scope,
         depth: usize,
     ) -> Result<String, String> {
-        todo.push(expr);
+        todo.push(Goal::Action(expr));
         self.visit(todo, scope, depth)
     }
 }

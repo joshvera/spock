@@ -6,11 +6,12 @@ from unittest.mock import patch
 
 from zipfile import ZipFile
 
-from compare import CONFIRMED, REPLAYED
+from compare import CONFIRMED, REPLAYED, UNREDUCED
 from controls import CONTROLS
 from corpus import BASE, cases, read_manifest, verify
 from run import summarize
 from runner import execute, key, populate, relative
+from smoke import check_refused
 
 
 class IndustryInputs(unittest.TestCase):
@@ -32,22 +33,51 @@ class IndustryInputs(unittest.TestCase):
         self.assertEqual(len(set(selected)), len(selected))
         self.assertLessEqual(set(selected), index.keys())
         regressions = json.loads((BASE / "regressions.json").read_text())["cases"]
-        self.assertLessEqual(regressions.keys(), set(selected))
+        refused = json.loads((BASE / "refused.json").read_text())["cases"]
+        self.assertTrue(regressions.keys().isdisjoint(refused.keys()))
+        all_pinned = {**regressions, **refused}
+        self.assertLessEqual(all_pinned.keys(), set(selected))
         self.assertTrue(any(row.get("extended") for row in regressions.values()))
         with ZipFile(BASE / "oracles.zip") as archive:
-            expected = [k + ".log" for k in regressions]
+            expected = [k + ".log" for k in all_pinned]
+            expected += [k + ".unreduced.log" for k, r in regressions.items()
+                         if r["status"] in UNREDUCED.values()]
+            expected += [k + ".pluscal.log" for k, r in regressions.items()
+                         if r["status"] == "controlled-pluscal"]
             expected += [k + ".replay.log" for k, r in regressions.items()
                          if r["status"] in REPLAYED]
             expected += [f"{k}.{control}.log" for k, r in regressions.items()
                          if r["status"] == "controlled-invariant" for control in CONTROLS]
             self.assertEqual(sorted(archive.namelist()), sorted(expected))
             self.assertIsNone(archive.testzip())
-        for ident, row in regressions.items():
+        for ident, row in all_pinned.items():
             case = index[ident]
             self.assertTrue(manifest[case["project"]]["vendored"])
             self.assertIn(row["status"], CONFIRMED)
             for field in ("project", "config", "module"):
                 self.assertEqual(row[field], case[field])
+        for ident, row in refused.items():
+            self.assertTrue(row.get("reason"), ident)
+            self.assertTrue(row.get("expected_error"), ident)
+
+    def test_smoke_refused_check(self):
+        refusal = dict(
+            status="clean-match",
+            reference=0,
+            reason="string/record state-slot sum refused",
+            expected_error="a `String` has no fields",
+        )
+        with patch("smoke.execute", return_value=(1, 1, "typecheck errors: a `String` has no fields", "")):
+            self.assertEqual(check_refused({}, Path("."), Path("/tool"), 20, refusal), ("expected-refusal", ""))
+        with patch("smoke.execute", return_value=(0, 1, "", "model m {}")):
+            status, detail = check_refused({}, Path("."), Path("/tool"), 20, refusal)
+            self.assertEqual(status, "unexpected-accept")
+            self.assertIn("move this case back to regressions.json", detail)
+            self.assertIn("clean-match", detail)
+        with patch("smoke.execute", return_value=(1, 1, "unrelated parse error", "")):
+            status, detail = check_refused({}, Path("."), Path("/tool"), 20, refusal)
+            self.assertEqual(status, "wrong-refusal")
+            self.assertIn("a `String` has no fields", detail)
 
     def test_unsafe_paths(self):
         for name in ("", ".", "../x", "/y", "a/../c", "a//b", "a\\b", "a/-arg"):
