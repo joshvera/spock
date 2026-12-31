@@ -12398,11 +12398,28 @@ impl<'a> Emitter<'a> {
                             let inlined = subst_expr(&def.body, &bindings);
                             return format!("({})", self.emit_expr(&inlined, scope, expected));
                         }
-                        return if sig.uses_state && scope.in_state_method {
+                        let call = if sig.uses_state && scope.in_state_method {
                             format!("self.{sp}({})", a_strs.join(", "))
                         } else {
                             format!("{sp}({})", a_strs.join(", "))
                         };
+                        // A constant operator ignores all arguments in TLA+.
+                        // Keep the call in a dead branch for static checking:
+                        // an undeclared name must still fail to migrate.
+                        if !args.is_empty()
+                            && !scope.locals.contains_key(fname)
+                            && let Some(&def) = self.defs.get(fname.as_str())
+                            && def.params.len() == args.len()
+                            && def.params.iter().all(|p| p.arity == 0)
+                            && matches!(
+                                def.body.kind,
+                                ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_)
+                            )
+                        {
+                            let result = self.emit_expr(&def.body, scope, expected);
+                            return format!("(if true {{ {result} }} else {{ {call} }})");
+                        }
+                        return call;
                     }
                 }
             }
