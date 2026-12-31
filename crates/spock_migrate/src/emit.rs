@@ -12179,6 +12179,45 @@ impl<'a> Emitter<'a> {
         name
     }
 
+    /// Relation!IsStrictlyTotallyOrderedUnder builds the relation on S \X S
+    /// before testing it. Evaluate the supplied operator once per ordered
+    /// pair, even when a bad diagonal will disprove the order.
+    fn emit_strict_order(&mut self, op: &Expr, set: &Expr, scope: &Scope) -> String {
+        let domain = self.emit_set_value(set, scope);
+        let d = fresh_local_name("_ord_domain", scope);
+        let r = fresh_local_name("_ord_rel", scope);
+        let x = fresh_local_name("_ord_x", scope);
+        let y = fresh_local_name("_ord_y", scope);
+        let z = fresh_local_name("_ord_z", scope);
+        let rel = match &op.kind {
+            ExprKind::Unsupported(s) | ExprKind::Ident(s)
+                if matches!(s.as_str(), "<" | ">" | "<=" | ">=") && self.is_builtin_call(s) =>
+            {
+                format!("{x} {s} {y}")
+            }
+            _ => {
+                let mut inner = scope.clone();
+                let ty = self.guess_expr_ty(set, scope);
+                for (name, var) in [("$ordX", &x), ("$ordY", &y)] {
+                    inner.locals.insert(name.into(), var.clone());
+                    if let Some(Ty::Set(elem)) = &ty {
+                        inner.local_tys.insert(name.into(), (**elem).clone());
+                    }
+                }
+                let args =
+                    ["$ordX", "$ordY"].map(|n| Expr::new(ExprKind::Ident(n.into()), set.span));
+                self.emit_apply(op, &args, &inner, Some(&Ty::Bool))
+            }
+        };
+        format!(
+            "{{ let {d} = {domain}; \
+             let {r} = {{ ({x}, {y}) -> {rel} for {x} in {d}, {y} in {d} }}; \
+             (all {x} in {d} {{ !{r}[({x}, {x})] }}) && \
+             (all {x} in {d}, {y} in {d} {{ {x} == {y} || {r}[({x}, {y})] || {r}[({y}, {x})] }}) && \
+             (all {x} in {d}, {y} in {d}, {z} in {d} {{ !{r}[({x},{y})] || !{r}[({y},{z})] || {r}[({x},{z})] }}) }}"
+        )
+    }
+
     fn emit_apply(
         &mut self,
         callee: &Expr,
@@ -12344,6 +12383,9 @@ impl<'a> Emitter<'a> {
                     return format!(
                         "{{ let {af} = {f}; {{ {v} -> (choose {k1} in {af}.keys() {{ {af}[{k1}] == {v} }}) for {v} in {{ {af}[{k2}] for {k2} in {af}.keys() }} }} }}"
                     );
+                }
+                "IsStrictlyTotallyOrderedUnder" if builtin && args.len() == 2 => {
+                    return self.emit_strict_order(&args[0], &args[1], scope);
                 }
                 // A fixed placeholder can hide a violation. In particular,
                 // two RandomElement calls draw independently. A deterministic
