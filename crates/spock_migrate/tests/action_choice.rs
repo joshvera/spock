@@ -39,3 +39,51 @@ Good == done => x = {}
         }
     }
 }
+
+#[test]
+fn choices_feed_chains_of_successor_expressions() {
+    let source = r"---- MODULE Chain ----
+EXTENDS Naturals
+VARIABLES x, y, z, total
+Init == x = 0 /\ y = 0 /\ z = 0 /\ total = 0
+Next == x' \in 1..3 /\ y' = x' + 1 /\ z' = y' + 1 /\ total' = z' + y'
+Good == x = 0 \/ (y = x + 1 /\ z = y + 1 /\ total = 2*x + 3)
+====";
+    check_successors(source, 4);
+}
+
+#[test]
+fn primed_operators_read_the_chosen_successor() {
+    let source = r"---- MODULE Named ----
+EXTENDS Naturals
+VARIABLES x, y, z, total
+Init == x = 0 /\ y = 0 /\ z = 0 /\ total = 0
+Sum == x + y
+At(i) == IF i = 1 THEN x ELSE y
+Next == x' \in 1..2 /\ y' \in 3..4 /\ z' = At(1)' /\ total' = Sum'
+Good == z = x /\ total = x + y
+====";
+    check_successors(source, 5);
+}
+
+fn check_successors(source: &str, states: u64) {
+    for optimize in [false, true] {
+        let output = migrate_str(
+            source,
+            Some("INIT Init NEXT Next INVARIANT Good"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(
+            output.typecheck_errors.is_empty(),
+            "{:?}\n{}",
+            output.typecheck_errors,
+            output.code
+        );
+        let p = spock_types::load("choices.spock", &output.code, None).unwrap();
+        let report = check(&p, &Options::exact());
+        assert_eq!(report.outcome, Outcome::Ok, "{}", output.code);
+        assert_eq!(report.distinct as u64, states);
+        assert_eq!(report.generated as u64, 1 + states * (states - 1));
+    }
+}

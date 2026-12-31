@@ -6463,28 +6463,35 @@ impl<'a> Emitter<'a> {
         }
         let extra_primed: Vec<String> =
             needed_as_let.iter().filter(|n| !self.var_set.contains(n.as_str())).cloned().collect();
+        // A primed state operator reads the successor fields in its body.
+        // Keep those dependencies for scheduling as well as local bindings.
+        let mut operator_fields = HashMap::new();
         for op_name in extra_primed {
             if let Some(&d) = self.defs.get(op_name.as_str()) {
                 let mut fvars = HashSet::new();
                 free_idents(&d.body, &mut fvars);
-                for fv in fvars {
-                    if self.var_set.contains(fv.as_str()) {
-                        needed_as_let.insert(fv);
-                    }
-                }
+                fvars.retain(|n| self.var_set.contains(n.as_str()));
+                needed_as_let.extend(fvars.iter().cloned());
+                operator_fields.insert(op_name, fvars);
             }
         }
 
-        // Partition deterministic assigns into those that do NOT depend on any `kept_choices` var
-        // (emit BEFORE choices so `termination_detected' \in {..., terminated'}` can read `active_next`!)
-        // vs those that DO depend on a choice var (emit AFTER choices).
-        let choice_vars: HashSet<String> = kept_choices.iter().map(|(v, _)| v.clone()).collect();
+        // A choice domain can read an earlier deterministic assignment, so
+        // emit independent bindings first. In topological order, every binding
+        // delayed until after a choice also delays its dependents.
+        let mut after_choice: HashSet<_> = kept_choices.iter().map(|(v, _)| v.clone()).collect();
         let mut pre_choice_assigns = Vec::new();
         let mut post_choice_assigns = Vec::new();
         for (v, rhs) in ordered {
             let mut prefs = HashSet::new();
             primed_refs(&rhs, &mut prefs);
-            if prefs.iter().any(|p| choice_vars.contains(p)) {
+            if prefs.iter().any(|p| {
+                after_choice.contains(p)
+                    || operator_fields
+                        .get(p)
+                        .is_some_and(|fields| !fields.is_disjoint(&after_choice))
+            }) {
+                after_choice.insert(v.clone());
                 post_choice_assigns.push((v, rhs));
             } else {
                 pre_choice_assigns.push((v, rhs));
