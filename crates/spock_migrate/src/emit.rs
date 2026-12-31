@@ -9103,15 +9103,17 @@ impl<'a> Emitter<'a> {
         if let Some(ci) = self.env.consts.get(name) {
             return ci.spock_name.clone();
         }
-        if self.env.atom_members.contains_key(name) {
-            return safe_atom_name(name);
-        }
         if self.var_set.contains(name) {
             if let Some(sv) = self.split_vars.get(name).cloned() {
                 return self.emit_split_var_value(&sv, scope);
             }
             let f = &self.var_names[name];
             return if scope.in_state_method { format!("self.{f}") } else { f.clone() };
+        }
+        // A configured model value can share the spelling of a state
+        // variable. Follow the lexical lookup order used by infer_expr.
+        if self.env.atom_members.contains_key(name) {
+            return safe_atom_name(name);
         }
         if let Some(ty) = self.env.set_def_types.get(name) {
             return self.emit_named_domain(name, ty, scope);
