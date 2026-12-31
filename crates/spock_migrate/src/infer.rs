@@ -778,10 +778,12 @@ impl Solver {
         let old = self.resolve_head(field);
         let next = self.resolve_head(value);
         // On the string-layout retry a record may hold a raw string initially
-        // and a model value later. Their tags are disjoint even if the atom
-        // and string spellings coincide. Keep the configured atom domain exact.
+        // and an untyped model value later. Their tags are disjoint even if the
+        // atom and string spellings coincide. Typed model values (e.g. A_1)
+        // fault when compared to strings in TLC and must stay refused.
         if !self.string_enums
-            && matches!((&old, &next), (Ty::Atom(_), Ty::Str) | (Ty::Str, Ty::Atom(_)))
+            && ((is_untyped_atom(&old, env) && matches!(next, Ty::Str))
+                || (matches!(old, Ty::Str) && is_untyped_atom(&next, env)))
         {
             let result = find_or_create_sum_type(&old, &next, "field", env);
             self.bind(*id, result.clone());
@@ -5368,8 +5370,10 @@ fn infer_expr(
                     {
                         return Ty::Bool;
                     }
-                    // A string and an atom in the same tuple position prove
-                    // the two representations are disjoint, even for equal spellings.
+                    // A string and an untyped model value in the same tuple position
+                    // prove the two representations are disjoint, even for equal spellings.
+                    // Every other position must match; typed model values fault against
+                    // non-model values in TLC and must not join into a sum type.
                     if !solver.string_enums
                         && matches!(op, InfixOp::Eq)
                         && let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
@@ -5380,10 +5384,13 @@ fn infer_expr(
                         && let Ty::Var(id) = &lt
                         && let (Ty::Tuple(xs), Ty::Tuple(ys)) = (&lr, &rr)
                         && xs.len() == ys.len()
+                        && xs != ys
                         && !ty_has_var(&lr)
                         && !ty_has_var(&rr)
-                        && xs.iter().zip(ys).any(|(x, y)| {
-                            matches!((x, y), (Ty::Str, Ty::Atom(_)) | (Ty::Atom(_), Ty::Str))
+                        && xs.iter().zip(ys).all(|(x, y)| {
+                            x == y
+                                || (matches!(x, Ty::Str) && is_untyped_atom(y, env))
+                                || (is_untyped_atom(x, env) && matches!(y, Ty::Str))
                         })
                     {
                         let sum = find_or_create_sum_type(&lr, &rr, "state", env);
@@ -5416,9 +5423,11 @@ fn infer_expr(
                     {
                         return Ty::Bool;
                     }
-                    // A state slot can start as a string sentinel, receive a
-                    // record or model value, and later return to the string.
+                    // A state slot can start as a string sentinel, receive an
+                    // untyped model value, and later return to the string.
                     // Keep the tags distinct even if the spellings coincide.
+                    // Strings vs records (and typed model values vs strings)
+                    // fault on equality/membership in TLC and stay refused.
                     if !solver.string_enums
                         && matches!(op, InfixOp::Eq)
                         && let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
@@ -5427,11 +5436,8 @@ fn infer_expr(
                         && !locals.contains_key(n)
                         && !env.typeok_covered_vars.contains(n)
                         && let Ty::Var(id) = &lt
-                        && matches!(
-                            (&lr, &rr),
-                            (Ty::Str, Ty::Struct(_) | Ty::Atom(_))
-                                | (Ty::Struct(_) | Ty::Atom(_), Ty::Str)
-                        )
+                        && ((matches!(lr, Ty::Str) && is_untyped_atom(&rr, env))
+                            || (is_untyped_atom(&lr, env) && matches!(rr, Ty::Str)))
                     {
                         let sum = find_or_create_sum_type(&lr, &rr, "state", env);
                         solver.bind(*id, sum);
@@ -5701,22 +5707,9 @@ fn infer_expr(
                 }
                 InfixOp::LeadsTo | InfixOp::Guarantees => Ty::Temporal,
                 InfixOp::MapTo => Ty::Map(Box::new(lt), Box::new(rt)),
-                InfixOp::FuncOverride => {
-                    // Override combines keys but payloads can belong to
-                    // disjoint scalar families. Keep both for the selected value.
-                    if let (Ty::Map(lk, lv), Ty::Map(rk, rv)) =
-                        (solver.resolve(&lt), solver.resolve(&rt))
-                        && matches!(
-                            (lv.as_ref(), rv.as_ref()),
-                            (Ty::Int, Ty::Str) | (Ty::Str, Ty::Int)
-                        )
-                    {
-                        let key = solver.unify(&lk, &rk);
-                        let value = find_or_create_sum_type(&lv, &rv, "override_value", env);
-                        return Ty::Map(Box::new(key), Box::new(value));
-                    }
-                    solver.unify(&lt, &rt)
-                }
+                // Comparing Int and Str faults in TLC (rc=75); keep heterogeneous
+                // Int/Str map overrides refused rather than synthesizing a sum type.
+                InfixOp::FuncOverride => solver.unify(&lt, &rt),
                 _ => solver.fresh(),
             }
         }
@@ -6732,7 +6725,7 @@ fn infer_expr(
                 for (fk, ft) in &sfields {
                     if let Some((_, et)) = field_tys.iter().find(|(k, _)| k == fk) {
                         if !solver.string_enums
-                            && matches!(ft, Ty::Atom(_))
+                            && is_untyped_atom(ft, env)
                             && matches!(solver.resolve_head(et), Ty::Str)
                         {
                             let joint = find_or_create_sum_type(ft, &Ty::Str, "field", env);
@@ -6817,10 +6810,8 @@ fn infer_expr(
                                 .map(|(_, t)| solver.resolve_head(t))
                         };
                         if let (Some(left), Some(right)) = (ty(a), ty(b))
-                            && matches!(
-                                (&left, &right),
-                                (Ty::Bool, Ty::Atom(_)) | (Ty::Atom(_), Ty::Bool)
-                            )
+                            && ((matches!(left, Ty::Bool) && is_untyped_atom(&right, env))
+                                || (is_untyped_atom(&left, env) && matches!(right, Ty::Bool)))
                             && let Ty::Sum(tag) = find_or_create_sum_type(&left, &right, "tag", env)
                         {
                             env.sum_fields
@@ -7092,7 +7083,9 @@ fn infer_expr(
                         && let Ty::Var(id) = &bt
                         && let next = solver.resolve_head(&vt)
                         && match (&*old, &next) {
-                            (Ty::Str | Ty::Int, Ty::Atom(_)) | (Ty::Atom(_), Ty::Str | Ty::Int) => {
+                            (Ty::Str | Ty::Int, atom) | (atom, Ty::Str | Ty::Int)
+                                if is_untyped_atom(atom, env) =>
+                            {
                                 true
                             }
                             (Ty::Struct(a), Ty::Struct(b)) if a != b => {
@@ -9182,6 +9175,24 @@ fn sum_parts(a: &Ty, b: &Ty, env: &TypeEnv) -> Vec<Ty> {
         }
     }
     parts
+}
+
+/// Returns true iff `ty` is a `Ty::Atom` whose carrier contains no TLC typed model values
+/// (such as `A_1`). TLC compares untyped model values against any other kind as unequal
+/// without an evaluation error, whereas comparing a typed model value with a non-model value
+/// faults (TLC 2.19 rc=75/76).
+fn is_untyped_atom(ty: &Ty, env: &TypeEnv) -> bool {
+    let Ty::Atom(name) = ty else { return false };
+    let is_typed_mv = |s: &str| matches!(s.as_bytes(), [_, b'_', _, ..]);
+    let typed_in_carrier = env
+        .atom_types
+        .values()
+        .any(|info| info.spock_name == *name && info.model_atoms.iter().any(|a| is_typed_mv(a)));
+    let typed_in_const = env.consts.values().any(|c| {
+        matches!(&c.ty, Ty::Atom(n) if n == name)
+            && c.model_value.as_deref().is_some_and(is_typed_mv)
+    });
+    !typed_in_carrier && !typed_in_const
 }
 
 fn find_or_create_sum_type(a: &Ty, b: &Ty, hint_name: &str, env: &mut TypeEnv) -> Ty {
