@@ -13221,7 +13221,7 @@ impl<'a> Emitter<'a> {
         let fallback_ret = (expected.is_none() && args.is_empty())
             .then(|| self.env.ops.get(&def.name).map(|s| &s.ret))
             .flatten()
-            .filter(|t| !matches!(t, Ty::Unknown))
+            .filter(|t| !ty_has_unknown(t))
             .cloned();
         let body_expected = expected.or(fallback_ret.as_ref());
         let body = subst_expr(&def.body, &bindings);
