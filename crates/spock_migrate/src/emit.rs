@@ -975,10 +975,14 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        // Fairness predicates lowered while building the model may
+        // request additional guard, fold and arithmetic helpers.
+        let step_constraints = self.emit_action_constraints(&mut out);
+        let mut model = String::new();
+        self.emit_model(&assumption_fns, &step_constraints, &mut model);
         for method in self.guard_methods.values() {
             out.push_str(method);
         }
-        let step_constraints = self.emit_action_constraints(&mut out);
         for (_, code) in &self.state_extra_helpers {
             out.push_str(code);
             out.push_str("\n\n");
@@ -1056,7 +1060,7 @@ impl<'a> Emitter<'a> {
         }
 
         // 10. `model <name> { ... }`
-        self.emit_model(&assumption_fns, &step_constraints, &mut out);
+        out.push_str(&model);
 
         out
     }
@@ -1090,6 +1094,22 @@ impl<'a> Emitter<'a> {
             })
         };
         for d in &self.module.defs {
+            // A model value supplied by the configuration replaces a
+            // nullary CHOOSE. emit_ident already reads the bound constant.
+            if matches!(d.body.kind, ExprKind::Choose { domain: None, .. })
+                && d.params.is_empty()
+                && self.env.consts.contains_key(&d.name)
+                && self.cfg.constants.iter().any(|c| {
+                    c.name == d.name
+                        && c.module.is_none()
+                        && matches!(
+                            c.kind,
+                            crate::cfg::AssignKind::Value(crate::cfg::CfgVal::ModelValue(_))
+                        )
+                })
+            {
+                skip.insert(d.name.clone());
+            }
             if (d.name == "vars" || d.name == "Spec" || d.name.ends_with("Spec"))
                 && ((matches!(d.body.kind, ExprKind::TupleLit(_)) && !tuple_component(&d.name))
                     || (self.env.ops.get(&d.name).is_some_and(|s| s.is_temporal)
@@ -14233,7 +14253,7 @@ impl<'a> Emitter<'a> {
         for d in &self.module.defs {
             if (skip.contains(&d.name) && self.record_domain(&d.name).is_none())
                 || !reachable.contains(&d.name)
-                || override_targets.contains(d.name.as_str())
+                || (d.params.is_empty() && override_targets.contains(d.name.as_str()))
             {
                 continue;
             }
@@ -14324,6 +14344,11 @@ impl<'a> Emitter<'a> {
                 let rendered_mv =
                     if matches!(ci.ty, Ty::Atom(_)) && !mv.contains('{') && !mv.contains(' ') {
                         safe_atom_name(mv)
+                    } else if matches!(&ci.ty, Ty::Set(t) if matches!(**t, Ty::Atom(_)))
+                        && let Some(items) = mv.strip_prefix('{').and_then(|v| v.strip_suffix('}'))
+                    {
+                        let safe = items.split(", ").map(safe_atom_name).collect::<Vec<_>>();
+                        format!("{{{}}}", safe.join(", "))
                     } else {
                         mv.clone()
                     };
