@@ -108,3 +108,41 @@ fn sequence_elements_follow_the_function_body() {
         assert_eq!(check_with_value(value, inv, true), Ok(Outcome::Ok), "{inv}");
     }
 }
+
+#[test]
+fn last_element_projection_and_left_biased_sequence_override() {
+    for (key, value, states) in [
+        (2, "2", Some(4)),
+        (1, "2", Some(2)),
+        (3, "2", None),               // A gap would stop being a sequence.
+        (1, r"1 \div (y - 1)", None), // A shadowed value is still evaluated.
+    ] {
+        let source = format!(
+            r"---- MODULE Extension ----
+EXTENDS Integers, Sequences, TLC
+TailItem(s) == s[Len(s)]
+VARIABLES x,y
+Init == x = <<>> /\ y = 1
+Next == \/ x = <<>> /\ x' = Append(x, y) /\ y' = y
+        \/ x # <<>> /\ x' = x @@ ({key} :> {value}) /\ y' = TailItem(x)
+TypeOK == y \in Nat
+Inv == x = <<>> \/ TailItem(x) = Len(x)
+===="
+        );
+        let out = migrate_str(
+            &source,
+            Some("INIT Init NEXT Next INVARIANT TypeOK Inv"),
+            &MigrateOptions::default(),
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        let p = spock_types::load("extend.spock", &out.code, None).unwrap();
+        let report = check(&p, &Options::exact());
+        if let Some(count) = states {
+            assert!(matches!(report.outcome, Outcome::Ok), "{report:?}\n{}", out.code);
+            assert_eq!(report.distinct, count, "{}", out.code);
+        } else {
+            assert!(matches!(report.outcome, Outcome::Error { .. }), "{report:?}\n{}", out.code);
+        }
+    }
+}

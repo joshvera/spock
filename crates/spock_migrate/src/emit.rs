@@ -11238,6 +11238,19 @@ impl<'a> Emitter<'a> {
                 };
                 let ks = self.emit_expr(k, scope, k_exp);
                 let vs = self.emit_expr(v, scope, v_exp);
+                if matches!(self.guess_expr_ty(lhs, scope), Some(Ty::Seq(_)))
+                    && matches!(expected, Some(Ty::Seq(_)))
+                {
+                    // Existing indices are left-biased. Only the next
+                    // contiguous index extends a sequence. A hole cannot
+                    // be represented as a sequence, so fail if demanded.
+                    return format!(
+                        "{{ let {args} = ({l}, {ks}, {vs}); \
+                         if 1 <= {args}.1 && {args}.1 <= {args}.0.len() {{ {args}.0 }} \
+                         else if {args}.1 == {args}.0.len() + 1 {{ {args}.0.push({args}.2) }} \
+                         else {{ choose _nonsequence in {{{args}.0}} {{ false }} }} }}"
+                    );
+                }
                 return format!(
                     "{{ let {args} = ({l}, {ks}, {vs}); \
                      if {args}.0.contains_key({args}.1) {{ {args}.0 }} \
@@ -12641,6 +12654,30 @@ impl<'a> Emitter<'a> {
                     if let Some(sig) = self.env.ops.get(fname)
                         && let Some(sp) = self.op_names.get(fname).cloned()
                     {
+                        // A last-element projection has no constraint on its
+                        // element type. A helper inferred from a Seq<Nat>
+                        // context may also project a widened Seq<Int> field.
+                        if let ([arg], [(_, Ty::Seq(want))]) = (args, sig.params.as_slice())
+                            && matches!(arg.kind, ExprKind::Ident(_))
+                            && !scope.locals.contains_key(fname)
+                            && let Some(Ty::Seq(actual)) = self.guess_expr_ty(arg, scope)
+                            && actual != *want
+                            && let Some(&def) = self.defs.get(fname.as_str())
+                            && let [param] = def.params.as_slice()
+                            && let ExprKind::FuncApply { base, args: indices } = &def.body.kind
+                            && matches!(&base.kind, ExprKind::Ident(n) if *n == param.name)
+                            && let [index] = indices.as_slice()
+                            && let ExprKind::Apply { callee, args: size_args } = &index.kind
+                            && matches!(&callee.kind, ExprKind::Ident(n) if n == "Len" && self.is_builtin_call(n))
+                            && matches!(size_args.as_slice(), [e] if matches!(&e.kind, ExprKind::Ident(n) if *n == param.name))
+                        {
+                            let bindings = HashMap::from([(param.name.clone(), arg.clone())]);
+                            return self.emit_expr(
+                                &subst_expr(&def.body, &bindings),
+                                scope,
+                                expected,
+                            );
+                        }
                         let a_strs: Vec<String> = args
                             .iter()
                             .enumerate()
