@@ -2129,13 +2129,14 @@ fn classify_constants(
     env: &mut TypeEnv,
     solver: &mut Solver,
 ) {
-    // Gather individual model-value constants declared in cfg (`a1 = a1`, `v1 = v1`, etc.)
-    let mut standalone_mvs: HashSet<String> = HashSet::new();
+    // CFG assignments may rename model values. A set of named constants
+    // denotes the assigned atoms even when the override precedes them.
+    let mut standalone_mvs = HashMap::new();
     for a in &cfg.constants {
         if let AssignKind::Value(CfgVal::ModelValue(mv)) = &a.kind
-            && mv == &a.name
+            && a.module.is_none()
         {
-            standalone_mvs.insert(a.name.clone());
+            standalone_mvs.insert(a.name.clone(), mv.clone());
         }
     }
 
@@ -2299,7 +2300,7 @@ fn classify_constants(
         if handled.contains(&c.name)
             || env.sentinels.contains_key(&c.name)
             || env.atom_members.contains_key(&c.name)
-            || standalone_mvs.contains(&c.name)
+            || standalone_mvs.contains_key(&c.name)
             || c.arity > 0
             || defs_by_name.get(&c.name).is_some_and(|d| d.params.is_empty())
         {
@@ -2319,16 +2320,18 @@ fn classify_constants(
     }
 }
 
-fn extract_model_value_set(expr: &Expr, mvs: &HashSet<String>) -> Option<Vec<String>> {
+fn extract_model_value_set(expr: &Expr, mvs: &HashMap<String, String>) -> Option<Vec<String>> {
     if let ExprKind::SetLit(items) = &expr.kind
         && !items.is_empty()
     {
         let mut out = Vec::new();
         for it in items {
             if let ExprKind::Ident(name) = &it.kind
-                && mvs.contains(name)
+                && let Some(value) = mvs.get(name)
             {
-                out.push(name.clone());
+                if !out.contains(value) {
+                    out.push(value.clone());
+                }
             } else {
                 return None;
             }
