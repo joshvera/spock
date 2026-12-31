@@ -485,6 +485,40 @@ fn emit_layout(
             }
         }
     }
+    // A helper outside the configured specification can impose a type
+    // on a state variable that conflicts with its actual use. Retry the
+    // same reachable operators without those unused definitions. Keep
+    // overrides, instance resolution and symmetry out of this fallback.
+    if original.is_some()
+        && !typecheck_errors.is_empty()
+        && em.unsupported_errors.is_empty()
+        && cfg.constants.is_empty()
+        && cfg.symmetry.is_none()
+        && cfg.alias.is_none()
+        && module.instances.is_empty()
+        && let Some(spec) = &cfg.specification
+    {
+        let mut live = em.compute_reachable_ops(&HashSet::new());
+        live.insert(spec.clone());
+        live.extend(cfg.properties.iter().cloned());
+        let mut pending: Vec<_> = live.iter().cloned().collect();
+        while let Some(name) = pending.pop() {
+            if let Some(def) = em.defs.get(name.as_str()) {
+                let mut refs = HashSet::new();
+                free_idents(&def.body, &mut refs);
+                pending.extend(refs.into_iter().filter(|n| live.insert(n.clone())));
+            }
+        }
+        if module.defs.iter().any(|d| !live.contains(&d.name)) {
+            let mut used = module.clone();
+            used.defs.retain(|d| live.contains(&d.name));
+            let env = crate::infer::infer_with_string_enums(&used, cfg, false);
+            let retry = emit_layout(&used, cfg, &env, opts, None);
+            if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+                return retry;
+            }
+        }
+    }
     // Keep the original diagnostics unless the configured slice checks
     // without any warnings. Unsupported syntax is never a layout failure.
     if let Some(original) = original
