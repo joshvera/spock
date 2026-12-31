@@ -256,7 +256,7 @@ pub(super) fn emit_configured(
     {
         let env = crate::infer::infer_module(&fixed, cfg, &Default::default());
         let retry = emit_layout(&fixed, cfg, &env, opts, None);
-        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+        if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
             return retry;
         }
     }
@@ -264,11 +264,19 @@ pub(super) fn emit_configured(
         && let Some(indexed) = indexed_set_rows(&selected)
     {
         let retry = infer_and_emit_layout(&indexed, cfg, opts, None);
-        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+        if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
             return retry;
         }
     }
     output
+}
+
+fn is_symmetry_disabled_diag(d: &Diagnostic, sym: &str) -> bool {
+    d.message.starts_with(&format!("SYMMETRY {sym} disabled:"))
+}
+
+fn only_symmetry_disabled(diags: &[Diagnostic]) -> bool {
+    diags.iter().all(|d| d.message.starts_with("SYMMETRY ") && d.message.contains(" disabled:"))
 }
 
 /// Emits `module` with the shapes its unchecked type invariants give variables, but for those that
@@ -672,7 +680,7 @@ fn emit_layout(
             }
         }
         let retry = emit_layout(module, cfg, &wide, opts, None);
-        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+        if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
             return retry;
         }
     }
@@ -709,7 +717,7 @@ fn emit_layout(
     {
         let env = crate::infer::infer_module(&specialized, cfg, &Default::default());
         let retry = emit_layout(&specialized, cfg, &env, opts, None);
-        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+        if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
             return retry;
         }
     }
@@ -742,7 +750,7 @@ fn emit_layout(
             used.defs.retain(|d| live.contains(&d.name));
             let env = crate::infer::infer_with_string_enums(&used, cfg, false);
             let retry = emit_layout(&used, cfg, &env, opts, None);
-            if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+            if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
                 return retry;
             }
         }
@@ -766,9 +774,10 @@ fn emit_layout(
             crate::infer::infer_specialized(&slice, &layout)
         };
         let mut retry = emit_layout(&slice, &layout, &env, opts, None);
-        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+        if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
             if let Some(sym) = &cfg.symmetry
                 && layout.symmetry.is_none()
+                && !retry.diagnostics.iter().any(|d| is_symmetry_disabled_diag(d, sym))
             {
                 retry.diagnostics.push(Diagnostic {
                     message: format!("SYMMETRY {sym} disabled: shared model-value type includes fixed atoms, exploring unreduced states"),
@@ -810,7 +819,7 @@ fn emit_layout(
         });
         if has_record_history || joined_map_field {
             let retry = emit_layout(module, cfg, &records, opts, None);
-            if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+            if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
                 return retry;
             }
         }
@@ -17598,18 +17607,27 @@ impl<'a> Emitter<'a> {
             && !has_temporal_ext
             && let Some(sym_name) = &self.cfg.symmetry
         {
-            let groups = self
-                .defs
-                .get(sym_name.as_str())
-                .and_then(|def| extract_symmetry_types(&def.body, self.env, &self.defs));
-            match groups {
-                Some(syms) if !syms.is_empty() => {
-                    out.push_str(&format!("    symmetry = [{}];\n", syms.join(", ")));
-                }
-                Some(_) => {}
+            match self.defs.get(sym_name.as_str()) {
                 None => self
                     .unsupported_errors
-                    .push(format!("cannot resolve SYMMETRY {sym_name}. Spock supports only permutations of whole sets of model values. Try removing SYMMETRY from the .cfg to check the full state space.")),
+                    .push(format!("unknown SYMMETRY operator `{sym_name}` in .cfg")),
+                Some(def) => match extract_symmetry_types(&def.body, self.env, &self.defs) {
+                    Some(syms) if !syms.is_empty() => {
+                        out.push_str(&format!("    symmetry = [{}];\n", syms.join(", ")));
+                    }
+                    Some(_) => {}
+                    None => {
+                        if !self.diagnostics.iter().any(|d| is_symmetry_disabled_diag(d, sym_name))
+                        {
+                            self.diagnostics.push(Diagnostic {
+                                message: format!(
+                                    "SYMMETRY {sym_name} disabled: expression is outside supported whole-set permutations, exploring unreduced states"
+                                ),
+                                span: None,
+                            });
+                        }
+                    }
+                },
             }
         }
 

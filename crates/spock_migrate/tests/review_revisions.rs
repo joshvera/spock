@@ -60,24 +60,40 @@ Sym == {expr}"
 
 #[test]
 fn symmetry_aliases() {
-    // TLC 2.19 rc=0, 1/5 for the whole set, 2/6 for the difference and 3/7 for the pair.
-    for (alias, expected) in [
-        ("S", Ok((0, 1, 5))),
-        (r"S \ {a0}", Err("only permutations of whole sets of model values")),
-        ("{a0,a1}", Err("removing SYMMETRY")),
-    ] {
-        verify(
-            &format!(
-                r"CONSTANT S,a0,a1
+    // TLC 2.19 rc=0, 1/5 for the whole set; without SYMMETRY, 4/8 for S = {a0,a1,a2,a3}.
+    verify(
+        r"CONSTANT S,a0,a1
 VARIABLE x
-Sub == {alias}
+Sub == S
 Sym == Permutations(Sub)
 Init == x \in S
-Next == x' = x"
-            ),
-            "CONSTANTS S = {a0,a1,a2,a3} a0 = a0 a1 = a1\nSYMMETRY Sym",
-            expected,
+Next == x' = x",
+        "CONSTANTS S = {a0,a1,a2,a3} a0 = a0 a1 = a1\nSYMMETRY Sym",
+        Ok((0, 1, 5)),
+    );
+    for alias in [r"S \ {a0}", "{a0,a1}"] {
+        let src = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nCONSTANT S,a0,a1\nVARIABLE x\nSub == {alias}\nSym == Permutations(Sub)\nInit == x \\in S\nNext == x' = x\n===="
         );
+        let cfg = "CONSTANTS S = {a0,a1,a2,a3} a0 = a0 a1 = a1\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE";
+        for optimize in [true, false] {
+            let out =
+                migrate_str(&src, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            assert!(!out.code.contains("symmetry ="), "{}", out.code);
+            let notices: Vec<_> = out
+                .diagnostics
+                .iter()
+                .filter(|d| d.message.contains("SYMMETRY Sym disabled:"))
+                .collect();
+            assert_eq!(notices.len(), 1, "{:?}", out.diagnostics);
+            assert!(notices[0].message.contains("exploring unreduced states"));
+            let p = spock_types::load("m.spock", &out.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            assert_eq!((r.outcome.exit_code(), r.distinct, r.generated), (0, 4, 8));
+        }
     }
     verify(
         r"CONSTANT S,a0,a1,a2,a3
@@ -90,6 +106,121 @@ Next == x' = x",
         "CONSTANT S <- MyS\nCONSTANTS a0 = a0 a1 = a1 a2 = a2 a3 = a3\nSYMMETRY Sym",
         Ok((0, 1, 5)),
     );
+}
+
+#[test]
+fn unsupported_symmetry_forms_disable_all_reduction_and_preserve_violations() {
+    // Unsupported subset with a violated invariant: TLC 2.19 rc=12 (initial-state violation).
+    let violated_src = r"---- MODULE M ----
+EXTENDS Integers, TLC
+CONSTANT S, a0
+VARIABLE x
+Sub == S \ {a0}
+Sym == Permutations(Sub)
+Init == x \in S
+Next == x' = x
+Inv == x # a0
+====";
+    let violated_cfg = "CONSTANTS S = {a0,a1,a2,a3} a0 = a0\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE";
+    for optimize in [true, false] {
+        let out = migrate_str(
+            violated_src,
+            Some(violated_cfg),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(!out.code.contains("symmetry ="), "{}", out.code);
+        let notices: Vec<_> = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.contains("SYMMETRY Sym disabled:"))
+            .collect();
+        assert_eq!(notices.len(), 1, "{:?}", out.diagnostics);
+        assert!(notices[0].message.contains("exploring unreduced states"));
+        let p = spock_types::load("m.spock", &out.code, None).unwrap();
+        let r = check(&p, &Options { workers: 1, ..Options::exact() });
+        assert!(r.unchecked.is_empty());
+        assert_eq!(r.outcome.exit_code(), 12, "{:?}", r.outcome);
+    }
+
+    // Inline subset, filter, LET, and CASE all disable SYMMETRY completely (unreduced 4/8).
+    for sym_expr in [
+        r"Permutations({a0, a1})",
+        r"Permutations(S \ {a0})",
+        r"{f \in Permutations(S) : TRUE}",
+        r"LET Sub == S IN Permutations(Sub)",
+        r"CASE TRUE -> Permutations(S) [] OTHER -> {}",
+    ] {
+        let src = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nCONSTANT S, a0, a1\nVARIABLE x\nSym == {sym_expr}\nInit == x \\in S\nNext == x' = x\n===="
+        );
+        let cfg = "CONSTANTS S = {a0,a1,a2,a3} a0 = a0 a1 = a1\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE";
+        for optimize in [true, false] {
+            let out =
+                migrate_str(&src, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            assert!(!out.code.contains("symmetry ="), "{sym_expr}:\n{}", out.code);
+            let notices: Vec<_> = out
+                .diagnostics
+                .iter()
+                .filter(|d| d.message.contains("SYMMETRY Sym disabled:"))
+                .collect();
+            assert_eq!(notices.len(), 1, "{sym_expr}: {:?}", out.diagnostics);
+            assert!(notices[0].message.contains("exploring unreduced states"));
+            let p = spock_types::load("m.spock", &out.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            assert_eq!((r.outcome.exit_code(), r.distinct, r.generated), (0, 4, 8), "{sym_expr}");
+        }
+    }
+
+    // Union of a supported group and an unsupported subset disables ALL symmetry (unreduced 9/18).
+    let mixed_src = r"---- MODULE M ----
+EXTENDS Integers, TLC
+CONSTANT A, B, b0
+VARIABLE x, y
+Sym == Permutations(A) \cup Permutations(B \ {b0})
+Init == x \in A /\ y \in B
+Next == x' = x /\ y' = y
+====";
+    let mixed_cfg = "CONSTANTS A = {a0,a1,a2} B = {b0,b1,b2} b0 = b0\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE";
+    for optimize in [true, false] {
+        let out = migrate_str(
+            mixed_src,
+            Some(mixed_cfg),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(!out.code.contains("symmetry ="), "{}", out.code);
+        let notices: Vec<_> = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.contains("SYMMETRY Sym disabled:"))
+            .collect();
+        assert_eq!(notices.len(), 1, "{:?}", out.diagnostics);
+        let p = spock_types::load("m.spock", &out.code, None).unwrap();
+        let r = check(&p, &Options { workers: 1, ..Options::exact() });
+        assert!(r.unchecked.is_empty());
+        assert_eq!((r.outcome.exit_code(), r.distinct, r.generated), (0, 9, 18));
+    }
+
+    // Undefined SYMMETRY operator stays an error, matching TLC 2.19 rc=151.
+    let undef_src =
+        "---- MODULE M ----\nCONSTANT S\nVARIABLE x\nInit == x \\in S\nNext == x' = x\n====";
+    let undef_cfg =
+        "CONSTANT S = {a, b}\nINIT Init\nNEXT Next\nSYMMETRY NoSuchSym\nCHECK_DEADLOCK FALSE";
+    for optimize in [true, false] {
+        let err = migrate_str(
+            undef_src,
+            Some(undef_cfg),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown SYMMETRY operator `NoSuchSym`"), "{err}");
+    }
 }
 
 #[test]
