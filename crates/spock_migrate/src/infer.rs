@@ -4021,9 +4021,20 @@ fn infer_expr(
                     {
                         env.vars.insert(name.clone(), rr.clone());
                     }
+                    // On the retry a formal may acquire its model-value type
+                    // from a later call. Do not bind it to a string sentinel on
+                    // the first pass merely because the state starts there.
+                    if !solver.string_enums
+                        && solver.pass == 0
+                        && !env.atom_types.is_empty()
+                        && matches!((&lr, &rr), (Ty::Str, Ty::Var(_)))
+                        && matches!(&rhs.kind,ExprKind::Ident(n) if locals.contains_key(n))
+                    {
+                        return Ty::Bool;
+                    }
                     // A state slot can start as a string sentinel, receive a
-                    // record, and later return to the string. Preserve each
-                    // value and reject field reads from the string variant.
+                    // record or model value, and later return to the string.
+                    // Keep the tags distinct even if the spellings coincide.
                     if !solver.string_enums
                         && matches!(op, InfixOp::Eq)
                         && let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
@@ -4032,7 +4043,11 @@ fn infer_expr(
                         && !locals.contains_key(n)
                         && !env.typeok_covered_vars.contains(n)
                         && let Ty::Var(id) = &lt
-                        && matches!((&lr, &rr), (Ty::Str, Ty::Struct(_)) | (Ty::Struct(_), Ty::Str))
+                        && matches!(
+                            (&lr, &rr),
+                            (Ty::Str, Ty::Struct(_) | Ty::Atom(_))
+                                | (Ty::Struct(_) | Ty::Atom(_), Ty::Str)
+                        )
                     {
                         let sum = find_or_create_sum_type(&lr, &rr, "state", env);
                         solver.bind(*id, sum);
