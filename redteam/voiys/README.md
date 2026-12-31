@@ -2,7 +2,7 @@
 
 The runner checks the [pinned corpus](https://github.com/voiys/tla-corpus/tree/bf93a8933c864b8631233b84d83744c3acf5b354) with the Spock CLI. Each input is a root TLA+ module and one TLC configuration. Different bindings, mutants and inductive checks of the same module are separate inputs.
 
-See the [first comparison](RESULTS.md) for coverage, verified fixes and remaining gaps.
+See the [latest results](SECOND.md) for coverage, examples and remaining gaps. The [first comparison](RESULTS.md) records the original baseline.
 
 ## Reproduce the comparison
 
