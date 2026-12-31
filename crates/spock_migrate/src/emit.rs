@@ -399,16 +399,54 @@ fn emit_layout(
             "string-set enums: synthesized {} compact unit enum(s)",
             env.enums.len()
         ));
-        // Constructor capitalization is lossy. Preserve the original literals for
-        // trace comparison, grouped by type since variants may be reused. Keep the
-        // pairs as arrays so duplicate entries remain detectable by consumers.
-        let labels: BTreeMap<_, _> = env.enums.values().map(|e| (&e.name, &e.variants)).collect();
+    }
+    if !env.enums.is_empty() || !env.str_atom_members.is_empty() {
+        // Both enum constructors and synthetic atoms are derived from
+        // string literals. Do not guess the spelling from a generated name.
+        let mut labels: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+        for e in env.enums.values() {
+            for (literal, ctor) in &e.variants {
+                labels.entry(&e.name).or_default().push((literal, ctor));
+            }
+        }
+        for (literal, (name, constant)) in &env.str_atom_members {
+            if let Some(atom) = env.consts.get(constant).and_then(|c| c.model_value.as_deref()) {
+                labels.entry(name).or_default().push((literal, atom));
+            }
+        }
+        for pairs in labels.values_mut() {
+            pairs.sort_unstable();
+        }
         let json = serde_json::to_string(&labels)
             .expect("enum labels contain only strings")
             .replace('\u{0085}', "\\u0085")
             .replace('\u{2028}', "\\u2028")
             .replace('\u{2029}', "\\u2029");
         opts_applied.push(format!("string-set labels: {json}"));
+    }
+    // Sum injections are transparent in TLA+. A tagged record, on the
+    // other hand, needs its original discriminant *and* field spellings
+    // back. Preserve that distinction even for nullary constructors.
+    if !env.sums.is_empty() || !env.tagged_enums.is_empty() {
+        let mut labels = Vec::new();
+        for sum in env.sums.values() {
+            for (ctor, _) in &sum.variants {
+                labels.push((&sum.name, ctor, None));
+            }
+        }
+        for tagged in env.tagged_enums.values() {
+            for v in &tagged.variants {
+                let fields: Vec<_> = v.fields.iter().map(|(name, _)| name).collect();
+                let record = (&tagged.tag_field, &v.tla_tag, fields);
+                labels.push((&tagged.name, &v.ctor_name, Some(record)));
+            }
+        }
+        let json = serde_json::to_string(&labels)
+            .expect("variant labels contain only strings")
+            .replace('\u{0085}', "\\u0085")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        opts_applied.push(format!("variant labels: {json}"));
     }
     if !env.sentinels.is_empty() {
         opts_applied.push("sentinel collapse: lowered None sentinel to Option<T>".into());

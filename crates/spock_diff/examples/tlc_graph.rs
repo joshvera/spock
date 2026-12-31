@@ -166,7 +166,7 @@ fn compare() -> Result<Json, String> {
         spock_types::load("probe.spock", &source, Some("probe")).map_err(|e| format!("{e:?}"))?;
     let fields = p.state_fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>();
     let log = fs::read_to_string("migration.log").map_err(|e| e.to_string())?;
-    let (strings, sentinel) = values::metadata(&log)?;
+    let (strings, sentinel, variants) = values::metadata(&log)?;
     let opts = GraphOptions { max_states: limit, ..GraphOptions::default() };
     let mut g = explore_graph(&p, &opts)?;
     if g.truncated
@@ -189,7 +189,7 @@ fn compare() -> Result<Json, String> {
                 .map(|state| {
                     let vals = state
                         .iter()
-                        .map(|v| values::translated(&p, v, &strings, sentinel, names))
+                        .map(|v| values::translated(&p, v, &strings, sentinel, &variants, names))
                         .collect::<Result<Vec<_>, _>>()?;
                     table.get(&vals).copied().ok_or_else(|| ABSENT.to_string())
                 })
@@ -288,6 +288,73 @@ mod tests {
         assert_eq!(labels["T"]["Foo"], "a");
         assert_eq!(labels["T"]["Bar"], "b");
         assert_eq!(labels["U"]["Foo"], "a");
+    }
+
+    #[test]
+    fn migration_round_trips_tagged_records_and_transparent_sum_keys() {
+        let source = r#"---- MODULE Channel ----
+CONSTANT Nodes
+VARIABLES inbox, ready
+Messages == [type: {"ack!"}, fromPeer: Nodes] \cup [type: {"abort!"}]
+All == {"router"} \cup Nodes
+Init == /\ inbox = {[type |-> "ack!", fromPeer |-> n] : n \in Nodes} \cup {[type |-> "abort!"]}
+        /\ ready = [p \in All |-> TRUE]
+Next == UNCHANGED <<inbox, ready>>
+TypeOK == /\ inbox \subseteq Messages /\ ready \in [All -> BOOLEAN]
+===="#;
+        let cfg = "CONSTANT Nodes = {n1}\nINIT Init\nNEXT Next\nINVARIANT TypeOK";
+        let m = spock_migrate::migrate_str(
+            source,
+            Some(cfg),
+            &spock_migrate::MigrateOptions { optimize: false, ..Default::default() },
+        )
+        .unwrap();
+        assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+        let p = spock_types::load("channel.spock", &m.code, None).unwrap();
+        let g = explore_graph(&p, &GraphOptions::default()).unwrap();
+        assert_eq!(g.states.len(), 1);
+        let log =
+            m.optimizations_applied.iter().map(|line| format!("  - {line}\n")).collect::<String>();
+        let (strings, sentinel, variants) = values::metadata(&log).unwrap();
+        assert!(variants.values().any(|v| v.values().any(Option::is_none)), "{log}\n{}", m.code);
+        assert!(variants.values().any(|v| v.values().any(Option::is_some)), "{log}\n{}", m.code);
+        let decode = |labels: &values::Variants| {
+            let mut names = values::RecordNames::default();
+            g.states[0]
+                .iter()
+                .map(|v| values::translated(&p, v, &strings, sentinel, labels, &mut names))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let expected = values::state(r#"/\ inbox = {[type |-> "ack!", fromPeer |-> n1], [type |-> "abort!"]} /\ ready = ("router" :> TRUE @@ n1 :> TRUE)"#, &["inbox","ready"]).unwrap();
+        assert_eq!(decode(&variants).unwrap(), expected);
+        assert!(decode(&values::Variants::new()).is_err());
+        let mut damaged = variants;
+        for record in damaged.values_mut().flat_map(|ctors| ctors.values_mut()).flatten() {
+            if !record.2.is_empty() {
+                record.2[0] = "wrongField".into();
+            }
+        }
+        assert!(decode(&damaged).is_err());
+    }
+
+    #[test]
+    fn variant_labels_require_unique_constructors_tags_and_payload_fields() {
+        let parse = |s: &str| values::metadata(&format!("  - variant labels: {s}")).map(|v| v.2);
+        for invalid in [
+            r#"[["S","A",null],["S","A",null]]"#,
+            r#"[["S","A",null],["S","B",["k","a",[]]]]"#,
+            r#"[["S","A",["k","a",[]]],["S","B",["type","b",[]]]]"#,
+            r#"[["S","A",["k","a",[]]],["S","B",["k","a",[]]]]"#,
+            r#"[["S","A",["k","a",["k"]]]]"#,
+            r#"[["S","A",["k","a",["fromPeer","from_peer"]]]]"#,
+            "[] []",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        let v = parse(r#"[["S","A",null],["R","A",["type","a!",["fromPeer"]]]]"#).unwrap();
+        assert_eq!(v["S"]["A"], None);
+        assert_eq!(v["R"]["A"].as_ref().unwrap().1, "a!");
+        assert!(values::metadata("  - variant labels: []\n  - variant labels: []").is_err());
     }
 
     #[test]

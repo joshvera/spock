@@ -42,7 +42,40 @@ impl<'de> Visitor<'de> for StringLabels {
     }
 }
 
-pub fn metadata(log: &str) -> Result<(Strings, Option<&str>), String> {
+type RecordLabel = (String, String, Vec<String>);
+pub type Variants = BTreeMap<String, BTreeMap<String, Option<RecordLabel>>>;
+
+fn variant_labels(text: &str) -> Result<Variants, String> {
+    let rows: Vec<(String, String, Option<RecordLabel>)> =
+        serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut variants = Variants::new();
+    let mut tags = BTreeSet::new();
+    for (name, ctor, record) in rows {
+        let ctors = variants.entry(name.clone()).or_default();
+        if let Some(previous) = ctors.values().next()
+            && previous.as_ref().map(|r| &r.0) != record.as_ref().map(|r| &r.0)
+        {
+            return Err("inconsistent variant discriminant".into());
+        }
+        if let Some((key, tag, fields)) = &record {
+            let unique: BTreeSet<_> = fields.iter().map(|f| to_snake(f)).collect();
+            if key.is_empty()
+                || fields.contains(key)
+                || unique.len() != fields.len()
+                || !tags.insert((name, tag.clone()))
+            {
+                return Err("ambiguous tagged record".into());
+            }
+        }
+        if ctors.insert(ctor, record).is_some() {
+            return Err("duplicate variant".into());
+        }
+    }
+    Ok(variants)
+}
+
+pub fn metadata(log: &str) -> Result<(Strings, Option<&str>, Variants), String> {
+    let mut variants = None;
     let mut strings = None;
     let mut sentinel = None;
     for line in log.lines() {
@@ -53,6 +86,10 @@ pub fn metadata(log: &str) -> Result<(Strings, Option<&str>), String> {
             let mut reader = serde_json::Deserializer::from_str(text);
             strings = Some(reader.deserialize_map(StringLabels).map_err(|e| e.to_string())?);
             reader.end().map_err(|e| e.to_string())?;
+        } else if let Some(text) = line.strip_prefix("  - variant labels: ") {
+            if variants.replace(variant_labels(text)?).is_some() {
+                return Err("duplicate variant labels header".into());
+            }
         } else if let Some(name) = line.strip_prefix("  - sentinel name: ") {
             if sentinel.replace(name).is_some() {
                 return Err("duplicate sentinel name header".into());
@@ -62,7 +99,12 @@ pub fn metadata(log: &str) -> Result<(Strings, Option<&str>), String> {
             }
         }
     }
-    Ok((strings.unwrap_or_default(), sentinel))
+    let strings = strings.unwrap_or_default();
+    let variants = variants.unwrap_or_default();
+    if variants.keys().any(|name| strings.contains_key(name)) {
+        return Err("duplicate enum layout".into());
+    }
+    Ok((strings, sentinel, variants))
 }
 
 fn map(mut entries: Vec<(V, V)>) -> Result<V, String> {
@@ -137,11 +179,19 @@ pub fn translated(
     value: &Value,
     strings: &Strings,
     sentinel: Option<&str>,
+    variants: &Variants,
     names: &mut RecordNames,
 ) -> Result<V, String> {
-    let mut rec = |v| translated(p, v, strings, sentinel, names);
+    let mut rec = |v| translated(p, v, strings, sentinel, variants, names);
     Ok(match value {
-        Value::Bool(_) | Value::Int(_) | Value::String(_) | Value::Atom(..) => V::from_ir(p, value),
+        Value::Bool(_) | Value::Int(_) | Value::String(_) => V::from_ir(p, value),
+        Value::Atom(id, _) => {
+            let V::Atom(atom) = V::from_ir(p, value) else { return Err("invalid atom".into()) };
+            match strings.get(&p.def(*id).name).and_then(|labels| labels.get(&atom)) {
+                Some(literal) => V::String(literal.clone()),
+                None => V::Atom(atom),
+            }
+        }
         Value::Set(xs) => {
             let mut set = xs.iter().map(rec).collect::<Result<Vec<_>, _>>()?;
             set.sort_unstable();
@@ -167,7 +217,7 @@ pub fn translated(
             let mut entries = Vec::new();
             for (f, v) in fields.iter().zip(values) {
                 let key = V::String(names.resolve(&f.name)?);
-                entries.push((key, translated(p, v, strings, sentinel, names)?));
+                entries.push((key, translated(p, v, strings, sentinel, variants, names)?));
             }
             map(entries)?
         }
@@ -186,6 +236,29 @@ pub fn translated(
                     present
                 }
                 _ => return Err("unknown option layout".into()),
+            }
+        }
+        Value::Ctor(id, i, args) if variants.contains_key(&p.def(*id).name) => {
+            let def = p.def(*id);
+            let TypeDefKind::Variant(cs) = &def.kind else { return Err("unknown variant".into()) };
+            let ctor = &cs[*i as usize];
+            let labels = &variants[&def.name];
+            if labels.len() != cs.len() || ctor.fields.len() != args.len() {
+                return Err("incomplete variant layout".into());
+            }
+            match labels.get(&ctor.name).ok_or("missing variant label")? {
+                None if args.len() == 1 && ctor.fields[0].name == "val" => rec(&args[0])?,
+                Some((key, tag, fields)) if fields.len() == args.len() => {
+                    let mut entries = vec![(V::String(key.clone()), V::String(tag.clone()))];
+                    for ((name, field), arg) in fields.iter().zip(&ctor.fields).zip(args) {
+                        if to_snake(name) != field.name {
+                            return Err("mismatched variant payload".into());
+                        }
+                        entries.push((V::String(name.clone()), rec(arg)?));
+                    }
+                    map(entries)?
+                }
+                _ => return Err("invalid variant payload".into()),
             }
         }
         Value::Ctor(id, i, args) if args.is_empty() => {
