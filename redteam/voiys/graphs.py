@@ -10,7 +10,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from reference import REVISION, invoke
+from reference import REVISION, completed, digest, invoke
 
 
 def index(directory):
@@ -28,6 +28,21 @@ def index(directory):
     if len(data) != meta["pairs"]:
         raise ValueError(f"incomplete run in {directory}")
     return data
+
+
+def verify(directory, row, files):
+    hashes = row.get("artifacts", {})
+    for name in files:
+        path = directory / name
+        if not path.is_file() or path.is_symlink() or hashes.get(name) != digest(path):
+            raise ValueError(f"unbound or changed artifact {path}")
+
+
+def verify_reference(directory, ref):
+    verify(directory, ref, ("graph.dot.gz", "reference.log", "graph.cfg"))
+    counts = completed((directory / "reference.log").read_text())
+    if ref.get("rc") != 0 or counts != (ref["generated"], ref["distinct"]):
+        raise ValueError(f"invalid reference completion in {directory}")
 
 
 def compare(exe, model, ref, count, limit, seconds):
@@ -78,6 +93,9 @@ def main():
             raise ValueError("mismatched inputs")
         if ref["status"] != "exported":
             return dict(report, status="reference-" + ref["status"])
+        verify(args.run / key, model, ("migration.log", "probe.spock"))
+        verify_reference(path, ref)
+        report.update(model_artifacts=model["artifacts"], reference_artifacts=ref["artifacts"])
         diff = compare(exe, args.run / key, path, ref["distinct"], args.max_states, args.seconds)
         return dict(report, **diff)
 

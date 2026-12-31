@@ -63,7 +63,10 @@ def main():
     def run(name):
         key, *raw = run_case(name, cases[name], root, exe, dest, args.seconds)
         row = classify(references[name], *raw)
-        return dict(id=key, pair=name, suites=membership[name], **row)
+        files = ("probe.spock", "migration.log", "check.log")
+        artifacts = {f: sha256((dest / key / f).read_bytes()).hexdigest()
+                     for f in files if (dest / key / f).is_file()}
+        return dict(id=key, pair=name, suites=membership[name], artifacts=artifacts, **row)
 
     with (dest / "results.jsonl").open("w") as stream, ThreadPoolExecutor(args.jobs) as pool:
         for row in pool.map(run, selected):

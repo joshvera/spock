@@ -73,6 +73,21 @@ def closed_graph(path, file_mib):
         return source.read() in (b"\n}\n}", b"}\n}\n")
 
 
+def completed(log):
+    summary = re.findall(r"(\d+) states generated, (\d+) distinct states found, 0 states left on queue\.", log)
+    if len(summary) == 1 and "Model checking completed. No error" in log:
+        return tuple(map(int, summary[0]))
+    return None
+
+
+def digest(path):
+    h = sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def collect(name, case, root, exe, dest, seconds, file_mib, library):
     key = sha256(name.encode()).hexdigest()[:16]
     out = dest / key
@@ -99,17 +114,17 @@ def collect(name, case, root, exe, dest, seconds, file_mib, library):
         rc, _, log = invoke(exe, args, work, seconds, spock=False, file_mib=file_mib)
         (out / "reference.log").write_text(log)
         row["rc"] = rc
-        summary = re.findall(r"(\d+) states generated, (\d+) distinct states found, 0 states left on queue\.", log)
+        counts = completed(log)
         graph = work / "graph.dot"
-        if (rc == 0 and len(summary) == 1 and "Model checking completed. No error" in log
-                and graph.is_file() and not graph.is_symlink()):
+        if rc == 0 and counts and graph.is_file() and not graph.is_symlink():
             # The reference may report success despite an interrupted DOT
             # writer. Require its closing delimiters before storing a graph.
             if not closed_graph(graph, file_mib):
                 return dict(row, status="partial-file")
             with graph.open("rb") as source, gzip.open(out / "graph.dot.gz", "wb", compresslevel=1) as sink:
                 shutil.copyfileobj(source, sink)
-            generated, distinct = map(int, summary[0])
+            generated, distinct = counts
+            row["artifacts"] = {f: digest(out / f) for f in ("graph.dot.gz", "reference.log", "graph.cfg")}
             row.update(status="exported", generated=generated, distinct=distinct)
         elif rc == 124:
             row["status"] = "timeout"

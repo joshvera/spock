@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from graphs import index
+from graphs import index, verify, verify_reference
 from reference import closed_graph, graph_config, REVISION
 
 
@@ -52,3 +52,30 @@ class GraphTests(unittest.TestCase):
                 path.write_text("".join(json.dumps(r) + "\n" for r in rows))
                 with self.assertRaises(ValueError):
                     index(directory)
+
+    def test_inputs_and_completion_are_bound_to_the_export(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            log = ("Model checking completed. No error has been found.\n"
+                   "3 states generated, 2 distinct states found, 0 states left on queue.\n")
+            files = {"graph.dot.gz": b"graph", "graph.cfg": b"NEXT Step", "reference.log": log.encode()}
+            ref = dict(generated=3, distinct=2, rc=0, artifacts={})
+            for name, data in files.items():
+                (directory / name).write_bytes(data)
+                ref["artifacts"][name] = sha256(data).hexdigest()
+            verify_reference(directory, ref)
+            for bad in [dict(rc=1), dict(distinct=3), dict(generated=4), dict(artifacts={})]:
+                with self.assertRaises(ValueError):
+                    verify_reference(directory, {**ref, **bad})
+            for name, original in files.items():
+                (directory / name).write_bytes(b"changed")
+                with self.assertRaises(ValueError):
+                    verify_reference(directory, ref)
+                (directory / name).write_bytes(original)
+            with self.assertRaises(ValueError):
+                verify(directory, ref, ("probe.spock", "migration.log"))
+            for invalid in ["", log * 2, log.replace("0 states left", "1 states left")]:
+                (directory / "reference.log").write_text(invalid)
+                ref["artifacts"]["reference.log"] = sha256(invalid.encode()).hexdigest()
+                with self.assertRaises(ValueError):
+                    verify_reference(directory, ref)
