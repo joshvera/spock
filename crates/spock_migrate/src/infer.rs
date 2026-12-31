@@ -1715,6 +1715,22 @@ fn infer_layout(
         // `c_SETS == {<<<<>>, 1>>}`). Its configured constant can supply that
         // evidence when distinct uses agree. Never replace a concrete inferred type.
         let mut ret = solver.resolve(&ret);
+        // State fields may have widened after their types were propagated
+        // into a view (e.g. a partial map with Nat keys now admits Int).
+        // A tuple of direct projections has exactly the final field types.
+        if def.params.is_empty()
+            && let ExprKind::TupleLit(parts) = &def.body.kind
+            && let Ty::Tuple(types) = &mut ret
+            && parts.len() == types.len()
+        {
+            for (part, ty) in parts.iter().zip(types) {
+                if let ExprKind::Ident(name) = &part.kind
+                    && let Some(field) = env.vars.get(name)
+                {
+                    *ty = field.clone();
+                }
+            }
+        }
         if def.params.is_empty() && ty_has_var(&ret) {
             let mut hints = cfg.constants.iter().filter_map(|assignment| {
                 if matches!(&assignment.kind, AssignKind::Override(target) if target == &def.name) {
