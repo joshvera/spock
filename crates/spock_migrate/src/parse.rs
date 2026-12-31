@@ -2962,6 +2962,7 @@ fn lower_module(node: Node<'_>, src: &str) -> Result<TlaModule, String> {
     let mut extends = Vec::new();
     let mut constants = Vec::new();
     let mut variables = Vec::new();
+    let mut variable_names = HashSet::new();
     let mut assumes = Vec::new();
     let mut defs = Vec::new();
     let mut instances = Vec::new();
@@ -3007,7 +3008,9 @@ fn lower_module(node: Node<'_>, src: &str) -> Result<TlaModule, String> {
             "variable_declaration" => {
                 let mut c = child.walk();
                 for ch in child.named_children(&mut c) {
-                    if ch.kind() == "identifier" {
+                    // TLC warns on duplicate VARIABLE declarations but
+                    // still checks a single field under that name.
+                    if ch.kind() == "identifier" && variable_names.insert(text_of(ch, src)) {
                         variables.push(text_of(ch, src).to_string());
                     }
                 }
@@ -3145,15 +3148,26 @@ fn lower_module(node: Node<'_>, src: &str) -> Result<TlaModule, String> {
     // Before module merging makes every definition visible, check direct
     // aliases against source order. An undeclared cycle is an error even
     // when unused. RECURSIVE only admits uses after the declaration.
-    let mut pending = HashSet::new();
+    let mut definitions = HashSet::new();
     for def in defs.iter().rev() {
-        pending.insert(def.name.as_str());
+        if variable_names.contains(def.name.as_str()) {
+            return Err(format!("{} is both a variable and an operator", def.name));
+        }
+        definitions.insert(def.name.as_str());
         if def.params.is_empty()
             && let ExprKind::Ident(target) = &def.body.kind
-            && pending.contains(target.as_str())
+            && definitions.contains(target.as_str())
             && !recursive_names.get(target.as_str()).is_some_and(|at| *at < def.span.start)
         {
             return Err(format!("{} references {target} before its declaration", def.name));
+        }
+    }
+    // Check source declarations before a .cfg value can hide a conflict.
+    for constant in &constants {
+        if variable_names.contains(constant.name.as_str())
+            || definitions.contains(constant.name.as_str())
+        {
+            return Err(format!("conflicting declaration for constant {}", constant.name));
         }
     }
     Ok(TlaModule {

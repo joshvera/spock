@@ -68,6 +68,34 @@ fn direct_aliases_need_a_visible_target_even_when_unused() {
     }
 }
 
+#[test]
+fn config_values_do_not_hide_incompatible_symbol_declarations() {
+    let migrate = |declarations: &str, cfg| {
+        let src = format!(
+            "---- MODULE Collision ----\n{declarations}\nInit == x = 0\nNext == x' = x\n===="
+        );
+        spock_migrate::migrate_str(&src, Some(cfg), &MigrateOptions::default())
+    };
+    for decl in ["VARIABLE x\nCONSTANT x", "CONSTANT x\nVARIABLE x"] {
+        for cfg in ["INIT Init NEXT Next", "INIT Init NEXT Next CONSTANT x = 2"] {
+            let e = migrate(decl, cfg).unwrap_err();
+            assert!(e.contains("constant x"), "{e}");
+        }
+    }
+    let cfg = "INIT Init NEXT Next CONSTANT N = 2";
+    let err = migrate("VARIABLE x\nCONSTANT N\nN == 1", cfg).unwrap_err();
+    assert!(err.contains("constant N"), "{err}");
+    let cfg = "INIT Init NEXT Next";
+    assert!(migrate("VARIABLE x\nx == 1", cfg).is_err());
+    for declarations in ["VARIABLE x\nVARIABLE x", "VARIABLES x, x"] {
+        let result = migrate(declarations, cfg).unwrap();
+        let program = spock_types::load("dup.spock", &result.code, None).unwrap();
+        let report = check(&program, &Options { workers: 1, ..Options::exact() });
+        assert_eq!(report.outcome, Outcome::Ok);
+        assert_eq!((report.distinct, report.generated), (1, 2));
+    }
+}
+
 const COUNTER: &str = r#"
 ---- MODULE Counter ----
 EXTENDS Naturals
