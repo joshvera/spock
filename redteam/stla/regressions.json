@@ -45,6 +45,11 @@
         "exit": 0,
         "sha256": "58965e6c3322b94b77e0c0bb267d007cb37f22545d5479ea2b5680412e072dad"
       },
+      "tests/spec/found/AssertTextThatIsMade.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "128c0a0dbdc5472f1f24df75568244bf6fdccb9e5a90c8a4ec5ec7442b0e244e"
+      },
       "tests/spec/found/BitLimits.cfg": {
         "status": "clean-match",
         "exit": 0,
@@ -204,6 +209,11 @@
         "status": "witness-match",
         "exit": 12,
         "sha256": "7dfdc6448d90bfb29c22f44153269cb3b2faf588e8ee6f0c890c8c668c87ce1d"
+      },
+      "tests/spec/found/GroupPath.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4a907d7ca008b2a6bfa2a4c8972141da4c4d44d5b3b6d6b075f670e2af10f103"
       },
       "tests/spec/found/GroupPrints.cfg": {
         "status": "clean-match",
@@ -475,6 +485,11 @@
         "exit": 0,
         "sha256": "3ef69fee55db67d8723be522186f88ce06a5cd9c125b7be6c08fe555e8a9cc91"
       },
+      "tests/spec/found/NameOverNat.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a1aa914ab4e484778be8e9f9d10a8b77a5bfd000a91a80f7bf6b3996dfecbd4f"
+      },
       "tests/spec/found/NameWithWays.cfg": {
         "status": "clean-match",
         "exit": 0,
@@ -540,6 +555,11 @@
         "exit": 12,
         "sha256": "f48408886bf45b8a9a6b5a1be40943382cf88bc743c74f59cc0e9e535ee18411"
       },
+      "tests/spec/found/PrintAsMadeInDomain.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c8da7c4f8db3d3cc2a75bc816884d37d07b6d101e0214246a9185a575fd4f5f0"
+      },
       "tests/spec/found/PrintAsMadeInTuple.cfg": {
         "status": "clean-match",
         "exit": 0,
@@ -559,6 +579,16 @@
         "status": "clean-match",
         "exit": 0,
         "sha256": "ae9d788bcaf59f25914efc6ef656a7217b5824a6c44eb276328e7115115154fc"
+      },
+      "tests/spec/found/PrintInActionConstraint.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4d0a3f6321a4d096978eb01a02603cf5ba3f4da50fd0a236cca2e4c6b9b31932"
+      },
+      "tests/spec/found/PrintInConstraint.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e861562d6a2f4e441d060c0132797b2f02d46bc8709f9360c13e3fba5300be01"
       },
       "tests/spec/found/PrintInFairAction.cfg": {
         "status": "clean-match",
@@ -705,6 +735,11 @@
         "exit": 13,
         "sha256": "c914a6f7a97e3130d3b6347a9d4ee91d1eb56884e1c9a6dd65ce692d2ef243ad"
       },
+      "tests/spec/found/SortedInQuestion.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "cab23db02fa533d6866b9d8869f9125ba1177cc2e6318ca5ae921da9cded0eff"
+      },
       "tests/spec/found/StatesFromTheDisk.cfg": {
         "status": "clean-match",
         "exit": 0,
@@ -725,6 +760,11 @@
         "exit": 0,
         "sha256": "3e5eab49e834347c75f6a93ce700eecd2f74272354342416e72091b93587589c"
       },
+      "tests/spec/found/SymmetryEnds.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d217b796868537fefd6b61eb1d3031f9daf9c48447c5ae925949d8b1627cf5af"
+      },
       "tests/spec/found/ThinRowsFromTheFirst.cfg": {
         "status": "clean-match",
         "exit": 0,
@@ -734,6 +774,21 @@
         "status": "clean-match",
         "exit": 0,
         "sha256": "e94b4c44165b55e36fa73f50dac4d64eaf7cfc3cda6bfa4bb916750a33ce51af"
+      },
+      "tests/spec/found/TwoNamesInOrder.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3a2642ccec1f9be66b1b7d254a093eb7120dddb3e08ec5317d74994556c057d3"
+      },
+      "tests/spec/found/TwoNamesOneSet.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "caa02934f3c8bafdff2f417a6f04ff31a15ef250b12cbb3fabc09f475706ead1"
+      },
+      "tests/spec/found/TwoWaysLeftAsTheyAre.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d1fc98fd7e55f8036e50d2e56dc0f475866d83ffd15fb3c245cb3c90c7acbd22"
       },
       "tests/spec/found/TwoWaysMeet.cfg": {
         "status": "clean-match",
@@ -754,6 +809,11 @@
         "status": "clean-match",
         "exit": 0,
         "sha256": "9f25cb23a6ed95e7b98d12437f4d646d33a47aeca916c416832d6c6e9390b9f2"
+      },
+      "tests/spec/found/UnsortedDomain.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2f51071796bdf64a0eed836a60a21d3d2f2fc0e12d2fc520e2900df5ba639466"
       },
       "tests/spec/found/ViewOfFew.cfg": {
         "status": "clean-match",
@@ -959,6 +1019,11 @@
         "status": "clean-match",
         "exit": 0,
         "sha256": "b9ec5b8995e17637900554b8b42265a10fb6aa9ee57585d83a7e96502575dc26"
+      },
+      "tests/compare/cases/eval.txt/liveness-many-shapes": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "308d7d72f472cbb8a8a0cead405b704fc5148c8a04e6645439ea7919073469d7"
       },
       "tests/compare/cases/eval.txt/primed-constant": {
         "status": "clean-match",
@@ -1995,6 +2060,11 @@
         "exit": 0,
         "sha256": "bfd69b220b96589a4eff08d709bb60094d57f4a481ba1e136205ae2090df1adb"
       },
+      "tests/compare/cases/forms.txt/next-implies": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b2654733ecb4dc8286cc1e738f5bae13a40bc8fdb8a8b72a84a6f1e3b514dbb8"
+      },
       "tests/compare/cases/forms.txt/next-implies-false": {
         "status": "clean-match",
         "exit": 0,
@@ -2120,6 +2190,11 @@
         "exit": 0,
         "sha256": "905405faab987b595498b406b68ca8c372943a99e3d204b86267b4173d937d9f"
       },
+      "tests/compare/cases/modules.txt/nested-modules": {
+        "status": "witness-match",
+        "exit": 11,
+        "sha256": "d40cba0aa5efd887af131f05da87c8c1e7e113f520fa3e7ca8d98c3f7cdf9b47"
+      },
       "tests/compare/cases/modules.txt/transitive-closure": {
         "status": "clean-match",
         "exit": 0,
@@ -2129,6 +2204,31 @@
         "status": "clean-match",
         "exit": 0,
         "sha256": "a5e401592b1527dd3b4d51d78f64b4c7f27f9b066a56e8e89f6059ea5698d226"
+      },
+      "tests/compare/cases/values.txt/value-100-ts": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b7fd5beebb2e8a7c2cd01bf5bc6b448c115655d88cf4c1181d7ee17597610805"
+      },
+      "tests/compare/cases/values.txt/value-101-cardinality-ts": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b7f0baa2881297934d7e0473eedc99003dd7c38a6f7e4e1ebca47bab57ba2d3e"
+      },
+      "tests/compare/cases/values.txt/value-102-1-a-1-in-ts": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "dfbb038897219f4b6ad22ea1828bdc5697c2c0f17969a95c41738ac13ca9a6fa"
+      },
+      "tests/compare/cases/values.txt/value-109-1-2-in-1-x-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3da8d08d18ddde78279da45fba63f958f3b70b7574b7f86326817aecdb4bc627"
+      },
+      "tests/compare/cases/values.txt/value-110-1-2-in-1-x-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "45c692c6e1af673f156000651da8e2c60877cc930fb0396407d2f29b00d63ad9"
       },
       "tests/compare/cases/values.txt/value-113-1-0": {
         "status": "clean-match",
@@ -2169,6 +2269,16 @@
         "status": "clean-match",
         "exit": 0,
         "sha256": "410fa741d714a1228595d3130af729e4a8f64e27f734f568afab050040e43dba"
+      },
+      "tests/compare/cases/values.txt/value-132-1-in-nat-cup-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "558914c5679b7c4886e797c3dc63a0487edafee470e8cf40e3ff08c17e2a5f10"
+      },
+      "tests/compare/cases/values.txt/value-133-2-in-nat-cup-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b3ba7984c41b2c88453c463e91f68f8648fa713a06d30b20c54b0e3d0e0ace63"
       },
       "tests/compare/cases/values.txt/value-141-1-in-nat-1": {
         "status": "clean-match",
@@ -2485,6 +2595,11 @@
         "exit": 0,
         "sha256": "269958c3d2c22e69d0b96e6ec08f4c774ef82f6161307fb25c0c182a99a7f727"
       },
+      "tests/compare/cases/values.txt/value-426-tostring-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6c7f8aa0604cf9c4e265e9e215c5691c157656f2a7e534c04c407447ff4e56f0"
+      },
       "tests/compare/cases/values.txt/value-432-1-2": {
         "status": "clean-match",
         "exit": 0,
@@ -2499,6 +2614,11 @@
         "status": "clean-match",
         "exit": 0,
         "sha256": "e31f5b8207cc41471fea9c0fd96e457c759e0827a4901b39804ae688d9fcacdc"
+      },
+      "tests/compare/cases/values.txt/value-437-a-2-b-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "19296a3ecf7f9c02620d7ee5fac8683fc3edbbbb83538cb35c9a14c98dc6fd8d"
       },
       "tests/compare/cases/values.txt/value-45-i-in-1-3-i-i-in-1-3-i": {
         "status": "clean-match",
@@ -2529,6 +2649,11 @@
         "status": "clean-match",
         "exit": 0,
         "sha256": "6e4732bde1b3af2d80b7d7662569562f556e08fcbded24a9b19f4c71f6d8996a"
+      },
+      "tests/compare/cases/values.txt/value-46-i-in-1-3-i-1-2-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f4e7266d93ecf438449d46f8d623eac645fe7b54053f635f34a880d7f3ec8c69"
       },
       "tests/compare/cases/values.txt/value-480-settobag-1-2": {
         "status": "clean-match",
@@ -2569,6 +2694,11 @@
         "status": "clean-match",
         "exit": 0,
         "sha256": "b0fdc888262d50d0b4b879408a33a8168231cf5a47d330d654c2555ff3283600"
+      },
+      "tests/compare/cases/values.txt/value-501-subbag-settobag-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "96f0fa2284ab19a3dd0c3ee524207b2c0f3811f9c5317c40cb0e2ec1c42950ec"
       },
       "tests/compare/cases/values.txt/value-503-bagofall-lambda-i-i-2-settobag-1-2-3": {
         "status": "clean-match",

@@ -32,7 +32,7 @@ To verify that the snapshot still matches a local sTLA+ commit, run the followin
 
 ## Run the core regressions offline
 
-The current archive covers **535 core cases**. It includes 422 successful searches, 108 counterexamples and 5 early safety failures. These are the cases with positive evidence. The full inventory includes invalid inputs, unsupported models and resource-limited runs.
+The current archive covers **561 core cases**. It includes 447 successful searches, 109 counterexamples and 5 early safety failures. These are the cases with positive evidence. The full inventory includes invalid inputs, unsupported models and resource-limited runs.
 
 CI rebuilds the Spock translation for each previously verified core case. It runs the checker again and compares the new result with the original sTLA+ log. These tests cover successful searches, complete counterexamples and separately labeled early safety failures. Each case has to keep its own outcome. A new success cannot compensate for a lost counterexample.
 
