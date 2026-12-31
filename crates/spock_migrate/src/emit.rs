@@ -342,24 +342,7 @@ fn emit_layout(
     let var_set: HashSet<&str> = module.variables.iter().map(String::as_str).collect();
     let spec = unpack_spec(module, cfg);
     let inline_subactions = detect_inline_subactions(module, env, &spec);
-    let mut split_vars = analyze_tag_set_splitting(module, env, opts.optimize);
-    // Split buckets start empty. Only use this layout when the configured
-    // initial predicate actually fixes that set to the empty set.
-    if !split_vars.is_empty() {
-        let clauses = spec
-            .init_op
-            .as_deref()
-            .and_then(|n| defs.get(n))
-            .map(|init| split_conjuncts(&init.body))
-            .unwrap_or_default();
-        split_vars.retain(|var, _| {
-            clauses.iter().any(|clause| {
-                matches!(&clause.kind, ExprKind::Infix(InfixOp::Eq, l, r)
-                if matches!(&l.kind, ExprKind::Ident(n) if n == var)
-                && matches!(&r.kind, ExprKind::SetLit(xs) if xs.is_empty()))
-            })
-        });
-    }
+    let split_vars = analyze_tag_set_splitting(module, env, opts.optimize);
 
     let mut op_names = HashMap::new();
     let mut used_names: HashSet<String> = HashSet::new();
@@ -4495,6 +4478,12 @@ impl<'a> Emitter<'a> {
         let mut fields = Vec::new();
         for v in &self.module.variables {
             if let Some(sv) = self.split_vars.get(v) {
+                // Decide from the actual initial assignment after expanding
+                // helper calls and LET bindings. Split buckets start empty.
+                if !matches!(assigns.get(v).map(|e| &e.kind), Some(ExprKind::SetLit(xs)) if xs.is_empty())
+                {
+                    self.needs_unsplit_layout = true;
+                }
                 for b in sv.tags.values() {
                     if b.struct_name.is_some() {
                         fields.push(format!("{}: {{}}", b.field_name));
