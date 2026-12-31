@@ -13,9 +13,11 @@ def key(case):
     return hashlib.sha256((case["project"] + "/" + case["config"] + "\n" + case["module"]).encode()).hexdigest()[:20]
 
 
-def invoke(exe, args, folder, seconds, *, spock, sandbox=True, spock_gib=4):
+def invoke(exe, args, folder, seconds, *, spock, sandbox=True, spock_gib=4, file_mib=8):
     """Include process startup and shutdown. Keep the model directory private."""
-    limits = ["prlimit", "--core=0", "--stack=33554432", "--fsize=8388608"]
+    if type(file_mib) is not int or not 1 <= file_mib <= 1024:
+        raise ValueError("expected an output limit of 1 to 1024 MiB")
+    limits = ["prlimit", "--core=0", "--stack=33554432", f"--fsize={file_mib << 20}"]
     if spock:
         if type(spock_gib) is not int or spock_gib < 1:
             raise ValueError("expected a positive Spock address-space limit")
