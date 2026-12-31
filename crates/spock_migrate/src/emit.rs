@@ -7453,7 +7453,10 @@ impl<'a> Emitter<'a> {
                 || matches!(&expr.kind, ExprKind::FuncApply { base, .. } if self.is_option_valued_map(base, scope))
                 || matches!(&expr.kind, ExprKind::FieldAccess(base, f) if self.is_option_field(base, f, scope))
                 || matches!(self.guess_expr_ty(expr, scope), Some(Ty::Option(_)))
-                || matches!(&expr.kind, ExprKind::If { .. } | ExprKind::Case { .. })
+                || matches!(
+                    &expr.kind,
+                    ExprKind::If { .. } | ExprKind::Case { .. } | ExprKind::Let { .. }
+                )
                 || raw == "None"
                 || raw.starts_with("Some(");
             if !already_option {

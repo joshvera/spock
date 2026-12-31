@@ -117,3 +117,27 @@ Absent == slot[2] = NIL
         }
     }
 }
+
+#[test]
+fn an_optional_let_result_is_wrapped_only_once() {
+    let source = r"---- MODULE Items ----
+EXTENDS Sequences
+CONSTANTS Clients, Nil
+VARIABLE xs
+TypeOK == xs \in Seq(Clients) \cup {Nil}
+Build(s) == IF s = {} THEN Nil ELSE LET c == CHOOSE x \in s : TRUE IN <<c>>
+Init == xs = Nil
+Next == xs' = Build(Clients)
+Missing == xs = Nil
+====";
+    let cfg = "CONSTANTS Clients = {c1,c2}\nNil = Nil\nINIT Init\nNEXT Next\nINVARIANT Missing\n";
+    for optimize in [true, false] {
+        let out =
+            migrate_str(source, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        let p = spock_types::load("items.spock", &out.code, None).unwrap();
+        let report = check(&p, &Options { workers: 1, ..Options::exact() });
+        assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }), "{report:?}");
+    }
+}
