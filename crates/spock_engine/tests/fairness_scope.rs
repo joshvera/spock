@@ -171,7 +171,14 @@ mod mapped_fairness_runtime {
         for backend in [Backend::Vm, Backend::MachineCode] {
             for strength in ["weakly_fair", "strongly_fair"] {
                 assert_eq!(mapped(backend, strength, DISABLED, "s.x"), Outcome::Ok);
-                assert_eq!(mapped(backend, strength, DISABLED, "1 / s.x"), Outcome::Ok);
+                // Upstream's own test (48d86d6c) contradicts its later 925ac1b2,
+                // which checks strong fairness projections before matching an edge
+                // to match TLC's LNAction: weakly_fair stays Ok, strongly_fair faults.
+                if strength == "weakly_fair" {
+                    assert_eq!(mapped(backend, strength, DISABLED, "1 / s.x"), Outcome::Ok);
+                } else {
+                    assert_division_by_zero(mapped(backend, strength, DISABLED, "1 / s.x"));
+                }
                 assert_eq!(mapped(backend, strength, AT_ZERO, "s.x"), Outcome::Ok);
                 // Although the action returns self, its enabled successor must
                 // evaluate the partial view to decide whether it changed.
