@@ -4071,7 +4071,10 @@ fn infer_expr(
                         || matches!(&r_res, Ty::Sum(n) if env.record_sum(n).is_some())
                     {
                         Ty::Set(Box::new(Ty::Str))
-                    } else if matches!(r_res, Ty::Seq(_)) {
+                    } else if matches!(&r_res, Ty::Seq(item) if !matches!(item.as_ref(), Ty::Var(_)))
+                    {
+                        // An empty tuple can also initialize a sparse map.
+                        // Do not freeze its key type before an update reveals it.
                         Ty::Set(Box::new(Ty::Int))
                     } else if matches!(r_res, Ty::Var(_)) && solver.pass < 4 {
                         // Give Init and call sites a chance to supply the record
