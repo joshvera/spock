@@ -8894,7 +8894,8 @@ impl<'a> Emitter<'a> {
                                 | Ty::Seq(_)
                                 | Ty::Set(_)
                                 | Ty::Str
-                        ) {
+                        ) || (matches!(fty, Ty::Sum(_)) && !fty.is_finite_type(self.env))
+                        {
                             // A different variant does not supply a default
                             // value. Fail only when that field is evaluated.
                             let default_val = missing_field_value(fty);
