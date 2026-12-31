@@ -9004,7 +9004,7 @@ impl<'a> Emitter<'a> {
             return "(1, 1)".into();
         }
         if name == "Trace" {
-            return "[]".into();
+            return self.unresolved_expr("no exact translation for Trace".into());
         }
         // Parameterized `Alias(n-1)!Op` stores the argument as raw text, so
         // the identifier is `n-1` rather than an infix expression.
@@ -11723,8 +11723,12 @@ impl<'a> Emitter<'a> {
             | ExprKind::Lambda { body: inner, .. } => self.expr_needs_print_inlining(inner, seen),
             ExprKind::ModuleRef { op, .. } => self.expr_needs_print_inlining(op, seen),
             ExprKind::Infix(op, lhs, rhs) => {
-                (matches!(op, InfixOp::In | InfixOp::NotIn)
-                    && matches!(rhs.kind, ExprKind::BoolSet))
+                let rhs_is_bool_set = matches!(rhs.kind, ExprKind::BoolSet)
+                    || matches!(&rhs.kind, ExprKind::Ident(n) if self
+                        .defs
+                        .get(n.as_str())
+                        .is_some_and(|d| d.params.is_empty() && matches!(d.body.kind, ExprKind::BoolSet)));
+                (matches!(op, InfixOp::In | InfixOp::NotIn) && rhs_is_bool_set)
                     || self.expr_needs_print_inlining(lhs, seen)
                     || self.expr_needs_print_inlining(rhs, seen)
             }
@@ -12348,19 +12352,22 @@ impl<'a> Emitter<'a> {
                     SetTest::Empty => {
                         let ed = self.emit_set_test(domain, scope, SetTest::Empty, depth + 1)?;
                         let ec = self.emit_set_test(codomain, scope, SetTest::Empty, depth + 1)?;
-                        Some(format!("(!({ed}) && ({ec}))"))
+                        let pair = fresh_local_name("_fset", scope);
+                        Some(format!("{{ let {pair} = ({ed}, {ec}); !{pair}.0 && {pair}.1 }}"))
                     }
                     SetTest::Finite if d_fin && c_fin => {
                         let fd = self.emit_set_test(domain, scope, SetTest::Finite, depth + 1)?;
                         let fc = self.emit_set_test(codomain, scope, SetTest::Finite, depth + 1)?;
-                        Some(format!("(({fd}) && ({fc}))"))
+                        let pair = fresh_local_name("_fset", scope);
+                        Some(format!("{{ let {pair} = ({fd}, {fc}); {pair}.0 && {pair}.1 }}"))
                     }
                     SetTest::Finite if d_fin => {
-                        let fd = self.emit_set_test(domain, scope, SetTest::Finite, depth + 1)?;
-                        let ed = self.emit_set_test(domain, scope, SetTest::Empty, depth + 1)?;
-                        let fc = self.emit_set_test(codomain, scope, SetTest::Finite, depth + 1)?;
-                        let ec = self.emit_set_test(codomain, scope, SetTest::Empty, depth + 1)?;
-                        Some(format!("((({fd}) && ({fc})) || ({ed}) || ({ec}))"))
+                        let fd = self.emit_set_test(domain, scope, SetTest::Factor, depth + 1)?;
+                        let fc = self.emit_set_test(codomain, scope, SetTest::Factor, depth + 1)?;
+                        let pair = fresh_local_name("_fset", scope);
+                        Some(format!(
+                            "{{ let {pair} = ({fd}, {fc}); ({pair}.0.0 && {pair}.1.0) || {pair}.0.1 || {pair}.1.1 }}"
+                        ))
                     }
                     SetTest::Factor if d_fin => {
                         let fd = self.emit_set_test(domain, scope, SetTest::Factor, depth + 1)?;
@@ -12672,6 +12679,9 @@ impl<'a> Emitter<'a> {
             {
                 let target_callee = Expr::new(ExprKind::Ident(target), callee.span);
                 return self.emit_apply(&target_callee, args, scope, expected);
+            }
+            if scope.shadowed_ops.contains(fname.as_str()) {
+                return self.unresolved_expr(format!("unsupported local operator `{fname}`"));
             }
             // TLA+ substitutes operator arguments on demand. A projection
             // such as a <: b == a must never evaluate b (often {STRING}).
