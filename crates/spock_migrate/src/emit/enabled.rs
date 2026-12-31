@@ -334,6 +334,26 @@ impl<'a> Search<'_, 'a> {
                 );
                 return self.visit_with(todo, &relation, scope, depth);
             }
+            // A LET may name the variable being assigned, not the whole
+            // action. Resolve its aliases before deciding whether the prime
+            // binds a fresh successor or reads a previous witness. Keep the
+            // right operand outside the local definitions' lexical scope.
+            ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::In | InfixOp::SubsetEq), lhs, rhs)
+                if let ExprKind::Let { defs, body } = &lhs.kind
+                    && defs.iter().all(|d| d.params.is_empty() && !d.is_recursive) =>
+            {
+                let mut bindings = HashMap::new();
+                for def in defs {
+                    let value = subst_expr(&def.body, &bindings);
+                    bindings.insert(def.name.clone(), value);
+                }
+                let target = subst_expr(body, &bindings);
+                let resolved = Expr::new(
+                    ExprKind::Infix(op.clone(), Box::new(target), rhs.clone()),
+                    expr.span,
+                );
+                return self.visit_with(todo, &resolved, scope, depth);
+            }
             ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::In | InfixOp::SubsetEq), lhs, rhs)
                 if let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
                     && let ExprKind::Ident(name) = &inner.kind

@@ -180,3 +180,12 @@ Inv == ~seen
         }
     }
 }
+
+#[test]
+fn let_alias_on_the_left_of_an_enabled_assignment_binds_the_same_successor() {
+    run(r"(LET a == x' IN a) = 0", Some(2));
+    run(r"(LET a == x' b == a IN b) \in {0, 1} /\ x' = 1", Some(2));
+    run(r"(LET a == x' IN a) = 0 /\ x' = 1", Some(1));
+    run(r"x' = 1 /\ (LET a == x' IN a) = 0", Some(1));
+    run(r"(LET a == x' IN a) = y'", None);
+}
