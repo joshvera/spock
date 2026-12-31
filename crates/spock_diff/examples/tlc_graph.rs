@@ -12,7 +12,6 @@ use std::{
     env, fs,
     io::{BufRead, BufReader},
 };
-use values::Strings;
 
 type Labels = Result<FxHashMap<Vec<CanonicalValue>, u32>, String>;
 
@@ -152,13 +151,7 @@ fn compare() -> Result<Json, String> {
         spock_types::load("probe.spock", &source, Some("probe")).map_err(|e| format!("{e:?}"))?;
     let fields = p.state_fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>();
     let log = fs::read_to_string("migration.log").map_err(|e| e.to_string())?;
-    let mut strings = Strings::new();
-    let sentinel = log.lines().find_map(|line| line.strip_prefix("  - sentinel name: "));
-    for line in log.lines() {
-        if let Some(text) = line.strip_prefix("  - string-set labels: ") {
-            strings = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        }
-    }
+    let (strings, sentinel) = values::metadata(&log)?;
     let opts = GraphOptions { max_states: limit, ..GraphOptions::default() };
     let g = explore_graph(&p, &opts)?;
     if g.truncated
@@ -251,6 +244,37 @@ mod tests {
         assert!(dot(full.as_bytes(), &["x"], 3).is_err());
         assert!(dot(full.as_bytes(), &["x"], 0).is_err());
     }
+    #[test]
+    fn enum_decoding_is_injective_within_each_type() {
+        let parse = |s: &str| values::metadata(&format!("  - string-set labels: {s}")).map(|v| v.0);
+        for invalid in [
+            r#"{"T":[["a","Foo"],["a","Bar"]]}"#,
+            r#"{"T":[["a","Foo"],["b","Foo"]]}"#,
+            r#"{"T":[["a","Foo"],["a","Foo"]]}"#,
+            r#"{"T":[["a","Foo"]],"T":[["b","Bar"]]}"#,
+            r#"{"T":[]} {}"#,
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        let labels = parse(r#"{"T":[["a","Foo"],["b","Bar"]],"U":[["a","Foo"]]}"#).unwrap();
+        assert_eq!(labels["T"]["Foo"], "a");
+        assert_eq!(labels["T"]["Bar"], "b");
+        assert_eq!(labels["U"]["Foo"], "a");
+    }
+
+    #[test]
+    fn metadata_requires_unambiguous_headers() {
+        let log = "  - string-set labels: {}\n  - sentinel name: Nil\n";
+        assert_eq!(values::metadata(log).unwrap().1, Some("Nil"));
+        for extra in
+            ["  - string-set labels: {}", "  - sentinel name: Nil", "  - sentinel name: Other"]
+        {
+            assert!(values::metadata(&format!("{log}{extra}")).is_err());
+        }
+        assert!(values::metadata("  - sentinel name: ").is_err());
+        assert!(values::metadata("").unwrap().0.is_empty());
+    }
+
     #[test]
     fn full_state_labels_preserve_types_and_field_order() {
         let t = |s| values::state(s, &["x", "other_var"]);

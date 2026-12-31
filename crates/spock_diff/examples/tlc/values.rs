@@ -1,12 +1,69 @@
 //! Decode the finite TLA+ value subset in TLC's DOT labels. In TLA+, a sequence
 //! is a function on 1..Len and a record is a function on string keys.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 
 use spock_diff::canonical::CanonicalValue as V;
 use spock_ir::{Program, TypeDefKind, Value};
 use spock_migrate::infer::to_snake;
 
-pub type Strings = BTreeMap<String, Vec<(String, String)>>;
+pub type Strings = BTreeMap<String, BTreeMap<String, String>>;
+
+// Decode as a stream of entries. Deserializing into a BTreeMap directly would
+// silently overwrite a repeated enum name before we could reject it.
+struct StringLabels;
+
+impl<'de> Visitor<'de> for StringLabels {
+    type Value = Strings;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object mapping enum types to string/constructor pairs")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Strings, A::Error> {
+        let mut labels = Strings::new();
+        while let Some((name, pairs)) = entries.next_entry::<String, Vec<(String, String)>>()? {
+            // A state bijection alone cannot detect two fields containing
+            // distinct constructors that decode to the same string.
+            let mut literals = BTreeSet::new();
+            let mut constructors = BTreeMap::new();
+            for (literal, ctor) in pairs {
+                if !literals.insert(literal.clone()) || constructors.insert(ctor, literal).is_some()
+                {
+                    return Err(de::Error::custom("non-injective string-set labels"));
+                }
+            }
+            if labels.insert(name, constructors).is_some() {
+                return Err(de::Error::custom("duplicate enum type in string-set labels"));
+            }
+        }
+        Ok(labels)
+    }
+}
+
+pub fn metadata(log: &str) -> Result<(Strings, Option<&str>), String> {
+    let mut strings = None;
+    let mut sentinel = None;
+    for line in log.lines() {
+        if let Some(text) = line.strip_prefix("  - string-set labels: ") {
+            if strings.is_some() {
+                return Err("duplicate string-set labels header".into());
+            }
+            let mut reader = serde_json::Deserializer::from_str(text);
+            strings = Some(reader.deserialize_map(StringLabels).map_err(|e| e.to_string())?);
+            reader.end().map_err(|e| e.to_string())?;
+        } else if let Some(name) = line.strip_prefix("  - sentinel name: ") {
+            if sentinel.replace(name).is_some() {
+                return Err("duplicate sentinel name header".into());
+            }
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err("invalid sentinel name".into());
+            }
+        }
+    }
+    Ok((strings.unwrap_or_default(), sentinel))
+}
 
 fn map(mut entries: Vec<(V, V)>) -> Result<V, String> {
     entries.sort_unstable();
@@ -81,11 +138,7 @@ pub fn translated(
             let Some(pairs) = strings.get(&def.name) else {
                 return Err(format!("no string labels for {}", def.name));
             };
-            let mut labels = pairs.iter().filter(|(_, ctor)| ctor == name);
-            let Some((s, _)) = labels.next() else { return Err("missing enum label".into()) };
-            if labels.next().is_some() {
-                return Err("ambiguous enum label".into());
-            }
+            let s = pairs.get(name).ok_or("missing enum label")?;
             V::String(s.clone())
         }
         _ => return Err("unsupported translated value".into()),
