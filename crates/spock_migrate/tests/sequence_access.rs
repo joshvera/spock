@@ -257,3 +257,28 @@ Absent == out = Missing
         |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 3),
     );
 }
+
+#[test]
+fn varying_string_sequence_lengths_keep_the_same_record_wrapper() {
+    let source = r#"---- MODULE Tapes ----
+EXTENDS Naturals, Sequences
+VARIABLE i
+Pair(a,b) == [entries |-> <<a,b>>]
+Wrap(a) == Pair(a, <<>>)
+Examples == [both |-> Pair(<<"z","w">>, <<"c">>),
+             long |-> Wrap(<<"a","b","c">>),
+             short |-> Wrap(<<"a","b">>)]
+Init == i = 1
+Next == i' = IF i = 1 THEN 2 ELSE i
+Good == /\ Len(Examples.long.entries[1]) = 3
+        /\ Len(Examples.long.entries[2]) = 0
+        /\ Len(Examples.short.entries[1]) = 2
+Bad == Examples.long.entries[1][i] = "a"
+===="#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Good\n";
+    let m = migrate_str(source, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+    assert!(m.code.contains("fn wrap(a: Seq<String>)"), "{}", m.code);
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated{trace,..} if trace.len()==2));
+}

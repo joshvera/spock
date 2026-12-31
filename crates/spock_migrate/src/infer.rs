@@ -8100,11 +8100,6 @@ fn detect_polymorphic_struct_ops(
                 Ty::Struct(s) => Some(format!("S:{s}")),
                 Ty::TaggedEnum(s) => Some(format!("T:{s}")),
                 Ty::Atom(s) => Some(format!("A:{s}")),
-                // A named range is a concrete container element too. Omitting
-                // it here conflates e.g. Set<Node> and Set<Ballot> call sites.
-                Ty::Alias(s) => Some(format!("Alias:{s}")),
-                Ty::Bool => Some("B:Bool".into()),
-                Ty::Str => Some("Str:String".into()),
                 Ty::Enum(s) => Some(format!("E:{s}")),
                 Ty::Int | Ty::Nat | Ty::Range { .. } => Some("I:Int".into()),
                 Ty::Tuple(ts) => Some(format!("Tup:{}", ts.len())),
@@ -8165,7 +8160,20 @@ fn detect_polymorphic_struct_ops(
                         let at = infer_expr(a, locals, defs, op_sigs, var_set, env, solver);
                         let resolved = solver.resolve(&at);
                         let used = seen.entry((fname.clone(), i)).or_default();
-                        if let Some(sn) = extract_struct_name(&resolved) {
+                        // Scalar element types distinguish actual calls, e.g.
+                        // Set<Node> versus Set<Ballot>. They are not evidence
+                        // that a helper with a single sequence parameter is
+                        // structurally polymorphic: inlining such a wrapper
+                        // can lose the expected type of nested empty tuples.
+                        let shape = match &resolved {
+                            Ty::Set(t) | Ty::Seq(t) | Ty::Option(t)
+                                if matches!(t.as_ref(), Ty::Alias(_) | Ty::Bool | Ty::Str) =>
+                            {
+                                Some(format!("scalar:{t:?}"))
+                            }
+                            _ => extract_struct_name(&resolved),
+                        };
+                        if let Some(sn) = shape {
                             used.shapes.insert(sn);
                         }
                         if args.len() == 1 {
