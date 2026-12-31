@@ -427,6 +427,68 @@ impl TypeEnv {
         None
     }
 
+    // TLA+ records are structural. Two named domains may constrain fields
+    // differently while sharing a representation. Canonicalize only identical
+    // layouts, leaving the original membership checks at the use sites.
+    pub(crate) fn coalesce_record_storage(&mut self) {
+        fn rewrite(ty: &mut Ty, names: &BTreeMap<String, String>) {
+            match ty {
+                Ty::Struct(n) => {
+                    if let Some(name) = names.get(n) {
+                        *n = name.clone();
+                    }
+                }
+                Ty::Seq(t) | Ty::Option(t) | Ty::Set(t) => rewrite(t, names),
+                Ty::Map(k, v) => {
+                    rewrite(k, names);
+                    rewrite(v, names);
+                }
+                Ty::Tuple(ts) => ts.iter_mut().for_each(|t| rewrite(t, names)),
+                _ => (),
+            }
+        }
+        let mut names = BTreeMap::new();
+        for (n, sd) in &self.structs {
+            if self
+                .sums
+                .values()
+                .any(|sum| sum.variants.iter().any(|(_, t)| matches!(t, Ty::Struct(sn) if sn==n)))
+            {
+                continue;
+            }
+            if let Some((canonical, _)) =
+                self.structs.range(..n.clone()).find(|(_, other)| sd.fields == other.fields)
+            {
+                names.insert(n.clone(), canonical.clone());
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        self.structs.retain(|name, _| !names.contains_key(name));
+        for ty in self.vars.values_mut().chain(self.set_def_types.values_mut()) {
+            rewrite(ty, &names);
+        }
+        for op in self.ops.values_mut() {
+            rewrite(&mut op.ret, &names);
+            for (_, ty) in &mut op.params {
+                rewrite(ty, &names);
+            }
+        }
+        for r in self.structs.values_mut() {
+            for (_, ty) in &mut r.fields {
+                rewrite(ty, &names);
+            }
+        }
+        for e in self.tagged_enums.values_mut() {
+            for v in &mut e.variants {
+                for (_, ty) in &mut v.fields {
+                    rewrite(ty, &names);
+                }
+            }
+        }
+    }
+
     pub(crate) fn record_sum(&self, name: &str) -> Option<&SumDef> {
         self.sums
             .get(name)
@@ -5359,7 +5421,21 @@ fn infer_expr(
                 let sfields = sd.fields.clone();
                 for (fk, ft) in &sfields {
                     if let Some((_, et)) = field_tys.iter().find(|(k, _)| k == fk) {
-                        solver.unify_field(ft, et, env);
+                        if !solver.string_enums
+                            && matches!(ft, Ty::Atom(_))
+                            && matches!(solver.resolve_head(et), Ty::Str)
+                        {
+                            let joint = find_or_create_sum_type(ft, &Ty::Str, "field", env);
+                            if let Some(slot) = env
+                                .structs
+                                .get_mut(&sname)
+                                .and_then(|r| r.fields.iter_mut().find(|(n, _)| n == fk))
+                            {
+                                slot.1 = joint;
+                            }
+                        } else {
+                            solver.unify_field(ft, et, env);
+                        }
                     }
                 }
                 return Ty::Struct(sname);

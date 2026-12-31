@@ -525,7 +525,8 @@ fn emit_layout(
         && em.unsupported_errors.is_empty()
         && (!env.enums.is_empty() || (original.is_some() && (mixed_fields || mixed_state)))
     {
-        let plain = crate::infer::infer_with_string_enums(module, cfg, false);
+        let mut plain = crate::infer::infer_with_string_enums(module, cfg, false);
+        plain.coalesce_record_storage();
         if plain.enums.is_empty() {
             let retry = emit_layout(module, cfg, &plain, opts, None);
             if retry.typecheck_errors.is_empty() {
@@ -1195,6 +1196,14 @@ impl<'a> Emitter<'a> {
                 skip.insert(d.name.clone());
             }
             if d.name == "Alias" || d.name == "Symmetry" {
+                skip.insert(d.name.clone());
+            }
+            // Domains containing unbounded naturals are predicates, not
+            // enumerable operator bodies. Membership checks inline them.
+            if d.params.is_empty() && self.env.nat_override.is_none()
+                && let ExprKind::RecordSet(fields) = &d.body.kind
+                && fields.iter().any(|(_,dom)| matches!(&dom.kind, ExprKind::Ident(n) if n == "Nat" || matches!(self.env.aliases.get(n),Some(Ty::Nat))))
+            {
                 skip.insert(d.name.clone());
             }
             // MC is only a convention. MCNext and its wrappers can be real
@@ -9105,6 +9114,9 @@ impl<'a> Emitter<'a> {
         }
         if self.var_set.contains(name) {
             if let Some(sv) = self.split_vars.get(name).cloned() {
+                // A read of the complete message set cannot union distinct
+                // bucket structs or discard payload-free constructors.
+                self.needs_unsplit_layout = true;
                 return self.emit_split_var_value(&sv, scope);
             }
             let f = &self.var_names[name];
@@ -10072,6 +10084,15 @@ impl<'a> Emitter<'a> {
         scope: &Scope,
         expected: Option<&Ty>,
     ) -> String {
+        if matches!(op, InfixOp::In | InfixOp::NotIn)
+            && let ExprKind::Str(raw) = &lhs.kind
+            && !self.env.str_atom_members.contains_key(raw)
+            && let ExprKind::Ident(name) = &rhs.kind
+            && !scope.locals.contains_key(name)
+            && matches!(self.env.set_def_types.get(name), Some(Ty::Atom(_)))
+        {
+            return matches!(op, InfixOp::NotIn).to_string();
+        }
         if let Some(comparison) = self.model_comparison(op, lhs, rhs, scope) {
             return comparison;
         }
@@ -13539,8 +13560,10 @@ impl<'a> Emitter<'a> {
         // If `expected` is `Set<Seq<T>>` and domain is `[1..N -> S]`, emit the domain with `expected`
         // so `[1..N -> S]` lowers to bounded `Set<Seq<T>>` and binds `pat: Seq<T>`!
         if let Some(Ty::Set(elem_ty)) = expected
-            && matches!(elem_ty.as_ref(), Ty::Seq(_))
-            && matches!(bound.domain.kind, ExprKind::FuncSet { .. })
+            && (matches!(elem_ty.as_ref(), Ty::Seq(_))
+                && matches!(bound.domain.kind, ExprKind::FuncSet { .. })
+                || matches!(elem_ty.as_ref(), Ty::Struct(_))
+                    && matches!(bound.domain.kind, ExprKind::RecordSet(_)))
         {
             let d_str = self.emit_expr(&bound.domain, scope, expected);
             let mut bparts = Vec::new();
