@@ -69,3 +69,10 @@ The reference exporter accepts the same suite and pair selectors as the migratio
 Each command writes its own results and returns nonzero for unresolved comparisons. A failing case does not invalidate other complete rows. Read the original verdicts separately. The graph check compares the configured state transition relation with observers removed and deadlock stopping disabled. It preserves constraints, VIEW and SYMMETRY. Each successful comparison requires equal initial membership and a bijection that preserves every decoded state value and every distinct directed edge, including loops. A match is evidence of state-labelled bisimulation on those finite graphs. It says nothing about action labels, duplicate transitions, temporal acceptance or unbounded proofs.
 
 The layout check runs `spock diff` on optimized and plain imports. It excludes failed imports and negative inputs. `same_source` identifies byte-identical programs. Both sides pass through the same importer, so use the independent graph check to catch a translation error shared by both paths.
+
+For a layout retry, repeat `--pair` for each successfully migrated positive ID. For example, to retry one configuration above the initial state limit, run the following command with the same CLI and full migration directory.
+
+    python3 redteam/voiys/layouts.py --run /tmp/voiys-current \
+        --spock target/release/spock --corpus ../tla-corpus \
+        --pair distributed/databases/mdb-single-log-lin/MDBLinearizability \
+        --seconds 115 --max-states 500000 --spock-gib 6 --output /tmp/voiys-retry

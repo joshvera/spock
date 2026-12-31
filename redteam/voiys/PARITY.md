@@ -2,7 +2,7 @@
 
 [Spock 9cac16652](https://github.com/leostera/spock/commit/9cac16652c53085b260818ed7b9b2755eb3feca2) migrated **11,144 of 11,269** positive configurations from [voiys/tla-corpus bf93a8933](https://github.com/voiys/tla-corpus/tree/bf93a8933c864b8631233b84d83744c3acf5b354). This adds 64 to the [previous comparison](SECOND.md). The pairwise regression check found no losses. All 24 negative controls stopped, 16 during import and eight during checking.
 
-**10,809 configurations passed all three checks** defined below. [The 460 remaining rows](parity-gaps.tsv) include every positive configuration still open on at least one check. Treat the three columns as independent observations. For example, a model can have the same reachable graph while failing a different property first.
+**10,868 configurations passed all three checks** defined below. [The 401 remaining rows](parity-gaps.tsv) include every positive configuration still open on at least one check. Treat the three columns as independent observations. For example, a model can have the same reachable graph while failing a different property first.
 
 | Selection | Pairs | Imported | Blocked |
 | --- | ---: | ---: | ---: |
@@ -65,10 +65,10 @@ For RosterLeases, the explorer had 324 true deadlocks and 1,890 states with no r
 
 ## 3. Compare the two migration layouts
 
-`spock diff` reported **10,977** complete identical results. In 2,628 cases the two programs differed. In 8,349 cases the sources were byte-identical. Another 154 comparisons were incomplete or empty, and 13 had no usable report. Both layouts depend on the same TLA+ importer.
+`spock diff` reported **11,040** complete identical results. In 2,649 cases the two programs differed. In 8,391 cases the sources were byte-identical. Another 91 comparisons were incomplete or empty, and 13 had no usable report. Both layouts depend on the same TLA+ importer.
 
 ## Reproduction and limits
 
-Follow [the runner instructions](README.md). The full migration run used a 240-second per-process limit and six workers. The two layout explorations used a 130,000-state limit each. The independent Spock graph limit was 750,000 states. Large reference exports were retried up to 768 MiB, and large graph comparisons up to eight GiB of address space. A timeout, incomplete file, missing report or allocation failure leaves the pair open.
+Follow [the runner instructions](README.md). The full migration run used a 240-second per-process limit and six workers. Both layout explorations started with a 130,000-state limit. We retried all 63 incomplete layout pairs with an exact independent graph match at 500,000 states, 115 seconds and six GiB per process. The larger run rechecked both program hashes and added 63 complete comparisons. The independent Spock graph limit was 750,000 states. Large reference exports were retried up to 768 MiB, and large graph comparisons up to eight GiB of address space. A timeout, incomplete file, missing report or allocation failure leaves the pair open.
 
 Only exact repeats were eligible for caching. The graph cache checked identical program and migration log bytes. The layout cache required matching program hashes on both sides and an unchanged plain migration log. The original exports were subsequently hashed and their completion logs revalidated. Fresh runs now record hashes on export. The [adapter follow-up](https://github.com/leostera/spock/commit/31877fded) rechecked the topology discrepancies with consistent sink accounting. Resource-dependent results can differ between machines.
