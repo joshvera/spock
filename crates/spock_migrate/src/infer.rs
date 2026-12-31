@@ -5100,7 +5100,25 @@ fn infer_expr(
                     (k.clone(), infer_expr(v, locals, defs, op_sigs, var_set, env, solver))
                 })
                 .collect();
-            if let Some((te, _)) = env.match_tagged_record(fields) {
+            if let Some((te, variant)) = env.match_tagged_record(fields) {
+                // A constructor used only through inlined calls can still
+                // have unconstrained formal parameters. The matched variant
+                // supplies the element type for set expressions such as x \ y.
+                if solver.pass >= 2 {
+                    for (key, expected) in &variant.fields {
+                        if let Some((_, actual)) = field_tys.iter().find(|(k, _)| k == key)
+                            && let Ty::Set(element) = solver.resolve(actual)
+                            && matches!(*element, Ty::Var(_))
+                            && let Ty::Set(hint) = solver.resolve(expected)
+                            && matches!(*hint, Ty::Atom(_))
+                            // Do not choose between incompatible nominal domains.
+                            && !env.tagged_enums.values().any(|other|
+                                other.name != te.name && other.variants.iter().any(|v| v.tla_tag == variant.tla_tag))
+                        {
+                            solver.unify(&element, &hint);
+                        }
+                    }
+                }
                 return Ty::TaggedEnum(te.name.clone());
             }
             if let Some(sd) = env.match_struct(fields) {
