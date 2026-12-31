@@ -510,12 +510,18 @@ model m { init = State::init; next = State::next; invariants = [State::ok]; dead
         v
     };
     let run_json = |extra: &[&str]| {
-        let mut args = vec!["check", spec_s, "--json", "--no-config", "--workers", "1"];
-        args.extend_from_slice(extra);
-        let r = spock(&args);
-        let report: serde_json::Value = serde_json::from_str(&r.stdout)
-            .unwrap_or_else(|e| panic!("invalid json ({e}): {}\nstderr:\n{}", r.stdout, r.stderr));
-        (r.code, strip_time(report), r.stderr)
+        let output = Command::new(env!("CARGO_BIN_EXE_spock"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .env("SPOCK_CACHE_DIR", cache())
+            .args(["check", spec_s, "--json", "--no-config", "--workers", "1", "--ignore-expect"])
+            .args(extra)
+            .output()
+            .expect("spock runs");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let report: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("invalid json ({e}): {stdout}\nstderr:\n{stderr}"));
+        (output.status.code().unwrap_or(-1), strip_time(report), stderr)
     };
 
     for limit in [&[][..], &["--max-distinct", "159"][..]] {
