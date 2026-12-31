@@ -593,15 +593,19 @@ fn emit_layout(
             return retry;
         }
     }
-    // Append can contribute multiple record layouts to the same sequence.
-    // Retry with shared model values for tags only when the normal layout
-    // failed. Never apply symmetry to a shared carrier.
+    // Append can contribute different record layouts to a sequence. A
+    // nested EXCEPT can do the same to a field inside a map of records.
+    // Limit the latter retry to modules without model-value domains, so
+    // joining fields cannot merge unrelated atoms.
     if original.is_some()
         && !typecheck_errors.is_empty()
         && em.unsupported_errors.is_empty()
         && cfg.symmetry.is_none()
         && env.structs.len() > 1
-        && env.vars.values().any(|t| matches!(t, Ty::Seq(_)))
+        && env.vars.values().any(|t| {
+            matches!(t, Ty::Seq(_))
+                || matches!(t, Ty::Map(_, v) if env.atom_types.is_empty() && matches!(**v, Ty::Struct(_)))
+        })
     {
         let records = crate::infer::infer_specialized(module, cfg);
         let has_record_history = records.vars.values().any(|ty| {
@@ -612,7 +616,14 @@ fn emit_layout(
             };
             matches!(event, Ty::Sum(n) if records.record_sum(n).is_some())
         });
-        if has_record_history {
+        let joined_map_field = env.atom_types.is_empty() && records.vars.values().any(|ty| {
+            let Ty::Map(_, value) = ty else { return false };
+            let Ty::Struct(name) = &**value else { return false };
+            records.structs.get(name).is_some_and(|sd| {
+                sd.fields.iter().any(|(_, ty)| matches!(ty, Ty::Sum(n) if records.record_sum(n).is_some()))
+            })
+        });
+        if has_record_history || joined_map_field {
             let retry = emit_layout(module, cfg, &records, opts, None);
             if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
                 return retry;
