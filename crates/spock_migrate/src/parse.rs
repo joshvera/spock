@@ -1336,12 +1336,16 @@ fn expand_single_instance(
             }
             continue;
         }
-        if !d.is_local
-            && d.params.is_empty()
-            && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet)
-            && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
-        {
-            continue;
+        if d.params.is_empty() && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet) {
+            if d.is_local {
+                // Keep membership tests symbolic. A private infinite set
+                // cannot be materialized or replaced by a caller's finite set.
+                sub_map.insert(d.name.clone(), d.body.clone());
+                continue;
+            }
+            if parent_defs.contains(&d.name) || parent_consts.contains(&d.name) {
+                continue;
+            }
         }
         if !d.is_local && (!is_let_local || inst.alias.is_none()) && parent_vars.contains(&d.name) {
             continue;
