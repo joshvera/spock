@@ -9041,6 +9041,9 @@ impl<'a> Emitter<'a> {
             return false;
         }
         let Some(def) = self.defs.get(name) else { return false };
+        if !def.params.is_empty() {
+            return false;
+        }
         let ExprKind::FuncLit { bounds, .. } = &def.body.kind else { return false };
         let [bound] = bounds.as_slice() else { return false };
         if bound.pats.len() != 1
@@ -9057,7 +9060,9 @@ impl<'a> Emitter<'a> {
         }
         fn walk(expr: &Expr, name: &str) -> bool {
             match &expr.kind {
-                ExprKind::FuncApply { base, args } if matches!(&base.kind, ExprKind::Ident(n) if n == name) => {
+                ExprKind::FuncApply { base, args }
+                    if args.len() == 1 && matches!(&base.kind, ExprKind::Ident(n) if n == name) =>
+                {
                     args.iter().all(|arg| walk(arg, name))
                 }
                 ExprKind::Ident(n) if n == name => false,
@@ -9129,7 +9134,7 @@ impl<'a> Emitter<'a> {
                 ExprKind::Lambda { body, .. } => walk(body, name),
             }
         }
-        self.module.defs.iter().all(|d| d.name == name || walk(&d.body, name))
+        self.module.defs.iter().all(|d| walk(&d.body, name))
             && self.module.assumes.iter().all(|a| walk(&a.expr, name))
     }
 
@@ -9161,15 +9166,22 @@ impl<'a> Emitter<'a> {
         scope.locals.insert(param.clone(), sp.clone());
         scope.local_tys.insert(param.clone(), Ty::Int);
         params.push(format!("{sp}: Int"));
-        let ret = match &sig.ret {
-            Ty::Map(_, value) => value.render(),
-            other if !matches!(other, Ty::Unknown(_) | Ty::Var(_)) => other.render(),
-            _ => "Int".to_string(),
+        let ret_ty = match &sig.ret {
+            Ty::Map(_, value) => (**value).clone(),
+            other if !matches!(other, Ty::Unknown(_) | Ty::Var(_)) => other.clone(),
+            _ => Ty::Int,
         };
-        let rendered = self.emit_expr(body, &scope, Some(&Ty::Int));
+        let ret = ret_ty.render();
+        let rendered = self.emit_expr(body, &scope, Some(&ret_ty));
+        let body_code = if matches!(bounds[0].domain.kind, ExprKind::NatSet) {
+            let ood = Self::missing_value(&ret_ty);
+            format!("if {sp} < 0 {{ {ood} }} else {{ {rendered} }}")
+        } else {
+            rendered
+        };
         let indent = if is_method { "    " } else { "" };
         out.push_str(&format!(
-            "{indent}fn {fname}({}) -> {ret} {{\n{indent}    {rendered}\n{indent}}}\n\n",
+            "{indent}fn {fname}({}) -> {ret} {{\n{indent}    {body_code}\n{indent}}}\n\n",
             params.join(", ")
         ));
         true

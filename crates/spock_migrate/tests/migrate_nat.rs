@@ -180,3 +180,45 @@ Inv == x \in Nat /\ x \notin Nat \ {11}";
         assert_eq!(outcome(b, CFG, optimize), Outcome::Ok);
     }
 }
+
+#[test]
+fn applied_nat_functions_enforce_non_negative_domain_and_refuse_map_ops() {
+    // TLC 2.19 raises a domain error (rc=75/76) on every out-of-domain application below.
+    let error_cases = [
+        "f[n \\in Nat] == n + 1\nInit == x = 0\nNext == UNCHANGED x\nInv == f[-1] = 0",
+        "g[n \\in Nat] == IF n <= 0 THEN 1 ELSE g[n - 1]\nInit == x = 0\nNext == UNCHANGED x\nInv == g[-1] = 1",
+        "g[n \\in Nat] == IF n <= 0 THEN 1 ELSE g[n - 2]\nInit == x = 0\nNext == UNCHANGED x\nInv == g[1] = 1",
+        "h[n \\in Nat] == n - 2\nf[n \\in Nat] == n + 1\nInit == x = 0\nNext == UNCHANGED x\nInv == f[h[0]] = -1",
+        "f[n \\in Nat] == n + 1\nInit == x = 0\nNext == IF x = 0 THEN x' = -1 ELSE UNCHANGED x\nInv == f[x] >= 0",
+        "Init == x = 0\nNext == UNCHANGED x\nInv == LET g[n \\in Nat] == IF n <= 0 THEN 1 ELSE g[n - 1] IN g[-1] = 1",
+        "Init == x = 0\nNext == UNCHANGED x\nInv == LET g[n \\in {k \\in Nat : k > 5}] == IF n <= 6 THEN 1 ELSE g[n - 1] IN g[0] = 1",
+    ];
+    for optimize in [true, false] {
+        for body in error_cases {
+            let r = outcome(body, CFG, optimize);
+            assert!(
+                matches!(r, Outcome::Error { .. }),
+                "{body}, optimize={optimize}: expected Error, got {r:?}"
+            );
+        }
+        // Unevaluated operand must stay harmless (TLC 2.19: ok, 1 distinct / 2 generated).
+        let uneval = check_report(
+            "f[n \\in Nat] == n + 1\nInit == x = 0\nNext == UNCHANGED x\nInv == (FALSE /\\ f[-1] = 0) \\/ (IF x = 0 THEN f[x] = 1 ELSE f[-1] = 0)",
+            CFG,
+            optimize,
+        );
+        assert_eq!(uneval.outcome, Outcome::Ok, "optimize={optimize}");
+        assert_eq!(uneval.distinct, 1, "optimize={optimize}");
+    }
+
+    // Non-application uses of infinite-domain functions and non-recursive filtered Nat functions
+    // must be refused at migration.
+    for body in [
+        "f[n \\in Nat] == n + 1\nInit == x = 0\nNext == UNCHANGED x\nInv == 0 \\in DOMAIN f",
+        "f[n \\in Nat] == n + 1\nInit == x = 0\nNext == UNCHANGED x\nInv == [f EXCEPT ![0] = 9][0] = 9",
+        "f[n \\in Nat] == n + 1\nInit == x = 0\nNext == UNCHANGED x\nInv == f = f",
+        "f[n \\in {k \\in Nat : k > 0}] == n + 1\nInit == x = 0\nNext == UNCHANGED x\nInv == f[0] = 1",
+    ] {
+        refuses(body, CFG);
+    }
+}

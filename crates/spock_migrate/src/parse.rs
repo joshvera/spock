@@ -1941,6 +1941,52 @@ fn subst_ho_expr(
     }
 }
 
+fn is_checked_infinite_domain(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::NatSet => true,
+        ExprKind::SetFilter { bound, .. } => {
+            matches!(bound.domain.kind, ExprKind::NatSet | ExprKind::IntSet)
+        }
+        _ => false,
+    }
+}
+
+/// Guard hoisted recursive functions over `Nat` or filtered `Nat`/`Int` domains so
+/// out-of-domain arguments (including recursive self-calls) raise an evaluation error
+/// instead of silently evaluating the body.
+fn guard_hoisted_func_body(bounds: &[QuantBound], body: Expr, span: Span) -> Expr {
+    let mut checks = Vec::new();
+    for b in bounds {
+        if !is_checked_infinite_domain(&b.domain) {
+            continue;
+        }
+        for pat in &b.pats {
+            let lhs = match pat {
+                BoundPat::Ident(n) => Expr::new(ExprKind::Ident(n.clone()), span),
+                BoundPat::Tuple(ns) => Expr::new(
+                    ExprKind::TupleLit(
+                        ns.iter().map(|n| Expr::new(ExprKind::Ident(n.clone()), span)).collect(),
+                    ),
+                    span,
+                ),
+            };
+            checks.push(Expr::new(
+                ExprKind::Infix(InfixOp::In, Box::new(lhs), Box::new(b.domain.clone())),
+                span,
+            ));
+        }
+    }
+    if checks.is_empty() {
+        return body;
+    }
+    let guard = if checks.len() == 1 {
+        checks.pop().unwrap()
+    } else {
+        Expr::new(ExprKind::ConjList(checks), span)
+    };
+    Expr::new(ExprKind::Case { arms: vec![(guard, body)], other: None }, span)
+}
+
 /// Hoist recursive `LET f[x \in S] == ... f[y] ... IN tail` into top-level recursive `OpDef`s
 /// `{parent}_{f}(x, ...)` and rewrite `f[arg]` into `{parent}_{f}(arg, ...)`.
 pub fn hoist_recursive_let_funcs(module: &mut TlaModule) {
@@ -1963,7 +2009,11 @@ pub fn hoist_recursive_let_funcs(module: &mut TlaModule) {
                 fn_name = format!("{}_rec_{idx}", d.name);
                 idx += 1;
             }
-            let new_fbody = rewrite_func_apply_to_call(fbody, &d.name, &fn_name, &[]);
+            let new_fbody = guard_hoisted_func_body(
+                bounds,
+                rewrite_func_apply_to_call(fbody, &d.name, &fn_name, &[]),
+                d.span,
+            );
             hoisted.push(OpDef {
                 name: fn_name.clone(),
                 params: vec![OpParam { name: pname.clone(), arity: 0 }],
@@ -2055,6 +2105,7 @@ fn hoist_rec_let_in_expr(
                 for (old_o, new_o, cap) in &op_rewrites {
                     new_fbody = rewrite_op_apply_to_call(&new_fbody, old_o, new_o, cap);
                 }
+                let new_fbody = guard_hoisted_func_body(bounds, new_fbody, ld.span);
                 let mut params: Vec<OpParam> =
                     param_names.into_iter().map(|name| OpParam { name, arity: 0 }).collect();
                 for c in &captured {
