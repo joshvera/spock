@@ -1433,10 +1433,35 @@ pub fn extract_symmetry_types(
     expr: &Expr,
     env: &TypeEnv,
     defs: &HashMap<&str, &OpDef>,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     let mut out = Vec::new();
-    collect_symmetry_types(expr, env, defs, &mut out, 0);
-    out
+    collect_symmetry_types(expr, env, defs, &mut out, 0)?;
+    // TLC 2.19 Tool.getSymmetryPerms disables reduction when the outer
+    // operator has at least as many arguments as there are permutations.
+    // For two atoms, IF and a two-argument wrapper hit this threshold,
+    // whereas a direct Permutations(S) still reduces the state space.
+    let arity = match &expr.kind {
+        ExprKind::If { .. } => 3,
+        ExprKind::Apply { args, .. } => args.len(),
+        ExprKind::Infix(InfixOp::Cup, ..) => 2,
+        _ => 0,
+    };
+    if arity >= 2
+        && let [name] = out.as_slice()
+    {
+        let atoms = env.atom_types.values().find(|a| a.spock_name == *name)?;
+        let mut permutations = 1usize;
+        for n in 2..=atoms.model_atoms.len() {
+            permutations = permutations.saturating_mul(n);
+            if permutations > arity {
+                break;
+            }
+        }
+        if permutations <= arity {
+            out.clear();
+        }
+    }
+    Some(out)
 }
 
 fn collect_symmetry_types(
@@ -1445,9 +1470,9 @@ fn collect_symmetry_types(
     defs: &HashMap<&str, &OpDef>,
     out: &mut Vec<String>,
     depth: usize,
-) {
+) -> Option<()> {
     if depth > 6 {
-        return;
+        return None;
     }
     match &expr.kind {
         ExprKind::Apply { callee, args } => {
@@ -1478,26 +1503,70 @@ fn collect_symmetry_types(
                         .map(|(p, a)| (p.name.clone(), a.clone()))
                         .collect();
                     let sub = subst_expr(&d.body, &bindings);
-                    collect_symmetry_types(&sub, env, defs, out, depth + 1);
+                    collect_symmetry_types(&sub, env, defs, out, depth + 1)?;
+                } else {
+                    return None;
                 }
+            } else {
+                return None;
             }
         }
         ExprKind::Ident(n) => {
             if let Some(&d) = defs.get(n.as_str())
                 && d.params.is_empty()
             {
-                collect_symmetry_types(&d.body, env, defs, out, depth + 1);
+                collect_symmetry_types(&d.body, env, defs, out, depth + 1)?;
+            } else {
+                return None;
             }
         }
-        ExprKind::If { then_br, else_br, .. } => {
-            collect_symmetry_types(then_br, env, defs, out, depth + 1);
-            collect_symmetry_types(else_br, env, defs, out, depth + 1);
+        ExprKind::If { cond, then_br, else_br } => {
+            // A permutation from an inactive branch could merge distinct states.
+            let selected = if symmetry_flag(cond, env, defs, depth)? { then_br } else { else_br };
+            collect_symmetry_types(selected, env, defs, out, depth + 1)?;
         }
         ExprKind::Infix(InfixOp::Cup, a, b) => {
-            collect_symmetry_types(a, env, defs, out, depth + 1);
-            collect_symmetry_types(b, env, defs, out, depth + 1);
+            collect_symmetry_types(a, env, defs, out, depth + 1)?;
+            collect_symmetry_types(b, env, defs, out, depth + 1)?;
         }
-        _ => {}
+        ExprKind::SetLit(xs) if xs.is_empty() => {}
+        _ => return None,
+    }
+    Some(())
+}
+
+fn symmetry_flag(
+    expr: &Expr,
+    env: &TypeEnv,
+    defs: &HashMap<&str, &OpDef>,
+    depth: usize,
+) -> Option<bool> {
+    if depth > 10 {
+        return None;
+    }
+    let eval = |e: &Expr| symmetry_flag(e, env, defs, depth + 1);
+    match &expr.kind {
+        ExprKind::Bool(b) => Some(*b),
+        ExprKind::Ident(n) => {
+            let name = env.cfg_overrides.get(n).unwrap_or(n);
+            if let Some(c) = env.consts.get(name)
+                && c.ty == crate::infer::Ty::Bool
+                && let Some(value) = &c.model_value
+            {
+                return value.parse().ok();
+            }
+            let def = defs.get(name.as_str())?;
+            if def.params.is_empty() { eval(&def.body) } else { None }
+        }
+        ExprKind::Prefix(PrefixOp::Not, e) => Some(!eval(e)?),
+        ExprKind::Infix(InfixOp::And, a, b) => Some(eval(a)? && eval(b)?),
+        ExprKind::Infix(InfixOp::Or, a, b) => Some(eval(a)? || eval(b)?),
+        ExprKind::Infix(InfixOp::Eq, a, b) => Some(eval(a)? == eval(b)?),
+        ExprKind::Infix(InfixOp::Neq, a, b) => Some(eval(a)? != eval(b)?),
+        ExprKind::If { cond, then_br, else_br } => {
+            eval(if eval(cond)? { then_br } else { else_br })
+        }
+        _ => None,
     }
 }
 

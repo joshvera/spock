@@ -17589,9 +17589,14 @@ impl<'a> Emitter<'a> {
             && let Some(sym_name) = &self.cfg.symmetry
             && let Some(def) = self.defs.get(sym_name.as_str())
         {
-            let syms = extract_symmetry_types(&def.body, self.env, &self.defs);
-            if !syms.is_empty() {
-                out.push_str(&format!("    symmetry = [{}];\n", syms.join(", ")));
+            match extract_symmetry_types(&def.body, self.env, &self.defs) {
+                Some(syms) if !syms.is_empty() => {
+                    out.push_str(&format!("    symmetry = [{}];\n", syms.join(", ")));
+                }
+                Some(_) => {}
+                None => self
+                    .unsupported_errors
+                    .push(format!("cannot resolve SYMMETRY condition or wrapper in {sym_name}")),
             }
         }
 
