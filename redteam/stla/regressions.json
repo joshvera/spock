@@ -350,6 +350,11 @@
         "exit": 0,
         "sha256": "efd5a57c7cfef8c64cb4506a9777b60cecb75e2fdf15fc7d498b2e6efbb05ebb"
       },
+      "tests/spec/found/LargeTableauPromises.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "120190d3281fc8b51536dde9097657931457c12da85be0552e8f60e6b02af454"
+      },
       "tests/spec/found/LastStateIsLate.cfg": {
         "status": "witness-match",
         "exit": 12,
