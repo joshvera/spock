@@ -601,7 +601,7 @@ struct Solver {
     unchecked_record_hint: bool,
     /// Named record sets that supply a hint, pending the configured dependency check.
     hinted_records: HashSet<String>,
-    /// A union sentinel or EXCEPT can introduce a field outside its generator.
+    /// An unchecked hint, union sentinel or EXCEPT can leave a field outside its generator.
     updated_fields: HashMap<String, HashSet<String>>,
     /// Value at the innermost EXCEPT update path, visible as `@` on its RHS.
     previous_value: Option<Ty>,
@@ -3830,10 +3830,14 @@ fn type_from_set_expr(
                 sname = format!("{base_name}Rec{idx}");
                 idx += 1;
             }
-            // Keep the original shape for matching generators during inference.
-            // Widen the inferred payload at finalization just like a record literal.
+            // A filtered record set can be revisited by a binder in the
+            // polymorphism pass. Keep its exact shape until then, as for EXCEPT.
             if solver.unchecked_record_hint {
-                solver.literal_structs.insert(sname.clone());
+                solver
+                    .updated_fields
+                    .entry(sname.clone())
+                    .or_default()
+                    .extend(sfields.iter().map(|(name, _)| name.clone()));
             }
             env.structs.insert(sname.clone(), StructDef { name: sname.clone(), fields: sfields });
             Ty::Struct(sname)

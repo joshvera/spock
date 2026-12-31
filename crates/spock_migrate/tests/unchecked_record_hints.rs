@@ -237,3 +237,37 @@ Spec == Init /\ [][Next]_vars
     assert_eq!(report.outcome, Outcome::Ok, "{code}");
     assert_eq!(report.distinct, 4, "{code}");
 }
+
+#[test]
+fn filtered_message_generators_and_updates_share_their_record_type() {
+    // Supabase Presence5 both enumerates a finite message set in Drop
+    // and sends fresh records to the same queue in Tick.
+    let tla = r#"---- MODULE Delayed ----
+EXTENDS Integers
+CONSTANTS Nodes, Refs, MaxDelay
+VARIABLE msgs
+Messages == {m \in [src : Nodes, dest: Nodes, state: SUBSET Refs, age : 0..MaxDelay] : m.src /= m.dest}
+TypeOK == msgs \subseteq Messages
+Init == msgs = {}
+Peers(n) == Nodes \ {n}
+Tick == /\ \A msg \in msgs : msg.age < 1
+        /\ msgs' = {[m EXCEPT !.age = m.age + 1] : m \in msgs}
+             \cup UNION {{[src |-> n, dest |-> d, state |-> Refs, age |-> 0]
+                            : d \in Peers(n)} : n \in Nodes}
+Drop(m) == m \in msgs /\ msgs' = msgs \ {m}
+Next == Tick \/ \E m \in Messages : Drop(m)
+Spec == Init /\ [][Next]_msgs
+===="#;
+    let cfg = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nCONSTANT Nodes = {n1,n2}\nCONSTANT Refs = {r1,r2}\nCONSTANT MaxDelay = 1\n";
+    let (code, report) = migrate_and_check(tla, cfg);
+    assert_eq!(report.outcome, Outcome::Ok, "{code}");
+    // Drop can leave any subset of two directions at ages zero and one.
+    assert_eq!(report.distinct, 16, "{code}");
+
+    let limited = cfg.replace("MaxDelay = 1", "MaxDelay = 0");
+    let (code, report) = migrate_and_check(tla, &limited);
+    assert_eq!(report.outcome, Outcome::Ok, "{code}");
+    assert_eq!(report.distinct, 16, "{code}");
+    let (code, report) = migrate_and_check(tla, &format!("{limited}INVARIANT TypeOK\n"));
+    assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }), "{code}");
+}
