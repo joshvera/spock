@@ -729,8 +729,11 @@ impl<'a> Emitter<'a> {
         let mut assumption_fns = Vec::new();
         let mut emitted_pure_fns: HashSet<String> = HashSet::new();
         for (idx, a) in self.module.assumes.iter().enumerate() {
-            // Skip TLAPS theorem-reference assumptions like `ASSUME QuorumNonEmpty!:`.
-            if matches!(a.expr.kind, ExprKind::ModuleRef { .. }) {
+            // Skip TLAPS theorem-reference assumptions like `ASSUME QuorumNonEmpty!:`,
+            // but keep verified `INSTANCE TLC` calls (e.g. `ASSUME T!Assert(FALSE, "e")`).
+            if let ExprKind::ModuleRef { prefix, .. } = &a.expr.kind
+                && !(prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX)
+            {
                 continue;
             }
             if let Some(ref aname) = a.name {
@@ -9235,6 +9238,22 @@ impl<'a> Emitter<'a> {
                 prefix.join("!")
             ));
         };
+        if prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX {
+            return match (name.as_str(), args.len()) {
+                ("PrintT", 1) => self.emit_print(&args[0], None, scope, expected),
+                ("Print", 2) => self.emit_print(&args[0], Some(&args[1]), scope, expected),
+                ("Assert", 2) => self.emit_tlc_assert(&args[0], &args[1], scope),
+                ("ToString", 1) => self.emit_tlc_to_string(&args[0], scope),
+                ("TLCGet" | "TLCSet" | "RandomElement", _) => {
+                    if scope.in_print {
+                        self.unresolved_expr(format!("cannot evaluate TLC!{name} inside Print"))
+                    } else {
+                        self.unresolved_expr(format!("no exact translation for TLC!{name}"))
+                    }
+                }
+                _ => self.unresolved_expr(format!("unsupported TLC!{name} call")),
+            };
+        }
         let qualified = format!("{}_{name}", prefix.join("_"));
         if self.defs.contains_key(qualified.as_str()) {
             let rewritten = Expr::new(ExprKind::Ident(qualified), callee.span);
@@ -9242,18 +9261,6 @@ impl<'a> Emitter<'a> {
                 self.emit_expr(&rewritten, scope, expected)
             } else {
                 self.emit_apply(&rewritten, args, scope, expected)
-            };
-        }
-        // `LET T == INSTANCE TLC IN T!PrintT(msg)` is TLC's operator, not a
-        // user definition. The instance alias does not change PrintT.
-        if matches!(
-            name.as_str(),
-            "PrintT" | "Print" | "Assert" | "ToString" | "TLCGet" | "TLCSet" | "RandomElement"
-        ) {
-            return if args.is_empty() {
-                self.emit_expr(callee, scope, expected)
-            } else {
-                self.emit_apply(callee, args, scope, expected)
             };
         }
         self.unresolved_expr(format!("unresolved module reference {}!{name}", prefix.join("!")))
@@ -12500,23 +12507,77 @@ impl<'a> Emitter<'a> {
         })
     }
 
+    fn emit_tlc_assert(&mut self, cond: &Expr, msg: &Expr, scope: &Scope) -> String {
+        // TLC evaluates both arguments. The result is TRUE or a demanded error,
+        // even when the caller negates it. A singleton choice preserves that
+        // behavior in Spock, which has no primitive for TLC's error message.
+        let cond_s = self.emit_expr(cond, scope, Some(&Ty::Bool));
+        let msg_s = self.emit_expr(msg, scope, None);
+        let pair = fresh_local_name("_assert_args", scope);
+        format!("{{ let {pair} = ({cond_s}, {msg_s}); choose _ok in {{true}} {{ {pair}.0 }} }}")
+    }
+
+    fn emit_tlc_to_string(&mut self, arg: &Expr, scope: &Scope) -> String {
+        let value = self.emit_expr(arg, scope, None);
+        if matches!(self.guess_expr_ty(arg, scope), Some(Ty::Bool)) {
+            return format!("(if {value} {{ \"TRUE\" }} else {{ \"FALSE\" }})");
+        }
+        // A non-integer argument must fail typechecking rather than
+        // silently acquire the same text as every other value.
+        format!("{}({value})", self.decimal_helper())
+    }
+
+    fn direct_tlc_to_string_arg<'b>(&self, expr: &'b Expr, scope: &Scope) -> Option<&'b Expr> {
+        match &expr.kind {
+            ExprKind::Apply { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(n) if n == "ToString")
+                    && args.len() == 1
+                    && !self.defs.contains_key("ToString")
+                    && !self.env.cfg_overrides.contains_key("ToString")
+                    && !scope.locals.contains_key("ToString")
+                    && !scope.shadowed_ops.contains("ToString") =>
+            {
+                Some(&args[0])
+            }
+            ExprKind::ModuleRef { prefix, op }
+                if prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX =>
+            {
+                if let ExprKind::Apply { callee, args } = &op.kind
+                    && matches!(&callee.kind, ExprKind::Ident(n) if n == "ToString")
+                    && args.len() == 1
+                {
+                    Some(&args[0])
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn concat_has_direct_to_string(&self, expr: &Expr, scope: &Scope) -> bool {
+        if self.direct_tlc_to_string_arg(expr, scope).is_some() {
+            return true;
+        }
+        if let ExprKind::Infix(InfixOp::Concat, left, right) = &expr.kind {
+            return self.concat_has_direct_to_string(left, scope)
+                || self.concat_has_direct_to_string(right, scope);
+        }
+        false
+    }
+
     // Print discards its text, but the terms it renders are strict. Elide
     // formatting only for a direct print argument or its concatenated parts.
     fn print_argument(&mut self, expr: &Expr, scope: &Scope) -> String {
-        if let ExprKind::Infix(InfixOp::Concat, left, right) = &expr.kind {
+        if let ExprKind::Infix(InfixOp::Concat, left, right) = &expr.kind
+            && self.concat_has_direct_to_string(expr, scope)
+        {
             let a = self.print_argument(left, scope);
             let b = self.print_argument(right, scope);
             return format!("({a} ++ {b})");
         }
-        if let ExprKind::Apply { callee, args } = &expr.kind
-            && matches!(&callee.kind, ExprKind::Ident(n) if n == "ToString")
-            && args.len() == 1
-            && !self.defs.contains_key("ToString")
-            && !self.env.cfg_overrides.contains_key("ToString")
-            && !scope.locals.contains_key("ToString")
-            && !scope.shadowed_ops.contains("ToString")
-        {
-            let value = self.emit_expr(&args[0], scope, None);
+        if let Some(arg) = self.direct_tlc_to_string_arg(expr, scope) {
+            let value = self.emit_expr(arg, scope, None);
             let pair = fresh_local_name("_shown", scope);
             return format!("{{ let {pair} = ({value}, \"\"); {pair}.1 }}");
         }
@@ -12744,14 +12805,12 @@ impl<'a> Emitter<'a> {
                 "FoldSet" if args.len() == 3 && !self.defs.contains_key("FoldSet") => {
                     return self.emit_fold_set(&args[0], &args[1], &args[2], scope, expected);
                 }
-                "ToString" if args.len() == 1 && !self.defs.contains_key("ToString") => {
-                    let value = self.emit_expr(&args[0], scope, None);
-                    if matches!(self.guess_expr_ty(&args[0], scope), Some(Ty::Bool)) {
-                        return format!("(if {value} {{ \"TRUE\" }} else {{ \"FALSE\" }})");
-                    }
-                    // A non-integer argument must fail typechecking rather than
-                    // silently acquire the same text as every other value.
-                    return format!("{}({value})", self.decimal_helper());
+                "ToString"
+                    if args.len() == 1
+                        && !self.defs.contains_key("ToString")
+                        && !self.env.cfg_overrides.contains_key("ToString") =>
+                {
+                    return self.emit_tlc_to_string(&args[0], scope);
                 }
                 // Randomization's pure definition is one subset of that size.
                 // A later RandomElement draw stays unresolved: one CHOOSE would
@@ -12870,15 +12929,7 @@ impl<'a> Emitter<'a> {
                     return self.emit_expr(&args[0], scope, expected);
                 }
                 "Assert" if args.len() == 2 && !self.defs.contains_key("Assert") => {
-                    // TLC evaluates both arguments. The result is TRUE or a demanded error,
-                    // even when the caller negates it. A singleton choice preserves that
-                    // behavior in Spock, which has no primitive for TLC's error message.
-                    let cond = self.emit_expr(&args[0], scope, Some(&Ty::Bool));
-                    let msg = self.emit_expr(&args[1], scope, None);
-                    let pair = fresh_local_name("_assert_args", scope);
-                    return format!(
-                        "{{ let {pair} = ({cond}, {msg}); choose _ok in {{true}} {{ {pair}.0 }} }}"
-                    );
+                    return self.emit_tlc_assert(&args[0], &args[1], scope);
                 }
                 "IsUndirectedGraph" | "IsLoopFreeUndirectedGraph"
                     if args.len() == 1 && !self.defs.contains_key(fname.as_str()) =>
@@ -14594,6 +14645,21 @@ impl<'a> Emitter<'a> {
                 }
                 None
             }
+            ExprKind::ModuleRef { prefix, op }
+                if prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX =>
+            {
+                if let ExprKind::Apply { callee, args } = &op.kind
+                    && let ExprKind::Ident(n) = &callee.kind
+                {
+                    return match (n.as_str(), args.len()) {
+                        ("PrintT", 1) | ("Assert", 2) => Some(Ty::Bool),
+                        ("Print", 2) => self.guess_expr_ty(&args[1], scope),
+                        ("ToString", 1) => Some(Ty::Str),
+                        _ => None,
+                    };
+                }
+                None
+            }
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
                     if self.module.dropped_ho_defs.contains(fname.as_str())
@@ -15338,6 +15404,17 @@ impl<'a> Emitter<'a> {
                 .defs
                 .get(n.as_str())
                 .is_some_and(|d| d.params.is_empty() && self.expr_may_choose(&d.body, depth + 1)),
+            ExprKind::ModuleRef { prefix, op }
+                if prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX =>
+            {
+                if let ExprKind::Apply { callee, .. } = &op.kind
+                    && matches!(&callee.kind, ExprKind::Ident(n) if n == "Assert")
+                {
+                    true
+                } else {
+                    self.expr_may_choose(op, depth + 1)
+                }
+            }
             ExprKind::Apply { callee, args } => {
                 let in_callee = match &callee.kind {
                     // Len on a map lowers to a possibly failing domain choice.

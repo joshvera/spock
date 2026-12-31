@@ -538,34 +538,98 @@ fn decode_let_instance(def: &OpDef) -> Option<InstanceDef> {
     })
 }
 
-fn strip_unexpanded_let_instances_expr(expr: &Expr) -> Expr {
-    if let ExprKind::Let { defs, body } = &expr.kind {
-        let new_defs = defs
-            .iter()
-            .filter(|d| !d.name.starts_with(LET_INSTANCE_PREFIX))
-            .map(|d| {
-                let mut nd = d.clone();
-                nd.body = strip_unexpanded_let_instances_expr(&d.body);
-                nd
-            })
-            .collect();
-        return Expr::new(
-            ExprKind::Let {
-                defs: new_defs,
-                body: Box::new(strip_unexpanded_let_instances_expr(body)),
-            },
-            expr.span,
-        );
+fn tlc_instance_aliases(module: &TlaModule) -> HashSet<String> {
+    let shadowed: HashSet<&str> = module
+        .defs
+        .iter()
+        .map(|d| d.name.as_str())
+        .chain(module.instances.iter().filter_map(|i| {
+            let is_plain_tlc =
+                i.module == "TLC" && i.params.is_empty() && i.substitutions.is_empty();
+            (!is_plain_tlc).then_some(i.alias.as_deref()).flatten()
+        }))
+        .collect();
+    module
+        .instances
+        .iter()
+        .filter(|i| i.module == "TLC" && i.params.is_empty() && i.substitutions.is_empty())
+        .filter_map(|i| i.alias.as_ref())
+        .filter(|alias| !shadowed.contains(alias.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn strip_unexpanded_let_instances_expr(expr: &Expr, tlc_aliases: &HashSet<String>) -> Expr {
+    match &expr.kind {
+        ExprKind::Let { defs, body } => {
+            let mut inner_aliases = tlc_aliases.clone();
+            for d in defs {
+                if let Some(inst) = decode_let_instance(d) {
+                    if let Some(alias) = inst.alias {
+                        if inst.module == "TLC"
+                            && inst.params.is_empty()
+                            && inst.substitutions.is_empty()
+                        {
+                            inner_aliases.insert(alias);
+                        } else {
+                            inner_aliases.remove(&alias);
+                        }
+                    }
+                } else {
+                    inner_aliases.remove(&d.name);
+                }
+            }
+            let new_defs = defs
+                .iter()
+                .filter(|d| !d.name.starts_with(LET_INSTANCE_PREFIX))
+                .map(|d| {
+                    let mut nd = d.clone();
+                    nd.body = strip_unexpanded_let_instances_expr(&d.body, &inner_aliases);
+                    nd
+                })
+                .collect();
+            Expr::new(
+                ExprKind::Let {
+                    defs: new_defs,
+                    body: Box::new(strip_unexpanded_let_instances_expr(body, &inner_aliases)),
+                },
+                expr.span,
+            )
+        }
+        ExprKind::ModuleRef { prefix, op } => {
+            let rewritten_op = strip_unexpanded_let_instances_expr(op, tlc_aliases);
+            let op_name = match &rewritten_op.kind {
+                ExprKind::Ident(n) => Some(n.as_str()),
+                ExprKind::Apply { callee, .. } => match &callee.kind {
+                    ExprKind::Ident(n) => Some(n.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let new_prefix = if prefix.len() == 1
+                && tlc_aliases.contains(&prefix[0])
+                && op_name.is_some_and(crate::ast::is_tlc_builtin_op)
+            {
+                vec![crate::ast::TLC_BUILTIN_PREFIX.to_owned()]
+            } else {
+                prefix.clone()
+            };
+            Expr::new(
+                ExprKind::ModuleRef { prefix: new_prefix, op: Box::new(rewritten_op) },
+                expr.span,
+            )
+        }
+        _ => map_expr_children(expr, &|c| strip_unexpanded_let_instances_expr(c, tlc_aliases)),
     }
-    map_expr_children(expr, &strip_unexpanded_let_instances_expr)
 }
 
 fn strip_unexpanded_let_instances(module: &mut TlaModule) {
+    let aliases = tlc_instance_aliases(module);
     for d in &mut module.defs {
-        d.body = strip_unexpanded_let_instances_expr(&d.body);
+        d.body = strip_unexpanded_let_instances_expr(&d.body, &aliases);
     }
     for a in &mut module.assumes {
-        a.expr = strip_unexpanded_let_instances_expr(&a.expr);
+        a.expr = strip_unexpanded_let_instances_expr(&a.expr, &aliases);
     }
 }
 
@@ -597,6 +661,7 @@ fn load_instance_module(
     }
     let mut sub = merge_extended_modules(loader.graph(inst_module)?);
     expand_aliased_instances_rec(&mut sub, loader, visited)?;
+    strip_unexpanded_let_instances(&mut sub);
     visited.remove(inst_module);
     Ok(sub)
 }

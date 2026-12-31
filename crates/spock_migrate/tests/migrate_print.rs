@@ -226,6 +226,120 @@ Safe == Print(IsFiniteSet({1}), IsFiniteSet({1}) = FALSE)
 }
 
 #[test]
+fn qualified_tlc_module_ref_dispatches_to_tlc_only_for_instance_tlc() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // Reviewer Blocking Finding 1: T!Assert inside T!Print must call TLC!Assert, NOT user Assert.
+    let tla_assert = r#"---- MODULE ModRefAssert ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Assert(c, m) == (c = FALSE) /\ (m = "e")
+Init == x = 0
+Next == UNCHANGED x
+Inv == T!Print(T!Assert(FALSE, "e"), TRUE)
+===="#;
+    for optimize in [true, false] {
+        let res =
+            migrate_str(tla_assert, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
+        let prog = spock_types::load("modref_assert.spock", &res.code, None).unwrap();
+        let rep = check(&prog, &Options { workers: 1, ..Options::exact() });
+        assert!(
+            matches!(rep.outcome, Outcome::Error { .. }),
+            "T!Assert(FALSE, \"e\") must fail at runtime (optimize={optimize}): {:?}\n{}",
+            rep.outcome,
+            res.code
+        );
+    }
+
+    // T!ToString and T!Print ignore user definitions of ToString and Print.
+    let tla_shadow = r#"---- MODULE ModRefShadow ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Print(a, b) == FALSE
+ToString(v) == "fake"
+Init == x = 0
+Next == UNCHANGED x
+Inv == T!Print(1, T!ToString(1) = "1" /\ ToString(1) = "fake" /\ Print(1, TRUE) = FALSE)
+===="#;
+    let res = migrate_str(tla_shadow, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
+    let prog = spock_types::load("modref_shadow.spock", &res.code, None).unwrap();
+    let rep = check(&prog, &Options { workers: 1, ..Options::exact() });
+    assert_eq!(rep.outcome, Outcome::Ok);
+    assert_eq!(rep.distinct, 1);
+
+    // A non-TLC prefix (not INSTANCE TLC) must never dispatch to TLC builtins.
+    for bad_tla in [
+        r#"---- MODULE BadPrefix ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == U!PrintT(1)
+===="#,
+        r#"---- MODULE BadAssertPrefix ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == U!Assert(TRUE, "ok")
+===="#,
+        r#"---- MODULE ShadowedTlcAlias ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET T == 1 IN T!PrintT(1)
+===="#,
+        r#"---- MODULE TlcGetQualified ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == T!Print(T!TLCGet(1), TRUE)
+===="#,
+        r#"---- MODULE TlcRandomQualified ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == T!RandomElement({1, 2}) = 1
+===="#,
+    ] {
+        let bad = migrate_str(bad_tla, Some(cfg), &MigrateOptions::default()).unwrap();
+        assert!(!bad.typecheck_errors.is_empty(), "expected refusal for:\n{bad_tla}\n{}", bad.code);
+    }
+
+    // Top-level ASSUME T!Assert(FALSE, "e") must NOT be silently skipped as a TLAPS ref.
+    let tla_assume = r#"---- MODULE ModRefAssume ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+ASSUME T!Assert(FALSE, "e")
+Init == x = 0
+Next == UNCHANGED x
+Inv == TRUE
+===="#;
+    let res_a = migrate_str(tla_assume, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(res_a.typecheck_errors.is_empty(), "{:?}\n{}", res_a.typecheck_errors, res_a.code);
+    let prog_a = spock_types::load("modref_assume.spock", &res_a.code, None).unwrap();
+    let rep_a = check(&prog_a, &Options { workers: 1, ..Options::exact() });
+    assert!(
+        matches!(rep_a.outcome, Outcome::Error { .. }),
+        "ASSUME T!Assert(FALSE, \"e\") must fail: {:?}\n{}",
+        rep_a.outcome,
+        res_a.code
+    );
+}
+
+#[test]
 fn helpers_preserve_demand_at_the_call_site() {
     for defs in [
         "Log(v) == PrintT(v)\nSafe == Log((1 \\div x) \\in Int)",

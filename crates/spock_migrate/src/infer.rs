@@ -6082,30 +6082,29 @@ fn infer_expr(
         }
         ExprKind::Stutter { .. } => Ty::Temporal,
         ExprKind::ModuleRef { prefix, op } => {
+            if prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX {
+                if let ExprKind::Apply { callee, args } = &op.kind
+                    && let ExprKind::Ident(n) = &callee.kind
+                {
+                    let arg_tys: Vec<Ty> = args
+                        .iter()
+                        .map(|a| infer_expr(a, locals, defs, op_sigs, var_set, env, solver))
+                        .collect();
+                    return match n.as_str() {
+                        "Print" if arg_tys.len() == 2 => arg_tys[1].clone(),
+                        "PrintT" if arg_tys.len() == 1 => Ty::Bool,
+                        "Assert" if arg_tys.len() == 2 => {
+                            solver.unify(&arg_tys[0], &Ty::Bool);
+                            Ty::Bool
+                        }
+                        "ToString" if arg_tys.len() == 1 => Ty::Str,
+                        _ => solver.fresh(),
+                    };
+                }
+                return solver.fresh();
+            }
             if let Some(sub) = resolve_subexpr_ref(prefix, op, defs) {
                 return infer_expr(sub, locals, defs, op_sigs, var_set, env, solver);
-            }
-            let op_name = match &op.kind {
-                ExprKind::Ident(n) => Some(n.as_str()),
-                ExprKind::Apply { callee, .. } => match &callee.kind {
-                    ExprKind::Ident(n) => Some(n.as_str()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if matches!(
-                op_name,
-                Some(
-                    "PrintT"
-                        | "Print"
-                        | "Assert"
-                        | "ToString"
-                        | "TLCGet"
-                        | "TLCSet"
-                        | "RandomElement"
-                )
-            ) {
-                return infer_expr(op, locals, defs, op_sigs, var_set, env, solver);
             }
             solver.fresh()
         }
